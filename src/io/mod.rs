@@ -25,6 +25,7 @@ pub(crate) use chunk::{ChunkRows, SourceColumn, gather_source, own_rows};
 pub use chunk::{Meta, RecordChunk, RecordChunkBuilder, SourceRecord};
 pub(crate) mod client_credentials;
 mod columns;
+pub(crate) mod compact;
 pub(crate) use columns::str_column;
 pub use columns::{DecodedBatch, Noted};
 pub mod connections;

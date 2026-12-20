@@ -6549,6 +6549,7 @@ dependencies = [
  "regex",
  "regex-syntax",
  "reqwest 0.13.5",
+ "roaring",
  "rpds",
  "rusqlite",
  "russh",

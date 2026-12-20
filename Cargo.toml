@@ -215,6 +215,8 @@ arrow-array = "60"
 arrow-schema = "60"
 arrow-buffer = "60"
 arrow-select = "60"
+# Delta's deletion vectors and Iceberg's, read when compaction leaves their rows out. Already in the graph.
+roaring = "0.11"
 # Iceberg's manifests and manifest lists. Its deflate codec, the one they are written with, is `miniz_oxide`, Rust
 # only; every other codec is a feature left off.
 apache-avro = { version = "0.22", default-features = false }

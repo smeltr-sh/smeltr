@@ -241,12 +241,13 @@ pub(crate) fn sweep(
 }
 
 /// Calls `each` with every row group of the Parquet file at `path`, `size` bytes long, as one batch of its root columns
-/// named in `roots`. Only the footer and those columns are fetched, a row group at a time.
+/// named in `roots`, or of every column when `roots` is None. Only the footer and those columns are fetched, a row
+/// group at a time.
 pub(crate) fn for_each_batch(
     objects: &Objects,
     path: &Path,
     size: u64,
-    roots: &[&str],
+    roots: Option<&[&str]>,
     mut each: impl FnMut(RecordBatch) -> Result<(), String>,
 ) -> Result<(), String> {
     let bad = |e: ParquetError| format!("{path} is no Parquet file this writer reads: {e}");
@@ -257,7 +258,7 @@ pub(crate) fn for_each_batch(
     let descr = metadata.file_metadata().schema_descr();
     let fields = descr.root_schema().get_fields();
     let picked: Vec<usize> = (0..fields.len())
-        .filter(|&i| roots.contains(&fields[i].name()))
+        .filter(|&i| roots.is_none_or(|roots| roots.contains(&fields[i].name())))
         .collect();
     if picked.is_empty() {
         return Ok(());
@@ -367,49 +368,6 @@ impl ChunkReader for Fetched {
     fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
         self.slice(start, Some(length))
     }
-}
-
-/// The data files to rewrite together, each group into one file of about `target` bytes, from `files`: each one's
-/// partition, size in bytes and name. A file under three quarters of the target is small, as in Iceberg's own
-/// compaction (https://iceberg.apache.org/docs/latest/maintenance/#compact-data-files). A partition's small files are
-/// rewritten once they add up to the target or, on `chore` `Sweep`, once there are two.
-pub(crate) fn rewrites<P: Ord, F>(
-    files: impl IntoIterator<Item = (P, u64, F)>,
-    target: u64,
-    chore: Chore,
-) -> Vec<Vec<F>> {
-    let mut small: BTreeMap<P, Vec<(u64, F)>> = BTreeMap::new();
-    for (partition, bytes, file) in files {
-        if bytes < target / 4 * 3 {
-            small.entry(partition).or_default().push((bytes, file));
-        }
-    }
-    let mut groups = Vec::new();
-    for mut files in small.into_values() {
-        let due = match chore {
-            Chore::Sweep => files.len() >= 2,
-            Chore::Compact => files.iter().map(|(bytes, _)| bytes).sum::<u64>() >= target,
-        };
-        if !due {
-            continue;
-        }
-        files.sort_by_key(|(bytes, _)| *bytes);
-        let mut group: Vec<F> = Vec::new();
-        let mut filled = 0;
-        for (bytes, file) in files {
-            if filled + bytes > target && group.len() >= 2 {
-                groups.push(std::mem::take(&mut group));
-                filled = 0;
-            }
-            filled += bytes;
-            group.push(file);
-        }
-        // A file alone is rewritten as it is.
-        if group.len() >= 2 {
-            groups.push(group);
-        }
-    }
-    groups
 }
 
 /// Why a missing table is not written: its destination may not create it (`TableChanges::auto_create`).
@@ -855,32 +813,6 @@ mod tests {
             .map(|k| runtime.block_on(objects.store.head(k)).is_ok())
             .collect();
         assert_eq!(left, [true, false, false, false, true]);
-    }
-
-    #[test]
-    fn small_files_are_rewritten_by_partition_hourly_once_they_fill_the_target_and_daily_once_there_are_two() {
-        let files = [
-            // Small, filling the target of 100 between them, packed smallest first.
-            ("a", 40, "a1"),
-            ("a", 30, "a2"),
-            ("a", 20, "a3"),
-            ("a", 10, "a4"),
-            // Not small.
-            ("a", 75, "a5"),
-            // Two small files short of the target.
-            ("b", 10, "b1"),
-            ("b", 20, "b2"),
-            // A small file alone.
-            ("c", 10, "c1"),
-        ];
-        assert_eq!(rewrites(files, 100, Chore::Compact), [vec!["a4", "a3", "a2", "a1"]]);
-        assert_eq!(
-            rewrites(files, 100, Chore::Sweep),
-            [vec!["a4", "a3", "a2", "a1"], vec!["b1", "b2"]]
-        );
-        // A group closes before the file that would take it past the target, and a file left alone stays.
-        let files = [("a", 60, "a1"), ("a", 60, "a2"), ("a", 60, "a3")];
-        assert_eq!(rewrites(files, 100, Chore::Compact), [vec!["a1", "a2"]]);
     }
 
     fn table(place: &str) -> TableKey {

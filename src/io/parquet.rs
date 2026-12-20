@@ -1560,6 +1560,16 @@ impl FileWriter {
         }
     }
 
+    /// A writer of a table's own files, of `schema`, each column whose field id `annotations` names taking its logical
+    /// type, for rows already in that schema (`write_batch`).
+    pub(crate) fn of_table(
+        schema: Arc<ArrowSchema>,
+        options: &WriteOptions,
+        annotations: &[(i32, LogicalType)],
+    ) -> FileWriter {
+        FileWriter::annotated(schema, options, annotations, false)
+    }
+
     fn on(schema: Arc<ArrowSchema>, options: &WriteOptions) -> FileWriter {
         FileWriter::annotated(schema, options, &[], false)
     }
@@ -1648,6 +1658,12 @@ impl FileWriter {
         }
         self.writer.write(&batch).expect("a batch of the writer's own schema");
         self.rows += at.len() as u64;
+    }
+
+    /// Appends `batch`, of the writer's own schema, to the row group in progress.
+    pub(crate) fn write_batch(&mut self, batch: &RecordBatch) {
+        self.writer.write(batch).expect("a batch of the writer's own schema");
+        self.rows += batch.num_rows() as u64;
     }
 
     /// Bytes of the row group in progress, uncompressed, as Arrow holds them.

@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crate::core::time::now_millis;
+use crate::io::compact::{self, By};
 use crate::io::files::Upload;
 use crate::io::objects::Location;
 use crate::io::table;
@@ -132,7 +133,7 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot, clean_log: bool) -> Result<C
                     log.objects(),
                     &log.path(&file.name)?,
                     file.size,
-                    &["add", "remove"],
+                    Some(&["add", "remove"]),
                     |batch| out.write_files(filtered(batch, &keep)?),
                 )?;
             }
@@ -143,7 +144,7 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot, clean_log: bool) -> Result<C
                 log.objects(),
                 &log.path(&name)?,
                 sidecar.size_in_bytes as u64,
-                &["add", "remove"],
+                Some(&["add", "remove"]),
                 |batch| out.write_files(filtered(batch, &keep)?),
             )?;
         }
@@ -184,7 +185,7 @@ pub(crate) fn sweep(log: &Log, root: &Location, checkpoint: &Checkpoint, metadat
             log.objects(),
             &log.path(&file.name)?,
             file.size,
-            &["add", "remove"],
+            Some(&["add", "remove"]),
             |batch| {
                 for column in ["add", "remove"].iter().filter_map(|c| batch.column_by_name(c)) {
                     for names in actions(column.as_struct())?.into_iter().flatten() {
@@ -353,32 +354,16 @@ impl Out {
     }
 }
 
-/// `array` as a column of type `to`: a struct's fields by name, one it lacks null and one `to` lacks left out.
+/// `array` as a column of type `to`: a struct's fields by name, one it lacks null and one `to` lacks left out, any
+/// other type converted through its JSON.
 fn conform(array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
-    if array.data_type() == to {
-        return Ok(array.clone());
-    }
-    match (array.data_type(), to) {
-        (Arrow::Struct(_), Arrow::Struct(fields)) => {
-            let s = array.as_struct();
-            let children = (fields.iter())
-                .map(|f| match s.column_by_name(f.name()) {
-                    Some(child) => conform(child, f.data_type()),
-                    None => Ok(new_null_array(f.data_type(), s.len())),
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            let conformed = StructArray::try_new(fields.clone(), children, s.nulls().cloned())
-                .map_err(|e| format!("a checkpoint's {}: {e}", array.data_type()))?;
-            Ok(Arc::new(conformed))
-        }
-        _ => {
-            let values = (0..array.len())
-                .map(|row| to_json(array, row))
-                .collect::<Result<Vec<_>, String>>()?;
-            let values: Vec<Option<&Value>> = values.iter().map(Some).collect();
-            to_arrow(&values, to)
-        }
-    }
+    compact::conform(array, to, By::Name, &|array: &ArrayRef, to: &Arrow| {
+        let values = (0..array.len())
+            .map(|row| to_json(array, row))
+            .collect::<Result<Vec<_>, String>>()?;
+        let values: Vec<Option<&Value>> = values.iter().map(Some).collect();
+        to_arrow(&values, to)
+    })
 }
 
 /// An action as a row's JSON.
@@ -779,7 +764,7 @@ pub(crate) fn top_level(log: &Log, name: &str, size: u64) -> Result<Vec<Action>,
         "checkpointMetadata",
     ];
     let mut actions = Vec::new();
-    table::for_each_batch(log.objects(), &log.path(name)?, size, &ROOTS, |batch| {
+    table::for_each_batch(log.objects(), &log.path(name)?, size, Some(&ROOTS), |batch| {
         for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
             for row in (0..batch.num_rows()).filter(|&row| column.is_valid(row)) {
                 let mut object = Map::new();
@@ -1272,7 +1257,7 @@ mod tests {
             log.objects(),
             &log.path(&file.name).unwrap(),
             file.size,
-            &["add"],
+            Some(&["add"]),
             |batch| {
                 batches.push(batch.num_rows());
                 Ok(())
