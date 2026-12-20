@@ -77,7 +77,8 @@
     <li>
       A table that exists is of
       <a href="https://iceberg.apache.org/spec/#format-versioning">format version</a> 2 or 3 and not encrypted.
-      A table the destination creates is of format version 2.
+      A table the destination creates is of format version 2, and sets
+      <code>write.metadata.delete-after-commit.enabled</code> to <code>true</code>.
     </li>
     <li>
       Give the principal the destination signs in to the catalog as permission to load and update
@@ -86,9 +87,8 @@
     </li>
     <li>
       Give whatever signs for storage permission to write and delete objects under the table's data
-      location, and to read and write objects under its metadata location: the credentials the
-      catalog vends, the access key or role the destination names, or the worker host's own. The
-      destination deletes no metadata.
+      location, and to read, write and delete objects under its metadata location: the credentials
+      the catalog vends, the access key or role the destination names, or the worker host's own.
     </li>
     <li>
       Keep the table's location, its <code>write.data.path</code> and its
@@ -281,11 +281,19 @@
   <p>
     After each commit, the destination expires snapshots as the table's
     <a href="https://iceberg.apache.org/spec/#snapshot-retention-policy">retention policy</a> says,
-    by default those older than 5 days. When <code>main</code> is the table's only branch or tag,
+    by default those older than 5 days. It waits until the oldest is an hour past its age, then
+    expires every snapshot due, so it commits an expiry at most about once an hour. When <code>main</code> is the table's only branch or tag,
     and every snapshot is in <code>main</code>'s history, it also deletes the data files, manifests
     and manifest lists only those snapshots used. A table that sets <code>gc.enabled</code> to
     <code>false</code> keeps every snapshot. Turn <code>maintainTable</code> off when another tool maintains
     the table. The destination then expires no snapshots.
+  </p>
+  <p>
+    Every commit, an expiry too, leaves the table's previous metadata file in storage. The table's
+    <code>write.metadata.delete-after-commit.enabled</code> and
+    <code>write.metadata.previous-versions-max</code>
+    <a href="https://iceberg.apache.org/docs/latest/configuration/#table-behavior-properties">properties</a>
+    ask the catalog to delete the old ones.
   </p>
   <p>
     A file larger than 8 MiB goes up as a multipart upload, which the destination completes when the
@@ -388,7 +396,15 @@
     <dt><strong>Access denied writing to storage</strong></dt>
     <dd>
       Check that whatever signs for storage may write and delete objects under the table's data
-      location, and read and write objects under its metadata location.
+      location, and read, write and delete objects under its metadata location.
+    </dd>
+    <dt>
+      <strong>the table's old metadata files stay in storage, as it does not set
+        write.metadata.delete-after-commit.enabled to true</strong>
+    </dt>
+    <dd>
+      Set the table's <code>write.metadata.delete-after-commit.enabled</code> to <code>true</code>,
+      or turn <code>maintainTable</code> off when another tool maintains the table.
     </dd>
   </dl>
 
