@@ -1265,7 +1265,6 @@ impl Broker {
         }
     }
 
-    /// CPU seconds the brokers have used.
     fn admin(&self) -> rdkafka::admin::AdminClient<rdkafka::client::DefaultClientContext> {
         rdkafka::ClientConfig::new()
             .set("bootstrap.servers", &self.brokers)
@@ -2474,14 +2473,7 @@ fn time(
     let peer = |b: Option<&Broker>| match (&ends.take, &ends.give) {
         (_, Give::Store(store)) => Container::used_as(std::slice::from_ref(&store.container), "store"),
         (Take::Queue { .. }, _) => Container::used_as(&services.objects.as_ref().unwrap().containers, "objects"),
-        _ => b.map_or(
-            Used {
-                threads: Vec::new(),
-                cpu: 0.0,
-                peak: 0,
-            },
-            |b| Container::used_as(&b.containers, "kafka"),
-        ),
+        _ => b.map_or(Used::default(), |b| Container::used_as(&b.containers, "kafka")),
     };
     let gauge = Gauge {
         count: &count,
@@ -3555,7 +3547,6 @@ mod announced {
             }
         }
 
-        /// CPU seconds the services have used.
         fn sqs(&self, action: &str, body: Value) -> Value {
             let answer = sqs_answer(action, body).unwrap_or_else(|| panic!("SQS answers {action}"));
             // An action that answers nothing, such as DeleteQueue, may send no body at all.

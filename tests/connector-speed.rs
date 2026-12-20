@@ -1001,6 +1001,7 @@ const TRANSFORM_THREAD: &str = "smeltr-transfor";
 
 /// What an engine or its peer has used: its threads, each with its id, its name and its CPU seconds; its CPU seconds in
 /// all; and the most memory it has held.
+#[derive(Default)]
 struct Used<Name> {
     threads: Vec<(i32, Name, f64)>,
     cpu: f64,
@@ -1011,11 +1012,7 @@ impl Used<String> {
     /// Returns what process `pid` has used, or nothing when the process does not exist.
     fn process(pid: Option<u32>) -> Used<String> {
         let Some(pid) = pid else {
-            return Used {
-                threads: Vec::new(),
-                cpu: 0.0,
-                peak: 0,
-            };
+            return Used::default();
         };
         // `VmHWM`, the most memory the process has held, in kB.
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
@@ -1075,8 +1072,9 @@ impl Usage {
         }
     }
 
-    /// Returns what was used from `before` to now, while `rows` records were read and `delivered_while_timed` records,
-    /// `bytes` bytes in all, were delivered, after a warm-up of `warm`.
+    /// Returns what was used from `before` to now, while `rows` records were read and `delivered_while_timed` records
+    /// delivered, after a warm-up of `warm`. `bytes` is the input's bytes for an engine or sender row and the delivered
+    /// bytes for a sink row.
     fn since(&self, before: &Usage, rows: u64, delivered_while_timed: u64, bytes: u64, warm: Duration) -> Measured {
         let used = |tid: i32, now: f64| now - before.threads.iter().find(|t| t.0 == tid).map_or(0.0, |t| t.2);
         let transform = self
