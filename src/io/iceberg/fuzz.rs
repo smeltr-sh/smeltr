@@ -142,6 +142,8 @@ const COVERED: &[&str] = &[
     "table row group size",
     "table target file size",
     "table bloom filter",
+    "table gc off",
+    "snapshots expired",
     "table bloom filter ndv",
     "table bloom filter max bytes",
     "table metrics none",
@@ -1579,6 +1581,42 @@ fn merged_as_asked(
     }
 }
 
+/// Err when a snapshot the table keeps lost its manifest list, when a table that turns garbage collection off lost a
+/// snapshot, or when fewer snapshots are kept than its retention asks.
+fn expired_as_asked(
+    table: &TableMetadata,
+    objects: &[(String, Vec<u8>)],
+    reached: &mut Vec<String>,
+) -> Result<(), String> {
+    for s in &table.snapshots {
+        if !objects.iter().any(|(uri, _)| *uri == s.manifest_list) {
+            return Err(format!(
+                "snapshot {} is kept, and its manifest list is gone",
+                s.snapshot_id
+            ));
+        }
+    }
+    // Each snapshot added took the next sequence number.
+    let added = usize::try_from(table.last_sequence_number).map_err(|e| e.to_string())?;
+    if table.snapshots.len() == added {
+        return Ok(());
+    }
+    if table.properties.get("gc.enabled").is_some_and(|v| v == "false") {
+        return Err(format!(
+            "{} snapshots were expired, and the table turns garbage collection off",
+            added - table.snapshots.len()
+        ));
+    }
+    if table.snapshots.len() < 2 {
+        return Err(format!(
+            "{} snapshots are kept, and the table asks at least 2",
+            table.snapshots.len()
+        ));
+    }
+    reached.push("snapshots expired".into());
+    Ok(())
+}
+
 /// Returns a name mapping of `columns` and of every column they hold, at any depth, each under its name.
 fn mapping_of(columns: Vec<(i32, String, Type)>) -> serde_json::Value {
     (columns.into_iter())
@@ -1625,6 +1663,7 @@ fn check_table(
     let schema = table.schema().ok_or("the table has no current schema")?;
     let objects = objects_in(store, runtime, &root)?;
     merged_as_asked(&table, &objects, reached)?;
+    expired_as_asked(&table, &objects, reached)?;
     if let Some(mapping) = table.properties.get(NAME_MAPPING) {
         let mapping: iceberg::spec::NameMapping = mapping.parse().map_err(|e| format!("the name mapping: {e}"))?;
         mapped(mapping.fields(), schema.held())?;
@@ -2357,6 +2396,19 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             let mapping = mapping_of(schema.held());
             table.properties.insert(NAME_MAPPING.into(), mapping.to_string());
             mapped_at = Some(table.last_column_id);
+        }
+        // As another engine set it: a retention short enough for a seed's commits to pass, with garbage collection on
+        // or off. The seed decides it; it is not drawn.
+        if matches!(seed % 5, 1 | 2) {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
+            let mut set = |key: &str, value: &str| table.properties.insert(key.into(), value.into());
+            set("history.expire.max-snapshot-age-ms", "1");
+            set("history.expire.min-snapshots-to-keep", "2");
+            if seed % 5 == 2 {
+                set("gc.enabled", "false");
+                reached.push("table gc off".into());
+            }
         }
     } else {
         reached.push("new table".into());

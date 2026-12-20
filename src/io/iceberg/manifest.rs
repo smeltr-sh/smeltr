@@ -286,7 +286,7 @@ pub struct ManifestFile {
     sequence_number: Option<i64>,
     /// The least data sequence number of the manifest's live files; `None` when that is the snapshot's own.
     min_sequence_number: Option<i64>,
-    added_snapshot_id: i64,
+    pub(crate) added_snapshot_id: i64,
     pub(crate) added_files_count: Option<i32>,
     pub(crate) existing_files_count: Option<i32>,
     pub(crate) deleted_files_count: Option<i32>,

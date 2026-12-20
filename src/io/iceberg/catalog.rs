@@ -167,6 +167,9 @@ pub(crate) enum Update {
         name: String,
         reference: SnapshotRef,
     },
+    RemoveSnapshots(Vec<i64>),
+    /// Removes the branch or tag of this name.
+    RemoveSnapshotRef(String),
 }
 
 impl Serialize for Update {
@@ -178,6 +181,8 @@ impl Serialize for Update {
             Update::SetCurrentSchema(id) => json!({"action": "set-current-schema", "schema-id": id}),
             Update::AddSnapshot(snapshot) => json!({"action": "add-snapshot", "snapshot": snapshot}),
             Update::SetProperties(updates) => json!({"action": "set-properties", "updates": updates}),
+            Update::RemoveSnapshots(ids) => json!({"action": "remove-snapshots", "snapshot-ids": ids}),
+            Update::RemoveSnapshotRef(name) => json!({"action": "remove-snapshot-ref", "ref-name": name}),
             Update::SetSnapshotRef { name, reference } => {
                 #[derive(Serialize)]
                 #[serde(rename_all = "kebab-case")]
