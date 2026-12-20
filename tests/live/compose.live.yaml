@@ -129,6 +129,8 @@ services:
       SPLUNK_HEC_TOKEN: 00000000-0000-0000-0000-000000000001
       SPLUNK_HEC_SSL: "false"
       SPLUNKD_SSL_ENABLE: "false"
+    volumes:
+      - ../fixtures/splunk-defaults.yml:/tmp/defaults/default.yml:ro
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8088/services/collector/health || exit 1"]
       interval: 10s
