@@ -2320,8 +2320,7 @@ impl Sender {
                     }
                 }
                 let _out = Out(live);
-                let agent =
-                    ureq::Agent::new_with_config(ureq::Agent::config_builder().http_status_as_error(false).build());
+                let agent = agent();
                 loop {
                     let at = next.fetch_add(per_request(), Ordering::Relaxed);
                     if at >= to || stop.load(Ordering::Relaxed) {
@@ -2685,9 +2684,16 @@ fn sum(name: &str, metrics: &str) -> u64 {
         .sum::<f64>() as u64
 }
 
+/// What the harness sends a request with. A request gives up after `PATIENCE`, so a service that stops answering fails
+/// its row rather than holding the run.
+fn agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder().http_status_as_error(false);
+    config.timeout_global(Some(PATIENCE)).build().into()
+}
+
 /// One request, and its status and body.
 fn call(method: &str, url: &str, headers: &[(&str, &str)], body: impl Into<Vec<u8>>) -> (u16, String) {
-    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let agent = agent();
     let mut request = ureq::http::Request::builder().method(method).uri(url);
     for (name, value) in headers {
         request = request.header(*name, *value);
@@ -3618,6 +3624,11 @@ fn an_undo_is_listed_until_its_guard_is_dropped() {
     assert_eq!(listed(), before + 1);
     drop(guard);
     assert_eq!(listed(), before);
+}
+
+#[test]
+fn a_request_to_a_service_gives_up_after_patience() {
+    assert_eq!(agent().config().timeouts().global, Some(PATIENCE));
 }
 
 #[test]
