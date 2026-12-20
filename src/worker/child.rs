@@ -154,6 +154,9 @@ enum ToRuntime {
     SenderFields {
         fields: Vec<crate::heartbeat::SenderFields>,
     },
+    /// Every table the leader holds for this worker to maintain, as it last sent them. Sent when they change, and to
+    /// a runtime as it starts.
+    Tables { tables: Vec<crate::heartbeat::TableKey> },
     /// Drain and exit. The supervisor kills the process tree if this is not answered in time.
     Stop,
 }
@@ -249,6 +252,8 @@ pub(crate) struct RuntimeState {
     /// supervisor sent in that frame or before and that this leaves out is a grant that failed.
     pub(crate) holding: Vec<crate::heartbeat::SourceKey>,
     pub(crate) holds_applied: u64,
+    /// Every table this deployment writes and may maintain, held here or not.
+    pub(crate) tables: Vec<crate::heartbeat::TableKey>,
 }
 
 /// What a deployment gathered since its last report, owed to the leader. A later report's adds to an earlier one's,
@@ -436,7 +441,8 @@ impl Frame for ToRuntime {
             | ToRuntime::Holds { .. }
             | ToRuntime::Backlogged { .. }
             | ToRuntime::LogLevels { .. }
-            | ToRuntime::SenderFields { .. } => MAX_FRAME,
+            | ToRuntime::SenderFields { .. }
+            | ToRuntime::Tables { .. } => MAX_FRAME,
         }
     }
 }
@@ -742,6 +748,7 @@ fn obey(frame: ToRuntime, runtime: &Runtime) -> bool {
         ToRuntime::Backlogged { full } => held.set_upstream_backlogged(full),
         ToRuntime::LogLevels { levels } => levels.apply(),
         ToRuntime::SenderFields { fields } => sender_fields.set(fields),
+        ToRuntime::Tables { tables } => crate::io::table::hold(tables),
         ToRuntime::Start(_) => {}
     }
     true
@@ -830,6 +837,7 @@ fn held_state(held: &super::held::Held) -> RuntimeState {
         // shows, never ahead of it, so no grant is judged failed before it was tried.
         holds_applied: held.applied(),
         holding: held.holding(),
+        tables: crate::io::table::listed(),
         ..Default::default()
     }
 }
@@ -1056,6 +1064,12 @@ impl RuntimeHandle {
     pub(crate) fn sender_fields(&mut self, fields: Vec<crate::heartbeat::SenderFields>) -> std::io::Result<()> {
         self.control
             .send_within(ToRuntime::SenderFields { fields }, CONTROL_FRAME_BUDGET)
+    }
+
+    /// Tell this runtime the tables the leader holds for this worker to maintain.
+    pub(crate) fn tables(&mut self, tables: Vec<crate::heartbeat::TableKey>) -> std::io::Result<()> {
+        self.control
+            .send_within(ToRuntime::Tables { tables }, CONTROL_FRAME_BUDGET)
     }
 
     /// Hand this runtime what the supervisor recorded and said, to mirror.

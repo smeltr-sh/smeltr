@@ -1,12 +1,13 @@
-//! Who reads each single-worker source: one live worker of the group, for as long as it stays live.
+//! Who reads each single-worker source, and who maintains each table a destination writes: one live worker of the
+//! group, for as long as it stays live. A source's hold carries where its reading resumes; a table's carries nothing.
 //!
-//! Every worker of a group runs the same bundle, so each lists the same single-worker sources on its heartbeat. On
-//! each beat the leader settles that worker's share: a source it already holds stays with it, a source another live
-//! worker holds stays with that one, and a free source goes to whichever worker listing it holds fewest. Who holds
-//! what is kept in `leader.db` (`source_holds`), so a restart keeps every hold where it was. Who is live and what each
+//! Every worker of a group runs the same bundle, so each lists the same single-worker sources, and the tables it has
+//! open, on its heartbeat. On each beat the leader settles that worker's share: a hold it already has stays with it,
+//! a hold another live worker has stays with that one, and a free hold goes to whichever worker listing it holds
+//! fewest. Who holds what is kept in `leader.db` (`holds`), so a restart keeps every hold where it was. Who is live and what each
 //! lists is only in memory, rebuilt by the next round of beats.
 //!
-//! A holder is live while it has beaten, and listed the source, within the hold time, so a redeploy that briefly
+//! A holder is live while it has beaten, and listed the source or table, within the hold time, so a redeploy that briefly
 //! runs nothing keeps its holds. Past that the source is free, and the next worker to beat that lists it takes it
 //! from the last progress stored. A holder that was only slow reads on until its next answer leaves the source out,
 //! which is duplicates, never lost rows. A beat that says the worker is stopping has its progress kept, then frees
@@ -28,10 +29,12 @@ use crate::sync::{Mutex, RwLock};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use crate::heartbeat::{Hold, MAX_CURSOR, MAX_LEDGER_ENTRY, MAX_LEDGER_ITEM, SourceKey, SourceProgress};
+use crate::heartbeat::{
+    Hold, HoldKey, HoldKind, MAX_CURSOR, MAX_LEDGER_ENTRY, MAX_LEDGER_ITEM, SourceKey, SourceProgress, TableKey,
+};
 use crate::io::Progress;
 
-use super::store::{HeldSource, Store, StoreError};
+use super::store::{Store, StoreError};
 
 /// Who each worker is and what it last said, and which holds it was last answered with.
 #[derive(Default)]
@@ -54,11 +57,11 @@ struct Workers {
 struct Heard {
     group: String,
     at: Instant,
-    /// When this worker last listed each source, within the hold time. A holder keeps a source it stops listing
+    /// When this worker last listed each source or table, within the hold time. A holder keeps one it stops listing
     /// for that long, so a redeploy or a runtime restart between two beats does not free its holds.
-    listed: HashMap<SourceKey, Instant>,
+    listed: HashMap<HoldKey, Instant>,
     /// The holds this worker was last answered with.
-    answered: Vec<Hold>,
+    answered: Vec<HoldKey>,
 }
 
 /// What this leader has heard from a stored holder ([`Holds::seen`]).
@@ -70,12 +73,14 @@ pub enum Seen {
     Unheard,
 }
 
-/// What one heartbeat says about single-worker sources.
+/// What one heartbeat says about single-worker sources and the tables it writes.
 pub(crate) struct Beat<'a> {
     pub(crate) worker: &'a str,
     pub(crate) group: &'a str,
     /// Every single-worker source the worker's deployment runs: the ones it may be given.
     pub(crate) runs: Vec<SourceKey>,
+    /// Every table the worker's deployment writes and may maintain: the ones it may be given.
+    pub(crate) tables: Vec<TableKey>,
     pub(crate) progress: Vec<SourceProgress>,
     /// The worker is going. Its progress is recorded, it is given nothing, and what it held is free.
     pub(crate) stopping: bool,
@@ -116,9 +121,9 @@ impl Clock {
 }
 
 impl Workers {
-    /// Whether `holder` still reads `key` in `group`: heard within the hold time, and listed it within the hold
+    /// Whether `holder` still holds `key` in `group`: heard within the hold time, and listed it within the hold
     /// time.
-    fn reading(&self, holder: &str, group: &str, key: &SourceKey, clock: Clock) -> bool {
+    fn reading(&self, holder: &str, group: &str, key: &HoldKey, clock: Clock) -> bool {
         match self.heard.get(holder) {
             Some(w) => w.group == group && clock.within(w.at) && w.listed.get(key).is_some_and(|&at| clock.within(at)),
             None => clock.young() && !self.gone.contains(holder),
@@ -128,7 +133,8 @@ impl Workers {
 
 impl Holds {
     /// Records the progress `beat` reports for every source the store names its worker the holder of, settles
-    /// which of the sources it runs it holds, and answers those with where each resumes. Progress for a source it
+    /// which of the sources it runs and the tables it writes it holds, and answers those, each source with where it
+    /// resumes. Progress for a source it
     /// does not hold is a former holder's late report and is dropped.
     ///
     /// An error is a beat whose progress may not all be recorded: the worker sends it again on its next beat.
@@ -136,7 +142,7 @@ impl Holds {
     /// Records the progress first, and beats record theirs side by side. The rest is serialised across workers, so two
     /// beats never both take one free source. Blocking: it reads and writes the store, the rest under the lock every
     /// other call here takes.
-    pub(crate) fn beat(&self, store: &Store, mut beat: Beat<'_>, clock: Clock) -> Result<Vec<Hold>, StoreError> {
+    pub(crate) fn beat(&self, store: &Store, mut beat: Beat<'_>, clock: Clock) -> Result<Answered, StoreError> {
         {
             let _landing = self.landing.read();
             land(store, beat.worker, beat.group, std::mem::take(&mut beat.progress))?;
@@ -147,12 +153,16 @@ impl Holds {
         }
         let answered = settle(&workers, store, &mut beat, clock)?;
         let Beat {
-            worker, group, runs, ..
+            worker,
+            group,
+            runs,
+            tables,
+            ..
         } = beat;
         if beat.stopping {
             workers.heard.remove(worker);
             workers.gone.insert(worker.to_string());
-            return Ok(answered);
+            return Ok(Answered::of(answered));
         }
         let heard = workers.heard.entry(worker.to_string()).or_insert_with(|| Heard {
             group: group.to_string(),
@@ -166,8 +176,9 @@ impl Holds {
         }
         heard.at = clock.now;
         heard.listed.retain(|_, &mut at| clock.within(at));
-        heard.listed.extend(runs.into_iter().map(|key| (key, clock.now)));
-        heard.answered = answered.clone();
+        let listed = runs.iter().map(HoldKey::from).chain(tables.iter().map(HoldKey::from));
+        heard.listed.extend(listed.map(|key| (key, clock.now)));
+        heard.answered = answered.iter().map(|(key, _)| key.clone()).collect();
         tracing::trace!(
             name: "holds_settled", target: "heartbeats",
             %worker,
@@ -175,7 +186,7 @@ impl Holds {
             holds = answered.len(),
             "the leader settled the holds a heartbeat listed"
         );
-        Ok(answered)
+        Ok(Answered::of(answered))
     }
 
     /// The group `worker` holds `key` in, by its last answer. The store still has the last word: a hold can move
@@ -186,7 +197,7 @@ impl Holds {
         heard
             .answered
             .iter()
-            .any(|h| &h.key == key)
+            .any(|h| *h == HoldKey::from(key))
             .then(|| heard.group.clone())
     }
 
@@ -197,7 +208,13 @@ impl Holds {
         workers
             .heard
             .iter()
-            .find(|(_, heard)| heard.group == group && heard.answered.iter().any(|h| h.key.source == source))
+            .find(|(_, heard)| {
+                heard.group == group
+                    && heard
+                        .answered
+                        .iter()
+                        .any(|h| h.kind == HoldKind::Source && h.name == source)
+            })
             .map(|(worker, _)| worker.clone())
     }
 
@@ -208,7 +225,7 @@ impl Holds {
     pub fn seen(&self, worker: &str, group: &str, key: &SourceKey, clock: Clock) -> Option<Seen> {
         let workers = self.workers.lock();
         match workers.heard.get(worker) {
-            Some(heard) => (heard.group == group && heard.answered.iter().any(|h| &h.key == key))
+            Some(heard) => (heard.group == group && heard.answered.iter().any(|h| *h == HoldKey::from(key)))
                 .then(|| Seen::Answered(clock.now.saturating_duration_since(heard.at))),
             None => (clock.young() && !workers.gone.contains(worker)).then_some(Seen::Unheard),
         }
@@ -222,8 +239,9 @@ impl Holds {
         workers.gone.insert(worker.to_string());
     }
 
-    /// Forgets the hold and progress of every source the store keeps that is not in `read` and that no worker heard
-    /// within its hold time listed: nothing reads it, so nothing would resume from it. Returns what was forgotten.
+    /// Forgets the hold and progress of every source the store keeps that is not in `read`, and the hold of every
+    /// table, that no worker heard within its hold time listed: nothing reads or writes it, so nothing would resume
+    /// from it. Returns what was forgotten, by group.
     ///
     /// Nothing until the leader has been up for [`FORGET_AFTER_UP`], since a worker it has not heard from yet may still
     /// be reading. No beat records progress while it runs, so none is recorded for a source being forgotten. Blocking.
@@ -232,25 +250,32 @@ impl Holds {
         store: &Store,
         read: &HashSet<(String, SourceKey)>,
         clock: Clock,
-    ) -> Result<Vec<HeldSource>, StoreError> {
+    ) -> Result<Vec<(String, HoldKey)>, StoreError> {
         let _landing = self.landing.write();
         let workers = self.workers.lock();
         if clock.up_for <= clock.hold_time.max(FORGET_AFTER_UP) {
             return Ok(Vec::new());
         }
         let _pass = tracing::trace_span!(target: "heartbeats", "a background pass", task = "forget progress of sources nothing reads").entered();
-        let listed = |group: &str, key: &SourceKey| {
+        let listed = |group: &str, key: &HoldKey| {
             workers.heard.values().any(|w| {
                 w.group == group && clock.within(w.at) && w.listed.get(key).is_some_and(|&at| clock.within(at))
             })
         };
+        let read = |group: &String, key: &HoldKey| {
+            let source = SourceKey {
+                source: key.name.clone(),
+                place: key.place.clone(),
+            };
+            key.kind == HoldKind::Source && read.contains(&(group.clone(), source))
+        };
         let mut forgotten = Vec::new();
-        for held in store.held_sources()? {
-            if read.contains(&(held.group.clone(), held.key.clone())) || listed(&held.group, &held.key) {
+        for (group, key) in store.held()? {
+            if read(&group, &key) || listed(&group, &key) {
                 continue;
             }
-            store.forget_source(&held.group, &held.key)?;
-            forgotten.push(held);
+            store.forget(&group, &key)?;
+            forgotten.push((group, key));
         }
         Ok(forgotten)
     }
@@ -262,7 +287,7 @@ impl Holds {
 fn land(store: &Store, worker: &str, group: &str, progress: Vec<SourceProgress>) -> Result<(), StoreError> {
     for p in progress {
         if store
-            .source_hold(group, &p.key)?
+            .hold(group, &HoldKey::from(&p.key))?
             .is_some_and(|hold| hold.holder == worker)
         {
             let admitted = admitted(worker, &p.key, p.progress);
@@ -272,59 +297,92 @@ fn land(store: &Store, worker: &str, group: &str, progress: Vec<SourceProgress>)
     Ok(())
 }
 
-/// [`Holds::beat`]'s work against the store, after its progress has landed.
-fn settle(workers: &Workers, store: &Store, beat: &mut Beat<'_>, clock: Clock) -> Result<Vec<Hold>, StoreError> {
+/// What a beat is answered with: the sources its worker holds, each with where it resumes, and the tables it holds.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Answered {
+    pub(crate) holds: Vec<Hold>,
+    pub(crate) tables: Vec<TableKey>,
+}
+
+impl Answered {
+    fn of(held: Vec<(HoldKey, Option<String>)>) -> Answered {
+        let mut answered = Answered::default();
+        for (key, cursor) in held {
+            match key.kind {
+                HoldKind::Source => answered.holds.push(Hold {
+                    key: SourceKey {
+                        source: key.name,
+                        place: key.place,
+                    },
+                    cursor,
+                }),
+                HoldKind::Table => answered.tables.push(TableKey {
+                    destination: key.name,
+                    place: key.place,
+                }),
+            }
+        }
+        answered
+    }
+}
+
+/// [`Holds::beat`]'s work against the store, after its progress has landed: every hold the beat's worker keeps or
+/// takes, each with the cursor a source resumes from.
+fn settle(
+    workers: &Workers,
+    store: &Store,
+    beat: &mut Beat<'_>,
+    clock: Clock,
+) -> Result<Vec<(HoldKey, Option<String>)>, StoreError> {
     let (worker, group) = (beat.worker, beat.group);
     if beat.stopping {
         return Ok(Vec::new());
     }
 
-    let mut held: Vec<Hold> = Vec::new();
+    let mut held = Vec::new();
     let mut free = Vec::new();
-    let runs: BTreeSet<&SourceKey> = beat.runs.iter().collect();
-    for key in runs {
-        match store.source_hold(group, key)? {
-            Some(hold) if hold.holder == worker => held.push(Hold {
-                key: key.clone(),
-                cursor: hold.cursor,
-            }),
-            Some(hold) if workers.reading(&hold.holder, group, key, clock) => {}
-            hold => free.push((
-                key,
-                hold.as_ref().map(|h| h.holder.clone()),
-                hold.and_then(|h| h.cursor),
-            )),
+    let listed: BTreeSet<HoldKey> = (beat.runs.iter().map(HoldKey::from))
+        .chain(beat.tables.iter().map(HoldKey::from))
+        .collect();
+    for key in listed {
+        match store.hold(group, &key)? {
+            Some(hold) if hold.holder == worker => held.push((key, hold.cursor)),
+            Some(hold) if workers.reading(&hold.holder, group, &key, clock) => {}
+            hold => {
+                let from = hold.as_ref().map(|h| h.holder.clone());
+                free.push((key, from, hold.and_then(|h| h.cursor)));
+            }
         }
     }
-    // After every source this worker keeps, so the count it is compared by is what it already reads.
+    // After every hold this worker keeps, so the count it is compared by is what it already holds.
     for (key, from, cursor) in free {
         let fewer = workers.heard.iter().any(|(other, w)| {
-            other != worker && workers.reading(other, group, key, clock) && w.answered.len() < held.len()
+            other != worker && workers.reading(other, group, &key, clock) && w.answered.len() < held.len()
         });
         if !fewer {
-            store.set_source_holder(group, key, worker)?;
+            store.set_holder(group, &key, worker)?;
+            let kind = key.kind.as_str();
             match &from {
                 Some(from) if from != worker => tracing::info!(
                     name: "hold_moved", target: "heartbeats",
-                    source = %key.source,
+                    kind,
+                    name = %key.name,
                     %group,
                     %from,
                     to = %worker,
-                    "a source moved to another worker, which resumes from the saved progress"
+                    "a hold moved to another worker, which resumes from the saved progress"
                 ),
                 Some(_) => {}
                 None => tracing::info!(
                     name: "hold_granted", target: "heartbeats",
-                    source = %key.source,
+                    kind,
+                    name = %key.name,
                     %group,
                     %worker,
-                    "a worker was given a source to read"
+                    "a worker was given a source to read or a table to maintain"
                 ),
             }
-            held.push(Hold {
-                key: key.clone(),
-                cursor,
-            });
+            held.push((key, cursor));
         }
     }
     Ok(held)
@@ -365,7 +423,7 @@ pub(crate) fn store_without_holds(label: &str) -> super::store::Store {
     let store = super::store::Store::open(&db, &dir.join("sealing.key")).unwrap();
     rusqlite::Connection::open(&db)
         .unwrap()
-        .execute_batch("DROP TABLE source_holds")
+        .execute_batch("DROP TABLE holds")
         .unwrap();
     store
 }
@@ -414,10 +472,11 @@ mod tests {
             worker,
             group,
             runs,
+            tables: Vec::new(),
             progress,
             stopping: false,
         };
-        holds.beat(s, beat, clock).unwrap()
+        holds.beat(s, beat, clock).unwrap().holds
     }
 
     /// Progress is forgotten only for a source no kept bundle reads and no live worker lists, and never while the
@@ -427,7 +486,7 @@ mod tests {
         let (holds, s, t) = (Holds::default(), store("forget-unread"), Instant::now());
         beat(&holds, &s, "w1", "g", vec![key("listed")], Vec::new(), at(t, 0));
         for source in ["read", "unread"] {
-            s.set_source_holder("g", &key(source), "w9").unwrap();
+            s.set_holder("g", &HoldKey::from(&key(source)), "w9").unwrap();
         }
         let read = HashSet::from([("g".to_string(), key("read"))]);
         let young = Clock {
@@ -438,16 +497,16 @@ mod tests {
         assert!(holds.forget_unread(&s, &read, young).unwrap().is_empty());
         let forgotten = holds.forget_unread(&s, &read, at(t, 1)).unwrap();
         assert_eq!(
-            forgotten.iter().map(|h| h.key.source.as_str()).collect::<Vec<_>>(),
+            forgotten.iter().map(|(_, key)| key.name.as_str()).collect::<Vec<_>>(),
             ["unread"]
         );
-        assert_eq!(s.source_hold("g", &key("unread")).unwrap(), None);
-        assert!(s.source_hold("g", &key("read")).unwrap().is_some());
+        assert_eq!(s.hold("g", &HoldKey::from(&key("unread"))).unwrap(), None);
+        assert!(s.hold("g", &HoldKey::from(&key("read"))).unwrap().is_some());
 
         // Once w1 has been silent past the hold time, what only it listed is forgotten too.
         let late = holds.forget_unread(&s, &read, at(t, 60)).unwrap();
         assert_eq!(
-            late.iter().map(|h| h.key.source.as_str()).collect::<Vec<_>>(),
+            late.iter().map(|(_, key)| key.name.as_str()).collect::<Vec<_>>(),
             ["listed"]
         );
     }
@@ -463,7 +522,7 @@ mod tests {
     fn progress_lands_beside_other_beats_and_never_during_a_forget() {
         let (s, holds, t) = (store("landing"), Holds::default(), Instant::now());
         beat(&holds, &s, "w1", "g", vec![key("a")], Vec::new(), at(t, 0));
-        let kept = || s.source_hold("g", &key("a")).unwrap().unwrap().cursor;
+        let kept = || s.hold("g", &HoldKey::from(&key("a"))).unwrap().unwrap().cursor;
         let lands = |c: &str| {
             let deadline = Instant::now() + LANDS_WITHIN;
             while kept().as_deref() != Some(c) {
@@ -513,7 +572,7 @@ mod tests {
         let (s, holds, t) = (store("lone"), Holds::default(), Instant::now());
         let answer = beat(&holds, &s, "w1", "g", vec![key("a"), key("b")], Vec::new(), at(t, 0));
         assert_eq!(held(&answer), ["a", "b"]);
-        assert_eq!(s.source_hold("g", &key("a")).unwrap().unwrap().holder, "w1");
+        assert_eq!(s.hold("g", &HoldKey::from(&key("a"))).unwrap().unwrap().holder, "w1");
         // Sticky: the next beat answers the same.
         let again = beat(&holds, &s, "w1", "g", vec![key("a"), key("b")], Vec::new(), at(t, 5));
         assert_eq!(held(&again), ["a", "b"]);
@@ -654,7 +713,11 @@ mod tests {
         let answer = beat(&holds, &s, "w1", "g", Vec::new(), reported("a", cursor("5")), at(t, 5));
         assert!(answer.is_empty(), "only what it lists is answered");
         assert_eq!(
-            s.source_hold("g", &key("a")).unwrap().unwrap().cursor.as_deref(),
+            s.hold("g", &HoldKey::from(&key("a")))
+                .unwrap()
+                .unwrap()
+                .cursor
+                .as_deref(),
             Some("5")
         );
         let back = beat(&holds, &s, "w1", "g", vec![key("a")], Vec::new(), at(t, 10));
@@ -671,17 +734,46 @@ mod tests {
             worker: "w1",
             group: "g",
             runs: vec![key("a"), key("c")],
+            tables: Vec::new(),
             progress: reported("a", cursor("9")),
             stopping: true,
         };
         assert!(
-            holds.beat(&s, last, at(t, 2)).unwrap().is_empty(),
+            holds.beat(&s, last, at(t, 2)).unwrap() == Answered::default(),
             "a stopping worker is given nothing"
         );
-        assert_eq!(s.source_hold("g", &key("c")).unwrap(), None);
+        assert_eq!(s.hold("g", &HoldKey::from(&key("c"))).unwrap(), None);
         let taken = beat(&holds, &s, "w2", "g", vec![key("a"), key("b")], Vec::new(), at(t, 3));
         assert_eq!(held(&taken), ["b", "a"]);
         assert_eq!(taken[1].cursor.as_deref(), Some("9"));
+    }
+
+    /// A table's hold goes to one worker of the group, apart from a source's of the same name and place, and is
+    /// answered as a table.
+    #[test]
+    fn a_table_is_held_by_one_worker_apart_from_a_source_of_its_name() {
+        let (s, holds, t) = (store("tables"), Holds::default(), Instant::now());
+        let table = TableKey {
+            destination: "a".to_string(),
+            place: "bucket/a".to_string(),
+        };
+        let beat = |worker, secs| {
+            let beat = Beat {
+                worker,
+                group: "g",
+                runs: vec![key("a")],
+                tables: vec![table.clone()],
+                progress: Vec::new(),
+                stopping: false,
+            };
+            holds.beat(&s, beat, at(t, secs)).unwrap()
+        };
+        let first = beat("w1", 0);
+        assert_eq!(held(&first.holds), ["a"]);
+        assert_eq!(first.tables, std::slice::from_ref(&table));
+        assert_eq!(beat("w2", 1), Answered::default());
+        assert_eq!(s.hold("g", &HoldKey::from(&table)).unwrap().unwrap().holder, "w1");
+        assert_eq!(s.hold("g", &HoldKey::from(&key("a"))).unwrap().unwrap().holder, "w1");
     }
 
     /// A beat the store cannot settle is an error, so the heartbeat fails and the worker sends its progress again.
@@ -692,6 +784,7 @@ mod tests {
             worker: "w1",
             group: "g",
             runs: vec![key("a")],
+            tables: Vec::new(),
             progress: reported("a", cursor("1")),
             stopping: false,
         };
@@ -747,7 +840,7 @@ mod tests {
             removed: Vec::new(),
         };
         beat(&holds, &s, "w2", "g", vec![key("a")], reported("a", late), at(t, 1));
-        assert_eq!(s.source_hold("g", &key("a")).unwrap().unwrap().cursor, None);
+        assert_eq!(s.hold("g", &HoldKey::from(&key("a"))).unwrap().unwrap().cursor, None);
         assert!(s.ledger_page("g", &key("a"), None, 1).unwrap().is_empty());
 
         let answer = beat(
@@ -761,7 +854,11 @@ mod tests {
         );
         assert_eq!(answer[0].cursor.as_deref(), Some("3"));
         assert_eq!(
-            s.source_hold("g", &key("a")).unwrap().unwrap().cursor.as_deref(),
+            s.hold("g", &HoldKey::from(&key("a")))
+                .unwrap()
+                .unwrap()
+                .cursor
+                .as_deref(),
             Some("3")
         );
     }

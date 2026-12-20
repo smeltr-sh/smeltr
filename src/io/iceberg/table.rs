@@ -43,6 +43,7 @@ use super::metadata::{
 use super::schema::{NAME_MAPPING, name_mapping, parquet_annotations, table_schema, with_field_ids};
 use super::transform::{TablePartitioner, literal_of, partition_name, partition_term, result_type};
 use crate::core::column::DataType;
+use crate::heartbeat::TableKey;
 use crate::io::IoError;
 use crate::io::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, MAX_CONFLICT_RETRIES, ParquetFormat,
@@ -54,7 +55,7 @@ use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
     AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, Records, S3Access,
 };
-use crate::io::table::{NOT_CREATED, ROW_GROUP_BYTES, not_evolved, sweep, sweep_due};
+use crate::io::table::{Chore, Listed, NOT_CREATED, ROW_GROUP_BYTES, not_evolved, sweep};
 use crate::io::vended::{self, Credential};
 use crate::memory_bank::MemoryGrant;
 use crate::plan::config::OtherKeys;
@@ -831,8 +832,9 @@ struct IcebergCommitter {
     metrics: Metrics,
     /// Lost commits, by their snapshot ids.
     lost: Lost<i64>,
-    /// Whether a commit is followed by an expiry and, once a day, orphan-file removal (`TableChanges::maintain_table`).
-    maintain_table: bool,
+    /// The table as this worker may maintain it (`TableChanges::maintain_table`): while it holds the table, a commit is
+    /// followed by an expiry and, once a day, orphan-file removal. None where nothing here maintains it.
+    maintained: Option<Listed>,
 }
 
 /// Returns the table's default spec, and each of its fields' value type and transform, for files written with
@@ -920,12 +922,12 @@ impl Committer for IcebergCommitter {
             Ok(committed) => {
                 self.metadata = committed.metadata;
                 self.lost.clear();
-                if self.maintain_table {
+                if self.maintained.as_ref().is_some_and(Listed::held) {
                     if let Err(why) = self.expire() {
                         tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's snapshots could not all be expired: the next commit tries again");
                     }
                     if gc_enabled(&self.metadata)
-                        && sweep_due(&self.location.uri(""))
+                        && self.maintained.as_ref().is_some_and(|t| t.due(Chore::Sweep))
                         && let Err(why) = self.sweep(SystemTime::now() - ORPHAN_AGE)
                     {
                         tracing::warn!(name: "orphan_files_left", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's orphan files could not all be removed: the next commit after a day has passed tries again");
@@ -1096,7 +1098,6 @@ impl IcebergCommitter {
             table: config.table.clone(),
             uuid: metadata.table_uuid.clone(),
             objects,
-            location,
             data,
             meta,
             metadata,
@@ -1105,7 +1106,13 @@ impl IcebergCommitter {
             partition_types,
             metrics,
             lost: Lost::none(),
-            maintain_table,
+            maintained: maintain_table.then(|| {
+                Listed::new(TableKey {
+                    destination: d.name.clone(),
+                    place: location.uri(""),
+                })
+            }),
+            location,
         })
     }
 
@@ -1804,7 +1811,7 @@ mod tests {
     ) -> IcebergCommitter {
         let mut catalog = client(url);
         let (loaded, schema) = open(&mut catalog, "d", config, record).unwrap();
-        IcebergCommitter::new(
+        let committer = IcebergCommitter::new(
             catalog,
             &destination(config),
             config,
@@ -1817,7 +1824,10 @@ mod tests {
                 memory: crate::memory_bank::ample(),
             },
         )
-        .unwrap()
+        .unwrap();
+        // As the leader answers once the worker lists the table.
+        crate::io::table::hold(crate::io::table::listed());
+        committer
     }
 
     fn file(committer: &IcebergCommitter, values: &[(&str, &str)], rows: u64) -> DataFile {
@@ -2453,7 +2463,7 @@ mod tests {
     }
 
     #[test]
-    fn an_expiry_waits_until_a_snapshot_is_an_hour_past_its_age() {
+    fn an_expiry_waits_until_a_snapshot_is_an_hour_past_its_age_and_runs_on_the_holder() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
         let record = st(&[("host", DataType::Str)]);
@@ -2472,9 +2482,15 @@ mod tests {
         assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 3);
 
         backdate(60 * 60 * 1000);
+        // Only the worker the leader gives the table's hold expires it.
+        crate::io::table::hold(Vec::new());
         committer.reload().unwrap();
         committer.commit(&[file(&committer, &[], 6)]).unwrap();
-        assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 2);
+        assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 4);
+        crate::io::table::hold(crate::io::table::listed());
+        committer.reload().unwrap();
+        committer.commit(&[file(&committer, &[], 7)]).unwrap();
+        assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 3);
     }
 
     #[test]
@@ -2618,7 +2634,12 @@ mod tests {
             }
             committer.reload().unwrap();
             committer.commit(&[file(&committer, &[], 3)]).unwrap();
-            assert_eq!(!sweep_due(location), swept, "gc off: {gc_off}, at {location:?}");
+            let maintained = committer.maintained.as_ref();
+            assert_eq!(
+                maintained.is_some_and(|t| !t.due(Chore::Sweep)),
+                swept,
+                "gc off: {gc_off}, at {location:?}"
+            );
         }
     }
 

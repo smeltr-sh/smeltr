@@ -238,6 +238,7 @@ const COVERED: &[&str] = &[
     "checkpoint checked",
     "log cleaned",
     "table maintenance off",
+    "table not held",
 ];
 
 thread_local! {
@@ -1554,6 +1555,8 @@ struct Run {
     default: Option<Defaulting>,
     /// Whether another writer changed that default since the writer last opened.
     default_changed: bool,
+    /// Whether the leader gives this worker the table's hold, so it maintains a table it may maintain.
+    held: bool,
 }
 
 /// Runs seed `seed`. Err names the property it breaks.
@@ -1600,6 +1603,8 @@ fn run(seed: u64) -> Result<(), String> {
         other_identity: BTreeMap::new(),
         default: None,
         default_changed: false,
+        // Drawn apart too, on a draw of its own.
+        held: !Rng::seeded(seed.rotate_left(29)).chance(5),
     };
     let must_refuse = run.existing()?;
     run.harvest()?;
@@ -1882,6 +1887,12 @@ impl Run {
                 .open_changing(&self.record, &by, &self.other_keys, self.changes)
                 .map_err(|e| e.to_string()),
         };
+        // As the leader answers once the worker lists the table.
+        crate::io::table::hold(if self.held {
+            crate::io::table::listed()
+        } else {
+            Vec::new()
+        });
         self.harvest()?;
         match opened {
             // A table it may not change keeps its log, and one it may not create is refused for that.
@@ -2847,9 +2858,10 @@ impl Run {
             held += matches!(Name::of(&e.name), Name::Commit(_)) as i64;
             true
         })?;
-        match (held <= latest, self.changes.maintain_table) {
-            (true, false) => return Err("the log was cleaned, and the destination may not maintain the table".into()),
+        match (held <= latest, self.changes.maintain_table && self.held) {
+            (true, false) => return Err("the log was cleaned, and this worker may not maintain the table".into()),
             (true, true) => reach("log cleaned"),
+            (false, false) if !self.held => reach("table not held"),
             (false, false) => reach("table maintenance off"),
             (false, true) => {}
         }

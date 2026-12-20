@@ -145,6 +145,7 @@ const COVERED: &[&str] = &[
     "table gc off",
     "snapshots expired",
     "table maintenance off",
+    "table not held",
     "table bloom filter ndv",
     "table bloom filter max bytes",
     "table metrics none",
@@ -1870,6 +1871,16 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         "location {}",
         &location[..location.find(':').unwrap_or_default()]
     ));
+    // By the seed: whether the leader gives this worker the table's hold, so it maintains a table it may maintain.
+    let held = seed % 8 != 5;
+    let key = TableKey {
+        destination: "d".into(),
+        place: Location::parse(location)?.uri(""),
+    };
+    crate::io::table::hold(if held { vec![key] } else { Vec::new() });
+    if !held {
+        reached.push("table not held".into());
+    }
     let mut table = Fake::default();
     table.location = location.to_string();
     let fake = Arc::new(Mutex::new(table));
@@ -2599,14 +2610,16 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         .map(|(leaf, kind)| (leaf.clone(), narrow.get(leaf).copied().unwrap_or(kind)))
         .collect();
     check_table(&fake, &store, &runtime, &read, &lacked, &taken, reached)?;
-    if !config.changes.maintain_table {
+    if !config.changes.maintain_table || !held {
         let fake = fake.lock();
         let table = fake.table.as_ref().ok_or("no table was made")?;
         // Each snapshot added took the next sequence number.
         if table.snapshots.len() != usize::try_from(table.last_sequence_number).map_err(|e| e.to_string())? {
-            return Err("snapshots were expired, and the destination may not maintain the table".into());
+            return Err("snapshots were expired, and this worker may not maintain the table".into());
         }
-        reached.push("table maintenance off".into());
+        if !config.changes.maintain_table {
+            reached.push("table maintenance off".into());
+        }
     }
     let last = fake.lock().table.as_ref().map(|t| t.last_column_id);
     if mapped_at.is_some_and(|at| last > Some(at)) {

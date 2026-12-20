@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::core::column::DataType;
 use crate::format::bytes_text::BytesForm;
+use crate::heartbeat::TableKey;
 use crate::io::objects::Objects;
 use crate::io::parquet::OTHER_KEYS;
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, valid_date_days};
@@ -105,22 +106,94 @@ pub enum Literal {
     Binary(Vec<u8>),
 }
 
-/// How often a worker removes a table's orphan files, after a commit.
-const SWEEP_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// What a table's holder does now and then after a commit, each at most once a period.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Chore {
+    /// Removing the table's orphan files.
+    Sweep,
+}
 
-/// When this process last removed each table's orphan files, keyed by the table's location. It outlives a committer,
-/// which closes when its table goes idle. If a thread panics holding the lock, the times it holds are still used.
-static SWEPT: crate::sync::Mutex<BTreeMap<String, Instant>> = crate::sync::Mutex::new(BTreeMap::new());
-
-/// Returns whether orphan-file removal is due for the table at `location`, at most once each [`SWEEP_EVERY`]. A `true`
-/// answer counts the removal as done now.
-pub(crate) fn sweep_due(location: &str) -> bool {
-    let mut swept = SWEPT.lock();
-    let due = swept.get(location).is_none_or(|at| at.elapsed() >= SWEEP_EVERY);
-    if due {
-        swept.insert(location.to_string(), Instant::now());
+impl Chore {
+    /// How long after doing it this process does it again.
+    fn every(self) -> Duration {
+        match self {
+            Chore::Sweep => Duration::from_secs(24 * 60 * 60),
+        }
     }
-    due
+}
+
+/// What this process knows of one table it may maintain.
+#[derive(Default)]
+struct Upkeep {
+    /// How many committers here have it open.
+    open: usize,
+    /// Whether the leader holds its maintenance for this worker.
+    held: bool,
+    /// When this process last did each chore.
+    done: BTreeMap<Chore, Instant>,
+}
+
+/// Every table this process may maintain. It outlives a committer, which closes when its table goes idle. If a thread
+/// panics holding the lock, what it holds is still used.
+static TABLES: crate::sync::Mutex<BTreeMap<TableKey, Upkeep>> = crate::sync::Mutex::new(BTreeMap::new());
+
+/// A table a committer here writes and maintains, listed to the leader for as long as it lives, so this worker may be
+/// given its hold.
+pub(crate) struct Listed(TableKey);
+
+impl Listed {
+    pub(crate) fn new(key: TableKey) -> Listed {
+        TABLES.lock().entry(key.clone()).or_default().open += 1;
+        Listed(key)
+    }
+
+    /// Whether this worker holds the table's maintenance.
+    pub(crate) fn held(&self) -> bool {
+        TABLES.lock().get(&self.0).is_some_and(|t| t.held)
+    }
+
+    /// Whether `chore` is due: this worker holds the table and has not done it within its period. A `true` answer
+    /// counts it as done now.
+    pub(crate) fn due(&self, chore: Chore) -> bool {
+        let mut tables = TABLES.lock();
+        let Some(table) = tables.get_mut(&self.0).filter(|t| t.held) else {
+            return false;
+        };
+        let due = table.done.get(&chore).is_none_or(|at| at.elapsed() >= chore.every());
+        if due {
+            table.done.insert(chore, Instant::now());
+        }
+        due
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        if let Some(table) = TABLES.lock().get_mut(&self.0) {
+            table.open -= 1;
+        }
+    }
+}
+
+/// Every table a committer here has open and maintains.
+pub(crate) fn listed() -> Vec<TableKey> {
+    TABLES
+        .lock()
+        .iter()
+        .filter(|(_, t)| t.open > 0)
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+/// Takes the tables the leader holds for this worker, whole: each one this leaves out it no longer holds.
+pub(crate) fn hold(tables: Vec<TableKey>) {
+    let mut known = TABLES.lock();
+    for table in known.values_mut() {
+        table.held = false;
+    }
+    for key in tables {
+        known.entry(key).or_default().held = true;
+    }
 }
 
 /// Deletes every object under `places` for which `keep` is false and that was last written before `before`, and
@@ -596,16 +669,51 @@ mod tests {
         assert_eq!(left, [true, false, false, false, true]);
     }
 
+    fn table(place: &str) -> TableKey {
+        TableKey {
+            destination: "lake".into(),
+            place: place.into(),
+        }
+    }
+
     #[test]
-    fn a_sweep_is_due_once_each_day_for_each_table() {
-        assert!(sweep_due("s3://b/due-once"));
-        assert!(!sweep_due("s3://b/due-once"));
-        assert!(sweep_due("s3://b/due-once-other"));
-        SWEPT.lock().insert(
-            "s3://b/due-once".into(),
-            Instant::now().checked_sub(SWEEP_EVERY).unwrap(),
-        );
-        assert!(sweep_due("s3://b/due-once"));
+    fn a_chore_is_due_once_each_period_and_only_on_the_holder() {
+        let due = Listed::new(table("s3://b/due-once"));
+        let other = Listed::new(table("s3://b/due-once-other"));
+        assert!(!due.due(Chore::Sweep));
+        hold(vec![table("s3://b/due-once"), table("s3://b/due-once-other")]);
+        assert!(due.held());
+        assert!(due.due(Chore::Sweep));
+        assert!(!due.due(Chore::Sweep));
+        assert!(other.due(Chore::Sweep));
+        let ago = Instant::now().checked_sub(Chore::Sweep.every()).unwrap();
+        let mut tables = TABLES.lock();
+        tables
+            .get_mut(&table("s3://b/due-once"))
+            .unwrap()
+            .done
+            .insert(Chore::Sweep, ago);
+        drop(tables);
+        hold(vec![table("s3://b/due-once-other")]);
+        assert!(!due.held());
+        assert!(!due.due(Chore::Sweep));
+        hold(vec![table("s3://b/due-once")]);
+        assert!(due.due(Chore::Sweep));
+    }
+
+    #[test]
+    fn a_table_is_listed_while_a_committer_has_it_open() {
+        let place = "s3://b/listed";
+        let first = Listed::new(table(place));
+        let second = Listed::new(table(place));
+        assert!(listed().contains(&table(place)));
+        drop(first);
+        assert!(listed().contains(&table(place)));
+        drop(second);
+        assert!(!listed().contains(&table(place)));
+        // A table held before a committer opens it is held once one does.
+        hold(vec![table(place)]);
+        assert!(Listed::new(table(place)).held());
     }
 
     /// A partition on the name of the other keys' column is read from the chunk's `OTHER_KEYS` at that open struct, and

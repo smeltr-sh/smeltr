@@ -33,6 +33,7 @@ use super::log::{Action, DomainMetadata, Format, Log, Metadata, Protocol, Snapsh
 use super::schema::{self, Defaulted, Mapping, StructField, StructType, Type, Variants};
 use super::unity::UnityCatalog;
 use crate::core::column::DataType;
+use crate::heartbeat::TableKey;
 use crate::io::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, Lost, MAX_CONFLICT_RETRIES,
     ParquetFormat, Partition, Partitioner, Refused, Reopen, Tables, Target, Writes,
@@ -41,8 +42,8 @@ use crate::io::objects::Location;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DeltaDestinationConfig, DestinationConfig, Records, TableChanges, UnityCatalogTable};
 use crate::io::table::{
-    Kind, Literal, NOT_CREATED, ROW_GROUP_BYTES, column_at, column_stats, in_chunk, iso_date, not_evolved, read,
-    sweep_due, url_encode,
+    Chore, Kind, Listed, Literal, NOT_CREATED, ROW_GROUP_BYTES, column_at, column_stats, in_chunk, iso_date,
+    not_evolved, read, url_encode,
 };
 use crate::io::vended::vended;
 use crate::io::{IoError, OwnedRecord, objects, parquet};
@@ -328,6 +329,10 @@ struct DeltaCommitter {
     /// Why the files this destination writes do not fit the table as last read: every commit is refused as `Unfit`
     /// until the table is reopened.
     unfit: Option<String>,
+    /// The table as this worker may maintain it (`TableChanges::maintain_table`): while it holds the table, a
+    /// checkpoint is followed by a log cleanup and, once a day, orphan-file removal. None where nothing here maintains
+    /// it.
+    maintained: Option<Listed>,
 }
 
 impl Committer for DeltaCommitter {
@@ -550,6 +555,12 @@ impl DeltaCommitter {
         let defaulted = schema::defaulted(&arrow, &schema);
         let written = files(&arrow, &schema, &defaulted);
         let sequences = Arc::new(Sequences::new(generated, log.clone()));
+        let maintained = changes.maintain_table.then(|| {
+            Listed::new(TableKey {
+                destination: log.subject().to_string(),
+                place: root.uri(""),
+            })
+        });
         Ok(DeltaCommitter {
             log,
             root,
@@ -569,6 +580,7 @@ impl DeltaCommitter {
             txn_version: 0,
             lost: Lost::none(),
             unfit: None,
+            maintained,
         })
     }
 
@@ -669,10 +681,10 @@ impl DeltaCommitter {
         if !self.snapshot.rebase(&self.log)? || !checkpoint::due(&self.snapshot) {
             return Ok(());
         }
-        let written = checkpoint::write(&self.log, &self.snapshot, self.changes.maintain_table)?;
+        let held = self.maintained.as_ref().is_some_and(Listed::held);
+        let written = checkpoint::write(&self.log, &self.snapshot, held)?;
         // The checkpoint holds every file the table keeps, so orphan-file removal reads it, once a day.
-        if self.changes.maintain_table
-            && sweep_due(&self.root.uri(""))
+        if self.maintained.as_ref().is_some_and(|t| t.due(Chore::Sweep))
             && let Err(why) = checkpoint::sweep(&self.log, &self.root, &written, &self.snapshot.metadata)
         {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = self.log.subject(), error = %why, "the table's orphan files could not all be removed: the next checkpoint after a day has passed tries again");
@@ -3052,9 +3064,9 @@ mod tests {
     }
 
     #[test]
-    fn a_maintained_checkpoint_removes_orphan_files_once_a_day_and_an_unmaintained_one_none() {
+    fn a_held_checkpoint_removes_orphan_files_once_a_day_and_any_other_none() {
         let record = st(&[("a", DataType::Str)]);
-        let orphans = |maintain_table: bool| {
+        let orphans = |maintain_table: bool, held: bool| {
             let table = Table::new();
             let mut meta = table.open(&record, &[]).unwrap().snapshot.metadata.clone();
             meta.configuration.insert("delta.checkpointInterval".into(), "2".into());
@@ -3068,6 +3080,8 @@ mod tests {
             let mut committer = table
                 .open_changing(&record, &[], &OtherKeys::default(), changes)
                 .unwrap();
+            // As the leader would, once the worker lists the table.
+            crate::io::table::hold(if held { crate::io::table::listed() } else { Vec::new() });
             let put = |key: &str| {
                 let path = Path::from(key);
                 table
@@ -3089,10 +3103,11 @@ mod tests {
             (left("tbl/first.parquet"), left("tbl/second.parquet"))
         };
 
-        // The unmaintained table goes first: the maintained one's sweep marks the location swept for the day.
-        assert_eq!(orphans(false), (true, true));
+        // The held table goes last: its sweep marks the location swept for the day.
+        assert_eq!(orphans(false, true), (true, true));
+        assert_eq!(orphans(true, false), (true, true));
         assert_eq!(
-            orphans(true),
+            orphans(true, true),
             (false, true),
             "the second checkpoint comes within the day"
         );
