@@ -187,7 +187,6 @@ pub(crate) struct Clocked<S> {
     pub warm: Duration,
     /// Records delivered while it was timed.
     pub records: u64,
-    pub wall: Duration,
     pub swung: Option<Swung>,
     /// Its input ran out before its clock stopped.
     pub ran_out: bool,
@@ -269,7 +268,6 @@ pub(crate) fn clock<S>(
         began,
         warm: at - began,
         records,
-        wall,
         swung: swung(&slices),
         ran_out,
         reached: reached.max(records as f64 / gauge.kept / wall.as_secs_f64()),
