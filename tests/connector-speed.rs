@@ -2841,7 +2841,7 @@ mod gcs {
             ok(
                 "POST",
                 &format!("{at}/upload/storage/v1/b/{bucket}/o?uploadType=media&name={key}"),
-                &[("content-type", "application/x-ndjson")],
+                &[("content-type", "application/zstd")],
                 body,
             );
         })
