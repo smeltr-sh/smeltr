@@ -19,42 +19,6 @@
     ].filter((name) => name !== '');
   }
 
-  /** Why the leader would refuse `text` as an issuer, or `''` when it would
-   * take it. The leader's own rule (`oidc::check_issuer`): an https URL with a
-   * host and nothing but a path, or plain http to this machine, which no
-   * network carries. */
-  export function issuerProblem(text: string): string {
-    const issuer = text.trim();
-    if (issuer === '') return '';
-    if (!/^[\x21-\x7e]+$/.test(issuer) || issuer.includes('\\')) {
-      return 'An issuer URL has no spaces or backslashes.';
-    }
-    let url: URL;
-    try {
-      url = new URL(issuer);
-    } catch {
-      return 'Not a URL.';
-    }
-    const authority = issuer.split('://')[1]?.split(/[/?#]/)[0] ?? '';
-    if (authority === '' || url.hostname === '') return "Name the provider's host.";
-    if (url.username !== '' || url.password !== '') return 'An issuer URL names no user.';
-    if (issuer.includes('?') || issuer.includes('#'))
-      return 'An issuer URL has no query or fragment.';
-    const loopback =
-      url.hostname.toLowerCase() === 'localhost' ||
-      /^127\.\d+\.\d+\.\d+$/.test(url.hostname) ||
-      url.hostname === '[::1]';
-    if (url.protocol === 'https:' || (url.protocol === 'http:' && loopback)) return '';
-    return 'Use an https:// URL.';
-  }
-
-  /** Whether `text` is still being typed toward a scheme, when saying it is
-   * wrong would only interrupt. */
-  export function partialScheme(text: string): boolean {
-    const typed = text.trim().toLowerCase();
-    return 'https://'.startsWith(typed) || 'http://'.startsWith(typed);
-  }
-
   /** Whether the stored client secret survives a save: the leader forgets it
    * when the issuer or client id it was issued for changes. */
   export function keepsStoredSecret(
@@ -79,6 +43,7 @@
   import Help from './Help.svelte';
   import Panel from './Panel.svelte';
   import Field from './Field.svelte';
+  import UrlField from './UrlField.svelte';
   import LeaderSecretField from './LeaderSecretField.svelte';
   import Toggle from './Toggle.svelte';
   import Advanced from './Advanced.svelte';
@@ -109,7 +74,7 @@
     void form.load(async () => (await getOidcSettings()).settings);
   });
 
-  const issuerError = $derived(issuerProblem(issuer));
+  let issuerError = $state('');
   const secretKept = $derived(settings !== null && keepsStoredSecret(settings, issuer, clientId));
   const missing = $derived(
     enabled
@@ -183,15 +148,23 @@
             <CopyButton text={settings.redirectUri} />
           </div>
         </Field>
-        <Field required label="Issuer URL" error={(!partialScheme(issuer) && issuerError) || null}>
+        <UrlField
+          required
+          label="Issuer URL"
+          bind:value={issuer}
+          rule="issuer"
+          bind:problem={issuerError}
+          sends
+          mono
+          placeholder="https://example.okta.com"
+        >
           {#snippet help()}
             The provider's issuer URL. The leader reads <code
               >/.well-known/openid-configuration</code
             >
             under it.
           {/snippet}
-          <input bind:value={issuer} placeholder="https://example.okta.com" class="mono" />
-        </Field>
+        </UrlField>
         <Field required label="Client ID">
           <input bind:value={clientId} class="mono" />
         </Field>

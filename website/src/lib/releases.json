@@ -116,6 +116,10 @@
           {
             "text": "On Status → Metrics, a counter's Average now covers only the part of the window its series has points in. Before, it covered the whole window, so a worker that started or stopped partway through read low.",
             "prs": [1589]
+          },
+          {
+            "text": "URL fields now say what's wrong with a URL as soon as you leave the field, and Save waits until it's fixed. Before, most were checked only on Save. They now say a URL needs `http://` or `https://` when it has neither, such as `localhost:8000`. Before, the message said it named no host.",
+            "prs": [1605, 1610]
           }
         ]
       }
