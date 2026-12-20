@@ -174,9 +174,10 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot, clean_log: bool) -> Result<C
     Ok(checkpoint)
 }
 
-/// Deletes the files under the table at `root` that `checkpoint` names in no add or remove, and that were last written
-/// longer ago than the table's `delta.deletedFileRetentionDuration`, as Delta's VACUUM does. Returns how many it
-/// deleted. The log, and every other name that starts with `_` or `.`, which Delta keeps for itself, stay.
+/// Deletes the files under the table at `root` that no add or remove in `checkpoint` names, and that were last written
+/// longer ago than the table's `delta.deletedFileRetentionDuration`, 7 days when it sets none. Returns how many it
+/// deleted. A file with any name under the root that starts with `_` or `.` stays: Delta keeps its log and its change
+/// data under such names (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#change-data-files).
 pub(crate) fn sweep(log: &Log, root: &Location, checkpoint: &Checkpoint, metadata: &Metadata) -> Result<usize, String> {
     let retention = retention_ms(metadata, "delta.deletedFileRetentionDuration")?.unwrap_or(7 * DAY_MS);
     let (mut reachable, mut held) = (HashSet::new(), log.grant());

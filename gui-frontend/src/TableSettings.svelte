@@ -67,8 +67,9 @@
 <Field optional field="maintainTable" label="maintain table">
   {#snippet help()}
     For an Iceberg table, removes orphan files once a day and expires old snapshots after each
-    commit, as the table's retention settings say. For a Delta table, deletes old log entries when
-    it writes a checkpoint. Turn it off when another tool maintains the table.
+    commit, as the table's retention settings say. For a Delta table, removes orphan files once a
+    day and deletes old log entries when it writes a checkpoint. Turn it off when another tool
+    maintains the table.
   {/snippet}
   <Toggle
     bind:checked={
