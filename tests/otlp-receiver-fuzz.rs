@@ -2762,8 +2762,8 @@ struct Answer {
     body: Vec<u8>,
     trailers: Option<reqwest::header::HeaderMap>,
     error: String,
-    /// The exchange gave up waiting for an answer.
-    timed_out: bool,
+    /// The connection closed before any answer began, and no wait for one timed out.
+    refused: bool,
 }
 
 async fn exchange(settings: &Settings, pki: &Pki, sent: &Sent) -> Answer {
@@ -2794,17 +2794,17 @@ async fn exchange(settings: &Settings, pki: &Pki, sent: &Sent) -> Answer {
     for (name, value) in &sent.headers {
         request = request.header(*name, value);
     }
-    let failed = |error: String, e: reqwest::Error| Answer {
+    let failed = |error: String, refused: bool, e: reqwest::Error| Answer {
         status: 0,
         headers: Default::default(),
         body: Vec::new(),
         trailers: None,
         error: format!("{error}{e:?}"),
-        timed_out: e.is_timeout(),
+        refused,
     };
     let answer = match request.send().await {
         Ok(answer) => http::Response::<reqwest::Body>::from(answer),
-        Err(e) => return failed(String::new(), e),
+        Err(e) => return failed(String::new(), !e.is_timeout(), e),
     };
     let (parts, mut body) = answer.into_parts();
     let (mut data, mut trailers) = (Vec::new(), None);
@@ -2814,7 +2814,7 @@ async fn exchange(settings: &Settings, pki: &Pki, sent: &Sent) -> Answer {
                 Ok(bytes) => data.extend_from_slice(&bytes),
                 Err(frame) => trailers = frame.into_trailers().ok(),
             },
-            Err(e) => return failed("the answer broke off: ".into(), e),
+            Err(e) => return failed("the answer broke off: ".into(), false, e),
         }
     }
     Answer {
@@ -2823,7 +2823,7 @@ async fn exchange(settings: &Settings, pki: &Pki, sent: &Sent) -> Answer {
         body: data,
         trailers,
         error: String::new(),
-        timed_out: false,
+        refused: false,
     }
 }
 
@@ -3122,7 +3122,7 @@ fn every_setting_answers_random_otlp_exports_as_otlp_does() {
                     .collect::<Vec<_>>(),
             );
             // A refusal at the connection cap, as `receiver::refused_at_cap` reads one.
-            if limits.per_sender.or(limits.max).is_some_and(|cap| i >= cap) && answer.status == 0 && !answer.timed_out {
+            if limits.per_sender.or(limits.max).is_some_and(|cap| i >= cap) && answer.refused {
                 continue;
             }
             check_answer(sent, answer).map_err(|why| format!("{what}: expected {:?}, {why}", sent.expected))?;
