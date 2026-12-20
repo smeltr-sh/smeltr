@@ -30,7 +30,7 @@ pub(crate) fn check_url(url: &str, query_allowed: bool) -> Result<&'static str, 
     }
     if !["http://", "https://"]
         .iter()
-        .any(|s| url.to_ascii_lowercase().starts_with(s))
+        .any(|s| url.get(..s.len()).is_some_and(|p| p.eq_ignore_ascii_case(s)))
     {
         return Err(format!("{url:?} needs to start with http:// or https://"));
     }

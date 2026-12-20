@@ -741,6 +741,22 @@ test('a field a person tabs to stops above the Save bar riding on the agent pane
   expect(field.y + field.height).toBeLessThan(bar.y + 1);
 });
 
+test("Single sign-on's Issuer URL says what is wrong once it is left", async ({
+  admin,
+  leader,
+}) => {
+  await goto(admin, leader, '#/admin/accounts/oidc');
+  const issuer = admin.getByRole('textbox', { name: /^Issuer URL\b/ });
+  const noScheme = admin.getByText('"idp.example.com" needs to start with http:// or https://');
+  await issuer.fill('idp.example.com');
+  // Still being written in, the field says nothing.
+  await expect(noScheme).toBeHidden();
+  await issuer.blur();
+  await expect(noScheme).toBeVisible();
+  await issuer.fill('https://idp.example.com');
+  await expect(noScheme).toBeHidden();
+});
+
 test('AI agents turned on under System offer the agent screens', async ({ admin }) => {
   // S12
   const model = await FakeModel.start();
