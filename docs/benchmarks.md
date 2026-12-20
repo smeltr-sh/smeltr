@@ -41,7 +41,7 @@ flowchart LR
   output does, changes in steps, so no window compares it. Its row warms without the steady check, and is timed from one
   file to the first file 30 or more seconds later, so the clock spans whole intervals.
 - **Finite inputs.** A seeded input holds a quarter more than what the same subject last delivered, at any thread count,
-  over that timing's warm-up, one more 5-second window and the clock, scaled to this row's threads; the first such row
+  over that round's warm-up, one more 5-second window and the clock, scaled to this row's threads; the first such row
   holds 100,000 records. A row whose input runs out before its clock stops runs again once. The rerun is sized the same
   way, from the longest warm-up and the speed the row reached: its fastest window's, or the whole row's if that is
   faster. A row that runs out again is invalid. A row whose last round ran out starts its next round sized that way.
