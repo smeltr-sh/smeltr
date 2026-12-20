@@ -76,11 +76,16 @@ rather than measuring a perfect network.
 
 ## Reading a row
 
-- **rows/s and MB/s** are what the row moved between the end of its warm-up and its last record. MB counts the
-  records' bytes as the harness sent or received them.
+- **records/s** is the records read each second between the end of a round's warm-up and its last record, as the
+  median of the rounds. **Spread** is the fastest round minus the slowest, divided by the median.
+- **MB/s in** is the bytes the harness put in for the records read: the lines it seeded, or the request bodies it sent.
+  **MB/s out** is the bytes the harness received at its sink. A destination row's output goes to the service, which
+  the harness does not count, so that cell is empty.
 - **records/thread-s** is the records moved for each second of each hardware thread the worker runs on; time the
   worker spends waiting lowers it. **vs fewest threads** is that as a share of the mean, over every round, at the
   same connector's fewest threads on the same link.
+- **Cores used** is the CPU seconds the worker used for each second of the row, and **Peak memory** the most memory
+  it held. **Harness busy** is the share of the cores the harness and the services share that were busy.
 - **Service cores** is the CPU seconds the service's containers used for each second of the row, so 2.0 means two
   cores busy. It counts every process they ran, including those that ended during the row.
 - **Bound by** names the resource that saturated, at nine tenths busy. `smeltr` in a label is the worker.

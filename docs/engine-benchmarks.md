@@ -186,9 +186,12 @@ The engines are built differently, and some of the difference cannot be set away
 
 - **records/s** is input records a second, the median of the rounds. **Spread** is the fastest round minus the
   slowest, divided by the median.
-- **Input MB/s** is records/s times the mean size in bytes of the input's records before parsing, in MB of 10^6
-  bytes.
-- **records/s per thread used** divides by the hardware threads the container used, as its cgroup counts them.
+- **MB/s in** is the bytes the harness put in for the records read, in MB of 10^6 bytes: the lines it seeded, or the
+  request bodies it sent. **MB/s out** is the bytes the harness received, at its sink or its object store. A row to
+  Kafka delivers to the broker, which the harness does not count, so that cell is empty.
+- **records/thread-s** divides records/s by the hardware threads the engine was given. **vs fewest threads** is that
+  as a share of the same row's at its fewest threads.
+- **Cores used** is the CPU the container used, in cores, as its cgroup counts it.
 - **Peak memory** is the most the container held, page cache included, as its cgroup counts it.
 - **Service cores** is what the service at the other end used: the Kafka broker, or the object store. Near the number
   of cores the harness has, the service set the run's speed.
@@ -197,6 +200,8 @@ The engines are built differently, and some of the difference cannot be set away
   HTTP or to an object store; there every engine gzips at its own default level.
 - **Of harness ceiling** is the row's records/s as a share of the harness's ceiling for its input. Over 70%, the row
   reads harness-bound.
+- **Bound by** names the resource that saturated, at nine tenths busy, as
+  [connector-benchmarks.md](connector-benchmarks.md) describes it, with the engine's name in place of `smeltr`.
 
 ## Results
 
