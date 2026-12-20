@@ -10,8 +10,9 @@
 //! A holder is live while it has beaten, and listed the source or table, within the hold time, so a redeploy that
 //! briefly runs nothing keeps its holds. Past that the hold is free, and the next worker to beat that lists it takes it,
 //! a source from the last progress stored. A holder that was only slow reads on until its next answer leaves the
-//! source out, which is duplicates, never lost rows. A table both maintain meanwhile is maintained twice: each
-//! expiry commits only on the table as it read it, and each sweep deletes only files the table no longer uses. A beat that says the worker is stopping has its progress kept, then frees
+//! source out, which is duplicates, never lost rows. A table the slow holder and its successor both maintain meanwhile
+//! is maintained twice: an Iceberg expiry commits only on the table as it read it, a Delta log cleanup deletes only
+//! entries older than the table's log retention, and each sweep deletes only files the table no longer uses. A beat that says the worker is stopping has its progress kept, then frees
 //! every hold it had.
 //!
 //! ```mermaid
