@@ -993,8 +993,9 @@ impl IcebergCommitter {
         // Each file goes as its entry is read, so memory holds one manifest's entries at a time, plus the paths of the
         // manifests already deleted. A manifest that more than one expired snapshot lists is deleted once.
         let mut deleted = HashSet::new();
-        // Oldest first: a manifest goes at the first expired snapshot that lists it, which must be the one that wrote
-        // it, so the files it removed are read before it goes. The table's list of snapshots has no order.
+        // Oldest first: a manifest is deleted at the first expired snapshot that lists it, which must be the snapshot that
+        // wrote it, so the files that snapshot removed are read before the manifest goes. The spec gives the table's
+        // list of snapshots no order.
         let mut expired = expired.to_vec();
         expired.sort_by_key(|&id| (before.snapshots.iter().find(|s| s.snapshot_id == id)).map(|s| s.sequence_number));
         for &id in &expired {
@@ -2303,8 +2304,8 @@ mod tests {
             .manifest_path
             .clone();
 
-        // Another engine removes the first file, in a snapshot of its own; a second snapshot of its lists that manifest
-        // again, and a third drops it, as rewriting the table's manifests would.
+        // Another engine removes the first file in a snapshot of its own. A second snapshot of that engine lists that
+        // manifest again, and a third drops it, as rewriting the table's manifests would.
         let removed = 77;
         let mut entry = live_files(&committer).remove(0);
         let first_uri = entry.file_path.clone();
@@ -2338,7 +2339,7 @@ mod tests {
         let s3 = committer.metadata.current_snapshot().unwrap().clone();
 
         // The first four are past the five days a table keeps by default; the fifth is kept, as `main`'s second. The
-        // table lists its snapshots newest first, which the spec allows: the expiry must not depend on that order.
+        // table lists its snapshots newest first, and the spec sets no order, so the expiry must not depend on it.
         {
             let mut fake = fake.lock();
             let snapshots = &mut fake.table.as_mut().unwrap().snapshots;
