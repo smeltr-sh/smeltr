@@ -334,7 +334,7 @@ fn check_fails_once_the_worker_exits() {
     worker.check("exited-worker");
 }
 
-/// The files put are the corpus's first records in order, each once, under the names returned.
+/// The files put, once decompressed, are the corpus's first records in order, each once, under the names returned.
 #[test]
 fn put_files_puts_the_corpus_once_in_order() {
     let rows = 3 * FILE_ROWS + 7;
@@ -344,14 +344,22 @@ fn put_files_puts_the_corpus_once_in_order() {
     put.sort();
     assert_eq!(
         names,
-        ["000000.ndjson", "000001.ndjson", "000002.ndjson", "000003.ndjson"]
+        [
+            "000000.ndjson.zst",
+            "000001.ndjson.zst",
+            "000002.ndjson.zst",
+            "000003.ndjson.zst"
+        ]
     );
     assert_eq!(
         put.iter().map(|p| p.0.clone()).collect::<Vec<_>>(),
         names,
         "a file was not put once"
     );
-    let lines: String = put.into_iter().map(|p| String::from_utf8(p.1).unwrap()).collect();
+    let lines: String = put
+        .into_iter()
+        .map(|p| String::from_utf8(zstd::decode_all(&p.1[..]).unwrap()).unwrap())
+        .collect();
     let corpus: String = (0..rows).map(|i| line(i) + "\n").collect();
     assert!(
         lines == corpus,
@@ -2646,16 +2654,18 @@ const FILE_ROWS: u64 = 5_000;
 
 /// Returns the name of file `f`: its position in the corpus.
 fn file_name(f: u64) -> String {
-    format!("{f:06}.ndjson")
+    format!("{f:06}.ndjson.zst")
 }
 
-/// Returns file `f` of the corpus's first `rows` records, as lines. A file is made when it is put, because the whole
-/// corpus of a row at eight threads is more than this machine's memory holds.
+/// Returns file `f` of the corpus's first `rows` records, as lines compressed with zstd at level 3. A file is made when
+/// it is put, because the whole corpus of a row at eight threads is more than this host's memory holds. Compressed,
+/// a row's corpus at 2 threads fits in the store's page cache on this host; read from the store's disk, a row would
+/// time the disk.
 fn file(rows: u64, f: u64) -> Vec<u8> {
     let lines: String = (f * FILE_ROWS..((f + 1) * FILE_ROWS).min(rows))
         .map(|i| line(i) + "\n")
         .collect();
-    lines.into_bytes()
+    zstd::bulk::compress(lines.as_bytes(), 3).expect("zstd compresses a file in memory")
 }
 
 /// Puts each file of the corpus's first `rows` records with `put`, by its name, and returns the names in order.
@@ -2855,7 +2865,7 @@ mod gcs {
             ok(
                 "POST",
                 &format!("{at}/upload/storage/v1/b/{bucket}/o?uploadType=media&name={key}"),
-                &[("content-type", "application/x-ndjson")],
+                &[("content-type", "application/zstd")],
                 body,
             );
         })
