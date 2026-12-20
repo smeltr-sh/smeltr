@@ -212,10 +212,10 @@
       eligible snapshots together.
     </li>
     <li>
-      <strong>Orphan removal.</strong> After a commit, at most once a day, that worker deletes
-      files older than three days under the data and metadata paths if the table no longer references
-      them. These can include files left by failed writes, expired snapshots and old metadata. The three
-      days refer to file age, not time since snapshot expiry.
+      <strong>Orphan removal.</strong> After a commit, at most once a day, that worker deletes files older
+      than three days under the data and metadata paths if the table no longer references them. These
+      can include files left by failed writes, expired snapshots and old metadata. The three days refer
+      to file age, not time since snapshot expiry.
     </li>
     <li>
       <strong>Metadata history.</strong> Each commit leaves a previous metadata file. Use the
