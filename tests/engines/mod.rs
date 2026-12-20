@@ -927,7 +927,10 @@ impl Broker {
     /// has joined it, so a topic's partitions spread over them all.
     fn start(run: &str, cpus: &[usize]) -> Broker {
         let count = env_or("ENGINE_BROKERS", 1usize).max(1);
-        let (ports, controller): (Vec<u16>, u16) = ((0..count).map(|_| free_port()).collect(), free_port());
+        let (ports, controller): (Vec<u16>, u16) = (
+            (0..count).map(|_| free_loopback().port()).collect(),
+            free_loopback().port(),
+        );
         let gb = (env_or("ENGINE_BROKER_MEMORY_GB", 8u64) / count as u64).max(3);
         let at = harness_address();
         let containers = ports
@@ -1357,7 +1360,7 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     // NiFi serves its API on a port of its own.
-    let api_port = free_port();
+    let api_port = free_loopback().port();
     let host = engine_host();
     let mut docker = container(host.as_deref(), run, cpus, gb);
     // The same files for every engine, mounted where its pipeline reads them.
@@ -1398,7 +1401,7 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
                     "-e",
                     "SMELTR_GUI_BIND=127.0.0.1",
                     "-e",
-                    &format!("SMELTR_GUI_PORT={}", free_port()),
+                    &format!("SMELTR_GUI_PORT={}", free_loopback().port()),
                 ])
                 .args(SECRETS.iter().flat_map(|(k, v)| ["-e".to_string(), format!("{k}={v}")]))
                 .args([engine.image(), "/usr/local/bin/smeltr"]);
@@ -1670,7 +1673,7 @@ mod vector {
                 // request it forwards it keeps as one event, as its documentation does.
                 In::Otlp => {
                     let mut source = json!({"type": "opentelemetry", "http": {"address": address(port)},
-                        "grpc": {"address": address(&free_port())}});
+                        "grpc": {"address": address(&free_loopback().port())}});
                     if ends.give_to() == Some(Out::Otlp) {
                         source["decoding"] = json!({"codec": "otlp", "signal_types": ["logs"]});
                     }
@@ -1790,7 +1793,7 @@ impl Ends {
         let broker = services.broker.as_ref();
         let take = match transport.from {
             In::Http | In::Hec | In::Otlp | In::Prometheus | In::Syslog => Take::Listen {
-                port: free_port(),
+                port: free_loopback().port(),
                 from: transport.from,
             },
             In::Kafka => Take::Kafka {
@@ -3343,7 +3346,7 @@ mod stores {
     impl Store {
         /// Starts `to`'s store for `run` on `cpus`, and makes its bucket.
         pub fn start(to: Out, run: &str, cpus: &[usize]) -> Store {
-            let port = free_port();
+            let port = free_loopback().port();
             let mut docker = container(
                 None,
                 &format!("{run}-store"),
@@ -3355,13 +3358,7 @@ mod stores {
                 // identities configured it takes any request, signed or not.
                 Out::S3 => {
                     // Its master, volume and filer take ports of their own, and gRPC ports 10000 above each.
-                    let low = || loop {
-                        let p = free_port();
-                        if p < 55_000 {
-                            break p;
-                        }
-                    };
-                    let port = low();
+                    let port = free_loopback().port();
                     docker.args(["--tmpfs", "/data"]).args([
                         "chrislusf/seaweedfs:4.52",
                         "server",
@@ -3372,7 +3369,7 @@ mod stores {
                     ]);
                     docker.arg(format!("-s3.port={port}"));
                     for flag in ["-master.port", "-volume.port", "-filer.port"] {
-                        docker.arg(format!("{flag}={}", low()));
+                        docker.arg(format!("{flag}={}", free_loopback().port()));
                     }
                     format!("http://127.0.0.1:{port}")
                 }
