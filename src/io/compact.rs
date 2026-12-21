@@ -196,7 +196,8 @@ pub(crate) fn rewrite(
         &key,
     )?;
     let table = Arrow::Struct(schema.fields().clone());
-    // A file written before the table widened a column's type, such as int to long, holds the narrower type.
+    // A file written before the table widened a column's type, such as a 32-bit to a 64-bit integer, holds the
+    // narrower type, so it is cast to the table's.
     let differ = |array: &ArrayRef, to: &Arrow| -> Result<ArrayRef, String> {
         arrow_cast::cast(array, to)
             .map_err(|e| format!("a column is {} in a file and {to} in the table: {e}", array.data_type()))

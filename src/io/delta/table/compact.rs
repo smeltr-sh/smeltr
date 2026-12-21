@@ -32,8 +32,8 @@ pub(super) struct Rewrites {
     pub(super) file_bytes: usize,
 }
 
-/// Merges `field` into `fields`, so a struct holds every field either has, at any depth, as a field a writer added
-/// since one of the files was written is in the other. Of two other types, `field`'s wins.
+/// Merges `field` into `fields`. A struct keeps every field either has, at any depth, because a writer may have added a
+/// field since one of the files was written. Of any other two types, `field`'s wins.
 fn merge(fields: &mut Vec<Field>, field: &Field) {
     let Some(at) = fields.iter().position(|f| f.name() == field.name()) else {
         return fields.push(field.clone());
@@ -62,7 +62,7 @@ struct Live {
     #[serde(default)]
     partition_values: BTreeMap<String, Option<String>>,
     size: u64,
-    /// When the file was written, in milliseconds since the epoch.
+    /// When the file was written, in milliseconds since 1970-01-01 UTC.
     modification_time: i64,
     #[serde(default)]
     deletion_vector: Option<DeletionVector>,
@@ -325,7 +325,7 @@ mod tests {
                 true,
             )
         };
-        // The older file, read first, lacks `email`, and a newer one lacks `name`.
+        // The older file, read first, lacks `email`, and the newer file lacks `name`.
         let mut fields = Vec::new();
         for file in [
             vec![user(&["name"]), users(&["name"])],

@@ -3343,7 +3343,7 @@ mod tests {
             )
             .unwrap()
         };
-        // The older file, of ints, is the larger, so it comes first in its group.
+        // The older file, of 32-bit integers, is the larger, so it comes first in its group.
         let older = written_batch(
             &table,
             &committer,
