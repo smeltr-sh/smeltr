@@ -94,8 +94,10 @@ GRANT INSERT ON web.access_log TO smeltr_writer;`;
   <dl>
     <dt><strong>The record has fields the table has no columns for</strong></dt>
     <dd>
-      Add a column for each field the refusal names, or remove the field in the pipeline. Every
-      record is refused until then.
+      Add a column for each field the refusal names, or remove the field in the pipeline. Smeltr
+      refuses all records until the fields match the table. After you add the missing columns,
+      Smeltr checks the table again on the next batch. You don't need to restart the worker. Send a
+      new test record and check that it appears in the table.
     </dd>
     <dt><strong>A field's type does not fit its column</strong></dt>
     <dd>
