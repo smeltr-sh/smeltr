@@ -1118,6 +1118,32 @@ fn a_table_that_lacks_a_column_for_a_field_refuses_every_row_with_what_it_lacks_
 }
 
 #[test]
+fn a_table_that_is_missing_or_in_a_schema_the_user_may_not_use_refuses_every_row() {
+    let Some((host, port)) =
+        live::postgres("a_table_that_is_missing_or_in_a_schema_the_user_may_not_use_refuses_every_row")
+    else {
+        return;
+    };
+    let owner = Owner::connect(&host, port);
+    let plan = harness::compile_ok(vec![harness::code(0, "id: i64; Object.assign($, json(_raw));")]);
+    let missing = table_destination(&host, port, READER, &unique("missing"), &plan);
+    let refused = deliver(missing.as_ref(), &rows(&plan, &[r#"{"id": 1}"#]));
+    assert_eq!(refused.len(), 1);
+    assert!(refused[0].1.contains("does not exist"), "{refused:?}");
+    // The user may insert into the table but may not use its schema, so it cannot find the table.
+    let schema = unique("ungranted");
+    let table = format!("{schema}.t");
+    owner.run(&format!(
+        "CREATE SCHEMA {schema}; CREATE TABLE {table} (id bigint, _raw text, smeltr jsonb, rest jsonb); \
+         GRANT INSERT ON {table} TO {READER};"
+    ));
+    let ungranted = table_destination(&host, port, READER, &table, &plan);
+    let refused = deliver(ungranted.as_ref(), &rows(&plan, &[r#"{"id": 1}"#]));
+    assert_eq!(refused.len(), 1);
+    assert!(refused[0].1.contains("permission denied"), "{refused:?}");
+}
+
+#[test]
 fn a_table_changed_under_a_running_destination_fails_the_send_and_is_read_again() {
     let Some((host, port)) =
         live::postgres("a_table_changed_under_a_running_destination_fails_the_send_and_is_read_again")

@@ -134,23 +134,31 @@ impl PostgresTable {
         let read = shell.call(|client| {
             let table = table.to_string();
             Box::pin(async move {
-                let quoted: String = client.query_one(QUOTED, &[&table]).await.map_err(failed)?.get(0);
-                let flags = client.query(COLUMNS, &[&table]).await.map_err(failed)?;
-                let statement = client.prepare(&typed(&quoted)).await.map_err(failed)?;
-                let columns = (statement.columns().iter().zip(flags))
-                    .map(|(c, row)| Column {
-                        name: row.get(0),
-                        ty: c.type_().clone(),
-                        required: row.get(1),
-                    })
-                    .collect::<Vec<Column>>();
-                Ok((quoted, columns))
+                let look = async {
+                    let quoted: String = client.query_one(QUOTED, &[&table]).await?.get(0);
+                    let flags = client.query(COLUMNS, &[&table]).await?;
+                    let statement = client.prepare(&typed(&quoted)).await?;
+                    let columns = (statement.columns().iter().zip(flags))
+                        .map(|(c, row)| Column {
+                            name: row.get(0),
+                            ty: c.type_().clone(),
+                            required: row.get(1),
+                        })
+                        .collect::<Vec<Column>>();
+                    Ok::<_, tokio_postgres::Error>((quoted, columns))
+                };
+                match look.await {
+                    Ok(read) => Ok(Ok(read)),
+                    // A table that is missing, or that the user may not see, is no shape: a rejection, not a failed
+                    // send.
+                    Err(e) if class(&e) == Some("42") => Ok(Err(message(&e))),
+                    Err(e) => Err(failed(e)),
+                }
             })
         });
         match read {
-            Ok((quoted, columns)) => Ok(shape(&quoted, record, &self.other_keys, &columns)),
-            // A table that is missing, or that the user may not see, is no shape: a rejection, not a failed send.
-            Err(why) if why.contains("does not exist") || why.contains("permission denied") => Ok(Err(why)),
+            Ok(Ok((quoted, columns))) => Ok(shape(&quoted, record, &self.other_keys, &columns)),
+            Ok(Err(why)) => Ok(Err(why)),
             Err(why) => Err(IoError::transient(format!("PostgreSQL table {table}: {why}"))),
         }
     }
