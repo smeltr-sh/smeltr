@@ -1767,7 +1767,7 @@ mod tests {
         }
     }
 
-    fn st(fields: &[(&str, DataType)]) -> DataType {
+    pub(super) fn st(fields: &[(&str, DataType)]) -> DataType {
         DataType::Struct(fields.iter().map(|(n, t)| (n.to_string(), t.clone())).collect(), false)
     }
 
@@ -1826,7 +1826,7 @@ mod tests {
         assert_eq!(WriteSettings::of(&brotli, &config).options.codec, config.compression);
     }
 
-    fn config(url: &str, partition_by: &[&str]) -> IcebergDestinationConfig {
+    pub(super) fn config(url: &str, partition_by: &[&str]) -> IcebergDestinationConfig {
         IcebergDestinationConfig {
             other_keys: Default::default(),
             changes: TableChanges::ALL,
@@ -1863,7 +1863,7 @@ mod tests {
     }
 
     /// A committer on the fake catalog's table, opened for `record`, writing into `store`.
-    fn committer(
+    pub(super) fn committer(
         url: &str,
         config: &IcebergDestinationConfig,
         record: &DataType,
@@ -1908,7 +1908,7 @@ mod tests {
     }
 
     /// The data files the table's current snapshot holds, by path, with their status in the manifest naming them.
-    fn live_files(committer: &IcebergCommitter) -> Vec<DataFileEntry> {
+    pub(super) fn live_files(committer: &IcebergCommitter) -> Vec<DataFileEntry> {
         let snapshot = committer.metadata.current_snapshot().unwrap();
         let list = manifest::read_manifest_list(
             &committer

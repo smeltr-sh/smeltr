@@ -144,6 +144,7 @@ const COVERED: &[&str] = &[
     "table bloom filter",
     "table gc off",
     "snapshots expired",
+    "files compacted",
     "table maintenance off",
     "table not held",
     "table bloom filter ndv",
@@ -1669,6 +1670,10 @@ fn check_table(
     let objects = objects_in(store, runtime, &root)?;
     merged_as_asked(&table, &objects, reached)?;
     expired_as_asked(&table, &objects, reached)?;
+    // Compaction's snapshots replace files; every row they held is checked below, as any other.
+    if (table.snapshots.iter()).any(|s| s.summary.get("operation").is_some_and(|o| o == "replace")) {
+        reached.push("files compacted".into());
+    }
     if let Some(mapping) = table.properties.get(NAME_MAPPING) {
         let mapping: iceberg::spec::NameMapping = mapping.parse().map_err(|e| format!("the name mapping: {e}"))?;
         mapped(mapping.fields(), schema.held())?;

@@ -446,3 +446,318 @@ fn replaced(added: &DataFileEntry, removed: &[DataFileEntry], parent: &Snapshot)
     add_totals(&mut summary, Some(parent), &totals);
     summary
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use arrow_array::{Int64Array, StringArray};
+    use object_store::memory::InMemory;
+    use object_store::{ObjectStoreExt, PutPayload};
+    use parquet::arrow::ArrowWriter;
+
+    use super::super::tests::{Fake, committer, config, live_files, serve, st};
+    use super::*;
+    use crate::core::column::DataType;
+    use crate::io::files::Committer;
+    use crate::io::files::{DataFile, Partition};
+    use crate::io::iceberg::metadata::Literal;
+    use crate::io::objects;
+    use crate::sync::Mutex;
+
+    fn an_hour() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
+    }
+
+    fn put(store: &InMemory, key: &str, bytes: Vec<u8>) {
+        let runtime = objects::runtime().unwrap();
+        (runtime.block_on(store.put(&key.into(), PutPayload::from(bytes)))).unwrap();
+    }
+
+    fn parquet(batch: &RecordBatch) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+        writer.write(batch).unwrap();
+        writer.close().unwrap();
+        bytes
+    }
+
+    /// A data file of host `host` holding rows of `ids`, put in `store` and committed in a snapshot of its own.
+    fn commit_rows(committer: &mut IcebergCommitter, store: &InMemory, host: &str, ids: &[i64]) -> String {
+        let (schema, _) = with_field_ids(&ArrowSchema::empty(), &committer.schema).unwrap();
+        let columns: Vec<ArrayRef> = (schema.fields().iter())
+            .map(|f| match f.name().as_str() {
+                "id" => Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef,
+                _ => Arc::new(StringArray::from(vec![host; ids.len()])),
+            })
+            .collect();
+        let bytes = parquet(&RecordBatch::try_new(schema, columns).unwrap());
+        let partition = Partition {
+            table: None,
+            part: 0,
+            path: vec![format!("host={host}")],
+            values: vec![("host".into(), host.into())],
+        };
+        let path = committer.file_path(&partition, &objects::object_id());
+        let file = DataFile {
+            path: path.clone(),
+            partition,
+            size_bytes: bytes.len() as u64,
+            record_count: ids.len() as u64,
+            metadata: None,
+        };
+        put(store, &path, bytes);
+        committer.commit(&[file]).unwrap();
+        committer.location.at(&path)
+    }
+
+    /// Commits `deletes`, each with its bytes put at its key, in a snapshot of their own.
+    fn commit_deletes(committer: &mut IcebergCommitter, store: &InMemory, deletes: Vec<(DataFileEntry, Vec<u8>)>) {
+        let id = snapshot_id();
+        let mut entries = Vec::new();
+        for (mut entry, bytes) in deletes {
+            let key = committer.location.key_of(&entry.file_path).unwrap();
+            put(store, key.as_ref(), bytes);
+            entry.snapshot_id = Some(id);
+            entries.push(entry);
+        }
+        let parent = committer.metadata.current_snapshot().unwrap().clone();
+        let mut manifests = vec![committer.put_manifest(&committer.spec, id, &entries).unwrap()];
+        manifests.extend(committer.carried(&parent, id).unwrap());
+        let snapshot = committer.snapshot_of(id, manifests, BTreeMap::new()).unwrap();
+        committer.commit_snapshot(snapshot).unwrap();
+    }
+
+    fn host(host: &str) -> Vec<Option<Literal>> {
+        vec![Some(Literal::String(host.into()))]
+    }
+
+    /// A delete file of `content` in host `a`, of `bytes` bytes, named `name` under the table's data.
+    fn delete(
+        committer: &IcebergCommitter,
+        content: FileContent,
+        name: &str,
+        records: i64,
+        bytes: usize,
+    ) -> DataFileEntry {
+        let uri = committer.location.at(&committer.data.key(name));
+        let mut entry = DataFileEntry::added(0, uri, host("a"), records, bytes as i64, Default::default());
+        entry.content = content;
+        entry
+    }
+
+    /// An equality delete of the rows of host `a` whose id is `id`.
+    fn equality_delete(committer: &IcebergCommitter, id: i64) -> (DataFileEntry, Vec<u8>) {
+        let id_field = with_field_ids(&ArrowSchema::empty(), &committer.schema)
+            .unwrap()
+            .0
+            .field_with_name("id")
+            .unwrap()
+            .clone();
+        let field_id: i32 = id_field.metadata()[PARQUET_FIELD_ID_META_KEY].parse().unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![id_field]));
+        let bytes = parquet(&RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![id]))]).unwrap());
+        let name = format!("{}-eq.parquet", objects::object_id());
+        let mut entry = delete(committer, FileContent::EqualityDeletes, &name, 1, bytes.len());
+        entry.equality_ids = vec![field_id];
+        (entry, bytes)
+    }
+
+    /// A deletion vector of `positions` of the data file `file`, its blob after 8 bytes of a Puffin file's own.
+    fn deletion_vector(committer: &IcebergCommitter, file: &str, positions: &[u64]) -> (DataFileEntry, Vec<u8>) {
+        let mut vector = 1681511377u32.to_le_bytes().to_vec();
+        RoaringTreemap::from_iter(positions.iter().copied())
+            .serialize_into(&mut vector)
+            .unwrap();
+        let mut puffin = b"PFA1....".to_vec();
+        puffin.extend((vector.len() as u32).to_be_bytes());
+        puffin.extend(&vector);
+        puffin.extend([0; 4]);
+        let name = format!("{}-dv.puffin", objects::object_id());
+        let mut entry = delete(
+            committer,
+            FileContent::PositionDeletes,
+            &name,
+            positions.len() as i64,
+            puffin.len(),
+        );
+        (entry.referenced_data_file, entry.content_offset) = (Some(file.to_string()), Some(8));
+        entry.content_size_in_bytes = Some(vector.len() as i64 + 8);
+        (entry, puffin)
+    }
+
+    /// The rows of the data file at `uri`: each column's values, by name.
+    fn rows(committer: &IcebergCommitter, store: &InMemory, uri: &str) -> BTreeMap<String, Vec<Option<i64>>> {
+        let key = committer.location.key_of(uri).unwrap();
+        let runtime = objects::runtime().unwrap();
+        let bytes = runtime.block_on(async { store.get(&key).await.unwrap().bytes().await.unwrap() });
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut rows: BTreeMap<String, Vec<Option<i64>>> = BTreeMap::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+                if let Some(longs) = column.as_primitive_opt::<Int64Type>() {
+                    rows.entry(field.name().clone()).or_default().extend(longs.iter());
+                }
+            }
+        }
+        rows
+    }
+
+    fn data_of<'a>(live: &'a [DataFileEntry], host: &str) -> Vec<&'a DataFileEntry> {
+        let partition = self::host(host);
+        live.iter()
+            .filter(|e| e.content == FileContent::Data && e.partition == partition)
+            .collect()
+    }
+
+    #[test]
+    fn a_partition_s_small_files_are_rewritten_without_their_deleted_rows_keeping_their_lineage() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &["host"]);
+        drop(committer(&url, &config, &record, &store));
+        {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().unwrap();
+            table.format_version = 3;
+            table.next_row_id = Some(100);
+        }
+        let mut committer = committer(&url, &config, &record, &store);
+        let first = commit_rows(&mut committer, &store, "a", &[1, 2, 3]);
+        commit_rows(&mut committer, &store, "b", &[6]);
+        // Older than the file holding 4, so its row stays.
+        let older = equality_delete(&committer, 4);
+        commit_deletes(&mut committer, &store, vec![older]);
+        let second = commit_rows(&mut committer, &store, "a", &[4, 5]);
+        let dv = deletion_vector(&committer, &first, &[1]);
+        let newer = equality_delete(&committer, 5);
+        commit_deletes(&mut committer, &store, vec![dv, newer]);
+        let read = committer.metadata.current_snapshot().unwrap().sequence_number;
+        let live = live_files(&committer);
+        let lineage = |uri: &str| {
+            let file = live.iter().find(|e| e.file_path == uri).unwrap();
+            (file.first_row_id.unwrap(), file.sequence_number.unwrap())
+        };
+        let ((first_row, first_seq), (second_row, second_seq)) = (lineage(&first), lineage(&second));
+
+        assert_eq!(
+            committer.compact(Chore::Daily, Instant::now()),
+            Ok(0),
+            "no group starts after the deadline"
+        );
+        assert_eq!(
+            committer.compact(Chore::Hourly, an_hour()),
+            Ok(0),
+            "two small files do not add up to the target"
+        );
+        assert_eq!(committer.compact(Chore::Daily, an_hour()), Ok(1));
+
+        let live = live_files(&committer);
+        let a = data_of(&live, "a");
+        assert_eq!(a.len(), 1, "host a's files are one");
+        assert_eq!(data_of(&live, "b").len(), 1, "host b's one file is left as it is");
+        assert_eq!(
+            a[0].sequence_number,
+            Some(read),
+            "the file takes the sequence number of the snapshot it read"
+        );
+        let deletes: Vec<_> = live.iter().filter(|e| e.content != FileContent::Data).collect();
+        assert_eq!(
+            deletes.len(),
+            2,
+            "the deletion vector goes with its file, the equality deletes stay"
+        );
+        assert!(deletes.iter().all(|e| e.content == FileContent::EqualityDeletes));
+        let rows = rows(&committer, &store, &a[0].file_path);
+        let mut kept: Vec<_> = (rows["id"]
+            .iter()
+            .zip(&rows["_row_id"])
+            .zip(&rows["_last_updated_sequence_number"]))
+        .map(|((id, row), seq)| (id.unwrap(), row.unwrap(), seq.unwrap()))
+        .collect();
+        kept.sort();
+        let expected = [
+            (1, first_row, first_seq),
+            (3, first_row + 2, first_seq),
+            (4, second_row, second_seq),
+        ];
+        assert_eq!(
+            kept, expected,
+            "each row kept has its id, row id and last updated sequence number"
+        );
+        let summary = &committer.metadata.current_snapshot().unwrap().summary;
+        assert_eq!(summary["operation"], "replace");
+        assert_eq!(summary["deleted-data-files"], "2");
+        assert_eq!(summary["removed-delete-files"], "1");
+    }
+
+    #[test]
+    fn a_position_delete_file_s_rows_are_left_out_of_the_files_it_names() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let store = Arc::new(InMemory::new());
+        let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
+        let first = commit_rows(&mut committer, &store, "a", &[1, 2]);
+        let second = commit_rows(&mut committer, &store, "a", &[3, 4]);
+        let id = |name: &str, id: i32| {
+            let id = HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())]);
+            let ty = if name == "pos" { Arrow::Int64 } else { Arrow::Utf8 };
+            Field::new(name, ty, false).with_metadata(id)
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![
+            id("file_path", DELETED_FILE_PATH),
+            id("pos", DELETED_POS),
+        ]));
+        let paths: ArrayRef = Arc::new(StringArray::from(vec![first.as_str(), second.as_str()]));
+        let positions: ArrayRef = Arc::new(Int64Array::from(vec![0, 1]));
+        let bytes = parquet(&RecordBatch::try_new(schema, vec![paths, positions]).unwrap());
+        let name = format!("{}-deletes.parquet", objects::object_id());
+        let entry = delete(&committer, FileContent::PositionDeletes, &name, 2, bytes.len());
+        commit_deletes(&mut committer, &store, vec![(entry, bytes)]);
+
+        assert_eq!(committer.compact(Chore::Daily, an_hour()), Ok(1));
+
+        let live = live_files(&committer);
+        let a = data_of(&live, "a");
+        assert_eq!(a.len(), 1);
+        let mut ids = rows(&committer, &store, &a[0].file_path)["id"].clone();
+        ids.sort();
+        assert_eq!(ids, [Some(2), Some(3)]);
+    }
+
+    #[test]
+    fn a_group_another_writer_deletes_from_meanwhile_is_left_as_it_is() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &["host"]);
+        let mut committer = committer(&url, &config, &record, &store);
+        let first = commit_rows(&mut committer, &store, "a", &[1, 2]);
+        commit_rows(&mut committer, &store, "a", &[3]);
+        {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().unwrap();
+            table.format_version = 3;
+            table.next_row_id = Some(100);
+        }
+        let mut other = self::committer(&url, &config, &record, &store);
+        let dv = deletion_vector(&other, &first, &[0]);
+        commit_deletes(&mut other, &store, vec![dv]);
+
+        // This committer read the table before the other's delete.
+        assert_eq!(committer.compact(Chore::Daily, an_hour()), Ok(0));
+
+        committer.reload().unwrap();
+        let live = live_files(&committer);
+        assert_eq!(data_of(&live, "a").len(), 2, "both files stay");
+        assert_eq!(live.len(), 3, "and the other writer's deletion vector");
+    }
+}
