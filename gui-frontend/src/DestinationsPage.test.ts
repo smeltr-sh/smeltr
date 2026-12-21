@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import type { DestinationDto } from './api';
 import type { HttpDestination } from './http';
 import {
+  at,
+  blankDestination,
   httpModified,
   isCloud,
   isObjectStore,
@@ -122,6 +124,34 @@ describe('a Delta destination', () => {
       region: 'us-west-2',
     };
     expect(writes(catalogued)).toBe('main.web.access_log');
+  });
+});
+
+describe('a PostgreSQL destination', () => {
+  const postgres: DestinationDto = {
+    id: 'p',
+    type: 'postgres',
+    host: 'db.internal',
+    database: 'logs',
+    user: 'writer',
+    table: 'web.access',
+  };
+
+  it('writes its table, on its host, and is no object destination', () => {
+    expect(writes(postgres)).toBe('web.access');
+    expect(at(postgres)).toBe('db.internal');
+    expect(isObjectStore(postgres)).toBe(false);
+  });
+
+  it('starts blank, with every field it needs and nothing else', () => {
+    expect(blankDestination('postgres', [])).toEqual({
+      id: 'postgres-1',
+      type: 'postgres',
+      host: '',
+      database: '',
+      user: '',
+      table: '',
+    });
   });
 });
 

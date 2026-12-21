@@ -312,12 +312,7 @@ pub fn propose(records: &[RecordObject], filed: Option<&[serde_json::Value]>) ->
             (vec![parser(kind, Vec::new())], Some(*format))
         }
         Some(Format::Cef) => (
-            vec![StepDto::Code {
-                id: "parse".to_string(),
-                filter: None,
-                disabled: false,
-                body: "Object.assign($, cef(_raw));".to_string(),
-            }],
+            vec![parser(ParserKindDto::Cef { split_dots: None }, Vec::new())],
             Some("cef"),
         ),
         Some(Format::Csv {
@@ -515,9 +510,15 @@ mod tests {
     }
 
     #[test]
-    fn cef_is_proposed_as_a_code_step() {
+    fn cef_is_proposed_as_a_cef_parser() {
         let p = propose(&raw(&["CEF:0|Acme|fw|1.0|100|blocked|5|src=10.0.0.1"]), None);
-        assert!(matches!(p.steps.as_slice(), [StepDto::Code { body, .. }] if body.contains("cef(_raw)")));
+        assert!(matches!(
+            p.steps.as_slice(),
+            [StepDto::Parser {
+                kind: ParserKindDto::Cef { split_dots: None },
+                ..
+            }]
+        ));
     }
 
     /// A syslog or access-log line is proposed as a Grok Parser on its whole-line pattern, the stricter of two that

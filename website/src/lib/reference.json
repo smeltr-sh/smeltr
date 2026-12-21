@@ -3268,6 +3268,23 @@
           ]
         },
         {
+          "name": "htmlDecode",
+          "signature": "text.htmlDecode()",
+          "summary": "Use `htmlDecode()` to decode HTML character references even in text without tags. It keeps the tags and decodes references in attribute values too. Use `htmlStrip()` if you want to remove tags. Both `&#233;` and `&#xE9;` become `é`. HTML 4 names such as `&amp;` and `&nbsp;` are decoded too. Invalid or unknown references stay unchanged.",
+          "examples": [
+            {
+              "expr": "\"Login&nbsp;failed\".htmlDecode()",
+              "result": "\"Login\u00a0failed\"",
+              "note": "`htmlDecode()` turns `&nbsp;` into a nonbreaking space. `htmlStrip()` leaves `Login&nbsp;failed` unchanged."
+            },
+            {
+              "expr": "\"<b>caf&eacute;</b> &bogus;\".htmlDecode()",
+              "result": "\"<b>café</b> &bogus;\"",
+              "note": "`&eacute;` becomes `é`. The `<b>` tags and the unknown name `&bogus;` stay unchanged."
+            }
+          ]
+        },
+        {
           "name": "parseUrl",
           "signature": "text.parseUrl()",
           "summary": "A URL's parts as an object: `domain`, `fragment`, `path`, `extension`, `port`, `query`, `scheme`, `user_info`, `username` and `password`. Text that reads as an RFC 3986 URI or relative reference, such as a bare path, has its path, query, fragment and user info decoded. An `http`, `https`, `ftp`, `file` or `jar` URL that does not, holding a space or a `|` say, is split as written, undecoded. `extension` is what follows the last `.` of the path's last segment. `username` is the user info up to its first `:`, all of it where there is none, and `password` what follows that `:`. A part the URL lacks is null. Other languages call this `urlparse`.",
@@ -3611,7 +3628,7 @@
       "name": "__destination.index",
       "type": "str",
       "setBy": "pipeline",
-      "what": "The index an Elasticsearch or Splunk HEC destination files the record under. Null means the destination's default index. A Splunk HEC destination on the `raw` endpoint refuses a record naming an index other than its own."
+      "what": "The index an Elasticsearch or Splunk HEC destination files the record under. Null means the destination's default index."
     },
     {
       "name": "__destination.prefix",

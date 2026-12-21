@@ -42,6 +42,8 @@ use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{SecretRef, Tls};
 use crate::ops::civil::MICROS_PER_DAY;
 
+pub(crate) mod table;
+
 type BoxError = Box<dyn StdError + Sync + Send>;
 
 /// Microseconds from the Unix epoch to PostgreSQL's, 2000-01-01T00:00:00Z.
@@ -91,31 +93,42 @@ impl PostgresDriver {
         tls: Option<&Tls>,
         secrets: &HeldSecrets,
     ) -> Result<PostgresDriver, IoError> {
-        let mut config = Config::new();
-        config
-            .host(&connection.host)
-            .port(connection.port)
-            .dbname(&connection.database)
-            .user(&connection.user)
-            .application_name("smeltr")
-            .connect_timeout(CONNECT_TIMEOUT);
-        if let Some(reference) = &connection.password {
-            config.password(super::held(secrets, reference, "the PostgreSQL source", "password")?);
-        }
-        let tls = match connection.encrypted {
-            Encrypted::Disable => {
-                config.ssl_mode(SslMode::Disable);
-                None
-            }
-            Encrypted::Require => {
-                config.ssl_mode(SslMode::Require);
-                Some(super::objects::client_config(tls, secrets)?)
-            }
-        };
         Ok(PostgresDriver {
-            shell: Shell::new(Opening { config, tls })?,
+            shell: Shell::new(opening(&connection, tls, secrets, "the PostgreSQL source")?)?,
         })
     }
+}
+
+/// How `connection` is opened, its password resolved from `secrets` now: an absent secret is an IoError naming `what`
+/// needs it, never an unauthenticated try. It connects over `tls` when the connection is encrypted.
+fn opening(
+    connection: &PostgresConnection,
+    tls: Option<&Tls>,
+    secrets: &HeldSecrets,
+    what: &str,
+) -> Result<Opening, IoError> {
+    let mut config = Config::new();
+    config
+        .host(&connection.host)
+        .port(connection.port)
+        .dbname(&connection.database)
+        .user(&connection.user)
+        .application_name("smeltr")
+        .connect_timeout(CONNECT_TIMEOUT);
+    if let Some(reference) = &connection.password {
+        config.password(super::held(secrets, reference, what, "password")?);
+    }
+    let tls = match connection.encrypted {
+        Encrypted::Disable => {
+            config.ssl_mode(SslMode::Disable);
+            None
+        }
+        Encrypted::Require => {
+            config.ssl_mode(SslMode::Require);
+            Some(super::objects::client_config(tls, secrets)?)
+        }
+    };
+    Ok(Opening { config, tls })
 }
 
 impl Connection for Client {
@@ -474,7 +487,10 @@ fn params(values: &[Value]) -> Vec<Param<'_>> {
     values
         .iter()
         .enumerate()
-        .map(|(i, value)| Param { number: i + 1, value })
+        .map(|(i, value)| Param {
+            at: At::Placeholder(i + 1),
+            value,
+        })
         .collect()
 }
 
@@ -949,10 +965,28 @@ fn inet_bytes(text: &str, cidr: bool) -> Option<Vec<u8>> {
     (bits <= full).then(|| [&[family, bits, u8::from(cidr), address.len() as u8][..], &address].concat())
 }
 
-/// One value bound to placeholder `$number`, encoded as whatever type PostgreSQL inferred for it.
+/// Where a value is bound, as a message about binding it names the place.
+#[derive(Clone, Copy, Debug)]
+enum At<'a> {
+    /// The statement's placeholder `$n`.
+    Placeholder(usize),
+    /// The table's column of this name.
+    Column(&'a str),
+}
+
+impl fmt::Display for At<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            At::Placeholder(n) => write!(f, "${n}"),
+            At::Column(name) => write!(f, "the column {name}"),
+        }
+    }
+}
+
+/// One value bound at `at`, encoded as whatever type PostgreSQL inferred for it.
 #[derive(Debug)]
 struct Param<'a> {
-    number: usize,
+    at: At<'a>,
     value: &'a Value,
 }
 
@@ -961,7 +995,7 @@ impl ToSql for Param<'_> {
         if *self.value == Value::Null {
             return Ok(IsNull::Yes);
         }
-        out.extend_from_slice(&encode(self.number, ty, self.value)?);
+        out.extend_from_slice(&encode(self.at, ty, self.value)?);
         Ok(IsNull::No)
     }
 
@@ -973,26 +1007,20 @@ impl ToSql for Param<'_> {
     to_sql_checked!();
 }
 
-/// `value` in the binary form of `ty`, for placeholder `$number`. Never called with `Value::Null`.
-fn encode(number: usize, ty: &Type, value: &Value) -> Result<Vec<u8>, BoxError> {
-    let cannot = || {
-        refuse(format!(
-            "${number} is a {}, and {} cannot be one",
-            ty.name(),
-            what(value)
-        ))
-    };
+/// `value` in the binary form of `ty`, for `at`. Never called with `Value::Null`.
+fn encode(at: At<'_>, ty: &Type, value: &Value) -> Result<Vec<u8>, BoxError> {
+    let cannot = || refuse(format!("{at} is a {}, and {} cannot be one", ty.name(), what(value)));
     match ty.kind() {
         Kind::Array(_) => {
             let Value::Array(items) = value else {
                 return Err(cannot());
             };
-            let items: Vec<Param> = items.iter().map(|value| Param { number, value }).collect();
+            let items: Vec<Param> = items.iter().map(|value| Param { at, value }).collect();
             let mut out = BytesMut::new();
             items.to_sql(ty, &mut out)?;
             return Ok(out.to_vec());
         }
-        Kind::Domain(base) => return encode(number, base, value),
+        Kind::Domain(base) => return encode(at, base, value),
         Kind::Enum(_) => {
             return match value {
                 Value::Str(s) => Ok(s.as_bytes().to_vec()),
@@ -1049,7 +1077,7 @@ fn encode(number: usize, ty: &Type, value: &Value) -> Result<Vec<u8>, BoxError> 
             Value::Str(s) => s.clone(),
             _ => return Err(cannot()),
         };
-        numeric_bytes(&text).map_err(|e| refuse(format!("${number} is a numeric, and {e}")))?
+        numeric_bytes(&text).map_err(|e| refuse(format!("{at} is a numeric, and {e}")))?
     } else if text_like(ty) {
         match value {
             Value::Str(s) => s.as_bytes().to_vec(),
@@ -1057,7 +1085,11 @@ fn encode(number: usize, ty: &Type, value: &Value) -> Result<Vec<u8>, BoxError> 
         }
     } else if *ty == Type::TIMESTAMP || *ty == Type::TIMESTAMPTZ {
         match value {
-            Value::Time(t) => t.checked_sub(EPOCH_OFFSET).ok_or_else(cannot)?.to_be_bytes().to_vec(),
+            // i64::MIN is -infinity.
+            Value::Time(t) => (t.checked_sub(EPOCH_OFFSET).filter(|t| *t != i64::MIN))
+                .ok_or_else(cannot)?
+                .to_be_bytes()
+                .to_vec(),
             _ => return Err(cannot()),
         }
     } else if *ty == Type::DATE {
@@ -1358,43 +1390,53 @@ mod tests {
 
     #[test]
     fn times_bind_as_postgresql_counts_them() {
-        let encoded = encode(1, &Type::TIMESTAMPTZ, &Value::Time(EPOCH_OFFSET + 5)).unwrap();
+        let encoded = encode(At::Placeholder(1), &Type::TIMESTAMPTZ, &Value::Time(EPOCH_OFFSET + 5)).unwrap();
         assert_eq!(encoded, 5i64.to_be_bytes());
         let noon = 1_791_590_400_000_000 + MICROS_PER_DAY / 2;
         assert_eq!(
-            encode(1, &Type::DATE, &Value::Time(noon)).unwrap(),
+            encode(At::Placeholder(1), &Type::DATE, &Value::Time(noon)).unwrap(),
             9779i32.to_be_bytes()
         );
         let before_1970 = Value::Time(-1);
         assert_eq!(
-            encode(1, &Type::DATE, &before_1970).unwrap(),
+            encode(At::Placeholder(1), &Type::DATE, &before_1970).unwrap(),
             (-10_958i32).to_be_bytes()
         );
     }
 
     #[test]
     fn values_bind_only_as_a_type_that_holds_them() {
-        assert_eq!(encode(1, &Type::INT4, &Value::Int(-7)).unwrap(), (-7i32).to_be_bytes());
-        let over = encode(2, &Type::INT4, &Value::Int(3_000_000_000))
+        assert_eq!(
+            encode(At::Placeholder(1), &Type::INT4, &Value::Int(-7)).unwrap(),
+            (-7i32).to_be_bytes()
+        );
+        let over = encode(At::Placeholder(2), &Type::INT4, &Value::Int(3_000_000_000))
             .unwrap_err()
             .to_string();
         assert_eq!(over, "$2 is a int4, and the integer 3000000000 cannot be one");
-        assert!(encode(1, &Type::INT2, &Value::Int(40_000)).is_err());
-        assert!(encode(1, &Type::OID, &Value::Int(-1)).is_err());
-        let text = encode(3, &Type::INT8, &Value::Str("1".into())).unwrap_err().to_string();
+        assert!(encode(At::Placeholder(1), &Type::INT2, &Value::Int(40_000)).is_err());
+        assert!(encode(At::Placeholder(1), &Type::OID, &Value::Int(-1)).is_err());
+        let text = encode(At::Placeholder(3), &Type::INT8, &Value::Str("1".into()))
+            .unwrap_err()
+            .to_string();
         assert_eq!(text, "$3 is a int8, and a string cannot be one");
         assert_eq!(
-            encode(1, &Type::JSONB, &crate::io::values::json(b"[1]").unwrap()).unwrap(),
+            encode(
+                At::Placeholder(1),
+                &Type::JSONB,
+                &crate::io::values::json(b"[1]").unwrap()
+            )
+            .unwrap(),
             b"\x01[1]"
         );
         let id = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
-        let bytes = encode(1, &Type::UUID, &Value::Str(id.into())).unwrap();
+        let bytes = encode(At::Placeholder(1), &Type::UUID, &Value::Str(id.into())).unwrap();
         assert_eq!(uuid_text(bytes.try_into().unwrap()), id);
         let signed = "+a0ebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
-        assert!(encode(1, &Type::UUID, &Value::Str(signed.into())).is_err());
-        assert!(encode(1, &Type::NUMERIC, &Value::Str("x".into())).is_err());
+        assert!(encode(At::Placeholder(1), &Type::UUID, &Value::Str(signed.into())).is_err());
+        assert!(encode(At::Placeholder(1), &Type::NUMERIC, &Value::Str("x".into())).is_err());
         assert_eq!(
-            numeric_text(&encode(1, &Type::NUMERIC, &Value::Float(0.1)).unwrap()).unwrap(),
+            numeric_text(&encode(At::Placeholder(1), &Type::NUMERIC, &Value::Float(0.1)).unwrap()).unwrap(),
             "0.1"
         );
     }
@@ -1413,11 +1455,11 @@ mod tests {
             ),
             (Type::TEXT_ARRAY, Value::Array(Vec::new())),
         ] {
-            let bytes = encode(1, &ty, &value).unwrap_or_else(|e| panic!("{ty}: {e}"));
+            let bytes = encode(At::Placeholder(1), &ty, &value).unwrap_or_else(|e| panic!("{ty}: {e}"));
             assert_eq!(decode(&ty, &bytes).unwrap(), value, "{ty}");
         }
-        assert!(encode(1, &Type::INET, &Value::Str("10.1.2.3/33".into())).is_err());
-        assert!(encode(1, &Type::BYTEA, &Value::Str("\\x00".into())).is_err());
+        assert!(encode(At::Placeholder(1), &Type::INET, &Value::Str("10.1.2.3/33".into())).is_err());
+        assert!(encode(At::Placeholder(1), &Type::BYTEA, &Value::Str("\\x00".into())).is_err());
     }
 
     #[test]

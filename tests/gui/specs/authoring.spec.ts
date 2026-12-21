@@ -1655,6 +1655,45 @@ test('A2: the parser proposes its declared fields from a sample, and the analyst
   expect(names.sort()).toEqual(['discount', 'id', 'total']);
 });
 
+// A2, a CEF sample: chosen as the Parser's format, its header fields and extension keys are suggested like any other.
+test('A2: a CEF parser proposes its header fields and extension keys, and saves as CEF', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await jsonPipeline(api, 'firewall', [], {
+    id: 'firewall-sample',
+    name: 'firewall',
+    records: [
+      'CEF:0|Acme|Firewall|5.2|100|Connection denied|7|src=10.0.0.5 dpt=443 act=deny',
+      'CEF:0|Acme|Firewall|5.2|101|Connection allowed|3|src=10.0.0.6 dpt=80 act=allow',
+    ],
+  });
+
+  await goto(admin, leader, '#/build/pipelines/firewall/for/firewall-sample');
+  await expect(admin.getByRole('table').getByRole('row', { name: /^row 0 / })).toBeVisible();
+  await admin.getByRole('button', { name: /^Parser _raw as JSON/ }).click();
+  await admin.getByRole('combobox', { name: 'format' }).selectOption('CEF');
+  await admin.getByRole('button', { name: 'Suggest fields' }).click();
+  const suggested = admin.getByRole('group', { name: 'Suggested fields' });
+  await expect(
+    suggested.getByRole('group', { name: 'severity' }).getByRole('combobox'),
+  ).toHaveValue('i64');
+  await expect(suggested.getByRole('group', { name: 'deviceVendor' })).toBeVisible();
+  await expect(suggested.getByRole('group', { name: 'dpt' }).getByRole('combobox')).toHaveValue(
+    'i64',
+  );
+  await suggested.getByRole('button', { name: 'Add all' }).click();
+  await suggested.getByRole('button', { name: 'Done' }).click();
+
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Saved.')).toBeVisible();
+  const step = (await api.get(`/api/areas/shared/pipelines/firewall${ON}`)).pipeline.steps[0];
+  expect(step.kind).toEqual({ type: 'cef' });
+  expect(step.declared.map((f: { name: string }) => f.name)).toContain('act');
+  await admin.screenshot({ path: 'results/cef-parser.png', fullPage: true });
+});
+
 // A2, where the parsed fields go: under one object the analyst names, declared and suggested by their own names.
 test('A2: a parser writes into the object it names, and its fields are suggested and declared under it', async ({
   admin,
@@ -4743,6 +4782,57 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   await expect(admin.getByRole('button', { name: /^lake-web\b/ })).toContainText(
     's3://lake/tables/web',
   );
+});
+
+// A10, sources and destinations from a form. A PostgreSQL destination asks where it connects, as the PostgreSQL
+// source does, and for the table it writes, which must exist.
+test('A10: a PostgreSQL destination is added from its form and saved as the leader accepts it', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await goto(admin, leader, '#/build/destinations');
+  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'PostgreSQL', exact: true }).click();
+  await expect(dialog.getByRole('heading', { name: 'new PostgreSQL destination' })).toBeVisible();
+  await dialog.getByRole('textbox', { name: /^id/ }).fill('warehouse');
+  await dialog.getByRole('textbox', { name: /^host/ }).fill('db.internal');
+  await dialog.getByRole('textbox', { name: /^database/ }).fill('logs');
+  await dialog.getByRole('textbox', { name: /^user/ }).fill('smeltr_writer');
+  await dialog.getByRole('textbox', { name: /^table/ }).fill('web.access_log');
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await admin.screenshot({ path: test.info().outputPath('postgres-destination-form.png') });
+  await dialog.getByRole('button', { name: 'About table', exact: true }).click();
+  await expect(admin.getByText(/Create the table first/)).toBeVisible();
+  await admin.screenshot({ path: test.info().outputPath('postgres-destination-table-help.png') });
+  await dialog.getByRole('button', { name: 'About table', exact: true }).click();
+  await dialog.getByRole('button', { name: 'About user', exact: true }).click();
+  await expect(admin.getByText(/INSERT on the table and USAGE on its schema/)).toBeVisible();
+  await admin.screenshot({ path: test.info().outputPath('postgres-destination-user-help.png') });
+  await dialog.getByRole('button', { name: 'About user', exact: true }).click();
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+  await admin.screenshot({ path: test.info().outputPath('postgres-destination-advanced.png') });
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.destinations).toEqual([
+    {
+      id: 'warehouse',
+      type: 'postgres',
+      host: 'db.internal',
+      database: 'logs',
+      user: 'smeltr_writer',
+      table: 'web.access_log',
+    },
+  ]);
+
+  await admin.reload();
+  await expect(admin.getByRole('button', { name: /^warehouse\b/ })).toContainText('web.access_log');
 });
 
 // A10, sources and destinations from a form. A Delta table named in Unity Catalog takes its root and storage

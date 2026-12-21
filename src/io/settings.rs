@@ -362,6 +362,7 @@ pub enum DestinationKind {
     Otlp(OtlpDestinationConfig),
     Iceberg(IcebergDestinationConfig),
     Delta(DeltaDestinationConfig),
+    Postgres(PostgresDestinationConfig),
 }
 
 /// Where a destination sends: one address, or each zone's own.
@@ -444,9 +445,10 @@ impl DestinationKind {
             },
             DestinationKind::Prometheus(_) => Payload::RemoteWrite,
             DestinationKind::Otlp(c) => Payload::Otlp { signal: c.signal },
-            DestinationKind::LogAnalytics(_) | DestinationKind::Iceberg(_) | DestinationKind::Delta(_) => {
-                Payload::Record
-            }
+            DestinationKind::LogAnalytics(_)
+            | DestinationKind::Iceberg(_)
+            | DestinationKind::Delta(_)
+            | DestinationKind::Postgres(_) => Payload::Record,
         }
     }
 
@@ -461,7 +463,8 @@ impl DestinationKind {
             DestinationKind::Http(_)
             | DestinationKind::Prometheus(_)
             | DestinationKind::LogAnalytics(_)
-            | DestinationKind::Otlp(_) => None,
+            | DestinationKind::Otlp(_)
+            | DestinationKind::Postgres(_) => None,
         }
     }
 
@@ -481,6 +484,7 @@ impl DestinationKind {
             DestinationKind::Objects(o) => o.format.other_keys(),
             DestinationKind::Iceberg(i) => Some(&i.other_keys),
             DestinationKind::Delta(d) => Some(&d.other_keys),
+            DestinationKind::Postgres(p) => Some(&p.other_keys),
             DestinationKind::Kafka(k) => k.avro.as_ref().map(|a| &a.other_keys),
             _ => None,
         }
@@ -500,7 +504,10 @@ impl DestinationKind {
             DestinationKind::Delta(c) => crate::io::delta::table::partition_refusal(c, record),
             _ => None,
         };
-        let table = matches!(self, DestinationKind::Iceberg(_) | DestinationKind::Delta(_));
+        let table = matches!(
+            self,
+            DestinationKind::Iceberg(_) | DestinationKind::Delta(_) | DestinationKind::Postgres(_)
+        );
         let mut default = records
             .iter()
             .filter(|(of, _)| table && (self.placement().is_none() || !sets_table.contains(of)))
@@ -519,7 +526,7 @@ impl DestinationKind {
     /// Whether this destination may hold a variant as Parquet's variant, and so reads its bytes (`parquet::Schema`).
     pub(crate) fn holds_native_variants(&self) -> bool {
         match self {
-            DestinationKind::Iceberg(_) | DestinationKind::Delta(_) => true,
+            DestinationKind::Iceberg(_) | DestinationKind::Delta(_) | DestinationKind::Postgres(_) => true,
             DestinationKind::Objects(o) => matches!(
                 o.format,
                 ObjectFormat::Parquet {
@@ -544,7 +551,8 @@ impl DestinationKind {
             | DestinationKind::LogAnalytics(_)
             | DestinationKind::Otlp(_)
             | DestinationKind::Iceberg(_)
-            | DestinationKind::Delta(_) => None,
+            | DestinationKind::Delta(_)
+            | DestinationKind::Postgres(_) => None,
         }
     }
 }
@@ -731,6 +739,19 @@ pub struct DeltaDestinationConfig {
     /// What the table holds of an object's other keys.
     pub other_keys: OtherKeys,
     pub changes: TableChanges,
+}
+
+/// A PostgreSQL table that already exists, which the route's record is written into, each field to the column of its
+/// name. Its schema is never changed.
+#[derive(Clone, Debug)]
+pub struct PostgresDestinationConfig {
+    pub connection: crate::io::postgres::PostgresConnection,
+    /// The table, as `schema.table` or `table`, which the connection's search path finds.
+    pub table: String,
+    /// Delivery units sending at once, each in a transaction of its own.
+    pub in_flight: usize,
+    /// What the table holds of an object's other keys.
+    pub other_keys: OtherKeys,
 }
 
 /// A Databricks Unity Catalog external table, signed in to as a service principal with OAuth client credentials.
@@ -1720,8 +1741,8 @@ pub enum Endpoint {
     /// and sourcetype are read from the document, and every other member is an indexed field.
     #[default]
     Event,
-    /// `/services/collector/raw`: each document as one line of text, which Splunk breaks and timestamps by its
-    /// sourcetype. Index, host, source and sourcetype are the destination's, the same for every line.
+    /// `/services/collector/raw`: each record as one line of text. Host, source and sourcetype are the destination's,
+    /// the same for every line; the index is the request's, so each index a batch names goes in a request of its own.
     Raw,
 }
 

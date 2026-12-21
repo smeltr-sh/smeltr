@@ -40,33 +40,56 @@ pub struct Hec {
     index: Option<String>,
     endpoint: Endpoint,
     acknowledgement: Acknowledgement,
-    /// The endpoint, and on the raw one the destination's index, host, source and sourcetype as its query.
+    /// On the raw endpoint, the destination's sourcetype, source and host as a query, for every request to share.
+    filed: String,
+    /// The endpoint, and on the raw one the destination's index and `filed` as its query.
     path: String,
+}
+
+/// What [`Hec`] sends for a row: on the event endpoint its envelope, on the raw endpoint its line without the newline.
+#[derive(Clone, Debug)]
+pub struct Item {
+    bytes: Vec<u8>,
+    /// On the raw endpoint, the path of a row whose `__destination.index` is not the destination's. The raw endpoint
+    /// takes its index from the request, so such a row goes in a request for its own index. None otherwise.
+    path: Option<String>,
 }
 
 impl Hec {
     pub fn new(config: &SplunkHecDestinationConfig) -> Hec {
-        let path = match config.endpoint {
-            Endpoint::Event => "/services/collector/event".to_string(),
-            Endpoint::Raw => {
-                let query: Vec<String> = [
-                    ("index", &config.index),
-                    ("sourcetype", &config.sourcetype),
-                    ("source", &config.source),
-                    ("host", &config.host),
-                ]
-                .into_iter()
-                .filter_map(|(key, value)| Some(format!("{key}={}", percent_encode(value.as_deref()?))))
-                .collect();
-                format!("/services/collector/raw?{}", query.join("&"))
-            }
-        };
-        Hec {
+        let filed = [
+            ("sourcetype", &config.sourcetype),
+            ("source", &config.source),
+            ("host", &config.host),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some(format!("&{key}={}", percent_encode(value.as_deref()?))))
+        .collect();
+        let mut hec = Hec {
             index: config.index.clone(),
             endpoint: config.endpoint,
             acknowledgement: config.acknowledgement,
-            path,
+            filed,
+            path: "/services/collector/event".to_string(),
+        };
+        if config.endpoint == Endpoint::Raw {
+            hec.path = hec.raw_path(config.index.as_deref());
         }
+        hec
+    }
+
+    /// The raw endpoint's path for a request filed under `index`, or under the token's default index.
+    fn raw_path(&self, index: Option<&str>) -> String {
+        let index = index.map_or(String::new(), |i| format!("&index={}", percent_encode(i)));
+        let query = format!("{index}{}", self.filed);
+        format!("/services/collector/raw?{}", query.trim_start_matches('&'))
+    }
+
+    /// Returns the path of `row` on the raw endpoint when it names an index other than the destination's. None
+    /// otherwise.
+    fn own_path(&self, row: Sent<'_>) -> Option<String> {
+        let own = row.placement.filter(|&own| Some(own) != self.index.as_deref())?;
+        (self.endpoint == Endpoint::Raw).then(|| self.raw_path(Some(own)))
     }
 
     /// The `"index":…,` member that files an event of `row` under its placement's index, or the destination's, where
@@ -76,23 +99,6 @@ impl Hec {
         let mut field = Vec::with_capacity(index.len() + 11);
         push_field(&mut field, "index", index);
         Some(field)
-    }
-
-    /// Why the raw endpoint cannot send `row`: its index is the request's, so a row naming another index would be filed
-    /// under one it did not name.
-    fn raw_refusal(&self, row: Sent<'_>) -> Option<String> {
-        let own = row.placement?;
-        if Some(own) == self.index.as_deref() {
-            return None;
-        }
-        let filed = self
-            .index
-            .as_deref()
-            .map_or("the token's default index".to_string(), |i| format!("{i:?}"));
-        Some(format!(
-            "names the index {own:?}, and the raw endpoint files every row under {filed}; send it to the event \
-             endpoint to pick its own"
-        ))
     }
 }
 
@@ -471,13 +477,16 @@ impl HecAnswer {
 }
 
 impl Protocol for Hec {
-    /// An envelope, or on the raw endpoint a line, without its newline.
-    type Item = Vec<u8>;
+    type Item = Item;
 
     const COPIES: usize = 2;
 
-    fn item_heap(&self, item: &Vec<u8>) -> usize {
-        crate::core::buffer::allocated(item.capacity())
+    fn item_heap(&self, item: &Item) -> usize {
+        let path = item
+            .path
+            .as_ref()
+            .map_or(0, |p| crate::core::buffer::allocated(p.capacity()));
+        crate::core::buffer::allocated(item.bytes.capacity()) + path
     }
 
     fn name(&self) -> &'static str {
@@ -488,47 +497,53 @@ impl Protocol for Hec {
         &self.path
     }
 
-    /// On the event endpoint, the envelope; the placement is the index. On the raw endpoint, the document.
-    fn item(&self, row: Sent<'_>) -> Result<Vec<u8>, String> {
-        if self.endpoint == Endpoint::Raw {
-            return match self.raw_refusal(row) {
-                Some(why) => Err(why),
-                None => Ok(row.payload.to_vec()),
-            };
-        }
+    fn route<'a>(&'a self, item: &'a Item) -> &'a str {
+        item.path.as_deref().unwrap_or(&self.path)
+    }
+
+    /// On the event endpoint, the envelope, which carries the row's index. On the raw endpoint, the line; the row's
+    /// index picks the request it goes in.
+    fn item(&self, row: Sent<'_>) -> Result<Item, String> {
+        let path = self.own_path(row);
         // Transform wrote the envelope, all but the index, which goes first.
-        let (Some(index), Some(members)) = (self.index_field(row), row.payload.strip_prefix(b"{")) else {
-            return Ok(row.payload.to_vec());
+        let envelope = (self.endpoint == Endpoint::Event)
+            .then(|| self.index_field(row))
+            .flatten();
+        let (Some(index), Some(members)) = (envelope, row.payload.strip_prefix(b"{")) else {
+            let bytes = row.payload.to_vec();
+            return Ok(Item { bytes, path });
         };
-        let mut out = Vec::with_capacity(1 + index.len() + members.len());
-        out.push(b'{');
-        out.extend_from_slice(&index);
-        out.extend_from_slice(members);
-        Ok(out)
+        let mut bytes = Vec::with_capacity(1 + index.len() + members.len());
+        bytes.push(b'{');
+        bytes.extend_from_slice(&index);
+        bytes.extend_from_slice(members);
+        Ok(Item { bytes, path })
     }
 
     /// What `item` holds, worked out without copying the payload.
     fn held(&self, row: Sent<'_>) -> usize {
         let len = match self.endpoint {
-            Endpoint::Raw if self.raw_refusal(row).is_some() => return 0,
+            // A row in a request of its own index holds that request's path too. The path is worked out from the row's
+            // item, since this is the exception.
+            Endpoint::Raw if self.own_path(row).is_some() => return super::http::held_by_item(self, row),
             Endpoint::Raw => row.payload.len(),
             Endpoint::Event => match (self.index_field(row), row.payload.first()) {
                 (Some(index), Some(b'{')) => row.payload.len() + index.len(),
                 _ => row.payload.len(),
             },
         };
-        super::http::held_bytes::<Vec<u8>>(len, 1, Self::COPIES)
+        super::http::held_bytes::<Item>(len, 1, Self::COPIES)
     }
 
     /// The item and its newline.
-    fn size(&self, event: &Vec<u8>, _previous: Option<&Vec<u8>>) -> usize {
-        event.len() + 1
+    fn size(&self, item: &Item, _previous: Option<&Item>) -> usize {
+        item.bytes.len() + 1
     }
 
-    fn body(&self, events: &[Vec<u8>]) -> Vec<u8> {
-        let mut body = Vec::with_capacity(events.iter().map(|e| e.len() + 1).sum());
-        for e in events {
-            body.extend_from_slice(e);
+    fn body(&self, items: &[Item]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(items.iter().map(|i| i.bytes.len() + 1).sum());
+        for i in items {
+            body.extend_from_slice(&i.bytes);
             body.push(b'\n');
         }
         body
@@ -671,7 +686,7 @@ mod tests {
             defaults,
             RowValue::Variant(crate::format::row_value::variant_of(json).get()),
         );
-        hec(index).item(sent_as(&payload, None)).unwrap()
+        hec(index).item(sent_as(&payload, None)).unwrap().bytes
     }
 
     fn sent_as<'a>(payload: &'a [u8], placement: Option<&'a str>) -> Sent<'a> {
@@ -735,11 +750,11 @@ mod tests {
         let defaults = HecDefaults::default();
         let payload = text_event(&defaults, b"a \"b\"\n\xff");
         assert_eq!(
-            String::from_utf8(hec(None).item(sent_as(&payload, Some("own"))).unwrap()).unwrap(),
+            String::from_utf8(hec(None).item(sent_as(&payload, Some("own"))).unwrap().bytes).unwrap(),
             "{\"index\":\"own\",\"event\":\"a \\\"b\\\"\\n\u{fffd}\"}"
         );
         assert_eq!(
-            hec(None).item(sent_as(&payload, None)).unwrap(),
+            hec(None).item(sent_as(&payload, None)).unwrap().bytes,
             payload,
             "no index leaves the token's own"
         );
@@ -762,12 +777,29 @@ mod tests {
         }
     }
 
+    /// On the raw endpoint the index is the request's: a row naming another index goes to that index's request, and
+    /// one naming the destination's own, or none, to the destination's.
     #[test]
-    fn the_raw_endpoint_refuses_a_row_naming_another_index() {
-        let raw = Hec::new(&config(Endpoint::Raw, Some("main")));
-        assert_eq!(raw.item(sent_as(b"line", Some("main"))).unwrap(), b"line");
-        let refused = raw.item(sent_as(b"line", Some("other"))).unwrap_err();
-        assert!(refused.contains("\"other\""), "{refused}");
+    fn the_raw_endpoint_sends_a_row_naming_another_index_in_a_request_for_it() {
+        let mut c = config(Endpoint::Raw, Some("main"));
+        c.sourcetype = Some("st 1".into());
+        let raw = Hec::new(&c);
+        let route = |placement| {
+            let item = raw.item(sent_as(b"line", placement)).unwrap();
+            assert_eq!(item.bytes, b"line");
+            raw.route(&item).to_string()
+        };
+        let main = "/services/collector/raw?index=main&sourcetype=st%201";
+        assert_eq!((route(None), route(Some("main"))), (main.to_string(), main.to_string()));
+        assert_eq!(
+            route(Some("a&b")),
+            "/services/collector/raw?index=a%26b&sourcetype=st%201"
+        );
+        let token_default = Hec::new(&config(Endpoint::Raw, None));
+        let item = token_default.item(sent_as(b"line", None)).unwrap();
+        assert_eq!(token_default.route(&item), "/services/collector/raw?");
+        let item = token_default.item(sent_as(b"line", Some("other"))).unwrap();
+        assert_eq!(token_default.route(&item), "/services/collector/raw?index=other");
     }
 
     /// A record's event: `_raw` is the event, `_time` and the filing members file it, the defaults file what it names
