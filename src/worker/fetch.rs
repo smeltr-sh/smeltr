@@ -244,12 +244,12 @@ pub(crate) fn merge_packs(repo_dir: &Path) -> Result<(), String> {
         return Ok(());
     }
     let named: Vec<String> = tips.iter().map(|(name, tip)| format!("{name} at {tip}")).collect();
-    let walking = format!("walking the history of {}", named.join(" and "));
+    let history = format!("reading commit history from {}", named.join(" and "));
     let commits: Vec<_> = repo
         .rev_walk(tips.into_iter().map(|(_, tip)| tip))
         .all()
-        .map_err(|e| failed(&walking, &e))?
-        .map(|info| info.map(|info| info.id).map_err(|e| failed(&walking, &e)))
+        .map_err(|e| failed(&history, &e))?
+        .map(|info| info.map(|info| info.id).map_err(|e| failed(&history, &e)))
         .collect::<Result<_, _>>()?;
 
     let hash = repo.object_hash();
@@ -259,7 +259,7 @@ pub(crate) fn merge_packs(repo_dir: &Path) -> Result<(), String> {
         commits,
         output::count::objects::ObjectExpansion::TreeContents,
     )
-    .map_err(|e| failed("packing the objects the walk reached", &e))?;
+    .map_err(|e| failed("building a pack from the Git objects in the commit history", &e))?;
     let dir = repo_dir.join("objects/pack");
     let old = crate::leader::git::packs_in(&dir)?;
     let kept = crate::leader::git::store_pack(&dir, hash, &pack).map_err(|e| failed("writing the merged pack", &e))?;
@@ -607,7 +607,7 @@ mod tests {
         }
         let refused = merge_packs(&bare).expect_err("a history missing a commit does not merge");
         assert!(
-            refused.contains(&format!("walking the history of {FETCHED_REF} at {head}:")),
+            refused.contains(&format!("reading commit history from {FETCHED_REF} at {head}:")),
             "{refused}"
         );
     }
