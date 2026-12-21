@@ -247,20 +247,33 @@ pub(crate) fn initial_defaults(
         };
         let path = at(path, &t.name);
         let value = t.other.get("initial-default").filter(|v| !v.is_null());
-        if let (Arrow::Struct(fields), Type::Struct(s)) = (field.data_type(), &t.field_type) {
-            if value.is_some() {
-                initial.insert(
-                    t.id.to_string(),
-                    Arc::new(StructArray::new_empty_fields(1, None)) as ArrayRef,
-                );
-            }
-            initial.extend(initial_defaults(fields, &s.fields, &path)?);
-        } else if value.is_some() {
-            initial.insert(
-                t.id.to_string(),
-                single_value(value, &t.field_type, field.data_type(), &path)?,
-            );
+        if value.is_some() {
+            let one = match field.data_type() {
+                Arrow::Struct(_) => Arc::new(StructArray::new_empty_fields(1, None)) as ArrayRef,
+                arrow => single_value(value, &t.field_type, arrow, &path)?,
+            };
+            initial.insert(t.id.to_string(), one);
         }
+        initial.extend(held_defaults(field.data_type(), &t.field_type, &path)?);
+    }
+    Ok(initial)
+}
+
+/// The initial defaults of the fields of type `ty` holds, at any depth, as `initial_defaults` gives them: a struct's
+/// own fields, and those of each struct a list or a map holds. `arrow` is `ty` as the files hold it.
+fn held_defaults(arrow: &Arrow, ty: &Type, path: &str) -> Result<HashMap<String, ArrayRef>, String> {
+    let parts: Vec<&Field> = match (arrow, ty) {
+        (Arrow::Struct(fields), Type::Struct(s)) => return initial_defaults(fields, &s.fields, path),
+        (Arrow::List(element), _) => vec![element],
+        (Arrow::Map(entries, _), _) => match entries.data_type() {
+            Arrow::Struct(parts) => parts.iter().map(AsRef::as_ref).collect(),
+            _ => Vec::new(),
+        },
+        _ => return Ok(HashMap::new()),
+    };
+    let mut initial = HashMap::new();
+    for (field, (_, name, t)) in parts.into_iter().zip(ty.held()) {
+        initial.extend(held_defaults(field.data_type(), &t, &at(path, &name))?);
     }
     Ok(initial)
 }
@@ -1491,6 +1504,28 @@ mod tests {
             http[1].is_nullable() && written.field(1).is_nullable(),
             "an optional column stays optional"
         );
+    }
+
+    /// A required column for the other keys, at any depth, takes a row that has other keys (`parquet::Schema::unfit`).
+    #[test]
+    fn a_required_other_keys_column_takes_a_row_with_other_keys() {
+        use crate::io::parquet::tests::{record_with_other_keys, row_with_other_keys};
+        fn required(fields: &mut [NestedField]) {
+            for field in fields {
+                field.required = true;
+                if let Type::Struct(inner) = &mut field.field_type {
+                    required(&mut inner.fields);
+                }
+            }
+        }
+        let record = record_with_other_keys();
+        let mut table = table_schema(&record, &OtherKeys::default(), None, 0, 2).unwrap().schema;
+        required(&mut table.fields);
+        let route = crate::io::parquet::Schema::route(&record).unwrap();
+        let row = row_with_other_keys(&route, 2, r#"{"j":1}"#);
+        let schema = route.with_other_keys(&OtherKeys::default()).unwrap();
+        let (written, _) = with_field_ids(schema.named(), &table).unwrap();
+        assert_eq!(schema.with_written(written).unfit(&row), None);
     }
 
     #[test]

@@ -57,6 +57,40 @@
       }
     ]
   },
+  "cef": {
+    "steps": [
+      {
+        "id": "parse",
+        "type": "parser",
+        "input": "_raw",
+        "kind": {
+          "type": "cef"
+        },
+        "declared": [
+          {
+            "name": "severity",
+            "type": "i64"
+          }
+        ]
+      }
+    ],
+    "input": [
+      "<134>Dec 21 12:00:00 fw01 CEF:0|Acme|Firewall|5.2|100|Connection denied|7|src=10.0.0.5 act=deny"
+    ],
+    "output": [
+      {
+        "version": "0",
+        "deviceVendor": "Acme",
+        "deviceProduct": "Firewall",
+        "deviceVersion": "5.2",
+        "deviceEventClassId": "100",
+        "name": "Connection denied",
+        "severity": 7,
+        "src": "10.0.0.5",
+        "act": "deny"
+      }
+    ]
+  },
   "csv": {
     "steps": [
       {

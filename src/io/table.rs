@@ -258,7 +258,13 @@ fn maintain_each(mut due: impl FnMut(&mut MaintainedTable) -> Option<Maintenance
         let Some((maintenance, mut keeper)) = taken else {
             continue;
         };
-        keeper.maintain(maintenance, Instant::now() + REWRITING_FOR);
+        // A panic fails this table's run only. The keeper reads the table again at the start of each run, so it is
+        // kept for the next.
+        let run = std::panic::AssertUnwindSafe(|| keeper.maintain(maintenance, Instant::now() + REWRITING_FOR));
+        if let Err(panic) = std::panic::catch_unwind(run) {
+            let panic = crate::logs::panic_text(&*panic);
+            tracing::error!(name: "table_maintenance_panicked", target: "destinations", destination = %key.destination, place = %key.place, %panic, "the table's maintenance failed: the worker tries again at its next run");
+        }
         if let Some(table) = TABLES.lock().get_mut(&key)
             && table.open > 0
             && table.keeper.is_none()
@@ -327,7 +333,8 @@ pub(crate) fn for_each_batch(
     let bad = |e: ParquetError| format!("{path} is no Parquet file this writer reads: {e}");
     let mut held = objects.memory.grant();
     let metadata = Arc::new(footer(objects, path, size, &mut held)?);
-    let options = ArrowReaderOptions::new();
+    // A column reads as its Parquet type says, whatever Arrow type a writer embedded: a string is always `Utf8`.
+    let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
     let reader_metadata = ArrowReaderMetadata::try_new(metadata.clone(), options).map_err(bad)?;
     let descr = metadata.file_metadata().schema_descr();
     let fields = descr.root_schema().get_fields();
@@ -989,6 +996,30 @@ mod tests {
         backdate(Maintenance::Hourly);
         maintain_assigned();
         assert_eq!(runs.lock().len(), 3, "a table no committer has open");
+    }
+
+    /// Maintenance of a table that panics, counting its runs.
+    struct Panics(Arc<crate::sync::Mutex<usize>>);
+
+    impl Maintain for Panics {
+        fn maintain(&mut self, _: Maintenance, _: Instant) {
+            *self.0.lock() += 1;
+            panic!("a file no rule reads");
+        }
+    }
+
+    #[test]
+    fn a_panic_in_one_tables_maintenance_fails_its_run_and_the_others_still_run() {
+        let runs = Arc::new(crate::sync::Mutex::new(0));
+        let _panics = Listed::new(table("s3://b/panics"), Box::new(Panics(runs.clone())));
+        let (keeper, noted) = noted();
+        let _noted = Listed::new(table("s3://b/runs"), keeper);
+        assign(vec![table("s3://b/panics"), table("s3://b/runs")]);
+
+        maintain_now(Maintenance::Hourly);
+        assert_eq!(*noted.lock(), [Maintenance::Hourly]);
+        maintain_now(Maintenance::Hourly);
+        assert_eq!(*runs.lock(), 2, "the table is tried again on a later run");
     }
 
     #[test]

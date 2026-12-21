@@ -12,6 +12,7 @@ mod kafka;
 mod log_analytics;
 mod objects;
 mod otlp;
+mod postgres;
 mod prometheus;
 mod sftp;
 mod splunk_hec;
@@ -26,6 +27,7 @@ pub use self::{
     log_analytics::LogAnalyticsDestinationDto,
     objects::{AzureBlobDestinationDto, GcsDestinationDto, S3DestinationDto},
     otlp::OtlpDestinationDto,
+    postgres::PostgresDestinationDto,
     prometheus::PrometheusDestinationDto,
     sftp::SftpDestinationDto,
     splunk_hec::SplunkHecDestinationDto,
@@ -86,6 +88,7 @@ impl DestinationKindDto {
             DestinationKindDto::LogAnalytics(k) => k,
             DestinationKindDto::Iceberg(k) => k,
             DestinationKindDto::Delta(k) => k,
+            DestinationKindDto::Postgres(k) => k,
         }
     }
 
@@ -105,6 +108,7 @@ impl DestinationKindDto {
             DestinationKindDto::LogAnalytics(k) => k,
             DestinationKindDto::Iceberg(k) => k,
             DestinationKindDto::Delta(k) => k,
+            DestinationKindDto::Postgres(k) => k,
         }
     }
 }

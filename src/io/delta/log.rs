@@ -711,11 +711,18 @@ impl Snapshot {
         Ok(Some(snapshot))
     }
 
-    /// Reads the commits after this version until there are none. Gives how many there were.
+    /// Reads the commits after this version until there are none. Gives how many versions it moved.
     pub(crate) fn advance(&mut self, log: &Log) -> Result<usize, String> {
         let mut read = 0;
         while self.read_next(log)? {
             read += 1;
+        }
+        // Cleanup deleted the next commit once a later checkpoint held it: writing that commit again would put a
+        // second commit in the gap, and no reader reads it.
+        if !checkpoints(log, Some(self.version), self.version)?.is_empty() {
+            let behind = self.version;
+            *self = Snapshot::load(log, &self.app_id)?.ok_or("the table is gone")?;
+            read += usize::try_from(self.version - behind).map_err(|e| e.to_string())?;
         }
         Ok(read)
     }

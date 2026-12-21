@@ -143,11 +143,18 @@ rollback, starts afresh, and one that keeps what it reads reads it all again.
 
 A table a destination maintains is assigned the same way, by the destination
 and the table's location. Every worker writing it lists it while it has the
-table open, and only the assigned worker maintains it after its own commits:
-it expires an Iceberg table's snapshots or cleans a Delta table's log, and
-removes the table's orphan files once a day. The other writers' commits go
-ahead as before. A table's assignment carries no progress, and the leader
-forgets it once no worker it hears lists the table.
+table open, and only the assigned worker maintains it, on a thread of its own:
+
+- Every hour, it expires an Iceberg table's snapshots or cleans a Delta table's
+  log, and rewrites a partition's small files once they add up to the table's
+  target file size.
+- Once a day, it also removes the table's orphan files, and rewrites any
+  partition's small files once there are two.
+
+Each run reads the table again, and changes nothing in a table this writer does
+not support. The other writers' commits go ahead as before. A table's
+assignment carries no progress, and the leader forgets it once no worker it
+hears lists the table.
 
 ## Deploying moves a pointer
 

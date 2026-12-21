@@ -1733,6 +1733,7 @@ fn hash_and_text_functions_work_end_to_end() {
         md = md5("abc");
         named = htmlStrip("<p>&ouml;&alpha;&AMP;</p>");
         scripture = htmlStrip("<script>a</scripture>b</SCRIPT >c");
+        untagged = htmlDecode("Login&nbsp;failed &amp; <b>&#233;&#xE9;</b> &bogus; &");
         bare = parseUrl("report.pdf").extension;
         user = parseUrl("http://alice@example.com/");
         linux = parseUserAgent("Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0").os;
@@ -1753,6 +1754,10 @@ fn hash_and_text_functions_work_end_to_end() {
     assert_eq!(rows[0]["reversed"], serde_json::json!([3, 2, 1]));
     assert_eq!(rows[0]["flow"], "1:LQU9qZlK+B5F3KDmev6m5PMibrg=");
     assert_eq!(rows[0]["signed"], "&#+65;");
+    assert_eq!(
+        rows[0]["untagged"], "Login\u{a0}failed & <b>éé</b> &bogus; &",
+        "htmlDecode decodes references with no tags around them and keeps the tags"
+    );
     assert!(rows[0].get("no_type").is_none(), "an ICMP type past 65535 has no flow");
     assert!(
         rows[0].get("mixed").is_none(),

@@ -53,7 +53,7 @@ slot the tree names, `user.*` for `user`'s and `*` for the record's, and a step
 reaches one only through its object: a spread, a copy or a rename takes it
 with the object, and a read or a write by key reaches a key in it where the
 object is [open](language.md#an-object-is-closed-or-open), each value a
-variant as the column holds it. Only JSON and key-value discover: a field's
+variant as the column holds it. Only JSON, key-value and CEF discover: a field's
 name comes from the record itself. Grok reads its names off the pattern and CSV off its
 ordered column table, so both produce exactly what their field table names: a
 name with no row, or a grok capture with no name, matches and keeps nothing,

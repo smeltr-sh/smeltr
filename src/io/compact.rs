@@ -68,49 +68,78 @@ pub(crate) fn rewrites<P: Ord, F>(
     groups
 }
 
-/// How a file's column is found among the table's, and what a column the file lacks reads as. Delta finds it by its
-/// physical name, and a lacking column reads as null. Iceberg finds it by its field id, and a lacking column reads as
-/// its initial default, which `initial` holds as one row by field id, or as null when it has none.
+/// How a file's column is found among the table's, and what a column the file lacks reads as: the value `initial`
+/// holds as one row under its key, or null when it holds none. Delta finds a column by its physical name, and a
+/// lacking column reads as null, but a materialized partition column as its partition value. Iceberg finds it by its
+/// field id, and a lacking column reads as its initial default.
 #[derive(Debug)]
 pub(crate) enum By {
-    Name,
+    Name { initial: HashMap<String, ArrayRef> },
     FieldId { initial: HashMap<String, ArrayRef> },
 }
 
 impl By {
     fn key<'a>(&self, field: &'a Field) -> Option<&'a str> {
         match self {
-            By::Name => Some(field.name()),
+            By::Name { .. } => Some(field.name()),
             By::FieldId { .. } => field.metadata().get(PARQUET_FIELD_ID_META_KEY).map(String::as_str),
         }
     }
 
     /// Returns the column `field`, filled for `rows` rows, for a file that lacks it, as `By` says.
     fn lacking(&self, field: &Field, rows: usize) -> Result<ArrayRef, String> {
-        let initial = match self {
-            By::FieldId { initial } => self.key(field).and_then(|key| initial.get(key)),
-            By::Name => None,
-        };
-        let Some(one) = initial else {
+        let (By::Name { initial } | By::FieldId { initial }) = self;
+        let Some(one) = self.key(field).and_then(|key| initial.get(key)) else {
             return Ok(new_null_array(field.data_type(), rows));
         };
         let repeated =
             arrow_select::take::take(one, &UInt32Array::from(vec![0; rows]), None).map_err(|e| e.to_string())?;
         // A struct's initial default is `{}`, whose fields each take their own initial default
         // (`iceberg::schema::initial_defaults`).
-        conform(&repeated, field.data_type(), self, &cast)
+        self.conform(&repeated, field.data_type())
     }
-}
 
-/// Returns `array`, a column of a file written before the table widened its type, cast to the table's type `to`. For
-/// example, a 32-bit integer becomes a 64-bit one. Err when a value does not fit `to`.
-pub(crate) fn cast(array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
-    let fails = arrow_cast::CastOptions {
-        safe: false,
-        ..Default::default()
-    };
-    arrow_cast::cast_with_options(array, to, &fails)
-        .map_err(|e| format!("a column is {} in a file and {to} in the table: {e}", array.data_type()))
+    /// Returns `array` as a column of type `to`, as the table's format reads a file's column (`conform`, widening as
+    /// `widen` says).
+    pub(crate) fn conform(&self, array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
+        conform(array, to, self, &|a, to| self.widen(a, to))
+    }
+
+    /// Returns `array`, a column of a file written before the table widened its type, as the table's type `to`. Delta's
+    /// type widening (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#type-widening) and Iceberg's type
+    /// promotions (https://iceberg.apache.org/spec/#schema-evolution) say which widenings are read this way. A narrower
+    /// integer is read as a wider one in both. Err for any other pair, or a value that does not fit `to`.
+    fn widen(&self, array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
+        use Arrow::{Date32, Decimal128, Float32, Float64, Int8, Int16, Int32, Int64, Null, Timestamp};
+        use arrow_schema::TimeUnit::{Microsecond, Nanosecond};
+        let from = array.data_type();
+        let delta = matches!(self, By::Name { .. });
+        let widens = match (from, to) {
+            (Int8, Int16 | Int32 | Int64) | (Int16, Int32 | Int64) | (Int32, Int64) | (Float32, Float64) => true,
+            // Delta's `Decimal(p + k1, s + k2)` where `k1 >= k2 >= 0`, and Iceberg's wider precision of one scale.
+            (Decimal128(p, s), Decimal128(q, t)) if delta => {
+                t >= s && i16::from(*q) - i16::from(*p) >= i16::from(*t) - i16::from(*s)
+            }
+            (Decimal128(p, s), Decimal128(q, t)) => q > p && s == t,
+            (Int8 | Int16 | Int32, Float64) | (Date32, Timestamp(Microsecond, None)) => delta,
+            // Delta's `Decimal(10 + k1, k2)` and `Decimal(20 + k1, k2)` where `k1 >= k2 >= 0`.
+            (Int8 | Int16 | Int32, Decimal128(p, s)) => delta && i16::from(*p) - i16::from(*s) >= 10,
+            (Int64, Decimal128(p, s)) => delta && i16::from(*p) - i16::from(*s) >= 20,
+            (Date32, Timestamp(Nanosecond, None)) | (Null, _) => !delta,
+            _ => false,
+        };
+        if !widens {
+            return Err(format!(
+                "a column is {from} in a file and {to} in the table, which does not widen it so"
+            ));
+        }
+        let fails = arrow_cast::CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        arrow_cast::cast_with_options(array, to, &fails)
+            .map_err(|e| format!("a column is {from} in a file and {to} in the table: {e}"))
+    }
 }
 
 /// Returns the key and value fields of `entries`, a map's entry struct, renamed to `to`'s names and given `to`'s
@@ -131,6 +160,7 @@ pub(crate) fn named_as(entries: &Field, to: &Field) -> Fields {
 
 /// Returns `array` as a column of type `to`. Fields are matched `by`. A struct field `array` lacks takes what `by`
 /// gives it, and one `to` lacks is dropped. Any other difference of type is `differ`'s to settle, and Err is `differ`'s.
+/// Err too when a struct field of `array` has no key to be matched by.
 pub(crate) fn conform(
     array: &ArrayRef,
     to: &Arrow,
@@ -143,6 +173,10 @@ pub(crate) fn conform(
     match (array.data_type(), to) {
         (Arrow::Struct(from), Arrow::Struct(fields)) => {
             let s = array.as_struct();
+            // Its values would be lost: no field of `to` matches it.
+            if let Some(unkeyed) = from.iter().find(|c| by.key(c).is_none()) {
+                return Err(format!("a file's field {} carries no field id", unkeyed.name()));
+            }
             let children = (fields.iter())
                 .map(
                     |f| match from.iter().position(|c| by.key(c).is_some() && by.key(c) == by.key(f)) {
@@ -276,7 +310,7 @@ pub(crate) fn rewrite(
             let rows = batch.num_rows() as u64;
             let from = position;
             position += rows;
-            let batch = conform(&(Arc::new(StructArray::from(batch)) as ArrayRef), &table, by, &cast)?;
+            let batch = by.conform(&(Arc::new(StructArray::from(batch)) as ArrayRef), &table)?;
             let mut columns = batch.as_struct().columns().to_vec();
             for inherited in &input.inherited {
                 columns[inherited.column] = filled(&columns[inherited.column], inherited, from);
@@ -421,13 +455,15 @@ mod tests {
         let offsets = arrow_buffer::OffsetBuffer::from_lengths([1]);
         let map = MapArray::try_new(file, offsets, entries_array, None, false).unwrap();
         for by in [
-            By::Name,
+            By::Name {
+                initial: HashMap::new(),
+            },
             By::FieldId {
                 initial: HashMap::new(),
             },
         ] {
             let to = Arrow::Map(table.clone(), false);
-            let conformed = conform(&(Arc::new(map.clone()) as ArrayRef), &to, &by, &cast).unwrap();
+            let conformed = by.conform(&(Arc::new(map.clone()) as ArrayRef), &to).unwrap();
             let entries = conformed.as_map().entries();
             assert_eq!(entries.column(0).as_string::<i32>().value(0), "k", "{by:?}");
             assert_eq!(
@@ -486,7 +522,12 @@ mod tests {
         )
         .unwrap();
         for (by, table) in [
-            (By::Name, [with_id("a", "1"), with_id("c", "3")]),
+            (
+                By::Name {
+                    initial: HashMap::new(),
+                },
+                [with_id("a", "1"), with_id("c", "3")],
+            ),
             (
                 By::FieldId {
                     initial: HashMap::new(),
@@ -494,20 +535,18 @@ mod tests {
                 [with_id("x", "1"), with_id("c", "3")],
             ),
         ] {
-            let lists = conform(
-                &(Arc::new(list.clone()) as ArrayRef),
-                &Arrow::List(Arc::new(list_of(&table))),
-                &by,
-                &cast,
-            )
-            .unwrap();
-            let maps = conform(
-                &(Arc::new(map.clone()) as ArrayRef),
-                &Arrow::Map(entries_of(&table), false),
-                &by,
-                &cast,
-            )
-            .unwrap();
+            let lists = by
+                .conform(
+                    &(Arc::new(list.clone()) as ArrayRef),
+                    &Arrow::List(Arc::new(list_of(&table))),
+                )
+                .unwrap();
+            let maps = by
+                .conform(
+                    &(Arc::new(map.clone()) as ArrayRef),
+                    &Arrow::Map(entries_of(&table), false),
+                )
+                .unwrap();
             for values in [
                 lists.as_list::<i32>().values().clone(),
                 maps.as_map().entries().column(1).clone(),
@@ -573,7 +612,18 @@ mod tests {
             Ok(Some(v.iter().map(|v| Some(v != Some(5))).collect()))
         };
         let inputs = [older, newer];
-        let written = rewrite(&objects, &inputs, &schema, &By::Name, kept, writer, "lake").unwrap();
+        let written = rewrite(
+            &objects,
+            &inputs,
+            &schema,
+            &By::Name {
+                initial: HashMap::new(),
+            },
+            kept,
+            writer,
+            "lake",
+        )
+        .unwrap();
         assert_eq!(written.rows, 4);
         let bytes = objects
             .runtime
@@ -614,7 +664,18 @@ mod tests {
         let inputs = [put(&objects, "t/a.parquet", &file)];
         let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
         let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
-        let written = rewrite(&objects, &inputs, &schema, &By::Name, |_, _| Ok(None), writer, "lake").unwrap();
+        let written = rewrite(
+            &objects,
+            &inputs,
+            &schema,
+            &By::Name {
+                initial: HashMap::new(),
+            },
+            |_, _| Ok(None),
+            writer,
+            "lake",
+        )
+        .unwrap();
         let bytes = (objects.runtime)
             .block_on(async {
                 objects
@@ -636,7 +697,64 @@ mod tests {
     }
 
     #[test]
-    fn a_value_that_does_not_fit_the_tables_type_fails_the_rewrite() {
+    fn a_column_widens_only_as_its_tables_format_reads_it() {
+        use arrow_schema::TimeUnit::{Microsecond, Nanosecond};
+        let (delta, iceberg) = (
+            By::Name {
+                initial: HashMap::new(),
+            },
+            By::FieldId {
+                initial: HashMap::new(),
+            },
+        );
+        let widens = |by: &By, from: ArrayRef, to: Arrow| by.widen(&from, &to).is_ok();
+        let ints = || Arc::new(arrow_array::Int32Array::from(vec![7])) as ArrayRef;
+        let dates = || Arc::new(arrow_array::Date32Array::from(vec![7])) as ArrayRef;
+        let decimals = || {
+            Arc::new(
+                arrow_array::Decimal128Array::from(vec![7])
+                    .with_precision_and_scale(5, 1)
+                    .unwrap(),
+            ) as ArrayRef
+        };
+        for (to, in_delta, in_iceberg) in [
+            (Arrow::Int64, true, true),
+            (Arrow::Float64, true, false),
+            (Arrow::Decimal128(10, 0), true, false),
+            (Arrow::Decimal128(9, 0), false, false),
+            (Arrow::Utf8, false, false),
+        ] {
+            assert_eq!(widens(&delta, ints(), to.clone()), in_delta, "Delta, int to {to}");
+            assert_eq!(widens(&iceberg, ints(), to.clone()), in_iceberg, "Iceberg, int to {to}");
+        }
+        for (to, in_delta, in_iceberg) in [
+            (Arrow::Decimal128(7, 1), true, true),
+            (Arrow::Decimal128(7, 2), true, false),
+            (Arrow::Decimal128(6, 2), true, false),
+            (Arrow::Decimal128(6, 3), false, false),
+        ] {
+            assert_eq!(
+                widens(&delta, decimals(), to.clone()),
+                in_delta,
+                "Delta, decimal(5, 1) to {to}"
+            );
+            assert_eq!(
+                widens(&iceberg, decimals(), to.clone()),
+                in_iceberg,
+                "Iceberg, decimal(5, 1) to {to}"
+            );
+        }
+        assert!(widens(&delta, dates(), Arrow::Timestamp(Microsecond, None)));
+        assert!(!widens(&delta, dates(), Arrow::Timestamp(Nanosecond, None)));
+        assert!(widens(&iceberg, dates(), Arrow::Timestamp(Nanosecond, None)));
+        // An INT96 timestamp reads as nanoseconds, which neither format narrows to microseconds.
+        let int96 = Arc::new(arrow_array::TimestampNanosecondArray::from(vec![7])) as ArrayRef;
+        assert!(!widens(&delta, int96.clone(), Arrow::Timestamp(Microsecond, None)));
+        assert!(!widens(&iceberg, int96, Arrow::Timestamp(Microsecond, None)));
+    }
+
+    #[test]
+    fn a_column_of_a_type_that_does_not_widen_to_the_tables_fails_the_rewrite() {
         let objects = objects();
         let file = RecordBatch::try_new(
             Arc::new(ArrowSchema::new(vec![Field::new("v", Arrow::Utf8, true)])),
@@ -646,8 +764,18 @@ mod tests {
         let inputs = [put(&objects, "t/a.parquet", &file)];
         let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
         let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
-        let Err(refused) = rewrite(&objects, &inputs, &schema, &By::Name, |_, _| Ok(None), writer, "lake") else {
-            panic!("a string cast to a 64-bit integer was written");
+        let Err(refused) = rewrite(
+            &objects,
+            &inputs,
+            &schema,
+            &By::Name {
+                initial: HashMap::new(),
+            },
+            |_, _| Ok(None),
+            writer,
+            "lake",
+        ) else {
+            panic!("a string was written as a 64-bit integer");
         };
         assert!(
             refused.contains("a column is Utf8 in a file and Int64 in the table"),

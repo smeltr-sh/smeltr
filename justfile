@@ -649,7 +649,10 @@ live-tests: live-up
     t cargo test --test integration event_hubs_live_fuzz::
     t cargo test --lib io::sftp::tests::live_ -- --test-threads=4
     t cargo test --test integration git_remote_live_tests:: -- --test-threads=4
-    t cargo test --test integration postgres_live_tests:: -- --test-threads=4
+    t cargo test --test integration postgres_live_tests:: -- --test-threads=4 --skip senders_hold
+    # Measures this process's memory, so it runs alone.
+    t cargo test --test integration postgres_live_tests::a_table_destination_s_senders_hold -- --test-threads=1
+    t cargo test --test integration postgres_live_fuzz::
     t cargo test --test integration mysql_live_tests:: -- --test-threads=4
     t cargo test --test integration sql_live_fuzz::
     t cargo test --test integration receiver_tests::an_opentelemetry_

@@ -78,12 +78,24 @@
           {
             "text": "You can also file a row by holding it until it lifts, then dragging it onto a folder's band. Drop it on no folder to take it out of its folder.",
             "prs": [1598]
+          },
+          {
+            "text": "To parse Common Event Format (CEF) logs, choose CEF in a Parser step. Declare fields manually or select Suggest fields. When you start a pipeline from a CEF capture, Smeltr now adds a Parser step instead of a Code step.",
+            "prs": [1651]
+          },
+          {
+            "text": "Use `htmlDecode()` to decode HTML character references without removing tags. It decodes plain text too: `A &amp; B` becomes `A & B`.",
+            "prs": [1653]
           }
         ]
       },
       {
         "title": "Sources and destinations",
         "items": [
+          {
+            "text": "Smeltr can now write to an existing PostgreSQL table. It matches fields to columns by name. If a row violates a constraint, Smeltr refuses that record and writes the other valid rows in the batch.",
+            "prs": [1649]
+          },
           {
             "text": "An Iceberg destination now writes each column's statistics as the table's metrics settings ask: `write.metadata.metrics.default`, `write.metadata.metrics.column.<name>` and `write.metadata.metrics.max-inferred-column-defaults`. A table that sets none gets statistics for its first 100 columns and none for the rest. This keeps the manifests of a table with many columns small. Before, every column got statistics, with a string's bounds cut to 16 characters, whatever the table set.",
             "prs": [1586]

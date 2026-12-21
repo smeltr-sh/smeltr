@@ -153,6 +153,65 @@ it.each<[string, DestinationDto]>([
   expect(name?.querySelector('.pop')?.textContent).toContain('__destination.table');
 });
 
+it('edits a PostgreSQL destination’s connection and table, and leaves the port out at its default', () => {
+  const destination = $state<DestinationDto>({
+    id: 'out',
+    type: 'postgres',
+    host: '',
+    database: '',
+    user: '',
+    table: '',
+  });
+  const target = document.body.appendChild(document.createElement('div'));
+  shown = mount(DestinationFields, {
+    target,
+    props: { destination, kafka: NO_KAFKA_FACTS },
+  });
+  flushSync();
+  const typeInto = (placeholder: string, text: string) => {
+    const input = target.querySelector<HTMLInputElement>(`input[placeholder="${placeholder}"]`)!;
+    input.value = text;
+    input.dispatchEvent(new Event('input'));
+  };
+  typeInto('db.internal', 'db.example');
+  typeInto('public.access_log', 'web.access');
+  flushSync();
+  expect(destination).toMatchObject({ host: 'db.example', table: 'web.access' });
+  expect('port' in destination).toBe(false);
+  // Turning TLS off takes the TLS settings off with it.
+  const tls = [...target.querySelectorAll('select')].find((s) =>
+    [...s.options].some((o) => o.value === 'disable'),
+  )!;
+  tls.value = 'disable';
+  tls.dispatchEvent(new Event('change', { bubbles: true }));
+  flushSync();
+  expect(destination).toMatchObject({ tls: 'disable' });
+});
+
+it('offers a PostgreSQL destination its other keys in one column or dropped, never a column each', () => {
+  const destination = $state<DestinationDto>({
+    id: 'out',
+    type: 'postgres',
+    host: 'db.internal',
+    database: 'logs',
+    user: 'w',
+    table: 't',
+    // Set, so Advanced starts open.
+    otherKeys: 'drop',
+  });
+  const target = document.body.appendChild(document.createElement('div'));
+  shown = mount(DestinationFields, {
+    target,
+    props: { destination, kafka: NO_KAFKA_FACTS },
+  });
+  flushSync();
+  const otherKeys = [...target.querySelectorAll('select')].find((s) =>
+    [...s.options].some((o) => o.value === 'drop'),
+  )!;
+  expect([...otherKeys.options].map((o) => o.value)).toEqual(['column', 'drop']);
+  expect(target.textContent).not.toContain('a column each');
+});
+
 it.each([
   [
     'sourcetype',

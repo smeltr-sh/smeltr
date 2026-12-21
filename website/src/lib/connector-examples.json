@@ -195,6 +195,15 @@
       { "name": "user_name", "type": "str" }
     ]
   },
+  "postgresDestination": {
+    "id": "warehouse",
+    "type": "postgres",
+    "host": "db.internal",
+    "database": "logs",
+    "user": "smeltr_writer",
+    "password": "PG_PASSWORD",
+    "table": "web.access_log"
+  },
   "mysqlSource": {
     "id": "auth-events",
     "type": "mysql",

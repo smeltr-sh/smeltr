@@ -1669,7 +1669,7 @@ fn run(seed: u64) -> Result<(), String> {
 }
 
 impl Run {
-    /// Runs maintenance on the table once, as the worker holding it does every hour and every day.
+    /// Runs maintenance on the table once, as the assigned worker does every hour and every day.
     fn maintain(&mut self) -> Result<(), String> {
         let before = self.latest();
         let maintenance = if self.rng.chance(2) {

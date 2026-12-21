@@ -121,7 +121,7 @@ export type { StartPosition, StopPosition } from './kafka';
 import type { Answer, AnswerName, ExceptionsDto } from './exceptions';
 export type { Answer, ExceptionsDto } from './exceptions';
 
-/** Where an SQL source connects, and what it reads: `postgres` and `mysql` alike. */
+/** Where an SQL source or destination connects, and as whom. */
 export interface SqlConnection extends TlsDto {
   id: string;
   host: string;
@@ -133,6 +133,10 @@ export interface SqlConnection extends TlsDto {
   password?: SecretRef;
   /** Absent is `require`, which encrypts and verifies the server's certificate and name. */
   tls?: 'require' | 'disable';
+}
+
+/** Where an SQL source connects, and what it reads: `postgres` and `mysql` alike. */
+export interface SqlRead extends SqlConnection {
   /** A `SELECT` or a `WITH`, with no `ORDER BY` or `LIMIT` of its own. */
   query: string;
   mode: SqlMode;
@@ -366,8 +370,8 @@ export type SourceSettings =
          * takes no framing but `syslog`. */
         transport?: 'tcp' | 'udp';
       })
-  | (SqlConnection & { type: 'postgres' })
-  | (SqlConnection & { type: 'mysql' })
+  | (SqlRead & { type: 'postgres' })
+  | (SqlRead & { type: 'mysql' })
   | { id: string; type: 'metrics'; bucketSeconds: number }
   | {
       id: string;
@@ -826,7 +830,15 @@ export type DestinationSettings =
         /** Seconds files stay open before they are committed. Within `LIMITS.fileIntervalSecs`. */
         fileIntervalSecs?: number;
       } & OtherKeys &
-      TableChanges);
+      TableChanges)
+  | (SqlConnection & {
+      type: 'postgres';
+      exceptions?: ExceptionsDto;
+      /** The table, as `schema.table` or `table`. It must exist. */
+      table: string;
+      inFlight?: number;
+      stallAfterSecs?: number;
+    } & OtherKeys);
 
 /** Whether a table destination creates its missing table, adds the record's new fields to it as columns, and
  * maintains it after each commit. Absent is on: the config names one only to turn it off. */

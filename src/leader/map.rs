@@ -128,6 +128,7 @@ impl From<&crate::io::settings::DestinationKind> for System {
             | DestinationKind::Otlp(_) => System::Http,
             DestinationKind::Iceberg(_) => System::Iceberg,
             DestinationKind::Delta(_) => System::Delta,
+            DestinationKind::Postgres(_) => System::Postgres,
         }
     }
 }

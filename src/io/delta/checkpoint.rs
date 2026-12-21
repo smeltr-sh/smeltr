@@ -47,6 +47,7 @@ use super::log::{
     Action, Checkpoint, DeletionVector, Entry, FileAction, Log, Metadata, Name, Snapshot, each_since, file_key,
     last_checkpoint,
 };
+use super::table::Fit;
 
 /// Where a V2 checkpoint's sidecars are, under `_delta_log/`.
 const SIDECARS: &str = "_sidecars";
@@ -178,7 +179,8 @@ pub(crate) fn for_each_file_batch(
 ///
 /// A file stays when any part of its path under the root starts with `_` or `.`: Delta keeps its log and its change
 /// data under such names (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#change-data-files).
-pub(crate) fn sweep(log: &Log, root: &Location, snapshot: &Snapshot) -> Result<usize, String> {
+pub(crate) fn sweep(log: &Log, root: &Location, fit: &Fit) -> Result<usize, String> {
+    let snapshot = fit.snapshot();
     let retention = retention_ms(&snapshot.metadata, "delta.deletedFileRetentionDuration")?.unwrap_or(7 * DAY_MS);
     let (mut reachable, mut held) = (HashSet::new(), log.grant());
     let mut reach = |names: Names| -> Result<(), String> {
@@ -387,7 +389,10 @@ impl Out {
 /// Returns `array` as a column of type `to`. Fields are matched by name. A struct field `array` lacks is filled with
 /// null, and one `to` lacks is dropped. Any other type is converted through its JSON. Err when that conversion fails.
 fn conform(array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
-    compact::conform(array, to, &By::Name, &|array: &ArrayRef, to: &Arrow| {
+    let by_name = By::Name {
+        initial: HashMap::new(),
+    };
+    compact::conform(array, to, &by_name, &|array: &ArrayRef, to: &Arrow| {
         let values = (0..array.len())
             .map(|row| to_json(array, row))
             .collect::<Result<Vec<_>, String>>()?;
@@ -854,7 +859,10 @@ fn retention_ms(metadata: &Metadata, key: &str) -> Result<Option<i64>, String> {
 /// Delta protocol says (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#metadata-cleanup). `newest` is the
 /// table's newest checkpoint. A V2 checkpoint's sidecars are left to the writer that wrote them. Err when the log
 /// cannot be listed, an entry cannot be deleted, or the table's log retention is not a duration it reads.
-pub(crate) fn clean(log: &Log, metadata: &Metadata, newest: &Checkpoint, now: i64) -> Result<(), String> {
+pub(crate) fn clean(log: &Log, fit: &Fit, now: i64) -> Result<(), String> {
+    let (metadata, Some(newest)) = (&fit.snapshot().metadata, &fit.snapshot().checkpoint) else {
+        return Ok(());
+    };
     if metadata.flag("delta.enableExpiredLogCleanup") == Some(false) {
         return Ok(());
     }
@@ -1452,7 +1460,7 @@ pub(crate) mod tests {
         let snapshot = load(&log);
         assert_eq!(snapshot.since.actions.len(), 1);
         assert_eq!(
-            sweep(&log, &root, &snapshot),
+            sweep(&log, &root, &Fit::of(load(&log)).unwrap()),
             Ok(0),
             "every file is younger than the retention"
         );
@@ -1465,7 +1473,7 @@ pub(crate) mod tests {
             store.aged.lock().insert(key, 2);
         }
         let log_before = listed("t/_delta_log");
-        assert_eq!(sweep(&log, &root, &snapshot), Ok(2));
+        assert_eq!(sweep(&log, &root, &Fit::of(load(&log)).unwrap()), Ok(2));
         let left = listed("t");
         assert!(
             left.iter()
@@ -1504,7 +1512,7 @@ pub(crate) mod tests {
         let snapshot = load(&log);
         assert_eq!(snapshot.checkpoint.as_ref().unwrap().sidecars.len(), 1);
 
-        assert_eq!(sweep(&log, &root, &snapshot), Ok(1));
+        assert_eq!(sweep(&log, &root, &Fit::of(load(&log)).unwrap()), Ok(1));
         let listing = runtime.block_on(store.inner.list(Some(&Path::from("t"))).collect::<Vec<_>>());
         let left: Vec<String> = listing.into_iter().map(|m| m.unwrap().location.to_string()).collect();
         assert!(left.contains(&"t/side.parquet".to_string()), "{left:?}");
@@ -1724,6 +1732,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_snapshot_whose_next_commit_cleanup_deleted_reads_the_table_again_from_the_later_checkpoint() {
+        let (_, log) = table();
+        create(&log, &[], &["a0"]);
+        let mut behind = load(&log);
+        ours(&log, 1, &["a1"]);
+        ours(&log, 2, &["a2"]);
+        write(&log, &load(&log)).unwrap();
+        log.delete(&commit_name(1)).unwrap();
+
+        assert_eq!(behind.advance(&log), Ok(2));
+        assert_eq!((behind.version, behind.our_version()), (2, Some(2)));
+    }
+
+    #[test]
     fn a_file_action_of_the_wrong_type_is_refused() {
         let value = json!({"path": 5});
         let schema = checkpoint_schema();
@@ -1933,11 +1955,11 @@ pub(crate) mod tests {
             if version % 2 == 0 {
                 // The entries before a checkpoint must be older than the time it is written at.
                 std::thread::sleep(Duration::from_millis(5));
-                let snapshot = load(log);
-                let checkpoint = write(log, &snapshot).unwrap();
+                let checkpoint = write(log, &load(log)).unwrap();
                 if clean_log {
                     // Cleaned as of the time the checkpoint was written, which is not yet past the retention.
-                    clean(log, &snapshot.metadata, &checkpoint, checkpoint.files[0].modified).unwrap();
+                    let fit = Fit::of(load(log)).unwrap();
+                    clean(log, &fit, checkpoint.files[0].modified).unwrap();
                 }
                 checkpoints.push(checkpoint);
             }
