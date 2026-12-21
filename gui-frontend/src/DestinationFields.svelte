@@ -839,8 +839,12 @@
       {/if}
       <Field field="compression" label="compression">
         {#snippet help()}
-          How each object is compressed; the key's extension says which. Parquet and Avro compress
-          inside the file. zstd is strongly recommended for both compression ratio and speed.
+          How each file is compressed. The default is zstd. The file name's extension shows the
+          compression. Parquet and Avro compress inside the file, so they keep their <code
+            >.parquet</code
+          >
+          and <code>.avro</code> extensions. zstd is strongly recommended for both compression ratio and
+          speed.
         {/snippet}
         <select
           value={o.compression ?? 'zstd'}

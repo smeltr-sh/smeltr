@@ -27,7 +27,7 @@
             "prs": [1627, 1633]
           },
           {
-            "text": "Scripts that save an S3, GCS, Azure Blob, SFTP or Kafka destination without `compression`: after the upgrade, these destinations compress with zstd. To keep the previous compression, set `compression` to `gzip` for S3, GCS, Azure Blob and SFTP, and to `none` for Kafka. Destinations saved before the upgrade keep their compression.",
+            "text": "Scripts that create or update an S3, GCS, Azure Blob, SFTP or Kafka destination without `compression`: after the upgrade, the destination compresses with zstd. For Parquet and Avro, zstd applies inside the file. Destinations saved before the upgrade keep their compression. To keep the old default, set `compression` to `gzip` for S3, GCS, Azure Blob and SFTP, and to `none` for Kafka.",
             "prs": [1672]
           }
         ]
