@@ -19,9 +19,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod assigned;
 pub mod capture;
 pub mod child;
-pub mod held;
 pub(crate) mod memory;
 mod outbox;
 mod slot;
@@ -287,13 +287,14 @@ pub(crate) mod tests {
         }
     }
 
-    /// Progress of `source` with one entry, padded so that it weighs `weight` as [`super::held::backlog`] weighs it.
+    /// Progress of `source` with one entry, padded so that it weighs `weight` as [`super::assigned::backlog`] weighs
+    /// it.
     pub(crate) fn progress_weighing(source: &str, weight: usize) -> heartbeat::SourceProgress {
         let mut p = progress_of(source, 1, "c");
         p.progress.added[0].item.clear();
-        let pad = weight - super::held::backlog(std::slice::from_ref(&p));
+        let pad = weight - super::assigned::backlog(std::slice::from_ref(&p));
         p.progress.added[0].item = "x".repeat(pad);
-        assert_eq!(super::held::backlog(std::slice::from_ref(&p)), weight);
+        assert_eq!(super::assigned::backlog(std::slice::from_ref(&p)), weight);
         p
     }
 
@@ -304,8 +305,8 @@ pub(crate) mod tests {
             .sum()
     }
 
-    pub(crate) fn hold_of(source: &str, cursor: &str) -> heartbeat::Hold {
-        heartbeat::Hold {
+    pub(crate) fn assignment_of(source: &str, cursor: &str) -> heartbeat::Assignment {
+        heartbeat::Assignment {
             key: source_key(source),
             cursor: Some(cursor.to_string()),
         }
@@ -733,7 +734,7 @@ pub(crate) mod tests {
     /// which had written nothing after 5 seconds in nightly run 50633496329.
     pub(crate) const RUNTIME_WRITES_WITHIN: Duration = Duration::from_secs(30);
 
-    /// Route the holds until `file` records `frames` holds frames, and answer them.
+    /// Route the assignments until `file` records `frames` assignments frames, and answer them.
     pub(crate) fn routed_until(
         supervisor: &Supervisor,
         handle: &mut child::RuntimeHandle,
@@ -741,10 +742,10 @@ pub(crate) mod tests {
         frames: usize,
     ) -> Vec<String> {
         let mut seen = Vec::new();
-        crate::wait::wait_for("the holds to be sent", RUNTIME_WRITES_WITHIN, || {
-            assert!(!supervisor.route_holds(Some(&mut *handle)));
+        crate::wait::wait_for("the assignments to be sent", RUNTIME_WRITES_WITHIN, || {
+            assert!(!supervisor.route_assignments(Some(&mut *handle)));
             seen = (std::fs::read_to_string(file).unwrap_or_default().lines())
-                .filter(|l| l.contains(r#""kind":"holds""#))
+                .filter(|l| l.contains(r#""kind":"assignments""#))
                 .map(str::to_string)
                 .collect();
             (seen.len() >= frames).then(|| seen.clone())

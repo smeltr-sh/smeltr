@@ -72,7 +72,7 @@ input among workers is one of three things:
 | kind | who divides the input | when it has no room |
 |---|---|---|
 | shared | the source's own protocol, among a group's members | stops fetching its shards and keeps its membership |
-| single-worker | the leader, which holds the source for one worker ([control plane](control-plane.md#holds)) | stops reading |
+| single-worker | the leader, which assigns the source to one worker ([control plane](control-plane.md#assignments)) | stops reading |
 | receiver | the senders, or a balancer in front of the group | answers busy at once, or stops reading a streaming connection |
 
 Sources of one group and connection share one client, so a worker pays for
@@ -86,7 +86,8 @@ they take more than it was sized for, it stops fetching until every batch its
 sources handed over has committed, then closes and is built again for what
 was measured, so it reads on from what committed. Every source on it waits for
 the slowest of them. A single-worker source hands over its progress after
-each commit, and whichever worker holds it next resumes from there.
+each commit, and whichever worker it is assigned to next resumes
+from there.
 
 A receiver answers a request once it is in the inbox, so a sender never waits
 on a destination; a stop delivers what the inbox holds, and a crash loses

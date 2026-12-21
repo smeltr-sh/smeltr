@@ -53,39 +53,39 @@ export function unmatchedRate(reading: NodeReadingDto | undefined): number | nul
   return (reading?.unmatched ?? 0) > 0 ? reading!.unmatched! : null;
 }
 
-/** How long a holder may go unheard before its line says so: several of a worker's heartbeats, so one late beat
- * says nothing. */
-export const HOLDER_QUIET_MS = 10_000;
+/** How long an assigned worker may go unheard before its line says so: several of a worker's heartbeats, so one late
+ * beat says nothing. */
+export const ASSIGNED_WORKER_QUIET_MS = 10_000;
 
-/** Which worker holds a listing source and how many entries its ledger has, as a card or a row says it: `held by
- * w-1 · 1,204 in ledger`, with when the holder was last heard once it has gone quiet. `null` when no worker holds
- * it. */
-export function holding(
+/** Which worker a single-worker source is assigned to and how many entries its ledger has, as a card or a row says
+ * it: `assigned to w-1 · 1,204 in ledger`, with when that worker was last heard once it has gone quiet. `null` when
+ * the source is assigned to no worker. */
+export function assignment(
   reading: NodeReadingDto | undefined,
   now: number = Date.now(),
 ): string | null {
-  if (reading?.holder === undefined) return null;
-  const heard = reading.holderHeardMillis;
+  if (reading?.assignedWorker === undefined) return null;
+  const heard = reading.assignedWorkerHeardMillis;
   const quiet =
     heard === undefined
       ? ', not heard since the leader started'
-      : now - heard > HOLDER_QUIET_MS
+      : now - heard > ASSIGNED_WORKER_QUIET_MS
         ? `, last heard ${ago(heard / 1000, now)}`
         : '';
   const ledger =
     // A source that deletes, moves or keeps a cursor has no ledger, and its 0 would read as a fault.
     !reading.ledgerEntries ? '' : ` · ${rows(reading.ledgerEntries)} in ledger`;
-  return `held by ${reading.holder}${quiet}${ledger}`;
+  return `assigned to ${reading.assignedWorker}${quiet}${ledger}`;
 }
 
-/** Who holds a source in each of `readings`' groups, one `holding` per group that has a holder, joined. `byGroup`
- * names each group first, for a scope whose sources run in every group. */
-export function holdings(readings: NodeReadingDto[], byGroup: boolean): string {
+/** Which worker a source is assigned to in each of `readings`' groups, one `assignment` per group that has one,
+ * joined. `byGroup` names each group first, for a scope whose sources run in every group. */
+export function assignments(readings: NodeReadingDto[], byGroup: boolean): string {
   return readings
     .flatMap((r) => {
-      const held = holding(r);
-      if (held === null) return [];
-      return [byGroup ? `${r.group}: ${held}` : held];
+      const assigned = assignment(r);
+      if (assigned === null) return [];
+      return [byGroup ? `${r.group}: ${assigned}` : assigned];
     })
     .join('; ');
 }
@@ -396,7 +396,7 @@ export function perSecond(rate: number): string {
 }
 
 /** What a card says about its reading, in one line: the rate, then a source's lag or the worker
- * holding it, or a destination's busiest buffer, which also fills the card's bar. `null` for a pipeline, which
+ * assigned to it, or a destination's busiest buffer, which also fills the card's bar. `null` for a pipeline, which
  * reports nothing of its own. */
 export type CardLine = {
   rate: string;
@@ -434,7 +434,7 @@ export function cardLine(node: MapNode, reading: NodeReadingDto | undefined): Ca
           ? `${perSecond(unmatched)}/s unmatched`
           : reading?.lag !== undefined
             ? `lag ${rows(reading.lag)}${has(reading, 'lagClimbing') ? ' ↑' : ''}`
-            : (holding(reading) ?? '');
+            : (assignment(reading) ?? '');
     return { rate, note, level };
   }
   const fill = reading?.queue?.busiest;

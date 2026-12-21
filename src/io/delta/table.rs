@@ -3147,9 +3147,9 @@ mod tests {
     }
 
     #[test]
-    fn the_holder_s_maintenance_removes_orphan_files_once_a_day_and_any_other_none() {
+    fn the_assigned_worker_s_maintenance_removes_orphan_files_once_a_day_and_any_other_none() {
         let record = st(&[("a", DataType::Str)]);
-        let orphans = |maintain_table: bool, held: bool| {
+        let orphans = |maintain_table: bool, assigned: bool| {
             let table = Table::new();
             let mut meta = table.open(&record, &[]).unwrap().snapshot.metadata.clone();
             // No retention, so a file put before the sweep is old enough to go.
@@ -3163,7 +3163,11 @@ mod tests {
                 .open_changing(&record, &[], &OtherKeys::default(), changes)
                 .unwrap();
             // As the leader would, once the worker lists the table.
-            crate::io::table::hold(if held { crate::io::table::listed() } else { Vec::new() });
+            crate::io::table::assign(if assigned {
+                crate::io::table::listed()
+            } else {
+                Vec::new()
+            });
             let put = |key: &str| {
                 let path = Path::from(key);
                 table
@@ -3174,9 +3178,9 @@ mod tests {
             let left = |key: &str| table.runtime.block_on(table.store.inner.head(&Path::from(key))).is_ok();
             put("tbl/first.parquet");
             committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
-            crate::io::table::maintain_held();
+            crate::io::table::maintain_assigned();
             put("tbl/second.parquet");
-            crate::io::table::maintain_held();
+            crate::io::table::maintain_assigned();
             (left("tbl/first.parquet"), left("tbl/second.parquet"))
         };
 

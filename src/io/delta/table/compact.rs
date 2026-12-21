@@ -1,5 +1,5 @@
-//! Compaction of a Delta table. The table's holder takes the live files from its newest checkpoint, rewrites each
-//! group of a partition's small files (`compact::rewrites`) into one file without the rows their deletion vectors
+//! Compaction of a Delta table. The table's assigned worker takes the live files from its newest checkpoint, rewrites
+//! each group of a partition's small files (`compact::rewrites`) into one file without the rows their deletion vectors
 //! delete, and commits it in place of the group, as data the table already had (`dataChange` false). A row keeps its
 //! row id and commit version when the table tracks rows: the new file holds them in the table's materialized columns.
 //! Before each commit the log is read since the checkpoint, and a group another writer removed or gave a deletion

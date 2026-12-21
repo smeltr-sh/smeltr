@@ -108,17 +108,18 @@
     <dd>
       Check that the object's name starts with <code>prefix</code>, and that the poll interval has
       passed. With <code>start</code> <code>new</code>, the source does not read what was there when
-      it first started until it changes. The worker log of the holder says why a listing failed,
-      such as a missing role.
+      it first started until it changes. The worker log of the assigned worker says why a listing
+      failed, such as a missing role.
     </dd>
     <dt><strong>The worker column is empty</strong></dt>
     <dd>
-      No worker holds the source: check that a worker of its group runs the deployment that has it.
+      The source is assigned to no worker: check that a worker of its group runs the deployment that
+      has it.
     </dd>
-    <dt><strong>The holder was last heard some time ago</strong></dt>
+    <dt><strong>The worker column says last heard</strong></dt>
     <dd>
-      The leader has not heard from that worker. It gives the hold to another worker after three
-      heartbeat intervals without hearing from the holder.
+      The leader has not heard from that worker. It assigns the source to another worker after three
+      heartbeat intervals without hearing from the assigned worker.
     </dd>
     <dt><strong>An object stays under the prefix</strong></dt>
     <dd>
@@ -144,19 +145,19 @@
     or framed lz4 object first and reads any other as it is.
   </p>
   <p>
-    One worker of the group holds the source and reads it; every other worker running it reads
-    nothing. The leader chooses the holder from the workers' heartbeats. The leader gives the hold
-    to another worker after three heartbeat intervals without hearing from the holder, and that
-    worker resumes from the last progress the leader kept. That worker delivers again what the
-    previous holder delivered after that progress.
+    One worker of the group is assigned the source and reads it; every other worker running it reads
+    nothing. The leader chooses the assigned worker from the workers' heartbeats. The leader assigns
+    the source to another worker after three heartbeat intervals without hearing from the assigned
+    worker, and that worker resumes from the last progress the leader kept. That worker delivers
+    again what the previous assigned worker delivered after that progress.
   </p>
   <p>
     With <code>afterCommit</code> <code>keep</code>, the progress is a <strong>ledger</strong>: each
     object read, by name and ETag. When an object's ETag changes, the source reads the object again,
-    whole. The holder records an object in it once Smeltr delivers every record of the object and
-    reports it to the leader on its heartbeats, so the next holder reads only what is not in it. An
-    object that leaves the bucket leaves the ledger. Every listing walks the whole prefix, so a
-    large prefix costs a full listing each poll.
+    whole. The assigned worker records an object in it once Smeltr delivers every record of the
+    object and reports it to the leader on its heartbeats, so the next assigned worker reads only
+    what is not in it. An object that leaves the bucket leaves the ledger. Every listing walks the
+    whole prefix, so a large prefix costs a full listing each poll.
   </p>
   <p>
     With <code>delete</code> or <code>move</code>, the bucket itself says what is still to read and
@@ -185,7 +186,8 @@
     An object handed out five times and never delivered is no longer offered until it changes. With
     <code>keep</code> it is recorded in the ledger as read; with <code>delete</code> or
     <code>move</code> it stays in the bucket. The worker log names it. With <code>delete</code> or
-    <code>move</code> only the holder remembers it, so a restart or a new holder hands it out again.
+    <code>move</code> only the assigned worker remembers it, so a restart or a newly assigned worker hands
+    it out again.
   </p>
 
   <h2 id="see-also">See also</h2>

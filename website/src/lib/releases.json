@@ -31,7 +31,15 @@
             "prs": [1640]
           },
           {
-            "text": "Back up `leader.db` before upgrading if you may need to roll back to 1.5.0. The first time a 1.5.1 leader opens it, the leader upgrades it to a format that 1.5.0 cannot open. Before upgrading, stop the leader and copy `leader.db` from its data directory to a safe place. To roll back, stop the leader. Restore your backup of `leader.db`. Delete `leader.db-wal` and `leader.db-shm` from the same directory if they exist. Only then start the 1.5.0 leader. Otherwise, SQLite can corrupt the restored copy. Rolling back loses every change the leader recorded after the backup, including newly enrolled workers and account changes.",
+            "text": "Upgrade the leader and its workers together if you run S3 listing, GCS listing, Azure Blob listing, SFTP, HTTP API, Okta System Log, PostgreSQL or MySQL sources. A source of these types is not read while it is assigned to a worker whose release differs from the leader's. It is read again once that worker and the leader both run 1.5.1.",
+            "prs": []
+          },
+          {
+            "text": "Scripts that read `GET /api/map/measurements`: a source's `holder` is now `assignedWorker`, and `holderHeardMillis` is now `assignedWorkerHeardMillis`. Read the new keys instead.",
+            "prs": []
+          },
+          {
+            "text": "Back up `leader.db` and `ledgers.db` before upgrading if you may need to roll back to 1.5.0. The first time a 1.5.1 leader opens them, the leader upgrades them to a format that 1.5.0 cannot open. Before upgrading, stop the leader and copy `leader.db` and `ledgers.db` from its data directory to a safe place. To roll back, stop the leader. Restore your backups of both. Delete `leader.db-wal`, `leader.db-shm`, `ledgers.db-wal` and `ledgers.db-shm` from the same directory if they exist. Only then start the 1.5.0 leader. Otherwise, SQLite can corrupt the restored copies. Rolling back loses every change the leader recorded after the backup, including newly enrolled workers and account changes.",
             "prs": [1640]
           }
         ]
@@ -162,6 +170,10 @@
           {
             "text": "Issues now warns when a worker's CPU use averages 90% or more of its limit over 5 minutes. The warning says to add workers to its group or give it more CPU.",
             "prs": [1585]
+          },
+          {
+            "text": "The Map and the Routes page's worker column now say `assigned to w-1` for a source that one worker reads. Before, they said `held by w-1`.",
+            "prs": []
           }
         ]
       }

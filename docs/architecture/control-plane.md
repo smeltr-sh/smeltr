@@ -96,55 +96,58 @@ fingerprint, made before the worker can verify the leader at all. A leader
 that accepts a connection and never answers costs the worker one failed
 attempt, and the worker reports it.
 
-## Holds
+## Assignments
 
 A single-worker source is read by one worker of its group at a time. Every
-worker running it says so on its heartbeat, and the leader holds the source
-for one of them, sticky, spreading a group's sources across its workers. The
-holder reads; the others read nothing. Its progress is what every destination
-has acknowledged: a **cursor**, one position, where the source's own protocol
-orders what it holds, or a **ledger**, the items it has read, where nothing
-does. The holder reports progress on its next heartbeat, and the leader keeps
-it, taking it only from the holder: the cursor in `leader.db`, and the ledger in
-`ledgers.db`, a store of its own, so a heartbeat's ledger never makes anything
-in `leader.db` wait. A ledger is written before its cursor.
+worker running it says so on its heartbeat, and the leader assigns the source
+to one of them. The leader keeps each assignment where it is, and spreads new
+ones across the group's workers. The assigned worker reads; the others read
+nothing. The source's progress is what every destination has acknowledged: a **cursor**, one position, where the source's
+own protocol orders what it holds, or a **ledger**, the items it has read,
+where nothing does. The assigned worker reports progress on its next
+heartbeat, and the leader keeps it, taking it only from the assigned worker:
+the cursor in `leader.db`, and the ledger in `ledgers.db`, a store of its own,
+so a heartbeat's ledger never makes anything in `leader.db` wait. A ledger is
+written before its cursor.
 
 ```mermaid
 flowchart LR
   run[a worker runs the source] --> beat[its heartbeat says so]
-  beat --> held{held by another worker the leader still hears?}
-  held -->|yes| idle[it reads nothing]
-  held -->|no| take[the leader holds it for this worker]
+  beat --> assigned{assigned to another worker the leader still hears?}
+  assigned -->|yes| idle[it reads nothing]
+  assigned -->|no| take[the leader assigns it to this worker]
   take --> resume[it fetches the ledger, resumes, reads]
   resume --> report[progress on each heartbeat]
 ```
 
-A holder loses the hold once the leader has gone three heartbeat intervals, without hearing from it, or without it listing the source, so a redeploy
-that briefly runs nothing keeps its holds. One that says it is stopping gives
-them up once its last progress is kept. The next worker resumes from the last
-progress the leader kept: what was delivered since is delivered again. A leader that restarts counts
-every stored holder as heard at its own start. A holder that cannot reach the
-leader keeps reading, as every worker keeps running its deployment, so a
-partition between the two can leave two readers until it heals. That costs
-duplicates, never lost records. A hold that moves opens or closes one reader
-inside the running deployment and restarts nothing else.
+The leader takes an assignment from a worker once the grace period, three
+heartbeat intervals, passes without the leader hearing from the worker, or
+without the worker listing the source. So a redeploy that briefly runs
+nothing keeps its assignments. A worker that says
+it is stopping gives them up once its last progress is kept. The next worker
+resumes from the last progress the leader kept: what was delivered since is
+delivered again. A leader that restarts counts every stored assigned worker as
+heard at its own start. An assigned worker that cannot reach the leader keeps
+reading, as every worker keeps running its deployment, so a partition between
+the two can leave two readers until it heals. That costs duplicates, never
+lost records. An assignment that moves opens or closes one reader inside the
+running deployment and restarts nothing else.
 
 Progress belongs to a source in its group at the place it reads. The leader
 keeps it while any bundle it may run reads the source there: the deployed
 commit's, `main`'s head's, or one a worker still runs, and while a worker it
-hears lists the source. Once neither holds, the leader forgets the hold and
-its progress, so its store holds what is deployed
-rather than all that ever was. A source that comes back afterwards, by a new
-deploy or a rollback, starts afresh, and one that keeps what it reads reads it
-all again.
+hears lists the source. Once neither is true, the leader forgets the
+assignment and its progress, so its store holds what is deployed rather than
+all that ever was. A source that comes back afterwards, by a new deploy or a
+rollback, starts afresh, and one that keeps what it reads reads it all again.
 
-A table a destination maintains is held the same way, by the destination and
-the table's location. Every worker writing it lists it while it has the table
-open, and only the holder maintains it after its own commits: it expires an
-Iceberg table's snapshots or cleans a Delta table's log, and removes the
-table's orphan files once a day. The other writers' commits go ahead as before. A
-table's hold carries no progress, and the leader forgets it once no worker it
-hears lists the table.
+A table a destination maintains is assigned the same way, by the destination
+and the table's location. Every worker writing it lists it while it has the
+table open, and only the assigned worker maintains it after its own commits:
+it expires an Iceberg table's snapshots or cleans a Delta table's log, and
+removes the table's orphan files once a day. The other writers' commits go
+ahead as before. A table's assignment carries no progress, and the leader
+forgets it once no worker it hears lists the table.
 
 ## Deploying moves a pointer
 

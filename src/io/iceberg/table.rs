@@ -1892,7 +1892,7 @@ mod tests {
         )
         .unwrap();
         // As the leader answers once the worker lists the table.
-        crate::io::table::hold(crate::io::table::listed());
+        crate::io::table::assign(crate::io::table::listed());
         committer
     }
 
@@ -2522,13 +2522,13 @@ mod tests {
                     s.timestamp_ms -= 6 * 24 * 60 * 60 * 1000;
                 }
             }
-            crate::io::table::maintain_held();
+            crate::io::table::maintain_assigned();
             assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 2);
         }
     }
 
     #[test]
-    fn only_the_holder_s_maintenance_expires_old_snapshots_and_no_commit_does() {
+    fn only_the_assigned_worker_s_maintenance_expires_old_snapshots_and_no_commit_does() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
         let record = st(&[("host", DataType::Str)]);
@@ -2543,11 +2543,11 @@ mod tests {
         committer.commit(&[file(&committer, &[], 5)]).unwrap();
         assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 3);
 
-        crate::io::table::hold(Vec::new());
-        crate::io::table::maintain_held();
+        crate::io::table::assign(Vec::new());
+        crate::io::table::maintain_assigned();
         assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 3);
-        crate::io::table::hold(crate::io::table::listed());
-        crate::io::table::maintain_held();
+        crate::io::table::assign(crate::io::table::listed());
+        crate::io::table::maintain_assigned();
         assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 1);
     }
 

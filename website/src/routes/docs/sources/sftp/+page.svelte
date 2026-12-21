@@ -134,8 +134,8 @@
     </dd>
     <dt><strong>The worker column is empty</strong></dt>
     <dd>
-      No worker of the group holds the source: check that a worker of the group is running and
-      reaches the leader.
+      The source is assigned to no worker: check that a worker of the group is running and reaches
+      the leader.
     </dd>
   </dl>
 
@@ -170,11 +170,11 @@
   </p>
   <h3>One worker reads it</h3>
   <p>
-    Every worker of the group runs the source, and the leader <strong>holds</strong> it for one of them,
-    which reads it. The leader gives the hold to another worker after three heartbeat intervals without
-    hearing from the holder, and that worker resumes from the last progress the leader kept. That worker
-    delivers again what the previous holder delivered after that progress, so a takeover can cost duplicates,
-    never lost records.
+    Every worker of the group runs the source, and the leader <strong>assigns</strong> it to one of them,
+    which reads it. The leader assigns it to another worker after three heartbeat intervals without hearing
+    from the assigned worker, and that worker resumes from the last progress the leader kept. That worker
+    delivers again what the previous assigned worker delivered after that progress, so a takeover can
+    cost duplicates, never lost records.
   </p>
   <h3>After commit</h3>
   <p>
@@ -203,8 +203,8 @@
     until it changes. With <code>keep</code> it goes into the ledger as read; with
     <code>delete</code>
     or
-    <code>move</code> it stays where it is. With <code>delete</code> or <code>move</code> only the holder
-    remembers it, so a restart or a new holder hands it out again.
+    <code>move</code> it stays where it is. With <code>delete</code> or <code>move</code> only the assigned
+    worker remembers it, so a restart or a newly assigned worker hands it out again.
   </p>
   <h3>Start</h3>
   <p>

@@ -149,7 +149,7 @@ const COVERED: &[&str] = &[
     "snapshots expired",
     "files compacted",
     "table maintenance off",
-    "table not held",
+    "table not assigned",
     "table bloom filter ndv",
     "table bloom filter max bytes",
     "table metrics none",
@@ -1883,14 +1883,14 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         &location[..location.find(':').unwrap_or_default()]
     ));
     // By the seed: whether the leader gives this worker the table, so this worker maintains it.
-    let held = seed % 8 != 5;
+    let assigned = seed % 8 != 5;
     let key = TableKey {
         destination: "d".into(),
         place: Location::parse(location)?.uri(""),
     };
-    crate::io::table::hold(if held { vec![key] } else { Vec::new() });
-    if !held {
-        reached.push("table not held".into());
+    crate::io::table::assign(if assigned { vec![key] } else { Vec::new() });
+    if !assigned {
+        reached.push("table not assigned".into());
     }
     let mut table = Fake::default();
     table.location = location.to_string();
@@ -2640,7 +2640,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         .map(|(leaf, kind)| (leaf.clone(), narrow.get(leaf).copied().unwrap_or(kind)))
         .collect();
     check_table(&fake, &store, &runtime, &read, &lacked, &taken, reached)?;
-    if !config.changes.maintain_table || !held {
+    if !config.changes.maintain_table || !assigned {
         let fake = fake.lock();
         let table = fake.table.as_ref().ok_or("no table was made")?;
         // Each snapshot added took the next sequence number.
