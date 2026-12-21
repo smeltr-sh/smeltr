@@ -856,9 +856,10 @@ fn retention_ms(metadata: &Metadata, key: &str) -> Result<Option<i64>, String> {
     Ok(Some(total))
 }
 
-/// Deletes the log entries older than the table's log retention, as the protocol says: every entry before the newest
-/// checkpoint so old. `newest` is the checkpoint just written. A V2 checkpoint's sidecars are left to the writer that
-/// wrote them.
+/// Deletes the log entries that are older than the table's log retention and before the newest checkpoint, as the
+/// Delta protocol says (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#metadata-cleanup). `newest` is the
+/// table's newest checkpoint. A V2 checkpoint's sidecars are left to the writer that wrote them. Err when the log
+/// cannot be listed, an entry cannot be deleted, or the table's log retention is not a duration it reads.
 pub(crate) fn clean(log: &Log, metadata: &Metadata, newest: &Checkpoint, now: i64) -> Result<(), String> {
     if metadata.flag("delta.enableExpiredLogCleanup") == Some(false) {
         return Ok(());
