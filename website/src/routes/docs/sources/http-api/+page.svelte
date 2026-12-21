@@ -85,8 +85,10 @@
       interval and look for its ID at the destination.
     </li>
     <li>
-      If the event is missing, check the assigned worker on Routes. Compare the API’s pagination and
-      time filter with <code>followLinks</code> and <code>sinceParam</code>.
+      If the event is missing, open <strong>Build → Routes</strong> and look up your source’s
+      assigned worker in the <strong>worker</strong> column. Check that worker’s log for the API
+      response. Compare the API’s pagination and time filter with <code>followLinks</code> and
+      <code>sinceParam</code>.
     </li>
   </ol>
 
