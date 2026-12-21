@@ -995,8 +995,8 @@ fn unfit_at(
                 let parent = array.as_struct();
                 let path = || at(&path(), name);
                 let default = defaults.get(f);
-                // A file that keeps the other keys writes the batch's `OTHER_KEYS` column under the setting's name, which is
-                // the one column the rows lack by name.
+                // A file that keeps the other keys writes the batch's `OTHER_KEYS` column under the setting's name,
+                // which is the one column the rows lack by name.
                 let kept = (others == Others::Kept)
                     .then(|| parent.column_by_name(OTHER_KEYS))
                     .flatten();
