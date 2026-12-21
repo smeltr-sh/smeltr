@@ -592,6 +592,8 @@ const save: Move = {
     await expect(page.getByText('Saved.')).toBeVisible();
     model.saved = clone(model.editing);
     model.saveNamed = broken ? named : null;
+    // The editor jumps to the first step the save named, opening its card as if by hand, and remembers it open.
+    if (broken) model.open.set(broken, true);
     await expect.poll(() => savedSteps(j.api)).toEqual(model.saved);
     return broken ? `save, which names ${broken}, which does not compile` : 'save';
   },
@@ -604,8 +606,10 @@ const discard: Move = {
     const { page, model } = j;
     await page.getByRole('button', { name: 'Discard', exact: true }).click();
     model.editing = clone(model.saved);
-    // The steps put back are new to the editor, so the pause goes with the ones discarded.
+    // The steps put back are new to the editor, so the pause goes with the ones discarded, and each card opens as
+    // remembered until an error opens it again.
     model.paused = null;
+    model.erred.clear();
     return 'discard';
   },
 };
