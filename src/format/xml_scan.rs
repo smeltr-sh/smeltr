@@ -57,9 +57,8 @@ pub fn parse_document<'d>(bytes: &'d [u8], scratch: &mut Scratch<'d>, sink: &mut
         return false;
     };
     let whole = read(text, scratch).is_some() && !scratch.roots.is_empty();
-    let walk = Walk { tree: scratch };
-    for (name, group) in groups(&walk.tree.roots, &walk.tree.elements) {
-        walk.lay(name, &group, sink);
+    for (name, group) in groups(&scratch.roots, &scratch.elements) {
+        scratch.lay(name, &group, sink);
     }
     whole
 }
@@ -274,11 +273,7 @@ fn scalar(ty: Option<&DataType>) -> bool {
     )
 }
 
-struct Walk<'s, 'd> {
-    tree: &'s Scratch<'d>,
-}
-
-impl<'d> Walk<'_, 'd> {
+impl<'d> Scratch<'d> {
     /// Lay `group`, the elements named `name`, as one key of `sink`'s object: walked key by key where the sink goes
     /// into it, else written whole, in the shape the type at the name asks for.
     fn lay(&self, name: Cow<'d, str>, group: &[usize], sink: &mut impl Sink<'d>) {
@@ -297,7 +292,7 @@ impl<'d> Walk<'_, 'd> {
                 let ty = sink.typed().cloned();
                 let (out, _, split) = sink.copy();
                 // A key holding a dot splits only in a walk key by key.
-                if split && group.len() == 1 && self.dotted(last) {
+                if split && group.len() == 1 && !self.bare(last) {
                     sink.uncopy();
                     self.lay_keys(last, sink);
                 } else {
@@ -305,7 +300,7 @@ impl<'d> Walk<'_, 'd> {
                     sink.copied();
                 }
             }
-            Step::Refused => sink.refused(&Tag::Str(self.tree.elements[last].text.clone())),
+            Step::Refused => sink.refused(&Tag::Str(self.elements[last].text.clone())),
             Step::Skip => {}
         }
         sink.leave();
@@ -327,30 +322,23 @@ impl<'d> Walk<'_, 'd> {
             }
             sink.leave();
         }
-        for (name, group) in groups(&self.tree.elements[e].children, &self.tree.elements) {
+        for (name, group) in groups(&self.elements[e].children, &self.elements) {
             self.lay(name, &group, sink);
         }
     }
 
     /// Element `e`'s attributes, then its text where it has any, each under its key.
     fn leaves(&self, e: usize) -> impl Iterator<Item = (&str, &Cow<'d, str>)> {
-        let element = &self.tree.elements[e];
+        let element = &self.elements[e];
         let (from, to) = element.attrs;
         let text = (!element.text.is_empty()).then_some((TEXT, &element.text));
-        self.tree.attrs[from..to]
-            .iter()
-            .map(|(k, v)| (k.as_str(), v))
-            .chain(text)
+        self.attrs[from..to].iter().map(|(k, v)| (k.as_str(), v)).chain(text)
     }
 
-    /// Whether a name at or under `e`, outside an array, holds a dot.
-    fn dotted(&self, e: usize) -> bool {
-        let element = &self.tree.elements[e];
-        let (from, to) = element.attrs;
-        self.tree.attrs[from..to].iter().any(|(k, _)| k.contains('.'))
-            || groups(&element.children, &self.tree.elements)
-                .iter()
-                .any(|(name, group)| name.contains('.') || (group.len() == 1 && self.dotted(group[0])))
+    /// Whether element `e` holds only text.
+    fn bare(&self, e: usize) -> bool {
+        let element = &self.elements[e];
+        element.attrs.0 == element.attrs.1 && element.children.is_empty()
     }
 
     /// Write `group` as one value: an array where the type is one or the name repeats, else its one element.
@@ -373,13 +361,11 @@ impl<'d> Walk<'_, 'd> {
     /// Write element `e`: its text where the type is one value, or where nothing types it and it holds only text;
     /// otherwise an object of its attributes, its text and its children.
     fn element(&self, e: usize, ty: Option<&DataType>, out: &mut impl Emit) {
-        let element = &self.tree.elements[e];
-        let (from, to) = element.attrs;
-        let bare = from == to && element.children.is_empty();
+        let element = &self.elements[e];
         if matches!(ty, Some(DataType::Array(_))) {
             return self.value(&[e], ty, out);
         }
-        if (scalar(ty) && element.children.is_empty()) || (bare && !matches!(ty, Some(DataType::Struct(..)))) {
+        if (scalar(ty) && element.children.is_empty()) || (self.bare(e) && !matches!(ty, Some(DataType::Struct(..)))) {
             return out.scalar(&Tag::Str(element.text.clone()));
         }
         out.begin_object();
@@ -388,7 +374,7 @@ impl<'d> Walk<'_, 'd> {
             out.field(key).scalar(&Tag::Str(value.clone()));
             count += 1;
         }
-        for (name, group) in groups(&element.children, &self.tree.elements) {
+        for (name, group) in groups(&element.children, &self.elements) {
             self.value(&group, field(ty, &name), &mut out.field(&name));
             count += 1;
         }

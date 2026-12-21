@@ -150,6 +150,21 @@ fn a_broken_document_is_unparsable_and_keeps_what_it_read() {
     );
 }
 
+/// Split at their dots, an element's name and an attribute's are paths; an element without a dot comes out as it would
+/// unsplit.
+#[test]
+fn split_dots_makes_paths_of_dotted_names() {
+    let (docs, errors) = run(
+        "Object.assign($, xml(_raw, {splitDots: true}));",
+        &["<r><a.b x.y=\"1\">t</a.b><c><d>2</d><d>3</d></c><e>4</e></r>"],
+    );
+    assert_eq!(
+        docs[0],
+        json!({"r": {"a": {"b": {"@x": {"y": "1"}, "#text": "t"}}, "c": {"d": ["2", "3"]}, "e": "4"}})
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
 /// One value at a name the record holds twice: the last stands, and the record is marked.
 #[test]
 fn a_scalar_at_a_repeated_name_keeps_the_last() {
