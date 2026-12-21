@@ -3,13 +3,14 @@
 //! rows inherit, conforms its columns to the table's, and writes the rows through the destination's own Parquet writer.
 //! Each format finds the files, reads their deletes and commits the files that replace them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, StructArray, new_null_array,
+    Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, StructArray, UInt32Array,
+    new_null_array,
 };
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
 use object_store::path::Path;
@@ -67,28 +68,57 @@ pub(crate) fn rewrites<P: Ord, F>(
     groups
 }
 
-/// How a file's column is found among the table's: Delta's by its physical name, Iceberg's by its field id.
-#[derive(Clone, Copy, Debug)]
+/// How a file's column is found among the table's, and what a column the file lacks reads as. Delta finds it by its
+/// physical name, and a lacking column reads as null. Iceberg finds it by its field id, and a lacking column reads as
+/// its initial default, which `initial` holds as one row by field id, or as null when it has none.
+#[derive(Debug)]
 pub(crate) enum By {
     Name,
-    FieldId,
+    FieldId { initial: HashMap<String, ArrayRef> },
 }
 
 impl By {
-    fn key(self, field: &Field) -> Option<&str> {
+    fn key<'a>(&self, field: &'a Field) -> Option<&'a str> {
         match self {
             By::Name => Some(field.name()),
-            By::FieldId => field.metadata().get(PARQUET_FIELD_ID_META_KEY).map(String::as_str),
+            By::FieldId { .. } => field.metadata().get(PARQUET_FIELD_ID_META_KEY).map(String::as_str),
         }
+    }
+
+    /// Returns the column `field`, filled for `rows` rows, for a file that lacks it, as `By` says.
+    fn lacking(&self, field: &Field, rows: usize) -> Result<ArrayRef, String> {
+        let initial = match self {
+            By::FieldId { initial } => self.key(field).and_then(|key| initial.get(key)),
+            By::Name => None,
+        };
+        let Some(one) = initial else {
+            return Ok(new_null_array(field.data_type(), rows));
+        };
+        let repeated =
+            arrow_select::take::take(one, &UInt32Array::from(vec![0; rows]), None).map_err(|e| e.to_string())?;
+        // A struct's initial default is `{}`, whose fields each take their own initial default
+        // (`iceberg::schema::initial_defaults`).
+        conform(&repeated, field.data_type(), self, &cast)
     }
 }
 
-/// Returns `array` as a column of type `to`. Fields are matched `by`. A struct field `array` lacks is filled with null,
-/// and one `to` lacks is dropped. Any other difference of type is `differ`'s to settle, and Err is `differ`'s.
+/// Returns `array`, a column of a file written before the table widened its type, cast to the table's type `to`. For
+/// example, a 32-bit integer becomes a 64-bit one. Err when a value does not fit `to`.
+pub(crate) fn cast(array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
+    let fails = arrow_cast::CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    arrow_cast::cast_with_options(array, to, &fails)
+        .map_err(|e| format!("a column is {} in a file and {to} in the table: {e}", array.data_type()))
+}
+
+/// Returns `array` as a column of type `to`. Fields are matched `by`. A struct field `array` lacks takes what `by` gives
+/// it, and one `to` lacks is dropped. Any other difference of type is `differ`'s to settle, and Err is `differ`'s.
 pub(crate) fn conform(
     array: &ArrayRef,
     to: &Arrow,
-    by: By,
+    by: &By,
     differ: &impl Fn(&ArrayRef, &Arrow) -> Result<ArrayRef, String>,
 ) -> Result<ArrayRef, String> {
     if array.data_type() == to {
@@ -101,7 +131,7 @@ pub(crate) fn conform(
                 .map(
                     |f| match from.iter().position(|c| by.key(c).is_some() && by.key(c) == by.key(f)) {
                         Some(at) => conform(s.column(at), f.data_type(), by, differ),
-                        None => Ok(new_null_array(f.data_type(), s.len())),
+                        None => by.lacking(f, s.len()),
                     },
                 )
                 .collect::<Result<Vec<_>, String>>()?;
@@ -176,7 +206,7 @@ pub(crate) fn rewrite(
     objects: &Objects,
     inputs: &[Input],
     schema: &Arc<ArrowSchema>,
-    by: By,
+    by: &By,
     kept: impl Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>,
     mut writer: FileWriter,
     subject: &str,
@@ -196,16 +226,6 @@ pub(crate) fn rewrite(
         &key,
     )?;
     let table = Arrow::Struct(schema.fields().clone());
-    // A file written before the table widened a column's type, such as a 32-bit to a 64-bit integer, holds the
-    // narrower type, so it is cast to the table's.
-    let differ = |array: &ArrayRef, to: &Arrow| -> Result<ArrayRef, String> {
-        let fails = arrow_cast::CastOptions {
-            safe: false,
-            ..Default::default()
-        };
-        arrow_cast::cast_with_options(array, to, &fails)
-            .map_err(|e| format!("a column is {} in a file and {to} in the table: {e}", array.data_type()))
-    };
     let mut held = objects.memory.grant();
     let mut size = 0;
     for (at, input) in inputs.iter().enumerate() {
@@ -214,7 +234,7 @@ pub(crate) fn rewrite(
             let rows = batch.num_rows() as u64;
             let from = position;
             position += rows;
-            let batch = conform(&(Arc::new(StructArray::from(batch)) as ArrayRef), &table, by, &differ)?;
+            let batch = conform(&(Arc::new(StructArray::from(batch)) as ArrayRef), &table, by, &cast)?;
             let mut columns = batch.as_struct().columns().to_vec();
             for inherited in &input.inherited {
                 columns[inherited.column] = filled(&columns[inherited.column], inherited, from);
@@ -388,7 +408,7 @@ mod tests {
             Ok(Some(v.iter().map(|v| Some(v != Some(5))).collect()))
         };
         let inputs = [older, newer];
-        let written = rewrite(&objects, &inputs, &schema, By::Name, kept, writer, "lake").unwrap();
+        let written = rewrite(&objects, &inputs, &schema, &By::Name, kept, writer, "lake").unwrap();
         assert_eq!(written.rows, 4);
         let bytes = objects
             .runtime
@@ -429,7 +449,7 @@ mod tests {
         let inputs = [put(&objects, "t/a.parquet", &file)];
         let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
         let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
-        let written = rewrite(&objects, &inputs, &schema, By::Name, |_, _| Ok(None), writer, "lake").unwrap();
+        let written = rewrite(&objects, &inputs, &schema, &By::Name, |_, _| Ok(None), writer, "lake").unwrap();
         let bytes = (objects.runtime)
             .block_on(async {
                 objects
@@ -461,7 +481,7 @@ mod tests {
         let inputs = [put(&objects, "t/a.parquet", &file)];
         let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
         let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
-        let Err(refused) = rewrite(&objects, &inputs, &schema, By::Name, |_, _| Ok(None), writer, "lake") else {
+        let Err(refused) = rewrite(&objects, &inputs, &schema, &By::Name, |_, _| Ok(None), writer, "lake") else {
             panic!("a string cast to a 64-bit integer was written");
         };
         assert!(
