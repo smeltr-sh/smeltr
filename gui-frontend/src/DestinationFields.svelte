@@ -33,6 +33,7 @@
   import TlsFields from './TlsFields.svelte';
   import IcebergFields from './IcebergFields.svelte';
   import DeltaFields from './DeltaFields.svelte';
+  import PostgresFields from './PostgresFields.svelte';
   import OtherKeysField from './OtherKeysField.svelte';
   import SchemaRegistryFields from './SchemaRegistryFields.svelte';
   import {
@@ -731,6 +732,8 @@
     <IcebergFields value={destination} />
   {:else if destination.type === 'delta'}
     <DeltaFields value={destination} />
+  {:else if destination.type === 'postgres'}
+    <PostgresFields value={destination} />
   {:else if isObjectStore(destination)}
     {@const o = destination}
     {#if o.type === 'azureBlob'}
