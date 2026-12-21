@@ -754,7 +754,8 @@ pub fn read_manifest(bytes: &[u8], manifest: &ManifestFile) -> Result<Vec<DataFi
             let status = Status::from_code(int(field(r, "status"), "status")?)?;
             let inherited = |own: Option<i64>| match status {
                 Status::Added => own.or(manifest.sequence_number),
-                _ => own,
+                // An entry of a version 1 manifest has none, and the spec reads it as 0.
+                _ => own.or(Some(0)),
             };
             let optional_long = |name: &str| field(r, name).map(|v| long(Some(v), name)).transpose();
             let file = record(field(r, "data_file"), "data_file")?;
@@ -1752,6 +1753,31 @@ mod tests {
         assert_eq!(
             ["snapshot-id", "parent-snapshot-id", "sequence-number", "format-version"].map(text),
             ["9", "5", "7", "2"].map(String::from)
+        );
+    }
+
+    #[test]
+    fn an_existing_entry_of_a_version_1_manifest_reads_with_sequence_number_0() {
+        let (schema, spec) = (table_schema(), spec());
+        let v1 = DataFileEntry {
+            sequence_number: None,
+            file_sequence_number: None,
+            ..existing_entry()
+        };
+        let manifest = write_manifest(1, &schema, &spec, &types(), std::slice::from_ref(&v1)).unwrap();
+        let summary = summarize(
+            "s3://b/t/metadata/m0.avro".into(),
+            manifest.len() as u64,
+            &schema,
+            &spec,
+            9,
+            &[v1],
+        );
+
+        let read = read_manifest(&manifest, &summary).unwrap();
+        assert_eq!(
+            (read[0].sequence_number, read[0].file_sequence_number),
+            (Some(0), Some(0))
         );
     }
 

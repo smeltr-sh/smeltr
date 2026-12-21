@@ -5,26 +5,26 @@
 //! Before each commit the log is read since the checkpoint, and a group another writer removed or gave a deletion
 //! vector meanwhile is left as it is; the file written for it is an orphan file, which orphan-file removal deletes.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow_array::Array;
+use arrow_array::{Array, ArrayRef, StringArray};
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
-use parquet::arrow::parquet_to_arrow_schema;
 use roaring::RoaringTreemap;
 use serde_json::{Value, json};
 
-use super::{DeltaCommitter, high_water_mark, size_bytes};
+use super::{DeltaMaintainer, Fit, add_action, fits, high_water_mark, size_bytes};
 use crate::core::time::now_millis;
 use crate::io::compact::{self, By, Inherited, Input};
 use crate::io::delta::checkpoint::{self, to_json};
 use crate::io::delta::log::{
-    Action, Checkpoint, DeletionVector, DomainMetadata, FileAction, commit_name, each_since, line,
+    Action, Checkpoint, DeletionVector, DomainMetadata, FileAction, Snapshot, commit_name, each_since, line,
 };
+use crate::io::delta::schema::file_field;
 use crate::io::files::{DataFile, MAX_CONFLICT_RETRIES, Partition};
 use crate::io::parquet::{FileWriter, WriteOptions};
-use crate::io::table::{self, Maintenance};
+use crate::io::table::Maintenance;
 use crate::memory_bank::MemoryGrant;
 
 /// The options the destination writes the table's files with, which its rewrites use too.
@@ -33,40 +33,6 @@ pub(super) struct Rewrites {
     pub(super) options: WriteOptions,
     /// The files' size when the table sets no `delta.targetFileSize`.
     pub(super) file_bytes: usize,
-}
-
-/// Merges `field` into `fields`. A struct keeps every field either has, at any depth, because a writer may have added a
-/// field since one of the files was written. Of any other two types, the wider wins. A table's column types only
-/// widen, so the wider is the table's. A writer that opened the table earlier may still add files of the narrower type.
-fn merge(fields: &mut Vec<Field>, field: &Field) {
-    let Some(at) = fields.iter().position(|f| f.name() == field.name()) else {
-        return fields.push(field.clone());
-    };
-    let data_type = match (fields[at].data_type(), field.data_type()) {
-        (Arrow::Struct(old), Arrow::Struct(new)) => {
-            let mut merged: Vec<Field> = old.iter().map(|f| f.as_ref().clone()).collect();
-            new.iter().for_each(|f| merge(&mut merged, f));
-            Arrow::Struct(merged.into())
-        }
-        (Arrow::List(old), Arrow::List(new)) => {
-            let mut merged = vec![old.as_ref().clone()];
-            merge(&mut merged, new);
-            Arrow::List(Arc::new(merged.remove(0)))
-        }
-        (Arrow::Map(old, _), Arrow::Map(new, sorted)) => {
-            let mut merged = vec![old.as_ref().clone()];
-            let named = Arrow::Struct(compact::named_as(new, old));
-            merge(
-                &mut merged,
-                &new.as_ref().clone().with_name(old.name()).with_data_type(named),
-            );
-            Arrow::Map(Arc::new(merged.remove(0)), *sorted)
-        }
-        (Arrow::Decimal128(p, s), Arrow::Decimal128(q, t)) if p >= q && s >= t => fields[at].data_type().clone(),
-        (old, new) if old.primitive_width() > new.primitive_width() => old.clone(),
-        (_, new) => new.clone(),
-    };
-    fields[at] = field.clone().with_data_type(data_type);
 }
 
 /// The live files compaction may rewrite, and the grant that holds them.
@@ -92,25 +58,22 @@ pub(super) struct Live {
     default_row_commit_version: Option<i64>,
 }
 
-impl DeltaCommitter {
-    /// Rewrites the table's small files as `maintenance` says, from the live files of its newest checkpoint that no
-    /// commit since has changed, each group in a commit of its own, starting none after `until`. Gives how many groups
-    /// were rewritten. When a group fails, tries every other group, then gives the first failure as Err.
-    pub(super) fn compact(&mut self, maintenance: Maintenance, until: Instant) -> Result<usize, String> {
+impl DeltaMaintainer {
+    /// Rewrites the small files of the table `fit` shows as `maintenance` says, from the live files of its newest
+    /// checkpoint that no commit since has changed, each group in a commit of its own, starting none after `until`.
+    /// Gives how many groups were rewritten. When a group fails, tries every other group, then gives the first failure
+    /// as Err.
+    pub(super) fn compact(&self, fit: &mut Fit, maintenance: Maintenance, until: Instant) -> Result<usize, String> {
         let Some(Rewrites { options, file_bytes }) = &self.rewrites else {
             return Ok(0);
         };
-        let Some(checkpoint) = &self.snapshot.checkpoint else {
+        let Some(checkpoint) = &fit.snapshot.checkpoint else {
             return Ok(0);
         };
-        if self.unfit.is_some() {
-            return Ok(0);
-        }
-        let options = options.clone();
-        let target = (self.snapshot.metadata.property("delta.targetFileSize"))
+        let target = (fit.snapshot.metadata.property("delta.targetFileSize"))
             .and_then(size_bytes)
             .unwrap_or(*file_bytes) as u64;
-        let LiveFiles { files, held } = self.live_files(checkpoint)?;
+        let LiveFiles { files, held } = self.live_files(fit, checkpoint)?;
         let files = (files.into_iter()).map(|(live, add)| (live.partition_values.clone(), live.size, (live, add)));
         let groups = compact::rewrites(files, target, maintenance);
         let (mut rewritten, mut failed) = (0, None);
@@ -118,7 +81,9 @@ impl DeltaCommitter {
             if Instant::now() >= until {
                 break;
             }
-            match self.rewrite(&group, &options) {
+            // Another writer may have changed the table into one this writer does not support since the last group.
+            fits(&fit.snapshot)?;
+            match self.rewrite(fit, &group, options) {
                 Ok(committed) => rewritten += usize::from(committed),
                 // A group that fails does not stop the others.
                 Err(why) => failed = failed.or(Some(why)),
@@ -130,9 +95,9 @@ impl DeltaCommitter {
     }
 
     /// The live files of `checkpoint` that no commit since has changed.
-    pub(super) fn live_files(&self, checkpoint: &Checkpoint) -> Result<LiveFiles, String> {
+    pub(super) fn live_files(&self, fit: &Fit, checkpoint: &Checkpoint) -> Result<LiveFiles, String> {
         let mut changed = HashSet::new();
-        each_since(&self.log, &self.snapshot, |action, _| {
+        each_since(&self.log, &fit.snapshot, |action, _| {
             changed.insert(path_of(action).to_string());
             Ok(())
         })?;
@@ -160,20 +125,14 @@ impl DeltaCommitter {
 
     /// Rewrites `group`, each file with its add action, into one file, and commits it in their place. Gives whether
     /// the commit succeeded: false when another writer changed one of the files first.
-    fn rewrite(&mut self, group: &[(Live, Value)], options: &WriteOptions) -> Result<bool, String> {
+    fn rewrite(&self, fit: &mut Fit, group: &[(Live, Value)], options: &WriteOptions) -> Result<bool, String> {
         let objects = self.log.objects().clone();
-        let (row_id, row_version) = self.materialized();
+        let (row_id, row_version) = materialized(&fit.snapshot);
         let mut inputs = Vec::new();
-        let mut schemas = Vec::new();
         // Holds the group's deletion vectors until the group is rewritten.
         let mut vectors_held = objects.memory.grant();
         for (live, _) in group {
             let path = checkpoint::object(&self.root, &live.path)?;
-            let mut held = objects.memory.grant();
-            let footer = table::footer(&objects, &path, live.size, &mut held)?;
-            let arrow = parquet_to_arrow_schema(footer.file_metadata().schema_descr(), None)
-                .map_err(|e| format!("{path} is no Parquet file this writer reads: {e}"))?;
-            schemas.push(arrow);
             let deleted = match &live.deletion_vector {
                 Some(dv) => checkpoint::deleted_rows(&self.log, &self.root, dv)?,
                 None => RoaringTreemap::new(),
@@ -189,20 +148,29 @@ impl DeltaCommitter {
                 live,
             ));
         }
-        let mut fields: Vec<Field> = Vec::new();
-        for field in schemas.iter().flat_map(|arrow| arrow.fields()) {
-            merge(&mut fields, field);
-        }
-        // The table's columns, in its order, as the files hold them: a column the table dropped is left out.
-        let physical: Vec<&str> = self.schema.fields.iter().map(|f| f.physical_name()).collect();
-        fields.retain(|f| {
-            physical.contains(&f.name().as_str()) || [&row_id, &row_version].contains(&&Some(f.name().clone()))
-        });
-        fields.sort_by_key(|f| physical.iter().position(|p| p == f.name()).unwrap_or(usize::MAX));
-        for name in [&row_id, &row_version].into_iter().flatten() {
-            if !fields.iter().any(|f| f.name() == name) {
-                fields.push(Field::new(name, Arrow::Int64, true));
+        // The table's columns, in its order, as its files hold them. A partition column's values are in the log, and
+        // in each file too when the table materializes them. A file another writer wrote may not hold them.
+        let partitions = &fit.snapshot.metadata.partition_columns;
+        let materialized = (fit.snapshot.protocol.writer_features.iter().flatten())
+            .any(|f| ["materializePartitionColumns", "icebergCompatV2"].contains(&f.as_str()));
+        let values = &group[0].0.partition_values;
+        let mut initial = HashMap::new();
+        let mut fields = Vec::new();
+        for column in fit.schema.fields.iter() {
+            let field = file_field(column)?;
+            if partitions.contains(&column.name) {
+                if !materialized {
+                    continue;
+                }
+                let value = values.get(column.physical_name()).cloned().flatten();
+                let parsed = partition_value(value.as_deref(), field.data_type())
+                    .map_err(|e| format!("the partition value of {}: {e}", column.name))?;
+                initial.insert(column.physical_name().to_string(), parsed);
             }
+            fields.push(field);
+        }
+        for name in [&row_id, &row_version].into_iter().flatten() {
+            fields.push(Field::new(name, Arrow::Int64, true));
         }
         let schema = Arc::new(ArrowSchema::new(fields));
         let at = |name: &Option<String>| name.as_ref().and_then(|n| schema.index_of(n).ok());
@@ -232,12 +200,11 @@ impl DeltaCommitter {
             &objects,
             &inputs,
             &schema,
-            &By::Name,
+            &By::Name { initial },
             |_, _| Ok(None),
             writer,
             self.log.subject(),
         )?;
-        let values = &group[0].0.partition_values;
         // A group whose rows were all deleted is replaced by no file.
         let file = (written.rows > 0).then(|| DataFile {
             path: written.key,
@@ -255,16 +222,16 @@ impl DeltaCommitter {
         });
         let paths: Vec<&str> = group.iter().map(|(live, _)| live.path.as_str()).collect();
         for _ in 0..=MAX_CONFLICT_RETRIES {
-            self.advance()?;
+            fit.advance(&self.log)?;
             let mut touched = false;
-            each_since(&self.log, &self.snapshot, |action, _| {
+            each_since(&self.log, &fit.snapshot, |action, _| {
                 touched |= paths.contains(&path_of(action));
                 Ok(())
             })?;
-            if touched || self.unfit.is_some() {
+            if touched {
                 return Ok(false);
             }
-            if self.commit_rewrite(group, file.as_ref())? {
+            if self.commit_rewrite(fit, group, file.as_ref())? {
                 return Ok(true);
             }
         }
@@ -273,10 +240,10 @@ impl DeltaCommitter {
 
     /// Commits `file`, or no file when it is None, in place of the files of `group`, at the version after the table's.
     /// Gives whether the commit succeeded: false when another writer's commit took that version.
-    fn commit_rewrite(&mut self, group: &[(Live, Value)], file: Option<&DataFile>) -> Result<bool, String> {
+    fn commit_rewrite(&self, fit: &mut Fit, group: &[(Live, Value)], file: Option<&DataFile>) -> Result<bool, String> {
         let now = now_millis();
-        let version = self.snapshot.version + 1;
-        let mut lines = vec![line("commitInfo", &self.snapshot.commit_info(now, "OPTIMIZE"))];
+        let version = fit.snapshot.version + 1;
+        let mut lines = vec![line("commitInfo", &fit.snapshot.commit_info(now, "OPTIMIZE"))];
         for (_, add) in group {
             let mut remove = json!({"deletionTimestamp": now, "dataChange": false, "extendedFileMetadata": true});
             for key in [
@@ -294,9 +261,9 @@ impl DeltaCommitter {
             lines.push(line("remove", &remove));
         }
         if let Some(file) = file {
-            let mut add = self.add(file, now)?;
+            let mut add = add_action(&self.root, &fit.snapshot, &fit.schema, file, now)?;
             add["dataChange"] = json!(false);
-            if let Some(high) = high_water_mark(&self.snapshot)? {
+            if let Some(high) = high_water_mark(&fit.snapshot)? {
                 let high = high + file.record_count as i64;
                 add["baseRowId"] = json!(high - file.record_count as i64 + 1);
                 add["defaultRowCommitVersion"] = json!(version);
@@ -318,23 +285,46 @@ impl DeltaCommitter {
         if !self.log.create(&commit_name(version), lines.join("\n").into_bytes())? {
             return Ok(false);
         }
-        self.snapshot.committed(actions);
+        fit.snapshot.committed(actions);
         Ok(true)
     }
+}
 
-    /// Returns the table's materialized row id and row commit version columns, by physical name, when it tracks rows.
-    fn materialized(&self) -> (Option<String>, Option<String>) {
-        let tracked = high_water_mark(&self.snapshot).is_ok_and(|h| h.is_some());
-        let named = |key: &str| {
-            (self.snapshot.metadata.property(key))
-                .filter(|_| tracked)
-                .map(str::to_string)
-        };
-        (
-            named("delta.rowTracking.materializedRowIdColumnName"),
-            named("delta.rowTracking.materializedRowCommitVersionColumnName"),
-        )
+/// Returns the materialized row id and row commit version columns of the table `snapshot` shows, by physical name, when
+/// it tracks rows.
+fn materialized(snapshot: &Snapshot) -> (Option<String>, Option<String>) {
+    let tracked = high_water_mark(snapshot).is_ok_and(|h| h.is_some());
+    let named = |key: &str| snapshot.metadata.property(key).filter(|_| tracked).map(str::to_string);
+    (
+        named("delta.rowTracking.materializedRowIdColumnName"),
+        named("delta.rowTracking.materializedRowCommitVersionColumnName"),
+    )
+}
+
+/// The partition value `value`, as the log writes it, as one row of `to`; an empty value is null
+/// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#partition-value-serialization). Err for a timestamp's
+/// value without a zone, which is in the time zone of the writer that wrote it, and the log does not say which.
+fn partition_value(value: Option<&str>, to: &Arrow) -> Result<ArrayRef, String> {
+    let value = value.filter(|v| !v.is_empty());
+    let fails = arrow_cast::CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let parse = |to: &Arrow| {
+        arrow_cast::cast_with_options(&StringArray::from(vec![value]), to, &fails).map_err(|e| e.to_string())
+    };
+    let Arrow::Timestamp(unit, Some(_)) = to else {
+        return parse(to);
+    };
+    if value.is_some_and(|v| !v.ends_with('Z')) {
+        return Err(format!("the timestamp {value:?} names no time zone"));
     }
+    // Arrow reads a time zone it is given by name only with `chrono-tz`: the UTC time is read, then named.
+    let utc = parse(&Arrow::Timestamp(*unit, None))?
+        .into_data()
+        .into_builder()
+        .data_type(to.clone());
+    Ok(arrow_array::make_array(utc.build().map_err(|e| e.to_string())?))
 }
 
 /// The path of the file `action` adds or removes.
@@ -345,70 +335,23 @@ fn path_of(action: &FileAction) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::TimestampMicrosecondType;
+    use arrow_schema::TimeUnit::Microsecond;
 
     #[test]
-    fn a_merge_keeps_the_wider_of_two_types_whichever_comes_first() {
-        let map_of = |value: Arrow| {
-            let entries = vec![Field::new("key", Arrow::Utf8, false), Field::new("value", value, true)];
-            Arrow::Map(
-                Arc::new(Field::new("key_value", Arrow::Struct(entries.into()), false)),
-                false,
-            )
-        };
-        for (wider, narrower) in [
-            (Arrow::Float64, Arrow::Float32),
-            (Arrow::Int64, Arrow::Int32),
-            (Arrow::Decimal128(12, 2), Arrow::Decimal128(10, 2)),
-            (Arrow::Decimal128(12, 3), Arrow::Decimal128(10, 2)),
-            (map_of(Arrow::Float64), map_of(Arrow::Float32)),
-        ] {
-            for order in [[&wider, &narrower], [&narrower, &wider]] {
-                let mut fields = Vec::new();
-                order
-                    .iter()
-                    .for_each(|t| merge(&mut fields, &Field::new("v", (*t).clone(), true)));
-                assert_eq!(fields[0].data_type(), &wider, "{order:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_merge_matches_a_maps_key_and_value_by_place_whatever_a_file_names_them() {
-        let map = |value: Arrow, names: [&str; 3]| {
-            let entries = vec![
-                Field::new(names[1], Arrow::Utf8, false),
-                Field::new(names[2], value, true),
-            ];
-            let entries = Field::new(names[0], Arrow::Struct(entries.into()), false);
-            Field::new("m", Arrow::Map(Arc::new(entries), false), true)
-        };
-        let mut fields = Vec::new();
-        merge(&mut fields, &map(Arrow::Float64, ["key_value", "key", "value"]));
-        merge(&mut fields, &map(Arrow::Float32, ["entries", "keys", "values"]));
-        assert_eq!(fields, [map(Arrow::Float64, ["key_value", "key", "value"])]);
-    }
-
-    #[test]
-    fn a_merge_keeps_each_nested_field_any_file_has_whichever_comes_first() {
-        let user = |names: &[&str]| {
-            let fields: Vec<Field> = names.iter().map(|n| Field::new(*n, Arrow::Utf8, true)).collect();
-            Field::new("user", Arrow::Struct(fields.into()), true)
-        };
-        let users = |names: &[&str]| {
-            Field::new_list(
-                "users",
-                Field::new_list_field(user(names).data_type().clone(), true),
-                true,
-            )
-        };
-        // The first file lacks `email`, and the second lacks `name`.
-        let mut fields = Vec::new();
-        for file in [
-            vec![user(&["name"]), users(&["name"])],
-            vec![user(&["email"]), users(&["email"])],
-        ] {
-            file.iter().for_each(|f| merge(&mut fields, f));
-        }
-        assert_eq!(fields, [user(&["name", "email"]), users(&["name", "email"])]);
+    fn a_partition_value_is_read_as_its_columns_type() {
+        let utc = Arrow::Timestamp(Microsecond, Some("UTC".into()));
+        let at = partition_value(Some("1970-01-01T00:00:01.5Z"), &utc).unwrap();
+        assert_eq!(at.data_type(), &utc);
+        assert_eq!(at.as_primitive::<TimestampMicrosecondType>().value(0), 1_500_000);
+        let wall = partition_value(Some("1970-01-01 00:00:01"), &Arrow::Timestamp(Microsecond, None)).unwrap();
+        assert_eq!(wall.as_primitive::<TimestampMicrosecondType>().value(0), 1_000_000);
+        assert!(
+            partition_value(Some("1970-01-01 00:00:01"), &utc).is_err(),
+            "a timestamp with no zone"
+        );
+        assert!(partition_value(Some(""), &Arrow::Int32).unwrap().is_null(0));
+        assert!(partition_value(Some("x"), &Arrow::Int32).is_err());
     }
 }

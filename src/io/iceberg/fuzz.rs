@@ -1128,7 +1128,7 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
         let live = super::tests::live_files(other);
         let mut files = Vec::new();
         for entry in live.iter().filter(|e| e.content == FileContent::Data) {
-            let key = other.location.key_of(&entry.file_path)?;
+            let key = other.fit.location.key_of(&entry.file_path)?;
             let bytes = (w.runtime)
                 .block_on(async { store.get(&key).await?.bytes().await })
                 .map_err(|e| format!("{}: {e}", entry.file_path))?;
@@ -1165,7 +1165,7 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
     };
     commit_deletes(&mut other, &store, vec![delete]);
 
-    let rewritten = other.compact(Maintenance::Daily, Instant::now() + Duration::from_secs(60))?;
+    let rewritten = super::tests::compaction(&mut other, Maintenance::Daily, Instant::now() + Duration::from_secs(60))?;
     if rewritten == 0 {
         return Err(format!("no files were compacted after {how}"));
     }
