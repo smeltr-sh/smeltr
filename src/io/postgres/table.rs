@@ -464,7 +464,8 @@ async fn write(tx: &Transaction<'_>, shape: &Shape, rows: &[(usize, Columns)]) -
         };
         match class(&e) {
             Some("42") => return Ok(Answer::Changed(message(&e))),
-            // A column the COPY does not write is the table's to fill: its refusal is the table's, not a row's.
+            // The table fills a column the COPY does not write, so a null it refuses there is the table's change, not a
+            // bad row: the send fails and the table is read again.
             Some("23") if refused_unwritten(shape, &e) => return Ok(Answer::Changed(message(&e))),
             Some("22" | "23") => {}
             _ => return Err(failed(e)),
@@ -493,7 +494,7 @@ fn class(e: &tokio_postgres::Error) -> Option<&str> {
     e.code().map(|c| &c.code()[..2])
 }
 
-/// Whether `e` refuses a null in a column the COPY does not write.
+/// Returns whether `e` is the database refusing a null in a column the COPY does not write.
 fn refused_unwritten(shape: &Shape, e: &tokio_postgres::Error) -> bool {
     let column = e
         .as_db_error()
