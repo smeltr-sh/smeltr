@@ -53,7 +53,7 @@ fn merge(fields: &mut Vec<Field>, field: &Field) {
             merge(&mut merged, new);
             Arrow::List(Arc::new(merged.remove(0)))
         }
-        (Arrow::Decimal128(p, s), Arrow::Decimal128(q, t)) if s == t && p > q => fields[at].data_type().clone(),
+        (Arrow::Decimal128(p, s), Arrow::Decimal128(q, t)) if p >= q && s >= t => fields[at].data_type().clone(),
         (old, new) if old.primitive_width() > new.primitive_width() => old.clone(),
         (_, new) => new.clone(),
     };
@@ -343,6 +343,7 @@ mod tests {
             (Arrow::Float64, Arrow::Float32),
             (Arrow::Int64, Arrow::Int32),
             (Arrow::Decimal128(12, 2), Arrow::Decimal128(10, 2)),
+            (Arrow::Decimal128(12, 3), Arrow::Decimal128(10, 2)),
         ] {
             for order in [[&wider, &narrower], [&narrower, &wider]] {
                 let mut fields = Vec::new();
