@@ -4784,6 +4784,57 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   );
 });
 
+// A10, sources and destinations from a form. A PostgreSQL destination asks where it connects, as the PostgreSQL
+// source does, and for the table it writes, which must exist.
+test('A10: a PostgreSQL destination is added from its form and saved as the leader accepts it', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await goto(admin, leader, '#/build/destinations');
+  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'PostgreSQL', exact: true }).click();
+  await expect(dialog.getByRole('heading', { name: 'new PostgreSQL destination' })).toBeVisible();
+  await dialog.getByRole('textbox', { name: /^id/ }).fill('warehouse');
+  await dialog.getByRole('textbox', { name: /^host/ }).fill('db.internal');
+  await dialog.getByRole('textbox', { name: /^database/ }).fill('logs');
+  await dialog.getByRole('textbox', { name: /^user/ }).fill('smeltr_writer');
+  await dialog.getByRole('textbox', { name: /^table/ }).fill('web.access_log');
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await admin.screenshot({ path: test.info().outputPath('postgres-destination-form.png') });
+  await dialog.getByRole('button', { name: 'About table', exact: true }).click();
+  await expect(admin.getByText(/Create the table first/)).toBeVisible();
+  await admin.screenshot({ path: test.info().outputPath('postgres-destination-table-help.png') });
+  await dialog.getByRole('button', { name: 'About table', exact: true }).click();
+  await dialog.getByRole('button', { name: 'About user', exact: true }).click();
+  await expect(admin.getByText(/INSERT on the table and USAGE on its schema/)).toBeVisible();
+  await admin.screenshot({ path: test.info().outputPath('postgres-destination-user-help.png') });
+  await dialog.getByRole('button', { name: 'About user', exact: true }).click();
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+  await admin.screenshot({ path: test.info().outputPath('postgres-destination-advanced.png') });
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.destinations).toEqual([
+    {
+      id: 'warehouse',
+      type: 'postgres',
+      host: 'db.internal',
+      database: 'logs',
+      user: 'smeltr_writer',
+      table: 'web.access_log',
+    },
+  ]);
+
+  await admin.reload();
+  await expect(admin.getByRole('button', { name: /^warehouse\b/ })).toContainText('web.access_log');
+});
+
 // A10, sources and destinations from a form. A Delta table named in Unity Catalog takes its root and storage
 // credentials from the catalog, so the form asks for the catalog's sign-in instead. Its region is optional.
 test('A10: a Unity Catalog Delta destination is added from its form and saved as the leader accepts it', async ({

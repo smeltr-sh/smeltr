@@ -268,6 +268,14 @@ export const destinations: Connection[] = [
     href: '/docs/destinations/delta',
   },
   {
+    id: 'postgres',
+    type: 'postgres',
+    name: 'PostgreSQL',
+    summary: 'Write each record as a row of a table you create.',
+    category: 'Tables',
+    href: '/docs/destinations/postgres',
+  },
+  {
     id: 'azureBlob',
     type: 'azureBlob',
     name: 'Azure Blob Storage',
