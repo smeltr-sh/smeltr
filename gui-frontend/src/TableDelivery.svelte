@@ -54,7 +54,7 @@
 
 <Field field="compression" label="compression">
   {#snippet help()}
-    How each Parquet file compresses its columns.
+    How each Parquet file compresses its columns. Use zstd unless your query engine cannot read it.
   {/snippet}
   <select
     value={d.compression ?? 'zstd'}

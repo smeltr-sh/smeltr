@@ -840,7 +840,7 @@
       <Field field="compression" label="compression">
         {#snippet help()}
           How each object is compressed; the key's extension says which. Parquet and Avro compress
-          inside the file.
+          inside the file. For Parquet, use zstd unless your query engine cannot read it.
         {/snippet}
         <select
           value={o.compression ?? 'gzip'}

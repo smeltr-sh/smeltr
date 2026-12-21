@@ -256,3 +256,18 @@ it.each([
       expect(help(other)).toBeDefined();
   },
 );
+
+it.each<DestinationDto>([
+  { id: 'out', type: 's3', bucket: 'b', region: 'us-east-1', format: 'parquet' },
+  { id: 'out', type: 'delta', location: 's3://b/t' },
+])('recommends zstd in the compression help of a $type destination', (initial) => {
+  const destination = $state(initial);
+  const target = document.body.appendChild(document.createElement('div'));
+  shown = mount(DestinationFields, { target, props: { destination, kafka: NO_KAFKA_FACTS } });
+  flushSync();
+  target.querySelectorAll<HTMLElement>('button[aria-expanded="false"]').forEach((b) => b.click());
+  flushSync();
+  const about = target.querySelector('[aria-label="About compression"]')!;
+  const help = document.getElementById(about.getAttribute('aria-controls')!)!;
+  expect(help.textContent).toMatch(/use zstd unless/i);
+});
