@@ -32,10 +32,8 @@ use tokio_rustls::TlsConnector;
 
 use super::IoError;
 use super::sql::{Dialect, Statement};
-use super::sql_source::{
-    AsText, CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Described, Driver, DriverGrant, Encrypted, Failure, Rows,
-    STATEMENT_MARGIN, Shell, Verdict, cast_unreadable, text_at,
-};
+use super::sql_connection::{CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Encrypted, Failure, STATEMENT_MARGIN, Shell};
+use super::sql_source::{AsText, Described, Driver, DriverGrant, Rows, Verdict, cast_unreadable, text_at};
 use super::values::Value;
 use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded};
@@ -453,7 +451,7 @@ fn message(e: &tokio_postgres::Error) -> String {
         }
         return text;
     }
-    super::sql_source::cause(e)
+    super::sql_connection::cause(e)
 }
 
 /// Why a value could not be bound or read, in words that already name what is wrong.
