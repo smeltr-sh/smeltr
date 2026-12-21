@@ -499,6 +499,37 @@ mod tests {
         );
     }
 
+    /// An ECDSA key written as SEC1, `-----BEGIN EC PRIVATE KEY-----`, signs as its PKCS#8 form does.
+    #[test]
+    fn a_sec1_ecdsa_key_signs() {
+        use aws_lc_rs::encoding::AsDer;
+        use aws_lc_rs::signature::{ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair};
+
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, &key.serialize_der()).unwrap();
+        let sec1 = pair.private_key().as_der().unwrap();
+        let base64 = base64::engine::general_purpose::STANDARD.encode(sec1.as_ref());
+        let key_pem = format!("-----BEGIN EC PRIVATE KEY-----\n{base64}\n-----END EC PRIVATE KEY-----\n");
+        let chain = rcgen::CertificateParams::new(vec!["worker-1".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap()
+            .pem();
+        let certificate = Certificate::held("source \"in\"", "acme", &holding_certificate(chain, key_pem)).unwrap();
+        let request = certificate
+            .session_request(
+                "https://rolesanywhere.eu-west-2.amazonaws.com",
+                "eu-west-2",
+                &ROLE,
+                noon(),
+            )
+            .unwrap();
+        let (_, to_sign, signature) = signed_over(&request, &session_body());
+        UnparsedPublicKey::new(&ECDSA_P384_SHA256_ASN1, key.public_key_raw())
+            .verify(to_sign.as_bytes(), &signature)
+            .expect("a SEC1 key verifies");
+    }
+
     /// An ECDSA key on a curve outside P-256, P-384 and P-521 is refused.
     #[test]
     fn an_ecdsa_key_on_another_curve_is_refused() {

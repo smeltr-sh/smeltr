@@ -73,6 +73,8 @@ socket2 = "0.6"
 rdkafka = { version = "0.40", features = ["cmake-build", "ssl", "libz-static", "curl-static", "zstd"] }
 # What `ssl` builds librdkafka against: AWS-LC's FIPS module, the one `aws-lc-rs` links below, through its
 # OpenSSL API. So Kafka's cryptography is the same module's as everything else's, and no OpenSSL is built.
+# `io::roles_anywhere` signs an ECDSA key through the same API, over SHA-256 on every curve. `aws-lc-rs` has no
+# P-384 signer over SHA-256.
 openssl-sys = { version = "0.9.118", features = ["aws-lc-fips"] }
 
 # Git, in-process, for both tiers. `parallel` is what makes
