@@ -831,8 +831,9 @@ struct IcebergCommitter {
     config: IcebergDestinationConfig,
 }
 
-/// A table this writer may write, as one read of its catalog found it. The code that writes its manifests and snapshots
-/// reads this. Only `Fit::of` makes one, once `fits` passed the table.
+/// A table this writer may write. The code that writes its manifests and snapshots reads this. Its metadata passed `fits`
+/// when it was read from the catalog. The catalog's answer to a commit replaces the metadata without that check, and the
+/// next read checks it again.
 struct Fit {
     objects: Objects,
     /// The table's location.
@@ -1040,7 +1041,8 @@ impl IcebergCommitter {
     }
 
     /// The schema that files of `record` widened by its keys (`OtherKeys::Each`) are written with, once the table
-    /// holds a column for each key. Err when the table is gone or replaced, or cannot take a key's column.
+    /// holds a column for each key. Err when the table is gone, replaced, or no longer fits (`fits`), or cannot take a
+    /// key's column.
     fn widen(
         &mut self,
         config: &IcebergDestinationConfig,
@@ -1052,6 +1054,7 @@ impl IcebergCommitter {
         if loaded.metadata.table_uuid != self.fit.metadata.table_uuid {
             return Err("the table was replaced by another of its name; the destination restarts on it".into());
         }
+        fits(&loaded.metadata, &self.config)?;
         let (loaded, table) =
             evolve(&mut self.catalog, &self.subject, config, widened, loaded).map_err(|e| e.to_string())?;
         let fit = &mut self.fit;
@@ -1069,12 +1072,13 @@ impl IcebergCommitter {
         self.lost.landed(|id| snapshots.iter().any(|s| s.snapshot_id == *id))
     }
 
-    /// Reads the table as it is now. Err when it is gone or replaced, which no commit gets past.
+    /// Reads the table as it is now. Err when it is gone, replaced, or no longer fits (`fits`), which no commit gets past.
     fn reload(&mut self) -> Result<(), String> {
         let loaded = load(&mut self.catalog, &self.config)?;
         if loaded.metadata.table_uuid != self.fit.metadata.table_uuid {
             return Err("the table was replaced by another of its name; the destination restarts on it".into());
         }
+        fits(&loaded.metadata, &self.config)?;
         self.fit.metadata = loaded.metadata;
         self.fit.metadata_location = loaded.metadata_location;
         Ok(())
@@ -2686,6 +2690,34 @@ mod tests {
 
         let runtime = committer.fit.objects.runtime.clone();
         assert!(runtime.block_on(aged.inner.head(&Path::from(orphan.as_str()))).is_ok());
+    }
+
+    #[test]
+    fn a_committer_refuses_a_table_encrypted_since_it_opened_it_whenever_it_reads_the_table_again() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let config = IcebergDestinationConfig {
+            other_keys: OtherKeys::Each,
+            ..config(&url, &[])
+        };
+        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let mut committer = committer(&url, &config, &route, &Arc::new(InMemory::new()));
+        {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().unwrap();
+            table.properties.insert("encryption.key-id".into(), "k".into());
+        }
+
+        let why = committer.reload().unwrap_err();
+        assert!(why.contains("encrypted"), "{why}");
+        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        let why = committer.widen(&config, &route, &widened).unwrap_err();
+        assert!(why.contains("encrypted"), "{why}");
+        assert_eq!(
+            fake.lock().table.as_ref().unwrap().schemas.len(),
+            1,
+            "no column was added"
+        );
     }
 
     #[test]
