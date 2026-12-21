@@ -265,10 +265,6 @@
         Orphan removal can delete failed uploads and data files used only by expired snapshots. The
         three days start when the file was last modified, regardless of when the snapshot expired.
       </p>
-      <p>
-        Smeltr skips files ending in <code>.metadata.json</code> during orphan removal, even if they
-        meet both conditions. See <strong>Metadata history</strong> for how to manage old metadata files.
-      </p>
     </li>
     <li>
       <strong>Metadata history.</strong> Each commit leaves a previous metadata file. Use the
