@@ -24,6 +24,7 @@ pub struct TagCounts {
 }
 
 impl TagCounts {
+    /// Count what `other` counted beside what this counted.
     pub(crate) fn add(&mut self, other: &TagCounts) {
         self.present += other.present;
         self.bools += other.bools;
