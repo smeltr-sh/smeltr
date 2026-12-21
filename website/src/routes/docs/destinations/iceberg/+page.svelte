@@ -261,11 +261,14 @@
         <li>The table no longer references the file.</li>
         <li>The file was last modified more than three days ago.</li>
       </ul>
-      Orphan removal skips files ending in{' '}<code>.metadata.json</code>, even if they meet both
-      conditions. See
-      <strong>Metadata history</strong> for how to manage old metadata files. These files can include
-      failed uploads, data files used only by expired snapshots, and old metadata files. Smeltr measures
-      the three days from the file’s last modification, regardless of when the snapshot expired.
+      <p>
+        Orphan removal can delete failed uploads and data files used only by expired snapshots. The
+        three days start when the file was last modified, regardless of when the snapshot expired.
+      </p>
+      <p>
+        Smeltr skips files ending in <code>.metadata.json</code> during orphan removal, even if they
+        meet both conditions. See <strong>Metadata history</strong> for how to manage old metadata files.
+      </p>
     </li>
     <li>
       <strong>Metadata history.</strong> Each commit leaves a previous metadata file. Use the
