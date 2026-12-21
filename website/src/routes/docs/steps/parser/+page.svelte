@@ -316,9 +316,9 @@
     On, a dot in a field name nests the field: <code>geo.city</code> is the field <code>city</code>
     inside the object <code>geo</code>. Off, <code>geo.city</code> is one field name with a dot in
     it, which a later step reads as <code>$["geo.city"]</code>. The default follows the format. It
-    is off for JSON, which has its own way to nest, and for CEF, whose keys are data. It is on for
-    Key/value, which can nest only through a dot, and for CSV and Regex/Grok, whose fields you name
-    yourself.
+    is off for JSON, which has its own way to nest, and for CEF, which keeps each key whole. It is
+    on for Key/value, which can nest only through a dot, and for CSV and Regex/Grok, whose fields
+    you name yourself.
   </p>
   <p>Turned on for JSON, a dotted field name becomes a nested object:</p>
   <StepExample example={examples.splitDotsJson} />
