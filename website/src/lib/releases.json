@@ -81,7 +81,7 @@
           },
           {
             "text": "In a Code step, `as` can now make one value a one-item array, and put text in an object's `#text`. `7 as array<i64>` gives `[7]`, and `\"42\" as {\"#text\": i64}` gives `{\"#text\": 42}`. Before, neither compiled.",
-            "prs": [0]
+            "prs": [1671]
           }
         ]
       },
