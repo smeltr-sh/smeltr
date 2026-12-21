@@ -261,9 +261,11 @@
         <li>The table no longer references the file.</li>
         <li>The file was last modified more than three days ago.</li>
       </ul>
-      These files can include failed uploads, data files used only by expired snapshots, and old metadata
-      files. Smeltr measures the three days from the file’s last modification, regardless of when the
-      snapshot expired.
+      Orphan removal skips files ending in{' '}<code>.metadata.json</code>, even if they meet both
+      conditions. See
+      <strong>Metadata history</strong> for how to manage old metadata files. These files can include
+      failed uploads, data files used only by expired snapshots, and old metadata files. Smeltr measures
+      the three days from the file’s last modification, regardless of when the snapshot expired.
     </li>
     <li>
       <strong>Metadata history.</strong> Each commit leaves a previous metadata file. Use the
@@ -362,7 +364,12 @@
         >the table's orphan files could not all be removed: the worker tries again in a day</strong
       >
     </dt>
-    <dd>Check list and delete permissions on both paths.</dd>
+    <dd>
+      If the log says the metadata location is missing, check that the catalog returns
+      <code>metadata-location</code> when it loads the table. Smeltr skips cleanup to protect the current
+      metadata file. For access errors, check list and delete permissions on both the data and metadata
+      paths.
+    </dd>
     <dt>
       <strong
         >the table's old metadata files stay in storage, as it does not set
