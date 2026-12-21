@@ -172,17 +172,15 @@ impl Key {
         let key = Key(NonNull::new(unsafe {
             openssl_sys::d2i_AutoPrivateKey(ptr::null_mut(), &mut at, len)
         })?);
-        // SAFETY: `key` is live. `EVP_PKEY_get0_EC_KEY` answers null for a key that is not EC, and a live EC key's
-        // group is live.
+        // SAFETY: `key` is live. `EVP_PKEY_get0_EC_KEY` is asked only of an EC key, because it records an error for
+        // any other. A live EC key's group is live.
         let (kind, curve, bits) = unsafe {
-            let ec = openssl_sys::EVP_PKEY_get0_EC_KEY(key.0.as_ptr());
-            let curve =
-                (!ec.is_null()).then(|| openssl_sys::EC_GROUP_get_curve_name(openssl_sys::EC_KEY_get0_group(ec)));
-            (
-                openssl_sys::EVP_PKEY_id(key.0.as_ptr()),
-                curve,
-                openssl_sys::EVP_PKEY_bits(key.0.as_ptr()),
-            )
+            let kind = openssl_sys::EVP_PKEY_id(key.0.as_ptr());
+            let curve = (kind == openssl_sys::EVP_PKEY_EC).then(|| {
+                let ec = openssl_sys::EVP_PKEY_get0_EC_KEY(key.0.as_ptr());
+                openssl_sys::EC_GROUP_get_curve_name(openssl_sys::EC_KEY_get0_group(ec))
+            });
+            (kind, curve, openssl_sys::EVP_PKEY_bits(key.0.as_ptr()))
         };
         let algorithm = match (kind, curve) {
             // An RSA key must be 2048 to 8192 bits, the sizes aws-lc-rs supports.
@@ -531,6 +529,23 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.message.contains("is not RSA (2048 to 8192 bits)"), "{}", e.message);
+    }
+
+    /// Reading an RSA or ML-DSA key leaves no error on AWS-LC's error queue for this thread. Other code that reads
+    /// the queue would take such an error for its own.
+    #[test]
+    fn reading_a_key_that_is_not_ecdsa_records_no_error() {
+        let rsa = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256)
+            .unwrap()
+            .serialize_der();
+        let ml_dsa = aws_lc_rs::signature::PqdsaKeyPair::generate(&aws_lc_rs::signature::ML_DSA_87_SIGNING).unwrap();
+        for der in [rsa, ml_dsa.to_pkcs8v1().unwrap().as_ref().to_vec()] {
+            // SAFETY: both calls only touch this thread's error queue.
+            unsafe { openssl_sys::ERR_clear_error() };
+            assert!(Key::read(&der).is_some());
+            // SAFETY: as above.
+            assert_eq!(unsafe { openssl_sys::ERR_peek_error() }, 0);
+        }
     }
 
     /// An ECDSA key on a curve outside P-256, P-384 and P-521 is refused.
