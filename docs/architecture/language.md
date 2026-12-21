@@ -329,18 +329,12 @@ element's text and CDATA runs join. The five predefined entities and character
 references are read, and no other entity is expanded: one a DTD declares stays
 as written. A text with several top-level elements is read as one record.
 
-The type at an element's name sets its shape, so a declaration gives a field
-one shape in every record:
-
-| type at the name | the element is |
-|---|---|
-| a scalar | its text, converted; its attributes are no part of it |
-| `array<T>` | every element of that name beside it, one or many, each as `T` |
-| an object | an object of its attributes, its `#text` and its children |
-| `variant`, or none | its text where it holds only text, else an object; an array where its name repeats |
-
-A scalar at a name that repeats takes the last element and marks the record
-with a `KeyContradiction`.
+Every record is read in one shape, whatever is declared. An element that holds
+only text is its text. Any other element is an object of its attributes, its
+`#text` and its children. Same-named siblings are an array. A declared type
+converts what is read as it converts any value (A field is declared), so an
+array type gives a single element as an array of one, and an object type gives
+an element's text as its `#text`.
 
 A `json`, `kv`, `cef`, `xml` or `csv` record that does not parse whole keeps the
 fields read before it broke off.

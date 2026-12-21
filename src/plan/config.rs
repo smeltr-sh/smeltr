@@ -416,12 +416,6 @@ impl ParserKind {
         }
     }
 
-    /// Whether this parser lays a key unchanged, whatever type its name is declared at. XML does not: an
-    /// element's shape comes from the type at its name, so a declaration must reach the parse before it runs.
-    pub(crate) fn lays_as_found(&self) -> bool {
-        self.is_dynamic() && !matches!(self, ParserKind::Xml { .. })
-    }
-
     /// Whether a key this parser reads is split at its dots into a path, rather than read as one key.
     pub(crate) fn split_dots(&self) -> bool {
         match self {

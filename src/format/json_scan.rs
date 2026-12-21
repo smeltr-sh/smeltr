@@ -15,7 +15,6 @@
 use std::borrow::Cow;
 
 use crate::core::buffer::check;
-use crate::core::column::DataType;
 use crate::core::keys::Keys;
 use crate::format::json::MAX_NESTING;
 use crate::format::spread::{Lost, Step};
@@ -52,11 +51,6 @@ pub trait Sink<'d> {
     fn repeated(&mut self, path: &[Cow<'d, str>]);
     /// The scalar of a `Step::Refused`.
     fn refused(&mut self, _tag: &Tag<'_>) {}
-    /// The type at the key entered last, where a declaration or a schema gives one: what a scanner whose values take
-    /// their shape from their type shapes a `Step::Whole` or `Step::Copy` value by.
-    fn typed(&self) -> Option<&DataType> {
-        None
-    }
     /// Leave the key entered last.
     fn leave(&mut self);
 }

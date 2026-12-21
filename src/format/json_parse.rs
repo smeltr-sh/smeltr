@@ -1,5 +1,5 @@
-//! A parse of `ParserKind::Json` or `ParserKind::Xml`: bytes in, columns out. Scanning is `json_scan` or `xml_scan`;
-//! the walk of the name tree is `spread`.
+//! A parse of `ParserKind::Json`: bytes in, columns out. Scanning is `json_scan`; the walk of the name tree is
+//! `spread`.
 //!
 //! A key is one key unless the call splits keys at their dots. A declared name receives its value whole, an object or
 //! an array as one value, so a mismatch against a declared scalar is a `UnparsableField`. A declared `Struct` is its
@@ -9,12 +9,11 @@
 use std::borrow::Cow;
 
 use crate::core::buffer::BufferPool;
-use crate::core::column::{Column, DataType};
+use crate::core::column::Column;
 use crate::format::json_scan::{self, Sink};
 use crate::format::spread::{self, Scanner, Spread, Step};
 use crate::format::tag::{self, Tag};
 use crate::format::typed::Slot;
-use crate::format::xml_scan;
 
 /// Adapts `Spread` to `json_scan::Sink` for one row's scan.
 struct RowSink<'s, 'd> {
@@ -61,10 +60,6 @@ impl<'d> Sink<'d> for RowSink<'_, 'd> {
         self.spread.refused(tag::encoded(tag).get());
     }
 
-    fn typed(&self) -> Option<&DataType> {
-        self.spread.typed()
-    }
-
     fn leave(&mut self) {
         self.spread.leave();
     }
@@ -97,32 +92,5 @@ impl Scanner for Json {
         let parsed = json_scan::parse_object(bytes, scratch, &mut sink);
         spread.lost = scratch.lost;
         Some(parsed)
-    }
-}
-
-/// A parse of `ParserKind::Xml`: a row parses where it reads whole as XML. Each name splits at its dots into a path
-/// where the flag says so.
-pub(crate) struct Xml(pub(crate) bool);
-
-impl Scanner for Xml {
-    const NAME: &'static str = "xml";
-    const TEXT: bool = true;
-    type Scratch<'d> = xml_scan::Scratch<'d>;
-
-    fn split_dots(&self) -> bool {
-        self.0
-    }
-
-    fn scan<'d>(
-        &self,
-        input: &'d Column,
-        row: usize,
-        scratch: &mut xml_scan::Scratch<'d>,
-        spread: &mut Spread<'d>,
-        pool: &mut BufferPool,
-    ) -> Option<bool> {
-        let bytes = spread::row_bytes(input, row)?;
-        spread.row(row, pool);
-        Some(xml_scan::parse_document(bytes, scratch, &mut RowSink { spread, pool }))
     }
 }

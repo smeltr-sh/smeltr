@@ -28,7 +28,6 @@ use crate::format::json::MAX_NESTING;
 use crate::format::json_scan;
 use crate::format::tag::{self, Suggestion, Tag};
 use crate::format::typed::{self, Cell, Slot, TypedBuilder};
-use crate::format::xml_scan;
 use crate::plan::compile::{Output, ParseObject};
 use crate::plan::tree;
 
@@ -165,7 +164,7 @@ impl Discovered {
     fn fold_text(&mut self) {
         for i in (0..self.seen.len()).rev() {
             let Some((name, s)) = self.seen.at(i) else { continue };
-            let text = tree::child(name, xml_scan::TEXT);
+            let text = tree::child(name, typed::TEXT);
             let counts = s.counts();
             if counts.objects + counts.arrays > 0 || self.seen.find(&text).is_none() {
                 continue;
@@ -467,15 +466,6 @@ impl<'d> Spread<'d> {
         Step::Copy
     }
 
-    /// The type at the walk's key: its declared field's, else the type a produced schema gives it.
-    pub(crate) fn typed(&self) -> Option<&DataType> {
-        let f = self.frames.last()?;
-        if let Some(i) = f.node.and_then(|n| self.nodes[n].leaf) {
-            return Some(&self.fields[i].1);
-        }
-        self.schema.as_ref()?.nodes[f.schema?].1.as_ref()
-    }
-
     /// Where a declared leaf's value is written, whole.
     pub(crate) fn whole<'s>(&'s mut self, pool: &'s mut BufferPool) -> Slot<'s> {
         let i = self.stamped();
@@ -637,16 +627,28 @@ impl<'d> Spread<'d> {
         self.type_at(n)
     }
 
-    /// Walk `entries`, a variant object's, as the row's keys.
-    fn walk(&mut self, entries: variant::Entries<'d>, pool: &mut BufferPool) {
+    /// Walk `entries`, a variant object's, as the row's keys, each made a key of the walk by `key`. Under split dots
+    /// an object is walked rather than copied, so each key in it splits.
+    pub(crate) fn walk<'v>(
+        &mut self,
+        entries: variant::Entries<'v>,
+        key: impl Fn(&'v str) -> Cow<'d, str> + Copy,
+        pool: &mut BufferPool,
+    ) {
         for (k, v) in entries {
-            match self.enter(Cow::Borrowed(k), variant::is_object(v)) {
+            let object = variant::is_object(v);
+            match self.enter(key(k), object) {
                 Step::Into => {
                     if let Value::Object(inner) = variant::read(v) {
-                        self.walk(inner, pool);
+                        self.walk(inner, key, pool);
                     }
                 }
                 Step::Whole => tag::emit(v, &mut self.whole(pool)),
+                Step::Copy if object && self.split_dots => {
+                    if let Value::Object(inner) = variant::read(v) {
+                        self.walk(inner, key, pool);
+                    }
+                }
                 Step::Copy => {
                     self.copy().0.extend_from_slice(v.bytes());
                     self.copied();
@@ -939,7 +941,7 @@ impl Scanner for Variant {
         match v.validity.is_valid(row).then(|| variant::read(v.get(row)))? {
             Value::Object(entries) => {
                 spread.row(row, pool);
-                spread.walk(entries, pool);
+                spread.walk(entries, Cow::Borrowed, pool);
                 Some(true)
             }
             Value::Null => None,

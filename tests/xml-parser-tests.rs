@@ -50,7 +50,8 @@ fn undeclared_elements_take_the_compact_shape() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
-/// A scalar type takes the element's text, its attributes aside; an array type takes a lone element as one.
+/// A scalar type takes an element's text, and an element with attributes does not fit it. An array type takes a single
+/// element as an array of one.
 #[test]
 fn a_declared_type_gives_every_record_one_shape() {
     let (docs, errors) = run(
@@ -59,13 +60,13 @@ fn a_declared_type_gives_every_record_one_shape() {
         &EVENTS,
     );
     assert_eq!(docs[0]["Event"]["System"]["EventID"], json!(4624));
-    assert_eq!(docs[1]["Event"]["System"]["EventID"], json!(4625));
+    assert_eq!(docs[1]["Event"]["System"]["EventID"], Value::Null);
     assert_eq!(
         docs[0]["Event"]["EventData"]["Data"],
         json!([{"@Name": "User", "#text": "bob"}])
     );
     assert_eq!(docs[1]["Event"]["EventData"]["Data"].as_array().map(Vec::len), Some(2));
-    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(errors.len(), 1, "{errors:?}");
 }
 
 /// An object type keeps the attribute, and a bare element under it is an object of its text.
@@ -165,17 +166,29 @@ fn split_dots_makes_paths_of_dotted_names() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
-/// One value at a name the record holds twice: the last stands, and the record is marked.
+/// Same-named siblings are an array, which a scalar type does not take: the field is null and the record is marked.
+/// So is a repeat inside an array of objects.
 #[test]
-fn a_scalar_at_a_repeated_name_keeps_the_last() {
-    let (docs, errors) = run("a.b: i64; Object.assign($, xml(_raw));", &["<a><b>1</b><b>2</b></a>"]);
-    assert_eq!(docs[0], json!({"a": {"b": 2}}));
-    assert!(
-        errors
-            .iter()
-            .any(|k| matches!(k, ExceptionKind::KeyContradiction { .. })),
-        "{errors:?}"
+fn siblings_under_a_scalar_type_do_not_fit() {
+    for (declared, raw) in [
+        ("a.b: i64;", "<a><b>1</b><b>2</b></a>"),
+        ("r: array<{n: i64}>;", "<r><n>1</n><n>2</n></r>"),
+    ] {
+        let (docs, errors) = run(&format!("{declared} Object.assign($, xml(_raw));"), &[raw]);
+        assert_eq!(errors.len(), 1, "{raw}: {errors:?}");
+        assert!(!docs[0].to_string().contains('2'), "{raw}: {}", docs[0]);
+    }
+}
+
+/// A second parse of the same text lays the same shape: no type a first parse left shapes it.
+#[test]
+fn a_second_parse_lays_what_the_first_did() {
+    let (docs, errors) = run(
+        "Object.assign($, xml(_raw)); Object.assign($, xml(_raw));",
+        &["<a>1</a>"],
     );
+    assert_eq!(docs[0], json!({"a": "1"}));
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]

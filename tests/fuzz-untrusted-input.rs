@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 
+use smeltr::core::variant::{self, Value};
 use smeltr::format::json_scan::{self, Scratch, Sink};
 use smeltr::format::spread::{self, Step};
 use smeltr::format::tag::{Bytes, Tag};
@@ -337,7 +338,7 @@ fn fuzz_corpus_actually_reaches_the_scanner() {
     );
 }
 
-// -- the XML reader: a tree first, then the walk, so every corruption reaches both.
+// -- the XML reader: a tree first, then the compact shape, so every corruption reaches both.
 
 /// The markup XML switches on, and what a reader is attacked with: entities, a DTD, CDATA, prefixes and non-UTF-8.
 const XML_PIECES: &[&[u8]] = &[
@@ -401,19 +402,30 @@ fn random_xml(rng: &mut Rng) -> Vec<u8> {
     doc
 }
 
+/// The texts in a variant, at any depth.
+fn texts(v: variant::Encoded) -> usize {
+    match variant::read(v) {
+        Value::Str(_) => 1,
+        Value::Array(items) => items.map(texts).sum(),
+        Value::Object(entries) => entries.map(|(_, v)| texts(v)).sum(),
+        _ => 0,
+    }
+}
+
 /// `parse_document` may reject anything; it may not unwind, and enough of what it is given must parse to reach the
-/// walk.
+/// compact shape.
 #[test]
 fn xml_scan_never_panics_on_arbitrary_bytes() {
     let (mut accepted, mut leaves) = (0usize, 0usize);
     fuzz::run(1..20_000, |seed| {
         let doc = random_xml(&mut Rng(seed));
-        let mut sink = CountingSink::default();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            xml_scan::parse_document(&doc, &mut xml_scan::Scratch::default(), &mut sink)
+            let mut scratch = xml_scan::Scratch::default();
+            let (whole, compact) = xml_scan::parse_document(&doc, &mut scratch);
+            (whole, texts(compact))
         }));
-        accepted += usize::from(result.as_ref().is_ok_and(|&whole| whole));
-        leaves += sink.leaves;
+        accepted += usize::from(result.as_ref().is_ok_and(|&(whole, _)| whole));
+        leaves += result.as_ref().map_or(0, |&(_, n)| n);
         result
             .map(drop)
             .map_err(|_| format!("panicked on input {:?} ({:02x?})", String::from_utf8_lossy(&doc), doc))
@@ -429,8 +441,7 @@ fn xml_scan_never_panics_on_arbitrary_bytes() {
 fn xml_scan_survives_pathological_nesting() {
     for depth in [8usize, 63, 64, 512, 65_536] {
         let doc = format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth));
-        let mut sink = CountingSink::default();
-        let whole = xml_scan::parse_document(doc.as_bytes(), &mut xml_scan::Scratch::default(), &mut sink);
+        let (whole, _) = xml_scan::parse_document(doc.as_bytes(), &mut xml_scan::Scratch::default());
         assert_eq!(whole, depth < 64, "depth {depth}");
     }
 }
@@ -441,8 +452,7 @@ fn xml_scan_survives_every_truncation_of_a_valid_document() {
     let full = "<?xml version=\"1.0\"?><s:E xmlns:s=\"urn:s\"><S a=\"1\">x &amp; <![CDATA[y]]></S>\
                 <D N=\"u\">b\u{e9}</D><D N=\"i\"/></s:E>";
     for cut in 0..=full.len() {
-        let mut sink = CountingSink::default();
-        let _ = xml_scan::parse_document(&full.as_bytes()[..cut], &mut xml_scan::Scratch::default(), &mut sink);
+        let _ = xml_scan::parse_document(&full.as_bytes()[..cut], &mut xml_scan::Scratch::default());
     }
 }
 

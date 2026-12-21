@@ -1,5 +1,6 @@
-//! An XML reader: one document's elements into a tree, then each to a `json_scan::Sink`, the spread kernel
-//! (`format::spread`), in the shape the type at its name asks for.
+//! An XML reader: one document's elements into a tree, then the tree into one variant in the compact shape, which
+//! the spread kernel (`format::spread`) lays as it lays any variant's keys. No type shapes the reading: the declared
+//! types convert what it lays (`format::typed`).
 //!
 //! The tree comes first because an element's shape depends on its siblings: same-named siblings are one array, and
 //! only the whole document says how many there are. Tokens are `quick-xml`'s. Names are local names: a prefix is the
@@ -16,16 +17,13 @@ use quick_xml::events::attributes::Attribute;
 use quick_xml::name::QName;
 use quick_xml::reader::Reader;
 
-use crate::core::buffer::check;
-use crate::core::column::DataType;
+use crate::core::buffer::{BufferPool, check};
+use crate::core::column::Column;
 use crate::core::keys::Keys;
+use crate::core::variant::{self, Encoded, Value};
 use crate::format::json::MAX_NESTING;
-use crate::format::json_scan::Sink;
-use crate::format::spread::Step;
-use crate::format::tag::{Bytes, Emit, Tag};
-
-/// The key an element's text is under where the element is an object.
-pub(crate) const TEXT: &str = "#text";
+use crate::format::spread::{self, Scanner, Spread};
+use crate::format::typed::TEXT;
 
 /// One element of the tree.
 struct Element<'d> {
@@ -49,19 +47,53 @@ pub struct Scratch<'d> {
     attrs: Vec<(String, Cow<'d, str>)>,
     /// The document's top-level elements.
     roots: Vec<usize>,
+    /// The document in the compact shape, as a variant object.
+    compact: Vec<u8>,
 }
 
-/// Read `bytes` as XML and lay each top-level element into `sink`, its name the key. Returns whether the whole of it
-/// read as XML with at least one element. A document that breaks off lays the elements read before the break.
-pub fn parse_document<'d>(bytes: &'d [u8], scratch: &mut Scratch<'d>, sink: &mut impl Sink<'d>) -> bool {
-    let Ok(text) = simdutf8::basic::from_utf8(bytes) else {
-        return false;
+/// Read `bytes` as XML, each top-level element a key of one object in the compact shape. Returns whether the whole of
+/// it read as XML with at least one element, and the object, which holds the elements read before any break.
+pub fn parse_document<'d, 's>(bytes: &'d [u8], scratch: &'s mut Scratch<'d>) -> (bool, Encoded<'s>) {
+    scratch.compact.clear();
+    let whole = match simdutf8::basic::from_utf8(bytes) {
+        Ok(text) => read(text, scratch).is_some() && !scratch.roots.is_empty(),
+        Err(_) => false,
     };
-    let whole = read(text, scratch).is_some() && !scratch.roots.is_empty();
-    for (name, group) in groups(&scratch.roots, &scratch.elements) {
-        scratch.lay(name, &group, sink);
+    let mut out = std::mem::take(&mut scratch.compact);
+    scratch.object(&[], &scratch.roots, &mut out);
+    scratch.compact = out;
+    (whole, Encoded::check(&scratch.compact))
+}
+
+/// A parse of `ParserKind::Xml`: a row parses where it reads whole as XML. Each name splits at its dots into a path
+/// where the flag says so.
+pub(crate) struct Xml(pub(crate) bool);
+
+impl Scanner for Xml {
+    const NAME: &'static str = "xml";
+    const TEXT: bool = true;
+    type Scratch<'d> = Scratch<'d>;
+
+    fn split_dots(&self) -> bool {
+        self.0
     }
-    whole
+
+    fn scan<'d>(
+        &self,
+        input: &'d Column,
+        row: usize,
+        scratch: &mut Scratch<'d>,
+        spread: &mut Spread<'d>,
+        pool: &mut BufferPool,
+    ) -> Option<bool> {
+        let bytes = spread::row_bytes(input, row)?;
+        spread.row(row, pool);
+        let (whole, document) = parse_document(bytes, scratch);
+        if let Value::Object(entries) = variant::read(document) {
+            spread.walk(entries, |k| Cow::Owned(k.to_owned()), pool);
+        }
+        Some(whole)
+    }
 }
 
 /// Build `scratch`'s tree from `text`, each element's text trimmed. `None` where the text breaks off or is not
@@ -260,134 +292,53 @@ fn groups<'d>(children: &[usize], elements: &[Element<'d>]) -> Vec<(Cow<'d, str>
     groups.into_iter().collect()
 }
 
-/// The type a value written at a name takes its shape from: the element of an array, a struct's field.
-fn field<'t>(ty: Option<&'t DataType>, key: &str) -> Option<&'t DataType> {
-    match ty {
-        Some(DataType::Struct(fields, _)) => fields.iter().find(|(n, _)| n == key).map(|(_, t)| t),
-        _ => None,
-    }
-}
-
-/// Whether `ty` is one value, which an element gives its text to.
-fn scalar(ty: Option<&DataType>) -> bool {
-    !matches!(
-        ty,
-        None | Some(DataType::Array(_) | DataType::Struct(..) | DataType::Variant)
-    )
-}
-
-impl<'d> Scratch<'d> {
-    /// Lay `group`, the elements named `name`, as one key of `sink`'s object: walked key by key where the sink goes
-    /// into it, else written whole, in the shape the type at the name asks for.
-    fn lay(&self, name: Cow<'d, str>, group: &[usize], sink: &mut impl Sink<'d>) {
-        let last = *group.last().expect("a group holds an element");
-        match sink.enter(name, group.len() == 1) {
-            Step::Into => self.lay_keys(last, sink),
-            Step::Whole => {
-                let ty = sink.typed().cloned();
-                // One value at a name the record holds twice: the last stands.
-                if group.len() > 1 && scalar(ty.as_ref()) {
-                    sink.repeated(&[]);
-                }
-                self.value(group, ty.as_ref(), &mut sink.leaf());
-            }
-            Step::Copy => {
-                let ty = sink.typed().cloned();
-                let (out, _, split) = sink.copy();
-                // A key holding a dot splits only in a walk key by key.
-                if split && group.len() == 1 && ty.is_none() && !self.bare(last) {
-                    sink.uncopy();
-                    self.lay_keys(last, sink);
-                } else {
-                    self.value(group, ty.as_ref(), &mut Bytes::new(out));
-                    sink.copied();
-                }
-            }
-            Step::Refused => sink.refused(&Tag::Str(self.elements[last].text.clone())),
-            Step::Skip => {}
+impl Scratch<'_> {
+    /// Write an object of `leaves` and of the elements `children`, same-named ones as one array, in the order each
+    /// name first appears.
+    fn object(&self, leaves: &[(&str, &str)], children: &[usize], out: &mut Vec<u8>) {
+        let open = variant::begin_object(out);
+        for (key, value) in leaves {
+            variant::put_key(out, key);
+            variant::put_str(out, value);
         }
-        sink.leave();
+        let groups = groups(children, &self.elements);
+        for (name, group) in &groups {
+            variant::put_key(out, name);
+            match group[..] {
+                [e] => self.element(e, out),
+                _ => {
+                    let array = variant::begin_array(out);
+                    group.iter().for_each(|&e| self.element(e, out));
+                    variant::end(out, array, group.len());
+                }
+            }
+        }
+        variant::end(out, open, leaves.len() + groups.len());
         check();
     }
 
-    /// Lay element `e`'s attributes, text and children as keys of the object the sink is in.
-    fn lay_keys(&self, e: usize, sink: &mut impl Sink<'d>) {
-        for (key, value) in self.leaves(e) {
-            let tag = Tag::Str(value.clone());
-            match sink.enter(Cow::Owned(key.to_string()), false) {
-                Step::Whole => sink.scalar(&tag),
-                Step::Copy => {
-                    crate::format::tag::encode(&tag, sink.copy().0);
-                    sink.copied();
-                }
-                Step::Refused => sink.refused(&tag),
-                Step::Into | Step::Skip => {}
-            }
-            sink.leave();
-        }
-        for (name, group) in groups(&self.elements[e].children, &self.elements) {
-            self.lay(name, &group, sink);
-        }
-    }
-
-    /// Element `e`'s attributes, then its text where it has any, each under its key.
-    fn leaves(&self, e: usize) -> impl Iterator<Item = (&str, &Cow<'d, str>)> {
+    /// Write element `e`: its text where it holds only text, else an object of its attributes, its text and its
+    /// children.
+    fn element(&self, e: usize, out: &mut Vec<u8>) {
         let element = &self.elements[e];
         let (from, to) = element.attrs;
-        let text = (!element.text.is_empty()).then_some((TEXT, &element.text));
-        self.attrs[from..to].iter().map(|(k, v)| (k.as_str(), v)).chain(text)
-    }
-
-    /// Whether element `e` holds only text.
-    fn bare(&self, e: usize) -> bool {
-        let element = &self.elements[e];
-        element.attrs.0 == element.attrs.1 && element.children.is_empty()
-    }
-
-    /// Write `group` as one value: an array where the type is one or the name repeats, else its one element.
-    fn value(&self, group: &[usize], ty: Option<&DataType>, out: &mut impl Emit) {
-        match ty {
-            Some(DataType::Array(element)) => self.array(group, Some(element), out),
-            _ if group.len() > 1 && !scalar(ty) => self.array(group, None, out),
-            _ => self.element(*group.last().expect("a group holds an element"), ty, out),
+        if from == to && element.children.is_empty() {
+            return variant::put_str(out, &element.text);
         }
-    }
-
-    fn array(&self, group: &[usize], ty: Option<&DataType>, out: &mut impl Emit) {
-        out.begin_array();
-        for &e in group {
-            self.element(e, ty, &mut out.element());
-        }
-        out.end_array(group.len());
-    }
-
-    /// Write element `e`: its text where the type is one value, or where nothing types it and it holds only text;
-    /// otherwise an object of its attributes, its text and its children.
-    fn element(&self, e: usize, ty: Option<&DataType>, out: &mut impl Emit) {
-        let element = &self.elements[e];
-        if matches!(ty, Some(DataType::Array(_))) {
-            return self.value(&[e], ty, out);
-        }
-        if (scalar(ty) && element.children.is_empty()) || (self.bare(e) && !matches!(ty, Some(DataType::Struct(..)))) {
-            return out.scalar(&Tag::Str(element.text.clone()));
-        }
-        out.begin_object();
-        let mut count = 0;
-        for (key, value) in self.leaves(e) {
-            out.field(key).scalar(&Tag::Str(value.clone()));
-            count += 1;
-        }
-        for (name, group) in groups(&element.children, &self.elements) {
-            self.value(&group, field(ty, &name), &mut out.field(&name));
-            count += 1;
-        }
-        out.end_object(count, false);
+        let text = (!element.text.is_empty()).then_some((TEXT, element.text.as_ref()));
+        let leaves: Vec<(&str, &str)> = self.attrs[from..to]
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_ref()))
+            .chain(text)
+            .collect();
+        self.object(&leaves, &element.children, out);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::column::DataType;
 
     #[test]
     fn unescape_reads_the_predefined_entities_and_character_references_alone() {
@@ -437,7 +388,7 @@ mod tests {
         use crate::core::error::ErrorSink;
         use crate::core::id::FunctionId;
         use crate::core::tally::FieldTally;
-        use crate::format::{json_parse, spread};
+        use crate::format::spread;
         use crate::plan::compile::{Call, Op, compile};
         use crate::plan::config::{FunctionConfig, FunctionKind, ParserKind, PipelineConfig, Step};
 
@@ -485,7 +436,7 @@ mod tests {
         let mut ctx = Ctx::new(&mut pool, &mut errors).tallying(&mut tally);
         let every = vec![true; rows.len()];
         spread::parse_batch(
-            json_parse::Xml(split_dots),
+            Xml(split_dots),
             SLOT_RAW,
             &fields,
             &objects,
@@ -530,10 +481,11 @@ mod tests {
         });
     }
 
-    /// A type a produced schema gives a name shapes its element under split dots as it does without.
+    /// A type a produced schema gives a name converts its element under split dots as it does without.
     #[test]
     fn a_schema_type_holds_under_split_dots() {
         use crate::config_file::{SchemaDto, SchemaFieldDto};
+        use crate::format::tag::{self, Tag};
         let schema = crate::schema::read(&SchemaDto {
             id: "s".into(),
             fields: vec![SchemaFieldDto {
@@ -544,20 +496,13 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        parse_rows(
-            true,
-            vec![std::sync::Arc::new(schema)],
-            &[b"<n a=\"x\">42</n>"],
-            |batch, object, _| {
-                let row = crate::format::tag::decode(batch.peek(object.out).variant().unwrap().get(0));
-                assert_eq!(
-                    row,
-                    Some(crate::format::tag::Tag::Object(vec![(
-                        "n".into(),
-                        crate::format::tag::Tag::I64(42)
-                    )]))
-                );
-            },
-        );
+        let schema = std::sync::Arc::new(schema);
+        for split_dots in [false, true] {
+            let produces = vec![schema.clone()];
+            parse_rows(split_dots, produces, &[b"<n>42</n>"], |batch, object, _| {
+                let row = tag::decode(batch.peek(object.out).variant().unwrap().get(0));
+                assert_eq!(row, Some(Tag::Object(vec![("n".into(), Tag::I64(42))])), "split dots {split_dots}");
+            });
+        }
     }
 }

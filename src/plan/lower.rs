@@ -190,7 +190,7 @@ pub(crate) fn parser(
     let typed = fields
         .iter()
         .map(|d| (d.name.as_str(), d.ty.clone(), d.time_source.as_ref()));
-    let mut lowered = declare_around(into, typed, parse, kind.lays_as_found(), held);
+    let mut lowered = declare_around(into, typed, parse, kind.is_dynamic(), held);
     lowered.body.extend(rebuild(input, kind));
     lowered
 }
@@ -283,13 +283,13 @@ pub(crate) fn lookup(step: &LookupStep, outputs: &[LookupOutput], held: impl Fn(
 /// and a formatted `datetime` read by the parse's `formats`. Fields under an object nothing holds yet declare it once,
 /// open, with all of them; so does an `into` nothing holds. Below a name something holds, where a declaration is
 /// refused, each is written null at its type instead, as an assignment there may be. A key the record may hold converts
-/// after a parse that `lays_as_found` (`ParserKind::lays_as_found`), and before any other, whose fields are typed by
-/// what the name holds; a formatted one is read as text and converted after.
+/// after a `dynamic` parse, which lays it as it finds it, and before any other, whose fields are typed by what the name
+/// holds; a formatted one is read as text and converted after.
 fn declare_around<'f>(
     into: &str,
     fields: impl Iterator<Item = (&'f str, DataType, Option<&'f TimeSource>)>,
     parse: Expr,
-    lays_as_found: bool,
+    dynamic: bool,
     held: impl Fn(&str) -> Held,
 ) -> Lowered {
     let mut lowered = Lowered::default();
@@ -351,9 +351,9 @@ fn declare_around<'f>(
                     None => lowered.body.push(declare(name, ty.clone())),
                 }
             }
-            // `name: T = name`: the record's key, converted. A parse that lays each key as found has already written
-            // the key, so the conversion runs after the parse. Any other parse reads its own text in the declared
-            // format, through `formats`, so the key is converted before the parse.
+            // `name: T = name`: the record's key, converted. A dynamic parse writes the key itself, so the
+            // conversion runs after it. Any other parse reads its own text in the declared format, through
+            // `formats`, so the key is converted before it.
             Held::Key => {
                 let convert = Stmt::Assign {
                     target: name.to_string(),
@@ -361,7 +361,7 @@ fn declare_around<'f>(
                     value: read_as(name, ty, time.cloned(), field(name)),
                     typed: true,
                 };
-                match lays_as_found {
+                match dynamic {
                     true => {
                         lowered.after.push(convert);
                         continue;
