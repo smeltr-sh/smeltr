@@ -387,7 +387,7 @@ impl Out {
 /// Returns `array` as a column of type `to`. Fields are matched by name. A struct field `array` lacks is filled with
 /// null, and one `to` lacks is dropped. Any other type is converted through its JSON. Err when that conversion fails.
 fn conform(array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
-    compact::conform(array, to, By::Name, &|array: &ArrayRef, to: &Arrow| {
+    compact::conform(array, to, &By::Name, &|array: &ArrayRef, to: &Arrow| {
         let values = (0..array.len())
             .map(|row| to_json(array, row))
             .collect::<Result<Vec<_>, String>>()?;

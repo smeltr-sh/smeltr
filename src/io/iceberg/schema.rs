@@ -13,7 +13,7 @@
 //! table. A column the table has and the record lacks is written with its write default, or null
 //! (`with_field_ids`). The table's name mapping, when it has one, takes each column added (`name_mapping`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arrow_array::{
@@ -229,6 +229,40 @@ fn with_id(field: &Field, id: i32, ty: &Type, path: &str) -> Result<(Field, Writ
 /// default, or when that field is one no data file holds.
 pub(crate) fn write_default(field: &NestedField, arrow: &Arrow, path: &str) -> Result<ArrayRef, String> {
     single_value(field.other.get("write-default"), &field.field_type, arrow, path)
+}
+
+/// Returns the initial default of each of `table`'s columns that has one, at any depth, by field id. It is the value a
+/// row of a file written before the column was added reads as, held as one row of the column's type in `fields`. A
+/// struct's is `{}`, a row of no fields, and each of its fields takes its own initial default. Err names the column
+/// when its initial default is not of its type.
+pub(crate) fn initial_defaults(
+    fields: &Fields,
+    table: &[NestedField],
+    path: &str,
+) -> Result<HashMap<String, ArrayRef>, String> {
+    let mut initial = HashMap::new();
+    for field in fields {
+        let Some(t) = table.iter().find(|t| t.name == *field.name()) else {
+            continue;
+        };
+        let path = at(path, &t.name);
+        let value = t.other.get("initial-default").filter(|v| !v.is_null());
+        if let (Arrow::Struct(fields), Type::Struct(s)) = (field.data_type(), &t.field_type) {
+            if value.is_some() {
+                initial.insert(
+                    t.id.to_string(),
+                    Arc::new(StructArray::new_empty_fields(1, None)) as ArrayRef,
+                );
+            }
+            initial.extend(initial_defaults(fields, &s.fields, &path)?);
+        } else if value.is_some() {
+            initial.insert(
+                t.id.to_string(),
+                single_value(value, &t.field_type, field.data_type(), &path)?,
+            );
+        }
+    }
+    Ok(initial)
 }
 
 /// `value`, the spec's JSON single value of a `ty`, as one row of `arrow`; null where there is none.

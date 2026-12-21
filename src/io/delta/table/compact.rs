@@ -222,7 +222,7 @@ impl DeltaCommitter {
             &objects,
             &inputs,
             &schema,
-            By::Name,
+            &By::Name,
             |_, _| Ok(None),
             writer,
             self.log.subject(),

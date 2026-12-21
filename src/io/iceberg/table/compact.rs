@@ -24,7 +24,7 @@ use crate::io::files::MAX_CONFLICT_RETRIES;
 use crate::io::iceberg::catalog::CommitFailure;
 use crate::io::iceberg::manifest::{self, DataFileEntry, FileContent, Status};
 use crate::io::iceberg::metadata::Snapshot;
-use crate::io::iceberg::schema::{parquet_annotations, with_field_ids};
+use crate::io::iceberg::schema::{initial_defaults, parquet_annotations, with_field_ids};
 use crate::io::parquet::FileWriter;
 use crate::io::table::{self, Maintenance};
 use crate::memory_bank::MemoryGrant;
@@ -155,6 +155,7 @@ impl IcebergCommitter {
                 fields.push(Field::new(name, Arrow::Int64, true).with_metadata(id));
             }
         }
+        let initial = initial_defaults(written.fields(), &self.schema.fields, "")?;
         let schema = Arc::new(ArrowSchema::new(fields));
         let at_id = |id: i32| column_of(&schema, id);
         let mut inputs = Vec::new();
@@ -227,7 +228,7 @@ impl IcebergCommitter {
             &self.objects,
             &inputs,
             &schema,
-            By::FieldId,
+            &By::FieldId { initial },
             kept,
             writer,
             &self.subject,
@@ -690,6 +691,59 @@ pub(super) mod tests {
         live.iter()
             .filter(|e| e.content == FileContent::Data && e.partition == partition)
             .collect()
+    }
+
+    #[test]
+    fn a_column_added_after_a_file_was_written_takes_its_initial_default_in_the_rewritten_file() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &["host"]);
+        let mut committer = committer(&url, &config, &record, &store);
+        commit_rows(&mut committer, &store, "a", &[1]);
+        commit_rows(&mut committer, &store, "a", &[2]);
+        // Another writer adds `env` and the struct `ctx` after both files were written.
+        let added = serde_json::json!([
+            {"id": 100, "name": "env", "required": false, "type": "string", "initial-default": "prod"},
+            {"id": 101, "name": "ctx", "required": false, "initial-default": {}, "type": {"type": "struct", "fields": [
+                {"id": 102, "name": "zone", "required": false, "type": "string", "initial-default": "z1"},
+                {"id": 103, "name": "rack", "required": false, "type": "string"}
+            ]}}
+        ]);
+        let added: Vec<crate::io::iceberg::metadata::NestedField> = serde_json::from_value(added).unwrap();
+        let metadata = &mut committer.metadata;
+        let current = metadata.current_schema_id;
+        let schema = metadata.schemas.iter_mut().find(|s| s.schema_id == current).unwrap();
+        schema.fields.extend(added);
+
+        assert_eq!(committer.compact(Maintenance::Daily, an_hour()), Ok(1));
+
+        let live = live_files(&committer);
+        let key = committer.location.key_of(&data_of(&live, "a")[0].file_path).unwrap();
+        let runtime = objects::runtime().unwrap();
+        let bytes = runtime.block_on(async { store.get(&key).await.unwrap().bytes().await.unwrap() });
+        let batch = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let strings = |column: &ArrayRef| -> Vec<Option<String>> {
+            column
+                .as_string::<i32>()
+                .iter()
+                .map(|s| s.map(str::to_string))
+                .collect()
+        };
+        let prod = Some("prod".to_string());
+        assert_eq!(strings(batch.column_by_name("env").unwrap()), [prod.clone(), prod]);
+        let ctx = batch.column_by_name("ctx").unwrap().as_struct();
+        assert_eq!(ctx.null_count(), 0, "`ctx` reads as `{{}}`, not null");
+        let z1 = Some("z1".to_string());
+        assert_eq!(strings(ctx.column_by_name("zone").unwrap()), [z1.clone(), z1]);
+        assert_eq!(strings(ctx.column_by_name("rack").unwrap()), [None, None]);
     }
 
     #[test]
