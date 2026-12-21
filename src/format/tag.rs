@@ -486,24 +486,23 @@ impl Suggestion {
     }
 
     pub(crate) fn suggest(&self) -> DataType {
-        let c = self.counts;
-        // A value beside arrays is one element more, as an array type takes a single value.
-        if c.arrays > 0 && c.kinds() > 1 {
-            let inner = self.elements.as_deref();
-            let mut each = inner.map_or_else(TagCounts::default, |e| e.counts);
-            each.add(&TagCounts {
-                present: c.present - c.arrays,
-                arrays: 0,
-                ..c
-            });
-            return DataType::Array(Box::new(suggested(each, inner.and_then(|e| e.elements.as_deref()))));
-        }
-        suggested(c, self.elements.as_deref())
+        suggested(self.counts, self.elements.as_deref())
     }
 }
 
 /// Returns the type suggested by the kinds `c` counts. `elements` saw what their arrays held.
 fn suggested(c: TagCounts, elements: Option<&Suggestion>) -> DataType {
+    // A value beside arrays is one element more, as an array type takes a single value. The elements are suggested
+    // the same way, so this holds at every depth.
+    if c.arrays > 0 && c.kinds() > 1 {
+        let mut each = elements.map_or_else(TagCounts::default, |e| e.counts);
+        each.add(&TagCounts {
+            present: c.present - c.arrays,
+            arrays: 0,
+            ..c
+        });
+        return DataType::Array(Box::new(suggested(each, elements.and_then(|e| e.elements.as_deref()))));
+    }
     match c.kinds() {
         0 => DataType::Null,
         1 if c.bools > 0 => DataType::Bool,
@@ -633,6 +632,12 @@ mod tests {
         assert_eq!(suggest(one_and_many), DataType::Array(Box::new(DataType::Str)));
         let i64_and_f64s = vec![Tag::I64(1), Tag::Array(vec![Some(Tag::F64(2.5))])];
         assert_eq!(suggest(i64_and_f64s), DataType::Array(Box::new(DataType::F64)));
+        let nested = vec![
+            Tag::Array(vec![Some(Tag::I64(1)), Some(Tag::Array(vec![Some(Tag::I64(2))]))]),
+            Tag::I64(3),
+        ];
+        let i64s = DataType::Array(Box::new(DataType::Array(Box::new(DataType::I64))));
+        assert_eq!(suggest(nested), i64s);
     }
 
     /// A time is counted beside its kind, so `kinds` and the suggestion are what they were.
