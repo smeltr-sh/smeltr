@@ -604,12 +604,12 @@ const discard: Move = {
   weight: (m) => (dirty(m) ? 1 : 0),
   run: async (j) => {
     const { page, model } = j;
+    // The steps put back are new to the editor, so the pause goes with the ones discarded, and each card opens as
+    // remembered, or open where an error showing as it mounts names its id, which the errors from before still do.
+    model.erred = new Set(model.saveNamed ?? brokenSteps(model));
     await page.getByRole('button', { name: 'Discard', exact: true }).click();
     model.editing = clone(model.saved);
-    // The steps put back are new to the editor, so the pause goes with the ones discarded, and each card opens as
-    // remembered until an error opens it again.
     model.paused = null;
-    model.erred.clear();
     return 'discard';
   },
 };
