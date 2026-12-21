@@ -93,7 +93,7 @@
         "title": "Sources and destinations",
         "items": [
           {
-            "text": "New destinations added in the GUI now start with new compression settings. S3, GCS, Azure Blob, SFTP, Kafka, Delta and Iceberg destinations use zstd at level 1. Elasticsearch, Splunk HEC and OTLP destinations use gzip. Existing destinations keep their compression. A destination created through the API without a compression keeps the earlier default.",
+            "text": "New destinations added in the GUI now start with new compression settings. S3, GCS, Azure Blob, SFTP, Kafka, Delta and Iceberg destinations use zstd at level 1. Elasticsearch, Splunk HEC and OTLP destinations use gzip. Existing destinations keep their compression. API defaults have not changed. To match the GUI's zstd settings through the API, set `compression` to `zstd` and `compressionLevel` to `1`. Without `compressionLevel`, zstd uses level 3.",
             "prs": [1672]
           },
           {
