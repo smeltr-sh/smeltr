@@ -71,9 +71,10 @@ enum Storage {
         validity: Validity,
     },
 
-    /// Named child columns, each the parent's length, and the unclaimed fields: where a declared object met a value
-    /// with keys it does not name, a variant column of those keys, one object per row. No validity of its own: a row
-    /// is null when every field and the unclaimed fields are.
+    /// Named child columns, each the parent's length, and the unclaimed fields: a variant column of the keys the
+    /// object does not name, one object per row. An open object always has that column, unbound where no row holds
+    /// such a key, and a closed object never does. No validity of its own: a row is null when every field and the
+    /// unclaimed fields are.
     Struct(Vec<(String, Column)>, Option<Box<Column>>),
 }
 
@@ -738,8 +739,8 @@ impl Column {
         }
     }
 
-    /// A struct's unclaimed fields: the keys a declared object met that it does not name, a variant object per row.
-    /// `None` where there are none, and for any other column.
+    /// An open object's unclaimed fields: the keys it does not name, a variant object per row, unbound where no row has
+    /// any. `None` for a closed object, and for any other column.
     pub(crate) fn unclaimed_fields(&self) -> Option<&Column> {
         match &self.storage {
             Storage::Struct(_, unclaimed_fields) => unclaimed_fields.as_deref(),

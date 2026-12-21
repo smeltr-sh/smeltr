@@ -804,6 +804,8 @@ mod tests {
         assert_eq!(parse_bool("yes"), None);
     }
 
+    /// Every way of making a column of an object type keeps the type's openness, though no value here has a field the
+    /// type does not name.
     #[test]
     fn a_column_is_open_or_closed_as_its_type_is() {
         use crate::core::buffer::BufferPool;
@@ -822,6 +824,7 @@ mod tests {
             (nested(true, false), nested(false, true)),
             (nested(false, true), nested(true, false)),
         ] {
+            // The values are unset: the pool's buffers hold whatever they held before.
             let from = Column::alloc(ctx.pool, &other, 2);
             assert_eq!(from.data_type(), other);
             let variant = crate::format::tag::to_variant(&from, ctx.pool);

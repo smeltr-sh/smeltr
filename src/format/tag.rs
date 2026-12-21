@@ -362,7 +362,7 @@ fn lay_beneath<'d>(object: &mut Fields<'d>, unclaimed_fields: Fields<'d>) {
 }
 
 /// The keys of `col`, a struct, that `names` does not name, its own unclaimed fields among them: a variant object per
-/// row. `None` where no row has any.
+/// row. The column is unbound where no row has any.
 pub(crate) fn unclaimed_fields_beyond(col: &Column, names: &[(String, DataType)], pool: &mut BufferPool) -> Column {
     let none = Column::empty(DataType::Variant, col.len());
     let DataType::Struct(fields, _) = col.data_type() else {
