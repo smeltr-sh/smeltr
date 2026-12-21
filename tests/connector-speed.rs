@@ -3182,10 +3182,12 @@ mod sql {
 
     /// Row `i`'s `at`, as MySQL writes a `DATETIME(6)`: MariaDB will not compute it from `id` as a stored column.
     fn at(i: u64) -> String {
-        assert!(i < 86_400_000, "a day of milliseconds");
+        let day = i / 86_400_000;
+        assert!(day < 31, "row {i} is past October 31st, which `at` cannot name");
         format!(
-            "2026-10-01 {:02}:{:02}:{:02}.{:03}000",
-            i / 3_600_000,
+            "2026-10-{:02} {:02}:{:02}:{:02}.{:03}000",
+            day + 1,
+            i / 3_600_000 % 24,
             i / 60_000 % 60,
             i / 1000 % 60,
             i % 1000
@@ -3231,6 +3233,14 @@ mod sql {
     pub fn mariadb(run: &str, rows: u64) -> Option<Value> {
         let (host, port) = live::mariadb(&named(run))?;
         Some(mysql_like("mariadb", "mariadb", host, port, run, rows))
+    }
+
+    /// Checks that row `i`'s `at` equals Postgres's stored `at`: October 1st plus `i` milliseconds, past the first day too.
+    #[test]
+    fn at_counts_milliseconds_from_october_1st() {
+        assert_eq!(at(0), "2026-10-01 00:00:00.000000");
+        assert_eq!(at(86_399_999), "2026-10-01 23:59:59.999000");
+        assert_eq!(at(86_400_000 + 3_723_004), "2026-10-02 01:02:03.004000");
     }
 }
 

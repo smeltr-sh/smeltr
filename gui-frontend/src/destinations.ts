@@ -160,6 +160,8 @@ export function writes(d: DestinationDto): string {
       return d.namespace && d.table ? `${d.namespace}.${d.table}` : d.table;
     case 'delta':
       return d.unityCatalog?.table ?? d.location ?? '';
+    case 'postgres':
+      return d.table;
   }
 }
 
@@ -187,6 +189,7 @@ export function at(d: DestinationDto): string {
     case 'azureBlob':
       return d.account;
     case 'sftp':
+    case 'postgres':
       return d.host;
     case 'iceberg':
       return d.catalog;
@@ -229,6 +232,7 @@ export const DESTINATION_TYPES: CatalogType<DestinationDto['type']>[] = (
     ['sftp', 'Object storage'],
     ['iceberg', 'Tables'],
     ['delta', 'Tables'],
+    ['postgres', 'Tables'],
   ] as const
 ).map(([type, category]) => ({
   type,
@@ -266,5 +270,7 @@ export function blankDestination(type: DestinationDto['type'], taken: string[]):
       return { id, type, catalog: '', namespace: '', table: '' };
     case 'delta':
       return { id, type, location: '' };
+    case 'postgres':
+      return { id, type, host: '', database: '', user: '', table: '' };
   }
 }

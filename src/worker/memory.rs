@@ -151,9 +151,10 @@ fn keeps_ledger(kind: &SourceKind) -> bool {
     }
 }
 
-/// What one sender of an HTTP-like destination holds whatever it sends: its thread, its connection, and what the
-/// allocator keeps of it. Measured at about 4 MiB, and 4.5 MiB gzipping; counted at 6 MiB for what the allocator keeps
-/// besides.
+/// What one sender of an HTTP-like or PostgreSQL table destination holds whatever it sends: its thread, its connection,
+/// and what the allocator keeps of it. Counted at 6 MiB, which leaves room for what the allocator keeps besides. An
+/// HTTP-like sender was measured at about 4 MiB, and 4.5 MiB gzipping. A PostgreSQL sender was measured at 4.9 to
+/// 5.2 MiB writing a transaction (`a_table_destination_s_senders_hold_no_more_than_they_are_counted_at`).
 pub const SENDER_BYTES: usize = 6 * 1024 * 1024;
 
 /// What the senders a destination starts with hold, whatever the traffic. Each it spawns past them takes its own share
@@ -171,6 +172,7 @@ fn starting_senders(kind: &DestinationKind) -> Option<usize> {
         DestinationKind::LogAnalytics(LogAnalyticsDestinationConfig { http, .. }) => http.in_flight,
         DestinationKind::Prometheus(p) => p.in_flight,
         DestinationKind::Otlp(OtlpDestinationConfig { http, .. }) => http.in_flight,
+        DestinationKind::Postgres(p) => p.in_flight,
         DestinationKind::Kafka(_)
         | DestinationKind::Objects(_)
         | DestinationKind::Iceberg(_)

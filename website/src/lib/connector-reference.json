@@ -7708,6 +7708,159 @@
             ]
           }
         ]
+      },
+      {
+        "type": "postgres",
+        "name": "PostgreSQL",
+        "summary": "Writes each record as a row of a PostgreSQL table that already exists, each field to the column of the same name. A row the table refuses is refused alone. A batch sent again after a failure can write its rows twice.",
+        "settings": [
+          {
+            "name": "host",
+            "type": "string",
+            "required": true,
+            "examples": ["db.internal", "10.4.0.12"],
+            "what": "The database server's host name or address."
+          },
+          {
+            "name": "port",
+            "type": "integer",
+            "default": 5432,
+            "examples": [6432, 5433],
+            "what": "The server's port."
+          },
+          {
+            "name": "database",
+            "type": "string",
+            "required": true,
+            "examples": ["logs", "warehouse"],
+            "what": "The database the table is in."
+          },
+          {
+            "name": "user",
+            "type": "string",
+            "required": true,
+            "examples": ["smeltr_writer"],
+            "what": "The user it connects as. Give it `INSERT` on the table and `USAGE` on its schema, and nothing more. It reads the table's columns and never changes them."
+          },
+          {
+            "name": "password",
+            "type": "credential",
+            "absent": "none, for a server that asks for no password",
+            "examples": [
+              "PG_PASSWORD",
+              {
+                "secret": "warehouse-db-writer",
+                "version": 1
+              }
+            ],
+            "what": "The [credential](/docs/secrets) holding the user's password."
+          },
+          {
+            "name": "tls",
+            "type": "string",
+            "default": "require",
+            "examples": ["disable"],
+            "what": "Whether the connection is encrypted.",
+            "values": [
+              {
+                "value": "require",
+                "what": "Encrypts, and verifies the server's certificate and its name."
+              },
+              {
+                "value": "disable",
+                "what": "Sends everything in the clear, the password too."
+              }
+            ]
+          },
+          {
+            "name": "certificate",
+            "type": "certificate",
+            "absent": "none",
+            "examples": ["warehouse-db-client"],
+            "what": "The certificate this worker presents to the database, named from the list on [Admin → Certificates](/docs/certificates). Needed only when the database requires a client certificate. Workers use its newest version. Only with `tls` `require`."
+          },
+          {
+            "name": "trustedAuthorities",
+            "type": "string",
+            "absent": "public roots",
+            "examples": [
+              "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
+            ],
+            "what": "Trusted authorities the database's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one. Only with `tls` `require`."
+          },
+          {
+            "name": "trustPublic",
+            "type": "bool",
+            "absent": "trusted",
+            "examples": [false],
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+          },
+          {
+            "name": "table",
+            "type": "string",
+            "required": true,
+            "examples": ["public.access_log", "web.events"],
+            "what": "Create the table first. Each field of a record is written to the column of the same name, and a record with a field that has no column is refused. Enter it as `schema.table`."
+          },
+          {
+            "name": "otherKeys",
+            "type": "string",
+            "absent": "`column`",
+            "examples": ["drop"],
+            "what": "Choose whether to store or discard keys that aren't declared in the record type.",
+            "values": [
+              {
+                "value": "column",
+                "what": "Writes them as JSON text, in the column `otherKeysColumn` names."
+              },
+              {
+                "value": "drop",
+                "what": "Leaves them out."
+              }
+            ]
+          },
+          {
+            "name": "otherKeysColumn",
+            "type": "string",
+            "absent": "`rest`",
+            "examples": ["extra"],
+            "what": "The column the other keys are written in, when `otherKeys` is `column`. It cannot be a field the record type declares, or start with `__`."
+          },
+          {
+            "name": "inFlight",
+            "type": "integer",
+            "default": 4,
+            "examples": [8, 1, 16],
+            "what": "How many transactions each worker writes at once when the destination starts, from 1 to 64. Another opens when all are busy, up to 64."
+          },
+          {
+            "name": "stallAfterSecs",
+            "type": "integer",
+            "default": 30,
+            "examples": [60, 120],
+            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 3600."
+          }
+        ],
+        "form": [
+          {
+            "settings": [
+              "host",
+              "port",
+              "database",
+              "user",
+              "password",
+              "tls",
+              "certificate",
+              "trustedAuthorities",
+              "trustPublic",
+              "table"
+            ]
+          },
+          {
+            "section": "Advanced",
+            "settings": ["otherKeys", "otherKeysColumn", "inFlight", "stallAfterSecs"]
+          }
+        ]
       }
     ]
   }

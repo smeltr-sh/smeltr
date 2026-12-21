@@ -176,6 +176,7 @@ pub fn build_destination(
         DestinationKind::Objects(c) => objects::open(c, d, account, records, secrets),
         DestinationKind::Iceberg(c) => Ok(Box::new(iceberg::table::destination(c, d, account, records, secrets)?)),
         DestinationKind::Delta(c) => Ok(Box::new(delta::table::destination(c, d, account, records, secrets)?)),
+        DestinationKind::Postgres(c) => Ok(Box::new(postgres::table::destination(c, d, account, records, secrets)?)),
     }
 }
 
