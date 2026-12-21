@@ -39,8 +39,8 @@ pub(crate) struct Certificate {
 enum Signing {
     /// An RSA or ML-DSA key, through rustls.
     Rustls(Box<dyn Signer>),
-    /// An ECDSA key, which signs over SHA-256 on every curve. Roles Anywhere refuses a P-384 signature over SHA-384,
-    /// and rustls pairs P-384 with SHA-384 alone.
+    /// An ECDSA key, which signs over SHA-256 on every curve. A live probe found Roles Anywhere refusing a P-384
+    /// signature over SHA-384, and rustls pairs P-384 with SHA-384 alone.
     Ecdsa(Ecdsa),
 }
 
@@ -184,8 +184,8 @@ impl Certificate {
     }
 }
 
-/// An ECDSA private key on P-256, P-384 or P-521, the curves Roles Anywhere accepts, held by AWS-LC. It signs through
-/// AWS-LC's own API because neither rustls nor aws-lc-rs signs P-384 over SHA-256.
+/// An ECDSA private key on P-256, P-384 or P-521, held by AWS-LC. A live test found Roles Anywhere accepting these
+/// three. It signs through AWS-LC's own API because neither rustls nor aws-lc-rs signs P-384 over SHA-256.
 struct Ecdsa(NonNull<openssl_sys::EVP_PKEY>);
 
 // SAFETY: AWS-LC lets one `EVP_PKEY` be used from any thread, and from several at once by functions that do not
@@ -195,7 +195,7 @@ unsafe impl Send for Ecdsa {}
 unsafe impl Sync for Ecdsa {}
 
 impl Ecdsa {
-    /// The key `der` holds, PKCS#8 or SEC1, when it is ECDSA on a curve Roles Anywhere accepts.
+    /// The key `der` holds, PKCS#8 or SEC1, when it is ECDSA on one of those curves. `None` for any other key.
     fn read(der: &[u8]) -> Option<Ecdsa> {
         let mut at = der.as_ptr();
         let len = std::ffi::c_long::try_from(der.len()).ok()?;
@@ -219,7 +219,7 @@ impl Ecdsa {
         .then_some(key)
     }
 
-    /// `message` hashed with SHA-256 and signed, DER-encoded.
+    /// `message` hashed with SHA-256 and signed, DER-encoded. `Err` when AWS-LC does not sign.
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, String> {
         // SAFETY: the key is live, and `EVP_PKEY_size`, `EVP_DigestSignInit` and `EVP_DigestSign` do not mutate it.
         // `out` is as long as `EVP_PKEY_size` says a signature can be, and `len` says so. `EVP_MD_CTX_free` takes the
@@ -366,6 +366,12 @@ mod tests {
         (holding_certificate(certificate.pem(), key.serialize_pem()), public)
     }
 
+    /// `pkcs8` as a PEM private key, for a key rcgen does not make.
+    fn private_key_pem(pkcs8: &[u8]) -> String {
+        let base64 = base64::engine::general_purpose::STANDARD.encode(pkcs8);
+        format!("-----BEGIN PRIVATE KEY-----\n{base64}\n-----END PRIVATE KEY-----\n")
+    }
+
     /// The credential, the string to sign and the signature that `request` names. The string is rebuilt from what
     /// `request` carries, apart from the code that built it, and the signature is unhexed.
     fn signed_over(request: &http::Request<HttpRequestBody>, body: &str) -> (String, String, Vec<u8>) {
@@ -395,8 +401,8 @@ mod tests {
         (credential.to_string(), to_sign, bytes)
     }
 
-    /// The request is signed with the certificate's key over SHA-256, whatever the curve of an ECDSA key, in the
-    /// algorithm its key type names, and names the certificate by its serial number in decimal.
+    /// The request is signed with the certificate's key over SHA-256, whatever the curve of an ECDSA key. It is
+    /// signed in the algorithm its key type names. It names the certificate by its serial number in decimal.
     #[test]
     fn a_session_request_is_signed_with_the_certificate_s_key() {
         let now = noon();
@@ -462,11 +468,7 @@ mod tests {
             .unwrap()
             .self_signed(&rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap())
             .unwrap();
-        let key_pem = format!(
-            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
-            base64::engine::general_purpose::STANDARD.encode(&pkcs8)
-        );
-        let held = holding_certificate(leaf.pem(), key_pem);
+        let held = holding_certificate(leaf.pem(), private_key_pem(&pkcs8));
         let certificate = Certificate::held("source \"in\"", "acme", &held).unwrap();
         let now = noon();
         let request = certificate
@@ -497,7 +499,7 @@ mod tests {
         );
     }
 
-    /// An ECDSA key on a curve outside P-256, P-384 and P-521 is refused, as Roles Anywhere names no other.
+    /// An ECDSA key on a curve outside P-256, P-384 and P-521 is refused.
     #[test]
     fn an_ecdsa_key_on_another_curve_is_refused() {
         use aws_lc_rs::signature::{ECDSA_P256K1_SHA256_ASN1_SIGNING, EcdsaKeyPair};
@@ -508,11 +510,7 @@ mod tests {
             .unwrap();
         let (leaf, _) = holding(&rcgen::PKCS_ECDSA_P256_SHA256, 1);
         let (chain, _) = leaf.certificate("acme").unwrap();
-        let key_pem = format!(
-            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
-            base64::engine::general_purpose::STANDARD.encode(pkcs8.as_ref())
-        );
-        let held = holding_certificate(chain, key_pem);
+        let held = holding_certificate(chain, private_key_pem(pkcs8.as_ref()));
         let e = Certificate::held("source \"in\"", "acme", &held).unwrap_err();
         assert!(e.message.contains("has a key that cannot sign"), "{}", e.message);
     }
