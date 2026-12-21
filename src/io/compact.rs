@@ -201,7 +201,8 @@ pub(crate) struct Rewritten {
 
 /// Writes the rows of `inputs` through `writer` to a new file beside the first input, as rows of `schema` matched by
 /// `by`. Skips each deleted row, and each row `kept` drops; `kept` is given each input's place. Returns the file
-/// written. Err when an input cannot be read or conformed, or the file cannot be written.
+/// written. A file of no rows is deleted again, because no commit adds it, and is returned with 0 rows. Err when an
+/// input cannot be read or conformed, or the file cannot be written or deleted.
 pub(crate) fn rewrite(
     objects: &Objects,
     inputs: &[Input],
@@ -265,6 +266,9 @@ pub(crate) fn rewrite(
     size += tail.len();
     upload.write(tail)?;
     upload.finish()?;
+    if rows == 0 {
+        objects.delete(&Path::from(key.as_str()))?;
+    }
     Ok(Rewritten {
         key,
         size: size as u64,

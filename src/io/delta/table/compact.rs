@@ -53,6 +53,7 @@ fn merge(fields: &mut Vec<Field>, field: &Field) {
             merge(&mut merged, new);
             Arrow::List(Arc::new(merged.remove(0)))
         }
+        (Arrow::Decimal128(p, s), Arrow::Decimal128(q, t)) if s == t && p > q => fields[at].data_type().clone(),
         (old, new) if old.primitive_width() > new.primitive_width() => old.clone(),
         (_, new) => new.clone(),
     };
@@ -335,6 +336,23 @@ fn path_of(action: &FileAction) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_merge_keeps_the_wider_of_two_types_whichever_comes_first() {
+        for (wider, narrower) in [
+            (Arrow::Float64, Arrow::Float32),
+            (Arrow::Int64, Arrow::Int32),
+            (Arrow::Decimal128(12, 2), Arrow::Decimal128(10, 2)),
+        ] {
+            for order in [[&wider, &narrower], [&narrower, &wider]] {
+                let mut fields = Vec::new();
+                order
+                    .iter()
+                    .for_each(|t| merge(&mut fields, &Field::new("v", (*t).clone(), true)));
+                assert_eq!(fields[0].data_type(), &wider, "{order:?}");
+            }
+        }
+    }
 
     #[test]
     fn a_merge_keeps_each_nested_field_any_file_has_whichever_comes_first() {
