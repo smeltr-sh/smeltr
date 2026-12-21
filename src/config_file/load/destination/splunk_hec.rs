@@ -34,7 +34,7 @@ pub struct SplunkHecDestinationDto {
     #[serde(flatten)]
     tls: TlsDto,
     #[serde(flatten)]
-    compression: GzipByDefaultDto,
+    compression: RequestCompressionDto,
     #[serde(default, skip_serializing_if = "InFlight::is_default")]
     pub(crate) in_flight: InFlight,
     #[serde(default, skip_serializing_if = "RequestBytes::is_default")]

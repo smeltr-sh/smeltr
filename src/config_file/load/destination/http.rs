@@ -21,7 +21,7 @@ pub struct HttpDestinationDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     newlines: Option<NewlinesDto>,
     #[serde(flatten)]
-    compression: PlainByDefaultDto,
+    compression: RequestCompressionDto,
     /// Header name -> its value, committed to the config repository.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     headers: BTreeMap<String, String>,

@@ -2986,7 +2986,7 @@ pub(super) fn check_compression_level(
     }
 }
 
-impl<const GZIP_BY_DEFAULT: bool> RequestCompressionDto<GZIP_BY_DEFAULT> {
+impl RequestCompressionDto {
     /// Refuses a codec other than none or gzip, and a level gzip does not take.
     pub(super) fn check(&self, id: &str, errors: &mut ItemErrors<'_>) {
         let Self {

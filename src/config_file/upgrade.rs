@@ -46,9 +46,6 @@ fn destinations(version: u32, destinations: &mut [Value]) {
             .iter_mut()
             .for_each(|d| sized_by_the_worker(d, "bufferBytes"));
     }
-    if version < 7 {
-        destinations.iter_mut().for_each(names_the_compression_it_defaulted_to);
-    }
 }
 
 /// Brings lookup tables written at `version` to the current version.
@@ -280,24 +277,6 @@ fn smeltr_gzips_at_most_3(destination: &mut Value) {
     }
 }
 
-/// Version 7: a saved destination that names no codec keeps its former one: gzip for files, zstd for tables and none
-/// for the rest. One that compresses with zstd and names no level keeps level 3. A new destination defaults to zstd at
-/// level 1 for files, tables and Kafka, to gzip for Elasticsearch, Splunk and OTLP, and to none for the rest.
-fn names_the_compression_it_defaulted_to(destination: &mut Value) {
-    let codec = match destination.get("type").and_then(Value::as_str) {
-        Some("s3" | "gcs" | "azureBlob" | "sftp") => "gzip",
-        Some("delta" | "iceberg") => "zstd",
-        Some("kafka" | "elasticsearch" | "splunkHec" | "otlp") => "none",
-        _ => return,
-    };
-    if destination.get("compression").is_none() {
-        destination["compression"] = codec.into();
-    }
-    if destination["compression"] == "zstd" && destination.get("compressionLevel").is_none() {
-        destination["compressionLevel"] = 3.into();
-    }
-}
-
 /// Version 4: the two HTTP kinds frame their bodies by `framing`, as every source that reads bytes does. `records:
 /// lines` becomes `framing: lines`. `records: body` and `records: array` become the default framing, one payload per
 /// body, which a pipeline unrolls. So `records` and `recordsAt` are removed.
@@ -395,60 +374,6 @@ mod tests {
     }
 
     #[test]
-    fn a_version_6_destination_names_the_compression_it_defaulted_to() {
-        let cases = [
-            ("s3", json!({}), json!({"compression": "gzip"})),
-            ("gcs", json!({}), json!({"compression": "gzip"})),
-            ("azureBlob", json!({}), json!({"compression": "gzip"})),
-            ("sftp", json!({}), json!({"compression": "gzip"})),
-            (
-                "s3",
-                json!({"compressionLevel": 2}),
-                json!({"compression": "gzip", "compressionLevel": 2}),
-            ),
-            ("s3", json!({"compression": "snappy"}), json!({"compression": "snappy"})),
-            (
-                "s3",
-                json!({"compression": "zstd"}),
-                json!({"compression": "zstd", "compressionLevel": 3}),
-            ),
-            ("kafka", json!({}), json!({"compression": "none"})),
-            (
-                "kafka",
-                json!({"compression": "zstd"}),
-                json!({"compression": "zstd", "compressionLevel": 3}),
-            ),
-            (
-                "kafka",
-                json!({"compression": "zstd", "compressionLevel": 9}),
-                json!({"compression": "zstd", "compressionLevel": 9}),
-            ),
-            (
-                "delta",
-                json!({}),
-                json!({"compression": "zstd", "compressionLevel": 3}),
-            ),
-            (
-                "iceberg",
-                json!({"compressionLevel": 5}),
-                json!({"compression": "zstd", "compressionLevel": 5}),
-            ),
-            ("elasticsearch", json!({}), json!({"compression": "none"})),
-            ("splunkHec", json!({}), json!({"compression": "none"})),
-            ("otlp", json!({}), json!({"compression": "none"})),
-            ("eventHubs", json!({}), json!({})),
-            ("http", json!({}), json!({})),
-        ];
-        for (kind, mut saved, mut upgraded) in cases {
-            saved["type"] = kind.into();
-            upgraded["type"] = kind.into();
-            let mut v6 = json!({"version": 6, "destinations": [saved]});
-            file(&mut v6);
-            assert_eq!(v6["destinations"][0], upgraded);
-        }
-    }
-
-    #[test]
     fn a_version_3_http_source_frames_by_framing() {
         let mut v3 = json!({"version": 3, "sources": [
             {"id": "a", "type": "httpApi", "url": "https://a/", "records": "array", "recordsAt": "/data"},
@@ -537,9 +462,8 @@ mod tests {
                     {"id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"},
                     {"id": "h", "type": "eventHubs", "namespace": "n", "eventHub": "e"}],
                 "destinations": [
-                    {"id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i",
-                     "compression": "none"},
-                    {"id": "lake", "type": "s3", "bucket": "b", "format": "parquet", "compression": "gzip"}]})
+                    {"id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i"},
+                    {"id": "lake", "type": "s3", "bucket": "b", "format": "parquet"}]})
         );
     }
 

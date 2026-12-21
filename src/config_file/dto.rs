@@ -1470,8 +1470,8 @@ pub(crate) struct ObjectSettingsDto {
     /// The column `"column"` writes the other keys in. Absent is `rest`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) other_keys_column: Option<String>,
-    /// Absent is zstd.
-    #[serde(default = "CompressionDto::zstd", skip_serializing_if = "CompressionDto::is_zstd")]
+    /// Absent is gzip.
+    #[serde(default = "CompressionDto::gzip", skip_serializing_if = "CompressionDto::is_gzip")]
     pub(crate) compression: CompressionDto,
     /// When absent, the codec's default level is used (`CompressionDto::levels`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1855,26 +1855,22 @@ impl CompressionDto {
         *self == CompressionDto::None
     }
 
-    /// The default of a destination that writes files or tables, and of Kafka.
+    /// An object destination's default.
+    fn gzip() -> Self {
+        CompressionDto::Gzip
+    }
+
+    fn is_gzip(&self) -> bool {
+        *self == CompressionDto::Gzip
+    }
+
+    /// A table destination's default.
     pub(crate) fn zstd() -> Self {
         CompressionDto::Zstd
     }
 
     pub(crate) fn is_zstd(&self) -> bool {
         *self == CompressionDto::Zstd
-    }
-
-    /// The default `compression` of a destination that POSTs requests: gzip or none, as its kind's type chooses.
-    pub(crate) fn of_requests<const GZIP_BY_DEFAULT: bool>() -> Self {
-        if GZIP_BY_DEFAULT {
-            CompressionDto::Gzip
-        } else {
-            CompressionDto::None
-        }
-    }
-
-    pub(crate) fn is_of_requests<const GZIP_BY_DEFAULT: bool>(&self) -> bool {
-        *self == Self::of_requests::<GZIP_BY_DEFAULT>()
     }
 
     /// The levels this codec takes where `by` compresses, lowest first, and the one it is given when none is set;
@@ -1886,8 +1882,8 @@ impl CompressionDto {
                 (0..=IgzipLevel::MAX.get(), IgzipLevel::DEFAULT.get())
             }
             (CompressionDto::Gzip, Compressor::Librdkafka | Compressor::Parquet) => (1..=9, 6),
-            (CompressionDto::Zstd, Compressor::Librdkafka) => (1..=12, 1),
-            (CompressionDto::Zstd, Compressor::Smeltr | Compressor::Parquet) => (1..=22, 1),
+            (CompressionDto::Zstd, Compressor::Librdkafka) => (1..=12, 3),
+            (CompressionDto::Zstd, Compressor::Smeltr | Compressor::Parquet) => (1..=22, 3),
             (CompressionDto::Lz4, Compressor::Librdkafka) => (0..=12, 0),
             (CompressionDto::None | CompressionDto::Snappy | CompressionDto::Lz4, _) => return None,
         })
@@ -1917,18 +1913,12 @@ impl CompressionDto {
     }
 }
 
-pub(crate) type GzipByDefaultDto = RequestCompressionDto<true>;
-pub(crate) type PlainByDefaultDto = RequestCompressionDto<false>;
-
-/// How a destination that POSTs requests compresses each body: `compression`, none or gzip, and gzip's
-/// `compressionLevel`. The loader (`load::shared`) checks and reads them, and each kind sets its own default.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// How a destination that POSTs requests compresses each body: `compression`, none (the default) or gzip, and gzip's
+/// `compressionLevel`. Checked and read by the loader (`load::shared`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct RequestCompressionDto<const GZIP_BY_DEFAULT: bool> {
-    #[serde(
-        default = "CompressionDto::of_requests::<GZIP_BY_DEFAULT>",
-        skip_serializing_if = "CompressionDto::is_of_requests::<GZIP_BY_DEFAULT>"
-    )]
+pub(crate) struct RequestCompressionDto {
+    #[serde(default, skip_serializing_if = "CompressionDto::is_default")]
     pub(crate) compression: CompressionDto,
     /// When absent, gzip's default level (`CompressionDto::levels`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

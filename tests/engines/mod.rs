@@ -1518,7 +1518,7 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
                 Give::Store(store) => {
                     // Its files are finished as often as Vector's batches, so neither holds the run's last records
                     // for the minutes each holds them by default.
-                    let common = json!({"id": "out", "fileIntervalSecs": STORE_SECS, "compression": "gzip"});
+                    let common = json!({"id": "out", "fileIntervalSecs": STORE_SECS});
                     let mut d = match store.to {
                         Out::S3 => json!({"type": "s3", "bucket": store.bucket, "region": "us-east-1",
                                 "endpoint": store.url, "accessKeyId": "SM_AWS_ID", "secretAccessKey": "SM_AWS_KEY"}),
@@ -1724,7 +1724,7 @@ mod vector {
                        "acknowledgements": {"enabled": true}, "compression": "zstd",
                        "librdkafka_options": {"compression.level": ZSTD_LEVEL.to_string()}})
             }
-            // Both its batches and smeltr's files end every `STORE_SECS`, and are gzipped.
+            // Both its batches and smeltr's files end every `STORE_SECS`, and are gzipped, as both do by default.
             Give::Store(store) => {
                 let common = json!({"encoding": {"codec": "text"}, "framing": {"method": "newline_delimited"},
                        "batch": {"timeout_secs": STORE_SECS}, "healthcheck": {"enabled": false}});

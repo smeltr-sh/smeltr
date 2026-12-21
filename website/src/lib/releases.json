@@ -27,14 +27,6 @@
             "prs": [1627, 1633]
           },
           {
-            "text": "Scripts that create or update an S3, GCS, Azure Blob, SFTP or Kafka destination without `compression`: after the upgrade, the destination compresses with zstd. For Parquet and Avro, zstd applies inside the file. Destinations saved before the upgrade keep their compression. To keep the old default, set `compression` to `gzip` for S3, GCS, Azure Blob and SFTP, and to `none` for Kafka.",
-            "prs": [1672]
-          },
-          {
-            "text": "Scripts that create or update an Elasticsearch, Splunk HEC or OTLP destination without `compression`: after the upgrade, the destination compresses with gzip. Destinations saved before the upgrade keep their compression. To send uncompressed, set `compression` to `none`.",
-            "prs": [1672]
-          },
-          {
             "text": "If Smeltr maintains your Iceberg tables, grant the destination read access to their data files before upgrading, or turn off maintain table. Skip this step for Amazon S3 Tables, which manages its own maintenance. With maintain table on, the destination now compacts small files, which reads the data files. Without read access, compaction fails and the destination logs a warning.",
             "prs": [1640]
           },
@@ -100,6 +92,10 @@
       {
         "title": "Sources and destinations",
         "items": [
+          {
+            "text": "New destinations added in the GUI now start with new compression settings. S3, GCS, Azure Blob, SFTP, Kafka, Delta and Iceberg destinations use zstd at level 1. Elasticsearch, Splunk HEC and OTLP destinations use gzip. Existing destinations keep their compression. A destination created through the API without a compression keeps the earlier default.",
+            "prs": [1672]
+          },
           {
             "text": "You can now use certificates with ECDSA P-384 or P-521 keys to sign in to IAM Roles Anywhere.",
             "prs": [1661]

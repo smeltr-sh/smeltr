@@ -276,7 +276,7 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, stored: &mut Stored) -
         cov.reach(format!("newlines.{newlines}"));
         d.insert("newlines".into(), json!(newlines));
     }
-    destination::draw_request_compression(rng, cov, &mut d, "none");
+    destination::draw_request_compression(rng, cov, &mut d);
 
     let mut taken: BTreeSet<String> = BTreeSet::new();
     let mut headers = Map::new();
@@ -520,7 +520,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             d.insert("newlines".into(), json!(rng.pick(&["escape", "refuse"])));
             "newlines"
         }
-        "compression" | "compressionLevel" => destination::break_request_compression(rng, d, what, "none"),
+        "compression" | "compressionLevel" => destination::break_request_compression(rng, d, what),
         "headers.name" | "headers.owned" | "headers.value" => {
             let in_credentials = what != "headers.value" && rng.chance(2);
             let key = if in_credentials { "credentials" } else { "headers" };
@@ -742,7 +742,7 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     expect("newlines", format!("{newlines:?}"), format!("{:?}", c.newlines));
     expect(
         "compression",
-        format!("{:?}", destination::drawn_request_compression(d, "none")),
+        format!("{:?}", destination::drawn_request_compression(d)),
         format!("{:?}", c.gzip),
     );
     let headers: Vec<(String, String)> = match d.get("headers") {

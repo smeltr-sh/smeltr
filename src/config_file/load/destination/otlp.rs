@@ -14,7 +14,7 @@ pub struct OtlpDestinationDto {
     #[serde(default, skip_serializing_if = "is_logs")]
     signal: Signal,
     #[serde(flatten)]
-    compression: GzipByDefaultDto,
+    compression: RequestCompressionDto,
     /// Header name -> its value, committed to the config repository.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     headers: BTreeMap<String, String>,

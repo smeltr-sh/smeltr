@@ -277,7 +277,7 @@ fn draw_objects(rng: &mut Rng, cov: &mut Reached, store: Store, d: &mut Map<Stri
         _ => *rng.pick(&["none", "gzip", "snappy", "lz4", "zstd"]),
     };
     cov.reach(format!("compression.{compression}"));
-    if compression != "zstd" || rng.chance(2) {
+    if compression != "gzip" || rng.chance(2) {
         d.insert("compression".into(), json!(compression));
     }
     // igzip's levels, or the parquet writer's for a parquet file.
@@ -393,7 +393,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
         // Past the top of the codec's levels, or any level for a codec that takes none.
         "compressionLevel" => {
             let parquet = d.get("format").and_then(Value::as_str) == Some("parquet");
-            let level = match d.get("compression").and_then(Value::as_str).unwrap_or("zstd") {
+            let level = match d.get("compression").and_then(Value::as_str).unwrap_or("gzip") {
                 "gzip" if parquet => 10,
                 "gzip" => 4,
                 "zstd" => 23,
@@ -523,13 +523,13 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     let d = &draw.destination;
     let mut cmp = Compare::default();
     cmp.expect("prefix", text(d, "prefix").unwrap_or("%Y/%m/%d/%H/".into()), &c.prefix);
-    let compression = match text(d, "compression").as_deref().unwrap_or("zstd") {
+    let compression = match text(d, "compression").as_deref().unwrap_or("gzip") {
         "none" => Compression::None,
         "gzip" if text(d, "format").as_deref() == Some("parquet") => Compression::Gzip(GzipLevel::Zlib(6)),
         "gzip" => Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)),
         "snappy" => Compression::Snappy,
         "lz4" => Compression::Lz4(0),
-        _ => Compression::Zstd(1),
+        _ => Compression::Zstd(3),
     };
     let compression = match (compression, d.get("compressionLevel").and_then(Value::as_u64)) {
         (Compression::Gzip(GzipLevel::Zlib(_)), Some(l)) => Compression::Gzip(GzipLevel::Zlib(l as u8)),

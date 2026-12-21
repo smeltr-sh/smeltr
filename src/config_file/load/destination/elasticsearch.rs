@@ -27,7 +27,7 @@ pub struct ElasticsearchDestinationDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id_field: Option<String>,
     #[serde(flatten)]
-    compression: GzipByDefaultDto,
+    compression: RequestCompressionDto,
     #[serde(default, skip_serializing_if = "InFlight::is_default")]
     pub(crate) in_flight: InFlight,
     #[serde(default, skip_serializing_if = "BulkBytes::is_default")]

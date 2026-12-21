@@ -545,12 +545,12 @@ export const LIMITS = {
   /** The levels each codec takes where smeltr, librdkafka or the parquet writer compresses, as
    * `CompressionDto::levels` gives them. */
   gzipLevel: { min: 0, max: 3, default: 1 },
-  zstdLevel: { min: 1, max: 22, default: 1 },
+  zstdLevel: { min: 1, max: 22, default: 3 },
   kafkaGzipLevel: { min: 1, max: 9, default: 6 },
-  kafkaZstdLevel: { min: 1, max: 12, default: 1 },
+  kafkaZstdLevel: { min: 1, max: 12, default: 3 },
   kafkaLz4Level: { min: 0, max: 12, default: 0 },
   parquetGzipLevel: { min: 1, max: 9, default: 6 },
-  parquetZstdLevel: { min: 1, max: 22, default: 1 },
+  parquetZstdLevel: { min: 1, max: 22, default: 3 },
   maxBulkBytes: { min: 64 * 1024, max: 100 * 1024 * 1024, default: 5 * 1024 * 1024 },
   maxRequestBytes: { min: 4 * 1024, max: 100 * 1024 * 1024, default: 1024 * 1024 },
   /** An HTTP destination's `maxRequestBytes` (`HttpRequestBytes`): one whole batch by default. */
@@ -651,7 +651,7 @@ export type DestinationSettings =
       action?: BulkAction;
       /** The row field each document's id is read from. Absent is `__destination.id`. */
       idField?: string;
-      /** Absent is `gzip`. */
+      /** Absent is `none`. */
       compression?: HttpCompression;
       compressionLevel?: number;
       inFlight?: number;
@@ -682,7 +682,7 @@ export type DestinationSettings =
        * `bytes`. */
       field?: string;
       acknowledgement?: SplunkAcknowledgement;
-      /** Absent is `gzip`. */
+      /** Absent is `none`. */
       compression?: HttpCompression;
       compressionLevel?: number;
       inFlight?: number;
@@ -721,7 +721,7 @@ export type DestinationSettings =
       url: string;
       /** The signal it sends. Absent is `logs`. */
       signal?: OtlpSignal;
-      /** Absent is `gzip`. */
+      /** Absent is `none`. */
       compression?: HttpCompression;
       compressionLevel?: number;
     })
@@ -1091,7 +1091,7 @@ export interface ObjectSettings extends OtherKeys {
   newlines?: Newlines;
   /** How `parquet` holds a variant: its JSON text, or Parquet's own variant. Absent is `json`. */
   variant?: 'json' | 'native';
-  /** Absent is `zstd`. */
+  /** Absent is `gzip`. */
   compression?: Compression;
   compressionLevel?: number;
   inFlight?: number;

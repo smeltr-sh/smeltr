@@ -4508,6 +4508,8 @@ test('A10: an SFTP destination is added from its form and saved as the leader ac
       password: { secret: 'drop-password', version: 1 },
       hostKey,
       directory: '/upload',
+      compression: 'zstd',
+      compressionLevel: 1,
     },
   ]);
 
@@ -4601,6 +4603,7 @@ test('A10: an Elasticsearch destination signs in with a username and password', 
       defaultIndex: 'logs',
       username: 'smeltr_writer',
       password: { secret: 'es-password', version: 1 },
+      compression: 'gzip',
     },
   ]);
 });
@@ -4642,6 +4645,7 @@ test('A10: an Elasticsearch ID field starts empty, with __destination.id as its 
     type: 'elasticsearch',
     url: 'https://es.example.com:9200',
     defaultIndex: 'logs',
+    compression: 'gzip',
   };
   expect(saved.config.destinations).toEqual([
     { id: 'computed', ...common },
@@ -4673,8 +4677,7 @@ test('A10: Elasticsearch and Splunk HEC send each request gzipped', async ({
   await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
   const esCompression = dialog.getByRole('combobox', { name: /^compression/ });
   await expect(esCompression.locator('option')).toHaveText(['none', 'gzip']);
-  await expect(dialog.getByRole('slider', { name: /^compression level/ })).toHaveCount(0);
-  await esCompression.selectOption('gzip');
+  await expect(esCompression).toHaveValue('gzip');
   await expect(dialog.getByRole('slider', { name: 'compression level: 1' })).toBeVisible();
   await dialog.getByRole('slider', { name: /^compression level/ }).fill('3');
   await expect(dialog.getByRole('slider', { name: 'compression level: 3' })).toBeVisible();
@@ -4689,7 +4692,7 @@ test('A10: Elasticsearch and Splunk HEC send each request gzipped', async ({
   await dialog.getByRole('textbox', { name: 'url' }).fill('https://splunk.example.com:8088');
   await pick(dialog.getByRole('combobox', { name: 'token source' }), 'hec-token');
   await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
-  await dialog.getByRole('combobox', { name: /^compression/ }).selectOption('gzip');
+  await expect(dialog.getByRole('combobox', { name: /^compression/ })).toHaveValue('gzip');
   await expect(dialog.getByRole('slider', { name: 'compression level: 1' })).toBeVisible();
   await dialog.screenshot({ path: test.info().outputPath('splunk-hec-compression.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
@@ -4775,6 +4778,8 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
       partitionBy: ['host'],
       evolveSchema: false,
       maintainTable: false,
+      // zstd, which a table defaults to, stays out of the file.
+      compressionLevel: 1,
     },
   ]);
 
@@ -4900,6 +4905,7 @@ test('A10: a Unity Catalog Delta destination is added from its form and saved as
         clientSecret: { secret: 'databricks-secret', version: 1 },
       },
       region: 'us-west-2',
+      compressionLevel: 1,
     },
   ]);
 
@@ -4971,6 +4977,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
       tokenUrl: 'https://auth.example.com/oauth2/token',
       scope: 'PRINCIPAL_ROLE:ALL',
       region: 'eu-west-1',
+      compressionLevel: 1,
     },
   ]);
 });
@@ -5534,6 +5541,7 @@ test('A10: an Elasticsearch destination sends from each zone to its own address,
       defaultIndex: 'logs',
       sniff: true,
       zoneAttribute: 'rack',
+      compression: 'gzip',
     },
   ]);
 });
@@ -5589,7 +5597,13 @@ for (const [kind, button, url, zoneA, zoneB] of [
 
     const saved = await api.get(`/api/areas/shared${ON}`);
     expect(saved.config.destinations).toEqual([
-      { id: 'metrics', type: kind, url, zoneUrls: { 'us-east-1a': zoneA, 'us-east-1b': zoneB } },
+      {
+        id: 'metrics',
+        type: kind,
+        url,
+        zoneUrls: { 'us-east-1a': zoneA, 'us-east-1b': zoneB },
+        ...(kind === 'otlp' && { compression: 'gzip' }),
+      },
     ]);
   });
 }
@@ -5746,6 +5760,7 @@ test("A10: a parquet file takes the parquet writer's gzip levels, and changing f
   await dialog.getByRole('textbox', { name: /^bucket/ }).fill('lake-zone');
   await dialog.getByRole('textbox', { name: /^id/ }).fill('lake');
   await dialog.getByRole('button', { name: /^Endpoint and delivery/ }).click();
+  await dialog.getByRole('combobox', { name: /^compression/ }).selectOption('gzip');
   const level = dialog.getByRole('slider', { name: /^compression level/ });
   await expect(dialog.getByRole('slider', { name: 'compression level: 1' })).toBeVisible();
   await expect(level).toHaveAttribute('max', '3');

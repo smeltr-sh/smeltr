@@ -12,7 +12,7 @@ import {
 import { byteCount } from './bytes';
 import { accessModified } from './ConnectorAccess.svelte';
 import { requestDeliveryModified } from './RequestDelivery.svelte';
-import { compressionModified } from './RequestCompression.svelte';
+import { compressionModified, newCompression, setCompression } from './compression';
 import { tlsSet, type HeaderedDestination } from './http';
 import type { CatalogType } from './TypeCatalog.svelte';
 import { SYSTEM_GLYPHS, SYSTEM_LABELS } from './systemGlyphs';
@@ -54,16 +54,14 @@ export function setFormat(
     delete d.otherKeys;
     delete d.otherKeysColumn;
   }
-  // The parquet writer compresses a parquet file, and its levels are not smeltr's.
-  if ((format === 'parquet') !== (was === 'parquet')) delete d.compressionLevel;
+  // The parquet writer compresses a parquet file, and its gzip levels are not smeltr's.
+  if (d.compression !== 'zstd' && (format === 'parquet') !== (was === 'parquet'))
+    delete d.compressionLevel;
   // Only a stream's Avro registers in a schema registry.
   if (format !== 'avro') delete d.schemaRegistry;
   else if (writes === 'stream') d.schemaRegistry ??= { url: '' };
-  // An Avro file has no lz4 codec, and a level set for lz4 means nothing to the codec that replaces it.
-  if (writes === 'file' && format === 'avro' && d.compression === 'lz4') {
-    delete d.compression;
-    delete d.compressionLevel;
-  }
+  // An Avro file has no lz4 codec.
+  if (writes === 'file' && format === 'avro' && d.compression === 'lz4') setCompression(d, 'zstd');
 }
 
 /** A destination that writes objects to a cloud's bucket or files to an SFTP server's directory. */
@@ -84,8 +82,7 @@ export function objectModified(d: ObjectDestination): boolean {
   return (
     accessModified(d.type, d) ||
     (d.type === 's3' && d.kmsKeyId !== undefined) ||
-    (d.compression ?? 'zstd') !== 'zstd' ||
-    d.compressionLevel !== undefined ||
+    compressionModified(d) ||
     (isCloud(d) && d.storageClass !== undefined) ||
     (d.inFlight ?? LIMITS.inFlight.default) !== LIMITS.inFlight.default ||
     byteCount(d.maxObjectBytes, LIMITS.maxObjectBytes.default) !== LIMITS.maxObjectBytes.default ||
@@ -243,7 +240,10 @@ export const DESTINATION_TYPES: CatalogType<DestinationDto['type']>[] = (
 
 /** A new destination of `type`, named after it and clear of every id in `taken`. */
 export function blankDestination(type: DestinationDto['type'], taken: string[]): DestinationDto {
-  const id = suggestId(type, taken);
+  return { ...blankOf(type, suggestId(type, taken)), ...newCompression(type) } as DestinationDto;
+}
+
+function blankOf(type: DestinationDto['type'], id: string): DestinationDto {
   switch (type) {
     case 'kafka':
       return { id, type, brokers: '', defaultTopic: '' };

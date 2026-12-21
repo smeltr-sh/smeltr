@@ -5,11 +5,13 @@
 -->
 <script lang="ts" module>
   import { byteCount } from './bytes';
+  import { compressionModified, setCompression } from './compression';
   import { LIMITS, type Compression } from './api';
   import type { ByteCount } from './bytes';
 
   /** The settings the Delivery section holds, as every table destination names them. */
   export type TableDelivery = {
+    type: 'iceberg' | 'delta';
     compression?: Compression;
     compressionLevel?: number;
     inFlight?: number;
@@ -21,8 +23,7 @@
   /** Returns whether any delivery limit differs from its default, for the Advanced header's marker. */
   export function tableDeliveryModified(d: TableDelivery): boolean {
     return (
-      (d.compression ?? 'zstd') !== 'zstd' ||
-      d.compressionLevel !== undefined ||
+      compressionModified(d) ||
       (d.inFlight ?? LIMITS.inFlight.default) !== LIMITS.inFlight.default ||
       byteCount(d.maxObjectBytes, LIMITS.maxObjectBytes.default) !==
         LIMITS.maxObjectBytes.default ||
@@ -59,12 +60,7 @@
   {/snippet}
   <select
     value={d.compression ?? 'zstd'}
-    onchange={(e) => {
-      const v = e.currentTarget.value as Compression;
-      if (v === 'zstd') delete d.compression;
-      else d.compression = v;
-      delete d.compressionLevel;
-    }}
+    onchange={(e) => setCompression(d, e.currentTarget.value as Compression)}
   >
     {#each COMPRESSIONS as codec (codec)}
       <option value={codec}>{codec}</option>

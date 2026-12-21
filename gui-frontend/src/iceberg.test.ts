@@ -84,7 +84,7 @@ describe('an Iceberg destination', () => {
   });
 
   it('marks each Advanced section for what it hides, and not at the defaults', () => {
-    const d = iceberg();
+    const d = { ...iceberg(), compressionLevel: 1 };
     expect(storageModified(d)).toBe(false);
     expect(tableDeliveryModified({ ...d, compression: 'zstd', fileIntervalSecs: 300 })).toBe(false);
     expect(storageModified({ ...d, warehouse: 'analytics' })).toBe(false);
