@@ -596,9 +596,9 @@ fn is_variant_group(fields: &Fields) -> bool {
     names == [("metadata", &Arrow::Binary), ("value", &Arrow::Binary)]
 }
 
-/// `batch` under `schema`, which `narrowed` matches to `node`, the record as the destination writes it: each column
-/// from its source (`sourced`), a field `node` lacks taking its `defaults`, and a variant it holds as Parquet's variant
-/// taking its bytes from `variants`, the chunks' own. No other value of the batch's is copied.
+/// Returns `batch` relabelled as `schema`, which `narrowed` matches to `node`, the record as the destination writes it.
+/// Each column comes from its source (`sourced`). A field `node` lacks takes its `defaults`. A variant `node` holds as
+/// Parquet's variant takes its bytes from `variants`, the chunks' own. No other value of the batch's is copied.
 fn relabel(
     batch: &RecordBatch,
     node: &Node,
@@ -695,8 +695,8 @@ pub(crate) fn keys_of_row(columns: &Columns) -> Vec<(String, String)> {
     out
 }
 
-/// A struct's columns being relabelled: the batch's, with their names, the struct's node, and the struct of its
-/// variants' bytes, when it holds any.
+/// The columns of a struct being relabelled, with their names, the struct's node, and the struct of its variants'
+/// bytes when it holds any.
 #[derive(Clone, Copy)]
 struct Own<'a> {
     columns: &'a [ArrayRef],
@@ -774,11 +774,11 @@ fn relabelled(
     }
 }
 
-/// `own`'s columns as `fields`: each field of `own.node` from its source (`sourced`), and each field after them a
-/// column of `rows` of its default, or null.
+/// Returns `own`'s columns as `fields`. Each field of `own.node` comes from its source (`sourced`). Each field after
+/// those is a column of `rows` of its default, or null.
 fn relabelled_fields(own: Own<'_>, fields: &Fields, rows: usize, defaults: &[WriteDefault]) -> Vec<ArrayRef> {
     use arrow_array::cast::AsArray;
-    // Each row's other keys, read once, where a field is a key among them.
+    // Each row's other keys, read once, where a field is a key among the other keys.
     let mut keys: Option<Vec<Option<RowKeys>>> = None;
     (fields.iter().enumerate())
         .map(|(i, field)| {
@@ -805,9 +805,9 @@ fn relabelled_fields(own: Own<'_>, fields: &Fields, rows: usize, defaults: &[Wri
         .collect()
 }
 
-/// The column of `key`, one of a struct's other keys written as a column of its own (`OtherKeys::Each`), from each
-/// row's `keys`: the value's JSON text, and its own bytes for a column that holds it as Parquet's variant. A row that
-/// lacks the key, or holds null for it, takes the text of the column's `default`.
+/// Returns the column of `key`, one of a struct's other keys written as a column of its own (`OtherKeys::Each`), from
+/// each row's `keys`. Each value is its JSON text, and its own bytes for a column that holds it as Parquet's variant. A
+/// row that lacks the key, or holds null for it, takes the text of the column's `default`.
 fn key_column(keys: &[Option<RowKeys>], key: &str, default: Option<&WriteDefault>) -> (ArrayRef, ArrayRef) {
     use arrow_array::cast::AsArray;
     let values: Vec<Option<Encoded<'_>>> = (keys.iter())
@@ -1040,7 +1040,8 @@ fn put_arrow(node: &Node, array: &ArrayRef, variants: Option<&ArrayRef>, i: usiz
                 .and_then(|keys| RowKeys::parse(keys.value(i)));
             for ((name, child), source) in s.fields.iter().zip(&s.sources) {
                 match source.map(|c| (parent.fields()[c].name(), parent.column(c))) {
-                    // The column that keeps the other keys (`OtherKeys::Column`): each is a member of the struct.
+                    // The column that keeps the other keys (`OtherKeys::Column`): every key in it is put as a member
+                    // of the struct.
                     Some((from, _)) if from == OTHER_KEYS => {
                         if let Some(Value::Object(entries)) = keys.as_ref().map(|k| variant::read(k.get())) {
                             for (key, v) in entries {
@@ -1058,7 +1059,8 @@ fn put_arrow(node: &Node, array: &ArrayRef, variants: Option<&ArrayRef>, i: usiz
                             count += 1;
                         }
                     }
-                    // A key among the other keys (`OtherKeys::Each`).
+                    // A key written as a column of its own (`OtherKeys::Each`): its value in the other keys is put
+                    // as a member, when the row holds it.
                     None => {
                         if let Some(v) = keys.as_ref().and_then(|k| variant::member(k.get(), name)) {
                             variant::put_key(out, name);
@@ -1278,7 +1280,8 @@ pub(crate) struct FileWriter {
     writer: ArrowWriter<Sink>,
     sink: Sink,
     rows: u64,
-    /// The schema the rows were cut to, which each batch is relabelled from (`relabel`) when its `written` differs.
+    /// The schema the rows were cut to, which each batch is relabelled from (`relabel`) when the batch's schema
+    /// differs from `written`.
     schema: Schema,
     /// The file's schema: the written one, then the computed columns.
     file: Arc<ArrowSchema>,
@@ -1476,9 +1479,9 @@ fn columns_codec_bytes(columns: usize, props: &WriterProperties) -> usize {
 }
 
 impl FileWriter {
-    /// A writer for rows of chunks cut to `schema`, its bytes written as `options` say: each column whose field id
-    /// the schema's annotations name takes its logical type, and with native variants each variant group is annotated
-    /// as Parquet's variant (`annotate`).
+    /// Returns a writer for rows of chunks cut to `schema`, its bytes written as `options` say: each column whose
+    /// field id the schema's annotations name takes its logical type, and with native variants each variant group is
+    /// annotated as Parquet's variant (`annotate`).
     pub(crate) fn open(schema: &Schema, options: &WriteOptions) -> FileWriter {
         let file = file_schema(schema);
         let props = options.properties();
@@ -3465,8 +3468,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A struct a table holds as a map takes each member from its field's column. Under `drop`, a struct before the
-    /// field that writes nothing is no member, and neither are the struct's other keys.
+    /// A struct a table holds as a map takes each member from its field's column. Under `drop`, a struct that writes
+    /// nothing and comes before a field is not written as a member, and neither are any other keys.
     #[test]
     fn a_map_column_takes_each_member_from_its_fields_column() {
         use arrow_array::cast::AsArray;
@@ -3503,8 +3506,8 @@ pub(crate) mod tests {
         assert_eq!(entries(batch.column(0), 0, long), [("b".into(), "2".into())]);
     }
 
-    /// Under `each`, a struct in a list writes its field narrowed and its key as Parquet's variant, the key's value
-    /// read from the element's other keys: null on an element that lacks it.
+    /// Under `each`, a struct in a list writes its field narrowed, and its key as Parquet's variant. The key's value is
+    /// read from the element's other keys, and is null on an element that lacks it.
     #[test]
     fn under_each_a_list_element_writes_its_narrowed_field_and_its_key_as_a_variant() {
         use crate::io::parquet_variant::tests::read;
