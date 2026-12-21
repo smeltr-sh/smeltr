@@ -3270,7 +3270,7 @@
         {
           "name": "htmlDecode",
           "signature": "text.htmlDecode()",
-          "summary": "Use `htmlDecode()` to decode HTML character references even in text without tags. It keeps the tags and decodes references in attribute values too. Use `htmlStrip()` if you want to remove tags.\n\nBoth `&#233;` and `&#xE9;` become `é`. HTML 4 names such as `&amp;` and `&nbsp;` are decoded too. Invalid or unknown references stay unchanged.",
+          "summary": "Use `htmlDecode()` to decode HTML character references even in text without tags. It keeps the tags and decodes references in attribute values too. Use `htmlStrip()` if you want to remove tags. Both `&#233;` and `&#xE9;` become `é`. HTML 4 names such as `&amp;` and `&nbsp;` are decoded too. Invalid or unknown references stay unchanged.",
           "examples": [
             {
               "expr": "\"Login&nbsp;failed\".htmlDecode()",
