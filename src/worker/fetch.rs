@@ -226,22 +226,30 @@ pub(crate) fn merge_packs(repo_dir: &Path) -> Result<(), String> {
     if crate::leader::git::object_files(repo_dir).1 <= crate::leader::git::PACK_LIMIT {
         return Ok(());
     }
-    let failed = |e: &dyn std::fmt::Display| format!("merging the packs of {}: {e}", repo_dir.display());
-    let repo = gix::open(repo_dir).map_err(|e| failed(&e))?;
+    let failed =
+        |step: &str, e: &dyn std::fmt::Display| format!("merging the packs of {}: {step}: {e}", repo_dir.display());
+    let repo = gix::open(repo_dir).map_err(|e| failed("opening the clone", &e))?;
     let mut tips = Vec::new();
     for name in [FETCHED_REF, RUNNING_REF] {
-        if let Some(reference) = repo.try_find_reference(name).map_err(|e| failed(&e))? {
-            tips.push(reference.into_fully_peeled_id().map_err(|e| failed(&e))?.detach());
+        let reading = format!("reading {name}");
+        if let Some(reference) = repo.try_find_reference(name).map_err(|e| failed(&reading, &e))? {
+            let tip = reference
+                .into_fully_peeled_id()
+                .map_err(|e| failed(&reading, &e))?
+                .detach();
+            tips.push((name, tip));
         }
     }
     if tips.is_empty() {
         return Ok(());
     }
+    let named: Vec<String> = tips.iter().map(|(name, tip)| format!("{name} at {tip}")).collect();
+    let walking = format!("walking the history of {}", named.join(" and "));
     let commits: Vec<_> = repo
-        .rev_walk(tips)
+        .rev_walk(tips.into_iter().map(|(_, tip)| tip))
         .all()
-        .map_err(|e| failed(&e))?
-        .map(|info| info.map(|info| info.id).map_err(|e| failed(&e)))
+        .map_err(|e| failed(&walking, &e))?
+        .map(|info| info.map(|info| info.id).map_err(|e| failed(&walking, &e)))
         .collect::<Result<_, _>>()?;
 
     let hash = repo.object_hash();
@@ -251,10 +259,10 @@ pub(crate) fn merge_packs(repo_dir: &Path) -> Result<(), String> {
         commits,
         output::count::objects::ObjectExpansion::TreeContents,
     )
-    .map_err(|e| failed(&e))?;
+    .map_err(|e| failed("packing the objects the walk reached", &e))?;
     let dir = repo_dir.join("objects/pack");
     let old = crate::leader::git::packs_in(&dir)?;
-    let kept = crate::leader::git::store_pack(&dir, hash, &pack).map_err(|e| failed(&e))?;
+    let kept = crate::leader::git::store_pack(&dir, hash, &pack).map_err(|e| failed("writing the merged pack", &e))?;
     for old in old.iter().filter(|p| **p != kept) {
         crate::leader::git::remove_pack(old);
     }
@@ -562,6 +570,46 @@ mod tests {
         };
         commit(&running).expect("what runs still reads");
         commit(&deployed).expect("and so does the history of what was fetched");
+    }
+
+    /// A merge that cannot read the history it keeps says which step failed and which refs it walked from.
+    #[test]
+    fn a_merge_that_cannot_walk_names_the_refs_it_walked_from() {
+        let source = repo("merge-walk-source");
+        let parent = head_of(&source);
+        std::fs::write(source.join("shared/sources.json"), "[{}]").unwrap();
+        git_ok(&["commit", "--quiet", "-am", "second"], &source);
+        let head = head_of(&source);
+        let bare = temp_dir("merge-walk-clone");
+        git_ok(
+            &[
+                "clone",
+                "--bare",
+                "--quiet",
+                &source.to_string_lossy(),
+                &bare.to_string_lossy(),
+            ],
+            &source,
+        );
+        git_ok(&["update-ref", FETCHED_REF, &head], &bare);
+        std::fs::remove_file(bare.join("objects").join(&parent[..2]).join(&parent[2..])).unwrap();
+        let clone = gix::open(&bare).unwrap();
+        for n in 0..=crate::leader::git::PACK_LIMIT {
+            let blob = clone.write_blob(n.to_string()).unwrap().detach();
+            let pack = crate::leader::git::pack_of(
+                &bare,
+                clone.object_hash(),
+                vec![blob],
+                gix_pack::data::output::count::objects::ObjectExpansion::AsIs,
+            )
+            .unwrap();
+            crate::leader::git::store_pack(&bare.join("objects/pack"), clone.object_hash(), &pack).unwrap();
+        }
+        let refused = merge_packs(&bare).expect_err("a history missing a commit does not merge");
+        assert!(
+            refused.contains(&format!("walking the history of {FETCHED_REF} at {head}:")),
+            "{refused}"
+        );
     }
 
     /// A bare clone is what a worker holds: the object store and no working tree. Reading a bundle out of one is
