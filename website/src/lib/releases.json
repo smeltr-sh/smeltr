@@ -77,6 +77,10 @@
         "title": "Sources and destinations",
         "items": [
           {
+            "text": "You can now use certificates with ECDSA P-384 or P-521 keys to sign in to IAM Roles Anywhere.",
+            "prs": [1661]
+          },
+          {
             "text": "Smeltr can now write to an existing PostgreSQL table. It matches fields to columns by name. If a row violates a constraint, Smeltr refuses that record and writes the other valid rows in the batch.",
             "prs": [1649]
           },
