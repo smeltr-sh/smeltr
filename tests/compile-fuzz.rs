@@ -25,7 +25,7 @@ use serde_json::Value;
 use smeltr::core::buffer::BufferPool;
 use smeltr::core::column::DataType;
 use smeltr::core::ctx::Ctx;
-use smeltr::core::error::ErrorSink;
+use smeltr::core::error::{ErrorSink, ExceptionKind};
 use smeltr::core::id::FunctionId;
 use smeltr::ops::stdfuncs::{Arg, Param, ROWS, StdFunc};
 use smeltr::ops::{BinOp, UnOp};
@@ -42,6 +42,9 @@ use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::{code, pipeline, raw_batch};
 
 const SEEDS: u64 = 800;
+
+/// The trips a `while` that never ends is written to take: only its budget stops it.
+const ENDLESS: i64 = i64::MAX;
 
 /// The record's declarations and its parse, step 0 of every program.
 const HEAD: &str = "a: i64; b: i64; f: f64; s: str; u: str; bo: bool; by: bytes; t: datetime; d: duration; \
@@ -1145,7 +1148,10 @@ impl Gen {
         let top = depth == 0;
         Some(match self.rng.below(8) {
             0 => {
-                let n = 1 + self.rng.below(3) as i64;
+                let n = match self.rng.chance(24) {
+                    true => ENDLESS,
+                    false => 1 + self.rng.below(3) as i64,
+                };
                 // A name of its own: it stays bound in the block after the loop.
                 let counter = self.fixed(T::I64, None);
                 self.bindings[counter].name = format!("c{counter}");
@@ -1197,8 +1203,19 @@ impl Gen {
                     let e = self.fixed(kind, None);
                     self.bindings[e].name = format!("e{e}");
                     self.catches.push(e);
+                    // What it caught, kept in the record for `timed_out` to see a loop stopped at its budget here. A
+                    // field no statement sees, so none writes over it.
+                    self.bindings.push(Binding {
+                        name: format!("kind{e}"),
+                        ty: T::Str,
+                        local: false,
+                        readonly: false,
+                        params: None,
+                    });
+                    let caught = self.bindings.len() - 1;
+                    let mut body = vec![S::Assign(caught, E::Member(Box::new(E::Var(e)), "kind".into()))];
                     let k = 1 + self.rng.below(2);
-                    let mut body = self.stmts(depth + 1, k);
+                    body.extend(self.stmts(depth + 1, k));
                     if self.rng.chance(3) {
                         body.push(S::If(self.expr(&T::Bool, 0), vec![S::Throw(e)], Vec::new()));
                     }
@@ -2666,6 +2683,7 @@ fn expected() -> BTreeSet<String> {
     );
     out.extend(UnOp::ALL.iter().map(|op| format!("unary {}", op.symbol())));
     out.extend(BREAKS.iter().map(|what| format!("break {what}")));
+    out.extend(["budget stop", "budget stop caught"].map(String::from));
     for how in ["in a format", "automatically"] {
         out.extend(SHAPES.iter().map(|shape| format!("datetime{shape} {how}")));
     }
@@ -2876,7 +2894,9 @@ fn show(steps: &[Step]) -> String {
     out.join("\n  ")
 }
 
-fn records(plan: &Plan, docs: &[&str]) -> Vec<Value> {
+/// The records a run of `plan` over `docs` gives, and whether a `while` in it stopped at its budget uncaught: a
+/// `catch` takes the errors it catches, and the records show none.
+fn records(plan: &Plan, docs: &[&str]) -> (Vec<Value>, bool) {
     let mut pool = BufferPool::new();
     let mut errors = ErrorSink::new();
     let mut batch = raw_batch(plan, docs, &mut pool);
@@ -2888,13 +2908,22 @@ fn records(plan: &Plan, docs: &[&str]) -> Vec<Value> {
             .collect()
     };
     batch.reclaim(&mut pool);
-    out
+    let stopped = (errors.entries().iter()).any(|e| matches!(e.kind, ExceptionKind::LoopBudgetExceeded { .. }));
+    (out, stopped)
 }
 
-/// Whether a `while` in a run of `records` stopped at its budget, which is time spent per batch: such a run is not
-/// repeatable, so no other run is held to it.
-fn timed_out(records: &[Value]) -> bool {
-    records.iter().any(|r| r.to_string().contains("LoopBudgetExceeded"))
+/// What a run covers where a `while` in it stopped at its budget, which is time spent per batch: such a run is not
+/// repeatable, so no other run is held to it. A `catch` keeps what it caught in a `kind` field of `records`.
+fn timed_out((records, uncaught): &(Vec<Value>, bool)) -> Option<BTreeSet<String>> {
+    let mut fields = records.iter().flat_map(Value::as_object).flatten();
+    let caught = fields.any(|(k, v)| k.starts_with("kind") && v == "LoopBudgetExceeded");
+    let covers = [(*uncaught, "budget stop"), (caught, "budget stop caught")];
+    let covers: BTreeSet<String> = covers
+        .iter()
+        .filter(|(hit, _)| *hit)
+        .map(|(_, c)| c.to_string())
+        .collect();
+    (!covers.is_empty()).then_some(covers)
 }
 
 /// How many programs `program` draws for a seed, at most, to find the one its seed wants.
@@ -2906,7 +2935,11 @@ const DRAWS: u64 = 200;
 fn program(seed: u64) -> Program {
     let wanted: Vec<String> = expected()
         .into_iter()
-        .filter(|n| !["row ", "op ", "unary ", "break "].iter().any(|p| n.starts_with(p)))
+        .filter(|n| {
+            !["row ", "op ", "unary ", "break ", "budget "]
+                .iter()
+                .any(|p| n.starts_with(p))
+        })
         .collect();
     let want = &wanted[(seed % wanted.len() as u64) as usize];
     let compiles = |p: &Program| {
@@ -2947,17 +2980,18 @@ fn check(seed: u64) -> Result<Option<BTreeSet<String>>, String> {
         return Ok(None);
     };
     let together = records(&plan, DOCS);
-    if timed_out(&together) {
-        return Ok(None);
+    if let Some(stopped) = timed_out(&together) {
+        return Ok(Some(stopped));
     }
+    let together = together.0;
     // A `drop()` or an `unroll` changes how many rows a record gives, so the records' rows alone are laid end to end.
     let mut alone = Vec::new();
     for doc in DOCS {
         let rows = records(&plan, &[doc]);
-        if timed_out(&rows) {
-            return Ok(None);
+        if let Some(stopped) = timed_out(&rows) {
+            return Ok(Some(stopped));
         }
-        alone.extend(rows);
+        alone.extend(rows.0);
     }
     if alone != together {
         let i = (0..)
@@ -3009,9 +3043,10 @@ fn check(seed: u64) -> Result<Option<BTreeSet<String>>, String> {
             )
         })?;
         let got = records(&plan, DOCS);
-        if timed_out(&got) {
-            return Ok(None);
+        if let Some(stopped) = timed_out(&got) {
+            return Ok(Some(stopped));
         }
+        let got = got.0;
         if got != together {
             let i = (0..got.len()).find(|&i| got[i] != together[i]).unwrap_or(0);
             return Err(format!(

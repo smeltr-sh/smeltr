@@ -75,6 +75,8 @@ socket2 = "0.6"
 rdkafka = { version = "0.40", features = ["cmake-build", "ssl", "libz-static", "curl-static", "zstd"] }
 # What `ssl` builds librdkafka against: AWS-LC's FIPS module, the one `aws-lc-rs` links below, through its
 # OpenSSL API. So Kafka's cryptography is the same module's as everything else's, and no OpenSSL is built.
+# `io::roles_anywhere` signs every key it takes, RSA, ECDSA or ML-DSA, through the same API, because `aws-lc-rs`
+# has no P-384 signer over SHA-256.
 openssl-sys = { version = "0.9.118", features = ["aws-lc-fips"] }
 
 # Git, in-process, for both tiers. `parallel` is what makes
@@ -148,7 +150,17 @@ rustls = { version = "0.23.43", default-features = false, features = ["aws_lc_rs
 
 #For ctrl-c clean exit from the leader
 object_store = { version = "0.14", default-features = false, features = ["aws", "azure", "gcp"] }
-russh = { version = "0.65", default-features = false, features = ["aws-lc-rs", "rsa"] }
+# The algorithms russh's default lists name, which the SFTP client offers, and every private-key format russh reads.
+russh = { version = "0.66", default-features = false, features = [
+    "aws-lc-rs",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-mlkem",
+    "key-ecdsa",
+    "key-encryption",
+    "key-rsa",
+] }
 russh-sftp = "3.0"
 futures-util = "0.3"
 async-trait = "0.1"
@@ -214,9 +226,14 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 tracing-log = "0.2.0"
 parquet = { version = "60", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "zstd", "lz4", "snap", "flate2-rust_backend"] }
 arrow-array = "60"
+# Compaction casts a file written before the table widened a column, such as a 32-bit to a 64-bit integer, to the
+# table's type.
+arrow-cast = "60"
 arrow-schema = "60"
 arrow-buffer = "60"
 arrow-select = "60"
+# Delta's deletion vectors and Iceberg's, read when compaction leaves their rows out. Already in the graph.
+roaring = "0.11"
 # Iceberg's manifests and manifest lists. Its deflate codec, the one they are written with, is `miniz_oxide`, Rust
 # only; every other codec is a feature left off.
 apache-avro = { version = "0.22", default-features = false }
@@ -260,11 +277,11 @@ serde_json = "1"
 libc = "0.2.189"
 # The global allocator. glibc's returns a freed batch's memory to the OS and faults it back in on the next batch;
 # mimalloc keeps what idle threads freed until they work again. jemalloc hands freed pages back from its own threads.
-tikv-jemallocator = "0.7"
+tikv-jemallocator = "0.8"
 # `mallctl`, so an idle thread hands back the blocks its cache holds. Unprefixed, so jemalloc is the C libraries'
 # `malloc` too (librdkafka, curl, AWS-LC, zstd): what they free decays and is purged with the rest, where glibc's
 # arenas kept it.
-tikv-jemalloc-sys = { version = "0.7", features = ["unprefixed_malloc_on_supported_platforms"] }
+tikv-jemalloc-sys = { version = "0.8", features = ["unprefixed_malloc_on_supported_platforms"] }
 
 [target.'cfg(windows)'.dependencies]
 # The global allocator. jemalloc does not build for MSVC.

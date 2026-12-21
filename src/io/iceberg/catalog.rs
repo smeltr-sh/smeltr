@@ -71,7 +71,7 @@ pub(crate) trait Signer: Send + Sync {
 pub(crate) struct Loaded {
     /// Where the metadata is written; `None` for a table staged and not yet committed.
     #[serde(default)]
-    metadata_location: Option<String>,
+    pub(crate) metadata_location: Option<String>,
     pub(crate) metadata: TableMetadata,
     /// The table's settings for a client: a server that vends credentials without `storage-credentials` puts them
     /// here (`s3.access-key-id`, ...).
@@ -114,7 +114,7 @@ impl std::fmt::Debug for StorageCredential {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) struct Committed {
-    metadata_location: String,
+    pub(crate) metadata_location: String,
     pub(crate) metadata: TableMetadata,
 }
 

@@ -11,7 +11,7 @@
     { id: 'sign-in', title: 'Grant access' },
     { id: 'example', title: 'Configure the destination' },
     { id: 'verify', title: 'Verify the first write' },
-    { id: 'maintenance', title: 'Manage retention and cleanup' },
+    { id: 'maintenance', title: 'Manage retention, cleanup and compaction' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'settings', title: 'Settings' },
     { id: 'fields-it-reads', title: 'Choose the target table' },
@@ -86,8 +86,8 @@
       route.
     </li>
     <li>
-      <code>maintainTable</code> expires snapshots and removes orphan files. Turn it off if another tool
-      handles cleanup.
+      <code>maintainTable</code> expires snapshots, compacts small files and removes orphan files. Turn
+      it off if another tool maintains the table.
     </li>
   </ul>
   <h2 id="sign-in">Grant access</h2>
@@ -124,7 +124,10 @@
   <h3>Storage permissions</h3>
   <p>Grant the storage identity these permissions on the table’s paths.</p>
   <ul>
-    <li><strong>Data</strong> — list, write and delete objects.</li>
+    <li>
+      <strong>Data</strong> — list, write and delete objects. With <code>maintainTable</code> on, also
+      grant read access to the data files.
+    </li>
     <li><strong>Metadata</strong> — list, read, write and delete objects.</li>
   </ul>
   <p>Smeltr uses the first available credentials in this order.</p>
@@ -191,31 +194,75 @@
       record to a different table.
     </li>
   </ol>
-  <h2 id="maintenance">Manage retention and cleanup</h2>
+  <h2 id="maintenance">Manage retention, cleanup and compaction</h2>
 
   <p>
-    If another service manages retention, set <code>maintainTable</code> to <code>false</code>.
-    Smeltr also skips snapshot expiry and orphan removal when the table property
-    <code>gc.enabled</code>
-    is <code>false</code>.
+    Set <code>maintainTable</code> to <code>false</code> if another service maintains the table.
+  </p>
+  <p>
+    Otherwise, Smeltr assigns one worker in the group to maintain each table. The assigned worker
+    runs maintenance in the background while it has the table open:
+  </p>
+  <ul>
+    <li>Every hour, it checks for old snapshots to expire and small files to compact.</li>
+    <li>Once a day, it also checks for orphan files to remove.</li>
+  </ul>
+  <p>All workers can continue writing to the table.</p>
+  <p>
+    Setting <code>gc.enabled</code> to <code>false</code> stops snapshot expiry and orphan removal.
+    Smeltr can still compact files. To stop all three tasks, turn off <code>maintainTable</code>.
+    Smeltr skips every task for
     <a
       href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html"
-      >S3 Tables handles its own maintenance</a
-    >, so Smeltr always skips both tasks there.
+      >Amazon S3 Tables, which manages its own maintenance</a
+    >.
+  </p>
+  <h3>Compaction</h3>
+  <p>
+    Compaction combines small files in the same partition into fewer, larger files. Smeltr considers
+    a file small if it’s less than 75% of the target size.
+  </p>
+  <p>
+    The table’s <code>write.target-file-size-bytes</code> property sets the target size. If the
+    table doesn’t set it, the target is <strong>Largest file</strong> (<code>maxObjectBytes</code>).
+  </p>
+  <ul>
+    <li>
+      <strong>Hourly check.</strong> A partition qualifies when its small files total at least the target
+      size.
+    </li>
+    <li>
+      <strong>Daily check.</strong> A partition qualifies if it has at least two small files, even if
+      their combined size is below the target.
+    </li>
+  </ul>
+  <p>
+    A partition can still contain several files after compaction. Smeltr can finish the remaining
+    work in later runs.
+  </p>
+  <p>
+    Each new file leaves out deleted rows. If the table uses row lineage, each row keeps its row ID
+    and last updated sequence number. If another writer changes those files during compaction, the
+    assigned worker leaves them for the next compaction. The replaced files stay in older snapshots.
+    Orphan removal deletes them after those snapshots expire.
   </p>
   <h3>When files are deleted</h3>
   <ul>
     <li>
-      <strong>Snapshot expiry.</strong> After each commit, Smeltr checks the table’s
+      <strong>Snapshot expiry.</strong> Every hour, the assigned worker checks the table’s
       <a href="https://iceberg.apache.org/spec/#snapshot-retention-policy">retention policy</a>. The
-      default age limit is five days. Once a snapshot is an hour past the limit, Smeltr expires all
-      eligible snapshots together.
+      default retention period is five days. The assigned worker expires all eligible snapshots
+      together.
     </li>
     <li>
-      <strong>Orphan removal.</strong> After a commit, at most once a day per table, each worker deletes
-      files older than three days under the data and metadata paths if the table no longer references
-      them. These can include files left by failed writes, expired snapshots and old metadata. The three
-      days refer to file age, not time since snapshot expiry.
+      <strong>Orphan removal.</strong> Give each table its own data and metadata paths. Store no
+      other files there. Once a day, the assigned worker deletes any file there that meets both
+      conditions:
+      <ul>
+        <li>The table does not reference it.</li>
+        <li>It was last modified more than three days ago.</li>
+      </ul>
+      <p>The three days count from the last modification, not from when a snapshot expired.</p>
     </li>
     <li>
       <strong>Metadata history.</strong> Each commit leaves a previous metadata file. Use the
@@ -311,13 +358,14 @@
   <dl>
     <dt>
       <strong
-        >the table's orphan files could not all be removed: the next commit after a day has passed
-        tries again</strong
+        >the table's orphan files could not all be removed: the worker tries again in a day</strong
       >
     </dt>
     <dd>
-      Check list and delete permissions on both paths. Smeltr retries on the next commit after a day
-      has passed.
+      If the log says the metadata location is missing, check that the catalog returns
+      <code>metadata-location</code> when it loads the table. Smeltr skips cleanup to protect the current
+      metadata file. For access errors, check list and delete permissions on both the data and metadata
+      paths.
     </dd>
     <dt>
       <strong

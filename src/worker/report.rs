@@ -456,6 +456,7 @@ pub(crate) fn build_heartbeat_request(
     };
     HeartbeatRequest {
         single_worker: deployed.map(|d| d.single_worker.clone()).unwrap_or_default(),
+        tables: deployed.map(|d| d.tables.clone()).unwrap_or_default(),
         // Already capped, by `take_window`.
         progress: window.progress.clone(),
         streams: window.streams.clone(),

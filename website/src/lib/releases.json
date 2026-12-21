@@ -19,12 +19,20 @@
             "prs": [1592]
           },
           {
-            "text": "Iceberg tables you query at snapshots older than 5 days: after the upgrade, the destination expires a table's old snapshots after each commit. It can also delete the data files only those snapshots used. Queries can then no longer read the table as it was at an expired snapshot. Before you upgrade, set `history.expire.max-snapshot-age-ms` on the table to keep more history, or set `gc.enabled` to `false` to keep every snapshot.",
+            "text": "If you query Iceberg snapshots older than five days, review your retention settings before upgrading. Smeltr now checks every hour for old snapshots to expire. Once a snapshot expires, you can no longer query the table as it was at that snapshot. Smeltr can also delete data files that only expired snapshots used. To keep more than five days, set `history.expire.max-snapshot-age-ms` on the table to a longer time, in milliseconds. To keep every snapshot, set `gc.enabled` to `false` on the table.",
             "prs": [1618]
           },
           {
             "text": "Iceberg and Delta tables that keep other files under their locations: after the upgrade, the destination deletes any file there that the table does not use. An Iceberg table's file must be older than 3 days first. A Delta table's must be older than `delta.deletedFileRetentionDuration`, 7 days by default. Before you upgrade, move such files elsewhere, or turn maintain table off.",
             "prs": [1627, 1633]
+          },
+          {
+            "text": "If Smeltr maintains your Iceberg tables, grant the destination read access to their data files before upgrading, or turn off maintain table. Skip this step for Amazon S3 Tables, which manages its own maintenance. With maintain table on, the destination now compacts small files, which reads the data files. Without read access, compaction fails and the destination logs a warning.",
+            "prs": [1640]
+          },
+          {
+            "text": "Back up `leader.db` before upgrading if you may need to roll back to 1.5.0. The first time a 1.5.1 leader opens it, the leader upgrades it to a format that 1.5.0 cannot open. Before upgrading, stop the leader and copy `leader.db` from its data directory to a safe place. To roll back, stop the leader. Restore your backup of `leader.db`. Delete `leader.db-wal` and `leader.db-shm` from the same directory if they exist. Only then start the 1.5.0 leader. Otherwise, SQLite can corrupt the restored copy. Rolling back loses every change the leader recorded after the backup, including newly enrolled workers and account changes.",
+            "prs": [1640]
           }
         ]
       },
@@ -89,6 +97,10 @@
         "title": "Sources and destinations",
         "items": [
           {
+            "text": "You can now use certificates with ECDSA P-384 or P-521 keys to sign in to IAM Roles Anywhere.",
+            "prs": [1661]
+          },
+          {
             "text": "Smeltr can now write to an existing PostgreSQL table. It matches fields to columns by name. If a row violates a constraint, Smeltr refuses that record and writes the other valid rows in the batch.",
             "prs": [1649]
           },
@@ -113,24 +125,32 @@
             "prs": [1606]
           },
           {
-            "text": "An Iceberg destination now expires a table's old snapshots after each commit, as the table's `history.expire.*` properties ask. A table that sets none keeps 5 days of snapshots, and always its newest. Before, snapshots stayed until another engine expired them.",
+            "text": "Smeltr now checks every hour for old Iceberg snapshots to expire. It follows the table's `history.expire.*` settings. By default, it keeps five days of snapshot history, and always the newest snapshot. Before, snapshots stayed until another engine expired them.",
             "prs": [1618]
           },
           {
-            "text": "Iceberg and Delta destinations have a new maintain table switch, under Advanced. Turn it off when another tool maintains the table. The destination then no longer expires an Iceberg table's snapshots or deletes a Delta table's old log entries.",
-            "prs": [1621]
+            "text": "Iceberg and Delta destinations now have a maintain table switch under Advanced. It's on by default. Smeltr assigns one worker in the group to maintain each table. Turn it off if another tool maintains the table. Smeltr then stops expiring Iceberg snapshots and deleting old Delta log entries. It also stops compacting small files and removing orphan files in either kind of table.",
+            "prs": [1621, 1640]
           },
           {
-            "text": "An Iceberg destination now waits until a snapshot is an hour past its age, then expires all the snapshots that are due in one commit. A table it creates now sets `write.metadata.delete-after-commit.enabled` to `true`. With maintain table on, it logs once when a table it opens does not set it.",
+            "text": "An Iceberg destination now expires all the snapshots that are due together, in one commit. A table it creates now sets `write.metadata.delete-after-commit.enabled` to `true`. With maintain table on, it logs once when a table it opens does not set it.",
             "prs": [1625]
           },
           {
-            "text": "An Iceberg destination with maintain table on now removes a table's orphan files once a day, after a commit. Those are the files under its data and metadata locations that are older than 3 days and that the table no longer uses. These include old metadata files the table no longer lists. Files that only expired snapshots used are now deleted this way, not when the snapshots expire. The destination never maintains a table in S3 Tables.",
+            "text": "An Iceberg destination with maintain table on now removes a table's orphan files once a day. Those are the files under its data and metadata locations that are older than 3 days and that the table no longer uses. These include old metadata files the table no longer lists. Files that only expired snapshots used are now deleted this way, not when the snapshots expire. The destination never maintains a table in S3 Tables.",
             "prs": [1627]
           },
           {
-            "text": "A Delta destination with maintain table on now removes a table's orphan files once a day, after a checkpoint. Those are the files under the table's location that the table no longer uses and that are older than `delta.deletedFileRetentionDuration`, 7 days when the table does not set it. A file stays when its name, or the name of a folder it is in, starts with `_` or `.`, as the files in `_delta_log/` do. Storage now needs permission to list the whole location. Without it, the destination logs a warning and keeps writing.",
+            "text": "A Delta destination with maintain table on now removes a table's orphan files once a day. Those are the files under the table's location that the table no longer uses and that are older than `delta.deletedFileRetentionDuration`, 7 days when the table does not set it. A file stays when its name, or the name of a folder it is in, starts with `_` or `.`, as the files in `_delta_log/` do. Storage now needs permission to list the whole location. Without it, the destination logs a warning and keeps writing.",
             "prs": [1633]
+          },
+          {
+            "text": "Iceberg and Delta destinations with maintain table on now compact small files. Compaction combines small files in the same partition into fewer, larger files. A file is small when it is under three quarters of the table's target file size. Every hour, the destination checks for partitions whose small files total at least the target. Once a day, it also checks for partitions with at least two small files. The new files leave out deleted rows. When Iceberg row lineage or Delta row tracking is enabled, each row keeps its row ID. Before, small files stayed until another engine compacted them.",
+            "prs": [1640]
+          },
+          {
+            "text": "A Delta destination with maintain table on now checks every hour for old log entries to delete. Before, it deleted them when it wrote a checkpoint.",
+            "prs": [1640]
           },
           {
             "text": "Smeltr can now write to required Iceberg columns and non-nullable Delta columns. Previously, these columns could prevent the destination from starting. If an individual record supplies a null value for one of these columns, Smeltr refuses that record. Other valid records can still be written. Delta also treats empty partition values as null, so Smeltr refuses empty values in non-nullable Delta partition columns.",
@@ -179,6 +199,15 @@
       }
     ],
     "fixes": [
+      {
+        "title": "Sources and destinations",
+        "items": [
+          {
+            "text": "Destinations that write Parquet, Iceberg or Delta no longer crash. The crash happened when `other keys` was set to `a column each` (`otherKeys: each`) and the pipeline declared a field named `__other_keys` of a type other than `str`.",
+            "prs": [1664]
+          }
+        ]
+      },
       {
         "title": "Run a fleet",
         "items": [

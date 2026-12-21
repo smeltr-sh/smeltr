@@ -80,6 +80,7 @@ fn flaky_leader(serve_then_close: usize) -> (String, Arc<AtomicUsize>) {
 fn beat() -> HeartbeatRequest {
     HeartbeatRequest {
         single_worker: Vec::new(),
+        tables: Vec::new(),
         progress: Vec::new(),
         streams: None,
         streams_window: None,
