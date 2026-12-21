@@ -182,8 +182,8 @@ impl<'d> Document<'d> {
 
     /// The text of the first element named `name`, inside element `under`, or anywhere where `None`.
     pub(crate) fn text(&self, under: Option<usize>, name: &str) -> Option<&str> {
-        let within = under.map_or(0..self.0.elements.len(), |u| u + 1..self.0.elements[u].end);
-        let e = within.into_iter().find(|&e| self.0.elements[e].name == name)?;
+        let range = under.map_or(0..self.0.elements.len(), |u| u + 1..self.0.elements[u].end);
+        let e = range.into_iter().find(|&e| self.0.elements[e].name == name)?;
         Some(&self.0.elements[e].text)
     }
 }
@@ -314,11 +314,7 @@ impl<'d> Walk<'_, 'd> {
 
     /// Lay element `e`'s attributes, text and children as keys of the object the sink is in.
     fn lay_keys(&self, e: usize, sink: &mut impl Sink<'d>) {
-        let element = &self.tree.elements[e];
-        let (from, to) = element.attrs;
-        let text = (!element.text.is_empty()).then_some((TEXT, &element.text));
-        let attrs = self.tree.attrs[from..to].iter().map(|(k, v)| (k.as_str(), v));
-        for (key, value) in attrs.chain(text) {
+        for (key, value) in self.leaves(e) {
             let tag = Tag::Str(value.clone());
             match sink.enter(Cow::Owned(key.to_string()), false) {
                 Step::Whole => sink.scalar(&tag),
@@ -331,9 +327,20 @@ impl<'d> Walk<'_, 'd> {
             }
             sink.leave();
         }
-        for (name, group) in groups(&element.children, &self.tree.elements) {
+        for (name, group) in groups(&self.tree.elements[e].children, &self.tree.elements) {
             self.lay(name, &group, sink);
         }
+    }
+
+    /// Element `e`'s attributes, then its text where it has any, each under its key.
+    fn leaves(&self, e: usize) -> impl Iterator<Item = (&str, &Cow<'d, str>)> {
+        let element = &self.tree.elements[e];
+        let (from, to) = element.attrs;
+        let text = (!element.text.is_empty()).then_some((TEXT, &element.text));
+        self.tree.attrs[from..to]
+            .iter()
+            .map(|(k, v)| (k.as_str(), v))
+            .chain(text)
     }
 
     /// Whether a name at or under `e`, outside an array, holds a dot.
@@ -377,9 +384,7 @@ impl<'d> Walk<'_, 'd> {
         }
         out.begin_object();
         let mut count = 0;
-        let text = (!element.text.is_empty()).then_some((TEXT, &element.text));
-        let attrs = self.tree.attrs[from..to].iter().map(|(k, v)| (k.as_str(), v));
-        for (key, value) in attrs.chain(text) {
+        for (key, value) in self.leaves(e) {
             out.field(key).scalar(&Tag::Str(value.clone()));
             count += 1;
         }
@@ -482,13 +487,37 @@ mod tests {
         let mut tally = FieldTally::new();
         let mut ctx = Ctx::new(&mut pool, &mut errors).tallying(&mut tally);
         let every = vec![true; rows.len()];
-        spread::parse_batch(json_parse::Xml(false), SLOT_RAW, &fields, &objects, &every, &mut batch, &mut ctx);
+        spread::parse_batch(
+            json_parse::Xml(false),
+            SLOT_RAW,
+            &fields,
+            &objects,
+            &every,
+            &mut batch,
+            &mut ctx,
+        );
 
-        let [parse] = tally.parses() else { panic!("one parser step ran") };
-        let suggested = |name: &str| parse.fields.iter().find(|s| s.name == name).map(|s| s.suggested.clone());
-        assert_eq!(suggested("Event.System.EventID.#text"), Some(DataType::I64), "both records' text");
+        let [parse] = tally.parses() else {
+            panic!("one parser step ran")
+        };
+        let suggested = |name: &str| {
+            parse
+                .fields
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.suggested.clone())
+        };
+        assert_eq!(
+            suggested("Event.System.EventID.#text"),
+            Some(DataType::I64),
+            "both records' text"
+        );
         assert_eq!(suggested("Event.System.EventID.@Qualifiers"), Some(DataType::I64));
-        assert_eq!(suggested("Event.System.EventID"), None, "the text alone is folded into the object");
+        assert_eq!(
+            suggested("Event.System.EventID"),
+            None,
+            "the text alone is folded into the object"
+        );
         batch.reclaim(&mut pool);
     }
 }

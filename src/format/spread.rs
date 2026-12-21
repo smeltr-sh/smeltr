@@ -151,13 +151,11 @@ impl Discovered {
                     self.saw_all(tree::child(&name, k), v, sniff);
                 }
             }
-            _ => {
-                match tag::decode(v) {
-                    Some(tag) if sniff => self.saw(name, &sniffed(&tag)),
-                    Some(tag) => self.saw(name, &tag),
-                    None => {}
-                }
-            }
+            _ => match tag::decode(v) {
+                Some(tag) if sniff => self.saw(name, &sniffed(&tag)),
+                Some(tag) => self.saw(name, &tag),
+                None => {}
+            },
         }
     }
 
