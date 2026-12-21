@@ -1129,7 +1129,7 @@ impl Partitioner for DeltaPartitioner {
             // A partition's empty value reads as null, so a file of it holds the column null.
             if text.is_empty() && !column.nullable {
                 return Err(format!(
-                    "{} is empty. A partition reads an empty value as null, which the table's column cannot hold.",
+                    "{} is empty. Delta reads an empty partition value as null, which the table's column cannot hold.",
                     column.name
                 ));
             }
@@ -3351,7 +3351,7 @@ mod tests {
         assert_eq!(required.partition(&row(0)).unwrap().path, ["host=a"]);
         assert_eq!(
             required.partition(&row(1)).unwrap_err(),
-            "host is empty. A partition reads an empty value as null, which the table's column cannot hold."
+            "host is empty. Delta reads an empty partition value as null, which the table's column cannot hold."
         );
     }
 
