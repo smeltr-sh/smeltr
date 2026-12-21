@@ -198,12 +198,12 @@ pub enum Side {
 /// Why a certificate cannot authenticate from a side of the handshake.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Unusable {
-    /// Its Extended Key Usage names purposes that leave out that side's.
+    /// Its Extended Key Usage leaves out the purpose of that side. A Kafka connector checks a client's Extended Key
+    /// Usage, so that case is `NotFor(Side::Client)`. `NotFor(Side::Kafka)` means its key is ML-DSA, which
+    /// librdkafka's TLS cannot sign a handshake with.
     NotFor(Side),
     /// Its Key Usage names permissions that leave out the signature either side makes.
     NoSignature,
-    /// Its key is ML-DSA, which librdkafka's TLS cannot sign a handshake with.
-    MlDsa,
     /// It could not be read, and why.
     Unreadable(String),
 }
@@ -216,7 +216,9 @@ pub(crate) fn usable(pem: &str, side: Side) -> Result<(), Unusable> {
     let leaf = leaf(pem)?;
     let cert = parsed(&leaf)?;
     match (cert.extended_key_usage(), side) {
-        (Ok(Some(eku)), Side::Client | Side::Kafka) if !eku.value.client_auth => return Err(Unusable::NotFor(side)),
+        (Ok(Some(eku)), Side::Client | Side::Kafka) if !eku.value.client_auth => {
+            return Err(Unusable::NotFor(Side::Client));
+        }
         (Ok(Some(eku)), Side::Server) if !eku.value.server_auth => return Err(Unusable::NotFor(side)),
         (Ok(_), _) => {}
         (Err(e), _) => {
@@ -226,7 +228,7 @@ pub(crate) fn usable(pem: &str, side: Side) -> Result<(), Unusable> {
         }
     }
     if side == Side::Kafka && ML_DSA.contains(&cert.public_key().algorithm.algorithm.to_id_string().as_str()) {
-        return Err(Unusable::MlDsa);
+        return Err(Unusable::NotFor(Side::Kafka));
     }
     // Either end signs the handshake, which is what digitalSignature names permission for: rustls offers only
     // ephemeral key exchange, so no end encrypts with its certificate's key. Present but false is a certificate
@@ -293,12 +295,10 @@ fn parsed<'a>(leaf: &'a CertificateDer<'_>) -> Result<X509Certificate<'a>, Unusa
 /// after "a certificate", for a connector presenting it.
 pub(crate) fn refuse_unless_usable(pem: &str, side: Side) -> Result<(), String> {
     usable(pem, side).map_err(|why| match why {
-        Unusable::NotFor(Side::Client | Side::Kafka) => {
-            "whose Extended Key Usage does not permit client authentication, so a far \
+        Unusable::NotFor(Side::Client) => "whose Extended Key Usage does not permit client authentication, so a far \
              end enforcing it refuses this certificate at the handshake: a connector connecting out presents it as \
              a client certificate. Choose a certificate issued for clients"
-                .to_string()
-        }
+            .to_string(),
         Unusable::NotFor(Side::Server) => "whose Extended Key Usage does not permit server authentication, so a \
              sender refuses this certificate at the handshake: a receiver serves it as a server certificate. Choose \
              a certificate issued for servers"
@@ -306,9 +306,11 @@ pub(crate) fn refuse_unless_usable(pem: &str, side: Side) -> Result<(), String> 
         Unusable::NoSignature => "whose Key Usage does not permit a digital signature, so it cannot sign the \
              handshake a far end enforcing it requires"
             .to_string(),
-        Unusable::MlDsa => "whose key is ML-DSA, which a Kafka connector cannot sign the handshake with. Choose a \
+        Unusable::NotFor(Side::Kafka) => {
+            "whose key is ML-DSA, which a Kafka connector cannot sign the handshake with. Choose a \
              certificate with another key type"
-            .to_string(),
+                .to_string()
+        }
         Unusable::Unreadable(why) => why,
     })
 }
@@ -422,7 +424,11 @@ mod tests {
             let pem = params.self_signed(&key).unwrap().pem();
             assert_eq!(usable(&pem, Side::Client), Ok(()));
             assert_eq!(usable(&pem, Side::Server), Ok(()));
-            let expected = if ml_dsa { Err(Unusable::MlDsa) } else { Ok(()) };
+            let expected = if ml_dsa {
+                Err(Unusable::NotFor(Side::Kafka))
+            } else {
+                Ok(())
+            };
             assert_eq!(usable(&pem, Side::Kafka), expected, "{:?}", key.algorithm());
         }
     }
@@ -436,7 +442,7 @@ mod tests {
         assert!(
             version.to_str().unwrap().starts_with("4."),
             "AWS-LC is now {version:?}, past 4.x. Check whether its TLS signs with ML-DSA, then lift Side::Kafka's \
-             refusal of an ML-DSA key (Unusable::MlDsa) and test a Kafka connector presenting one"
+             refusal of an ML-DSA key (Unusable::NotFor(Side::Kafka)) and test a Kafka connector presenting one"
         );
     }
 
@@ -447,7 +453,7 @@ mod tests {
         let mut params = rcgen::CertificateParams::new(vec!["worker-1".to_string()]).unwrap();
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
         let pem = params.self_signed(&key).unwrap().pem();
-        assert_eq!(usable(&pem, Side::Kafka), Err(Unusable::NotFor(Side::Kafka)));
+        assert_eq!(usable(&pem, Side::Kafka), Err(Unusable::NotFor(Side::Client)));
         assert!(
             refuse_unless_usable(&pem, Side::Kafka)
                 .unwrap_err()

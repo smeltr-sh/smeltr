@@ -1030,7 +1030,6 @@ pub fn check_supplied(
         Unusable::NoSignature => "this leader would serve a certificate whose Key Usage does not permit a digital \
              signature, so it cannot sign the handshake a worker or browser requires"
             .to_string(),
-        Unusable::MlDsa => unreachable!("only a Kafka connector refuses an ML-DSA key"),
         Unusable::Unreadable(why) => format!("this leader would serve a certificate {why}"),
     })?;
 
