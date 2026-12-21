@@ -76,11 +76,11 @@
             "prs": [1653]
           },
           {
-            "text": "A field declared as an array now takes a single value as an array of one. Records that hold one item where others hold several now fit the same declaration. Before, the field was null, with an exception.",
+            "text": "A single value that matches an array's item type now becomes a one-item array. Previously, Smeltr set the field to null and recorded an exception.",
             "prs": [1663]
           },
           {
-            "text": "Text under a field declared as an object is now the object's `#text` field. Declare `#text` to give it a type. A closed object, which keeps only the fields it names, must declare `#text`, or the field is null, with an exception. Before, text under an object field was always null, with an exception.",
+            "text": "A field declared as an object can now accept plain text and store it under `#text`. If the object keeps only declared fields, add `#text` to the declaration. Otherwise, text input still produces a null field and an exception.",
             "prs": [1663]
           }
         ]
