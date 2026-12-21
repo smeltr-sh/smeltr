@@ -428,8 +428,9 @@ pub(crate) fn json_text(v: Encoded) -> String {
 }
 
 /// What a preview proposes to declare a field as, from the values it held: one kind is that kind's type, integers
-/// beside floats are `f64`, an array proposes its elements' own suggestion, and any other mix is `str`. A suggestion
-/// narrows nothing: an undeclared key stays in the unclaimed fields as it arrived.
+/// beside floats are `f64`, an array proposes its elements' own suggestion, values beside arrays propose an array of
+/// what the values and the arrays' elements suggest together, and any other mix is `str`. A suggestion narrows
+/// nothing: an undeclared key stays in the unclaimed fields as it arrived.
 #[derive(Default)]
 pub(crate) struct Suggestion {
     counts: TagCounts,
@@ -480,20 +481,33 @@ impl Suggestion {
     }
 
     pub(crate) fn suggest(&self) -> DataType {
-        let c = &self.counts;
-        match c.kinds() {
-            0 => DataType::Null,
-            1 if c.bools > 0 => DataType::Bool,
-            1 if c.ints > 0 => DataType::I64,
-            1 if c.floats > 0 => DataType::F64,
-            1 if c.strings > 0 => DataType::Str,
-            1 if c.arrays > 0 => {
-                DataType::Array(Box::new(self.elements.as_ref().map_or(DataType::Null, |e| e.suggest())))
-            }
-            1 => DataType::Struct(Vec::new(), false),
-            2 if c.ints > 0 && c.floats > 0 => DataType::F64,
-            _ => DataType::Str,
-        }
+        suggested(self.counts, self.elements.as_deref())
+    }
+}
+
+/// Returns the type suggested by the kinds `c` counts. `elements` saw what their arrays held.
+fn suggested(c: TagCounts, elements: Option<&Suggestion>) -> DataType {
+    // A value beside arrays is one element more, as an array type takes a single value. The elements are suggested
+    // the same way, so this holds at every depth.
+    if c.arrays > 0 && c.kinds() > 1 {
+        let mut each = elements.map_or_else(TagCounts::default, |e| e.counts);
+        each.add(&TagCounts {
+            present: c.present - c.arrays,
+            arrays: 0,
+            ..c
+        });
+        return DataType::Array(Box::new(suggested(each, elements.and_then(|e| e.elements.as_deref()))));
+    }
+    match c.kinds() {
+        0 => DataType::Null,
+        1 if c.bools > 0 => DataType::Bool,
+        1 if c.ints > 0 => DataType::I64,
+        1 if c.floats > 0 => DataType::F64,
+        1 if c.strings > 0 => DataType::Str,
+        1 if c.arrays > 0 => DataType::Array(Box::new(elements.map_or(DataType::Null, |e| e.suggest()))),
+        1 => DataType::Struct(Vec::new(), false),
+        2 if c.ints > 0 && c.floats > 0 => DataType::F64,
+        _ => DataType::Str,
     }
 }
 
@@ -609,6 +623,16 @@ mod tests {
             suggest(vec![Tag::Array(vec![Some(Tag::I64(1)), None])]),
             DataType::Array(Box::new(DataType::I64))
         );
+        let one_and_many = vec![Tag::Str("a".into()), Tag::Array(vec![Some(Tag::Str("b".into()))])];
+        assert_eq!(suggest(one_and_many), DataType::Array(Box::new(DataType::Str)));
+        let i64_and_f64s = vec![Tag::I64(1), Tag::Array(vec![Some(Tag::F64(2.5))])];
+        assert_eq!(suggest(i64_and_f64s), DataType::Array(Box::new(DataType::F64)));
+        let nested = vec![
+            Tag::Array(vec![Some(Tag::I64(1)), Some(Tag::Array(vec![Some(Tag::I64(2))]))]),
+            Tag::I64(3),
+        ];
+        let i64s = DataType::Array(Box::new(DataType::Array(Box::new(DataType::I64))));
+        assert_eq!(suggest(nested), i64s);
     }
 
     /// A time is counted beside its kind, so `kinds` and the suggestion are what they were.

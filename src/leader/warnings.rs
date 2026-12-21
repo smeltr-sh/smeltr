@@ -28,7 +28,7 @@ use crate::leader::deploy_checks::{FailingTest, Findings};
 use crate::leader::marks::{Mark, Marks, Was};
 use crate::leader::registry::{FactKey, ThreadHealth, WorkerStatus};
 use crate::leader::senders::Sender;
-use crate::leader::series::{DRIFT_WINDOW, DeclaredField, FactSpan, LoggedType, RegistryStore, SubjectPoints, Tier};
+use crate::leader::series::{DRIFT_WINDOW, FactSpan, LoggedType, RegistryStore, SubjectPoints, Tier};
 use crate::leader::store::StoreError;
 use crate::leader::store::StoredSettings;
 use crate::leader::store::{KeyStanding, Unopenable, WorkerCredentialRecord};
@@ -2970,12 +2970,12 @@ fn deploy_does_not_load(checks: &Findings, starts: &HashMap<FactKey, i64>) -> Ve
 
 /// Production no longer matching what a Parser step declares (design doc, Deferred: drift is the leader's to
 /// propose), one warning per pipeline of a group and per kind: a declared field whose values failed to coerce within
-/// the drift window, and one its step's rows have gone the window without while the step read them. A field is
-/// summed over every source and route of the group that ran its step, so it is gone only once none of them carries
+/// the drift window, and one that its step has read rows for a whole drift window without ([`DRIFT_WINDOW`]). A field
+/// is summed over every source and route of the group that ran its step, so it is gone only once none of them carries
 /// it.
 fn declared_fields_drifted(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
     let Some(store) = store else { return Vec::new() };
-    let fields = match store.declared_fields() {
+    let fields = match store.declared_fields(now_ms) {
         Ok(fields) => fields,
         Err(e) => {
             tracing::warn!(
@@ -2986,47 +2986,16 @@ fn declared_fields_drifted(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Wa
             return Vec::new();
         }
     };
-    let window = millis(DRIFT_WINDOW);
-    // By group, pipeline, step and field, in the store's order, so each warning names its fields as they arrived.
-    let current = |f: &DeclaredField| f.failed_last_ms.is_some_and(|at| now_ms - at <= window);
-    let mut summed: Vec<DeclaredField> = Vec::new();
-    let mut at: HashMap<(String, String, String, String), usize> = HashMap::new();
-    for mut f in fields {
-        let key = (f.group_id.clone(), f.pipeline.clone(), f.step.clone(), f.field.clone());
-        if !current(&f) {
-            f.failing_since_ms = None;
-        }
-        match at.get(&key) {
-            None => {
-                at.insert(key, summed.len());
-                summed.push(f);
-            }
-            Some(&i) => {
-                let s = &mut summed[i];
-                s.read_last_ms = s.read_last_ms.max(f.read_last_ms);
-                s.present_last_ms = s.present_last_ms.max(f.present_last_ms);
-                s.failed_last_ms = s.failed_last_ms.max(f.failed_last_ms);
-                s.failing_since_ms = s.failing_since_ms.into_iter().chain(f.failing_since_ms).min();
-            }
-        }
-    }
     // Failing first, then gone; within each, by group and pipeline: the fields each names, and since when.
-    type Named = (Vec<String>, Option<i64>);
-    let mut drifted: BTreeMap<(bool, &str, &str), Named> = BTreeMap::new();
-    for f in &summed {
-        let mut raise = |gone: bool, since: Option<i64>| {
-            let (named, earliest) = drifted.entry((gone, &f.group_id, &f.pipeline)).or_default();
+    let mut drifted: BTreeMap<(bool, &str, &str), (Vec<String>, i64)> = BTreeMap::new();
+    for f in &fields {
+        for (gone, since) in [(false, f.failing_since_ms), (true, f.gone_since_ms)] {
+            let Some(since) = since else { continue };
+            let (named, earliest) = drifted
+                .entry((gone, &f.group_id, &f.pipeline))
+                .or_insert_with(|| (Vec::new(), since));
             named.push(format!("{} in step {}", f.field, f.step));
-            *earliest = earliest.take().into_iter().chain(since).min();
-        };
-        if f.failed_last_ms.is_some_and(|at| now_ms - at <= window) {
-            raise(false, f.failing_since_ms);
-        }
-        let Some(read) = f.read_last_ms.filter(|read| now_ms - read <= window) else {
-            continue;
-        };
-        if let Some(present) = f.present_last_ms.filter(|at| read - at > window) {
-            raise(true, Some(present));
+            *earliest = since.min(*earliest);
         }
     }
     drifted
@@ -3038,7 +3007,7 @@ fn declared_fields_drifted(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Wa
                     Condition::DeclaredFieldGone
                 } else {
                     Condition::DeclaredFieldFailing
-                }, SubjectKind::Pipeline, pipeline.to_string(), Some(group.to_string()), Severity::Warning, since, if gone {
+                }, SubjectKind::Pipeline, pipeline.to_string(), Some(group.to_string()), Severity::Warning, Some(since), if gone {
                     format!("pipeline {pipeline} in worker group {group:?}: no row has held {named} in the last hour.")
                 } else {
                     format!(
@@ -5124,25 +5093,31 @@ mod tests {
         );
     }
 
+    /// Records each of `beats` (source, rows holding `ts`, time) and returns, after each, whether `ts` is gone.
+    fn gone_after(store: &RegistryStore, beats: impl IntoIterator<Item = (&'static str, u64, i64)>) -> Vec<bool> {
+        beats
+            .into_iter()
+            .map(|(source, present, at)| {
+                store
+                    .record_streams("prod", &declared_window(source, present, 0), true, None, at)
+                    .unwrap();
+                !declared_fields_drifted(Some(store), at).is_empty()
+            })
+            .collect()
+    }
+
+    const FIVE_MINUTES: i64 = HOUR / 12;
+
     #[test]
-    fn a_declared_field_is_gone_once_no_source_of_its_step_has_carried_it_for_the_window() {
+    fn a_declared_field_is_gone_once_no_source_of_its_step_has_carried_it_for_an_hour_of_reading() {
         let store = RegistryStore::open(Path::new(":memory:")).unwrap();
-        let beat = |source: &str, present: u64, at: i64| {
-            store
-                .record_streams("prod", &declared_window(source, present, 0), true, None, at)
-                .unwrap();
-        };
-        beat("a", 10, 1_000);
-        beat("b", 10, 2_000);
-        beat("a", 0, 1_500 + HOUR);
-        beat("b", 0, 2_000 + HOUR);
-        let now = 2_000 + HOUR;
-        assert!(
-            declared_fields_drifted(Some(&store), now).is_empty(),
-            "b carried it within the hour"
-        );
-        beat("a", 0, 4_000 + HOUR);
-        let warnings = declared_fields_drifted(Some(&store), 4_000 + HOUR);
+        gone_after(&store, [("a", 10, 1_000), ("b", 10, 2_000)]);
+        // Two sources that read in the same buckets are one hour of reading, not two.
+        let missing = (1..=12).flat_map(|i| [("a", 0, 1_500 + i * FIVE_MINUTES), ("b", 0, 2_001 + i * FIVE_MINUTES)]);
+        let gone = gone_after(&store, missing);
+        assert_eq!(gone.iter().position(|&g| g), Some(23), "{gone:?}");
+        let now = 2_001 + HOUR;
+        let warnings = declared_fields_drifted(Some(&store), now);
         assert_eq!(
             warnings
                 .iter()
@@ -5155,9 +5130,30 @@ mod tests {
             "pipeline normalize in worker group \"prod\": no row has held ts in step parse in the last hour."
         );
         assert!(
-            declared_fields_drifted(Some(&store), 5_000 + 2 * HOUR).is_empty(),
+            declared_fields_drifted(Some(&store), now + HOUR + 1).is_empty(),
             "a step that stopped reading has nothing to say of its fields"
         );
+        assert_eq!(gone_after(&store, [("b", 1, now + 1)]), [false], "a row held it again");
+    }
+
+    #[test]
+    fn a_field_missing_from_the_first_rows_after_a_quiet_spell_is_not_gone() {
+        let store = RegistryStore::open(Path::new(":memory:")).unwrap();
+        let resumed = 1_000 + 9 * HOUR;
+        let gone = gone_after(
+            &store,
+            [("a", 10, 1_000), ("a", 0, resumed), ("a", 1, resumed + 10_000)],
+        );
+        assert_eq!(gone, [false; 3]);
+    }
+
+    /// Reading that comes a little at a time adds up to the hour.
+    #[test]
+    fn a_step_that_reads_rarely_loses_a_field_after_as_much_reading() {
+        let store = RegistryStore::open(Path::new(":memory:")).unwrap();
+        gone_after(&store, [("a", 10, 1_000)]);
+        let gone = gone_after(&store, (1..=12).map(|i| ("a", 0, 1_000 + i * 3 * HOUR)));
+        assert_eq!(gone.iter().position(|&g| g), Some(11), "{gone:?}");
     }
 
     // -- worker logged warnings ------------------------------------------------
