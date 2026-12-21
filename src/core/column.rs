@@ -467,6 +467,7 @@ impl Column {
             Storage::Bits { .. } => DataType::Bool,
             Storage::VarLen { var_type, .. } => (*var_type).into(),
             Storage::List { child, .. } => DataType::Array(Box::new(child.data_type())),
+            // An object is open where it has unclaimed fields, so converting it to a closed type drops them.
             Storage::Struct(fields, unclaimed) => DataType::Struct(
                 fields.iter().map(|(n, c)| (n.clone(), c.data_type())).collect(),
                 unclaimed.is_some(),
