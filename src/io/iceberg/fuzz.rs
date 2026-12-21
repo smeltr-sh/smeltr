@@ -1191,8 +1191,8 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
 /// - every snapshot the table keeps reads back: each of its files is in the bucket and holds the rows its manifest
 ///   counts;
 /// - the planted files are still there;
-/// - each unreferenced file under the table's data and metadata paths is deleted once it is older than orphan
-///   removal's margin, and kept while it is younger.
+/// - each unreferenced file under the table's data and metadata paths is deleted once it is older than `ORPHAN_AGE`,
+///   and kept while it is younger.
 fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
     let (fake, aged) = (
         Arc::new(Mutex::new(Fake::default())),
@@ -1238,20 +1238,21 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
     drop(dest);
     other.reload()?;
     other.fit.objects.store = aged.clone();
-    // Compacted, the files it replaced are only in older snapshots.
+    // After compaction, only older snapshots reference the files it replaced.
     if rng.chance(2) {
         super::tests::compaction(&mut other, Maintenance::Daily, Instant::now() + Duration::from_secs(60))?;
     }
 
     let fit = &other.fit;
     let root = fit.location.key("");
-    // Files that are not the table's, aged past any margin: none may go.
+    // Files that are not the table's, aged past `ORPHAN_AGE`. The sweep deletes none.
     let others = [
         format!("{root}/data2/x.parquet"),
         format!("{root}2/data/x.parquet"),
         format!("{root}/x.txt"),
     ];
-    // Unreferenced files under the table's data and metadata paths: an old one goes, a young one stays.
+    // Files no snapshot references, under the table's data and metadata paths. The sweep deletes an old one and keeps
+    // a young one.
     let unreached = [
         (fit.data.key("orphan.parquet"), 4),
         (fit.meta.key("00009-orphan.metadata.json"), 30),
@@ -1276,7 +1277,8 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
         .collect();
     {
         let mut ages = aged.aged.lock();
-        // The table's own files, each as old as the seed draws, from new to long past the margin.
+        // The table's own files, each aged 0 to 9 days as the seed draws, so some are younger and some older than
+        // `ORPHAN_AGE`.
         for key in &listed {
             ages.insert(key.clone(), rng.below(10) as u64);
         }
@@ -1313,7 +1315,7 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
             _ => (),
         }
     }
-    // Every snapshot the table keeps reads back, each of its files holding the rows its manifest counts.
+    // Every snapshot the table keeps reads back with all its files.
     let table = fake.lock().table.clone().ok_or("no table was made")?;
     let location = Location::parse(fake.lock().location())?;
     let objects = objects_in(store, w.runtime, &location.at(""))?;

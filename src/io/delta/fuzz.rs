@@ -1745,7 +1745,7 @@ impl Run {
             }
             unreached.iter().map(|(k, _)| *k).partition(|k| ages[*k] > 7)
         };
-        // Every file a commit added or removed that is in the bucket.
+        // The files in the bucket that a commit added or removed.
         let named: BTreeSet<String> = (self.replay(self.latest())?.files.keys())
             .map(|key| checkpoint::object(&root, key.split('\0').next().unwrap_or_default()))
             .map(|key| key.map(|k| k.to_string()))
