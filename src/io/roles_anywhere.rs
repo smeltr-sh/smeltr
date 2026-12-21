@@ -169,9 +169,11 @@ impl Key {
         let len = std::ffi::c_long::try_from(der.len()).ok()?;
         // SAFETY: `at` and `len` describe `der`, which outlives the call. A null `out` asks for a new key, which the
         // returned `Key` owns and frees.
-        let key = Key(NonNull::new(unsafe {
-            openssl_sys::d2i_AutoPrivateKey(ptr::null_mut(), &mut at, len)
-        })?);
+        let parsed = unsafe { openssl_sys::d2i_AutoPrivateKey(ptr::null_mut(), &mut at, len) };
+        // SAFETY: this empties only this thread's error queue. AWS-LC leaves an error there for a key it cannot parse.
+        // It empties the queue itself before it tries any format other than PKCS#8.
+        unsafe { openssl_sys::ERR_clear_error() };
+        let key = Key(NonNull::new(parsed)?);
         // SAFETY: `key` is live. `EVP_PKEY_get0_EC_KEY` is asked only of an EC key, because it records an error for
         // any other. A live EC key's group is live.
         let (kind, curve, bits) = unsafe {
@@ -201,7 +203,8 @@ impl Key {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, String> {
         // SAFETY: the key is live, and `EVP_PKEY_id`, `EVP_PKEY_size`, `EVP_DigestSignInit` and `EVP_DigestSign` do not
         // mutate it. `EVP_sha256` answers a static. `out` is as long as `EVP_PKEY_size` says a signature can be, and
-        // `len` says so. `EVP_MD_CTX_free` takes the context even when it is null, and runs once.
+        // `len` says so. `EVP_MD_CTX_free` takes the context even when it is null, and runs once. `ERR_clear_error`
+        // empties only this thread's error queue, removing the error a refused signature leaves.
         unsafe {
             let digest = match openssl_sys::EVP_PKEY_id(self.0.as_ptr()) {
                 openssl_sys::EVP_PKEY_PQDSA => ptr::null(),
@@ -216,6 +219,9 @@ impl Key {
                 && openssl_sys::EVP_DigestSign(context, out.as_mut_ptr(), &mut len, message.as_ptr(), message.len())
                     == 1;
             openssl_sys::EVP_MD_CTX_free(context);
+            if !signed {
+                openssl_sys::ERR_clear_error();
+            }
             out.truncate(len);
             signed
                 .then_some(out)
@@ -310,6 +316,9 @@ mod tests {
         ECDSA_P256_SHA256_ASN1, ECDSA_P384_SHA256_ASN1, ECDSA_P521_SHA256_ASN1, RSA_PKCS1_2048_8192_SHA256,
         UnparsedPublicKey,
     };
+
+    /// A 1024-bit RSA key, PKCS#8 PEM, which `Key::read` refuses as too short.
+    const RSA_1024: &str = "-----BEGIN PRIVATE KEY-----\nMIICeAIBADANBgkqhkiG9w0BAQEFAASCAmIwggJeAgEAAoGBAN3dOZLFkNxIRd4A\nwN2z8oGGMSQuBMaeiqybMAIv3TJjrYJi4rS7lq+FQe9+4RfQOnYiD+meviEmSE5a\nwidzf+2T/TSSaYbiDTXnlh05E592ePqycdFOdBLkRT33DoAADPTbK4vHZz4sdI5J\nBZqpeDGCJRliJtbOS0BeUiadrGcPAgMBAAECgYEAhXrkeYY9ehpNVpxzbK8ntn+K\nry60lt6ppeEUCCzN0tQffrOJm5zEssLkgXd/azlPAuXJVw+3afBDTkjSSLP3gVRA\nwC3kGg/ZXrqTGzrv+GrbB7Vs1sqwVRUYp6MZGzduqzurwwCuG1DMIzohG98ikcPw\nR5cTpEOseK8l2jh7Y6ECQQD14BRxEDZFK5DzFMgeeBm6VsK1KmKEi9qsr5yI3RAO\n2bwa5Y5FZF/OEC0ImkomkITxOyUvszV0vgkdmIdNpGBxAkEA5wAHa+O56VYh3+sA\niv6a3PvWODdPXf93AvaHdG8q6+V0Wgh8uP2TvhC6XlQssIuxYV4fwRGGC8izEHR6\nthD/fwJBAPIHohep3cI5IHYn/tX/Y1QKE6BCGLhg8uEJ/Qy8jxIPQxs23NVx+Nzf\nD3Voa5WKrVLI5dIOlpBUgKShgI7tQAECQEsutTumKJILGIdaYxjZ+OlHhddSGSDM\nzp1GQ5vfuqaATbgn3wAOeBF6PE4LM2habubzzX33CBu5vJ30ayPqsF0CQQC0GcCG\nUVf5Hj9+Wc7oniVkp04iJ3KWZN9lK2FxDRVk+X0poxrwYPj55SM+NG1B/m5iAbVf\n9uxpOrkae0yBONO1\n-----END PRIVATE KEY-----\n";
 
     const ROLE: SessionFor<'static> = SessionFor {
         role_arn: "arn:aws:iam::123456789012:role/writer",
@@ -519,7 +528,6 @@ mod tests {
     /// An RSA key shorter than 2048 bits is refused.
     #[test]
     fn a_short_rsa_key_is_refused() {
-        const RSA_1024: &str = "-----BEGIN PRIVATE KEY-----\nMIICeAIBADANBgkqhkiG9w0BAQEFAASCAmIwggJeAgEAAoGBAN3dOZLFkNxIRd4A\nwN2z8oGGMSQuBMaeiqybMAIv3TJjrYJi4rS7lq+FQe9+4RfQOnYiD+meviEmSE5a\nwidzf+2T/TSSaYbiDTXnlh05E592ePqycdFOdBLkRT33DoAADPTbK4vHZz4sdI5J\nBZqpeDGCJRliJtbOS0BeUiadrGcPAgMBAAECgYEAhXrkeYY9ehpNVpxzbK8ntn+K\nry60lt6ppeEUCCzN0tQffrOJm5zEssLkgXd/azlPAuXJVw+3afBDTkjSSLP3gVRA\nwC3kGg/ZXrqTGzrv+GrbB7Vs1sqwVRUYp6MZGzduqzurwwCuG1DMIzohG98ikcPw\nR5cTpEOseK8l2jh7Y6ECQQD14BRxEDZFK5DzFMgeeBm6VsK1KmKEi9qsr5yI3RAO\n2bwa5Y5FZF/OEC0ImkomkITxOyUvszV0vgkdmIdNpGBxAkEA5wAHa+O56VYh3+sA\niv6a3PvWODdPXf93AvaHdG8q6+V0Wgh8uP2TvhC6XlQssIuxYV4fwRGGC8izEHR6\nthD/fwJBAPIHohep3cI5IHYn/tX/Y1QKE6BCGLhg8uEJ/Qy8jxIPQxs23NVx+Nzf\nD3Voa5WKrVLI5dIOlpBUgKShgI7tQAECQEsutTumKJILGIdaYxjZ+OlHhddSGSDM\nzp1GQ5vfuqaATbgn3wAOeBF6PE4LM2habubzzX33CBu5vJ30ayPqsF0CQQC0GcCG\nUVf5Hj9+Wc7oniVkp04iJ3KWZN9lK2FxDRVk+X0poxrwYPj55SM+NG1B/m5iAbVf\n9uxpOrkae0yBONO1\n-----END PRIVATE KEY-----\n";
         let (leaf, _) = holding(&rcgen::PKCS_ECDSA_P256_SHA256, 1);
         let (chain, _) = leaf.certificate("acme").unwrap();
         let e = Certificate::held(
@@ -531,20 +539,71 @@ mod tests {
         assert!(e.message.contains("is not RSA (2048 to 8192 bits)"), "{}", e.message);
     }
 
-    /// Reading an RSA or ML-DSA key leaves no error on AWS-LC's error queue for this thread. Other code that reads
-    /// the queue would take such an error for its own.
+    /// Reading a key leaves no error on AWS-LC's error queue for this thread, whatever the key's format and whether it is
+    /// taken or refused. Other code that reads the queue would take such an error for its own.
     #[test]
-    fn reading_a_key_that_is_not_ecdsa_records_no_error() {
+    fn reading_a_key_leaves_no_error() {
+        use aws_lc_rs::encoding::AsDer;
+        use aws_lc_rs::signature::{
+            ECDSA_P256K1_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, ML_DSA_87_SIGNING,
+            PqdsaKeyPair,
+        };
+        use rustls::pki_types::pem::PemObject;
+
+        let rsa_1024 = rustls::pki_types::PrivateKeyDer::from_pem_slice(RSA_1024.as_bytes())
+            .unwrap()
+            .secret_der()
+            .to_vec();
         let rsa = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256)
             .unwrap()
             .serialize_der();
-        let ml_dsa = aws_lc_rs::signature::PqdsaKeyPair::generate(&aws_lc_rs::signature::ML_DSA_87_SIGNING).unwrap();
-        for der in [rsa, ml_dsa.to_pkcs8v1().unwrap().as_ref().to_vec()] {
+        let (rsa_key, _) = Key::read(&rsa).unwrap();
+        // SAFETY: `rsa_key` is live and RSA, and `i2d_RSAPrivateKey` writes a buffer it allocates.
+        let pkcs1 = unsafe {
+            let mut out = ptr::null_mut();
+            let len = openssl_sys::i2d_RSAPrivateKey(openssl_sys::EVP_PKEY_get0_RSA(rsa_key.0.as_ptr()), &mut out);
+            let pkcs1 = std::slice::from_raw_parts(out, usize::try_from(len).unwrap()).to_vec();
+            openssl_sys::OPENSSL_free(out.cast());
+            pkcs1
+        };
+        let p384 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
+            .unwrap()
+            .serialize_der();
+        let sec1 = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, &p384)
+            .unwrap()
+            .private_key()
+            .as_der()
+            .unwrap()
+            .as_ref()
+            .to_vec();
+        let secp256k1 = EcdsaKeyPair::generate(&ECDSA_P256K1_SHA256_ASN1_SIGNING)
+            .unwrap()
+            .to_pkcs8v1()
+            .unwrap()
+            .as_ref()
+            .to_vec();
+        let ml_dsa = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING)
+            .unwrap()
+            .to_pkcs8v1()
+            .unwrap()
+            .as_ref()
+            .to_vec();
+        for (what, der, taken) in [
+            ("PKCS#8 RSA", rsa, true),
+            ("PKCS#1 RSA", pkcs1, true),
+            ("PKCS#8 P-384", p384, true),
+            ("SEC1 P-384", sec1, true),
+            ("ML-DSA-87", ml_dsa, true),
+            ("secp256k1", secp256k1, false),
+            ("1024-bit RSA", rsa_1024, false),
+            ("not a key", b"not a key".to_vec(), false),
+        ] {
             // SAFETY: both calls only touch this thread's error queue.
             unsafe { openssl_sys::ERR_clear_error() };
-            assert!(Key::read(&der).is_some());
+            assert_eq!(Key::read(&der).is_some(), taken, "{what}");
             // SAFETY: as above.
-            assert_eq!(unsafe { openssl_sys::ERR_peek_error() }, 0);
+            let left = unsafe { openssl_sys::ERR_peek_error() };
+            assert_eq!(left, 0, "{what}");
         }
     }
 
