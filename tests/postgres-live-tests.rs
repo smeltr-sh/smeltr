@@ -1179,6 +1179,39 @@ fn a_table_changed_under_a_running_destination_fails_the_send_and_is_read_again(
     assert_eq!(owner.one(&format!("SELECT count(*) FROM {table}")), "1");
 }
 
+#[test]
+fn a_not_null_column_added_under_a_running_destination_fails_the_send_and_is_read_again() {
+    let Some((host, port)) =
+        live::postgres("a_not_null_column_added_under_a_running_destination_fails_the_send_and_is_read_again")
+    else {
+        return;
+    };
+    let owner = Owner::connect(&host, port);
+    let table = unique("not_null");
+    owner.run(&format!(
+        "CREATE TABLE {table} (id bigint, _raw text, smeltr jsonb, rest jsonb); GRANT INSERT ON {table} TO {READER};"
+    ));
+    let plan = harness::compile_ok(vec![harness::code(0, "id: i64; Object.assign($, json(_raw));")]);
+    let d = table_destination(&host, port, READER, &table, &plan);
+    let sent = rows(&plan, &[r#"{"id": 1}"#, r#"{"id": 2}"#]);
+    assert_eq!(deliver(d.as_ref(), &sent), []);
+    // The rows written so far take the default; a row written after has none to take.
+    owner.run(&format!(
+        "ALTER TABLE {table} ADD COLUMN must text NOT NULL DEFAULT 'x'; ALTER TABLE {table} ALTER COLUMN must DROP DEFAULT"
+    ));
+    assert_eq!(d.send(2, &sent).expect("handed over"), []);
+    let done = harness::wait_for("the delivery unit to fail", COMMITTED, || {
+        d.poll_completions().expect("polled").into_iter().next()
+    })
+    .expect("answered");
+    assert!(done.rejections.is_empty(), "{:?}", done.rejections);
+    assert_eq!(done.undelivered.expect("a failed send").rows, [0, 1]);
+    let refused = deliver_as(d.as_ref(), 3, &sent);
+    assert_eq!(refused.len(), 2);
+    assert!(refused[0].1.contains("must"), "{refused:?}");
+    assert_eq!(owner.one(&format!("SELECT count(*) FROM {table}")), "2");
+}
+
 /// The resident memory this test's process holds, in KiB, as `field` of `/proc/self/status` gives it. The process is
 /// this test's alone: nextest runs each test in a process of its own.
 #[cfg(target_os = "linux")]

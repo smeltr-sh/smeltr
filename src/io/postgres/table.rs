@@ -19,6 +19,7 @@ use arrow_array::types::{Float64Type, Int64Type, TimestampMicrosecondType};
 use arrow_array::{Array, ArrayRef};
 use arrow_schema::{DataType as Arrow, Fields, Schema as ArrowSchema, TimeUnit};
 use tokio_postgres::binary_copy::BinaryCopyInWriter;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::private::BytesMut;
 use tokio_postgres::types::{IsNull, Kind, ToSql, Type, to_sql_checked};
 use tokio_postgres::{Client, Transaction};
@@ -463,6 +464,8 @@ async fn write(tx: &Transaction<'_>, shape: &Shape, rows: &[(usize, Columns)]) -
         };
         match class(&e) {
             Some("42") => return Ok(Answer::Changed(message(&e))),
+            // A column the COPY does not write is the table's to fill: its refusal is the table's, not a row's.
+            Some("23") if refused_unwritten(shape, &e) => return Ok(Answer::Changed(message(&e))),
             Some("22" | "23") => {}
             _ => return Err(failed(e)),
         }
@@ -488,6 +491,15 @@ fn typed(quoted: &str) -> String {
 /// The class of `e`'s SQLSTATE: 42 for a table that is not as the statement says, 22 and 23 for a row it refuses.
 fn class(e: &tokio_postgres::Error) -> Option<&str> {
     e.code().map(|c| &c.code()[..2])
+}
+
+/// Whether `e` refuses a null in a column the COPY does not write.
+fn refused_unwritten(shape: &Shape, e: &tokio_postgres::Error) -> bool {
+    let column = e
+        .as_db_error()
+        .filter(|d| *d.code() == SqlState::NOT_NULL_VIOLATION)
+        .and_then(|d| d.column());
+    column.is_some_and(|c| shape.columns.iter().all(|(_, name, ..)| name != c))
 }
 
 /// Why the table, whose columns are now `now`, is no longer `shape`'s: a column the COPY writes is gone or has
