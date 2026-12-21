@@ -25,7 +25,7 @@ use serde_json::Value;
 use smeltr::core::buffer::BufferPool;
 use smeltr::core::column::DataType;
 use smeltr::core::ctx::Ctx;
-use smeltr::core::error::ErrorSink;
+use smeltr::core::error::{ErrorSink, ExceptionKind};
 use smeltr::core::id::FunctionId;
 use smeltr::ops::stdfuncs::{Arg, Param, ROWS, StdFunc};
 use smeltr::ops::{BinOp, UnOp};
@@ -2874,7 +2874,9 @@ fn show(steps: &[Step]) -> String {
     out.join("\n  ")
 }
 
-fn records(plan: &Plan, docs: &[&str]) -> Vec<Value> {
+/// The records a run of `plan` over `docs` gives, and whether a `while` in it stopped at its budget uncaught: a
+/// `catch` takes the errors it catches, and the records show none.
+fn records(plan: &Plan, docs: &[&str]) -> (Vec<Value>, bool) {
     let mut pool = BufferPool::new();
     let mut errors = ErrorSink::new();
     let mut batch = raw_batch(plan, docs, &mut pool);
@@ -2886,19 +2888,22 @@ fn records(plan: &Plan, docs: &[&str]) -> Vec<Value> {
             .collect()
     };
     batch.reclaim(&mut pool);
-    out
+    let stopped = (errors.entries().iter()).any(|e| matches!(e.kind, ExceptionKind::LoopBudgetExceeded { .. }));
+    (out, stopped)
 }
 
-/// What a run of `records` covers where a `while` in it stopped at its budget, which is time spent per batch: such a
-/// run is not repeatable, so no other run is held to it. A `catch` keeps what it caught in a `kind` field.
-fn timed_out(records: &[Value]) -> Option<BTreeSet<String>> {
+/// What a run covers where a `while` in it stopped at its budget, which is time spent per batch: such a run is not
+/// repeatable, so no other run is held to it. A `catch` keeps what it caught in a `kind` field of `records`.
+fn timed_out((records, uncaught): &(Vec<Value>, bool)) -> Option<BTreeSet<String>> {
     let mut fields = records.iter().flat_map(Value::as_object).flatten();
     let caught = fields.any(|(k, v)| k.starts_with("kind") && v == "LoopBudgetExceeded");
-    let stopped = records.iter().any(|r| r.to_string().contains("LoopBudgetExceeded"));
-    let covers = ["budget stop"]
-        .into_iter()
-        .chain(caught.then_some("budget stop caught"));
-    stopped.then(|| covers.map(String::from).collect())
+    let covers = [(*uncaught, "budget stop"), (caught, "budget stop caught")];
+    let covers: BTreeSet<String> = covers
+        .iter()
+        .filter(|(hit, _)| *hit)
+        .map(|(_, c)| c.to_string())
+        .collect();
+    (!covers.is_empty()).then_some(covers)
 }
 
 /// How many programs `program` draws for a seed, at most, to find the one its seed wants.
@@ -2958,6 +2963,7 @@ fn check(seed: u64) -> Result<Option<BTreeSet<String>>, String> {
     if let Some(stopped) = timed_out(&together) {
         return Ok(Some(stopped));
     }
+    let together = together.0;
     // A `drop()` or an `unroll` changes how many rows a record gives, so the records' rows alone are laid end to end.
     let mut alone = Vec::new();
     for doc in DOCS {
@@ -2965,7 +2971,7 @@ fn check(seed: u64) -> Result<Option<BTreeSet<String>>, String> {
         if let Some(stopped) = timed_out(&rows) {
             return Ok(Some(stopped));
         }
-        alone.extend(rows);
+        alone.extend(rows.0);
     }
     if alone != together {
         let i = (0..)
@@ -3020,6 +3026,7 @@ fn check(seed: u64) -> Result<Option<BTreeSet<String>>, String> {
         if let Some(stopped) = timed_out(&got) {
             return Ok(Some(stopped));
         }
+        let got = got.0;
         if got != together {
             let i = (0..got.len()).find(|&i| got[i] != together[i]).unwrap_or(0);
             return Err(format!(
