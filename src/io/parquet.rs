@@ -3426,7 +3426,7 @@ pub(crate) mod tests {
         assert_eq!(schema.with_written(written).unfit(&row), None);
     }
 
-    /// A closed struct's own field named as the other keys' column is checked as the field it is.
+    /// A closed struct's field that is named like the other keys' column is an ordinary field, checked like any other.
     #[test]
     fn a_closed_struct_s_field_named_for_the_other_keys_column_is_checked() {
         let route = Schema::route(&st(&[("rest", DataType::I64)], false)).unwrap();

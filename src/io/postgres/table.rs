@@ -435,8 +435,9 @@ async fn deliver(client: &mut Client, shape: Arc<Shape>, rows: Arc<[(usize, Colu
 /// The rows of one delivery unit written in `tx`, which the caller commits or rolls back.
 async fn write(tx: &Transaction<'_>, shape: &Shape, rows: &[(usize, Columns)]) -> Result<Answer, Failure> {
     // The lock an INSERT takes, held to the commit, keeps an ALTER TABLE from running between this look and the COPY,
-    // which would otherwise write a column changed to another type as bytes of the old one. A deferred constraint is
-    // checked at each COPY instead of at the commit, so the rows that break it are found and refused like any others.
+    // which would otherwise write a column changed to another type as bytes of the old one. `SET CONSTRAINTS ALL
+    // IMMEDIATE` checks a deferred constraint at each COPY instead of at the commit, so the rows that break it are found
+    // and refused like any others.
     let look = async {
         (tx.batch_execute(&format!("LOCK TABLE {} IN ROW EXCLUSIVE MODE", shape.table))).await?;
         tx.batch_execute("SET CONSTRAINTS ALL IMMEDIATE").await?;
