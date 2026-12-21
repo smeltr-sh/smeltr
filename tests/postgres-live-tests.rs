@@ -27,7 +27,7 @@ use smeltr::io::sql_connection::Encrypted;
 use smeltr::io::sql_source::{Driver, Mode, Position, SqlSource, SqlSourceConfig, Start, Verdict};
 use smeltr::io::trust::Side;
 use smeltr::io::values::Value;
-use smeltr::io::{Destination, OwnedRecord, Progress, RecordObject, RecordOf, Source, SourceRecord};
+use smeltr::io::{Destination, OwnedRecord, Progress, RecordObject, RecordOf, Source, SourceRecord, Unsent};
 use smeltr::plan::fields::SourceMeta;
 
 const OWNER: &str = "smeltr";
@@ -1028,8 +1028,13 @@ const COMMITTED: Duration = Duration::from_secs(60);
 /// Sends `rows` as batch 1, and returns every row refused, by its place, with why: those refused at once and those
 /// the database refused.
 fn deliver(d: &dyn Destination, rows: &[OwnedRecord]) -> Vec<(usize, String)> {
+    deliver_as(d, 1, rows)
+}
+
+/// `deliver`, as `batch`.
+fn deliver_as(d: &dyn Destination, batch: u64, rows: &[OwnedRecord]) -> Vec<(usize, String)> {
     d.prepare(rows).expect("prepared");
-    let mut refused: Vec<(usize, String)> = (d.send(1, rows).ok().expect("handed over").into_iter())
+    let mut refused: Vec<(usize, String)> = (d.send(batch, rows).ok().expect("handed over").into_iter())
         .map(|r| (r.doc, r.reason))
         .collect();
     let done = harness::wait_for("the delivery unit to commit", COMMITTED, || {
@@ -1102,4 +1107,37 @@ fn a_table_that_lacks_a_column_for_a_field_refuses_every_row_with_what_it_lacks(
     let refused = deliver(d.as_ref(), &rows(&plan, &[r#"{"id": 1}"#]));
     assert_eq!(refused.len(), 1);
     assert!(refused[0].1.contains("extra"), "{refused:?}");
+}
+
+#[test]
+fn a_table_changed_under_a_running_destination_fails_the_send_and_is_read_again() {
+    let Some((host, port)) =
+        live::postgres("a_table_changed_under_a_running_destination_fails_the_send_and_is_read_again")
+    else {
+        return;
+    };
+    let owner = Owner::connect(&host, port);
+    let table = unique("changed");
+    owner.run(&format!(
+        "CREATE TABLE {table} (id bigint, name text, _raw text, smeltr jsonb, rest jsonb); \
+         GRANT INSERT ON {table} TO {READER};"
+    ));
+    let plan = harness::compile_ok(vec![harness::code(0, "id: i64; name: str; Object.assign($, json(_raw));")]);
+    let d = table_destination(&host, port, READER, &table, &plan);
+    let sent = rows(&plan, &[r#"{"id": 1, "name": "a"}"#]);
+    assert_eq!(deliver(d.as_ref(), &sent), []);
+    owner.run(&format!("ALTER TABLE {table} DROP COLUMN name"));
+    assert_eq!(d.send(2, &sent).ok().expect("handed over"), []);
+    let done = harness::wait_for("the delivery unit to fail", COMMITTED, || {
+        d.poll_completions().expect("polled").into_iter().next()
+    })
+    .expect("answered");
+    let failed = done.undelivered.expect("a failed send");
+    assert_eq!(failed.rows, [0]);
+    // The table is read again before the next send, and lacks a column for a field.
+    assert!(matches!(d.send(3, &sent), Err(Unsent::Waits)));
+    let refused = deliver_as(d.as_ref(), 3, &sent);
+    assert_eq!(refused.len(), 1);
+    assert!(refused[0].1.contains("no columns for: name"), "{refused:?}");
+    assert_eq!(owner.one(&format!("SELECT count(*) FROM {table}")), "1");
 }

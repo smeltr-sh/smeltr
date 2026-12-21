@@ -622,3 +622,141 @@ impl ToSql for Raw {
 
     to_sql_checked!();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_schema::Field;
+
+    fn column(name: &str, ty: Type, required: bool) -> Column {
+        Column {
+            name: name.to_string(),
+            ty,
+            required,
+        }
+    }
+
+    fn record(fields: &[(&str, DataType)], open: bool) -> DataType {
+        DataType::Struct(fields.iter().map(|(n, t)| (n.to_string(), t.clone())).collect(), open)
+    }
+
+    fn written(shape: &Shape) -> Vec<(String, Arrow, bool)> {
+        let schema = shape.schema.written();
+        (schema.fields().iter())
+            .map(|f| (f.name().clone(), f.data_type().clone(), f.is_nullable()))
+            .collect()
+    }
+
+    /// Each field is written as its column's type where the column is narrower, and a column that is NOT NULL holds
+    /// no null.
+    #[test]
+    fn a_field_is_written_as_its_columns_narrower_type_and_not_null_is_required() {
+        let record = record(
+            &[
+                ("small", DataType::I64),
+                ("id", DataType::I64),
+                ("code", DataType::Str),
+                ("day", DataType::DateTime),
+                ("counts", DataType::Array(Box::new(DataType::I64))),
+                ("obj", DataType::Struct(vec![("a".into(), DataType::I64)], false)),
+            ],
+            false,
+        );
+        let columns = [
+            column("small", Type::INT2, false),
+            column("id", Type::INT8, true),
+            column("code", Type::UUID, false),
+            column("day", Type::DATE, false),
+            column("counts", Type::INT4_ARRAY, false),
+            column("obj", Type::JSONB, false),
+            column("unwritten", Type::TEXT, false),
+        ];
+        let shape = shape("public.t", &record, &OtherKeys::Drop, &columns).unwrap();
+        let list = |t: Arrow| Arrow::List(Arc::new(Field::new_list_field(t, true)));
+        let obj = Arrow::Struct(Fields::from(vec![Field::new("a", Arrow::Int64, true)]));
+        assert_eq!(
+            written(&shape),
+            [
+                ("small".to_string(), Arrow::Int16, true),
+                ("id".to_string(), Arrow::Int64, false),
+                ("code".to_string(), Arrow::FixedSizeBinary(16), true),
+                ("day".to_string(), Arrow::Date32, true),
+                ("counts".to_string(), list(Arrow::Int32), true),
+                ("obj".to_string(), obj, true),
+            ]
+        );
+        assert_eq!(
+            shape.copy,
+            r#"COPY public.t ("small", "id", "code", "day", "counts", "obj") FROM STDIN (FORMAT binary)"#
+        );
+    }
+
+    /// A table that lacks a column for a field, holds a field in a column that does not take its type, or has a
+    /// NOT NULL column with no default that no field writes, is no shape.
+    #[test]
+    fn a_table_that_cannot_hold_the_record_says_what_it_lacks() {
+        let record = record(&[("id", DataType::I64), ("name", DataType::Str)], false);
+        let fails = |columns: &[Column]| shape("t", &record, &OtherKeys::Drop, columns).err().unwrap();
+        let why = fails(&[column("id", Type::INT8, false)]);
+        assert!(why.contains("no columns for: name"), "{why}");
+        let why = fails(&[column("id", Type::INT8, false), column("name", Type::JSONB, false)]);
+        assert!(why.starts_with("name is jsonb in the table, and the record writes"), "{why}");
+        let why = fails(&[
+            column("id", Type::INT8, false),
+            column("name", Type::TEXT, false),
+            column("must", Type::TEXT, true),
+        ]);
+        assert!(why.contains("must is NOT NULL with no default"), "{why}");
+        // A domain takes what its base type takes.
+        let domain = Type::new("label".into(), 90_000, Kind::Domain(Type::VARCHAR), "public".into());
+        assert!(shape("t", &record, &OtherKeys::Drop, &[column("id", Type::INT8, false), column("name", domain, false)]).is_ok());
+    }
+
+    /// An open record's other keys are a column of their JSON text, which a JSON or a text column takes.
+    #[test]
+    fn the_other_keys_column_takes_json_or_text() {
+        let record = record(&[("id", DataType::I64)], true);
+        let other_keys = OtherKeys::default();
+        for ty in [Type::JSONB, Type::JSON, Type::TEXT] {
+            let columns = [column("id", Type::INT8, false), column(OtherKeys::COLUMN, ty.clone(), false)];
+            assert!(shape("t", &record, &other_keys, &columns).is_ok(), "{ty}");
+        }
+        let columns = [column("id", Type::INT8, false), column(OtherKeys::COLUMN, Type::INT8, false)];
+        assert!(shape("t", &record, &other_keys, &columns).is_err());
+    }
+
+    /// A struct is written as JSON, leaving out its null fields, with its other keys among its members unless they
+    /// are dropped, and a float JSON cannot hold as null.
+    #[test]
+    fn a_struct_is_its_json_with_its_other_keys() {
+        use arrow_array::{Float64Array, ListArray, StringArray, StructArray};
+        let t = DataType::Struct(
+            vec![("a".into(), DataType::F64), ("b".into(), DataType::Array(Box::new(DataType::Str)))],
+            true,
+        );
+        let b = ListArray::from_iter_primitive::<arrow_array::types::Int32Type, _, _>([Some([Some(1)]), None]);
+        let strings = Arc::new(StringArray::from(vec!["x"])) as ArrayRef;
+        let b = ListArray::new(
+            Arc::new(Field::new_list_field(Arrow::Utf8, true)),
+            b.offsets().clone(),
+            strings,
+            b.nulls().cloned(),
+        );
+        let column: ArrayRef = Arc::new(StructArray::from(vec![
+            (Arc::new(Field::new("a", Arrow::Float64, true)), Arc::new(Float64Array::from(vec![1.5, f64::NAN])) as ArrayRef),
+            (Arc::new(Field::new("b", b.data_type().clone(), true)), Arc::new(b) as ArrayRef),
+            (
+                Arc::new(Field::new(OTHER_KEYS, Arrow::Utf8, true)),
+                Arc::new(StringArray::from(vec![Some(r#"{"z":2}"#), Some("{}")])) as ArrayRef,
+            ),
+        ]));
+        let json = |at, other_keys| {
+            let mut out = Vec::new();
+            write_json(&column, at, &t, other_keys, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(json(0, true), r#"{"a":1.5,"b":["x"],"z":2}"#);
+        assert_eq!(json(0, false), r#"{"a":1.5,"b":["x"]}"#);
+        assert_eq!(json(1, true), r#"{"a":null}"#);
+    }
+}
