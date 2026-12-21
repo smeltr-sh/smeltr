@@ -1179,7 +1179,7 @@ export const STEP_LABELS: Record<StepType, string> = {
 
 /** What each step does, as the website's step reference says it. */
 export const STEP_SUMMARIES: Record<StepType, string> = {
-  parser: 'Reads a text field as JSON, CSV, Key/value or Regex/Grok into fields.',
+  parser: 'Reads a text field as JSON, CEF, CSV, Key/value or Regex/Grok into fields.',
   eval: 'Sets fields to the values of expressions.',
   code: 'Runs a program on each record.',
   drop: 'Removes each record where a condition is true.',
