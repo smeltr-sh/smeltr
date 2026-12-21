@@ -44,7 +44,7 @@ use crate::core::time::now_millis;
 use crate::format::bytes_text::BytesForm;
 use crate::format::record::RecordView;
 use crate::fuzz::{self, Coverage, Rng};
-use crate::io::delta::log::{FileAction, Name, file_key};
+use crate::io::delta::log::{DeletionVector, FileAction, Name, file_key};
 use crate::io::parquet::{Chunk, Columns};
 use crate::plan::config::OtherKeys;
 
@@ -240,6 +240,8 @@ const COVERED: &[&str] = &[
     "checkpoint checked",
     "log cleaned",
     "files compacted",
+    "other deletion vector",
+    "compacted after a deletion vector",
     "table maintenance off",
     "table not held",
 ];
@@ -1574,6 +1576,8 @@ struct Run {
     ours: BTreeMap<String, Expected>,
     /// Another writer's files in the table, and its last transaction.
     other_files: Vec<String>,
+    /// How many rows each of another writer's files holds, and its size, by its path.
+    other_records: BTreeMap<String, (i64, usize)>,
     other_txn: i64,
     /// A column another writer dropped, to add again.
     dropped: Option<schema::StructField>,
@@ -1627,6 +1631,7 @@ fn run(seed: u64) -> Result<(), String> {
         acked: BTreeSet::new(),
         ours: BTreeMap::new(),
         other_files: Vec::new(),
+        other_records: BTreeMap::new(),
         other_txn: 0,
         dropped: None,
         clustering: Vec::new(),
@@ -2345,7 +2350,39 @@ impl Run {
                 .iter()
                 .position(|f| f.name == d.name && f.data_type == d.data_type())
         });
+        let vectors = (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == "deletionVectors");
+        // A file whose rows took identity values is left out: adding it again would give them a second time.
+        let deletable: Vec<usize> = (0..self.other_files.len())
+            .filter(|&i| !self.other_identity.contains_key(&file_key(&self.other_files[i], None)))
+            .collect();
         match rng.below(12) {
+            // Drawn apart, so the seeds reach what they reached before the move existed.
+            _ if vectors && !deletable.is_empty() && self.apart.chance(3) => {
+                reach("other deletion vector");
+                // Deletes some of a file's rows by a deletion vector in a file of its own: a version, then the vector's
+                // size, its magic number and bitmap, and a checksum.
+                let path = self.other_files.remove(deletable[self.apart.below(deletable.len())]);
+                let (records, size) = self.other_records[&path];
+                let mut deleted: roaring::RoaringTreemap =
+                    (0..records as u64).filter(|_| self.apart.chance(2)).collect();
+                deleted.insert(self.apart.below(records as usize) as u64);
+                let mut vector = 1681511377u32.to_le_bytes().to_vec();
+                deleted.serialize_into(&mut vector).unwrap();
+                let mut bytes = vec![1];
+                bytes.extend((vector.len() as u32).to_be_bytes());
+                bytes.extend(&vector);
+                bytes.extend([0; 4]);
+                let name = format!("dv-{}.bin", crate::io::objects::object_id());
+                let key = Path::from(format!("tbl/{name}"));
+                let put = (self.table.store.inner).put_opts(&key, PutPayload::from(bytes), PutMode::Create.into());
+                self.table.runtime.block_on(put).map_err(|e| e.to_string())?;
+                let add = json!({"path": path, "partitionValues": {}, "size": size, "modificationTime": 0,
+                                 "dataChange": true, "stats": json!({"numRecords": records}).to_string(),
+                                 "deletionVector": {"storageType": "p", "pathOrInlineDv": format!("s3://b/tbl/{name}"),
+                                                    "offset": 1, "sizeInBytes": vector.len(), "cardinality": deleted.len()}});
+                lines.push(json!({"remove": {"path": path, "deletionTimestamp": now_millis(), "dataChange": true}}));
+                lines.push(json!({"add": add}));
+            }
             _ if defaulted.is_some() && rng.chance(8) => {
                 reach("other default change");
                 let field = &mut schema.fields[defaulted.expect("checked above")];
@@ -2424,6 +2461,7 @@ impl Run {
                     self.other_identity.insert(file_key(&path, None), given);
                 }
                 lines.push(json!({"add": add}));
+                self.other_records.insert(path.clone(), (records, size));
                 self.other_files.push(path);
             }
             5 if !self.other_files.is_empty() => {
@@ -2613,11 +2651,11 @@ impl Run {
                 let Some(actions) = batch.column_by_name(column) else {
                     continue;
                 };
-                let actions = actions.as_struct();
-                let paths = actions.column_by_name("path").ok_or("a file action has no path")?;
-                let paths = paths.as_string::<i32>();
                 for row in (0..batch.num_rows()).filter(|&row| actions.is_valid(row)) {
-                    replay.files.insert(file_key(paths.value(row), None), add);
+                    let action = checkpoint::to_json(actions, row)?;
+                    let path = action["path"].as_str().ok_or("a file action has no path")?;
+                    let dv: Option<DeletionVector> = serde_json::from_value(action["deletionVector"].clone()).ok();
+                    replay.files.insert(file_key(path, dv.as_ref()), add);
                 }
             }
         }
@@ -3013,10 +3051,52 @@ impl Run {
                 }
             }
         }
+        self.check_compacted_rows()?;
         for key in &self.acked {
             let live = replayed.files.get(key) == Some(&true) || compacted.contains(key);
             if added.get(key) != Some(&1) || !live {
                 return Err(format!("{key} was acknowledged and is not in the table once"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Run {
+    /// Each file compaction writes holds the rows of the files it replaces, less those their deletion vectors delete.
+    fn check_compacted_rows(&self) -> Result<(), String> {
+        let records = |file: &Value| -> Option<i64> {
+            serde_json::from_str::<Value>(file["stats"].as_str()?).ok()?["numRecords"].as_i64()
+        };
+        let mut held: BTreeMap<String, i64> = BTreeMap::new();
+        for (version, bytes) in &self.history {
+            let lines: Vec<Value> = (std::str::from_utf8(bytes).unwrap().lines())
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            let compaction = lines.iter().find(|l| l["add"]["dataChange"] == json!(false));
+            if let Some(written) = compaction {
+                let mut kept = 0;
+                for remove in lines.iter().filter_map(|l| l.get("remove")) {
+                    let path = remove["path"].as_str().unwrap_or_default();
+                    let rows = held
+                        .get(path)
+                        .ok_or(format!("commit {version} compacts {path}, which held no rows"))?;
+                    let deleted = remove["deletionVector"]["cardinality"].as_i64().unwrap_or(0);
+                    if deleted > 0 {
+                        reach("compacted after a deletion vector");
+                    }
+                    kept += rows - deleted;
+                }
+                if records(&written["add"]) != Some(kept) {
+                    return Err(format!("commit {version} compacts {kept} rows into {}", written["add"]));
+                }
+            }
+            for add in lines.iter().filter_map(|l| l.get("add")) {
+                let path = add["path"].as_str().unwrap_or_default();
+                let ours = self.ours.get(path).map(|e| e.records as i64);
+                if let Some(rows) = ours.or(records(add)) {
+                    held.insert(path.to_string(), rows);
+                }
             }
         }
         Ok(())
