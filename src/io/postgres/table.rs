@@ -42,7 +42,7 @@ use crate::plan::config::OtherKeys;
 use crate::sync::{Mutex, RwLock};
 
 /// The table's columns: each by its name, with its PostgreSQL type. A column that is `NOT NULL` and has no
-/// default, identity or generated value must be written by every row. A generated column cannot be written at all.
+/// default, identity or generated value must be written by every row. No row may write a generated column.
 const COLUMNS: &str = "SELECT a.attname::text, a.attnotnull AND NOT (a.atthasdef OR a.attidentity <> '' OR a.attgenerated <> ''), \
      a.attgenerated <> '' \
      FROM pg_catalog.pg_attribute a WHERE a.attrelid = $1::text::regclass AND a.attnum > 0 AND NOT a.attisdropped \
@@ -794,8 +794,8 @@ mod tests {
         assert_eq!((name.as_str(), *i), ("b", shape.schema.arrow().index_of("b").unwrap()));
     }
 
-    /// A table that lacks a column for a field, holds a field in a column that does not take its type or that is
-    /// generated, or has a NOT NULL column with no default that no field writes, is no shape.
+    /// A table that lacks a column for a field, holds a field in a column that does not take its type, or in a
+    /// generated column, or has a NOT NULL column with no default that no field writes, is no shape.
     #[test]
     fn a_table_that_cannot_hold_the_record_says_what_it_lacks() {
         let record = record(&[("id", DataType::I64), ("name", DataType::Str)], false);

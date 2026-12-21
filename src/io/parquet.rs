@@ -411,8 +411,8 @@ impl Schema {
         &self.arrow
     }
 
-    /// The place in a batch cut to this schema of each column of `named`: the index of its column, or None for a key
-    /// among the other keys (`OtherKeys::Each`).
+    /// Returns, for each column of `named`, its place in a batch cut to this schema: the index of its column, or None
+    /// for a key among the other keys (`OtherKeys::Each`).
     pub(crate) fn sources(&self) -> &[Option<usize>] {
         match &self.own.kind {
             Kind::Struct(s) => &s.sources,
