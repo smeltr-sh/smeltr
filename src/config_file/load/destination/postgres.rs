@@ -27,6 +27,15 @@ pub struct PostgresDestinationDto {
     unknown: NoUnknownKeys,
 }
 
+impl PostgresDestinationDto {
+    /// A destination read with PostgreSQL's port left out where it names the default, as a source's is.
+    pub(crate) fn postgres<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut d = PostgresDestinationDto::deserialize(deserializer)?;
+        d.connection = d.connection.read_as(SqlKind::Postgres);
+        Ok(d)
+    }
+}
+
 impl DestinationSpec for PostgresDestinationDto {
     /// Everything a PostgreSQL destination is checked for: where it connects, its table, its senders and its other
     /// keys.

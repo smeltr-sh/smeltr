@@ -587,6 +587,7 @@ pub enum DestinationKindDto {
     /// `_delta_log`.
     Delta(DeltaDestinationDto),
     /// Rows written into a PostgreSQL table that already exists, one transaction for each delivery unit.
+    #[serde(deserialize_with = "PostgresDestinationDto::postgres")]
     Postgres(PostgresDestinationDto),
 }
 
