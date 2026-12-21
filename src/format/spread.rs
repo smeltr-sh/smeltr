@@ -879,7 +879,7 @@ pub(crate) trait Scanner {
     /// parse's exception.
     const CONVERTS: bool = false;
     /// Whether the scanner's values are text, each a guess at what it holds, as a key-value pair's is.
-    const TEXT: bool = false;
+    const SNIFFS: bool = false;
 
     /// Whether a key splits at its dots into a path.
     fn split_dots(&self) -> bool {
@@ -915,7 +915,7 @@ pub(crate) fn parse_batch<S: Scanner>(
     let collapsed = {
         let mut spread = Spread::new(rows, outputs, objects, scanner.split_dots(), batch, ctx);
         spread.converts = S::CONVERTS;
-        spread.sniffs = S::TEXT;
+        spread.sniffs = S::SNIFFS;
         spread.read = taken.iter().filter(|&&l| l).count();
         let input = batch.peek(input_slot);
         let mut scratch = S::Scratch::default();
