@@ -1879,7 +1879,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         "location {}",
         &location[..location.find(':').unwrap_or_default()]
     ));
-    // By the seed: whether the leader gives this worker the table's hold, so it maintains a table it may maintain.
+    // By the seed: whether the leader gives this worker the table, so this worker maintains it.
     let held = seed % 8 != 5;
     let key = TableKey {
         destination: "d".into(),

@@ -340,9 +340,8 @@ struct DeltaCommitter {
     /// Why the files this destination writes do not fit the table as last read: every commit is refused as `Unfit`
     /// until the table is reopened.
     unfit: Option<String>,
-    /// The table as this worker may maintain it (`TableChanges::maintain_table`): while it holds the table, a
-    /// checkpoint is followed by a log cleanup and, once a day, orphan-file removal. None when nothing here maintains
-    /// it.
+    /// The table as this worker may maintain it (`TableChanges::maintain_table`), listed for this worker's maintenance.
+    /// None when this worker does not maintain the table.
     maintained: Option<Listed>,
     /// How the table's small files are rewritten, once the destination says how it writes files.
     rewrites: Option<Rewrites>,
@@ -426,7 +425,7 @@ impl Committer for DeltaCommitter {
                 }
                 self.lost.clear();
                 // After the commit is made, so the time a checkpoint takes counts against no retry of the commit. A
-                // checkpoint is upkeep: the log reads without it, so a checkpoint that fails fails no commit. It stays
+                // checkpoint is maintenance: the log reads without it, so a checkpoint that fails fails no commit. It stays
                 // due, so each commit after tries again until one lands.
                 if checkpoint::due(&self.snapshot)
                     && let Err(why) = self.checkpoint()
@@ -603,8 +602,8 @@ impl DeltaCommitter {
         self.list()
     }
 
-    /// Lists the table for this worker to maintain, where the destination maintains it, with a copy of this committer
-    /// to maintain it: another writer of the table, reading it from the log itself.
+    /// Lists the table for this worker to maintain, when the destination maintains it. The copy of this committer that
+    /// maintains it is another writer of the table, and reads the table from the log itself.
     fn list(&mut self) -> Result<(), String> {
         if !self.changes.maintain_table {
             return Ok(());
@@ -778,21 +777,21 @@ impl Maintain for DeltaCommitter {
     fn maintain(&mut self, chore: Chore, until: Instant) {
         let (subject, objects) = (self.log.subject().to_string(), self.log.objects().clone());
         if let Err(why) = objects.waiting(|| self.advance().and_then(|()| self.snapshot.rebase(&self.log))) {
-            tracing::warn!(name: "table_not_maintained", target: "destinations", destination = subject, error = %why, "the table could not be read for its upkeep: the next hour's upkeep tries again");
+            tracing::warn!(name: "table_not_maintained", target: "destinations", destination = subject, error = %why, "the table could not be read for its maintenance: the worker tries again in an hour");
             return;
         }
         if let Some(newest) = &self.snapshot.checkpoint
             && let Err(why) = checkpoint::clean(&self.log, &self.snapshot.metadata, newest, now_millis())
         {
-            tracing::warn!(name: "log_not_cleaned", target: "destinations", destination = subject, error = %why, "a Delta table's expired log entries could not be deleted, so the log keeps them until a cleanup lands");
+            tracing::warn!(name: "log_not_cleaned", target: "destinations", destination = subject, error = %why, "the table's expired log entries could not be deleted: the worker tries again in an hour");
         }
         if chore == Chore::Daily
             && let Err(why) = objects.waiting(|| checkpoint::sweep(&self.log, &self.root, &self.snapshot))
         {
-            tracing::warn!(name: "orphan_files_left", target: "destinations", destination = subject, error = %why, "the table's orphan files could not all be removed: the next day's upkeep tries again");
+            tracing::warn!(name: "orphan_files_left", target: "destinations", destination = subject, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
         }
         if let Err(why) = objects.waiting(|| self.compact(chore, until)) {
-            tracing::warn!(name: "files_not_compacted", target: "destinations", destination = subject, error = %why, "the table's small files could not all be rewritten: the next hour's upkeep tries again");
+            tracing::warn!(name: "files_not_compacted", target: "destinations", destination = subject, error = %why, "the table's small files could not all be rewritten: the worker tries again in an hour");
         }
     }
 }
@@ -3185,6 +3184,11 @@ mod tests {
 
     /// A data file of `values` in column `a` under the table's root, as `committer` commits it.
     fn written(table: &Table, committer: &DeltaCommitter, values: &[&str]) -> DataFile {
+        written_in(table, committer, None, values)
+    }
+
+    /// A data file of `values` in column `a`, in partition `p` when it is given, as `committer` commits it.
+    fn written_in(table: &Table, committer: &DeltaCommitter, p: Option<&str>, values: &[&str]) -> DataFile {
         let batch = RecordBatch::try_new(
             Arc::new(ArrowSchema::new(vec![Field::new("a", Arrow::Utf8, true)])),
             vec![Arc::new(StringArray::from(values.to_vec()))],
@@ -3198,7 +3202,10 @@ mod tests {
             size_bytes: bytes.len() as u64,
             record_count: values.len() as u64,
             metadata: Some(Arc::new(metadata)),
-            ..file(committer, &[], &[], None)
+            ..match p {
+                Some(p) => file(committer, &[&format!("p={p}")], &[("p", p)], None),
+                None => file(committer, &[], &[], None),
+            }
         };
         let path = Path::from(file.path.as_str());
         table
@@ -3349,6 +3356,47 @@ mod tests {
         }
         rows.sort();
         assert_eq!(rows, [("x".into(), 10, 1), ("y".into(), 11, 1), ("z".into(), 12, 2)]);
+    }
+
+    #[test]
+    fn a_group_that_cannot_be_rewritten_leaves_the_other_partitions_to_be() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str), ("p", DataType::Str)]);
+        let mut committer = table.open(&record, &["p"]).unwrap();
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 1 << 20,
+        });
+        let files = [("a", "x"), ("a", "y"), ("b", "z"), ("b", "w")]
+            .map(|(p, v)| written_in(&table, &committer, Some(p), &[v]));
+        for file in &files {
+            committer.commit(std::slice::from_ref(file)).unwrap();
+        }
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        // Gone from the store, as when another tool deleted it.
+        let gone = Path::from(files[0].path.as_str());
+        table.runtime.block_on(table.store.inner.delete(&gone)).unwrap();
+        let version = committer.snapshot.version;
+
+        let failed = committer.compact(Chore::Daily, an_hour()).unwrap_err();
+
+        assert!(failed.contains(gone.as_ref()), "{failed}");
+        let actions = table
+            .commit(version + 1)
+            .expect("partition b's files are rewritten all the same");
+        let mut removed: Vec<&str> = (actions.iter().filter_map(|a| a.get("remove")))
+            .map(|r| r["path"].as_str().unwrap())
+            .collect();
+        removed.sort();
+        let mut expected: Vec<&str> = files[2..]
+            .iter()
+            .map(|f| f.path.strip_prefix("tbl/").unwrap())
+            .collect();
+        expected.sort();
+        assert_eq!(removed, expected);
+        assert_eq!(table.commit(version + 2), None, "partition a's files stay");
     }
 
     #[test]

@@ -76,8 +76,11 @@ pub(crate) struct Objects {
     pub(crate) room: Option<Arc<crate::sync::Mutex<Room>>>,
 }
 
-/// A maintenance run's claim (`memory_bank`, rule 5). A grant refused room notes how much more it asked for; the run
-/// gives back what it holds, waits with the claim for all it has asked for, and starts again from the claim's room.
+/// A maintenance run's claim (`memory_bank`, rule 5). When a grant is refused room:
+/// 1. The grant notes how much more it asked for.
+/// 2. The run gives back what it holds.
+/// 3. The run waits with the claim for all it has asked for.
+/// 4. The run starts again, taking from the claim's room first.
 #[derive(Default)]
 pub(crate) struct Room {
     claim: Option<Claim>,
@@ -94,7 +97,7 @@ impl std::fmt::Debug for Room {
 }
 
 impl Objects {
-    /// These objects for a maintenance run, which waits in line for its memory.
+    /// Returns these objects for a maintenance run. The run waits in line for its memory.
     pub(crate) fn maintaining(&self) -> Objects {
         Objects {
             room: Some(Arc::default()),

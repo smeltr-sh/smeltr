@@ -520,7 +520,7 @@ pub(crate) const STEPS: &[&str] = &[
     "ALTER TABLE secret_versions ADD COLUMN format TEXT;",
     // 23 -- holds of every kind: a single-worker source to read, or a table to maintain (`holds`). A source and a
     // destination may share an id, so the key names the kind. The ledgers and their sizes stay in `ledgers.db`; the
-    // triggers that counted `source_ledger` go with that table. Breaking: an older build reads `source_holds`.
+    // triggers that counted `source_ledger` go with that table. Breaking: an older build cannot read the holds this step writes.
     "CREATE TABLE holds (
          grp    TEXT NOT NULL,
          kind   TEXT NOT NULL CHECK (kind IN ('source', 'table')),

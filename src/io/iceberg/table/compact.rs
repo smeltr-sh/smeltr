@@ -2,10 +2,10 @@
 //! default spec partitions, and the delete files that apply to them, as the spec's scan planning says. It rewrites each
 //! group of a partition's small files (`compact::rewrites`) into one file without their deleted rows, and commits it
 //! in a `replace` snapshot that deletes the group's files and their deletion vectors. The new file takes the data
-//! sequence number of the snapshot it read, so a delete committed after it still applies to its rows. Where the table
+//! sequence number of the snapshot it read, so a delete committed after it still applies to its rows. When the table
 //! tracks row lineage, each row keeps its row id and last updated sequence number in the file's own columns for them.
-//! A group another writer changed meanwhile is left as it is; the file written for it is an orphan file, which the
-//! sweep removes.
+//! A group another writer changed meanwhile is left as it is; the file written for it is an orphan file, which
+//! orphan-file removal deletes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -78,7 +78,7 @@ type Deleted = HashSet<Vec<Option<Vec<u8>>>>;
 
 impl IcebergCommitter {
     /// Rewrites the table's small files as `chore` says, each group in a snapshot of its own, starting none after
-    /// `until`. Gives how many groups were rewritten.
+    /// `until`. Gives how many groups were rewritten, or the first group's failure once every other group was tried.
     pub(super) fn compact(&mut self, chore: Chore, until: Instant) -> Result<usize, String> {
         let Some(read) = self.metadata.current_snapshot().cloned() else {
             return Ok(0);
@@ -94,7 +94,7 @@ impl IcebergCommitter {
         let small = (data.into_iter())
             .filter(|l| l.spec_id == self.spec.spec_id)
             .map(|l| (format!("{:?}", l.entry.partition), l.entry.file_size_in_bytes as u64, l));
-        let mut rewritten = 0;
+        let (mut rewritten, mut failed) = (0, None);
         for group in compact::rewrites(small, target, chore) {
             if Instant::now() >= until {
                 break;
@@ -102,11 +102,13 @@ impl IcebergCommitter {
             let applying: Vec<Vec<&Listed>> = (group.iter())
                 .map(|file| deletes.iter().filter(|d| file.deleted_by(d, &unpartitioned)).collect())
                 .collect();
-            if self.rewrite(&read, &group, &applying)? {
-                rewritten += 1;
+            match self.rewrite(&read, &group, &applying) {
+                Ok(committed) => rewritten += usize::from(committed),
+                // A group that cannot be rewritten leaves the others to be.
+                Err(why) => failed = failed.or(Some(why)),
             }
         }
-        Ok(rewritten)
+        failed.map_or(Ok(rewritten), Err)
     }
 
     /// The live files of `snapshot`, data and deletes, their sequence numbers explicit.
@@ -130,7 +132,7 @@ impl IcebergCommitter {
     }
 
     /// Rewrites `group`, read in `read`, without the rows `deletes` delete of each, into one file, and commits it in
-    /// their place. Gives whether the commit landed: false when another writer changed one of the files first.
+    /// their place. Gives whether the commit succeeded: false when another writer changed one of the files first.
     fn rewrite(&mut self, read: &Snapshot, group: &[Listed], deletes: &[Vec<&Listed>]) -> Result<bool, String> {
         let lineage = self.metadata.next_row_id().is_some();
         let (written, _) = with_field_ids(&ArrowSchema::empty(), &self.schema)?;
@@ -324,7 +326,7 @@ impl IcebergCommitter {
         }
     }
 
-    /// The positions `deletes` delete of `file`: those of its deletion vector where it has one, else those of its
+    /// The positions `deletes` delete of `file`: those of its deletion vector when it has one, else those of its
     /// position delete files.
     fn positions_deleted(&self, file: &DataFileEntry, deletes: &[&Listed]) -> Result<RoaringTreemap, String> {
         let positional = deletes
@@ -759,5 +761,28 @@ mod tests {
         let live = live_files(&committer);
         assert_eq!(data_of(&live, "a").len(), 2, "both files stay");
         assert_eq!(live.len(), 3, "and the other writer's deletion vector");
+    }
+
+    #[test]
+    fn a_group_that_cannot_be_rewritten_leaves_the_other_partitions_to_be() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let store = Arc::new(InMemory::new());
+        let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
+        let first = commit_rows(&mut committer, &store, "a", &[1]);
+        commit_rows(&mut committer, &store, "a", &[2]);
+        commit_rows(&mut committer, &store, "b", &[3]);
+        commit_rows(&mut committer, &store, "b", &[4]);
+        // Gone from the store, as when another tool deleted it.
+        let gone = committer.location.key_of(&first).unwrap();
+        objects::runtime().unwrap().block_on(store.delete(&gone)).unwrap();
+
+        let failed = committer.compact(Chore::Daily, an_hour()).unwrap_err();
+
+        assert!(failed.contains(gone.as_ref()), "{failed}");
+        let live = live_files(&committer);
+        assert_eq!(data_of(&live, "a").len(), 2, "host a's files stay");
+        assert_eq!(data_of(&live, "b").len(), 1, "host b's are rewritten all the same");
     }
 }

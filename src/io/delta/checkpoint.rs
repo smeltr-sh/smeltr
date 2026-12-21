@@ -171,12 +171,13 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String
     Ok(checkpoint)
 }
 
-/// Deletes the files under the table at `root` that no add or remove of `snapshot` names, in its checkpoint or in a
-/// commit since, and that were last written longer ago than the table's `delta.deletedFileRetentionDuration`, 7 days
-/// when it sets none, as Delta's default is (https://docs.databricks.com/aws/en/sql/language-manual/delta-vacuum).
-/// Returns how many it deleted. A file stays when any part of its path under the root starts with `_` or `.`: Delta
-/// keeps its log and its change data under such names
-/// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#change-data-files).
+/// Deletes the orphan files under the table at `root`, and returns how many it deleted. A file is deleted when:
+/// - no add or remove of `snapshot` names it, in its checkpoint or in a commit since;
+/// - it was last written longer ago than the table's `delta.deletedFileRetentionDuration`. That is 7 days when the
+///   table sets none, as Delta's default is (https://docs.databricks.com/aws/en/sql/language-manual/delta-vacuum).
+///
+/// A file stays when any part of its path under the root starts with `_` or `.`: Delta keeps its log and its change
+/// data under such names (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#change-data-files).
 pub(crate) fn sweep(log: &Log, root: &Location, snapshot: &Snapshot) -> Result<usize, String> {
     let retention = retention_ms(&snapshot.metadata, "delta.deletedFileRetentionDuration")?.unwrap_or(7 * DAY_MS);
     let (mut reachable, mut held) = (HashSet::new(), log.grant());
@@ -264,9 +265,8 @@ fn dv_file(root: &Location, dv: &DeletionVector) -> Result<Option<Path>, String>
     }
 }
 
-/// The positions of the rows `dv` deletes from its file, read from the log or from the file that holds it: a
-/// serialized vector is a magic number and a 64-bit Roaring bitmap in its portable format, and one in a file is
-/// preceded by its size (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deletion-vector-format).
+/// Returns the positions of the rows `dv` deletes from its file, read from the log or from the file that holds it
+/// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deletion-vector-format).
 pub(crate) fn deleted_rows(log: &Log, root: &Location, dv: &DeletionVector) -> Result<RoaringTreemap, String> {
     let unread = |why: &str| format!("the deletion vector {:?} {why}", dv.path_or_inline_dv);
     let size = u32::try_from(dv.size_in_bytes).map_err(|_| unread("has a size no vector has"))?;
@@ -390,8 +390,8 @@ impl Out {
     }
 }
 
-/// `array` as a column of type `to`: a struct's fields by name, one it lacks null and one `to` lacks left out, any
-/// other type converted through its JSON.
+/// Returns `array` as a column of type `to`. Fields are matched by name. A struct field `array` lacks is filled with
+/// null, and one `to` lacks is dropped. Any other type is converted through its JSON. Err when that conversion fails.
 fn conform(array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
     compact::conform(array, to, By::Name, &|array: &ArrayRef, to: &Arrow| {
         let values = (0..array.len())
@@ -1905,7 +1905,7 @@ pub(crate) mod tests {
                 let snapshot = load(log);
                 let checkpoint = write(log, &snapshot).unwrap();
                 if clean_log {
-                    // Cleaned as of the time it was written, so it is not yet past the retention itself.
+                    // Cleaned as of the time the checkpoint was written, which is not yet past the retention.
                     clean(log, &snapshot.metadata, &checkpoint, checkpoint.files[0].modified).unwrap();
                 }
                 checkpoints.push(checkpoint);

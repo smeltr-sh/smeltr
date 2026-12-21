@@ -1,9 +1,9 @@
 //! Compaction of a Delta table. The table's holder takes the live files from its newest checkpoint, rewrites each
 //! group of a partition's small files (`compact::rewrites`) into one file without the rows their deletion vectors
 //! delete, and commits it in place of the group, as data the table already had (`dataChange` false). A row keeps its
-//! row id and commit version where the table tracks rows: the new file holds them in the table's materialized columns.
+//! row id and commit version when the table tracks rows: the new file holds them in the table's materialized columns.
 //! Before each commit the log is read since the checkpoint, and a group another writer removed or gave a deletion
-//! vector meanwhile is left as it is; the file written for it is an orphan file, which the sweep removes.
+//! vector meanwhile is left as it is; the file written for it is an orphan file, which orphan-file removal deletes.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -24,11 +24,11 @@ use crate::io::files::{DataFile, MAX_CONFLICT_RETRIES, Partition};
 use crate::io::parquet::{FileWriter, WriteOptions};
 use crate::io::table::{self, Chore};
 
-/// What the destination writes the table's files with, which its rewrites take too.
+/// The options the destination writes the table's files with, which its rewrites use too.
 #[derive(Clone)]
 pub(super) struct Rewrites {
     pub(super) options: WriteOptions,
-    /// The files' size where the table sets no `delta.targetFileSize`.
+    /// The files' size when the table sets no `delta.targetFileSize`.
     pub(super) file_bytes: usize,
 }
 
@@ -51,7 +51,7 @@ struct Live {
 impl DeltaCommitter {
     /// Rewrites the table's small files as `chore` says, from the live files of its newest checkpoint that no commit
     /// since has changed, each group in a commit of its own, starting none after `until`. Gives how many groups were
-    /// rewritten.
+    /// rewritten, or the first group's failure once every other group was tried.
     pub(super) fn compact(&mut self, chore: Chore, until: Instant) -> Result<usize, String> {
         let Some(Rewrites { options, file_bytes }) = &self.rewrites else {
             return Ok(0);
@@ -90,20 +90,22 @@ impl DeltaCommitter {
             })?;
         }
         let groups = compact::rewrites(small, target, chore);
-        let mut rewritten = 0;
+        let (mut rewritten, mut failed) = (0, None);
         for group in groups {
             if Instant::now() >= until {
                 break;
             }
-            if self.rewrite(&group, &options)? {
-                rewritten += 1;
+            match self.rewrite(&group, &options) {
+                Ok(committed) => rewritten += usize::from(committed),
+                // A group that cannot be rewritten leaves the others to be.
+                Err(why) => failed = failed.or(Some(why)),
             }
         }
-        Ok(rewritten)
+        failed.map_or(Ok(rewritten), Err)
     }
 
     /// Rewrites `group`, each file with its add action, into one file, and commits it in their place. Gives whether
-    /// the commit landed: false when another writer changed one of the files first.
+    /// the commit succeeded: false when another writer changed one of the files first.
     fn rewrite(&mut self, group: &[(Live, Value)], options: &WriteOptions) -> Result<bool, String> {
         let objects = self.log.objects().clone();
         let (row_id, row_version) = self.materialized();
@@ -214,7 +216,7 @@ impl DeltaCommitter {
     }
 
     /// Commits `file` in place of the files of `group`, at the version after the table's. Gives whether the commit
-    /// landed: false when another writer's commit took that version.
+    /// succeeded: false when another writer's commit took that version.
     fn commit_rewrite(&mut self, group: &[(Live, Value)], file: &DataFile) -> Result<bool, String> {
         let now = now_millis();
         let version = self.snapshot.version + 1;
@@ -262,7 +264,7 @@ impl DeltaCommitter {
         Ok(true)
     }
 
-    /// The table's materialized row id and row commit version columns, by physical name, where it tracks rows.
+    /// Returns the table's materialized row id and row commit version columns, by physical name, when it tracks rows.
     fn materialized(&self) -> (Option<String>, Option<String>) {
         let tracked = high_water_mark(&self.snapshot).is_ok_and(|h| h.is_some());
         let named = |key: &str| {

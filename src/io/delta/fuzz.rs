@@ -1558,7 +1558,7 @@ struct Run {
     default: Option<Defaulting>,
     /// Whether another writer changed that default since the writer last opened.
     default_changed: bool,
-    /// Whether the leader gives this worker the table's hold, so it maintains a table it may maintain.
+    /// Whether the leader gives this worker the table, so this worker maintains it.
     held: bool,
 }
 
@@ -1606,7 +1606,7 @@ fn run(seed: u64) -> Result<(), String> {
         other_identity: BTreeMap::new(),
         default: None,
         default_changed: false,
-        // Drawn apart too, on a draw of its own.
+        // Drawn from a seed of its own, so it varies independently of the other options.
         held: !Rng::seeded(seed.rotate_left(29)).chance(5),
     };
     let must_refuse = run.existing()?;
@@ -1637,7 +1637,7 @@ fn run(seed: u64) -> Result<(), String> {
 }
 
 impl Run {
-    /// The worker's maintenance does a chore on the table, as it does each hour and each day on the table's holder.
+    /// Runs one maintenance chore on the table, as the worker holding it does every hour and every day.
     fn maintain(&mut self) -> Result<(), String> {
         let before = self.latest();
         let chore = if self.rng.chance(2) {
@@ -2238,7 +2238,7 @@ impl Run {
                     identity.push((c.field().name().clone(), values));
                 }
             }
-            // The file is put, for compaction to read; its footer is given to the commit or not.
+            // The file is put, for compaction to read; its footer is given to the commit or not, by the draw.
             let (bytes, footer) = parquet_file(&mut self.rng, &committer.written, record_count as usize);
             let size_bytes = bytes.len() as u64;
             let object = Path::parse(&path).map_err(|e| e.to_string())?;
@@ -2349,7 +2349,7 @@ impl Run {
                 let path = format!("other-{}.parquet", self.other_txn);
                 lines.push(json!({"txn": {"appId": OTHER, "version": self.other_txn}}));
                 let records = 1 + rng.below(5) as i64;
-                // A file of its own rows, of a column the table lacks, for compaction to read.
+                // A file whose only column is one the table lacks, for compaction to read.
                 let other = Arc::new(ArrowSchema::new(vec![Field::new("zz_other", Arrow::Int64, true)]));
                 let batch = RecordBatch::try_new(other.clone(), vec![new_null_array(&Arrow::Int64, records as usize)])
                     .expect("a column of the schema's type");

@@ -64,7 +64,7 @@ impl Log {
         }
     }
 
-    /// This log for a maintenance run, which waits in line for its memory (`Objects::maintaining`).
+    /// Returns this log for a maintenance run. The run waits in line for its memory (`Objects::maintaining`).
     pub(crate) fn maintaining(&self) -> Log {
         Log {
             objects: self.objects.maintaining(),

@@ -834,9 +834,9 @@ struct IcebergCommitter {
     /// Lost commits, by their snapshot ids.
     lost: Lost<i64>,
     /// The table as this worker may maintain it (`TableChanges::maintain_table`), listed for this worker's maintenance.
-    /// None when nothing here maintains it.
+    /// None when this worker does not maintain the table.
     maintained: Option<Listed>,
-    /// The destination's config, which says how compaction writes the table's files where the table does not.
+    /// The destination's config, which says how compaction writes the table's files when the table does not.
     config: IcebergDestinationConfig,
 }
 
@@ -932,27 +932,27 @@ impl Maintain for IcebergCommitter {
     fn maintain(&mut self, chore: Chore, until: Instant) {
         let objects = self.objects.clone();
         if let Err(why) = objects.waiting(|| self.reload()) {
-            tracing::warn!(name: "table_not_maintained", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table could not be read for its upkeep: the next hour's upkeep tries again");
+            tracing::warn!(name: "table_not_maintained", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table could not be read for its maintenance: the worker tries again in an hour");
             return;
         }
         if let Err(why) = objects.waiting(|| self.expire()) {
-            tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's snapshots could not all be expired: the next hour's upkeep tries again");
+            tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's snapshots could not all be expired: the worker tries again in an hour");
         }
         if chore == Chore::Daily
             && gc_enabled(&self.metadata)
             && let Err(why) = objects.waiting(|| self.sweep(SystemTime::now() - ORPHAN_AGE))
         {
-            tracing::warn!(name: "orphan_files_left", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's orphan files could not all be removed: the next day's upkeep tries again");
+            tracing::warn!(name: "orphan_files_left", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
         }
         if let Err(why) = objects.waiting(|| self.compact(chore, until)) {
-            tracing::warn!(name: "files_not_compacted", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's small files could not all be rewritten: the next hour's upkeep tries again");
+            tracing::warn!(name: "files_not_compacted", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's small files could not all be rewritten: the worker tries again in an hour");
         }
     }
 }
 
 impl IcebergCommitter {
     /// Removes the snapshots and refs the table's retention policy lets go; the files only they used are left to
-    /// orphan-file removal. This is upkeep: when another writer commits first, it is left to the next hour's.
+    /// orphan-file removal. This is maintenance: when another writer commits first, it is left to the next hour's chore.
     fn expire(&mut self) -> Result<(), String> {
         let Some(expiry) = Expiry::of(&self.metadata, now_millis()) else {
             return Ok(());
@@ -1321,7 +1321,7 @@ impl IcebergCommitter {
     }
 
     /// The parent's manifests as the new snapshot lists them: small ones merged once there are enough of them, each
-    /// group into one, and the rest as they are. A group that cannot be merged now stays as it was: merging is upkeep,
+    /// group into one, and the rest as they are. A group that cannot be merged now stays as it was: merging is maintenance,
     /// and no reason to hold rows back.
     fn carried(&self, parent: &Snapshot, snapshot_id: i64) -> Result<Vec<ManifestFile>, String> {
         let mut held = self.objects.memory.grant();
@@ -1466,8 +1466,8 @@ fn summary(files: &[DataFile], entries: &[DataFileEntry], parent: Option<&Snapsh
     summary
 }
 
-/// Adds to `summary` the table's totals after a snapshot on `parent`, each changed as `totals` says, where the
-/// parent's summary has it; a first snapshot's totals start from none.
+/// Adds to `summary` the table's totals after a snapshot on `parent`, each changed as `totals` says, when the
+/// parent's summary has it. A first snapshot's totals start from none.
 fn add_totals(summary: &mut BTreeMap<String, String>, parent: Option<&Snapshot>, totals: &[(&str, i64)]) {
     for &(key, change) in totals {
         let before = match parent {

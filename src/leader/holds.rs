@@ -7,13 +7,19 @@
 //! fewest. Who holds what is kept in `leader.db` (`holds`), so a restart keeps every hold where it was. Who is live
 //! and what each lists is only in memory, rebuilt by the next round of beats.
 //!
-//! A holder is live while it has beaten, and listed the source or table, within the hold time, so a redeploy that
-//! briefly runs nothing keeps its holds. Past that the hold is free, and the next worker to beat that lists it takes it,
-//! a source from the last progress stored. A holder that was only slow reads on until its next answer leaves the
-//! source out, which is duplicates, never lost rows. A table the slow holder and its successor both maintain meanwhile
-//! is maintained twice: an Iceberg expiry commits only on the table as it read it, a Delta log cleanup deletes only
-//! entries older than the table's log retention, and each sweep deletes only files the table no longer uses. A beat that says the worker is stopping has its progress kept, then frees
-//! every hold it had.
+//! A holder is live while it has beaten, and listed the source or table, within the hold time. So a redeploy that runs
+//! nothing for less than the hold time keeps its holds. Past that:
+//! - The hold is free, and the next worker to beat that lists it takes it. A source resumes from the last progress
+//!   stored.
+//! - A holder that was only slow reads on until its next answer leaves the source out. That is duplicates, never lost
+//!   rows.
+//! - A table that the slow holder and the next both maintain meanwhile is maintained twice, and that is safe:
+//!   - An Iceberg expiry commits only on the table as it read it.
+//!   - A Delta log cleanup deletes only entries older than the table's log retention.
+//!   - Orphan-file removal deletes only files the table no longer uses.
+//!   - Compaction commits only on the files as it read them.
+//!
+//! A beat that says the worker is stopping has its progress kept, then frees every hold it had.
 //!
 //! ```mermaid
 //! flowchart LR

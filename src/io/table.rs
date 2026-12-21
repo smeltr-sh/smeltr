@@ -122,10 +122,11 @@ pub enum Literal {
 /// What a table's holder does on the maintenance thread, each at most once a period.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Chore {
-    /// The hourly chore, with orphan-file removal, and rewriting any partition's small files.
+    /// Does what the hourly chore does. It also removes orphan files. It rewrites any partition's small files once
+    /// there are two.
     Daily,
-    /// Expiring what the table's retention lets go, and rewriting a partition's small files once they add up to a file
-    /// of the table's target size.
+    /// Expires what the table's retention lets go. It rewrites a partition's small files once they add up to the
+    /// table's target file size.
     Hourly,
 }
 
@@ -139,14 +140,14 @@ impl Chore {
     }
 }
 
-/// How long one chore starts rewrites for: what is left stays due, for the next table's turn and the next run.
+/// How long one chore starts rewrites for, so each table gets its turn: what is left waits for the table's next chore.
 const REWRITING_FOR: Duration = Duration::from_secs(30);
 
 /// How long the maintenance thread waits between its runs.
 const MAINTENANCE_PAUSE: Duration = Duration::from_secs(60);
 
-/// A table's maintenance: a copy of its committer that commits as another writer of the table would, so no commit of
-/// the destination waits on a chore.
+/// Maintains one table with a copy of its committer, which commits as another writer of the table would, so no commit
+/// of the destination waits on a chore.
 pub(crate) trait Maintain: Send {
     /// Does `chore` on the table as it is now, starting no rewrite after `until`. What it leaves undone it logs.
     fn maintain(&mut self, chore: Chore, until: Instant);
@@ -154,7 +155,7 @@ pub(crate) trait Maintain: Send {
 
 /// What this process knows of one table it may maintain.
 #[derive(Default)]
-struct Upkeep {
+struct Maintenance {
     /// How many committers here have it open.
     open: usize,
     /// Whether the leader has given this worker the hold.
@@ -165,7 +166,7 @@ struct Upkeep {
     keeper: Option<Box<dyn Maintain>>,
 }
 
-impl Upkeep {
+impl Maintenance {
     /// The chore due now, counted as done now: the daily one counts as the hourly one too.
     fn due(&mut self) -> Option<Chore> {
         let due = |chore: Chore| self.done.get(&chore).is_none_or(|at| at.elapsed() >= chore.every());
@@ -181,7 +182,7 @@ impl Upkeep {
 
 /// Every table this process may maintain. It outlives a committer, which closes when its table goes idle. If a thread
 /// panics holding the lock, what it holds is still used.
-static TABLES: crate::sync::Mutex<BTreeMap<TableKey, Upkeep>> = crate::sync::Mutex::new(BTreeMap::new());
+static TABLES: crate::sync::Mutex<BTreeMap<TableKey, Maintenance>> = crate::sync::Mutex::new(BTreeMap::new());
 
 /// A table a committer here writes and maintains, listed to the leader for as long as the committer lives, so this
 /// worker may be given its hold.
@@ -233,13 +234,13 @@ pub(crate) fn start_maintaining() -> std::io::Result<()> {
 
 /// Does the chore due on each table this worker holds, one table at a time.
 pub(crate) fn maintain_held() {
-    maintain_each(Upkeep::due);
+    maintain_each(Maintenance::due);
 }
 
 /// Does on each table this worker holds the chore `due` gives it, one table at a time. The table's copy is run outside
 /// the lock, so its committers open and close meanwhile; a copy whose table closed meanwhile, or was opened again, is
 /// let go.
-fn maintain_each(mut due: impl FnMut(&mut Upkeep) -> Option<Chore>) {
+fn maintain_each(mut due: impl FnMut(&mut Maintenance) -> Option<Chore>) {
     let held: Vec<TableKey> = (TABLES.lock().iter())
         .filter(|(_, t)| t.held && t.keeper.is_some())
         .map(|(key, _)| key.clone())

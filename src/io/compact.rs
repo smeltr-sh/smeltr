@@ -24,7 +24,7 @@ use crate::io::parquet::FileWriter;
 use crate::io::table::{self, Chore, ROW_GROUP_BYTES};
 use crate::memory_bank::MemoryGrant;
 
-/// The data files to rewrite together, each group into one file of about `target` bytes, from `files`: each one's
+/// The data files to rewrite together, each group into one file filled up to `target` bytes, from `files`: each one's
 /// partition, size in bytes and name. A file under three quarters of the target is small, as in Iceberg's own
 /// compaction (https://iceberg.apache.org/docs/latest/maintenance/#compact-data-files). A partition's small files are
 /// rewritten once they add up to the target or, on the daily chore, once there are two.
@@ -59,7 +59,7 @@ pub(crate) fn rewrites<P: Ord, F>(
             filled += bytes;
             group.push(file);
         }
-        // A file alone is rewritten as it is.
+        // A file alone is left as it is.
         if group.len() >= 2 {
             groups.push(group);
         }
@@ -83,8 +83,8 @@ impl By {
     }
 }
 
-/// `array` as a column of type `to`: a struct's fields matched `by`, one it lacks null and one `to` lacks left out.
-/// Any other difference of type is `differ`'s to settle.
+/// Returns `array` as a column of type `to`. Fields are matched `by`. A struct field `array` lacks is filled with null,
+/// and one `to` lacks is dropped. Any other difference of type is `differ`'s to settle, and Err is `differ`'s.
 pub(crate) fn conform(
     array: &ArrayRef,
     to: &Arrow,
@@ -127,15 +127,15 @@ pub(crate) struct Inherited {
 /// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deletion-vector-format).
 const DV_MAGIC: u32 = 1681511377;
 
-/// The positions a serialized deletion vector names: the magic, then a 64-bit Roaring bitmap in its portable format.
-/// None when `serialized` is no deletion vector.
+/// Returns the positions a serialized deletion vector names. The vector is the magic, then a 64-bit Roaring bitmap in
+/// its portable format. None when `serialized` is no deletion vector.
 pub(crate) fn deleted_positions(serialized: &[u8]) -> Option<RoaringTreemap> {
     let bitmap = serialized.strip_prefix(&DV_MAGIC.to_le_bytes()[..])?;
     RoaringTreemap::deserialize_from(bitmap).ok()
 }
 
-/// The serialized deletion vector of `size` bytes stored at `start` of the object at `path`, after its size, 4 bytes
-/// big-endian. None when the size stored is not `size`.
+/// Returns the `size` bytes of the deletion vector stored at `start` of the object at `path`, which follow a 4-byte
+/// big-endian size. None when that size is not `size`.
 pub(crate) fn stored_vector(
     objects: &Objects,
     path: &Path,
@@ -169,8 +169,9 @@ pub(crate) struct Rewritten {
     pub(crate) metadata: ParquetMetaData,
 }
 
-/// Writes the rows of `inputs` that are not deleted, and that `kept` keeps of each input by its place, as rows of
-/// `schema`, their columns matched `by`, through `writer` to a new file beside the first input, for `subject`.
+/// Writes the rows of `inputs` through `writer` to a new file beside the first input, as rows of `schema` matched by
+/// `by`. Skips each deleted row, and each row `kept` drops; `kept` is given each input's place. Returns the file
+/// written. Err when an input cannot be read or conformed, or the file cannot be written.
 pub(crate) fn rewrite(
     objects: &Objects,
     inputs: &[Input],
@@ -248,7 +249,8 @@ pub(crate) fn rewrite(
     })
 }
 
-/// `column`, a long, its nulls filled as `inherited` says for rows from position `from` of their file on.
+/// Returns `column`, a 64-bit integer column, with its nulls filled as `inherited` says, for rows from position `from`
+/// of their file on.
 fn filled(column: &ArrayRef, inherited: &Inherited, from: u64) -> ArrayRef {
     let longs = column.as_primitive::<Int64Type>();
     let values: Int64Array = (0..longs.len())
@@ -373,7 +375,7 @@ mod tests {
             },
         ];
         let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
-        // Equality deletes, say, drop v = 5.
+        // An equality delete drops v = 5.
         let kept = |_: usize, batch: &RecordBatch| {
             let v = batch.column(0).as_primitive::<Int64Type>();
             Ok(Some(v.iter().map(|v| Some(v != Some(5))).collect()))
