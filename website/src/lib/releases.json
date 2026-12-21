@@ -7,7 +7,7 @@
         "title": "Before you upgrade",
         "items": [
           {
-            "text": "Clients of a certificate the leader makes: before you upgrade, check that every client that connects to one accepts ECDSA P-384. After the upgrade, the leader makes ECDSA P-384 keys: for its own certificate, its ACME certificate and each certificate it issued, from the next renewal, and for the authority, from its next rotation.",
+            "text": "Clients of a certificate the leader makes: before you upgrade, check that every client that uses or trusts one accepts ECDSA P-384, the new default key type. The leader's own certificate, its ACME certificate and each certificate it issued take an ECDSA P-384 key when each one next renews. The authority takes an ECDSA P-384 key at its next rotation, unless you choose another key type.",
             "prs": [1670]
           },
           {
@@ -81,7 +81,7 @@
         "title": "Sources and destinations",
         "items": [
           {
-            "text": "A Kafka source's or destination's certificate field now says when a certificate has an ML-DSA key. Kafka sources and destinations cannot use one, and a deploy refuses it.",
+            "text": "A Kafka source's or destination's certificate field now says when a certificate has an ML-DSA key. Choose another certificate before you deploy: Kafka sources and destinations cannot use one, and a deploy refuses it.",
             "prs": [1670]
           },
           {
