@@ -27,6 +27,7 @@ use crate::io::iceberg::metadata::Snapshot;
 use crate::io::iceberg::schema::{parquet_annotations, with_field_ids};
 use crate::io::parquet::FileWriter;
 use crate::io::table::{self, Maintenance};
+use crate::memory_bank::MemoryGrant;
 
 /// The field ids the spec reserves for a row's lineage, and for a position delete file's columns.
 const ROW_ID: i32 = 2147483540;
@@ -89,7 +90,7 @@ impl IcebergCommitter {
             .ok_or("the table has no current schema")?
             .clone();
         self.respec()?;
-        let listed = self.listed(&read)?;
+        let (listed, held) = self.listed(&read)?;
         let unpartitioned: HashSet<i32> = (self.metadata.partition_specs.iter())
             .filter(|s| s.fields.is_empty())
             .map(|s| s.spec_id)
@@ -114,11 +115,13 @@ impl IcebergCommitter {
                 Err(why) => failed = failed.or(Some(why)),
             }
         }
+        // The listed files are given back only once every group is done with them.
+        drop(held);
         failed.map_or(Ok(rewritten), Err)
     }
 
-    /// The live files of `snapshot`, data and deletes, their sequence numbers explicit.
-    fn listed(&self, snapshot: &Snapshot) -> Result<Vec<Listed>, String> {
+    /// The live files of `snapshot`, data and deletes, their sequence numbers explicit, and the grant that holds them.
+    fn listed(&self, snapshot: &Snapshot) -> Result<(Vec<Listed>, MemoryGrant), String> {
         let mut held = self.objects.memory.grant();
         let list = manifest::read_manifest_list(&self.get(&snapshot.manifest_list, &mut held)?)?;
         let mut listed = Vec::new();
@@ -134,7 +137,7 @@ impl IcebergCommitter {
                     }),
             );
         }
-        Ok(listed)
+        Ok((listed, held))
     }
 
     /// Rewrites `group`, read in `read`, without the rows `deletes` delete of each, into one file, and commits it in
@@ -156,6 +159,8 @@ impl IcebergCommitter {
         let at_id = |id: i32| column_of(&schema, id);
         let mut inputs = Vec::new();
         let mut equality: Vec<Vec<(Vec<usize>, Deleted)>> = Vec::new();
+        // Holds the deletes read for the group until it is rewritten.
+        let mut held = self.objects.memory.grant();
         for (file, deletes) in group.iter().zip(deletes) {
             let path = self.location.key_of(&file.entry.file_path)?;
             let size = file.entry.file_size_in_bytes as u64;
@@ -186,11 +191,13 @@ impl IcebergCommitter {
                             .ok_or_else(|| format!("an equality delete names column {id}, not one of the table's own"))
                     })
                     .collect::<Result<Vec<usize>, String>>()?;
-                by_values.push((columns, self.equality_deleted(&delete.entry)?));
+                by_values.push((columns, self.equality_deleted(&delete.entry, &mut held)?));
             }
             equality.push(by_values);
+            let deleted = self.positions_deleted(&file.entry, deletes)?;
+            self.objects.grow(&mut held, deleted.serialized_size())?;
             inputs.push(Input {
-                deleted: self.positions_deleted(&file.entry, deletes)?,
+                deleted,
                 path,
                 size,
                 inherited,
@@ -378,11 +385,11 @@ impl IcebergCommitter {
         compact::deleted_positions(&serialized).ok_or_else(bad)
     }
 
-    /// The keys of the rows the equality delete file `delete` deletes, by its `equality_ids` in their order.
-    fn equality_deleted(&self, delete: &DataFileEntry) -> Result<Deleted, String> {
+    /// The keys of the rows the equality delete file `delete` deletes, by its `equality_ids` in their order. `held`
+    /// grows by what they take.
+    fn equality_deleted(&self, delete: &DataFileEntry, held: &mut MemoryGrant) -> Result<Deleted, String> {
         let path = self.location.key_of(&delete.file_path)?;
         let mut deleted = Deleted::new();
-        let mut held = self.objects.memory.grant();
         table::for_each_batch(&self.objects, &path, delete.file_size_in_bytes as u64, None, |batch| {
             let columns = (delete.equality_ids.iter())
                 .map(|&id| read_column(&batch, id, &path))
@@ -394,8 +401,7 @@ impl IcebergCommitter {
                     .collect::<Result<Vec<_>, String>>()?;
                 let bytes = key.iter().flatten().map(Vec::len).sum::<usize>();
                 if deleted.insert(key) {
-                    self.objects
-                        .grow(&mut held, bytes + size_of::<Vec<Option<Vec<u8>>>>())?;
+                    self.objects.grow(held, bytes + size_of::<Vec<Option<Vec<u8>>>>())?;
                 }
             }
             Ok(())
@@ -791,6 +797,22 @@ mod tests {
         let live = live_files(&committer);
         assert_eq!(data_of(&live, "a").len(), 2, "host a's files stay");
         assert_eq!(data_of(&live, "b").len(), 1, "host b's are rewritten all the same");
+    }
+
+    #[test]
+    fn the_listed_files_stay_charged_while_they_are_held() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let store = Arc::new(InMemory::new());
+        let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
+        commit_rows(&mut committer, &store, "a", &[1]);
+        commit_rows(&mut committer, &store, "b", &[2]);
+        let read = committer.metadata.current_snapshot().unwrap().clone();
+
+        let (listed, held) = committer.listed(&read).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(held.bytes() >= size_of_val(listed.as_slice()), "{}", held.bytes());
     }
 
     #[test]

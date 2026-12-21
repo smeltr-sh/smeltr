@@ -19,10 +19,13 @@ use super::{DeltaCommitter, high_water_mark, size_bytes};
 use crate::core::time::now_millis;
 use crate::io::compact::{self, By, Inherited, Input};
 use crate::io::delta::checkpoint::{self, to_json};
-use crate::io::delta::log::{Action, DeletionVector, DomainMetadata, FileAction, commit_name, each_since, line};
+use crate::io::delta::log::{
+    Action, Checkpoint, DeletionVector, DomainMetadata, FileAction, commit_name, each_since, line,
+};
 use crate::io::files::{DataFile, MAX_CONFLICT_RETRIES, Partition};
 use crate::io::parquet::{FileWriter, WriteOptions};
 use crate::io::table::{self, Maintenance};
+use crate::memory_bank::MemoryGrant;
 
 /// The options the destination writes the table's files with, which its rewrites use too.
 #[derive(Clone)]
@@ -54,10 +57,17 @@ fn merge(fields: &mut Vec<Field>, field: &Field) {
     fields[at] = field.clone().with_data_type(data_type);
 }
 
+/// The live files compaction may rewrite, and the grant that holds them.
+pub(super) struct LiveFiles {
+    /// Each file's add action, as it is read and as the checkpoint has it.
+    pub(super) files: Vec<(Live, Value)>,
+    pub(super) held: MemoryGrant,
+}
+
 /// A live data file, as the checkpoint's add action has it.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Live {
+pub(super) struct Live {
     path: String,
     #[serde(default)]
     partition_values: BTreeMap<String, Option<String>>,
@@ -90,30 +100,9 @@ impl DeltaCommitter {
         let target = (self.snapshot.metadata.property("delta.targetFileSize"))
             .and_then(size_bytes)
             .unwrap_or(*file_bytes) as u64;
-        let mut changed = HashSet::new();
-        each_since(&self.log, &self.snapshot, |action, _| {
-            changed.insert(path_of(action).to_string());
-            Ok(())
-        })?;
-        let mut small = Vec::new();
-        for file in &checkpoint.files {
-            let path = self.log.path(&file.name)?;
-            table::for_each_batch(self.log.objects(), &path, file.size, Some(&["add"]), |batch| {
-                let Some(adds) = batch.column_by_name("add") else {
-                    return Ok(());
-                };
-                for row in (0..adds.len()).filter(|&row| adds.is_valid(row)) {
-                    let add = to_json(adds, row)?;
-                    let live: Live = serde_json::from_value(add.clone())
-                        .map_err(|e| format!("an add action of a checkpoint: {e}"))?;
-                    if !changed.contains(&live.path) {
-                        small.push((live.partition_values.clone(), live.size, (live, add)));
-                    }
-                }
-                Ok(())
-            })?;
-        }
-        let groups = compact::rewrites(small, target, maintenance);
+        let LiveFiles { files, held } = self.live_files(checkpoint)?;
+        let files = (files.into_iter()).map(|(live, add)| (live.partition_values.clone(), live.size, (live, add)));
+        let groups = compact::rewrites(files, target, maintenance);
         let (mut rewritten, mut failed) = (0, None);
         for group in groups {
             if Instant::now() >= until {
@@ -125,7 +114,41 @@ impl DeltaCommitter {
                 Err(why) => failed = failed.or(Some(why)),
             }
         }
+        // The live files are given back only once every group is done with them.
+        drop(held);
         failed.map_or(Ok(rewritten), Err)
+    }
+
+    /// The live files of `checkpoint` that no commit since has changed.
+    pub(super) fn live_files(&self, checkpoint: &Checkpoint) -> Result<LiveFiles, String> {
+        let mut changed = HashSet::new();
+        each_since(&self.log, &self.snapshot, |action, _| {
+            changed.insert(path_of(action).to_string());
+            Ok(())
+        })?;
+        let mut files = Vec::new();
+        let mut held = self.log.grant();
+        for file in &checkpoint.files {
+            let path = self.log.path(&file.name)?;
+            table::for_each_batch(self.log.objects(), &path, file.size, Some(&["add"]), |batch| {
+                let Some(adds) = batch.column_by_name("add") else {
+                    return Ok(());
+                };
+                for row in (0..adds.len()).filter(|&row| adds.is_valid(row)) {
+                    let add = to_json(adds, row)?;
+                    let live: Live = serde_json::from_value(add.clone())
+                        .map_err(|e| format!("an add action of a checkpoint: {e}"))?;
+                    if !changed.contains(&live.path) {
+                        // The add's JSON text is about what its parsed copy takes.
+                        let bytes = add.to_string().len() + size_of::<Live>();
+                        self.log.objects().grow(&mut held, bytes)?;
+                        files.push((live, add));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(LiveFiles { files, held })
     }
 
     /// Rewrites `group`, each file with its add action, into one file, and commits it in their place. Gives whether
@@ -135,6 +158,8 @@ impl DeltaCommitter {
         let (row_id, row_version) = self.materialized();
         let mut inputs = Vec::new();
         let mut schemas = Vec::new();
+        // Holds the group's deletion vectors until it is rewritten.
+        let mut vectors_held = objects.memory.grant();
         for (live, _) in group {
             let path = checkpoint::object(&self.root, &live.path)?;
             let mut held = objects.memory.grant();
@@ -146,6 +171,7 @@ impl DeltaCommitter {
                 Some(dv) => checkpoint::deleted_rows(&self.log, &self.root, dv)?,
                 None => RoaringTreemap::new(),
             };
+            objects.grow(&mut vectors_held, deleted.serialized_size())?;
             inputs.push((
                 Input {
                     path,

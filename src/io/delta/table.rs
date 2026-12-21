@@ -3324,6 +3324,26 @@ mod tests {
     }
 
     #[test]
+    fn the_live_files_compaction_reads_stay_charged_while_they_are_held() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str)]);
+        let mut committer = table.open(&record, &[]).unwrap();
+        for values in [&["x"][..], &["y", "z"]] {
+            let file = written(&table, &committer, values);
+            committer.commit(std::slice::from_ref(&file)).unwrap();
+        }
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+
+        let live = committer
+            .live_files(committer.snapshot.checkpoint.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(live.files.len(), 2);
+        assert!(live.held.bytes() > 2 * size_of::<Value>(), "{}", live.held.bytes());
+    }
+
+    #[test]
     fn compaction_casts_a_file_written_before_its_column_was_widened_to_the_newer_files_type() {
         let table = Table::new();
         let record = st(&[("n", DataType::I64)]);
