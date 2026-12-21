@@ -4,8 +4,8 @@
 //! same job does (urldecode, html_strip, uri_parts, registered_domain), and an object one returns names its fields as
 //! that processor does, so a pipeline moved from Elastic keeps its field names.
 //!
-//! Text that `parseUrl` or `registeredDomain` cannot read is a null row. Unless it is blank, the row carries a
-//! `CoercionRefused`, as `parseInt` gives one. `urlDecode`, `htmlStrip` and `htmlDecode` read every text.
+//! Text that `parseUrl` or `registeredDomain` cannot read is a null row. The row carries a `CoercionRefused`, as
+//! `parseInt` gives one, unless the text is blank. `urlDecode`, `htmlStrip` and `htmlDecode` read every text.
 
 use super::helpers::map_i64;
 use super::stdfuncs::{Field, object_type};
