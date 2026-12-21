@@ -127,6 +127,19 @@ fn prefixes_and_namespace_declarations_make_no_name() {
     assert_eq!(docs[1], json!({"Envelope": {"Body": "y"}}));
 }
 
+/// An element keeps every attribute, however many it has, and two prefixes of one local name keep the last value.
+#[test]
+fn many_attributes_keep_each_and_the_last_of_a_local_name() {
+    let attrs: String = (0..40).map(|i| format!(" a{i}=\"{i}\"")).collect();
+    let doc = format!(r#"<e{attrs} x:k="1" y:k="2" xmlns:x="urn:x" xmlns:y="urn:y"/>"#);
+    let (docs, errors) = run("Object.assign($, xml(_raw));", &[doc.as_str()]);
+    let e = docs[0]["e"].as_object().expect("an object");
+    assert_eq!(e.len(), 41);
+    assert_eq!(e["@a39"], json!("39"));
+    assert_eq!(e["@k"], json!("2"));
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
 #[test]
 fn text_is_trimmed_joined_and_unescaped() {
     let (docs, errors) = run(

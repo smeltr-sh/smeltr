@@ -28,8 +28,8 @@ use crate::format::typed::TEXT;
 /// One element of the tree.
 struct Element<'d> {
     name: Cow<'d, str>,
-    /// Its attributes' range of `Scratch::attrs`.
-    attrs: (usize, usize),
+    /// Each attribute's `@`-prefixed name and its value.
+    attrs: Keys<String, Cow<'d, str>>,
     /// Its text, trimmed: every text and CDATA run inside it, joined.
     text: Cow<'d, str>,
     /// Its child elements, as indices of `Scratch::elements`, in document order.
@@ -43,8 +43,6 @@ struct Element<'d> {
 #[derive(Default)]
 pub struct Scratch<'d> {
     elements: Vec<Element<'d>>,
-    /// Each attribute's `@`-prefixed name and its value.
-    attrs: Vec<(String, Cow<'d, str>)>,
     /// The document's top-level elements.
     roots: Vec<usize>,
     /// The document in the compact shape, as a variant object.
@@ -56,7 +54,6 @@ pub struct Scratch<'d> {
 pub fn parse_document<'d, 's>(bytes: &'d [u8], scratch: &'s mut Scratch<'d>) -> (bool, Encoded<'s>) {
     scratch.compact.clear();
     scratch.elements.clear();
-    scratch.attrs.clear();
     scratch.roots.clear();
     let whole = match simdutf8::basic::from_utf8(bytes) {
         Ok(text) => read(text, scratch).is_some() && !scratch.roots.is_empty(),
@@ -151,7 +148,7 @@ impl<'d> Scratch<'d> {
         attributes: quick_xml::events::attributes::Attributes<'_>,
         open: &[usize],
     ) -> Option<usize> {
-        let from = self.attrs.len();
+        let mut attrs = Keys::default();
         for a in attributes {
             let Attribute { key, value } = a.ok()?;
             if key.as_namespace_binding().is_some() {
@@ -160,15 +157,15 @@ impl<'d> Scratch<'d> {
             let key = format!("@{}", std::str::from_utf8(key.local_name().as_ref()).ok()?);
             let value = unescape(within(text, &value)?);
             // Two prefixes may name one local name: the last stands.
-            match self.attrs[from..].iter_mut().find(|(k, _)| *k == key) {
-                Some(held) => held.1 = value,
-                None => self.attrs.push((key, value)),
+            match attrs.find(&key) {
+                Some(held) => attrs.at_mut(held).expect("a held key").1 = value,
+                None => _ = attrs.push(key, value),
             }
         }
         let at = self.elements.len();
         self.elements.push(Element {
             name: Cow::Borrowed(within(text, name.local_name().as_ref())?),
-            attrs: (from, self.attrs.len()),
+            attrs,
             text: Cow::Borrowed(""),
             children: Vec::new(),
             end: at + 1,
@@ -321,12 +318,12 @@ impl Scratch<'_> {
     /// children.
     fn element(&self, e: usize, out: &mut Vec<u8>) {
         let element = &self.elements[e];
-        let (from, to) = element.attrs;
-        if from == to && element.children.is_empty() {
+        if element.attrs.len() == 0 && element.children.is_empty() {
             return variant::put_str(out, &element.text);
         }
         let text = (!element.text.is_empty()).then_some((TEXT, element.text.as_ref()));
-        let leaves: Vec<(&str, &str)> = self.attrs[from..to]
+        let leaves: Vec<(&str, &str)> = element
+            .attrs
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_ref()))
             .chain(text)
