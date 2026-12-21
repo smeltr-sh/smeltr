@@ -190,7 +190,6 @@ fn eval_node<'a>(ir: &Ir, batch: &'a Batch, ctx: &mut Ctx) -> Val<'a> {
             Val::Owned(out)
         }
 
-        // A column already of the type passes through, untouched and uncopied.
         IrKind::SetElement { array, index, value } => {
             let (a, i, v) = (
                 eval_val(array, batch, ctx),
@@ -212,7 +211,8 @@ fn eval_node<'a>(ir: &Ir, batch: &'a Batch, ctx: &mut Ctx) -> Val<'a> {
                 v.release(ctx);
                 return Val::Owned(Column::empty(to.clone(), rows));
             }
-            if convert::coerce_is_identity(&v.as_col().data_type(), to) {
+            // A column already of the type passes through, untouched and uncopied.
+            if v.as_col().data_type() == *to {
                 return v;
             }
             let start = ctx.errors.len();

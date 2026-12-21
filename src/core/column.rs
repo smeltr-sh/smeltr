@@ -467,10 +467,10 @@ impl Column {
             Storage::Bits { .. } => DataType::Bool,
             Storage::VarLen { var_type, .. } => (*var_type).into(),
             Storage::List { child, .. } => DataType::Array(Box::new(child.data_type())),
-            // Whether the object is open is the declaration's, which the column does not hold.
-            Storage::Struct(fields, _) => {
-                DataType::Struct(fields.iter().map(|(n, c)| (n.clone(), c.data_type())).collect(), false)
-            }
+            Storage::Struct(fields, unclaimed) => DataType::Struct(
+                fields.iter().map(|(n, c)| (n.clone(), c.data_type())).collect(),
+                unclaimed.is_some(),
+            ),
         }
     }
 

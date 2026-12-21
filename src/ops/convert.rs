@@ -296,11 +296,6 @@ pub fn parse_time(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 // The coercion table
 // ---------------------------------------------------------------------------
 
-/// Whether a column of `from` is already what `to` asks for, so the coercion is the column itself.
-pub(crate) fn coerce_is_identity(from: &DataType, to: &DataType) -> bool {
-    from == to
-}
-
 /// The coercion table (design doc, Language) applied at run time: every row of `col` becomes `to`, or
 /// null with a `CoercionRefused` exception. A blank text under a number, bool or time is null and clean. A refused
 /// element refuses the row's whole array; a refused leaf of a struct is null on its own.
@@ -328,7 +323,7 @@ pub(crate) fn coerce_with_refusals(
     if col.is_unbound() {
         return (Column::empty(to.clone(), len), None);
     }
-    if coerce_is_identity(&from, to) {
+    if from == *to {
         return (col.deep_copy(ctx.pool), None);
     }
     if *to == DataType::Variant {
