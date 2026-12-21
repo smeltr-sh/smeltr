@@ -339,7 +339,9 @@ Deferred: runtime schema and learning are the leader's, never a worker's).
 
 A drift warning says production no longer matches a step's declarations, per
 pipeline of a group: a declared field whose values failed to coerce within the
-drift window, or one no record has held for the window while its step read records.
+drift window, or one no record has held while its step read records in as many
+five-minute buckets as the drift window has. The first records after a quiet
+spell therefore raise nothing, and a step that reads rarely takes longer to warn.
 A field is summed over every source and route of the group that ran its step,
 so it is gone only once none of them carries it. A declared field is reported
 on every tallied batch, present or not, so the leader keeps when each was last
