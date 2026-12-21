@@ -2285,11 +2285,7 @@ fn live_plan(seed: u64) -> LivePlan {
         .collect();
     // A forwarder's frames carry up to 64 KiB of a file.
     let max_request_bytes = (128 << 10) + rng.below(896 << 10);
-    let port = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = receiver::free_port(Ipv4Addr::UNSPECIFIED.into());
     let listen = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port);
     let settings = Settings {
         listen,
