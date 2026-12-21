@@ -4847,8 +4847,8 @@
       {
         "name": "compression",
         "type": "string",
-        "default": "gzip",
-        "examples": ["zstd"],
+        "default": "zstd",
+        "examples": ["gzip"],
         "what": "How it compresses each object. A `parquet` object compresses each column inside the file instead, and its key ends with `.parquet` whatever the compression. An `avro` file compresses inside the file, and its key ends with `.avro`. Its `gzip` is Avro's `deflate`. Avro has no `lz4`.",
         "values": [
           {
@@ -5034,8 +5034,8 @@
           {
             "name": "compression",
             "type": "string",
-            "default": "none",
-            "examples": ["zstd"],
+            "default": "zstd",
+            "examples": ["none"],
             "what": "How it compresses each batch of messages.",
             "values": [
               {

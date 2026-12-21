@@ -25,6 +25,10 @@
           {
             "text": "Iceberg and Delta tables that keep other files under their locations: after the upgrade, the destination deletes any file there that the table does not use. An Iceberg table's file must be older than 3 days first. A Delta table's must be older than `delta.deletedFileRetentionDuration`, 7 days by default. Before you upgrade, move such files elsewhere, or turn maintain table off.",
             "prs": [1627, 1633]
+          },
+          {
+            "text": "Scripts that save an S3, GCS, Azure Blob, SFTP or Kafka destination without `compression`: after the upgrade, these destinations compress with zstd. To keep the previous compression, set `compression` to `gzip` for S3, GCS, Azure Blob and SFTP, and to `none` for Kafka. Destinations saved before the upgrade keep their compression.",
+            "prs": []
           }
         ]
       },

@@ -5,7 +5,7 @@
 use smeltr::config_file::{load_bundle_dir, load_str};
 use smeltr::core::batch::{Batch, RAW_SLOTS, SLOT_LIVE, SLOT_RAW, raw_layout};
 use smeltr::core::id::{DestId, Id, SlotId};
-use smeltr::io::settings::{GzipLevel, IgzipLevel};
+use smeltr::io::settings::GzipLevel;
 
 /// `__source.offset` for a Kafka source: third of the three fields it declares.
 const SLOT_OFFSET: usize = RAW_SLOTS + 2;
@@ -2883,24 +2883,47 @@ fn azure_config(extra: &str) -> String {
     store_config(r#""type":"azureBlob","account":"acme","container":"logs""#, extra)
 }
 
-/// An S3 destination needs only its bucket: it signs with the host's credentials, and writes gzipped NDJSON under
-/// hourly folders.
+/// An S3 destination needs only its bucket: it signs with the host's credentials, and writes NDJSON compressed with zstd
+/// under hourly folders.
 #[test]
 fn a_minimal_s3_destination_loads_with_the_defaults() {
     use smeltr::io::settings::{Compression, ObjectFormat};
 
-    let json = s3_config("");
+    let json = current(&s3_config(""));
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
     let c = objects(&system);
     assert_eq!(c.prefix, "%Y/%m/%d/%H/");
     assert_eq!(c.format, ObjectFormat::Ndjson);
-    assert_eq!(c.compression, Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)));
+    assert_eq!(c.compression, Compression::Zstd(3));
     let s3 = s3(&system);
     assert_eq!(s3.bucket, "logs");
     assert!(s3.access.access_key().is_none() && s3.access.role().is_none());
     assert!(system.topology.named_secrets.is_empty());
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
+}
+
+/// `json`, a file of version 1, as one of the version this build writes.
+fn current(json: &str) -> String {
+    let mut file: serde_json::Value = serde_json::from_str(json).expect("parses");
+    file["version"] = smeltr::config_file::CURRENT_VERSION.into();
+    file.to_string()
+}
+
+/// A Kafka destination that names no codec compresses with zstd, and one saved while the default was none still
+/// sends uncompressed.
+#[test]
+fn a_kafka_destination_naming_no_codec_keeps_the_default_of_its_version() {
+    use smeltr::io::settings::{Compression, DestinationKind};
+
+    let json = store_config(r#""type":"kafka","brokers":"b:9092","defaultTopic":"t""#, "");
+    for (json, codec) in [(current(&json), Compression::Zstd(3)), (json, Compression::None)] {
+        let system = load_str(&json).expect("must load");
+        let DestinationKind::Kafka(k) = &system.topology.destinations[0].kind else {
+            panic!("expected a Kafka destination")
+        };
+        assert_eq!(k.compression, codec);
+    }
 }
 
 /// An optional setting given but empty is refused, and named, in the S3 and Azure Blob destinations.

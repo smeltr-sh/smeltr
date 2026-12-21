@@ -46,6 +46,9 @@ fn destinations(version: u32, destinations: &mut [Value]) {
             .iter_mut()
             .for_each(|d| sized_by_the_worker(d, "bufferBytes"));
     }
+    if version < 7 {
+        destinations.iter_mut().for_each(names_the_codec_it_defaulted_to);
+    }
 }
 
 /// Brings lookup tables written at `version` to the current version.
@@ -277,6 +280,19 @@ fn smeltr_gzips_at_most_3(destination: &mut Value) {
     }
 }
 
+/// Version 7: a saved destination that names no codec keeps its former one, gzip for files and none for Kafka. A new
+/// destination defaults to zstd.
+fn names_the_codec_it_defaulted_to(destination: &mut Value) {
+    let codec = match destination.get("type").and_then(Value::as_str) {
+        Some("s3" | "gcs" | "azureBlob" | "sftp") => "gzip",
+        Some("kafka") => "none",
+        _ => return,
+    };
+    if destination.get("compression").is_none() {
+        destination["compression"] = codec.into();
+    }
+}
+
 /// Version 4: the two HTTP kinds frame their bodies by `framing`, as every source that reads bytes does. `records:
 /// lines` becomes `framing: lines`. `records: body` and `records: array` become the default framing, one payload per
 /// body, which a pipeline unrolls. So `records` and `recordsAt` are removed.
@@ -374,6 +390,31 @@ mod tests {
     }
 
     #[test]
+    fn a_version_6_destination_naming_no_codec_names_the_one_it_defaulted_to() {
+        let unnamed = |kind: &str| json!({"id": kind, "type": kind});
+        let named = |kind: &str, codec: &str| json!({"id": kind, "type": kind, "compression": codec});
+        let leveled = |codec: Option<&str>| {
+            let mut d = json!({"id": "l", "type": "s3", "compressionLevel": 2});
+            if let Some(c) = codec {
+                d["compression"] = c.into();
+            }
+            d
+        };
+        let mut v6 = json!({"version": 6, "destinations": [
+            unnamed("s3"), unnamed("gcs"), unnamed("azureBlob"), unnamed("sftp"), unnamed("kafka"),
+            leveled(None), named("s3", "snappy"), named("kafka", "zstd"),
+            unnamed("eventHubs"), unnamed("http"), unnamed("delta"), unnamed("iceberg")]});
+        file(&mut v6);
+        assert_eq!(
+            v6,
+            json!({"version": CURRENT_VERSION, "destinations": [
+                named("s3", "gzip"), named("gcs", "gzip"), named("azureBlob", "gzip"), named("sftp", "gzip"),
+                named("kafka", "none"), leveled(Some("gzip")), named("s3", "snappy"), named("kafka", "zstd"),
+                unnamed("eventHubs"), unnamed("http"), unnamed("delta"), unnamed("iceberg")]})
+        );
+    }
+
+    #[test]
     fn a_version_3_http_source_frames_by_framing() {
         let mut v3 = json!({"version": 3, "sources": [
             {"id": "a", "type": "httpApi", "url": "https://a/", "records": "array", "recordsAt": "/data"},
@@ -463,7 +504,7 @@ mod tests {
                     {"id": "h", "type": "eventHubs", "namespace": "n", "eventHub": "e"}],
                 "destinations": [
                     {"id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i"},
-                    {"id": "lake", "type": "s3", "bucket": "b", "format": "parquet"}]})
+                    {"id": "lake", "type": "s3", "bucket": "b", "format": "parquet", "compression": "gzip"}]})
         );
     }
 

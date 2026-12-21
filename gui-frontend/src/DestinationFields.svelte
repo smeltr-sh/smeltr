@@ -90,7 +90,7 @@
     if (d.type !== 'kafka') return false;
     return (
       hasProps(d) ||
-      (d.compression ?? 'none') !== 'none' ||
+      (d.compression ?? 'zstd') !== 'zstd' ||
       d.compressionLevel !== undefined ||
       (d.acks ?? 'all') !== 'all' ||
       d.idempotent === true ||
@@ -174,7 +174,7 @@
           worker.
         {/snippet}
         <select
-          value={destination.compression ?? 'none'}
+          value={destination.compression ?? 'zstd'}
           onchange={(e) => {
             if (destination.type === 'kafka') {
               destination.compression = e.currentTarget.value as Compression;
@@ -189,7 +189,7 @@
       </Field>
       <CompressionLevel
         value={destination}
-        codec={destination.compression ?? 'none'}
+        codec={destination.compression ?? 'zstd'}
         by="librdkafka"
       />
       <Field optional field="acks" label="acks">
@@ -840,13 +840,13 @@
       <Field field="compression" label="compression">
         {#snippet help()}
           How each object is compressed; the key's extension says which. Parquet and Avro compress
-          inside the file. For Parquet, use zstd unless your query engine cannot read it.
+          inside the file. zstd is strongly recommended for both compression ratio and speed.
         {/snippet}
         <select
-          value={o.compression ?? 'gzip'}
+          value={o.compression ?? 'zstd'}
           onchange={(e) => {
             const v = e.currentTarget.value as Compression;
-            if (v === 'gzip') delete o.compression;
+            if (v === 'zstd') delete o.compression;
             else o.compression = v;
             delete o.compressionLevel;
           }}
@@ -860,7 +860,7 @@
       </Field>
       <CompressionLevel
         value={o}
-        codec={o.compression ?? 'gzip'}
+        codec={o.compression ?? 'zstd'}
         by={o.format === 'parquet' ? 'parquet' : 'smeltr'}
       />
       {#if isCloud(o)}

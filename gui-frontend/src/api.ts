@@ -1091,7 +1091,7 @@ export interface ObjectSettings extends OtherKeys {
   newlines?: Newlines;
   /** How `parquet` holds a variant: its JSON text, or Parquet's own variant. Absent is `json`. */
   variant?: 'json' | 'native';
-  /** Absent is `gzip`. */
+  /** Absent is `zstd`. */
   compression?: Compression;
   compressionLevel?: number;
   inFlight?: number;

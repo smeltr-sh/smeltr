@@ -1470,8 +1470,8 @@ pub(crate) struct ObjectSettingsDto {
     /// The column `"column"` writes the other keys in. Absent is `rest`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) other_keys_column: Option<String>,
-    /// Absent is gzip.
-    #[serde(default = "CompressionDto::gzip", skip_serializing_if = "CompressionDto::is_gzip")]
+    /// Absent is zstd.
+    #[serde(default = "CompressionDto::zstd", skip_serializing_if = "CompressionDto::is_zstd")]
     pub(crate) compression: CompressionDto,
     /// When absent, the codec's default level is used (`CompressionDto::levels`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1855,16 +1855,7 @@ impl CompressionDto {
         *self == CompressionDto::None
     }
 
-    /// An object destination's default.
-    fn gzip() -> Self {
-        CompressionDto::Gzip
-    }
-
-    fn is_gzip(&self) -> bool {
-        *self == CompressionDto::Gzip
-    }
-
-    /// A table destination's default.
+    /// The default of a destination that writes files or tables, and of Kafka.
     pub(crate) fn zstd() -> Self {
         CompressionDto::Zstd
     }

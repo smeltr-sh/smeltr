@@ -269,5 +269,5 @@ it.each<DestinationDto>([
   flushSync();
   const about = target.querySelector('[aria-label="About compression"]')!;
   const help = document.getElementById(about.getAttribute('aria-controls')!)!;
-  expect(help.textContent).toMatch(/use zstd unless/i);
+  expect(help.textContent).toMatch('zstd is strongly recommended');
 });

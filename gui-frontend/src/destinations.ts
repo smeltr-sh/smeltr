@@ -84,7 +84,7 @@ export function objectModified(d: ObjectDestination): boolean {
   return (
     accessModified(d.type, d) ||
     (d.type === 's3' && d.kmsKeyId !== undefined) ||
-    (d.compression ?? 'gzip') !== 'gzip' ||
+    (d.compression ?? 'zstd') !== 'zstd' ||
     d.compressionLevel !== undefined ||
     (isCloud(d) && d.storageClass !== undefined) ||
     (d.inFlight ?? LIMITS.inFlight.default) !== LIMITS.inFlight.default ||
