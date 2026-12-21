@@ -172,6 +172,15 @@
     ],
     "fixes": [
       {
+        "title": "Build pipelines",
+        "items": [
+          {
+            "text": "The \"Field no longer arriving\" issue no longer appears briefly when records resume after a quiet spell.",
+            "prs": [1676]
+          }
+        ]
+      },
+      {
         "title": "Sources and destinations",
         "items": [
           {

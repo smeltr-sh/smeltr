@@ -2880,7 +2880,8 @@ impl RegistryStore {
                 let held = super::senders::each_held(row.get(0)?, &kept).map(|(bucket, _)| bucket);
                 read_buckets.extend(held.filter(|&bucket| bucket > present_bucket));
             }
-            if (read_buckets.len() as i64) < window / super::senders::TIER.bucket_ms() {
+            let needed = window / super::senders::TIER.bucket_ms();
+            if i64::try_from(read_buckets.len()).is_ok_and(|read| read < needed) {
                 f.gone_since_ms = None;
             }
         }
