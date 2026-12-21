@@ -1,6 +1,6 @@
 //! The PostgreSQL table destination's offline fuzzer. Each seed draws a record, how it writes its other keys, and a
-//! table for it: each field's column of a type that takes it or one that does not, under a domain or not, required or
-//! not, sometimes missing, and columns of the table's own beside them. Then:
+//! table for it: each field's column of a type that takes it or one that does not, with or without a domain, required
+//! or optional, or missing, by the draw, and columns of the table's own beside them. Then:
 //!
 //! - the shape check refuses the table exactly when a column is missing, a column does not take its field, or a
 //!   required column has no field, and names what it lacks;
@@ -111,7 +111,7 @@ fn reach(name: impl Into<String>) {
 /// Field names: plain, mixed case, with a space and a quote, and unicode.
 const NAMES: [&str; 8] = ["id", "name", "Mixed", "with space", "we\"ird", "ünï", "n2", "level"];
 
-/// A record's value, as the fuzzer means it.
+/// A value the fuzzer draws for a field.
 #[derive(Clone, Debug)]
 enum M {
     Null,
@@ -319,7 +319,8 @@ fn array_of(member: &Type) -> Option<Type> {
     })
 }
 
-/// Every type a column is drawn as when it does not take its field: every taker, and types smeltr does not read.
+/// Every type a column may be drawn with when it does not take its field: the types that take it, and types the
+/// PostgreSQL source does not read.
 fn any_type(rng: &mut Rng) -> Type {
     let mut all: Vec<Type> = [
         DataType::Bool,
@@ -552,7 +553,7 @@ fn run(seed: u64) -> Result<(), String> {
                 let required = table.iter().any(|c| c.name == *name && c.required);
                 let m = &cells[w][at];
                 let e = match (m, required) {
-                    // The other keys' column is the chunk's own, which the database refuses null in.
+                    // The other keys' column is the batch's `OTHER_KEYS` column, which the database refuses null in.
                     (M::Null, true) if rest => Expect::Reads(Value::Null),
                     (M::Null, true) => {
                         reach("refused null in a required column");

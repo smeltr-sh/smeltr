@@ -40,7 +40,7 @@ use crate::io::{
 use crate::plan::config::OtherKeys;
 use crate::sync::{Mutex, RwLock};
 
-/// The table's columns: each by its name, with the table's own words for it. A column that is `NOT NULL` and has no
+/// The table's columns: each by its name, with its PostgreSQL type. A column that is `NOT NULL` and has no
 /// default, identity or generated value must be written by every row.
 const COLUMNS: &str = "SELECT a.attname::text, a.attnotnull AND NOT (a.atthasdef OR a.attidentity <> '' OR a.attgenerated <> '') \
      FROM pg_catalog.pg_attribute a WHERE a.attrelid = $1::text::regclass AND a.attnum > 0 AND NOT a.attisdropped \
@@ -60,7 +60,8 @@ struct Column {
 
 /// The table as the record writes it.
 struct Shape {
-    /// The record's columns, with the table's types where they are narrower and nullability: what `unfit` checks.
+    /// The record's columns, with the table's type when it is narrower and the table's nullability: what `unfit`
+    /// checks.
     schema: parquet::Schema,
     /// The table's name, quoted.
     table: String,
@@ -181,8 +182,8 @@ fn shape(quoted: &str, record: &DataType, other_keys: &OtherKeys, columns: &[Col
                 .as_ref()
                 .clone()
                 .with_data_type(to)
-                // The other keys' column is the chunk's own, which `unfit` does not find by this name: a row that
-                // leaves it null is refused by the database.
+                // The other keys' column is the batch's `OTHER_KEYS` column, which `unfit` does not find by this name:
+                // a row that leaves it null is refused by the database.
                 .with_nullable(!column.required || rest.contains(name)),
         );
         copied.push((i, name.clone(), t, column.ty.clone()));
@@ -235,8 +236,8 @@ fn takes(t: &DataType, ty: &Type, arrow: &Arrow, rest: bool) -> Option<Arrow> {
     }
 }
 
-/// The type a column of `ty` holds narrower than any record's, so a row that does not fit it is refused before it is
-/// sent.
+/// Returns the type a column of `ty` holds, when it is narrower than the record's. A row that does not fit it is
+/// refused before it is sent. None otherwise.
 fn narrowed(ty: &Type) -> Option<Arrow> {
     Some(match *ty {
         Type::INT2 => Arrow::Int16,
@@ -335,10 +336,10 @@ impl Destination for PostgresTable {
     }
 }
 
-/// Why the row at `columns` cannot be written to the table, as far as smeltr can tell before the database does.
+/// Returns why the row at `columns` cannot be written, judged by the shape read. Ok when it can be written.
 fn fits(shape: &Shape, columns: &Columns) -> Result<(), String> {
     if !shape.schema.matches(columns) {
-        return Err("the row's record is not its route's".to_string());
+        return Err("the row's columns are not the record the table was read for".to_string());
     }
     if let Some(why) = shape.schema.unfit(columns) {
         return Err(why);
@@ -391,7 +392,7 @@ impl Sender for Writer {
                 undelivered: None,
             },
             Ok(Answer::Changed(why)) => {
-                // Read again before the next send, which the shape check then judges.
+                // Read again before the next send, so the shape check judges it.
                 *self.shape.write() = None;
                 failed(why)
             }
@@ -409,7 +410,8 @@ enum Answer {
 }
 
 /// Writes `rows` to the table in one transaction. A row the database refuses, with an error of class 22 or 23, is
-/// found by writing the rows again in halves, each under a savepoint, so k refused rows of n cost about k·log n COPYs.
+/// found by writing the rows again in halves, each under a savepoint, so k refused rows of n cost at most about
+/// 2k·log n COPYs.
 async fn deliver(client: &mut Client, shape: Arc<Shape>, rows: Arc<[(usize, Columns)]>) -> Result<Answer, Failure> {
     let tx = client.transaction().await.map_err(failed)?;
     let answer = write(&tx, &shape, &rows).await;
@@ -424,7 +426,7 @@ async fn deliver(client: &mut Client, shape: Arc<Shape>, rows: Arc<[(usize, Colu
 
 /// The rows of one delivery unit written in `tx`, which the caller commits or rolls back.
 async fn write(tx: &Transaction<'_>, shape: &Shape, rows: &[(usize, Columns)]) -> Result<Answer, Failure> {
-    // The lock an INSERT takes, held to the commit, keeps an ALTER TABLE from landing between this look and the COPY,
+    // The lock an INSERT takes, held to the commit, keeps an ALTER TABLE from running between this look and the COPY,
     // which would otherwise write a column changed to another type as bytes of the old one.
     let look = async {
         (tx.batch_execute(&format!("LOCK TABLE {} IN ROW EXCLUSIVE MODE", shape.table))).await?;

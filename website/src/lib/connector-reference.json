@@ -7740,7 +7740,7 @@
             "type": "string",
             "required": true,
             "examples": ["smeltr_writer"],
-            "what": "The user it connects as. Give it `INSERT` on the table and nothing more: it reads the table's columns and never changes them."
+            "what": "The user it connects as. Give it `INSERT` on the table and `USAGE` on its schema, and nothing more. It reads the table's columns and never changes them."
           },
           {
             "name": "password",
@@ -7800,7 +7800,7 @@
             "type": "string",
             "required": true,
             "examples": ["public.access_log", "web.events"],
-            "what": "The table it writes, as `schema.table`. Create it first: each field of the record is written to the column of the same name. A table that lacks a column for a field refuses every record."
+            "what": "Create the table first. Each field of a record is written to the column of the same name, and a record with a field that has no column is refused. Enter it as `schema.table`."
           },
           {
             "name": "otherKeys",
@@ -7831,7 +7831,7 @@
             "type": "integer",
             "default": 4,
             "examples": [8, 1, 16],
-            "what": "How many transactions it writes at once to start with. 1 to 64."
+            "what": "How many transactions each worker writes at once when the destination starts. A worker writes more at once when all of them are busy, up to 64. 1 to 64."
           },
           {
             "name": "stallAfterSecs",

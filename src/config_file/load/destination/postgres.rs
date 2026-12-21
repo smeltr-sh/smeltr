@@ -28,7 +28,7 @@ pub struct PostgresDestinationDto {
 }
 
 impl PostgresDestinationDto {
-    /// A destination read with PostgreSQL's port left out where it names the default, as a source's is.
+    /// A destination read with PostgreSQL's port left out when it names the default, as a source's is.
     pub(crate) fn postgres<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut d = PostgresDestinationDto::deserialize(deserializer)?;
         d.connection = d.connection.read_as(SqlKind::Postgres);

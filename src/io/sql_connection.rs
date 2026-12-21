@@ -96,7 +96,7 @@ impl<C: Connection> Shell<C> {
 
     /// Runs `work` on the connection, opening it first when there is none or it broke. A connection that closed
     /// while idle is only found closed when used, so `work` that finds it so runs once more on a new one. A closed
-    /// connection may also have taken `work` before it closed, so a write run again may land twice: a destination
+    /// connection may also have taken `work` before it closed, so a write run again may be written twice: a destination
     /// that writes through a shell delivers at least once.
     pub(crate) fn call<T>(&mut self, work: impl for<'c> Fn(&'c mut C) -> Work<'c, T>) -> Result<T, String> {
         let reused = self.connection.as_ref().is_some_and(|c| !c.closed());
