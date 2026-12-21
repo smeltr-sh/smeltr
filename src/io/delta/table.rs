@@ -293,6 +293,7 @@ struct PartitionColumn {
     name: String,
     physical: String,
     kind: Kind,
+    nullable: bool,
 }
 
 /// Adds closed files to the table as the log's next commit.
@@ -1034,6 +1035,11 @@ fn partition_columns(metadata: &Metadata, schema: &StructType) -> Result<Vec<Par
                 name: name.clone(),
                 physical,
                 kind,
+                nullable: schema
+                    .fields
+                    .iter()
+                    .find(|f| f.name == *name)
+                    .is_none_or(|f| f.nullable),
             })
         })
         .collect()
@@ -1120,6 +1126,13 @@ impl Partitioner for DeltaPartitioner {
                 .as_ref()
                 .map(|v| partition_text(v, &column.kind))
                 .unwrap_or_default();
+            // A partition's empty value reads as null, so a file of it holds the column null.
+            if text.is_empty() && !column.nullable {
+                return Err(format!(
+                    "{} is empty. A partition reads an empty value as null, which the table's column cannot hold.",
+                    column.name
+                ));
+            }
             let segment = if text.is_empty() {
                 NULL_PARTITION.to_string()
             } else {
@@ -3297,6 +3310,49 @@ mod tests {
         assert_eq!(timestamp(SPEC_TIME + 123_456, 3), "2017-11-16T22:31:08.123Z");
         assert_eq!(timestamp(-1, 6), "1969-12-31T23:59:59.999999Z");
         assert_eq!(wall_clock(SPEC_TIME + 123_456, 6, ' '), "2017-11-16 22:31:08.123456");
+    }
+
+    /// A partition's empty value reads as null, so a row whose value is empty in a partition column that is not
+    /// nullable is refused.
+    #[test]
+    fn an_empty_value_of_a_partition_column_that_is_not_nullable_is_refused() {
+        let record = st(&[("host", DataType::Str)]);
+        let mut schema = new_schema(&record);
+        let columns = |schema: &StructType| partition_columns(&metadata(schema, &[], &["host"]), schema).unwrap();
+        let partitioner = |columns: Vec<PartitionColumn>| DeltaPartitioner {
+            defaults: vec![None],
+            in_chunk: vec![vec!["host".to_string()]],
+            columns,
+            unpartitioned_key_bytes: 0,
+        };
+        let mut pool = BufferPool::new();
+        let host = str_col(&mut pool, &[Some("a"), Some("")]);
+        let file_schema = crate::io::parquet::Schema::new(&record).unwrap();
+        let chunk = {
+            let view = RecordView::from_named([("host", &host)]);
+            Arc::new(Chunk::cut(&file_schema, &[(&view, &[0, 1])], 0, &mut pool))
+        };
+        host.reclaim(&mut pool);
+        let row = |row| OwnedRecord {
+            columns: Some(Columns {
+                chunk: chunk.clone(),
+                row,
+            }),
+            ..Default::default()
+        };
+        let nullable = partitioner(columns(&schema));
+        assert_eq!(
+            nullable.partition(&row(1)).unwrap().path,
+            [format!("host={NULL_PARTITION}")]
+        );
+
+        schema.fields[0].nullable = false;
+        let required = partitioner(columns(&schema));
+        assert_eq!(required.partition(&row(0)).unwrap().path, ["host=a"]);
+        assert_eq!(
+            required.partition(&row(1)).unwrap_err(),
+            "host is empty. A partition reads an empty value as null, which the table's column cannot hold."
+        );
     }
 
     #[test]

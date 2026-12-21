@@ -283,8 +283,8 @@
     </dd>
     <dt><strong>the table's column … is required …</strong></dt>
     <dd>
-      Make the column optional or use a separate table. For a version 3 column omitted from the
-      record, you can also set a write default.
+      Write the column in the record, make the column optional, or use a separate table. For a
+      version 3 column, you can also set a write default.
     </dd>
     <dt><strong>the table's column … has the write default …, which is not of type …</strong></dt>
     <dd>Set a write default that matches the column type and Iceberg encoding.</dd>
@@ -378,8 +378,12 @@
       to version 3 nanosecond timestamp, geometry, geography and variant columns.
     </li>
     <li>
-      <strong>Incompatible columns.</strong> Smeltr cannot start if types conflict, a field can be null
-      in a required column, or the record omits a required column without a write default.
+      <strong>Required columns.</strong> A record that leaves a required column null is
+      <a href="/docs/delivery#refused">refused</a>. Smeltr writes the other records.
+    </li>
+    <li>
+      <strong>Incompatible columns.</strong> Smeltr cannot start if types conflict or the record omits
+      a required column without a write default.
     </li>
   </ul>
   <p>

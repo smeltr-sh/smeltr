@@ -106,9 +106,9 @@
         </li>
         <li>
           no column is generated or carries an invariant, any default is a
-          <a href="#column-defaults">literal</a>, and every column is nullable, as is every array's
-          element, except an <a href="#identity-columns">identity column</a> or a column with a default
-          that the record does not write;
+          <a href="#column-defaults">literal</a>, every array's element is nullable, and every
+          column the record does not write is nullable, has a default or is an
+          <a href="#identity-columns">identity column</a>;
         </li>
         <li>it has a column a data file can hold, one that is not <code>void</code> alone;</li>
         <li>
@@ -245,8 +245,8 @@
     </dd>
     <dt><strong>the table's column … is not nullable …</strong></dt>
     <dd>
-      Every column the destination writes is nullable. Make the column nullable in the table, or
-      send the records to a table of their own.
+      The record does not write the column, and the column has no default. Write the column in the
+      record, make it nullable in the table, or send the records to a table of their own.
     </dd>
     <dt>
       <strong>the table needs writer version …</strong>, <strong>reader version …</strong>, or
@@ -536,6 +536,15 @@
     It refuses to start when the table holds a field as another type, or has two columns of one
     struct whose names differ only in case. A partition column is a top-level column of a primitive
     type other than <code>bytes</code>.
+  </p>
+  <p>
+    A record that leaves a column null is <a href="/docs/delivery#refused">refused</a> when the
+    column is not nullable. In a table partitioned by such a column, a record whose value there is
+    empty is refused too, because Delta
+    <a
+      href="https://github.com/delta-io/delta/blob/master/PROTOCOL.md#partition-value-serialization"
+      >reads an empty partition value as null</a
+    >.
   </p>
   <p>
     In a table that sets <code>delta.enableIcebergCompatV2</code> to <code>true</code>, each new

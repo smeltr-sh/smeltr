@@ -1,8 +1,8 @@
 //! The table's schema from the route's record, in Delta's JSON schema, with column mapping by name.
 //!
 //! The record is written as `io::parquet` writes it, and the table's schema mirrors that file field for field: an
-//! open struct's `rest` is a new map column of strings, a variant is a string, and a time is a `timestamp`. Every
-//! column is nullable, since every Parquet column the writer writes is.
+//! open struct's `rest` is a new map column of strings, a variant is a string, and a time is a `timestamp`. A row
+//! that leaves null a column the table holds not nullable is refused alone.
 //!
 //! A missing table takes the record as its schema. A table that exists keeps every column; a field it lacks, at any
 //! depth, is added as a nullable column; a field it holds narrower (a `byte`, `short`, `integer`, `float`, `date` or
@@ -330,7 +330,8 @@ fn mapped(field: &Field, table: &[StructField]) -> Field {
     let id = t.column_id();
     let nested = t.metadata.get(NESTED_IDS).and_then(Value::as_object);
     let data_type = mapped_type(field.data_type(), &t.data_type, nested, t.physical_name());
-    with_id(field.clone().with_name(t.physical_name()).with_data_type(data_type), id)
+    let field = field.clone().with_name(t.physical_name()).with_data_type(data_type);
+    with_id(field.with_nullable(t.nullable), id)
 }
 
 /// `table`'s type for `arrow`'s, with each list's element carrying its id in `nested`, the ids of the nearest struct
@@ -830,12 +831,13 @@ impl Ids {
         let top = path.is_empty();
         for field in table {
             let path = at(path, &field.name);
-            // Every column is written nullable, and a column the record does not write is null in its rows, but for an
-            // identity column, whose values the writer generates, and a column that takes its default.
+            // A column the record does not write is null in its rows, except an identity column, whose values the
+            // writer generates, and a column that takes its default. A row that leaves a column the record writes
+            // null is refused (`parquet::Schema::unfit`).
             let written = columns.iter().any(|(name, _)| *name == field.name);
             let generated = top && !written && field.metadata.keys().any(|k| k.starts_with("delta.identity."));
             let defaulted = top && !written && default_of(field).is_some_and(|(_, v)| v.is_valid(0));
-            if !field.nullable && !generated && !defaulted {
+            if !field.nullable && !written && !generated && !defaulted {
                 return Err(left_null(&path, "not nullable"));
             }
             match columns.iter().find(|(name, _)| *name == field.name) {
@@ -1711,8 +1713,11 @@ mod tests {
         );
     }
 
+    /// When the record writes a column that is not nullable, the column is kept and the files hold it required, so
+    /// that a row that leaves it null is refused alone (`parquet::Schema::unfit`). When the record does not write it,
+    /// the table is refused, unless the column has a default or is an identity column.
     #[test]
-    fn a_column_that_is_not_nullable_is_refused_written_or_not() {
+    fn a_column_that_is_not_nullable_is_written_required_or_refused_where_the_record_does_not_write_it() {
         let mut table = table_schema(
             &record(),
             &OtherKeys::default(),
@@ -1724,18 +1729,20 @@ mod tests {
         .unwrap()
         .schema;
         table.fields[0].nullable = false;
-        assert_eq!(
-            table_schema(
-                &record(),
-                &OtherKeys::default(),
-                Some(&table),
-                Mapping::None,
-                None,
-                Variants::Json
-            )
-            .unwrap_err(),
-            "the table's column ts is not nullable, and the record may leave it null"
-        );
+        let evolved = table_schema(
+            &record(),
+            &OtherKeys::default(),
+            Some(&table),
+            Mapping::None,
+            None,
+            Variants::Json,
+        )
+        .unwrap()
+        .schema;
+        assert_eq!(evolved.fields, table.fields);
+        let written = physical(crate::io::parquet::Schema::new(&record()).unwrap().named(), &evolved);
+        assert!(!written.field(0).is_nullable());
+        assert!(written.field(1).is_nullable(), "a nullable column stays nullable");
         let mut table = table_schema(
             &record(),
             &OtherKeys::default(),

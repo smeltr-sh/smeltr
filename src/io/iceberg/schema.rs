@@ -1,8 +1,8 @@
 //! The table's schema from the route's record.
 //!
 //! The record is written as `io::parquet` writes it, and the table's schema mirrors that file field for field: an
-//! open struct's `rest` is a new map column of strings, a variant is a string, and a time is a `timestamptz`. Every
-//! column is optional, since every Parquet column the writer writes is.
+//! open struct's `rest` is a new map column of strings, a variant is a string, and a time is a `timestamptz`. A row
+//! that leaves a required column null is refused alone.
 //!
 //! A missing table takes the record as its schema, ids assigned as Iceberg assigns fresh ones. A table that exists
 //! keeps every column and its id; a field it lacks, at any depth, is added as an optional column with a new id; a
@@ -32,7 +32,7 @@ use super::metadata::{ListType, NestedField, Primitive, Schema, StructTag, Struc
 use crate::core::column::DataType;
 use crate::format::bytes_text::BytesForm;
 use crate::io::parquet::{WriteDefault, at, columns, other_keys_columns, variant_group, written_type};
-use crate::io::table::{Kind, fills_map, left_null, mismatch, parse_date, parse_timestamp, takes_leaf, uuid_bytes};
+use crate::io::table::{Kind, fills_map, mismatch, parse_date, parse_timestamp, takes_leaf, uuid_bytes};
 use crate::plan::config::OtherKeys;
 
 /// The table's schema for a record, and whether it differs from the table's current one.
@@ -143,17 +143,18 @@ pub(crate) fn with_field_ids(
 fn labelled(fields: &Fields, table: &[NestedField], path: &str) -> Result<(Fields, Vec<WriteDefault>), String> {
     let (mut labelled, mut defaults): (Vec<Field>, Vec<WriteDefault>) = (fields.iter())
         .map(|field| match table.iter().find(|t| t.name == *field.name()) {
-            Some(t) => match (
-                with_id(field, t.id, &t.field_type, &at(path, &t.name))?,
-                at(path, &t.name),
-            ) {
-                // A key's column is a string (`OtherKeys::Each`), and a row that lacks the key writes its
-                // column's default.
-                ((f, _), path) if *f.data_type() == Arrow::Utf8 => {
-                    Ok((f, WriteDefault::Value(write_default(t, &Arrow::Utf8, &path)?)))
-                }
-                (written, _) => Ok(written),
-            },
+            Some(t) => {
+                let path = at(path, &t.name);
+                let (f, default) = with_id(field, t.id, &t.field_type, &path)?;
+                // A key's column is a string (`OtherKeys::Each`), and a row that lacks the key writes its column's
+                // default.
+                let default = match *f.data_type() == Arrow::Utf8 {
+                    true => WriteDefault::Value(write_default(t, &Arrow::Utf8, &path)?),
+                    false => default,
+                };
+                // A row that leaves a required column null is refused (`parquet::Schema::unfit`).
+                Ok((f.with_nullable(!t.required), default))
+            }
             None => Ok((field.as_ref().clone(), WriteDefault::Written)),
         })
         .collect::<Result<Vec<_>, String>>()?
@@ -600,8 +601,6 @@ impl Ids {
         for field in table {
             let path = at(path, &field.name);
             match columns.iter().find(|(name, _)| *name == field.name) {
-                // Every column is written optional: a row may lack any field.
-                Some(_) if field.required => return Err(left_null(&path, "required")),
                 Some((_, t)) => fields.push(NestedField {
                     field_type: self.evolve_type(&field.field_type, t, &path)?,
                     ..field.clone()
@@ -1431,15 +1430,32 @@ mod tests {
         with_field_ids(parquet.named(), &table).unwrap();
     }
 
+    /// A required column the record writes, at any depth, is kept required, and the files hold it required, so that a
+    /// row that leaves it null is refused alone (`parquet::Schema::unfit`).
     #[test]
-    fn a_required_column_the_record_writes_is_refused() {
+    fn a_required_column_the_record_writes_is_kept_and_written_required() {
         let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 2)
             .unwrap()
             .schema;
         table.fields[0].required = true;
-        assert_eq!(
-            table_schema(&record(), &OtherKeys::default(), Some(&table), 11, 2).unwrap_err(),
-            "the table's column ts is required, and the record may leave it null"
+        let Type::Struct(http) = &mut table.fields[1].field_type else {
+            panic!("http is a struct")
+        };
+        http.fields[0].required = true;
+        let evolved = table_schema(&record(), &OtherKeys::default(), Some(&table), 11, 2)
+            .unwrap()
+            .schema;
+        assert_eq!(evolved.fields, table.fields);
+        let parquet = crate::io::parquet::Schema::new(&record()).unwrap();
+        let (written, _) = with_field_ids(parquet.named(), &evolved).unwrap();
+        assert!(!written.field(0).is_nullable());
+        let Arrow::Struct(http) = written.field(1).data_type() else {
+            panic!("http is a struct")
+        };
+        assert!(!http[0].is_nullable(), "http.status");
+        assert!(
+            http[1].is_nullable() && written.field(1).is_nullable(),
+            "an optional column stays optional"
         );
     }
 
