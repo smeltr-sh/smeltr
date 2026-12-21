@@ -107,6 +107,13 @@ GRANT INSERT ON web.access_log TO smeltr_writer;`;
     </dd>
     <dt><strong>A required column has no field</strong></dt>
     <dd>Add the field in the pipeline, or give the column a default.</dd>
+    <dt><strong>PostgreSQL says the relation does not exist</strong></dt>
+    <dd>
+      Smeltr refuses every record if it can't find the table. Check that <code>database</code>
+      points to the database where you created it and that <code>table</code> includes the schema,
+      for example <code>web.access_log</code>. If the table is missing, create it before sending
+      another test record.
+    </dd>
     <dt><strong>Permission denied</strong></dt>
     <dd>Grant the user <code>INSERT</code> on the table and <code>USAGE</code> on its schema.</dd>
     <dt><strong>Duplicate key refusals after a failure</strong></dt>
