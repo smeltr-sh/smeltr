@@ -151,9 +151,9 @@ fn keeps_ledger(kind: &SourceKind) -> bool {
     }
 }
 
-/// What one sender of an HTTP-like destination holds whatever it sends: its thread, its connection, and what the
-/// allocator keeps of it. Measured at about 4 MiB, and 4.5 MiB gzipping; counted at 6 MiB for what the allocator keeps
-/// besides.
+/// What one sender of an HTTP-like or PostgreSQL table destination holds whatever it sends: its thread, its connection,
+/// and what the allocator keeps of it. Measured at about 4 MiB, 4.5 MiB gzipping, and 5 MiB writing a PostgreSQL
+/// transaction; counted at 6 MiB for what the allocator keeps besides.
 pub const SENDER_BYTES: usize = 6 * 1024 * 1024;
 
 /// What the senders a destination starts with hold, whatever the traffic. Each it spawns past them takes its own share

@@ -1144,3 +1144,63 @@ fn a_table_changed_under_a_running_destination_fails_the_send_and_is_read_again(
     assert!(refused[0].1.contains("no columns for: name"), "{refused:?}");
     assert_eq!(owner.one(&format!("SELECT count(*) FROM {table}")), "1");
 }
+
+/// The resident memory this test's process holds, in KiB, as `field` of `/proc/self/status` gives it. The process is
+/// this test's alone: nextest runs each test in a process of its own.
+#[cfg(target_os = "linux")]
+fn kib(field: &str) -> usize {
+    let status = std::fs::read_to_string("/proc/self/status").expect("Linux");
+    let line = status.lines().find(|l| l.starts_with(field)).expect(field);
+    (line.split_whitespace().nth(1))
+        .and_then(|n| n.parse().ok())
+        .expect("a number")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_table_destination_s_senders_hold_no_more_than_they_are_counted_at() {
+    let Some((host, port)) = live::postgres("a_table_destination_s_senders_hold_no_more_than_they_are_counted_at")
+    else {
+        return;
+    };
+    // Enough transactions at once that what the destination holds once, its runtime and its read of the table,
+    // weighs little in each sender's share.
+    const SENDERS: usize = 8;
+    let owner = Owner::connect(&host, port);
+    let table = unique("held");
+    owner.run(&format!(
+        "CREATE TABLE {table} (id bigint, s text, _raw text, smeltr jsonb, rest jsonb); GRANT INSERT ON {table} TO {READER};"
+    ));
+    let plan = harness::compile_ok(vec![harness::code(0, "id: i64; s: str; Object.assign($, json(_raw));")]);
+    let texts: Vec<String> = (0..2000)
+        .map(|id| format!(r#"{{"id": {id}, "s": "{}"}}"#, "x".repeat(1000)))
+        .collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    // The rows are egress's, counted in the destination's queue.
+    let batches: Vec<Vec<OwnedRecord>> = (0..SENDERS).map(|_| rows(&plan, &texts)).collect();
+    let before = kib("VmRSS:");
+    std::fs::write("/proc/self/clear_refs", "5").expect("the peak resets");
+    let d = table_destination(&host, port, READER, &table, &plan);
+    for (batch, rows) in (1..).zip(&batches) {
+        d.prepare(rows).expect("prepared");
+        assert_eq!(d.send(batch, rows).expect("handed over"), []);
+    }
+    let mut committed = 0;
+    harness::wait_for("every batch to commit", COMMITTED, || {
+        committed += d.poll_completions().expect("polled").len();
+        (committed == SENDERS).then_some(())
+    })
+    .expect("committed");
+    let each = (kib("VmHWM:").saturating_sub(before) << 10) / SENDERS;
+    println!(
+        "each sender held {} KiB, counted at {} KiB",
+        each >> 10,
+        smeltr::worker::SENDER_BYTES >> 10
+    );
+    assert!(
+        each <= smeltr::worker::SENDER_BYTES,
+        "each sender held {} KiB, counted at {} KiB",
+        each >> 10,
+        smeltr::worker::SENDER_BYTES >> 10
+    );
+}

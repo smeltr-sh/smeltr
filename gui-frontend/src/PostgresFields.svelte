@@ -16,7 +16,7 @@
 
 <SqlConnectionFields value={d} defaultPort={5432} farEnd="destination">
   {#snippet userHelp()}
-    Use a user that may insert into the table. Each worker reads the table's columns and never changes them.
+    Give this user INSERT on the table and USAGE on its schema, and nothing more. Each worker reads the table's columns and never changes them.
   {/snippet}
 </SqlConnectionFields>
 <Field required field="table" label="table">

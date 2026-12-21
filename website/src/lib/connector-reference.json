@@ -7831,7 +7831,7 @@
             "type": "integer",
             "default": 4,
             "examples": [8, 1, 16],
-            "what": "How many transactions each worker writes at once when the destination starts. A worker writes more at once when all of them are busy, up to 64. 1 to 64."
+            "what": "How many transactions each worker writes at once when the destination starts, from 1 to 64. Another opens when all are busy, up to 64."
           },
           {
             "name": "stallAfterSecs",
