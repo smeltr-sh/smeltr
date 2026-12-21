@@ -263,8 +263,9 @@ pub fn decode(v: Encoded<'_>) -> Option<Tag<'_>> {
     })
 }
 
-/// A column converted to `ty` by the declared-type table (`typed::TypedBuilder`): each row that does not fit is
-/// null, and its row number is returned. Its datetimes read as `time` says, and one read with no year takes its year from `now`.
+/// A column converted to `ty` by the declared-type table (`typed::TypedBuilder`): each row that does not fit is null,
+/// and its row number is returned. Its datetimes read as `time` says, and one read with no year takes its year from
+/// `now`.
 pub(crate) fn decode_column(
     col: &Column,
     ty: &DataType,
