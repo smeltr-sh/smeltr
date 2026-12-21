@@ -652,51 +652,42 @@ pub(crate) fn other_key(text: &str, key: &str) -> Option<ArrayRef> {
     Some(json_text([variant::member(keys.get(), key)?], json::write_variant))
 }
 
-/// Each other key of `columns`' row, by the path of the open struct that holds it (`other_keys::Seen`): the members of
-/// each `OTHER_KEYS` column's object on that row, through structs and lists.
-pub(crate) fn keys_of_row(columns: &Columns) -> Vec<(String, String)> {
+/// Returns each other key of `columns`' row, by the path of the open struct that holds it (`other_keys::Seen`). The
+/// keys are read at each open struct's other keys column (`Struct::others`), through structs and lists. `columns` is
+/// cut to `route`, the route's schema (`Schema::route`).
+pub(crate) fn keys_of_row(route: &Schema, columns: &Columns) -> Vec<(String, String)> {
     use arrow_array::cast::AsArray;
-    fn struct_keys(columns: &[ArrayRef], names: &Fields, i: usize, path: &str, out: &mut Vec<(String, String)>) {
-        for (column, field) in columns.iter().zip(names) {
-            if field.name() == OTHER_KEYS {
-                let text = column.as_string::<i32>();
-                if text.is_valid(i)
+    fn keys(array: &ArrayRef, node: &Node, i: usize, path: &str, out: &mut Vec<(String, String)>) {
+        if array.is_null(i) {
+            return;
+        }
+        match &node.kind {
+            Kind::Struct(s) => {
+                let parent = array.as_struct();
+                for (c, (name, child)) in s.fields.iter().enumerate() {
+                    keys(parent.column(c), child, i, &at(path, name), out);
+                }
+                let text = s.others.map(|c| parent.column(c).as_string::<i32>());
+                if let Some(text) = text.filter(|t| t.is_valid(i))
                     && let Some(object) = RowKeys::parse(text.value(i))
                     && let Value::Object(entries) = variant::read(object.get())
                 {
                     out.extend(entries.map(|(key, _)| (path.to_string(), key.to_string())));
                 }
-            } else {
-                array_keys(column, i, &at(path, field.name()), out);
             }
-        }
-    }
-    fn array_keys(array: &ArrayRef, i: usize, path: &str, out: &mut Vec<(String, String)>) {
-        if array.is_null(i) {
-            return;
-        }
-        match array.data_type() {
-            Arrow::Struct(names) => struct_keys(array.as_struct().columns(), names, i, path, out),
-            Arrow::List(_) => {
+            Kind::List(elem, _) => {
                 let list = array.as_list::<i32>();
                 let offsets = list.value_offsets();
                 let path = format!("{path}[]");
                 for e in offsets[i] as usize..offsets[i + 1] as usize {
-                    array_keys(list.values(), e, &path, out);
+                    keys(list.values(), elem, e, &path, out);
                 }
             }
             _ => {}
         }
     }
     let mut out = Vec::new();
-    let batch = &columns.chunk.batch;
-    struct_keys(
-        batch.columns(),
-        batch.schema_ref().fields(),
-        columns.row as usize,
-        "",
-        &mut out,
-    );
+    keys(&columns.chunk.root.0, &route.root, columns.row as usize, "", &mut out);
     out
 }
 
@@ -3072,7 +3063,7 @@ pub(crate) mod tests {
         let route = Schema::route(&record).unwrap();
         let row = row_with_other_keys(&route, 2, r#"{"j":3}"#);
         assert_eq!(
-            keys_of_row(&row),
+            keys_of_row(&route, &row),
             [("o".to_string(), "j".to_string()), (String::new(), "x".to_string())]
         );
         let widened = st(
@@ -3111,7 +3102,7 @@ pub(crate) mod tests {
         let route = Schema::route(&record).unwrap();
         let row = row_with_other_keys(&route, 2, &format!(r#"{{"__trace":3,"{OTHER_KEYS}":4}}"#));
         let mut seen = crate::io::other_keys::Seen::default();
-        let added: Vec<bool> = (keys_of_row(&row).iter())
+        let added: Vec<bool> = (keys_of_row(&route, &row).iter())
             .map(|(path, key)| seen.add(path, key))
             .collect();
         assert_eq!(
@@ -3568,18 +3559,17 @@ pub(crate) mod tests {
         assert!(j.is_null(1), "an element that lacks the key");
     }
 
-    /// A field the record names like the other keys' column is written as its own column. The other keys are still
-    /// read from the struct's `OTHER_KEYS` column, whether one column keeps them or each key is a column of its own.
-    #[test]
-    fn a_field_named_like_the_other_keys_column_is_its_own_column() {
-        use arrow_array::cast::AsArray;
-        use arrow_array::types::Int64Type;
-        let o = |keys: &[(&str, DataType)]| {
-            let mut fields = vec![(OTHER_KEYS, DataType::I64)];
-            fields.extend(keys.iter().cloned());
-            st(&[("o", st(&fields, true))], false)
-        };
-        let route = Schema::route(&o(&[])).unwrap();
+    /// A record whose open struct `o` declares a field named like the other keys' column, with `keys` declared
+    /// after it.
+    pub(crate) fn record_with_a_field_named_other_keys(keys: &[(&str, DataType)]) -> DataType {
+        let mut fields = vec![(OTHER_KEYS, DataType::I64)];
+        fields.extend(keys.iter().cloned());
+        st(&[("o", st(&fields, true))], false)
+    }
+
+    /// A row of `record_with_a_field_named_other_keys(&[])` cut to `route`: `o`'s declared field holds 5, and its other
+    /// keys hold `j`.
+    pub(crate) fn row_with_a_field_named_other_keys(route: &Schema) -> Columns {
         let Arrow::Struct(fields) = route.arrow().field(0).data_type().clone() else {
             panic!("o is a struct")
         };
@@ -3588,14 +3578,27 @@ pub(crate) mod tests {
             Arc::new(StringArray::from(vec![r#"{"j":1}"#])),
         ];
         let o_array: ArrayRef = Arc::new(StructArray::new(fields, columns, None));
-        let row = Columns {
+        Columns {
             chunk: Arc::new(Chunk::new(
                 RecordBatch::try_new(route.arrow().clone(), vec![o_array]).unwrap(),
                 None,
                 Vec::new(),
             )),
             row: 0,
-        };
+        }
+    }
+
+    /// A field the record names like the other keys' column is written as its own column. The other keys are still
+    /// read from the struct's `OTHER_KEYS` column, whether one column keeps them or each key is a column of its own,
+    /// and the row's keys are found there.
+    #[test]
+    fn a_field_named_like_the_other_keys_column_is_its_own_column() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int64Type;
+        let o = record_with_a_field_named_other_keys;
+        let route = Schema::route(&o(&[])).unwrap();
+        let row = row_with_a_field_named_other_keys(&route);
+        assert_eq!(keys_of_row(&route, &row), [("o".to_string(), "j".to_string())]);
         let kept = route
             .clone()
             .with_other_keys(&OtherKeys::Column("rest".into()))
