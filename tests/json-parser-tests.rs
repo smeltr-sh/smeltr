@@ -1651,7 +1651,8 @@ fn undeclared_keys_are_written_as_the_parser_decodes_them() {
 /// object that does not name `#text` refuses it. A number is no text, and does not fit an object.
 #[test]
 fn text_at_a_declared_object_is_its_text() {
-    let declared = r##"t: {"#text": i64, "@a": str}; o: {...}; c: {x: i64}; n: {"#text": i64}; d: {"#text": {"#text": i64}};"##;
+    let declared =
+        r##"t: {"#text": i64, "@a": str}; o: {...}; c: {x: i64}; n: {"#text": i64}; d: {"#text": {"#text": i64}};"##;
     let plan = compile_ok(vec![code(0, &json(declared))]);
     let mut env = Env::new();
     let mut b = Batch::new(&plan.slot_layout, 1, 0);
