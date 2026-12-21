@@ -13,13 +13,16 @@ use arrow_array::{
 };
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
 use object_store::path::Path;
+use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::file::metadata::ParquetMetaData;
 use roaring::RoaringTreemap;
+use tokio_util::bytes::Bytes;
 
 use crate::io::files::Upload;
-use crate::io::objects::Objects;
+use crate::io::objects::{self, Objects};
 use crate::io::parquet::FileWriter;
 use crate::io::table::{self, Chore, ROW_GROUP_BYTES};
+use crate::memory_bank::MemoryGrant;
 
 /// The data files to rewrite together, each group into one file of about `target` bytes, from `files`: each one's
 /// partition, size in bytes and name. A file under three quarters of the target is small, as in Iceberg's own
@@ -64,16 +67,18 @@ pub(crate) fn rewrites<P: Ord, F>(
     groups
 }
 
-/// How a file's column is found among the table's: Delta's by its physical name.
+/// How a file's column is found among the table's: Delta's by its physical name, Iceberg's by its field id.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum By {
     Name,
+    FieldId,
 }
 
 impl By {
     fn key(self, field: &Field) -> Option<&str> {
         match self {
             By::Name => Some(field.name()),
+            By::FieldId => field.metadata().get(PARQUET_FIELD_ID_META_KEY).map(String::as_str),
         }
     }
 }
@@ -118,6 +123,34 @@ pub(crate) struct Inherited {
     pub(crate) by_position: bool,
 }
 
+/// The number a serialized deletion vector starts with, little-endian. Iceberg's deletion vectors take Delta's format
+/// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deletion-vector-format).
+const DV_MAGIC: u32 = 1681511377;
+
+/// The positions a serialized deletion vector names: the magic, then a 64-bit Roaring bitmap in its portable format.
+/// None when `serialized` is no deletion vector.
+pub(crate) fn deleted_positions(serialized: &[u8]) -> Option<RoaringTreemap> {
+    let bitmap = serialized.strip_prefix(&DV_MAGIC.to_le_bytes()[..])?;
+    RoaringTreemap::deserialize_from(bitmap).ok()
+}
+
+/// The serialized deletion vector of `size` bytes stored at `start` of the object at `path`, after its size, 4 bytes
+/// big-endian. None when the size stored is not `size`.
+pub(crate) fn stored_vector(
+    objects: &Objects,
+    path: &Path,
+    start: u64,
+    size: u32,
+    held: &mut MemoryGrant,
+) -> Result<Option<Bytes>, String> {
+    let range = start..start + 4 + u64::from(size);
+    let bytes = objects
+        .ranges(path, std::slice::from_ref(&range), held)?
+        .pop()
+        .unwrap_or_default();
+    Ok((bytes.get(..4) == Some(&size.to_be_bytes()[..])).then(|| bytes.slice(4..)))
+}
+
 /// One data file a rewrite reads.
 pub(crate) struct Input {
     pub(crate) path: Path,
@@ -128,30 +161,39 @@ pub(crate) struct Input {
     pub(crate) inherited: Vec<Inherited>,
 }
 
-/// A file a rewrite wrote: its size, rows and Parquet metadata.
+/// A file a rewrite wrote: its key, size, rows and Parquet metadata.
 pub(crate) struct Rewritten {
+    pub(crate) key: String,
     pub(crate) size: u64,
     pub(crate) rows: u64,
     pub(crate) metadata: ParquetMetaData,
 }
 
-/// The file a rewrite writes: the writer that encodes its rows, and the upload that puts them.
-pub(crate) struct Output {
-    pub(crate) writer: FileWriter,
-    pub(crate) upload: Upload,
-}
-
-/// Writes the rows of `inputs` that are not deleted, and that `kept` keeps, to `output`, as rows of `schema`, their
-/// columns matched `by`.
+/// Writes the rows of `inputs` that are not deleted, and that `kept` keeps of each input by its place, as rows of
+/// `schema`, their columns matched `by`, through `writer` to a new file beside the first input, for `subject`.
 pub(crate) fn rewrite(
     objects: &Objects,
     inputs: &[Input],
     schema: &Arc<ArrowSchema>,
     by: By,
-    kept: impl Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>,
-    output: Output,
+    kept: impl Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>,
+    mut writer: FileWriter,
+    subject: &str,
 ) -> Result<Rewritten, String> {
-    let Output { mut writer, mut upload } = output;
+    let key = match inputs[0].path.as_ref().rsplit_once('/') {
+        Some((folder, _)) => format!("{folder}/{}.parquet", objects::object_id()),
+        None => format!("{}.parquet", objects::object_id()),
+    };
+    let (store, runtime) = (objects.store.clone(), objects.runtime.clone());
+    let mut upload = Upload::new(
+        store,
+        runtime,
+        objects.stall_after,
+        1,
+        Default::default(),
+        subject,
+        &key,
+    )?;
     let table = Arrow::Struct(schema.fields().clone());
     let differ = |array: &ArrayRef, to: &Arrow| -> Result<ArrayRef, String> {
         Err(format!(
@@ -161,7 +203,7 @@ pub(crate) fn rewrite(
     };
     let mut held = objects.memory.grant();
     let mut size = 0;
-    for input in inputs {
+    for (at, input) in inputs.iter().enumerate() {
         let mut position = 0u64;
         table::for_each_batch(objects, &input.path, input.size, None, |batch| {
             let rows = batch.num_rows() as u64;
@@ -175,7 +217,7 @@ pub(crate) fn rewrite(
             let options = RecordBatchOptions::new().with_row_count(Some(batch.len()));
             let batch =
                 RecordBatch::try_new_with_options(schema.clone(), columns, &options).map_err(|e| e.to_string())?;
-            let kept = kept(&batch)?;
+            let kept = kept(at, &batch)?;
             let live: BooleanArray = (0..batch.num_rows())
                 .map(|row| {
                     let deleted = input.deleted.contains(from + row as u64);
@@ -199,6 +241,7 @@ pub(crate) fn rewrite(
     upload.write(tail)?;
     upload.finish()?;
     Ok(Rewritten {
+        key,
         size: size as u64,
         rows,
         metadata,
@@ -329,28 +372,25 @@ mod tests {
                 by_position: false,
             },
         ];
-        let upload = Upload::new(
-            objects.store.clone(),
-            objects.runtime.clone(),
-            objects.stall_after,
-            1,
-            Default::default(),
-            "lake",
-            "t/c.parquet",
-        )
-        .unwrap();
         let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
         // Equality deletes, say, drop v = 5.
-        let kept = |batch: &RecordBatch| {
+        let kept = |_: usize, batch: &RecordBatch| {
             let v = batch.column(0).as_primitive::<Int64Type>();
             Ok(Some(v.iter().map(|v| Some(v != Some(5))).collect()))
         };
         let inputs = [older, newer];
-        let written = rewrite(&objects, &inputs, &schema, By::Name, kept, Output { writer, upload }).unwrap();
+        let written = rewrite(&objects, &inputs, &schema, By::Name, kept, writer, "lake").unwrap();
         assert_eq!(written.rows, 4);
         let bytes = objects
             .runtime
-            .block_on(async { objects.store.get(&Path::from("t/c.parquet")).await?.bytes().await })
+            .block_on(async {
+                objects
+                    .store
+                    .get(&Path::from(written.key.as_str()))
+                    .await?
+                    .bytes()
+                    .await
+            })
             .unwrap();
         assert_eq!(written.size, bytes.len() as u64);
         let read: Vec<RecordBatch> = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
@@ -379,25 +419,8 @@ mod tests {
         .unwrap();
         let inputs = [put(&objects, "t/a.parquet", &file)];
         let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
-        let upload = Upload::new(
-            objects.store.clone(),
-            objects.runtime.clone(),
-            objects.stall_after,
-            1,
-            Default::default(),
-            "lake",
-            "t/c.parquet",
-        )
-        .unwrap();
         let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
-        let failed = rewrite(
-            &objects,
-            &inputs,
-            &schema,
-            By::Name,
-            |_| Ok(None),
-            Output { writer, upload },
-        );
+        let failed = rewrite(&objects, &inputs, &schema, By::Name, |_, _| Ok(None), writer, "lake");
         assert_eq!(
             failed.err().unwrap(),
             "a column is Int32 in a file and Int64 in the table"

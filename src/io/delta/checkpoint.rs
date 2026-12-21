@@ -269,33 +269,26 @@ fn dv_file(root: &Location, dv: &DeletionVector) -> Result<Option<Path>, String>
 /// preceded by its size (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deletion-vector-format).
 pub(crate) fn deleted_rows(log: &Log, root: &Location, dv: &DeletionVector) -> Result<RoaringTreemap, String> {
     let unread = |why: &str| format!("the deletion vector {:?} {why}", dv.path_or_inline_dv);
-    let size = usize::try_from(dv.size_in_bytes).map_err(|_| unread("has a negative size"))?;
+    let size = u32::try_from(dv.size_in_bytes).map_err(|_| unread("has a size no vector has"))?;
     let mut held = log.grant();
     let serialized = match dv_file(root, dv)? {
         None => {
             let mut bytes = z85(&dv.path_or_inline_dv).ok_or_else(|| unread("is not Z85"))?;
-            bytes.truncate(size);
+            bytes.truncate(size as usize);
             Bytes::from(bytes)
         }
         Some(path) => {
             let start = u64::try_from(dv.offset.unwrap_or(0)).map_err(|_| unread("has a negative offset"))?;
-            let range = start..start + 4 + size as u64;
-            let mut fetched = log.objects().ranges(&path, std::slice::from_ref(&range), &mut held)?;
-            let bytes = fetched.pop().unwrap_or_default();
-            if bytes.len() < 4 || u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize != size {
-                return Err(unread("is not the size its file says"));
-            }
-            bytes.slice(4..)
+            compact::stored_vector(log.objects(), &path, start, size, &mut held)?
+                .ok_or_else(|| unread("is not the size its file says"))?
         }
     };
-    if serialized.len() != size || serialized.get(..4) != Some(&DV_MAGIC.to_le_bytes()[..]) {
-        return Err(unread("is not a deletion vector this writer reads"));
+    let not_read = || unread("is not a deletion vector this writer reads");
+    if serialized.len() != size as usize {
+        return Err(not_read());
     }
-    RoaringTreemap::deserialize_from(&serialized[4..]).map_err(|e| unread(&format!("is unreadable: {e}")))
+    compact::deleted_positions(&serialized).ok_or_else(not_read)
 }
-
-/// The number a serialized deletion vector starts with, little-endian.
-const DV_MAGIC: u32 = 1681511377;
 
 /// Returns the bytes `text` holds, Z85-encoded (https://rfc.zeromq.org/spec/32/); `None` when `text` is not Z85.
 fn z85(text: &str) -> Option<Vec<u8>> {

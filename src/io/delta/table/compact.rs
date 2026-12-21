@@ -20,8 +20,7 @@ use crate::core::time::now_millis;
 use crate::io::compact::{self, By, Inherited, Input};
 use crate::io::delta::checkpoint::{self, to_json};
 use crate::io::delta::log::{Action, DeletionVector, DomainMetadata, FileAction, commit_name, each_since, line};
-use crate::io::files::{DataFile, MAX_CONFLICT_RETRIES, Partition, Upload};
-use crate::io::objects;
+use crate::io::files::{DataFile, MAX_CONFLICT_RETRIES, Partition};
 use crate::io::parquet::{FileWriter, WriteOptions};
 use crate::io::table::{self, Chore};
 
@@ -171,26 +170,19 @@ impl DeltaCommitter {
                 input
             })
             .collect();
-        let first = inputs[0].path.as_ref();
-        let key = match first.rsplit_once('/') {
-            Some((folder, _)) => format!("{folder}/{}.parquet", objects::object_id()),
-            None => format!("{}.parquet", objects::object_id()),
-        };
-        let upload = Upload::new(
-            objects.store.clone(),
-            objects.runtime.clone(),
-            objects.stall_after,
-            1,
-            Default::default(),
-            self.log.subject(),
-            &key,
-        )?;
         let writer = FileWriter::of_table(schema.clone(), options, &[]);
-        let output = compact::Output { writer, upload };
-        let written = compact::rewrite(&objects, &inputs, &schema, By::Name, |_| Ok(None), output)?;
+        let written = compact::rewrite(
+            &objects,
+            &inputs,
+            &schema,
+            By::Name,
+            |_, _| Ok(None),
+            writer,
+            self.log.subject(),
+        )?;
         let values = &group[0].0.partition_values;
         let file = DataFile {
-            path: key,
+            path: written.key,
             partition: Partition {
                 table: None,
                 part: 0,

@@ -833,9 +833,11 @@ struct IcebergCommitter {
     metrics: Metrics,
     /// Lost commits, by their snapshot ids.
     lost: Lost<i64>,
-    /// The table as this worker may maintain it (`TableChanges::maintain_table`): while it holds the table, a commit is
-    /// followed by an expiry and, once a day, orphan-file removal. None when nothing here maintains it.
+    /// The table as this worker may maintain it (`TableChanges::maintain_table`), listed for this worker's maintenance.
+    /// None when nothing here maintains it.
     maintained: Option<Listed>,
+    /// The destination's config, which says how compaction writes the table's files where the table does not.
+    config: IcebergDestinationConfig,
 }
 
 /// Returns the table's default spec, and each of its fields' value type and transform, for files written with
@@ -898,30 +900,8 @@ impl Committer for IcebergCommitter {
         }
         let snapshot = self.write_snapshot(files).map_err(CommitError::Transient)?;
         let id = snapshot.snapshot_id;
-        let requirements = [
-            Requirement::TableUuid(self.uuid.clone()),
-            Requirement::RefSnapshotId {
-                r#ref: MAIN.to_string(),
-                snapshot_id: snapshot.parent_snapshot_id,
-            },
-        ];
-        let updates = [
-            Update::AddSnapshot(snapshot),
-            Update::SetSnapshotRef {
-                name: MAIN.to_string(),
-                reference: SnapshotRef {
-                    snapshot_id: id,
-                    kind: "branch".to_string(),
-                    ..self.metadata.refs.get(MAIN).cloned().unwrap_or_default()
-                },
-            },
-        ];
-        match self
-            .catalog
-            .commit(&self.namespace, &self.table, &requirements, &updates)
-        {
-            Ok(committed) => {
-                self.metadata = committed.metadata;
+        match self.commit_snapshot(snapshot) {
+            Ok(()) => {
                 self.lost.clear();
                 Ok(())
             }
@@ -949,7 +929,7 @@ impl Committer for IcebergCommitter {
 }
 
 impl Maintain for IcebergCommitter {
-    fn maintain(&mut self, chore: Chore, _until: Instant) {
+    fn maintain(&mut self, chore: Chore, until: Instant) {
         let objects = self.objects.clone();
         if let Err(why) = objects.waiting(|| self.reload()) {
             tracing::warn!(name: "table_not_maintained", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table could not be read for its upkeep: the next hour's upkeep tries again");
@@ -963,6 +943,9 @@ impl Maintain for IcebergCommitter {
             && let Err(why) = objects.waiting(|| self.sweep(SystemTime::now() - ORPHAN_AGE))
         {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's orphan files could not all be removed: the next day's upkeep tries again");
+        }
+        if let Err(why) = objects.waiting(|| self.compact(chore, until)) {
+            tracing::warn!(name: "files_not_compacted", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's small files could not all be rewritten: the next hour's upkeep tries again");
         }
     }
 }
@@ -1112,6 +1095,7 @@ impl IcebergCommitter {
             metrics,
             lost: Lost::none(),
             maintained: None,
+            config: config.clone(),
             location,
         };
         if maintain_table {
@@ -1144,6 +1128,7 @@ impl IcebergCommitter {
             metrics: self.metrics.clone(),
             lost: Lost::none(),
             maintained: None,
+            config: self.config.clone(),
         }
     }
 
@@ -1178,6 +1163,32 @@ impl IcebergCommitter {
     }
 
     /// Whether a lost commit is in the table as last read.
+    /// Commits `snapshot` as the main branch's head, on its parent.
+    fn commit_snapshot(&mut self, snapshot: Snapshot) -> Result<(), CommitFailure> {
+        let id = snapshot.snapshot_id;
+        let requirements = [
+            Requirement::TableUuid(self.uuid.clone()),
+            Requirement::RefSnapshotId {
+                r#ref: MAIN.to_string(),
+                snapshot_id: snapshot.parent_snapshot_id,
+            },
+        ];
+        let updates = [
+            Update::AddSnapshot(snapshot),
+            Update::SetSnapshotRef {
+                name: MAIN.to_string(),
+                reference: SnapshotRef {
+                    snapshot_id: id,
+                    kind: "branch".to_string(),
+                    ..self.metadata.refs.get(MAIN).cloned().unwrap_or_default()
+                },
+            },
+        ];
+        let committed = (self.catalog).commit(&self.namespace, &self.table, &requirements, &updates)?;
+        self.metadata = committed.metadata;
+        Ok(())
+    }
+
     fn landed(&mut self) -> bool {
         let snapshots = &self.metadata.snapshots;
         self.lost.landed(|id| snapshots.iter().any(|s| s.snapshot_id == *id))
@@ -1209,7 +1220,6 @@ impl IcebergCommitter {
     fn write_snapshot(&self, files: &[DataFile]) -> Result<Snapshot, String> {
         let snapshot_id = snapshot_id();
         let parent = self.metadata.current_snapshot();
-        let sequence_number = self.metadata.last_sequence_number + 1;
         let entries = files
             .iter()
             .map(|file| self.entry(snapshot_id, file))
@@ -1218,6 +1228,19 @@ impl IcebergCommitter {
         if let Some(parent) = parent {
             manifests.extend(self.carried(parent, snapshot_id)?);
         }
+        self.snapshot_of(snapshot_id, manifests, summary(files, &entries, parent))
+    }
+
+    /// The snapshot `snapshot_id` of `manifests`, on the table's current one: its manifest list written, and the row ids
+    /// of the files they add assigned.
+    fn snapshot_of(
+        &self,
+        snapshot_id: i64,
+        mut manifests: Vec<ManifestFile>,
+        summary: BTreeMap<String, String>,
+    ) -> Result<Snapshot, String> {
+        let parent = self.metadata.current_snapshot();
+        let sequence_number = self.metadata.last_sequence_number + 1;
         // Taken from the table as loaded for this attempt: a commit made again assigns row ids again.
         let first_row_id = self.metadata.next_row_id();
         let added_rows = first_row_id.map(|first| manifest::assign_row_ids(&mut manifests, first));
@@ -1236,7 +1259,7 @@ impl IcebergCommitter {
             sequence_number,
             timestamp_ms: now_millis(),
             manifest_list: self.meta.uri(&list_name),
-            summary: summary(files, &entries, parent),
+            summary,
             schema_id: Some(self.schema.schema_id),
             first_row_id,
             added_rows,
@@ -1439,16 +1462,22 @@ fn summary(files: &[DataFile], entries: &[DataFileEntry], parent: Option<&Snapsh
         ("total-position-deletes", 0),
         ("total-equality-deletes", 0),
     ];
-    for (key, added) in totals {
+    add_totals(&mut summary, parent, &totals);
+    summary
+}
+
+/// Adds to `summary` the table's totals after a snapshot on `parent`, each changed as `totals` says, where the
+/// parent's summary has it; a first snapshot's totals start from none.
+fn add_totals(summary: &mut BTreeMap<String, String>, parent: Option<&Snapshot>, totals: &[(&str, i64)]) {
+    for &(key, change) in totals {
         let before = match parent {
             None => Some(0),
             Some(parent) => parent.summary.get(key).and_then(|v| v.parse::<i64>().ok()),
         };
         if let Some(before) = before {
-            summary.insert(key.to_string(), (before + added).to_string());
+            summary.insert(key.to_string(), (before + change).to_string());
         }
     }
-    summary
 }
 
 #[cfg(test)]
@@ -3266,6 +3295,8 @@ mod tests {
         assert!(fake.lock().table.is_none());
     }
 }
+
+mod compact;
 
 #[cfg(test)]
 #[path = "fuzz.rs"]
