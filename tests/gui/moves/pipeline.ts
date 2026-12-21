@@ -44,7 +44,9 @@ export type StepModel =
   // Keeping the parent's fields, so the steps after it still read them.
   | { type: 'unroll'; id: string; field: string; keep: boolean; disabled: boolean }
   // `_raw` looked up in `TABLE`, its value column written under `into`.
-  | { type: 'lookup'; id: string; input: string; table: string; into: string; disabled: boolean };
+  | { type: 'lookup'; id: string; input: string; table: string; into: string; disabled: boolean }
+  // `_raw` read as XML, under an object of its own. The sample's records are not XML, so each is unparsable.
+  | { type: 'parser'; id: string; kind: 'xml'; into: string; disabled: boolean };
 export type StepType = StepModel['type'];
 export const TYPES: readonly StepType[] = [
   'comment',
@@ -57,6 +59,7 @@ export const TYPES: readonly StepType[] = [
   'rename',
   'unroll',
   'lookup',
+  'parser',
 ];
 const LABELS: Record<StepType, string> = {
   comment: 'Comment',
@@ -69,6 +72,7 @@ const LABELS: Record<StepType, string> = {
   rename: 'Rename',
   unroll: 'Unroll',
   lookup: 'Lookup',
+  parser: 'Parser',
 };
 
 /** A branch of an if step, as the index of the step in its list and which of its two lists. */
@@ -235,6 +239,14 @@ async function fill(j: Journey, card: Locator, step: StepModel) {
       await card.getByRole('textbox', { name: 'write into' }).fill(step.into);
       await card.getByRole('checkbox', { name: 'value', exact: true }).check();
       break;
+    case 'parser': {
+      step.into = `x${n}`;
+      const box = card.getByRole('textbox', { name: 'write into' });
+      // Advanced is open where it holds something set.
+      if (!(await box.isVisible())) await card.getByRole('button', { name: /^Advanced/ }).click();
+      await box.fill(step.into);
+      break;
+    }
     case 'call':
     case 'unroll':
       return;
@@ -257,7 +269,7 @@ async function pickFields(j: Journey, card: Locator, step: StepModel & { type: '
     })),
   );
   const paths = rows.map((r) => r.path);
-  const given = paths.filter((f) => !/^[fgl]\d+(\.|$)/.test(f));
+  const given = paths.filter((f) => !/^[fglx]\d+(\.|$)/.test(f));
   const under = (f: string, a: string) => f.startsWith(`${a}.`);
   // A removed object takes what is under it, so a name under one leaves the list.
   const settle = (names: Set<string>) =>
@@ -372,6 +384,10 @@ const add: Move = {
         await card.getByRole('textbox', { name: 'input field' }).fill(step.input);
         await card.getByRole('combobox', { name: 'lookup table' }).selectOption(step.table);
         await card.getByRole('combobox', { name: 'key / match column' }).selectOption('key');
+        break;
+      case 'parser':
+        step = { type, id, kind: 'xml', into: '', disabled: false };
+        await card.getByRole('combobox', { name: 'format' }).selectOption('xml');
         break;
     }
     list.steps.splice(at, 0, step);
@@ -736,6 +752,7 @@ export async function savedSteps(api: Api): Promise<StepModel[]> {
     input?: string;
     table?: string;
     into?: string;
+    kind?: { type: 'xml' };
   };
   const of = (d: Dto): StepModel => {
     switch (d.type) {
@@ -793,6 +810,14 @@ export async function savedSteps(api: Api): Promise<StepModel[]> {
           id: d.id,
           input: d.input!,
           table: d.table!,
+          into: d.into!,
+          disabled: d.disabled!,
+        };
+      case 'parser':
+        return {
+          type: 'parser',
+          id: d.id,
+          kind: d.kind!.type,
           into: d.into!,
           disabled: d.disabled!,
         };
@@ -956,7 +981,8 @@ export function expected(model: Model, steps = model.editing): Shown[] {
         'body' in s ? `${s.body.split('\n').filter((l) => l.trim()).length} line(s) of code` : '',
       rename: () => ('to' in s ? `${s.from} → ${s.to || '…'}` : ''),
       unroll: () => ('keep' in s ? `${s.field}${s.keep ? ' (keeps parent fields)' : ''}` : ''),
-      lookup: () => ('into' in s ? `${s.table}  ${s.input} → ${s.into}.value` : ''),
+      lookup: () => ('table' in s ? `${s.table}  ${s.input} → ${s.into}.value` : ''),
+      parser: () => ('kind' in s ? `_raw as XML into ${s.into}` : ''),
     }[s.type]();
     return {
       type: LABELS[s.type],
