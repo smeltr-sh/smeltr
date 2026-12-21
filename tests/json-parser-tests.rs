@@ -1668,3 +1668,18 @@ fn text_at_a_declared_object_is_its_text() {
     assert_eq!(kinds.len(), 2, "{kinds:?}");
     b.reclaim(&mut env.pool);
 }
+
+/// Text declared as an object after the parse, where the record already holds it, is that object's `#text` as it is
+/// at the parser.
+#[test]
+fn text_declared_as_an_object_downstream_is_its_text() {
+    let source = r##"Object.assign($, json(_raw)); t: {"#text": i64} = t;"##;
+    let plan = compile_ok(vec![code(0, source)]);
+    let mut env = Env::new();
+    let mut b = Batch::new(&plan.slot_layout, 1, 0);
+    seed_raw(&mut env, &mut b, &[r#"{"t":"42"}"#]);
+    let rows = env.run(&plan, &mut b);
+    assert_eq!(parsed(&rows[0])["t"], serde_json::json!({"#text": 42}));
+    assert!(env.errors.entries().is_empty());
+    b.reclaim(&mut env.pool);
+}

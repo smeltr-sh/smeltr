@@ -624,27 +624,32 @@ impl<'d> Spread<'d> {
     /// Walk `entries`, a variant object's, as the row's keys.
     fn walk(&mut self, entries: variant::Entries<'d>, pool: &mut BufferPool) {
         for (k, v) in entries {
-            let arrives = match variant::read(v) {
-                Value::Object(_) => Arrives::Object,
-                Value::Str(_) => Arrives::Text,
-                _ => Arrives::Other,
-            };
-            match self.enter(Cow::Borrowed(k), arrives) {
-                Step::Into => {
-                    if let Value::Object(inner) = variant::read(v) {
-                        self.walk(inner, pool);
-                    }
-                }
-                Step::Whole => tag::emit(v, &mut self.whole(pool)),
-                Step::Copy => {
-                    self.copy().0.extend_from_slice(v.bytes());
-                    self.copied();
-                }
-                Step::Refused => self.refused(v),
-                Step::Skip => {}
-            }
-            self.leave();
+            self.walk_key(Cow::Borrowed(k), v, pool);
         }
+    }
+
+    /// Walk `v` at `key` of the object the walk is at.
+    fn walk_key(&mut self, key: Cow<'d, str>, v: Encoded<'d>, pool: &mut BufferPool) {
+        let arrives = match variant::read(v) {
+            Value::Object(_) => Arrives::Object,
+            Value::Str(_) => Arrives::Text,
+            _ => Arrives::Other,
+        };
+        match self.enter(key, arrives) {
+            Step::Into => {
+                if let Value::Object(inner) = variant::read(v) {
+                    self.walk(inner, pool);
+                }
+            }
+            Step::Whole => tag::emit(v, &mut self.whole(pool)),
+            Step::Copy => {
+                self.copy().0.extend_from_slice(v.bytes());
+                self.copied();
+            }
+            Step::Refused => self.refused(v),
+            Step::Skip => {}
+        }
+        self.leave();
     }
 
     /// Note a value landing at the walk's key: under every name above it, and at the key's own node. Whether that
@@ -922,6 +927,12 @@ impl Scanner for Variant {
             Value::Object(entries) => {
                 spread.row(row, pool);
                 spread.walk(entries, pool);
+                Some(true)
+            }
+            // Text where the declared object takes it is that object's `#text` (`typed::takes_text`).
+            Value::Str(_) if spread.takes_text() => {
+                spread.row(row, pool);
+                spread.walk_key(Cow::Borrowed(typed::TEXT), v.get(row), pool);
                 Some(true)
             }
             Value::Null => None,
