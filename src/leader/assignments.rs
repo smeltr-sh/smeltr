@@ -378,6 +378,12 @@ fn settle(
         if !fewer {
             store.assign(group, &key, worker)?;
             let kind = key.kind.as_str();
+            let moved = match key.kind {
+                AssignmentKind::Source => {
+                    "another worker took over this source and will resume reading from the last saved position"
+                }
+                AssignmentKind::Table => "another worker took over maintenance for this table",
+            };
             match &from {
                 Some(from) if from != worker => tracing::info!(
                     name: "assignment_moved", target: "heartbeats",
@@ -386,7 +392,7 @@ fn settle(
                     %group,
                     %from,
                     to = %worker,
-                    "an assignment moved to another worker; a source resumes there from the saved progress"
+                    "{moved}"
                 ),
                 Some(_) => {}
                 None => tracing::info!(
