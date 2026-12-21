@@ -64,7 +64,7 @@
             "prs": [1598]
           },
           {
-            "text": "A Parser step can now read CEF. Choose CEF as its format, then declare its fields or use Suggest fields, as for JSON. Starting a pipeline from a CEF capture now gives a CEF Parser step. Before, it gave a Code step.",
+            "text": "To parse Common Event Format (CEF) logs, choose CEF in a Parser step. Declare fields manually or select Suggest fields. When you start a pipeline from a CEF capture, Smeltr now adds a Parser step instead of a Code step.",
             "prs": [1651]
           }
         ]

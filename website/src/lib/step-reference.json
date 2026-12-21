@@ -71,7 +71,7 @@
                 "value": {
                   "type": "cef"
                 },
-                "what": "Reads one ArcSight Common Event Format line. See [CEF](#cef)."
+                "what": "Reads one ArcSight Common Event Format event. See [CEF](#cef)."
               },
               {
                 "value": {
@@ -448,7 +448,7 @@
       {
         "type": "cef",
         "name": "CEF",
-        "summary": "Reads one ArcSight Common Event Format line.",
+        "summary": "Reads one ArcSight Common Event Format event.",
         "settings": []
       },
       {

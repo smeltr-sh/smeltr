@@ -1256,8 +1256,9 @@
                       <code>{'{'}"geo.city": …{'}'}</code>. On, it splits into a path,
                       <code>{'{'}"geo": {'{'}"city": …{'}'}{'}'}</code>.
                     {:else if parserKind.type === 'cef'}
-                      Off by default for CEF: the key <code>ad.user</code> is one key. On, it splits
-                      into a path, <code>ad: {'{'}user: …{'}'}</code>.
+                      By default, CEF keeps <code>ad.user</code> as one field name. Turn this on if
+                      you want a field named <code>user</code> inside an object named
+                      <code>ad</code>.
                     {:else if parserKind.type === 'csv'}
                       On by default for CSV: the column <code>src.ip</code> becomes
                       <code>src: {'{'}ip: …{'}'}</code>. Off, <code>src.ip</code> is one key.
