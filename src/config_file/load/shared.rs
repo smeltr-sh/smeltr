@@ -19,8 +19,9 @@ pub(super) use crate::io::settings::{
     GcsAccess, HttpDestinationConfig, IcebergDestinationConfig, KafkaDelivery, KafkaDestinationConfig, KafkaProps,
     KafkaService, KafkaSourceConfig, ListPlace, ListStart, LogAnalyticsDestinationConfig, Newlines, ObjectFormat,
     ObjectQueue, ObjectSourceConfig, ObjectsDestinationConfig, OktaSignIn, OtlpDestinationConfig,
-    PrometheusDestinationConfig, ReadWhen, RemoteWriteVersion, RequestBody, S3Access, SftpAccess, SftpCredential,
-    SftpStore, SourceKind, SplunkHecDestinationConfig, StartPosition, StopPosition, Tls, Transport, UnityCatalogTable,
+    PostgresDestinationConfig, PrometheusDestinationConfig, ReadWhen, RemoteWriteVersion, RequestBody, S3Access,
+    SftpAccess, SftpCredential, SftpStore, SourceKind, SplunkHecDestinationConfig, StartPosition, StopPosition, Tls,
+    Transport, UnityCatalogTable,
 };
 pub(super) use crate::io::trust::Side;
 pub(super) use crate::metrics::MetricsSourceConfig;
@@ -177,9 +178,8 @@ pub(super) fn to_stop(stop: StopPositionDto) -> StopPosition {
 /// The consumer group a Kafka source that names none reads as outside any worker group.
 pub(super) const DEFAULT_GROUP_ID: &str = "smeltr";
 
-/// The database an SQL source connects to, from its connection settings alone.
-pub(super) fn sql_database(sql: &SqlSourceDto) -> crate::io::settings::SqlDatabase {
-    let kind = sql.kind;
+/// The database a connection of `kind` reaches, from its connection settings alone.
+pub(super) fn sql_database(sql: &SqlConnectionDto, kind: SqlKind) -> crate::io::settings::SqlDatabase {
     let (host, port, database, user) = (
         sql.host.trim().to_string(),
         sql.port(kind),
@@ -208,6 +208,47 @@ pub(super) fn sql_database(sql: &SqlSourceDto) -> crate::io::settings::SqlDataba
             password,
             encrypted,
         }),
+    }
+}
+
+/// Refuses a connection that names no host, database or user, port 0, or `tls`, its TLS settings, with TLS turned
+/// off. `what` names its source or destination, and `database` says what the database is for.
+pub(super) fn check_sql_connection(
+    sql: &SqlConnectionDto,
+    tls: &TlsDto,
+    what: &str,
+    database: &str,
+    errors: &mut ItemErrors<'_>,
+) {
+    let SqlConnectionDto {
+        host,
+        port,
+        database: name,
+        user,
+        encrypted,
+        password: _,
+    } = sql;
+    if tls.is_set() && *encrypted == SqlTlsDto::Disable {
+        errors.at("certificate").push(format!(
+            "{what} sets TLS and turns it off, so nothing its certificate or trusted authorities say would be \
+                     used. Set `TLS` to \"require\", or take them off it"
+        ));
+    }
+    for (field, value, names) in [
+        ("host", host, "the database server's host name or address"),
+        ("database", name, database),
+        ("user", user, "the user it connects as"),
+    ] {
+        if value.trim().is_empty() {
+            errors
+                .at(field)
+                .push(format!("{what} names no `{field}`; give {names}"));
+        }
+    }
+    if *port == Some(0) {
+        errors
+            .at("port")
+            .push(format!("{what} connects to port 0; give the server's `port`"));
     }
 }
 
@@ -2163,9 +2204,13 @@ pub(super) fn check_http_delivery(d: &HttpDelivery<'_>, errors: &mut ItemErrors<
             d.limit_why
         ));
     }
-    let Some(in_flight) = d.in_flight else {
-        return;
-    };
+    if let Some(in_flight) = d.in_flight {
+        check_in_flight(d.id, in_flight, errors);
+    }
+}
+
+/// Refuses a destination that starts at no senders, or more than it may have.
+pub(super) fn check_in_flight(id: &str, in_flight: InFlight, errors: &mut ItemErrors<'_>) {
     if in_flight.0 == 0 || in_flight.0 > crate::io::settings::MAX_SENDERS {
         errors.at("inFlight").push(format!(
             "destination {id:?} starts at {} concurrent requests; it must be between 1 and \

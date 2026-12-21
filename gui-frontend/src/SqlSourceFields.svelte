@@ -11,10 +11,8 @@
   import { onDestroy } from 'svelte';
   import Field from './Field.svelte';
   import InlineError from './InlineError.svelte';
-  import Nested from './Nested.svelte';
   import Advanced from './Advanced.svelte';
-  import TlsFields from './TlsFields.svelte';
-  import SecretRefInput from './SecretRefInput.svelte';
+  import SqlConnectionFields from './SqlConnectionFields.svelte';
   import ValidatedField from './ValidatedField.svelte';
   import { CaptureSession, groupToAsk } from './captureSession.svelte';
   import { cellText, settled, valueAt } from './capture';
@@ -294,60 +292,12 @@
     ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`;
 </script>
 
-<div class="pair">
-  <Field required field="host" label="host">
-    <input type="text" bind:value={source.host} placeholder="db.internal" />
-  </Field>
-  <Field optional field="port" label="port">
-    <LimitedInput
-      value={source.port}
-      limit={{ min: 1, max: 65535, default: defaultPort }}
-      onchange={(n) => (source.port = n)}
-    />
-  </Field>
-</div>
-<div class="pair">
-  <Field required field="database" label="database">
-    <input type="text" bind:value={source.database} />
-  </Field>
-  <Field required field="user" label="user">
-    {#snippet help()}
-      A user that can only read. smeltr runs only a <code>SELECT</code> or a <code>WITH</code>, in a
-      read-only transaction, but the database is what enforces it.
-    {/snippet}
-    <input type="text" bind:value={source.user} />
-  </Field>
-</div>
-<Field optional field="password" label="password" group>
-  <SecretRefInput
-    accepts={['text']}
-    value={source.password}
-    label="password"
-    onchange={(v) => (source.password = v === '' ? undefined : v)}
-  />
-</Field>
-<Field field="tls" label="TLS">
-  <select
-    value={source.tls ?? 'require'}
-    onchange={(e) => {
-      const v = e.currentTarget.value as 'require' | 'disable';
-      source.tls = v === 'require' ? undefined : v;
-      if (v === 'disable') {
-        source.certificate = undefined;
-        source.trustedAuthorities = undefined;
-        source.trustPublic = undefined;
-      }
-    }}
-  >
-    <option value="require">require &mdash; encrypted, the server verified</option>
-    <option value="disable">disable &mdash; everything in the clear, the password too</option>
-  </select>
-</Field>
-{#if (source.tls ?? 'require') === 'require'}
-  <Nested>
-    <TlsFields value={source} farEnd="source" />
-  </Nested>
-{/if}
+<SqlConnectionFields value={source} {defaultPort} farEnd="source">
+  {#snippet userHelp()}
+    A user that can only read. smeltr runs only a <code>SELECT</code> or a <code>WITH</code>, in a
+    read-only transaction, but the database is what enforces it.
+  {/snippet}
+</SqlConnectionFields>
 
 <Field required field="query" label="query" group>
   {#snippet help()}
@@ -738,16 +688,6 @@
 {/if}
 
 <style>
-  .pair {
-    display: flex;
-    gap: 0.8rem;
-    align-items: flex-start;
-  }
-
-  .pair > :global(*) {
-    flex: 1;
-  }
-
   input,
   select,
   .statement,
