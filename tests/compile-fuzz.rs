@@ -41,7 +41,7 @@ use smeltr::plan::resolve::{binop_result, unop_result};
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::{code, pipeline, raw_batch};
 
-const SEEDS: u64 = 400;
+const SEEDS: u64 = 800;
 
 /// The record's declarations and its parse, step 0 of every program.
 const HEAD: &str = "a: i64; b: i64; f: f64; s: str; u: str; bo: bool; by: bytes; t: datetime; d: duration; \
@@ -216,7 +216,7 @@ fn hint(f: StdFunc, i: usize) -> &'static [&'static str] {
         (ParseUrl, 0) => &["\"http://a.b.example.co.uk:8080/p?q=1#f\"", "\"x\""],
         (RegisteredDomain, 0) => &["\"www.example.co.uk\"", "\"localhost\""],
         (ParseUserAgent, 0) => &["\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0 Safari/537.36\""],
-        (UrlDecode | HtmlStrip, 0) => &["\"a%20b\"", "\"<b>x</b>\""],
+        (UrlDecode | HtmlStrip | HtmlDecode, 0) => &["\"a%20b\"", "\"<b>x</b>\""],
         (ParseDuration, 0) => &["\"PT1S\"", "\"1h\"", "\"5s\""],
         (ParseTime, 0) => &["\"2024-01-02\"", "\"2024-01-02T03:04:05Z\"", "\"02/01/2024 03:04\""],
         _ => &[],

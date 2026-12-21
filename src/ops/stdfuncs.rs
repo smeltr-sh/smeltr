@@ -494,6 +494,7 @@ stdfuncs! {
     KvRebuild   "kvRebuild"   = some(rebuildops::kv_rebuild);  [Str, Array, Str, Str, Str, Bool, Bool] => (Str);
     UrlDecode   "urlDecode"   = some(webops::url_decode);      [Str] => (Str);
     HtmlStrip   "htmlStrip"   = some(webops::html_strip);      [Str] => (Str);
+    HtmlDecode  "htmlDecode"  = some(webops::html_decode);     [Str] => (Str);
     ParseUrl    "parseUrl"    = some(webops::parse_url);       [Str] => (object webops::URL_PARTS);
     RegisteredDomain "registeredDomain" = some(webops::registered_domain); [Str] => (object webops::DOMAIN_PARTS);
     ParseUserAgent "parseUserAgent" = some(useragent::parse_user_agent); [Str] => (object useragent::USER_AGENT);

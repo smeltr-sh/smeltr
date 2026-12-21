@@ -3268,6 +3268,23 @@
           ]
         },
         {
+          "name": "htmlDecode",
+          "signature": "text.htmlDecode()",
+          "summary": "Returns the text with each character reference replaced by its character. A reference is read as `htmlStrip()` reads it: a number, `&#233;` or `&#xE9;`, or one of HTML 4's names, such as `&amp;`, `&nbsp;` or `&ouml;`. A reference that is not valid stays as it is. Tags stay as they are.",
+          "examples": [
+            {
+              "expr": "\"Login&nbsp;failed\".htmlDecode()",
+              "result": "\"Login\u00a0failed\"",
+              "note": "`&nbsp;` is a no-break space"
+            },
+            {
+              "expr": "\"<b>caf&eacute;</b> &bogus;\".htmlDecode()",
+              "result": "\"<b>café</b> &bogus;\"",
+              "note": "tags and unread references stay"
+            }
+          ]
+        },
+        {
           "name": "parseUrl",
           "signature": "text.parseUrl()",
           "summary": "A URL's parts as an object: `domain`, `fragment`, `path`, `extension`, `port`, `query`, `scheme`, `user_info`, `username` and `password`. Text that reads as an RFC 3986 URI or relative reference, such as a bare path, has its path, query, fragment and user info decoded. An `http`, `https`, `ftp`, `file` or `jar` URL that does not, holding a space or a `|` say, is split as written, undecoded. `extension` is what follows the last `.` of the path's last segment. `username` is the user info up to its first `:`, all of it where there is none, and `password` what follows that `:`. A part the URL lacks is null. Other languages call this `urlparse`.",
