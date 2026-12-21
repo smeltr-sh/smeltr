@@ -7814,10 +7814,6 @@
                 "what": "Writes them as JSON text, in the column `otherKeysColumn` names."
               },
               {
-                "value": "each",
-                "what": "Gives each key a column of its own, named for the key and added the first time the key arrives."
-              },
-              {
                 "value": "drop",
                 "what": "Leaves them out."
               }

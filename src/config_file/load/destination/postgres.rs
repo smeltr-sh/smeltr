@@ -61,6 +61,12 @@ impl DestinationSpec for PostgresDestinationDto {
         check_in_flight(id, *in_flight, errors);
         check_stall_after(*stall_after_secs, id, errors);
         check_other_keys(id, true, *other_keys, other_keys_column, errors);
+        // A column for each key would need the table changed, which this destination never does.
+        if *other_keys == Some(OtherKeysDto::Each) {
+            errors.at("otherKeys").push(format!(
+                "{what} sets `other keys` to \"each\", which needs a column added for each key, and smeltr never changes a PostgreSQL table; set it to \"column\" or \"drop\""
+            ));
+        }
     }
 
     fn to_kind(&self) -> DestinationKind {

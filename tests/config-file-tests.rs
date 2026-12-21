@@ -7026,3 +7026,29 @@ fn an_old_lookup_step_with_keyword_names_upgrades_to_code_that_compiles() {
     }"#;
     assert_eq!(refusal(json), "");
 }
+
+/// A PostgreSQL destination names the table it writes, and writes the other keys in a column or drops them: a column
+/// for each key would need the table changed.
+#[test]
+fn a_postgres_destination_names_its_table_and_takes_no_column_for_each_key() {
+    let postgres = |table: &str, extra: &str| {
+        cfg(
+            &format!(
+                r#"{{"id":"pg","type":"postgres","host":"db.internal","database":"logs","user":"w",
+                    "table":"{table}"{extra}}}"#
+            ),
+            EMPTY_PIPELINE,
+            r#"{"id":"r","source":"s","pipeline":"p","deliver":[{"to":["pg"]}]}"#,
+        )
+    };
+    for extra in ["", r#","otherKeys":"drop""#, r#","otherKeysColumn":"extra""#] {
+        let json = postgres("web.access_log", extra);
+        assert!(refusal(&json).is_empty(), "{json}: {}", refusal(&json));
+    }
+    for (json, field, says) in [
+        (postgres(" ", ""), "table", "names no `table`"),
+        (postgres("t", r#","otherKeys":"each""#), "otherKeys", "never changes a PostgreSQL table"),
+    ] {
+        assert!(refused_at(&json, field, says), "{json}: {}", refusal(&json));
+    }
+}

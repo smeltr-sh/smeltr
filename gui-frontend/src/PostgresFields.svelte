@@ -32,7 +32,7 @@
     d.otherKeysColumn !== undefined ||
     requestDeliveryModified(d, 'maxRequestBytes', 0)}
 >
-  <OtherKeysField value={d} />
+  <OtherKeysField value={d} each={false} />
   <RequestDelivery value={d} requests="Transactions" />
 </Advanced>
 

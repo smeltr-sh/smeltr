@@ -187,3 +187,27 @@ it('edits a PostgreSQL destination’s connection and table, and leaves the port
   flushSync();
   expect(destination).toMatchObject({ tls: 'disable' });
 });
+
+it('offers a PostgreSQL destination its other keys in one column or dropped, never a column each', () => {
+  const destination = $state<DestinationDto>({
+    id: 'out',
+    type: 'postgres',
+    host: 'db.internal',
+    database: 'logs',
+    user: 'w',
+    table: 't',
+    // Set, so Advanced starts open.
+    otherKeys: 'drop',
+  });
+  const target = document.body.appendChild(document.createElement('div'));
+  shown = mount(DestinationFields, {
+    target,
+    props: { destination, kafka: NO_KAFKA_FACTS },
+  });
+  flushSync();
+  const otherKeys = [...target.querySelectorAll('select')].find((s) =>
+    [...s.options].some((o) => o.value === 'drop'),
+  )!;
+  expect([...otherKeys.options].map((o) => o.value)).toEqual(['column', 'drop']);
+  expect(target.textContent).not.toContain('a column each');
+});
