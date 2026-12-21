@@ -83,6 +83,17 @@ impl By {
     }
 }
 
+/// Returns `array`, a column of a file written before the table widened its type, cast to the table's type `to`. For
+/// example, a 32-bit integer becomes a 64-bit one. Err when a value does not fit `to`.
+pub(crate) fn cast(array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
+    let fails = arrow_cast::CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    arrow_cast::cast_with_options(array, to, &fails)
+        .map_err(|e| format!("a column is {} in a file and {to} in the table: {e}", array.data_type()))
+}
+
 /// Returns `array` as a column of type `to`. Fields are matched `by`. A struct field `array` lacks is filled with null,
 /// and one `to` lacks is dropped. Any other difference of type is `differ`'s to settle, and Err is `differ`'s.
 pub(crate) fn conform(
@@ -196,16 +207,6 @@ pub(crate) fn rewrite(
         &key,
     )?;
     let table = Arrow::Struct(schema.fields().clone());
-    // A file written before the table widened a column's type, such as a 32-bit to a 64-bit integer, holds the
-    // narrower type, so it is cast to the table's.
-    let differ = |array: &ArrayRef, to: &Arrow| -> Result<ArrayRef, String> {
-        let fails = arrow_cast::CastOptions {
-            safe: false,
-            ..Default::default()
-        };
-        arrow_cast::cast_with_options(array, to, &fails)
-            .map_err(|e| format!("a column is {} in a file and {to} in the table: {e}", array.data_type()))
-    };
     let mut held = objects.memory.grant();
     let mut size = 0;
     for (at, input) in inputs.iter().enumerate() {
@@ -214,7 +215,7 @@ pub(crate) fn rewrite(
             let rows = batch.num_rows() as u64;
             let from = position;
             position += rows;
-            let batch = conform(&(Arc::new(StructArray::from(batch)) as ArrayRef), &table, by, &differ)?;
+            let batch = conform(&(Arc::new(StructArray::from(batch)) as ArrayRef), &table, by, &cast)?;
             let mut columns = batch.as_struct().columns().to_vec();
             for inherited in &input.inherited {
                 columns[inherited.column] = filled(&columns[inherited.column], inherited, from);
