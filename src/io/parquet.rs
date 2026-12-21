@@ -956,7 +956,7 @@ fn parquet_variant(variants: &BinaryArray, fields: &Fields) -> ArrayRef {
     Arc::new(StructArray::new(fields.clone(), children, nulls(valid)))
 }
 
-/// How a value of the rows is written, as `unfit_at` checks it.
+/// How a value is written, as `unfit_at` checks it.
 #[derive(Clone, Copy)]
 struct Written<'a> {
     /// The node of `own` the value is cut to.
@@ -965,12 +965,12 @@ struct Written<'a> {
     to: &'a Arrow,
     /// What the fields of the nearest struct at or below `to` take when a row does not write them (`WriteDefault`).
     defaults: &'a [WriteDefault],
-    /// What the file holds of each struct's `OTHER_KEYS` column.
+    /// Whether the file keeps each struct's `OTHER_KEYS` column under the setting's name, or expands it.
     others: Others,
 }
 
-/// Returns why value `i` of `array` cannot be written `as_written`, naming the value by `path`. `path` is called only
-/// when the value is unfit.
+/// Returns why value `i` of `array` cannot be written `as_written`, naming the value by `path`, which is called only
+/// when the value is unfit. None when it can be written.
 fn unfit_at(
     array: &ArrayRef,
     variants: Option<&ArrayRef>,
@@ -995,7 +995,8 @@ fn unfit_at(
                 let parent = array.as_struct();
                 let path = || at(&path(), name);
                 let default = defaults.get(f);
-                // A file that keeps the other keys writes them under the column's name: the one column the rows lack.
+                // A file that keeps the other keys writes the batch's `OTHER_KEYS` column under the setting's name, which is
+                // the one column the rows lack by name.
                 let kept = (others == Others::Kept)
                     .then(|| parent.column_by_name(OTHER_KEYS))
                     .flatten();
@@ -3416,7 +3417,7 @@ pub(crate) mod tests {
         assert!(batch.column(1).is_null(1));
     }
 
-    /// A table whose other keys' column holds no null takes a row that has other keys, at any depth.
+    /// A table whose column for the other keys holds no null takes a row that has other keys, at any depth.
     #[test]
     fn a_required_other_keys_column_takes_a_row_with_other_keys() {
         let route = Schema::route(&record_with_other_keys()).unwrap();

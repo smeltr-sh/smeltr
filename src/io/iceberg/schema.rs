@@ -1459,7 +1459,7 @@ mod tests {
         );
     }
 
-    /// A required other keys' column, at any depth, takes a row that has other keys (`parquet::Schema::unfit`).
+    /// A required column for the other keys, at any depth, takes a row that has other keys (`parquet::Schema::unfit`).
     #[test]
     fn a_required_other_keys_column_takes_a_row_with_other_keys() {
         use crate::io::parquet::tests::{record_with_other_keys, row_with_other_keys};

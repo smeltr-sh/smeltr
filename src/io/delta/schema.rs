@@ -1713,7 +1713,7 @@ mod tests {
         );
     }
 
-    /// An other keys' column that is not nullable, at any depth, takes a row that has other keys
+    /// A column for the other keys that is not nullable, at any depth, takes a row that has other keys
     /// (`parquet::Schema::unfit`).
     #[test]
     fn an_other_keys_column_that_is_not_nullable_takes_a_row_with_other_keys() {
