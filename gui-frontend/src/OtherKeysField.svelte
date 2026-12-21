@@ -7,7 +7,8 @@
   import Nested from './Nested.svelte';
   import type { OtherKeys } from './api';
 
-  let { value }: { value: OtherKeys } = $props();
+  /** `each` is offered only where the destination can give a key a column of its own. */
+  let { value, each = true }: { value: OtherKeys; each?: boolean } = $props();
 </script>
 
 <Field field="otherKeys" label="other keys">
@@ -15,9 +16,11 @@
     Keys an object holds that no field declares.<br />
     <code>one column</code>: all of them in one object, written as JSON text, in the column named
     below.<br />
-    <code>a column each</code>: a column for each key. The destination adds it when the key first
-    arrives, unless it writes a table with <code>evolve schema</code> off: then it refuses the row.<br
-    />
+    {#if each}
+      <code>a column each</code>: a column for each key. The destination adds it when the key first
+      arrives, unless it writes a table with <code>evolve schema</code> off: then it refuses the
+      row.<br />
+    {/if}
     <code>drop</code>: not written.
   {/snippet}
   <select
@@ -31,7 +34,7 @@
     }}
   >
     <option value="column">one column</option>
-    <option value="each">a column each</option>
+    {#if each}<option value="each">a column each</option>{/if}
     <option value="drop">drop</option>
   </select>
 </Field>
