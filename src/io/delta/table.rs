@@ -3328,6 +3328,54 @@ mod tests {
     }
 
     #[test]
+    fn compaction_removes_a_group_whose_rows_are_all_deleted_and_adds_no_file() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str)]);
+        let mut committer = table.open(&record, &[]).unwrap();
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 1 << 20,
+        });
+        let files = [written(&table, &committer, &["x"]), written(&table, &committer, &["y"])];
+        committer.commit(&files).unwrap();
+        // Another writer deletes the one row of each file, in a deletion vector file of its own: a version, then the
+        // vector's size, its magic number and bitmap, and a checksum.
+        for (at, file) in files.iter().enumerate() {
+            let mut vector = 1681511377u32.to_le_bytes().to_vec();
+            roaring::RoaringTreemap::from_iter([0u64])
+                .serialize_into(&mut vector)
+                .unwrap();
+            let mut dv_file = vec![1];
+            dv_file.extend((vector.len() as u32).to_be_bytes());
+            dv_file.extend(&vector);
+            dv_file.extend([0; 4]);
+            let dv_path = Path::from(format!("tbl/dv{at}.bin"));
+            table
+                .runtime
+                .block_on(table.store.inner.put(&dv_path, dv_file.into()))
+                .unwrap();
+            let mut add = committer.add(file, 0).unwrap();
+            let remove = json!({"path": add["path"], "dataChange": true, "deletionTimestamp": 1, "size": add["size"]});
+            add["deletionVector"] = json!({"storageType": "p", "pathOrInlineDv": format!("s3://b/tbl/dv{at}.bin"),
+                "offset": 1, "sizeInBytes": vector.len(), "cardinality": 1});
+            table.put(
+                committer.snapshot.version + 1,
+                &[json!({"remove": remove}), json!({"add": add})],
+            );
+            committer.advance().unwrap();
+        }
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+
+        let version = committer.snapshot.version;
+        assert_eq!(committer.compact(Maintenance::Daily, an_hour()), Ok(1));
+        let actions = table.commit(version + 1).unwrap();
+        assert_eq!(actions.iter().filter(|a| a.get("remove").is_some()).count(), 2);
+        assert!(adds(&actions).is_empty(), "{actions:?}");
+    }
+
+    #[test]
     fn the_live_files_compaction_reads_stay_charged_while_they_are_held() {
         let table = Table::new();
         let record = st(&[("a", DataType::Str)]);

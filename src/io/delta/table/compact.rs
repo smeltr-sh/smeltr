@@ -228,7 +228,8 @@ impl DeltaCommitter {
             self.log.subject(),
         )?;
         let values = &group[0].0.partition_values;
-        let file = DataFile {
+        // A group whose rows were all deleted is replaced by no file.
+        let file = (written.rows > 0).then(|| DataFile {
             path: written.key,
             partition: Partition {
                 table: None,
@@ -241,7 +242,7 @@ impl DeltaCommitter {
             size_bytes: written.size,
             record_count: written.rows,
             metadata: Some(Arc::new(written.metadata)),
-        };
+        });
         let paths: Vec<&str> = group.iter().map(|(live, _)| live.path.as_str()).collect();
         for _ in 0..=MAX_CONFLICT_RETRIES {
             self.advance()?;
@@ -253,16 +254,16 @@ impl DeltaCommitter {
             if touched || self.unfit.is_some() {
                 return Ok(false);
             }
-            if self.commit_rewrite(group, &file)? {
+            if self.commit_rewrite(group, file.as_ref())? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// Commits `file` in place of the files of `group`, at the version after the table's. Gives whether the commit
-    /// succeeded: false when another writer's commit took that version.
-    fn commit_rewrite(&mut self, group: &[(Live, Value)], file: &DataFile) -> Result<bool, String> {
+    /// Commits `file`, or no file when it is None, in place of the files of `group`, at the version after the table's.
+    /// Gives whether the commit succeeded: false when another writer's commit took that version.
+    fn commit_rewrite(&mut self, group: &[(Live, Value)], file: Option<&DataFile>) -> Result<bool, String> {
         let now = now_millis();
         let version = self.snapshot.version + 1;
         let mut lines = vec![line("commitInfo", &self.snapshot.commit_info(now, "OPTIMIZE"))];
@@ -282,21 +283,23 @@ impl DeltaCommitter {
             }
             lines.push(line("remove", &remove));
         }
-        let mut add = self.add(file, now)?;
-        add["dataChange"] = json!(false);
-        if let Some(high) = high_water_mark(&self.snapshot)? {
-            let high = high + file.record_count as i64;
-            add["baseRowId"] = json!(high - file.record_count as i64 + 1);
-            add["defaultRowCommitVersion"] = json!(version);
-            lines.push(line("add", &add));
-            let domain = DomainMetadata {
-                domain: super::ROW_TRACKING.into(),
-                configuration: json!({"rowIdHighWaterMark": high}).to_string(),
-                removed: false,
-            };
-            lines.push(line("domainMetadata", &domain));
-        } else {
-            lines.push(line("add", &add));
+        if let Some(file) = file {
+            let mut add = self.add(file, now)?;
+            add["dataChange"] = json!(false);
+            if let Some(high) = high_water_mark(&self.snapshot)? {
+                let high = high + file.record_count as i64;
+                add["baseRowId"] = json!(high - file.record_count as i64 + 1);
+                add["defaultRowCommitVersion"] = json!(version);
+                lines.push(line("add", &add));
+                let domain = DomainMetadata {
+                    domain: super::ROW_TRACKING.into(),
+                    configuration: json!({"rowIdHighWaterMark": high}).to_string(),
+                    removed: false,
+                };
+                lines.push(line("domainMetadata", &domain));
+            } else {
+                lines.push(line("add", &add));
+            }
         }
         let actions = lines
             .iter()

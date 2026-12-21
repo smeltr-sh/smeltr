@@ -237,15 +237,19 @@ impl IcebergCommitter {
         let inputs: HashSet<&str> = group.iter().map(|f| f.entry.file_path.as_str()).collect();
         for _ in 0..=MAX_CONFLICT_RETRIES {
             let snapshot_id = snapshot_id();
-            let mut entry = DataFileEntry::added(
-                snapshot_id,
-                uri.clone(),
-                group[0].entry.partition.clone(),
-                written.rows as i64,
-                written.size as i64,
-                manifest::stats(&written.metadata, &self.schema, &self.metrics),
-            );
-            entry.sequence_number = Some(read.sequence_number);
+            // A group whose rows were all deleted is replaced by no file.
+            let entry = (written.rows > 0).then(|| {
+                let mut entry = DataFileEntry::added(
+                    snapshot_id,
+                    uri.clone(),
+                    group[0].entry.partition.clone(),
+                    written.rows as i64,
+                    written.size as i64,
+                    manifest::stats(&written.metadata, &self.schema, &self.metrics),
+                );
+                entry.sequence_number = Some(read.sequence_number);
+                entry
+            });
             let Some(snapshot) = self.replace(snapshot_id, read, &inputs, entry, group)? else {
                 return Ok(false);
             };
@@ -258,15 +262,16 @@ impl IcebergCommitter {
         Ok(false)
     }
 
-    /// The snapshot `snapshot_id` on the table's current one, with `entry` in place of the files `inputs` names and the
-    /// deletion vectors of them. None when one of `inputs` is no longer live, or another writer added a position delete
-    /// that may name one since `read`: rewriting it would lose that delete.
+    /// The snapshot `snapshot_id` on the table's current one, with `entry` (no file when it is None) in place of the
+    /// files `inputs` names and the deletion vectors of them. The result is None when one of `inputs` is no longer
+    /// live, or another writer added a position delete that may name one since `read`: rewriting it would lose that
+    /// delete.
     fn replace(
         &self,
         snapshot_id: i64,
         read: &Snapshot,
         inputs: &HashSet<&str>,
-        entry: DataFileEntry,
+        entry: Option<DataFileEntry>,
         group: &[Listed],
     ) -> Result<Option<Snapshot>, String> {
         let Some(parent) = self.metadata.current_snapshot() else {
@@ -274,7 +279,9 @@ impl IcebergCommitter {
         };
         let mut held = self.objects.memory.grant();
         let list = manifest::read_manifest_list(&self.get(&parent.manifest_list, &mut held)?)?;
-        let mut manifests = vec![self.put_manifest(&self.spec, snapshot_id, std::slice::from_ref(&entry))?];
+        let mut manifests = (entry.iter())
+            .map(|e| self.put_manifest(&self.spec, snapshot_id, std::slice::from_ref(e)))
+            .collect::<Result<Vec<_>, String>>()?;
         let (mut found, mut removed) = (0, Vec::new());
         for m in list {
             let entries = manifest::read_manifest(&self.get(&m.manifest_path, &mut held)?, &m)?;
@@ -318,7 +325,7 @@ impl IcebergCommitter {
         if found != group.len() {
             return Ok(None);
         }
-        self.snapshot_of(snapshot_id, manifests, replaced(&entry, &removed, parent))
+        self.snapshot_of(snapshot_id, manifests, replaced(entry.as_ref(), &removed, parent))
             .map(Some)
     }
 
@@ -444,26 +451,29 @@ fn value(array: &ArrayRef, row: usize) -> Result<Option<Vec<u8>>, String> {
     }))
 }
 
-/// A `replace` snapshot's summary: `added` in place of `removed`, the totals carried from `parent`'s.
-fn replaced(added: &DataFileEntry, removed: &[DataFileEntry], parent: &Snapshot) -> BTreeMap<String, String> {
+/// A `replace` snapshot's summary: `added`, or no file when it is None, in place of `removed`, the totals carried from
+/// `parent`'s.
+fn replaced(added: Option<&DataFileEntry>, removed: &[DataFileEntry], parent: &Snapshot) -> BTreeMap<String, String> {
+    let (added_files, added_records) = (added.iter().count() as i64, added.map_or(0, |a| a.record_count));
+    let added_size = added.map_or(0, |a| a.file_size_in_bytes);
     let data = || removed.iter().filter(|e| e.content == FileContent::Data);
     let (files, deletes) = (data().count() as i64, (removed.len() - data().count()) as i64);
     let records: i64 = data().map(|e| e.record_count).sum();
     let size: i64 = removed.iter().map(|e| e.file_size_in_bytes).sum();
     let mut summary = BTreeMap::from([
         ("operation".to_string(), "replace".to_string()),
-        ("added-data-files".to_string(), "1".to_string()),
+        ("added-data-files".to_string(), added_files.to_string()),
         ("deleted-data-files".to_string(), files.to_string()),
-        ("added-records".to_string(), added.record_count.to_string()),
+        ("added-records".to_string(), added_records.to_string()),
         ("deleted-records".to_string(), records.to_string()),
-        ("added-files-size".to_string(), added.file_size_in_bytes.to_string()),
+        ("added-files-size".to_string(), added_size.to_string()),
         ("removed-files-size".to_string(), size.to_string()),
         ("removed-delete-files".to_string(), deletes.to_string()),
     ]);
     let totals = [
-        ("total-data-files", 1 - files),
-        ("total-records", added.record_count - records),
-        ("total-files-size", added.file_size_in_bytes - size),
+        ("total-data-files", added_files - files),
+        ("total-records", added_records - records),
+        ("total-files-size", added_size - size),
         ("total-delete-files", -deletes),
     ];
     add_totals(&mut summary, Some(parent), &totals);
@@ -744,6 +754,27 @@ pub(super) mod tests {
         let z1 = Some("z1".to_string());
         assert_eq!(strings(ctx.column_by_name("zone").unwrap()), [z1.clone(), z1]);
         assert_eq!(strings(ctx.column_by_name("rack").unwrap()), [None, None]);
+    }
+
+    #[test]
+    fn a_group_whose_rows_are_all_deleted_is_replaced_by_no_file() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &["host"]);
+        let mut committer = committer(&url, &config, &record, &store);
+        commit_rows(&mut committer, &store, "a", &[1, 2]);
+        commit_rows(&mut committer, &store, "a", &[3]);
+        let delete = equality_delete(&committer, host("a"), &[1, 2, 3]);
+        commit_deletes(&mut committer, &store, vec![delete]);
+
+        assert_eq!(committer.compact(Maintenance::Daily, an_hour()), Ok(1));
+
+        assert!(data_of(&live_files(&committer), "a").is_empty());
+        let summary = &committer.metadata.current_snapshot().unwrap().summary;
+        assert_eq!(summary.get("added-data-files").map(String::as_str), Some("0"));
+        assert_eq!(summary.get("deleted-data-files").map(String::as_str), Some("2"));
     }
 
     #[test]
