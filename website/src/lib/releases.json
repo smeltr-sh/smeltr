@@ -171,8 +171,8 @@
         "title": "Sources and destinations",
         "items": [
           {
-            "text": "Destinations that write Parquet with `other keys` set to `a column each` now accept records that declare a field named `__other_keys`. Before, the destination crashed when that field held anything but a string.",
-            "prs": []
+            "text": "Destinations that write Parquet with `other keys` set to `a column each` now accept records with a field named `__other_keys`. Before, the destination crashed when that field held anything but a string.",
+            "prs": [1664]
           }
         ]
       },
