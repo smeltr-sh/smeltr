@@ -850,6 +850,9 @@ fn to_parser_kind(dto: &ParserKindDto, declared: &[FieldDto]) -> Result<(ParserK
         ParserKindDto::Json { split_dots } => ParserKind::Json {
             split_dots: split_dots.unwrap_or(split_dots_default("json")),
         },
+        ParserKindDto::Xml { split_dots } => ParserKind::Xml {
+            split_dots: split_dots.unwrap_or(split_dots_default("xml")),
+        },
         ParserKindDto::Csv {
             delimiter,
             split_dots,

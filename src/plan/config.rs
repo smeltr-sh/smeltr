@@ -390,6 +390,9 @@ pub enum ParserKind {
     Cef {
         split_dots: bool,
     },
+    Xml {
+        split_dots: bool,
+    },
     Grok(GrokConfig),
     /// A variant's own keys, on each row: `Object.assign(o, v)` and `o: T = v` spread a variant into an object's
     /// fields. No step makes one.
@@ -399,14 +402,24 @@ pub enum ParserKind {
 impl ParserKind {
     /// Whether this parser finds keys nobody declared, which it lays into the unclaimed fields.
     ///
-    /// Only JSON, key-value and CEF take a field's name from the record. Grok reads its names off the pattern and CSV off
+    /// Only JSON, key-value, CEF and XML take a field's name from the record. Grok reads its names off the pattern and CSV off
     /// its column table, so both produce exactly `declared`. A dynamic parser is refused under a guard, and each name a
     /// step after it writes claims the record's key of that name (the parse's `dropped`).
     pub(crate) fn is_dynamic(&self) -> bool {
         match self {
-            ParserKind::Json { .. } | ParserKind::KeyValue(_) | ParserKind::Cef { .. } | ParserKind::Variant => true,
+            ParserKind::Json { .. }
+            | ParserKind::KeyValue(_)
+            | ParserKind::Cef { .. }
+            | ParserKind::Xml { .. }
+            | ParserKind::Variant => true,
             ParserKind::Csv(_) | ParserKind::Grok(_) => false,
         }
+    }
+
+    /// Whether this parser lays a key it finds as it found it, whatever type its name is declared at. XML does not: an
+    /// element's shape comes from the type at its name, so a declaration must reach the parse before it runs.
+    pub(crate) fn lays_as_found(&self) -> bool {
+        self.is_dynamic() && !matches!(self, ParserKind::Xml { .. })
     }
 
     /// Whether a key this parser reads is split at its dots into a path, rather than read as one key.
@@ -414,6 +427,7 @@ impl ParserKind {
         match self {
             ParserKind::Json { split_dots }
             | ParserKind::Cef { split_dots }
+            | ParserKind::Xml { split_dots }
             | ParserKind::Csv(CsvConfig { split_dots, .. })
             | ParserKind::KeyValue(KvConfig { split_dots, .. })
             | ParserKind::Grok(GrokConfig { split_dots, .. }) => *split_dots,

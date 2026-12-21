@@ -19,7 +19,7 @@
 
 <GuideLayout
   title="Parser step"
-  description="Turn text into fields with a Parser step: JSON, CSV, Key/value and Regex/Grok formats, declared fields and types, and unparsable records."
+  description="Turn text into fields with a Parser step: JSON, XML, CSV, Key/value and Regex/Grok formats, declared fields and types, and unparsable records."
   {sections}
 >
   <p class="eyebrow">Pipeline reference</p>
@@ -65,6 +65,12 @@
   <p>
     <code>{'{ "type": "json" }'}</code> reads one <a href="#json-objects">JSON object</a> with named fields.
     It has no settings of its own.
+  </p>
+
+  <h4 id="xml">XML</h4>
+  <p>
+    <code>{'{ "type": "xml" }'}</code> reads one <a href="#xml-elements">XML document</a>. It has no
+    settings of its own.
   </p>
 
   <h4 id="csv">CSV</h4>
@@ -118,6 +124,45 @@
     <code>event</code>. To declare an object, choose the type <code>object</code> and list its
     fields. A closed object keeps only the fields you list and drops its other fields; turn on
     <strong>open</strong> to keep them.
+  </p>
+
+  <h3 id="xml-elements">XML elements</h3>
+  <p>
+    Each element is a field under its own name, the outermost element too:
+    <code>Event.System.EventID</code> is the <code>EventID</code> element inside
+    <code>System</code> inside <code>Event</code>.
+  </p>
+  <ul>
+    <li>An element that holds only text is that text.</li>
+    <li>
+      An element with attributes or child elements is an object. Its own text is the field
+      <code>#text</code>.
+    </li>
+    <li>An attribute is a field named with <code>@</code> first, such as <code>@Name</code>.</li>
+    <li>Elements of one name side by side are an array.</li>
+    <li>
+      A namespace prefix is left out of the name: <code>&lt;s:Body&gt;</code> is <code>Body</code>.
+    </li>
+  </ul>
+  <p>
+    So one record can hold a field as text and the next as an object or an array. Here the second
+    event's <code>EventID</code> has an attribute and its <code>EventData</code> two
+    <code>Data</code> elements:
+  </p>
+  <StepExample example={examples.xml} />
+  <p>Declare a field to give it one shape in every record:</p>
+  <ul>
+    <li>
+      A type such as <code>i64</code> or <code>str</code> takes the element's text and leaves its attributes
+      out.
+    </li>
+    <li>An array is an array even where the record holds one such element.</li>
+    <li>An object always holds its <code>#text</code> and its attributes.</li>
+  </ul>
+  <StepExample example={examples.xmlDeclared} />
+  <p>
+    Text is read with its surrounding spaces and line breaks trimmed. Comments are left out, and an
+    entity a document defines for itself stays as written.
   </p>
 
   <h3 id="csv-columns">CSV columns and quoting</h3>
@@ -295,8 +340,8 @@
     On, a dot in a field name nests the field: <code>geo.city</code> is the field <code>city</code>
     inside the object <code>geo</code>. Off, <code>geo.city</code> is one field name with a dot in
     it, which a later step reads as <code>$["geo.city"]</code>. The default follows the format. JSON
-    has its own way to nest, so it is off. Key/value can nest only through a dot, and you name CSV
-    columns and Regex/Grok captures yourself, so it is on.
+    and XML have their own way to nest, so it is off. Key/value can nest only through a dot, and you
+    name CSV columns and Regex/Grok captures yourself, so it is on.
   </p>
   <p>Turned on for JSON, a dotted field name becomes a nested object:</p>
   <StepExample example={examples.splitDotsJson} />

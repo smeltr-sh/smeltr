@@ -1,0 +1,422 @@
+//! An XML reader: one document's elements into a tree, then each to a `json_scan::Sink`, the spread kernel
+//! (`format::spread`), in the shape the type at its name asks for.
+//!
+//! The tree comes first because an element's shape depends on its siblings: same-named siblings are one array, and
+//! only the whole document says how many there are. Tokens are `quick-xml`'s. Names are local names: a prefix is the
+//! sender's alias for a namespace, and an `xmlns` declaration makes no field. An attribute is `@name` and an element's
+//! text is `#text`; no XML name begins with `@` or `#`, so neither meets an element's name.
+//!
+//! `_raw` is untrusted input. Nothing here panics on it, nesting is bounded by `MAX_NESTING`, and no entity a DTD
+//! declares is expanded: the five predefined entities and character references are, and any other stays as written.
+
+use std::borrow::Cow;
+
+use quick_xml::events::Event;
+use quick_xml::events::attributes::Attribute;
+use quick_xml::name::QName;
+use quick_xml::reader::Reader;
+
+use crate::core::buffer::check;
+use crate::core::column::DataType;
+use crate::format::json::MAX_NESTING;
+use crate::format::json_scan::Sink;
+use crate::format::spread::Step;
+use crate::format::tag::{Bytes, Emit, Tag};
+
+/// The key an element's text is under where the element is an object.
+pub(crate) const TEXT: &str = "#text";
+
+/// One element of the tree.
+struct Element<'d> {
+    name: Cow<'d, str>,
+    /// Its attributes' range of `Scratch::attrs`.
+    attrs: (usize, usize),
+    /// Its text, trimmed: every text and CDATA run inside it, joined.
+    text: Cow<'d, str>,
+    /// Its child elements, as indices of `Scratch::elements`, in document order.
+    children: Vec<usize>,
+    /// The index past its last descendant: the elements are in document order, so its descendants are the ones
+    /// between.
+    end: usize,
+}
+
+/// One document's tree, kept between rows so each reuses the last one's buffers.
+#[derive(Default)]
+pub struct Scratch<'d> {
+    elements: Vec<Element<'d>>,
+    /// Each attribute's `@`-prefixed name and its value.
+    attrs: Vec<(String, Cow<'d, str>)>,
+    /// The document's top-level elements.
+    roots: Vec<usize>,
+}
+
+/// Read `bytes` as XML and lay each top-level element into `sink`, its name the key. Returns whether the whole of it
+/// read as XML with at least one element. A document that breaks off lays the elements read before the break.
+pub fn parse_document<'d>(bytes: &'d [u8], scratch: &mut Scratch<'d>, sink: &mut impl Sink<'d>) -> bool {
+    let Ok(text) = simdutf8::basic::from_utf8(bytes) else {
+        return false;
+    };
+    let whole = read(text, scratch).is_some() && !scratch.roots.is_empty();
+    let walk = Walk { tree: scratch };
+    for (name, group) in groups(&walk.tree.roots, &walk.tree.elements) {
+        walk.lay(name, &group, sink);
+    }
+    whole
+}
+
+/// Build `scratch`'s tree from `text`, each element's text trimmed. `None` where the text breaks off or is not
+/// well-formed; the tree then holds what was read before the break.
+fn read<'d>(text: &'d str, scratch: &mut Scratch<'d>) -> Option<()> {
+    scratch.elements.clear();
+    scratch.attrs.clear();
+    scratch.roots.clear();
+    let read = tokens(text, scratch);
+    for element in &mut scratch.elements {
+        element.text = trim(std::mem::take(&mut element.text));
+    }
+    read
+}
+
+fn tokens<'d>(text: &'d str, scratch: &mut Scratch<'d>) -> Option<()> {
+    let mut reader = Reader::from_str(text);
+    // Log systems write a bare `&` as text.
+    reader.config_mut().allow_dangling_amp = true;
+    let mut open: Vec<usize> = Vec::new();
+    loop {
+        check();
+        match reader.read_event().ok()? {
+            Event::Start(e) => {
+                open.push(scratch.start(text, e.name(), e.attributes(), &open)?);
+                if open.len() >= MAX_NESTING {
+                    return None;
+                }
+            }
+            Event::Empty(e) => {
+                scratch.start(text, e.name(), e.attributes(), &open)?;
+            }
+            Event::End(_) => {
+                let at = open.pop()?;
+                scratch.elements[at].end = scratch.elements.len();
+            }
+            Event::Text(t) => scratch.text(&open, t.xml10_content().ok()?)?,
+            Event::CData(t) => scratch.text(&open, t.xml10_content().ok()?)?,
+            Event::GeneralRef(r) => {
+                let name = r.decode().ok()?;
+                scratch.text(&open, unescape(&format!("&{name};")).into_owned().into())?;
+            }
+            Event::Eof => return open.is_empty().then_some(()),
+            Event::Comment(_) | Event::Decl(_) | Event::PI(_) | Event::DocType(_) => {}
+        }
+    }
+}
+
+impl<'d> Scratch<'d> {
+    /// Add the element a start tag opens, under the innermost open element or at the top, and return its index.
+    fn start(
+        &mut self,
+        text: &'d str,
+        name: QName<'_>,
+        attributes: quick_xml::events::attributes::Attributes<'_>,
+        open: &[usize],
+    ) -> Option<usize> {
+        let from = self.attrs.len();
+        for a in attributes {
+            let Attribute { key, value } = a.ok()?;
+            if key.as_namespace_binding().is_some() {
+                continue;
+            }
+            let key = format!("@{}", std::str::from_utf8(key.local_name().as_ref()).ok()?);
+            let value = unescape(within(text, &value)?);
+            // Two prefixes may name one local name: the last stands.
+            match self.attrs[from..].iter_mut().find(|(k, _)| *k == key) {
+                Some(held) => held.1 = value,
+                None => self.attrs.push((key, value)),
+            }
+        }
+        let at = self.elements.len();
+        self.elements.push(Element {
+            name: Cow::Borrowed(within(text, name.local_name().as_ref())?),
+            attrs: (from, self.attrs.len()),
+            text: Cow::Borrowed(""),
+            children: Vec::new(),
+            end: at + 1,
+        });
+        match open.last() {
+            Some(&parent) => self.elements[parent].children.push(at),
+            None => self.roots.push(at),
+        }
+        Some(at)
+    }
+
+    /// Add a run of text to the innermost open element. Text outside every element is whitespace, or not XML.
+    fn text(&mut self, open: &[usize], run: Cow<'d, str>) -> Option<()> {
+        let Some(&at) = open.last() else {
+            return run.trim_matches(is_space).is_empty().then_some(());
+        };
+        let held = &mut self.elements[at].text;
+        match held.is_empty() {
+            true => *held = run,
+            false => held.to_mut().push_str(&run),
+        }
+        Some(())
+    }
+}
+
+/// An XML answer a service sends, read for the text of elements it names. A document that breaks off holds what was
+/// read before the break.
+pub(crate) struct Document<'d>(Scratch<'d>);
+
+impl<'d> Document<'d> {
+    pub(crate) fn of(text: &'d str) -> Document<'d> {
+        let mut tree = Scratch::default();
+        let _ = read(text, &mut tree);
+        Document(tree)
+    }
+
+    /// Each element named `name`, in document order.
+    pub(crate) fn all(&self, name: &str) -> Vec<usize> {
+        (0..self.0.elements.len())
+            .filter(|&e| self.0.elements[e].name == name)
+            .collect()
+    }
+
+    /// The text of the first element named `name`, inside element `under`, or anywhere where `None`.
+    pub(crate) fn text(&self, under: Option<usize>, name: &str) -> Option<&str> {
+        let within = under.map_or(0..self.0.elements.len(), |u| u + 1..self.0.elements[u].end);
+        let e = within.into_iter().find(|&e| self.0.elements[e].name == name)?;
+        Some(&self.0.elements[e].text)
+    }
+}
+
+/// `part`, a slice of `text`, as a borrow of `text`, so a name or a value outlives the reader's event.
+fn within<'d>(text: &'d str, part: &[u8]) -> Option<&'d str> {
+    let start = (part.as_ptr() as usize).checked_sub(text.as_ptr() as usize)?;
+    text.get(start..start + part.len())
+}
+
+/// XML's whitespace.
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
+}
+
+fn trim(text: Cow<'_, str>) -> Cow<'_, str> {
+    match text {
+        Cow::Borrowed(t) => Cow::Borrowed(t.trim_matches(is_space)),
+        Cow::Owned(t) if t.trim_matches(is_space).len() == t.len() => Cow::Owned(t),
+        Cow::Owned(t) => Cow::Owned(t.trim_matches(is_space).to_string()),
+    }
+}
+
+/// `text` with XML's five predefined entities and its character references read. Any other entity stays as written.
+pub(crate) fn unescape(text: &str) -> Cow<'_, str> {
+    if !text.contains('&') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let entity = &rest[at..];
+        let Some(end) = entity.find(';') else {
+            out.push_str(entity);
+            return Cow::Owned(out);
+        };
+        let name = &entity[1..end];
+        let ch = match name {
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "amp" => Some('&'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => name
+                .strip_prefix("#x")
+                .map(|h| u32::from_str_radix(h, 16))
+                .or_else(|| name.strip_prefix('#').map(str::parse))
+                .and_then(Result::ok)
+                .and_then(char::from_u32),
+        };
+        match ch {
+            Some(c) => out.push(c),
+            None => out.push_str(&entity[..=end]),
+        }
+        rest = &entity[end + 1..];
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+/// `children`, grouped by name in the order each name first appears: same-named siblings are one value.
+fn groups<'d>(children: &[usize], elements: &[Element<'d>]) -> Vec<(Cow<'d, str>, Vec<usize>)> {
+    let mut groups: Vec<(Cow<'d, str>, Vec<usize>)> = Vec::new();
+    for &c in children {
+        let name = &elements[c].name;
+        match groups.iter_mut().find(|(n, _)| n == name) {
+            Some((_, group)) => group.push(c),
+            None => groups.push((name.clone(), vec![c])),
+        }
+    }
+    groups
+}
+
+/// The type a value written at a name takes its shape from: the element of an array, a struct's field.
+fn field<'t>(ty: Option<&'t DataType>, key: &str) -> Option<&'t DataType> {
+    match ty {
+        Some(DataType::Struct(fields, _)) => fields.iter().find(|(n, _)| n == key).map(|(_, t)| t),
+        _ => None,
+    }
+}
+
+/// Whether `ty` is one value, which an element gives its text to.
+fn scalar(ty: Option<&DataType>) -> bool {
+    !matches!(
+        ty,
+        None | Some(DataType::Array(_) | DataType::Struct(..) | DataType::Variant)
+    )
+}
+
+struct Walk<'s, 'd> {
+    tree: &'s Scratch<'d>,
+}
+
+impl<'d> Walk<'_, 'd> {
+    /// Lay `group`, the elements named `name`, as one key of `sink`'s object: walked key by key where the sink goes
+    /// into it, else written whole, in the shape the type at the name asks for.
+    fn lay(&self, name: Cow<'d, str>, group: &[usize], sink: &mut impl Sink<'d>) {
+        let last = *group.last().expect("a group holds an element");
+        match sink.enter(name, group.len() == 1) {
+            Step::Into => self.lay_keys(last, sink),
+            Step::Whole => {
+                let ty = sink.typed().cloned();
+                // One value at a name the record holds twice: the last stands.
+                if group.len() > 1 && scalar(ty.as_ref()) {
+                    sink.repeated(&[]);
+                }
+                self.value(group, ty.as_ref(), &mut sink.leaf());
+            }
+            Step::Copy => {
+                let ty = sink.typed().cloned();
+                let (out, _, split) = sink.copy();
+                // A key holding a dot splits only in a walk key by key.
+                if split && group.len() == 1 && self.dotted(last) {
+                    sink.uncopy();
+                    self.lay_keys(last, sink);
+                } else {
+                    self.value(group, ty.as_ref(), &mut Bytes::new(out));
+                    sink.copied();
+                }
+            }
+            Step::Refused => sink.refused(&Tag::Str(self.tree.elements[last].text.clone())),
+            Step::Skip => {}
+        }
+        sink.leave();
+        check();
+    }
+
+    /// Lay element `e`'s attributes, text and children as keys of the object the sink is in.
+    fn lay_keys(&self, e: usize, sink: &mut impl Sink<'d>) {
+        let element = &self.tree.elements[e];
+        let (from, to) = element.attrs;
+        let text = (!element.text.is_empty()).then_some((TEXT, &element.text));
+        let attrs = self.tree.attrs[from..to].iter().map(|(k, v)| (k.as_str(), v));
+        for (key, value) in attrs.chain(text) {
+            let tag = Tag::Str(value.clone());
+            match sink.enter(Cow::Owned(key.to_string()), false) {
+                Step::Whole => sink.scalar(&tag),
+                Step::Copy => {
+                    crate::format::tag::encode(&tag, sink.copy().0);
+                    sink.copied();
+                }
+                Step::Refused => sink.refused(&tag),
+                Step::Into | Step::Skip => {}
+            }
+            sink.leave();
+        }
+        for (name, group) in groups(&element.children, &self.tree.elements) {
+            self.lay(name, &group, sink);
+        }
+    }
+
+    /// Whether a name at or under `e`, outside an array, holds a dot.
+    fn dotted(&self, e: usize) -> bool {
+        let element = &self.tree.elements[e];
+        let (from, to) = element.attrs;
+        self.tree.attrs[from..to].iter().any(|(k, _)| k.contains('.'))
+            || groups(&element.children, &self.tree.elements)
+                .iter()
+                .any(|(name, group)| name.contains('.') || (group.len() == 1 && self.dotted(group[0])))
+    }
+
+    /// Write `group` as one value: an array where the type is one or the name repeats, else its one element.
+    fn value(&self, group: &[usize], ty: Option<&DataType>, out: &mut impl Emit) {
+        match ty {
+            Some(DataType::Array(element)) => self.array(group, Some(element), out),
+            _ if group.len() > 1 && !scalar(ty) => self.array(group, None, out),
+            _ => self.element(*group.last().expect("a group holds an element"), ty, out),
+        }
+    }
+
+    fn array(&self, group: &[usize], ty: Option<&DataType>, out: &mut impl Emit) {
+        out.begin_array();
+        for &e in group {
+            self.element(e, ty, &mut out.element());
+        }
+        out.end_array(group.len());
+    }
+
+    /// Write element `e`: its text where the type is one value, or where nothing types it and it holds only text;
+    /// otherwise an object of its attributes, its text and its children.
+    fn element(&self, e: usize, ty: Option<&DataType>, out: &mut impl Emit) {
+        let element = &self.tree.elements[e];
+        let (from, to) = element.attrs;
+        let bare = from == to && element.children.is_empty();
+        if matches!(ty, Some(DataType::Array(_))) {
+            return self.value(&[e], ty, out);
+        }
+        if (scalar(ty) && element.children.is_empty()) || (bare && !matches!(ty, Some(DataType::Struct(..)))) {
+            return out.scalar(&Tag::Str(element.text.clone()));
+        }
+        out.begin_object();
+        let mut count = 0;
+        let text = (!element.text.is_empty()).then_some((TEXT, &element.text));
+        let attrs = self.tree.attrs[from..to].iter().map(|(k, v)| (k.as_str(), v));
+        for (key, value) in attrs.chain(text) {
+            out.field(key).scalar(&Tag::Str(value.clone()));
+            count += 1;
+        }
+        for (name, group) in groups(&element.children, &self.tree.elements) {
+            self.value(&group, field(ty, &name), &mut out.field(&name));
+            count += 1;
+        }
+        out.end_object(count, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unescape_reads_the_predefined_entities_and_character_references_alone() {
+        assert_eq!(unescape("a &lt;b&gt; &amp; &#233;&#x4e2d;"), "a <b> & é中");
+        assert_eq!(unescape("a &bogus; &amp"), "a &bogus; &amp");
+        assert!(matches!(unescape("plain"), Cow::Borrowed("plain")));
+    }
+
+    #[test]
+    fn a_document_finds_an_element_inside_another() {
+        let doc = Document::of("<r><m><id>1</id></m><m><x><id>2</id></x></m><id>3</id></r>");
+        let ms = doc.all("m");
+        assert_eq!(ms.len(), 2);
+        assert_eq!(doc.text(Some(ms[0]), "id"), Some("1"));
+        assert_eq!(doc.text(Some(ms[1]), "id"), Some("2"));
+        assert_eq!(doc.text(None, "x"), Some(""));
+        assert_eq!(doc.text(Some(ms[0]), "x"), None);
+    }
+
+    /// An answer that breaks off still names what came before the break.
+    #[test]
+    fn a_broken_document_holds_what_came_before() {
+        let doc = Document::of("<Error><Code>QueueNotFound</Code><Message>gone");
+        assert_eq!(doc.text(None, "Code"), Some("QueueNotFound"));
+    }
+}

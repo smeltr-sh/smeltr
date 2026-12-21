@@ -29,6 +29,136 @@
       }
     ]
   },
+  "xml": {
+    "steps": [
+      {
+        "id": "parse",
+        "type": "parser",
+        "input": "_raw",
+        "kind": {
+          "type": "xml"
+        }
+      }
+    ],
+    "input": [
+      "<Event><System><EventID>4624</EventID></System><EventData><Data Name=\"User\">bob</Data></EventData></Event>",
+      "<Event><System><EventID Qualifiers=\"0\">4625</EventID></System><EventData><Data Name=\"User\">amy</Data><Data Name=\"Ip\">10.0.0.5</Data></EventData></Event>"
+    ],
+    "output": [
+      {
+        "Event": {
+          "System": {
+            "EventID": "4624"
+          },
+          "EventData": {
+            "Data": {
+              "@Name": "User",
+              "#text": "bob"
+            }
+          }
+        }
+      },
+      {
+        "Event": {
+          "System": {
+            "EventID": {
+              "@Qualifiers": "0",
+              "#text": "4625"
+            }
+          },
+          "EventData": {
+            "Data": [
+              {
+                "@Name": "User",
+                "#text": "amy"
+              },
+              {
+                "@Name": "Ip",
+                "#text": "10.0.0.5"
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "xmlDeclared": {
+    "steps": [
+      {
+        "id": "parse",
+        "type": "parser",
+        "input": "_raw",
+        "kind": {
+          "type": "xml"
+        },
+        "declared": [
+          {
+            "name": "Event.System.EventID",
+            "type": "i64"
+          },
+          {
+            "name": "Event.EventData.Data",
+            "type": {
+              "type": "array",
+              "of": {
+                "type": "struct",
+                "fields": [
+                  {
+                    "name": "@Name",
+                    "type": "str"
+                  },
+                  {
+                    "name": "#text",
+                    "type": "str"
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "input": [
+      "<Event><System><EventID>4624</EventID></System><EventData><Data Name=\"User\">bob</Data></EventData></Event>",
+      "<Event><System><EventID Qualifiers=\"0\">4625</EventID></System><EventData><Data Name=\"User\">amy</Data><Data Name=\"Ip\">10.0.0.5</Data></EventData></Event>"
+    ],
+    "output": [
+      {
+        "Event": {
+          "System": {
+            "EventID": 4624
+          },
+          "EventData": {
+            "Data": [
+              {
+                "@Name": "User",
+                "#text": "bob"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "Event": {
+          "System": {
+            "EventID": 4625
+          },
+          "EventData": {
+            "Data": [
+              {
+                "@Name": "User",
+                "#text": "amy"
+              },
+              {
+                "@Name": "Ip",
+                "#text": "10.0.0.5"
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
   "into": {
     "steps": [
       {

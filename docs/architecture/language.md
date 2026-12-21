@@ -245,7 +245,7 @@ appears.
 
 ## What a parser and a lookup write
 
-A parse is a function of text: `json`, `kv`, `cef`, `csv`, `grok` and `lookup` are
+A parse is a function of text: `json`, `kv`, `cef`, `xml`, `csv`, `grok` and `lookup` are
 written where a statement writes them. Each takes its text, then what its
 kernel needs, then an options literal for what has a default; everything but
 the text is a literal the compiler reads.
@@ -258,6 +258,7 @@ json(text, {splitDots: true})                      // a dotted key is a path
 kv(text, {pairSep: " ", kvSep: "=", quote: "\"", escapes: true})
 kv(text, {skip: ["devid", "tz"]})                  // keys that make no field
 cef(text)                                          // CEF header fields and extension
+xml(text)                                          // each element under its name
 csv(text, ["a", null, "c"], {delimiter: ","})      // null: a column that makes no field
 csv(text, ["a", "b"], {quote: "'", escape: "\\", squeeze: true, trim: true})
 grok(text, ["%{INT:status}"], {patterns: {NAME: "regex"}, formats: {ts: "%d/%m/%Y %H:%M"}})
@@ -281,12 +282,12 @@ and `TIMESTAMP_ISO8601` give a `datetime`, read as the pattern writes it. A
 pattern's `datetime` keeps its format where the schemas also say `datetime`. A
 custom pattern that is only `%{NAME}` gives `NAME`'s type. Any other capture is
 `str`, and so is one that two of a step's patterns type differently. A `json`,
-`kv` or `cef` parse finds its keys only on the record, so it converts each key the
+`kv`, `cef` or `xml` parse finds its keys only on the record, so it converts each key the
 schemas type as it lays it into the unclaimed fields: a value that does not
 convert becomes null and raises an exception on its record. A key no schema types
 keeps what it arrived as. Every such key stays a variant to the steps after the
-parse, so a step that reads one by name declares it. A `json`, `kv` or `cef`
-parse lays keys no guard reaches, so it runs outside every `if` and loop.
+parse, so a step that reads one by name declares it. A `json`, `kv`, `cef` or
+`xml` parse lays keys no guard reaches, so it runs outside every `if` and loop.
 
 `grok`'s built-in patterns include whole lines, a syslog line or a web access
 log line, and each of those names its own fields as the Elastic Common Schema
@@ -316,7 +317,28 @@ written, and its value runs to the space before the next key. A record with
 fewer than seven header fields, or text before its first extension key, is a
 `Unparsable`.
 
-A `json`, `kv`, `cef` or `csv` record that does not parse whole keeps the
+`xml` reads an XML document. Each element is a key under its local name: a
+namespace prefix is the sender's alias, and an `xmlns` declaration is no key.
+An attribute is `@` and its name, and an element's own text is `#text`; no XML
+name begins with either, so neither meets an element's. Text is trimmed, and an
+element's text and CDATA runs join. The five predefined entities and character
+references are read, and no other entity is expanded: one a DTD declares stays
+as written. Several top-level elements are one document.
+
+The type at an element's name sets its shape, so a declaration gives a field
+one shape in every record:
+
+| type at the name | the element is |
+|---|---|
+| a scalar | its text, converted; its attributes are no part of it |
+| `array<T>` | every element of that name beside it, one or many, each as `T` |
+| an object | an object of its attributes, its `#text` and its children |
+| `variant`, or none | its text where it holds only text, else an object; an array where its name repeats |
+
+A scalar at a name that repeats takes the last element and marks the record
+with a `KeyContradiction`.
+
+A `json`, `kv`, `cef`, `xml` or `csv` record that does not parse whole keeps the
 fields read before it broke off.
 
 `csvRebuild` and `kvRebuild` write a record's text back without what a parse
@@ -590,7 +612,7 @@ Each trip writes the record's unclaimed fields whole, so a loop writing n keys
 costs time in n²; `fromEntries(pairs)` builds the same object in time linear
 in n.
 
-A parser that lays down the keys it does not declare, `json` or `kv`,
+A parser that lays down the keys it does not declare, `json`, `kv` or `xml`,
 gives open objects, the record among them, so after one `$.typo` is a
 variant, null on every record. A closed object type keeps its fields and drops
 each other key, wherever it meets an object: one

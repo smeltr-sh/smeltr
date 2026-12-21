@@ -146,6 +146,10 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
                     ParserKind::Cef { split_dots } => {
                         spread::parse_batch(kv_parse::Cef(*split_dots), input, outputs, objects, &taken, batch, ctx)
                     }
+                    ParserKind::Xml { split_dots } => {
+                        let xml = json_parse::Xml(*split_dots);
+                        spread::parse_batch(xml, input, outputs, objects, &taken, batch, ctx)
+                    }
                     ParserKind::Variant => {
                         spread::parse_batch(spread::Variant, input, outputs, objects, &taken, batch, ctx)
                     }

@@ -932,8 +932,8 @@
                 onchange={(e) => {
                   const t = (e.target as HTMLSelectElement).value;
                   ps.kind =
-                    t === 'json'
-                      ? { type: 'json' }
+                    t === 'json' || t === 'xml'
+                      ? { type: t }
                       : t === 'csv'
                         ? { type: 'csv', delimiter: ',' }
                         : t === 'keyValue'

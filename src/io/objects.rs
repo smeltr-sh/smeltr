@@ -56,6 +56,7 @@ use super::{IoError, OwnedRecord};
 use crate::core::column::DataType;
 use crate::format::bytes_text::BytesForm;
 use crate::format::json_scan::{Next, Reader};
+use crate::format::xml_scan::Document;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
     AssumedBy, AwsSignIn, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationConfig, GcsAccess,
@@ -1519,15 +1520,12 @@ impl AssumeRole {
 
 /// The credentials and their expiry out of an `AssumeRoleResponse`.
 fn read_assumed(xml: &str) -> Result<(AwsCredential, SystemTime), String> {
+    let answer = Document::of(xml);
     let field = |name: &str| -> Result<String, String> {
-        let open = format!("<{name}>");
-        let close = format!("</{name}>");
-        let start = xml.find(&open).ok_or_else(|| format!("STS's answer has no {name}"))? + open.len();
-        let end = xml[start..]
-            .find(&close)
-            .ok_or_else(|| format!("STS's answer has no {name}"))?
-            + start;
-        Ok(xml[start..end].trim().to_string())
+        answer
+            .text(None, name)
+            .map(str::to_string)
+            .ok_or_else(|| format!("STS's answer has no {name}"))
     };
     let expiration = field("Expiration")?;
     let micros = crate::ops::timeparse::parse_auto(&expiration)

@@ -33,7 +33,7 @@
       {
         "type": "parser",
         "name": "Parser",
-        "summary": "Reads a text field as JSON, CSV, Key/value or Regex/Grok into fields.",
+        "summary": "Reads a text field as JSON, XML, CSV, Key/value or Regex/Grok into fields.",
         "shared": true,
         "settings": [
           {
@@ -66,6 +66,12 @@
                   "type": "json"
                 },
                 "what": "Reads one JSON object. See [JSON](#json)."
+              },
+              {
+                "value": {
+                  "type": "xml"
+                },
+                "what": "Reads one XML document. See [XML](#xml)."
               },
               {
                 "value": {
@@ -427,7 +433,7 @@
       {
         "name": "splitDots",
         "type": "bool",
-        "absent": "`false` for JSON, `true` for CSV, Key/value and Regex/Grok",
+        "absent": "`false` for JSON and XML, `true` for CSV, Key/value and Regex/Grok",
         "examples": [true],
         "what": "Whether a dot in a field name nests the field."
       }
@@ -437,6 +443,12 @@
         "type": "json",
         "name": "JSON",
         "summary": "Reads a JSON object.",
+        "settings": []
+      },
+      {
+        "type": "xml",
+        "name": "XML",
+        "summary": "Reads an XML document.",
         "settings": []
       },
       {

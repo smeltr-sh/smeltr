@@ -144,6 +144,7 @@ export interface FieldSpec {
  * skips; absent means off. */
 export type ParserKind = { splitDots?: boolean } & (
   | { type: 'json' }
+  | { type: 'xml' }
   /** The columns are the step's own `declared` list, in order. */
   | { type: 'csv'; delimiter: string; rebuild?: boolean }
   | {
@@ -161,6 +162,7 @@ export type ParserKind = { splitDots?: boolean } & (
  * expressions and Grok patterns alike, so its name says both. */
 export const PARSER_FORMAT_NAMES: Record<ParserKind['type'], string> = {
   json: 'JSON',
+  xml: 'XML',
   csv: 'CSV',
   keyValue: 'Key/value',
   grok: 'Regex/Grok',
@@ -179,9 +181,10 @@ export const PROPOSED_FORMAT_NAMES: Record<NonNullable<OnboardProposal['format']
 };
 
 /** A name the author types is a path, as in code: a CSV column, a grok
- * capture. Dots are Key/value's only way to nest. A JSON key is data, one key. */
+ * capture. Dots are Key/value's only way to nest. A JSON key or an XML name is data, one key. */
 export const SPLIT_DOTS_DEFAULT: Record<ParserKind['type'], boolean> = {
   json: false,
+  xml: false,
   csv: true,
   keyValue: true,
   grok: true,
@@ -914,6 +917,7 @@ function dtoToParserKind(dto: unknown, where: string): ParserKind {
 function dtoToParserFormat(o: Record<string, unknown>, where: string): ParserKind {
   const t = o.type;
   if (t === 'json') return { type: 'json' };
+  if (t === 'xml') return { type: 'xml' };
   if (t === 'csv') {
     return {
       type: 'csv',

@@ -436,6 +436,15 @@ impl<'d> Spread<'d> {
         Step::Copy
     }
 
+    /// The type at the walk's key: its declared field's, else the type a produced schema gives it.
+    pub(crate) fn typed(&self) -> Option<&DataType> {
+        let f = self.frames.last()?;
+        if let Some(i) = f.node.and_then(|n| self.nodes[n].leaf) {
+            return Some(&self.fields[i].1);
+        }
+        self.schema.as_ref()?.nodes[f.schema?].1.as_ref()
+    }
+
     /// Where a declared leaf's value is written, whole.
     pub(crate) fn whole<'s>(&'s mut self, pool: &'s mut BufferPool) -> Slot<'s> {
         let i = self.stamped();
