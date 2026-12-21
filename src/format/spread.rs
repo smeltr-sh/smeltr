@@ -31,6 +31,15 @@ use crate::format::typed::{self, Cell, Slot, TypedBuilder};
 use crate::plan::compile::{Output, ParseObject};
 use crate::plan::tree;
 
+/// What the value at a key a source enters is, as far as the walk tells kinds apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arrives {
+    Object,
+    Text,
+    /// Any other value: a number, a bool, an array.
+    Other,
+}
+
 /// What a source does with the value of the key it entered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -337,9 +346,10 @@ impl<'d> Spread<'d> {
         self.reset();
     }
 
-    /// Enter `key` of the object the walk is at. `object` says the value is an object, which the walk can go into.
-    /// Each `enter` is followed by the value the step asks for and then `leave`.
-    pub(crate) fn enter(&mut self, key: Cow<'d, str>, object: bool) -> Step {
+    /// Enter `key` of the object the walk is at, whose value `arrives`: an object the walk can go into, text, or
+    /// another value. Each `enter` is followed by the value the step asks for and then `leave`. Text at a declared
+    /// object is entered at its `#text`, as the table converts it (`typed::TEXT`).
+    pub(crate) fn enter(&mut self, key: Cow<'d, str>, arrives: Arrives) -> Step {
         let mut n = 1;
         if self.split_dots && key.contains('.') {
             n = 0;
@@ -356,8 +366,22 @@ impl<'d> Spread<'d> {
         } else {
             self.push(key);
         }
+        while arrives == Arrives::Text && self.takes_text() {
+            self.push(Cow::Borrowed(typed::TEXT));
+            n += 1;
+        }
         self.groups.push(n);
-        self.decide(object)
+        self.decide(arrives == Arrives::Object)
+    }
+
+    /// Whether the walk's key is a declared object that takes text as its `#text` (`typed::takes_text`).
+    fn takes_text(&self) -> bool {
+        let Some(n) = self.frames.last().and_then(|f| f.node) else {
+            return false;
+        };
+        let node = &self.nodes[n];
+        let open = node.object.is_some_and(|o| !self.objects[o].closed);
+        typed::takes_text(open, node.children.iter().map(|(k, _)| k.as_str()))
     }
 
     /// Leave the key `enter` entered last.
@@ -600,22 +624,32 @@ impl<'d> Spread<'d> {
     /// Walk `entries`, a variant object's, as the row's keys.
     fn walk(&mut self, entries: variant::Entries<'d>, pool: &mut BufferPool) {
         for (k, v) in entries {
-            match self.enter(Cow::Borrowed(k), variant::is_object(v)) {
-                Step::Into => {
-                    if let Value::Object(inner) = variant::read(v) {
-                        self.walk(inner, pool);
-                    }
-                }
-                Step::Whole => tag::emit(v, &mut self.whole(pool)),
-                Step::Copy => {
-                    self.copy().0.extend_from_slice(v.bytes());
-                    self.copied();
-                }
-                Step::Refused => self.refused(v),
-                Step::Skip => {}
-            }
-            self.leave();
+            self.walk_key(Cow::Borrowed(k), v, pool);
         }
+    }
+
+    /// Walk `v` at `key` of the object the walk is at.
+    fn walk_key(&mut self, key: Cow<'d, str>, v: Encoded<'d>, pool: &mut BufferPool) {
+        let arrives = match variant::read(v) {
+            Value::Object(_) => Arrives::Object,
+            Value::Str(_) => Arrives::Text,
+            _ => Arrives::Other,
+        };
+        match self.enter(key, arrives) {
+            Step::Into => {
+                if let Value::Object(inner) = variant::read(v) {
+                    self.walk(inner, pool);
+                }
+            }
+            Step::Whole => tag::emit(v, &mut self.whole(pool)),
+            Step::Copy => {
+                self.copy().0.extend_from_slice(v.bytes());
+                self.copied();
+            }
+            Step::Refused => self.refused(v),
+            Step::Skip => {}
+        }
+        self.leave();
     }
 
     /// Note a value landing at the walk's key: under every name above it, and at the key's own node. Whether that
@@ -893,6 +927,12 @@ impl Scanner for Variant {
             Value::Object(entries) => {
                 spread.row(row, pool);
                 spread.walk(entries, pool);
+                Some(true)
+            }
+            // Text where the declared object takes it is that object's `#text` (`typed::takes_text`).
+            Value::Str(_) if spread.takes_text() => {
+                spread.row(row, pool);
+                spread.walk_key(Cow::Borrowed(typed::TEXT), v.get(row), pool);
                 Some(true)
             }
             Value::Null => None,

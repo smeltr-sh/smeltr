@@ -1646,3 +1646,40 @@ fn undeclared_keys_are_written_as_the_parser_decodes_them() {
         assert_eq!(records[i], want, "row {i}");
     }
 }
+
+/// Text at a declared object is its `#text`: a declared `#text` converts it, an open object keeps it, and a closed
+/// object that does not name `#text` refuses it. A number is no text, and does not fit an object.
+#[test]
+fn text_at_a_declared_object_is_its_text() {
+    let declared =
+        r##"t: {"#text": i64, "@a": str}; o: {...}; c: {x: i64}; n: {"#text": i64}; d: {"#text": {"#text": i64}};"##;
+    let plan = compile_ok(vec![code(0, &json(declared))]);
+    let mut env = Env::new();
+    let mut b = Batch::new(&plan.slot_layout, 1, 0);
+    seed_raw(&mut env, &mut b, &[r#"{"t":"42","o":"x","c":"y","n":7,"d":"5"}"#]);
+    let rows = env.run(&plan, &mut b);
+    let doc = parsed(&rows[0]);
+    assert_eq!(doc["t"], serde_json::json!({"#text": 42}));
+    assert_eq!(doc["o"], serde_json::json!({"#text": "x"}));
+    assert_eq!(doc["c"], serde_json::Value::Null);
+    assert_eq!(doc["n"], serde_json::Value::Null);
+    assert_eq!(doc["d"], serde_json::json!({"#text": {"#text": 5}}));
+    let kinds: Vec<_> = env.errors.entries().iter().map(|a| a.kind.clone()).collect();
+    assert_eq!(kinds.len(), 2, "{kinds:?}");
+    b.reclaim(&mut env.pool);
+}
+
+/// Text declared as an object after the parse, where the record already holds it, is that object's `#text` as it is
+/// at the parser.
+#[test]
+fn text_declared_as_an_object_downstream_is_its_text() {
+    let source = r##"Object.assign($, json(_raw)); t: {"#text": i64} = t;"##;
+    let plan = compile_ok(vec![code(0, source)]);
+    let mut env = Env::new();
+    let mut b = Batch::new(&plan.slot_layout, 1, 0);
+    seed_raw(&mut env, &mut b, &[r#"{"t":"42"}"#]);
+    let rows = env.run(&plan, &mut b);
+    assert_eq!(parsed(&rows[0])["t"], serde_json::json!({"#text": 42}));
+    assert!(env.errors.entries().is_empty());
+    b.reclaim(&mut env.pool);
+}

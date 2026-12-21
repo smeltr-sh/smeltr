@@ -78,6 +78,14 @@
           {
             "text": "Use `htmlDecode()` to decode HTML character references without removing tags. It decodes plain text too: `A &amp; B` becomes `A & B`.",
             "prs": [1653]
+          },
+          {
+            "text": "A single value that matches an array's item type now becomes a one-item array. Previously, Smeltr set the field to null and recorded an exception.",
+            "prs": [1663]
+          },
+          {
+            "text": "A field declared as an object can now accept plain text and store it under `#text`. If the object keeps only declared fields, add `#text` to the declaration. Otherwise, text input still produces a null field and an exception.",
+            "prs": [1663]
           }
         ]
       },
