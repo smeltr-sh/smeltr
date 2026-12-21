@@ -42,8 +42,9 @@ use crate::plan::config::OtherKeys;
 use crate::sync::{Mutex, RwLock};
 
 /// The table's columns: each by its name, with its PostgreSQL type. A column that is `NOT NULL` and has no
-/// default, identity or generated value must be written by every row.
-const COLUMNS: &str = "SELECT a.attname::text, a.attnotnull AND NOT (a.atthasdef OR a.attidentity <> '' OR a.attgenerated <> '') \
+/// default, identity or generated value must be written by every row. A generated column cannot be written at all.
+const COLUMNS: &str = "SELECT a.attname::text, a.attnotnull AND NOT (a.atthasdef OR a.attidentity <> '' OR a.attgenerated <> ''), \
+     a.attgenerated <> '' \
      FROM pg_catalog.pg_attribute a WHERE a.attrelid = $1::text::regclass AND a.attnum > 0 AND NOT a.attisdropped \
      ORDER BY a.attnum";
 
@@ -57,6 +58,8 @@ struct Column {
     ty: Type,
     /// Every row must write it: it is `NOT NULL`, with no default.
     required: bool,
+    /// No row may write it: the database computes it.
+    generated: bool,
 }
 
 /// The table as the record writes it.
@@ -144,6 +147,7 @@ impl PostgresTable {
                             name: row.get(0),
                             ty: c.type_().clone(),
                             required: row.get(1),
+                            generated: row.get(2),
                         })
                         .collect::<Vec<Column>>();
                     Ok::<_, tokio_postgres::Error>((quoted, columns))
@@ -184,6 +188,11 @@ fn shape(quoted: &str, record: &DataType, other_keys: &OtherKeys, columns: &[Col
             missing.push(name.clone());
             continue;
         };
+        if column.generated {
+            return Err(format!(
+                "the table's column {name} is generated, and the record has a field for it; remove the field from the pipeline"
+            ));
+        }
         let to = takes(&t, &column.ty, field.data_type(), rest.contains(name))
             .ok_or_else(|| crate::io::table::mismatch(name, column.ty.name(), &t, &written_as(&t)))?;
         written.push(
@@ -716,6 +725,7 @@ mod tests {
             name: name.to_string(),
             ty,
             required,
+            generated: false,
         }
     }
 
@@ -784,8 +794,8 @@ mod tests {
         assert_eq!((name.as_str(), *i), ("b", shape.schema.arrow().index_of("b").unwrap()));
     }
 
-    /// A table that lacks a column for a field, holds a field in a column that does not take its type, or has a
-    /// NOT NULL column with no default that no field writes, is no shape.
+    /// A table that lacks a column for a field, holds a field in a column that does not take its type or that is
+    /// generated, or has a NOT NULL column with no default that no field writes, is no shape.
     #[test]
     fn a_table_that_cannot_hold_the_record_says_what_it_lacks() {
         let record = record(&[("id", DataType::I64), ("name", DataType::Str)], false);
@@ -803,6 +813,12 @@ mod tests {
             column("must", Type::TEXT, true),
         ]);
         assert!(why.contains("must is NOT NULL with no default"), "{why}");
+        let generated = Column {
+            generated: true,
+            ..column("name", Type::TEXT, false)
+        };
+        let why = fails(&[column("id", Type::INT8, false), generated]);
+        assert!(why.contains("name is generated"), "{why}");
         // A domain takes what its base type takes.
         let domain = Type::new("label".into(), 90_000, Kind::Domain(Type::VARCHAR), "public".into());
         assert!(

@@ -1121,6 +1121,28 @@ fn a_row_that_breaks_a_deferred_constraint_is_refused_alone() {
     );
 }
 
+/// A field for a generated column, which no row may write, refuses every row.
+#[test]
+fn a_field_for_a_generated_column_refuses_every_row() {
+    let Some((host, port)) = live::postgres("a_field_for_a_generated_column_refuses_every_row") else {
+        return;
+    };
+    let owner = Owner::connect(&host, port);
+    let table = unique("generated");
+    owner.run(&format!(
+        "CREATE TABLE {table} (id bigint, twice bigint GENERATED ALWAYS AS (id * 2) STORED, _raw text, smeltr jsonb, \
+         rest jsonb); GRANT INSERT ON {table} TO {READER};"
+    ));
+    let plan = harness::compile_ok(vec![harness::code(
+        0,
+        "id: i64; twice: i64; Object.assign($, json(_raw));",
+    )]);
+    let d = table_destination(&host, port, READER, &table, &plan);
+    let refused = deliver(d.as_ref(), &rows(&plan, &[r#"{"id": 1, "twice": 5}"#]));
+    assert_eq!(refused.len(), 1);
+    assert!(refused[0].1.contains("twice is generated"), "{refused:?}");
+}
+
 #[test]
 fn a_table_that_lacks_a_column_for_a_field_refuses_every_row_with_what_it_lacks_until_it_is_fixed() {
     let Some((host, port)) = live::postgres(

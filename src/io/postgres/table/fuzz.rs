@@ -452,6 +452,7 @@ fn run(seed: u64) -> Result<(), String> {
             name: w.name.clone(),
             ty,
             required: rng.chance(4),
+            generated: false,
         });
     }
     let mut unwritten_required = None;
@@ -465,6 +466,8 @@ fn run(seed: u64) -> Result<(), String> {
             name: format!("own{i}"),
             ty: any_type(&mut rng),
             required,
+            // A generated column the record does not write is no refusal.
+            generated: !required && rng.chance(4),
         });
     }
     for i in (1..table.len()).rev() {
