@@ -159,7 +159,10 @@
     <code>Data</code> elements:
   </p>
   <StepExample example={examples.xml} />
-  <p>Declare a field to give it one shape in every record:</p>
+  <p>
+    Choose a type that works for every record. If an element can repeat, declare an array. If it can
+    have attributes, declare an object. For repeated elements with attributes, use an array of objects.
+  </p>
   <ul>
     <li>
       Declare an element as an object, such as <code>Event.System.EventID</code> here, if some

@@ -7,8 +7,8 @@
 //! sender's alias for a namespace, and an `xmlns` declaration makes no field. An attribute is `@name` and an element's
 //! text is `#text`; no XML name begins with `@` or `#`, so neither meets an element's name.
 //!
-//! `_raw` is untrusted input. Nothing here panics on it, nesting is bounded by `MAX_NESTING`, and no entity a DTD
-//! declares is expanded: the five predefined entities and character references are, and any other stays as written.
+//! `_raw` is untrusted input. Nothing here panics on it, and nesting is bounded by `MAX_NESTING`. Only the five
+//! predefined entities and character references are expanded. An entity a DTD declares stays as written.
 
 use std::borrow::Cow;
 

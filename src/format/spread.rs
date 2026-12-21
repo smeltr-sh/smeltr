@@ -150,7 +150,7 @@ impl Discovered {
         self.seen.at_mut(i).expect("a found key is held").1.saw(tag);
     }
 
-    /// Each leaf of the encoded value `b`, at `name` and the names under it. When `sniff` is set, its text is a guess at
+    /// Each leaf of the encoded value `v`, at `name` and the names under it. When `sniff` is set, its text is a guess at
     /// what it holds, as a key-value pair's is.
     fn saw_all(&mut self, name: String, v: Encoded, sniff: bool) {
         match variant::read(v) {
@@ -226,7 +226,7 @@ pub(crate) struct Spread<'d> {
     /// Whether a value its field's type does not take is a refused conversion, as a variant's is, rather than a
     /// parse's exception.
     converts: bool,
-    /// Whether the parse's values are text, which a preview reads as `sniff_scalar` does to suggest a type.
+    /// Whether the parse's values are text. A preview reads them as `sniff_scalar` does, to suggest a type.
     sniffs: bool,
     /// What the row just scanned lost, which `parse_batch` marks.
     pub(crate) lost: Lost,
@@ -878,7 +878,7 @@ pub(crate) trait Scanner {
     /// Whether a value its field's type does not take is a refused conversion, as a variant's is, rather than a
     /// parse's exception.
     const CONVERTS: bool = false;
-    /// Whether its values are text, each a guess at what it holds, as a key-value pair's is.
+    /// Whether the scanner's values are text, each a guess at what it holds, as a key-value pair's is.
     const TEXT: bool = false;
 
     /// Whether a key splits at its dots into a path.
