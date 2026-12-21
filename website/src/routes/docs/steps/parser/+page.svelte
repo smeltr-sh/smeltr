@@ -161,7 +161,8 @@
   <StepExample example={examples.xml} />
   <p>
     Choose a type that works for every record. If an element can repeat, declare an array. If it can
-    have attributes, declare an object. For repeated elements with attributes, use an array of objects.
+    have attributes, declare an object. For repeated elements with attributes, use an array of
+    objects.
   </p>
   <ul>
     <li>
@@ -170,13 +171,13 @@
       holds only text.
     </li>
     <li>
-      A type such as <code>i64</code> or <code>str</code> takes the element's text. Where the
-      element has attributes, the field is null, with an exception.
+      A type such as <code>i64</code> or <code>str</code> takes the element's text. Where the element
+      has attributes, the field is null, with an exception.
     </li>
     <li>
-      Declare <code>Event.EventData.Data</code> as an array if you need every entry, even when some
-      events have only one. If you declare a single value and the element repeats, the field is null,
-      with an exception.
+      Declare <code>Event.EventData.Data</code> as an array if you need every entry, even when some events
+      have only one. If you declare a single value and the element repeats, the field is null, with an
+      exception.
     </li>
   </ul>
   <StepExample example={examples.xmlDeclared} />
