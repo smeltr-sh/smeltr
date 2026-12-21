@@ -3272,7 +3272,7 @@ mod splunk {
             "POST",
             &format!("{}/services/data/indexes", splunk.api),
             &headers,
-            format!("name={run}"),
+            format!("name={run}&maxConcurrentOptimizes=16"),
         );
     }
 
