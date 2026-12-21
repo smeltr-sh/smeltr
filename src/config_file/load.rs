@@ -662,8 +662,8 @@ pub fn fill_default_group_ids(sources: &mut [SourceDto], worker_group: &str) {
 /// The database `source` connects to: what Run reaches before the source declares the fields a load needs. `None`
 /// for a source that is not an SQL one.
 pub fn sql_connection(source: &SourceDto) -> Option<crate::io::settings::SqlDatabase> {
-    let (_, sql) = source.kind.sql()?;
-    Some(sql_database(sql))
+    let (kind, sql) = source.kind.sql()?;
+    Some(sql_database(&sql.connection, kind))
 }
 
 /// `name` is the DTO's `id`: v1 has no separate display label.

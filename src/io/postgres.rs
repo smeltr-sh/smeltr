@@ -1392,43 +1392,43 @@ mod tests {
 
     #[test]
     fn times_bind_as_postgresql_counts_them() {
-        let encoded = encode(1, &Type::TIMESTAMPTZ, &Value::Time(EPOCH_OFFSET + 5)).unwrap();
+        let encoded = encode(At::Placeholder(1), &Type::TIMESTAMPTZ, &Value::Time(EPOCH_OFFSET + 5)).unwrap();
         assert_eq!(encoded, 5i64.to_be_bytes());
         let noon = 1_791_590_400_000_000 + MICROS_PER_DAY / 2;
         assert_eq!(
-            encode(1, &Type::DATE, &Value::Time(noon)).unwrap(),
+            encode(At::Placeholder(1), &Type::DATE, &Value::Time(noon)).unwrap(),
             9779i32.to_be_bytes()
         );
         let before_1970 = Value::Time(-1);
         assert_eq!(
-            encode(1, &Type::DATE, &before_1970).unwrap(),
+            encode(At::Placeholder(1), &Type::DATE, &before_1970).unwrap(),
             (-10_958i32).to_be_bytes()
         );
     }
 
     #[test]
     fn values_bind_only_as_a_type_that_holds_them() {
-        assert_eq!(encode(1, &Type::INT4, &Value::Int(-7)).unwrap(), (-7i32).to_be_bytes());
-        let over = encode(2, &Type::INT4, &Value::Int(3_000_000_000))
+        assert_eq!(encode(At::Placeholder(1), &Type::INT4, &Value::Int(-7)).unwrap(), (-7i32).to_be_bytes());
+        let over = encode(At::Placeholder(2), &Type::INT4, &Value::Int(3_000_000_000))
             .unwrap_err()
             .to_string();
         assert_eq!(over, "$2 is a int4, and the integer 3000000000 cannot be one");
-        assert!(encode(1, &Type::INT2, &Value::Int(40_000)).is_err());
-        assert!(encode(1, &Type::OID, &Value::Int(-1)).is_err());
-        let text = encode(3, &Type::INT8, &Value::Str("1".into())).unwrap_err().to_string();
+        assert!(encode(At::Placeholder(1), &Type::INT2, &Value::Int(40_000)).is_err());
+        assert!(encode(At::Placeholder(1), &Type::OID, &Value::Int(-1)).is_err());
+        let text = encode(At::Placeholder(3), &Type::INT8, &Value::Str("1".into())).unwrap_err().to_string();
         assert_eq!(text, "$3 is a int8, and a string cannot be one");
         assert_eq!(
-            encode(1, &Type::JSONB, &crate::io::values::json(b"[1]").unwrap()).unwrap(),
+            encode(At::Placeholder(1), &Type::JSONB, &crate::io::values::json(b"[1]").unwrap()).unwrap(),
             b"\x01[1]"
         );
         let id = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
-        let bytes = encode(1, &Type::UUID, &Value::Str(id.into())).unwrap();
+        let bytes = encode(At::Placeholder(1), &Type::UUID, &Value::Str(id.into())).unwrap();
         assert_eq!(uuid_text(bytes.try_into().unwrap()), id);
         let signed = "+a0ebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
-        assert!(encode(1, &Type::UUID, &Value::Str(signed.into())).is_err());
-        assert!(encode(1, &Type::NUMERIC, &Value::Str("x".into())).is_err());
+        assert!(encode(At::Placeholder(1), &Type::UUID, &Value::Str(signed.into())).is_err());
+        assert!(encode(At::Placeholder(1), &Type::NUMERIC, &Value::Str("x".into())).is_err());
         assert_eq!(
-            numeric_text(&encode(1, &Type::NUMERIC, &Value::Float(0.1)).unwrap()).unwrap(),
+            numeric_text(&encode(At::Placeholder(1), &Type::NUMERIC, &Value::Float(0.1)).unwrap()).unwrap(),
             "0.1"
         );
     }
@@ -1447,11 +1447,11 @@ mod tests {
             ),
             (Type::TEXT_ARRAY, Value::Array(Vec::new())),
         ] {
-            let bytes = encode(1, &ty, &value).unwrap_or_else(|e| panic!("{ty}: {e}"));
+            let bytes = encode(At::Placeholder(1), &ty, &value).unwrap_or_else(|e| panic!("{ty}: {e}"));
             assert_eq!(decode(&ty, &bytes).unwrap(), value, "{ty}");
         }
-        assert!(encode(1, &Type::INET, &Value::Str("10.1.2.3/33".into())).is_err());
-        assert!(encode(1, &Type::BYTEA, &Value::Str("\\x00".into())).is_err());
+        assert!(encode(At::Placeholder(1), &Type::INET, &Value::Str("10.1.2.3/33".into())).is_err());
+        assert!(encode(At::Placeholder(1), &Type::BYTEA, &Value::Str("\\x00".into())).is_err());
     }
 
     #[test]
