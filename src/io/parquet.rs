@@ -59,7 +59,8 @@ use crate::io::settings::Compression;
 use crate::io::table::uuid_bytes;
 use crate::plan::config::OtherKeys;
 
-/// The column of a chunk's open struct that holds its other keys. A field's name never starts with `__`.
+/// The name of the column of a chunk's open struct that holds its other keys. A field of the record may take the
+/// same name, so the column is found by its place (`Struct::others`).
 pub(crate) const OTHER_KEYS: &str = "__other_keys";
 
 /// A record type as Parquet columns. Cloning shares it.
@@ -143,6 +144,10 @@ struct Struct {
     /// struct's other keys (`OtherKeys::Each`). A field starts at its own index; `sourced` points it at its index in
     /// the batch's struct.
     sources: Vec<Option<usize>>,
+    /// The place of the struct's other keys in the batch's struct: the index of its `OTHER_KEYS` column, which the cut
+    /// puts after the struct's fields. None where the batch's struct is closed. A field of the record may take the
+    /// same name, so the column is found by this place and never by its name.
+    others: Option<usize>,
     /// The record's fields that never hold a value. They are not columns (`columns`).
     valueless: Vec<String>,
     open: bool,
@@ -258,6 +263,7 @@ impl Schema {
                 kind: Kind::Struct(Struct {
                     fields: Vec::new(),
                     sources: Vec::new(),
+                    others: None,
                     valueless: Vec::new(),
                     open: false,
                     arrow: Fields::empty(),
@@ -612,7 +618,6 @@ fn relabel(
     let variants = variants.map(|v| Arc::new(StructArray::from(v.clone())) as ArrayRef);
     let own = Own {
         columns: batch.columns(),
-        names: batch.schema_ref().fields(),
         node: s,
         variants: variants.as_ref(),
     };
@@ -695,12 +700,11 @@ pub(crate) fn keys_of_row(columns: &Columns) -> Vec<(String, String)> {
     out
 }
 
-/// The columns of a struct being relabelled, with their names, the struct's node, and the struct of its variants'
-/// bytes when it holds any.
+/// The columns of a struct being relabelled, the struct's node, and the struct of its variants' bytes when it holds
+/// any.
 #[derive(Clone, Copy)]
 struct Own<'a> {
     columns: &'a [ArrayRef],
-    names: &'a Fields,
     node: &'a Struct,
     variants: Option<&'a ArrayRef>,
 }
@@ -709,7 +713,7 @@ impl<'a> Own<'a> {
     /// Each row's other keys, from the struct's `OTHER_KEYS` column: none on a row that holds none.
     fn keys(&self, rows: usize) -> Vec<Option<RowKeys>> {
         use arrow_array::cast::AsArray;
-        match self.names.iter().position(|f| f.name() == OTHER_KEYS) {
+        match self.node.others {
             Some(c) => (self.columns[c].as_string::<i32>().iter())
                 .map(|t| t.and_then(RowKeys::parse))
                 .collect(),
@@ -742,7 +746,6 @@ fn relabelled(
                 .expect("a written schema the rows' own but for names, metadata and narrowed leaves");
             let own = Own {
                 columns: parent.columns(),
-                names: parent.fields(),
                 node: s,
                 variants,
             };
@@ -854,16 +857,18 @@ fn parquet_variant(variants: &BinaryArray, fields: &Fields) -> ArrayRef {
 }
 
 /// Returns `own` with each field of its structs, at any depth, pointed at where a batch cut to `batch` holds its value.
-/// That is the column of the field's name, or, for the column `other_keys` names, its struct's `OTHER_KEYS` column, or
-/// else a key among the other keys.
+/// That is the column of the field's name, or, for the column `other_keys` names, its struct's `OTHER_KEYS` column
+/// (`Struct::others`), or else a key among the other keys.
 fn sourced(mut own: Node, batch: &Node, other_keys: &OtherKeys) -> Node {
     fn point(own: &mut Node, batch: &Node, other_keys: &OtherKeys) {
         match (&mut own.kind, &batch.kind) {
             (Kind::Struct(own), Kind::Struct(batch)) => {
+                own.others = batch.others;
                 for ((name, child), source) in own.fields.iter_mut().zip(&mut own.sources) {
-                    let kept = batch.open && matches!(other_keys, OtherKeys::Column(c) if **c == **name);
-                    let read = if kept { OTHER_KEYS } else { name.as_str() };
-                    *source = batch.arrow.iter().position(|f| f.name() == read);
+                    *source = match batch.others {
+                        Some(c) if matches!(other_keys, OtherKeys::Column(k) if **k == **name) => Some(c),
+                        _ => batch.fields.iter().position(|(field, _)| field == name),
+                    };
                     if let Some((_, from)) = source.and_then(|c| batch.fields.get(c)) {
                         point(child, from, other_keys);
                     }
@@ -915,7 +920,7 @@ fn unfit_at(
                         if !matches!(t, Arrow::Map(..)) && (to.is_nullable() || defaulted) {
                             return None;
                         }
-                        let keys = parent.column_by_name(OTHER_KEYS)?.as_string::<i32>();
+                        let keys = parent.column(s.others?).as_string::<i32>();
                         let keys = keys.is_valid(i).then(|| keys.value(i)).and_then(RowKeys::parse);
                         let value = keys.as_ref().and_then(|k| variant::member(k.get(), name));
                         let value = value.filter(|v| !matches!(variant::read(*v), Value::Null));
@@ -1035,14 +1040,14 @@ fn put_arrow(node: &Node, array: &ArrayRef, variants: Option<&ArrayRef>, i: usiz
             let open = variant::begin_object(out);
             let mut count = 0;
             let parent = array.as_struct();
-            let keys = (parent.column_by_name(OTHER_KEYS).map(|c| c.as_string::<i32>()))
+            let keys = (s.others.map(|c| parent.column(c).as_string::<i32>()))
                 .filter(|keys| keys.is_valid(i))
                 .and_then(|keys| RowKeys::parse(keys.value(i)));
             for ((name, child), source) in s.fields.iter().zip(&s.sources) {
-                match source.map(|c| (parent.fields()[c].name(), parent.column(c))) {
+                match *source {
                     // The column that keeps the other keys (`OtherKeys::Column`): every key in it is put as a member
                     // of the struct.
-                    Some((from, _)) if from == OTHER_KEYS => {
+                    Some(c) if Some(c) == s.others => {
                         if let Some(Value::Object(entries)) = keys.as_ref().map(|k| variant::read(k.get())) {
                             for (key, v) in entries {
                                 variant::put_key(out, key);
@@ -1051,7 +1056,8 @@ fn put_arrow(node: &Node, array: &ArrayRef, variants: Option<&ArrayRef>, i: usiz
                             }
                         }
                     }
-                    Some((_, column)) => {
+                    Some(c) => {
+                        let column = parent.column(c);
                         if column.is_valid(i) {
                             variant::put_key(out, name);
                             let variants = variants.and_then(|v| v.as_struct().column_by_name(name));
@@ -1673,6 +1679,7 @@ fn node(ty: &DataType, path: &str) -> Result<Node, String> {
             (
                 Kind::Struct(Struct {
                     sources: (0..fields.len()).map(Some).collect(),
+                    others: open.then_some(fields.len()),
                     fields,
                     valueless: valueless.into_iter().map(|(name, _)| name.clone()).collect(),
                     open: *open,
@@ -2111,6 +2118,7 @@ fn variant_bytes(node: &Node) -> Option<Node> {
                 .collect();
             let s = Struct {
                 sources: (0..fields.len()).map(Some).collect(),
+                others: None,
                 fields,
                 valueless: Vec::new(),
                 open: false,
@@ -3558,6 +3566,47 @@ pub(crate) mod tests {
         let (metadata, value) = (j.column(0).as_binary::<i32>(), j.column(1).as_binary::<i32>());
         assert_eq!(read(metadata.value(0), value.value(0)), r#""x""#);
         assert!(j.is_null(1), "an element that lacks the key");
+    }
+
+    /// A field the record names like the other keys' column is written as its own column. The other keys are still
+    /// read from the struct's `OTHER_KEYS` column, whether one column keeps them or each key is a column of its own.
+    #[test]
+    fn a_field_named_like_the_other_keys_column_is_its_own_column() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int64Type;
+        let o = |keys: &[(&str, DataType)]| {
+            let mut fields = vec![(OTHER_KEYS, DataType::I64)];
+            fields.extend(keys.iter().cloned());
+            st(&[("o", st(&fields, true))], false)
+        };
+        let route = Schema::route(&o(&[])).unwrap();
+        let Arrow::Struct(fields) = route.arrow().field(0).data_type().clone() else {
+            panic!("o is a struct")
+        };
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![5])),
+            Arc::new(StringArray::from(vec![r#"{"j":1}"#])),
+        ];
+        let o_array: ArrayRef = Arc::new(StructArray::new(fields, columns, None));
+        let row = Columns {
+            chunk: Arc::new(Chunk::new(
+                RecordBatch::try_new(route.arrow().clone(), vec![o_array]).unwrap(),
+                None,
+                Vec::new(),
+            )),
+            row: 0,
+        };
+        let kept = route
+            .clone()
+            .with_other_keys(&OtherKeys::Column("rest".into()))
+            .unwrap();
+        let each = route.with_keys(&o(&[("j", DataType::Variant)])).unwrap();
+        for (schema, keys) in [(kept, r#"{"j":1}"#), (each, "1")] {
+            let batch = written_file(&schema, &row);
+            let o = batch.column(0).as_struct();
+            assert_eq!(o.column(0).as_primitive::<Int64Type>().value(0), 5);
+            assert_eq!(o.column(1).as_string::<i32>().value(0), keys);
+        }
     }
 
     /// A table that holds a leaf narrower checks it beside dropped other keys, and writes the leaf as its type.
