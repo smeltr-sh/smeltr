@@ -33,8 +33,8 @@ GRANT INSERT ON web.access_log TO smeltr_writer;`;
 >
   <h1>PostgreSQL</h1>
   <p class="lede">
-    Smeltr writes each record as a row of a table you create, each field to the column of the same
-    name. It never changes the table.
+    Smeltr inserts one row per record. It matches fields to columns by name. You create the table
+    and manage its schema.
   </p>
 
   <h2 id="before-you-start">Create the table and the user</h2>
@@ -59,6 +59,12 @@ GRANT INSERT ON web.access_log TO smeltr_writer;`;
     </li>
     <li>Put the password in a <a href="/docs/secrets">credential</a>.</li>
   </ol>
+  <p>
+    This example assumes you've created the <code>web</code> schema and the
+    <code>smeltr_writer</code> user in the <code>logs</code> database. The <code>rest</code> column
+    stores extra keys from the input object by default. To discard those keys instead, set
+    <code>otherKeys</code> to <code>drop</code>.
+  </p>
   <pre><code>{table}</code></pre>
 
   <h2 id="example">Configure the destination</h2>
@@ -72,8 +78,15 @@ GRANT INSERT ON web.access_log TO smeltr_writer;`;
 
   <h2 id="verify">Verify the first write</h2>
   <ol>
-    <li>Send a record with a value you can recognize.</li>
-    <li>Query the table for the value.</li>
+    <li>
+      Send a record through the route with a valid <code>occurred_at</code> timestamp and
+      <code>host</code> set to <code>smeltr-test-01</code>.
+    </li>
+    <li>
+      In the <code>logs</code> database, run
+      <code>SELECT * FROM web.access_log WHERE host = 'smeltr-test-01';</code> using an account with read
+      access.
+    </li>
     <li>If the row is missing, check the worker's log for the record's refusal.</li>
   </ol>
 
@@ -90,7 +103,7 @@ GRANT INSERT ON web.access_log TO smeltr_writer;`;
         >Columns</a
       >.
     </dd>
-    <dt><strong>A NOT NULL column has no default and no field</strong></dt>
+    <dt><strong>A required column has no field</strong></dt>
     <dd>Add the field in the pipeline, or give the column a default.</dd>
     <dt><strong>Permission denied</strong></dt>
     <dd>Grant the user <code>INSERT</code> on the table and <code>USAGE</code> on its schema.</dd>
@@ -109,9 +122,11 @@ GRANT INSERT ON web.access_log TO smeltr_writer;`;
 
   <h2 id="columns">Columns</h2>
   <p>
-    Each field is written to the column of the same name. A column with no field takes its default,
-    or null. A <code>NOT NULL</code> column with no default needs a field: without one, every record
-    is refused. Each column must be of a type that takes its field's
+    Each field is written to the column of the same name. You can omit identity and generated
+    columns that PostgreSQL fills in. For other columns, a missing field uses the column default, or
+    NULL if there's no default. If a required column has no default and your pipeline omits the
+    field, Smeltr refuses every record. If the field exists but one record supplies NULL, only that
+    record is refused. Each column must be of a type that takes its field's
     <a href="/docs/code-reference#types">record type</a>:
   </p>
   <div class="table-scroll">

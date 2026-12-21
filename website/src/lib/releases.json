@@ -69,7 +69,7 @@
         "title": "Sources and destinations",
         "items": [
           {
-            "text": "A new PostgreSQL destination writes each record as a row of a table you create, each field to the column of the same name. A row the table refuses, such as one that breaks a constraint, is refused alone. The rest of its batch is written.",
+            "text": "Smeltr can now write to an existing PostgreSQL table. It matches fields to columns by name. If a row violates a constraint, Smeltr refuses that record and writes the other valid rows in the batch.",
             "prs": [1649]
           },
           {

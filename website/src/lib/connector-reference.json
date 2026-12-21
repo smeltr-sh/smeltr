@@ -7807,7 +7807,7 @@
             "type": "string",
             "absent": "`column`",
             "examples": ["drop"],
-            "what": "What is written of the keys an object holds that no field declares.",
+            "what": "Choose whether to store or discard keys that aren't declared in the record type.",
             "values": [
               {
                 "value": "column",
