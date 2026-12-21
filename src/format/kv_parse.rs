@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 use crate::core::buffer::BufferPool;
 use crate::core::column::Column;
-use crate::format::spread::{self, Scanner, Spread, Step};
+use crate::format::spread::{self, Arrives, Scanner, Spread, Step};
 use crate::format::tag::{self, Tag};
 use crate::format::{cef_scan, kv_scan};
 use crate::plan::config::KvConfig;
@@ -72,7 +72,7 @@ impl Scanner for Cef {
 fn lay<'d>(row: usize, pairs: &mut Vec<kv_scan::Pair<'d>>, spread: &mut Spread<'d>, pool: &mut BufferPool) {
     spread.row(row, pool);
     for pair in pairs.drain(..) {
-        match spread.enter(Cow::Borrowed(pair.key), false) {
+        match spread.enter(Cow::Borrowed(pair.key), Arrives::Text) {
             Step::Whole => spread.text(&pair.value, pair.quoted, pool),
             Step::Copy => spread.copy_text(&pair.value, pair.quoted),
             Step::Refused => spread.refused(tag::encoded(&Tag::Str(pair.value.as_ref().into())).get()),

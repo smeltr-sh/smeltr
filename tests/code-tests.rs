@@ -5649,9 +5649,13 @@ fn a_parser_writes_into_the_object_it_names() {
         rows[1]
     );
 
-    // A record whose own `app` is no object: the parsed object replaces it, and the row is marked.
-    let docs = [r#"{"app":"x","inner":"{\"a\":1}"}"#];
+    // A record whose own `app` is text: the text is its `#text`, beside the parsed keys.
     let plan = ok(vec![code(0, &json("inner: str;")), into(1, "inner", "app", vec![])]);
+    let text = [r#"{"app":"x","inner":"{\"a\":1}"}"#];
+    assert_eq!(run(&plan, &text)[0]["app"], json!({"#text": "x", "a": 1}));
+    assert!(run_scoped_on(&plan, &text, None).entries().is_empty());
+    // A record whose own `app` is no object and no text: the parsed object replaces it, and the row is marked.
+    let docs = [r#"{"app":7,"inner":"{\"a\":1}"}"#];
     assert_eq!(run(&plan, &docs)[0]["app"], json!({"a": 1}));
     let marks: Vec<_> = run_scoped_on(&plan, &docs, None)
         .entries()

@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use crate::core::buffer::BufferPool;
 use crate::core::column::Column;
 use crate::format::json_scan::{self, Sink};
-use crate::format::spread::{self, Scanner, Spread, Step};
+use crate::format::spread::{self, Arrives, Scanner, Spread, Step};
 use crate::format::tag::{self, Tag};
 use crate::format::typed::Slot;
 
@@ -22,8 +22,8 @@ struct RowSink<'s, 'd> {
 }
 
 impl<'d> Sink<'d> for RowSink<'_, 'd> {
-    fn enter(&mut self, key: Cow<'d, str>, object: bool) -> Step {
-        self.spread.enter(key, object)
+    fn enter(&mut self, key: Cow<'d, str>, arrives: Arrives) -> Step {
+        self.spread.enter(key, arrives)
     }
 
     type Leaf<'a>
