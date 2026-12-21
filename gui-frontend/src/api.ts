@@ -545,12 +545,12 @@ export const LIMITS = {
   /** The levels each codec takes where smeltr, librdkafka or the parquet writer compresses, as
    * `CompressionDto::levels` gives them. */
   gzipLevel: { min: 0, max: 3, default: 1 },
-  zstdLevel: { min: 1, max: 22, default: 3 },
+  zstdLevel: { min: 1, max: 22, default: 1 },
   kafkaGzipLevel: { min: 1, max: 9, default: 6 },
-  kafkaZstdLevel: { min: 1, max: 12, default: 3 },
+  kafkaZstdLevel: { min: 1, max: 12, default: 1 },
   kafkaLz4Level: { min: 0, max: 12, default: 0 },
   parquetGzipLevel: { min: 1, max: 9, default: 6 },
-  parquetZstdLevel: { min: 1, max: 22, default: 3 },
+  parquetZstdLevel: { min: 1, max: 22, default: 1 },
   maxBulkBytes: { min: 64 * 1024, max: 100 * 1024 * 1024, default: 5 * 1024 * 1024 },
   maxRequestBytes: { min: 4 * 1024, max: 100 * 1024 * 1024, default: 1024 * 1024 },
   /** An HTTP destination's `maxRequestBytes` (`HttpRequestBytes`): one whole batch by default. */

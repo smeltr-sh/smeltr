@@ -2924,7 +2924,7 @@ fn a_kafka_destination_naming_no_codec_keeps_the_default_of_its_version() {
     use smeltr::io::settings::{Compression, DestinationKind};
 
     let json = store_config(r#""type":"kafka","brokers":"b:9092","defaultTopic":"t""#, "");
-    for (json, codec) in [(current(&json), Compression::Zstd(3)), (json, Compression::None)] {
+    for (json, codec) in [(current(&json), Compression::Zstd(1)), (json, Compression::None)] {
         let system = load_str(&json).expect("must load");
         let DestinationKind::Kafka(k) = &system.topology.destinations[0].kind else {
             panic!("expected a Kafka destination")

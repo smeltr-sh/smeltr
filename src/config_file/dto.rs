@@ -1886,8 +1886,8 @@ impl CompressionDto {
                 (0..=IgzipLevel::MAX.get(), IgzipLevel::DEFAULT.get())
             }
             (CompressionDto::Gzip, Compressor::Librdkafka | Compressor::Parquet) => (1..=9, 6),
-            (CompressionDto::Zstd, Compressor::Librdkafka) => (1..=12, 3),
-            (CompressionDto::Zstd, Compressor::Smeltr | Compressor::Parquet) => (1..=22, 3),
+            (CompressionDto::Zstd, Compressor::Librdkafka) => (1..=12, 1),
+            (CompressionDto::Zstd, Compressor::Smeltr | Compressor::Parquet) => (1..=22, 1),
             (CompressionDto::Lz4, Compressor::Librdkafka) => (0..=12, 0),
             (CompressionDto::None | CompressionDto::Snappy | CompressionDto::Lz4, _) => return None,
         })

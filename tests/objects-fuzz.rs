@@ -529,7 +529,7 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
         "gzip" => Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)),
         "snappy" => Compression::Snappy,
         "lz4" => Compression::Lz4(0),
-        _ => Compression::Zstd(3),
+        _ => Compression::Zstd(1),
     };
     let compression = match (compression, d.get("compressionLevel").and_then(Value::as_u64)) {
         (Compression::Gzip(GzipLevel::Zlib(_)), Some(l)) => Compression::Gzip(GzipLevel::Zlib(l as u8)),

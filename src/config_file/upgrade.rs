@@ -47,7 +47,7 @@ fn destinations(version: u32, destinations: &mut [Value]) {
             .for_each(|d| sized_by_the_worker(d, "bufferBytes"));
     }
     if version < 7 {
-        destinations.iter_mut().for_each(names_the_codec_it_defaulted_to);
+        destinations.iter_mut().for_each(names_the_compression_it_defaulted_to);
     }
 }
 
@@ -280,17 +280,21 @@ fn smeltr_gzips_at_most_3(destination: &mut Value) {
     }
 }
 
-/// Version 7: a saved destination that names no codec keeps its former one, gzip for files and none for the rest. A new
-/// destination defaults to zstd for files and Kafka, to gzip for Elasticsearch, Splunk and OTLP, and to none for the
-/// rest.
-fn names_the_codec_it_defaulted_to(destination: &mut Value) {
+/// Version 7: a saved destination that names no codec keeps its former one: gzip for files, zstd for tables and none
+/// for the rest. One that compresses with zstd and names no level keeps level 3. A new destination defaults to zstd at
+/// level 1 for files, tables and Kafka, to gzip for Elasticsearch, Splunk and OTLP, and to none for the rest.
+fn names_the_compression_it_defaulted_to(destination: &mut Value) {
     let codec = match destination.get("type").and_then(Value::as_str) {
         Some("s3" | "gcs" | "azureBlob" | "sftp") => "gzip",
+        Some("delta" | "iceberg") => "zstd",
         Some("kafka" | "elasticsearch" | "splunkHec" | "otlp") => "none",
         _ => return,
     };
     if destination.get("compression").is_none() {
         destination["compression"] = codec.into();
+    }
+    if destination["compression"] == "zstd" && destination.get("compressionLevel").is_none() {
+        destination["compressionLevel"] = 3.into();
     }
 }
 
@@ -391,30 +395,57 @@ mod tests {
     }
 
     #[test]
-    fn a_version_6_destination_naming_no_codec_names_the_one_it_defaulted_to() {
-        let unnamed = |kind: &str| json!({"id": kind, "type": kind});
-        let named = |kind: &str, codec: &str| json!({"id": kind, "type": kind, "compression": codec});
-        let leveled = |codec: Option<&str>| {
-            let mut d = json!({"id": "l", "type": "s3", "compressionLevel": 2});
-            if let Some(c) = codec {
-                d["compression"] = c.into();
-            }
-            d
-        };
-        let mut v6 = json!({"version": 6, "destinations": [
-            unnamed("s3"), unnamed("gcs"), unnamed("azureBlob"), unnamed("sftp"), unnamed("kafka"),
-            unnamed("elasticsearch"), unnamed("splunkHec"), unnamed("otlp"),
-            leveled(None), named("s3", "snappy"), named("kafka", "zstd"),
-            unnamed("eventHubs"), unnamed("http"), unnamed("delta"), unnamed("iceberg")]});
-        file(&mut v6);
-        assert_eq!(
-            v6,
-            json!({"version": CURRENT_VERSION, "destinations": [
-                named("s3", "gzip"), named("gcs", "gzip"), named("azureBlob", "gzip"), named("sftp", "gzip"),
-                named("kafka", "none"),
-                named("elasticsearch", "none"), named("splunkHec", "none"), named("otlp", "none"), leveled(Some("gzip")), named("s3", "snappy"), named("kafka", "zstd"),
-                unnamed("eventHubs"), unnamed("http"), unnamed("delta"), unnamed("iceberg")]})
-        );
+    fn a_version_6_destination_names_the_compression_it_defaulted_to() {
+        let cases = [
+            ("s3", json!({}), json!({"compression": "gzip"})),
+            ("gcs", json!({}), json!({"compression": "gzip"})),
+            ("azureBlob", json!({}), json!({"compression": "gzip"})),
+            ("sftp", json!({}), json!({"compression": "gzip"})),
+            (
+                "s3",
+                json!({"compressionLevel": 2}),
+                json!({"compression": "gzip", "compressionLevel": 2}),
+            ),
+            ("s3", json!({"compression": "snappy"}), json!({"compression": "snappy"})),
+            (
+                "s3",
+                json!({"compression": "zstd"}),
+                json!({"compression": "zstd", "compressionLevel": 3}),
+            ),
+            ("kafka", json!({}), json!({"compression": "none"})),
+            (
+                "kafka",
+                json!({"compression": "zstd"}),
+                json!({"compression": "zstd", "compressionLevel": 3}),
+            ),
+            (
+                "kafka",
+                json!({"compression": "zstd", "compressionLevel": 9}),
+                json!({"compression": "zstd", "compressionLevel": 9}),
+            ),
+            (
+                "delta",
+                json!({}),
+                json!({"compression": "zstd", "compressionLevel": 3}),
+            ),
+            (
+                "iceberg",
+                json!({"compressionLevel": 5}),
+                json!({"compression": "zstd", "compressionLevel": 5}),
+            ),
+            ("elasticsearch", json!({}), json!({"compression": "none"})),
+            ("splunkHec", json!({}), json!({"compression": "none"})),
+            ("otlp", json!({}), json!({"compression": "none"})),
+            ("eventHubs", json!({}), json!({})),
+            ("http", json!({}), json!({})),
+        ];
+        for (kind, mut saved, mut upgraded) in cases {
+            saved["type"] = kind.into();
+            upgraded["type"] = kind.into();
+            let mut v6 = json!({"version": 6, "destinations": [saved]});
+            file(&mut v6);
+            assert_eq!(v6["destinations"][0], upgraded);
+        }
     }
 
     #[test]
