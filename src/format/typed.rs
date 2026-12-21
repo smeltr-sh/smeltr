@@ -425,20 +425,24 @@ impl TypedBuilder {
                 buf.as_mut_slice::<u32>().copy_from_slice(&offsets);
                 Column::list_from_parts(buf, child, validity, rows)
             }
-            Store::Struct { fields, unclaimed, .. } => {
+            Store::Struct {
+                fields,
+                unclaimed,
+                open,
+            } => {
                 let columns = fields
                     .into_iter()
                     .map(|(name, f)| (name, f.finish(rows, pool).0))
                     .collect();
                 let unclaimed = unclaimed.finish_growing();
                 let unclaimed = match unclaimed.validity().is_some_and(|v| v.valid_count() > 0) {
-                    true => Some(unclaimed),
+                    true => unclaimed,
                     false => {
                         unclaimed.reclaim(pool);
-                        None
+                        Column::empty(DataType::Variant, rows)
                     }
                 };
-                Column::struct_with_unclaimed_fields(columns, unclaimed, rows)
+                Column::struct_with_unclaimed_fields(columns, open.then_some(unclaimed), rows)
             }
             Store::Refused(ty) => Column::empty(ty, rows),
         }

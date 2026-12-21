@@ -373,12 +373,12 @@ impl Column {
             DataType::Str => Self::alloc_varlen(pool, VarType::Str, len),
             DataType::Bytes => Self::alloc_varlen(pool, VarType::Bytes, len),
             DataType::Variant => Self::alloc_varlen(pool, VarType::Variant, len),
-            DataType::Struct(fields, _) => Storage::Struct(
+            DataType::Struct(fields, open) => Storage::Struct(
                 fields
                     .iter()
                     .map(|(n, t)| (n.clone(), Column::alloc(pool, t, len)))
                     .collect(),
-                None,
+                open.then(|| Box::new(Column::empty(DataType::Variant, len))),
             ),
             DataType::Array(child) => return Self::alloc_list(pool, child, len),
         };
@@ -467,7 +467,6 @@ impl Column {
             Storage::Bits { .. } => DataType::Bool,
             Storage::VarLen { var_type, .. } => (*var_type).into(),
             Storage::List { child, .. } => DataType::Array(Box::new(child.data_type())),
-            // An object is open where it has unclaimed fields, so converting it to a closed type drops them.
             Storage::Struct(fields, unclaimed) => DataType::Struct(
                 fields.iter().map(|(n, c)| (n.clone(), c.data_type())).collect(),
                 unclaimed.is_some(),

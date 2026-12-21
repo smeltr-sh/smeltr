@@ -638,10 +638,12 @@ fn write_value_at(col: &Column, ty: &DataType, row: usize, depth: usize, out: &m
             true
         }
         // A struct holding unclaimed fields is written from the row's whole object: its fields, then those keys.
-        DataType::Struct(..) if col.unclaimed_fields().is_some() => match crate::format::tag::row_tag(col, row) {
-            Some(tag) => write_variant(crate::format::tag::encoded(&tag).get(), out),
-            None => false,
-        },
+        DataType::Struct(..) if col.unclaimed_fields().is_some_and(|u| !u.is_unbound()) => {
+            match crate::format::tag::row_tag(col, row) {
+                Some(tag) => write_variant(crate::format::tag::encoded(&tag).get(), out),
+                None => false,
+            }
+        }
         DataType::Struct(fields, _) => {
             let named = fields.iter().map(|(n, t)| (n.as_str(), col.field(n).unwrap(), t));
             write_object_fields(named, row, depth + 1, out)

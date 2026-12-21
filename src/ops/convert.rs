@@ -431,10 +431,7 @@ pub(crate) fn coerce_with_refusals(
             }
             // What the type does not name stays, as the struct's unclaimed fields, where the type is open. A
             // closed type drops each such key.
-            let unclaimed_fields = match open {
-                true => crate::format::tag::unclaimed_fields_beyond(col, fields, ctx.pool),
-                false => None,
-            };
+            let unclaimed_fields = open.then(|| crate::format::tag::unclaimed_fields_beyond(col, fields, ctx.pool));
             (
                 Column::struct_with_unclaimed_fields(out, unclaimed_fields, len),
                 refused,
@@ -805,6 +802,46 @@ mod tests {
         assert_eq!(parse_i64("1e300"), None);
         assert_eq!(parse_i64("abc"), None);
         assert_eq!(parse_bool("yes"), None);
+    }
+
+    #[test]
+    fn a_column_is_open_or_closed_as_its_type_is() {
+        use crate::core::buffer::BufferPool;
+        use crate::core::error::ErrorSink;
+        use crate::ops::logic::coalesce_n;
+        use crate::ops::pieces::{Piece, build};
+
+        let mut pool = BufferPool::new();
+        let mut errors = ErrorSink::new();
+        let mut ctx = Ctx::new(&mut pool, &mut errors);
+        let object = |open| DataType::Struct(vec![("a".into(), DataType::I64)], open);
+        let nested = |outer, inner| DataType::Struct(vec![("x".into(), object(inner))], outer);
+        for (ty, other) in [
+            (object(true), object(false)),
+            (object(false), object(true)),
+            (nested(true, false), nested(false, true)),
+            (nested(false, true), nested(true, false)),
+        ] {
+            let from = Column::alloc(ctx.pool, &other, 2);
+            assert_eq!(from.data_type(), other);
+            let variant = crate::format::tag::to_variant(&from, ctx.pool);
+            let converted = coerce(&mut ctx, &from, &ty, None);
+            let made = [
+                coerce(&mut ctx, &variant, &ty, None),
+                converted.gather(ctx.pool, &[1]),
+                coalesce_n(&mut ctx, &[&converted, &converted]),
+                coalesce_n(&mut ctx, &[&Column::empty(ty.clone(), 2), &converted]),
+                build(ctx.pool, &ty, &[Piece::Null(1), Piece::Span(&converted, 0, 2)], 3),
+                build(ctx.pool, &ty, &[Piece::Null(2)], 2),
+                converted,
+            ];
+            for (i, column) in made.into_iter().enumerate() {
+                assert_eq!(column.data_type(), ty, "column {i}");
+                column.reclaim(ctx.pool);
+            }
+            variant.reclaim(ctx.pool);
+            from.reclaim(ctx.pool);
+        }
     }
 
     #[test]
