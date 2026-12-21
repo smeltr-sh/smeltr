@@ -501,7 +501,11 @@ mod tests {
             let produces = vec![schema.clone()];
             parse_rows(split_dots, produces, &[b"<n>42</n>"], |batch, object, _| {
                 let row = tag::decode(batch.peek(object.out).variant().unwrap().get(0));
-                assert_eq!(row, Some(Tag::Object(vec![("n".into(), Tag::I64(42))])), "split dots {split_dots}");
+                assert_eq!(
+                    row,
+                    Some(Tag::Object(vec![("n".into(), Tag::I64(42))])),
+                    "split dots {split_dots}"
+                );
             });
         }
     }

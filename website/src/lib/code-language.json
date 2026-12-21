@@ -170,7 +170,7 @@
     {
       "name": "xml",
       "signature": "xml(text, {splitDots, formats})",
-      "summary": "An object of the XML document in `text`, each element under its name without its namespace prefix. An attribute is `@name` and an element's own text is `#text`. An element holding only text is that text, and elements of one name side by side are an array. A declared type sets the shape: a scalar takes the element's text, an array takes even one element, and an object always holds `#text`. Element text and attribute values are strings by default. Declare `Event.System.EventID` as `i64` to get the number `4624` instead of the string `\"4624\"`.",
+      "summary": "An object of the XML document in `text`, each element under its name without its namespace prefix. An attribute is `@name` and an element's own text is `#text`. An element holding only text is that text, and elements of one name side by side are an array. Every record is read in this shape, and a declared type converts it: an array takes even a single element, and an object takes an element's text as `#text`. Element text and attribute values are strings by default. Declare `Event.System.EventID` as `{\"#text\": i64, ...}` to get the number `4624` instead of the string `\"4624\"`, with or without its attributes.",
       "options": [
         {
           "name": "splitDots",

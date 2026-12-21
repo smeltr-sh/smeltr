@@ -162,16 +162,18 @@
   <p>Declare a field to give it one shape in every record:</p>
   <ul>
     <li>
-      A type such as <code>i64</code> or <code>str</code> takes the element's text and leaves its attributes
-      out.
+      Declare an element as an object, such as <code>Event.System.EventID</code> here, if some
+      records give it attributes. Its text is the field <code>#text</code>, even where the element
+      holds only text.
+    </li>
+    <li>
+      A type such as <code>i64</code> or <code>str</code> takes the element's text. Where the
+      element has attributes, the field is null, with an exception.
     </li>
     <li>
       Declare <code>Event.EventData.Data</code> as an array if you need every entry, even when some
-      events have only one. If you declare a single value and the element repeats, Smeltr records a
-      <code>KeyContradiction</code> exception and keeps only the last value.
-    </li>
-    <li>
-      An object is an object even where the element holds only text, under <code>#text</code>.
+      events have only one. If you declare a single value and the element repeats, the field is null,
+      with an exception.
     </li>
   </ul>
   <StepExample example={examples.xmlDeclared} />

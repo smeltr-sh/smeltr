@@ -84,6 +84,22 @@ fn an_object_type_holds_the_text_and_the_attributes() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
+/// An open object type that names `#text`, as the `xml` reference suggests, converts the text and keeps the
+/// attributes.
+#[test]
+fn an_open_object_type_converts_the_text_and_keeps_the_attributes() {
+    let (docs, errors) = run(
+        "Event.System.EventID: {\"#text\": i64, ...}; Object.assign($, xml(_raw));",
+        &EVENTS,
+    );
+    assert_eq!(docs[0]["Event"]["System"]["EventID"], json!({"#text": 4624}));
+    assert_eq!(
+        docs[1]["Event"]["System"]["EventID"],
+        json!({"#text": 4625, "@Qualifiers": "0"})
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
 /// The recipe the website gives for a list of name-keyed elements.
 #[test]
 fn a_name_keyed_list_becomes_fields_through_from_entries() {

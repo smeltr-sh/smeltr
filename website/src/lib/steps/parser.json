@@ -94,7 +94,19 @@
         "declared": [
           {
             "name": "Event.System.EventID",
-            "type": "i64"
+            "type": {
+              "type": "struct",
+              "fields": [
+                {
+                  "name": "#text",
+                  "type": "i64"
+                },
+                {
+                  "name": "@Qualifiers",
+                  "type": "str"
+                }
+              ]
+            }
           },
           {
             "name": "Event.EventData.Data",
@@ -126,7 +138,9 @@
       {
         "Event": {
           "System": {
-            "EventID": 4624
+            "EventID": {
+              "#text": 4624
+            }
           },
           "EventData": {
             "Data": [
@@ -141,7 +155,10 @@
       {
         "Event": {
           "System": {
-            "EventID": 4625
+            "EventID": {
+              "#text": 4625,
+              "@Qualifiers": "0"
+            }
           },
           "EventData": {
             "Data": [
