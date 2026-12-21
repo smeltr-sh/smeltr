@@ -72,6 +72,10 @@ struct Shape {
     other_keys: bool,
 }
 
+/// The table as last read, or why the record cannot be written to it: `None` until read, and again once a send finds
+/// the table changed. The destination and each of its senders share it.
+type Known = Arc<RwLock<Option<Result<Arc<Shape>, String>>>>;
+
 /// The PostgreSQL table destination. Its senders each hold a connection of their own.
 pub(crate) struct PostgresTable {
     table: String,
@@ -79,9 +83,7 @@ pub(crate) struct PostgresTable {
     other_keys: OtherKeys,
     /// Reads the table's columns.
     catalog: Mutex<Result<Shell<Client>, String>>,
-    /// The table as last read, or why the record cannot be written to it. `None` until read, and again once a send
-    /// finds the table changed.
-    shape: Arc<RwLock<Option<Result<Arc<Shape>, String>>>>,
+    shape: Known,
     pool: Pool<Writer>,
     /// Batches with nothing to send, answered at the next poll.
     ready: Mutex<Vec<BatchCompletion>>,
@@ -193,7 +195,8 @@ fn shape(quoted: &str, record: &DataType, other_keys: &OtherKeys, columns: &[Col
         .find(|c| c.required && !copied.iter().any(|(_, n, ..)| *n == c.name))
     {
         return Err(format!(
-            "the table's column {} is NOT NULL with no default, and the record has no field for it",
+            "the table's column {} is NOT NULL with no default, and the record has no field for it; add the field in \
+             the pipeline, or give the column a default",
             column.name
         ));
     }
@@ -355,7 +358,7 @@ struct Job {
 /// One sender: a connection of its own, and the shape it drops when the table has changed under it.
 struct Writer {
     shell: Result<Shell<Client>, String>,
-    shape: Arc<RwLock<Option<Result<Arc<Shape>, String>>>>,
+    shape: Known,
 }
 
 impl Sender for Writer {
@@ -437,10 +440,10 @@ async fn write(tx: &Transaction<'_>, shape: &Shape, rows: &[(usize, Columns)]) -
         Err(e) => return Err(failed(e)),
     }
     let mut refused = BTreeMap::new();
-    let mut left = vec![0..rows.len()];
-    while let Some(range) = left.pop() {
+    let mut left = vec![rows];
+    while let Some(part) = left.pop() {
         tx.batch_execute("SAVEPOINT unit").await.map_err(failed)?;
-        let e = match copy(tx, shape, &rows[range.clone()], &mut refused).await {
+        let e = match copy(tx, shape, part, &mut refused).await {
             Ok(()) => {
                 tx.batch_execute("RELEASE SAVEPOINT unit").await.map_err(failed)?;
                 continue;
@@ -453,13 +456,13 @@ async fn write(tx: &Transaction<'_>, shape: &Shape, rows: &[(usize, Columns)]) -
             _ => return Err(failed(e)),
         }
         tx.batch_execute("ROLLBACK TO SAVEPOINT unit").await.map_err(failed)?;
-        match range.len() {
-            1 => {
-                refused.insert(rows[range.start].0, message(&e));
+        match part {
+            [(doc, _)] => {
+                refused.insert(*doc, message(&e));
             }
-            n => {
-                let mid = range.start + n / 2;
-                left.extend([mid..range.end, range.start..mid]);
+            _ => {
+                let (first, second) = part.split_at(part.len() / 2);
+                left.extend([second, first]);
             }
         }
     }

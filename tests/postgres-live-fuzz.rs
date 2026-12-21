@@ -265,8 +265,8 @@ fn run(host: &str, port: u16, seed: u64, reached: &mut BTreeSet<String>) -> Resu
             written_after_change.extend(batches[1..].iter().flatten().map(|r| r.id));
         }
         if !at_once {
-            for (doc, why) in deliver(d.as_ref(), &[(b as u64 + 1, &batch_of[b])])? {
-                refused.insert(batch[doc.1].id, why);
+            for r in deliver(d.as_ref(), &[(b as u64 + 1, &batch_of[b])])? {
+                refused.insert(batch[r.doc].id, r.why);
             }
         }
     }
@@ -275,8 +275,8 @@ fn run(host: &str, port: u16, seed: u64, reached: &mut BTreeSet<String>) -> Resu
         let sends: Vec<(u64, &[OwnedRecord])> = (batch_of.iter().enumerate())
             .map(|(b, rows)| (b as u64 + 1, rows.as_slice()))
             .collect();
-        for ((b, doc), why) in deliver(d.as_ref(), &sends)? {
-            refused.insert(batches[b as usize - 1][doc].id, why);
+        for r in deliver(d.as_ref(), &sends)? {
+            refused.insert(batches[r.batch as usize - 1][r.doc].id, r.why);
         }
     }
 
@@ -384,16 +384,27 @@ fn run(host: &str, port: u16, seed: u64, reached: &mut BTreeSet<String>) -> Resu
     Ok(())
 }
 
+/// A row the destination refused: its batch, its place in the batch, and why.
+struct Refusal {
+    batch: u64,
+    doc: usize,
+    why: String,
+}
+
 /// Sends each of `batches`, as its batch id, before waiting for any, and returns every row refused, by its batch and
 /// place, with why. A batch that comes back undelivered, as one written to a table that changed, is sent again.
-fn deliver(d: &dyn Destination, batches: &[(u64, &[OwnedRecord])]) -> Result<Vec<((u64, usize), String)>, String> {
+fn deliver(d: &dyn Destination, batches: &[(u64, &[OwnedRecord])]) -> Result<Vec<Refusal>, String> {
     let mut refused = Vec::new();
     let mut waiting: BTreeMap<u64, &[OwnedRecord]> = BTreeMap::new();
     let mut tries = 0;
-    let send = |batch: u64, rows: &[OwnedRecord], refused: &mut Vec<((u64, usize), String)>| {
+    let send = |batch: u64, rows: &[OwnedRecord], refused: &mut Vec<Refusal>| {
         d.prepare(rows).map_err(|e| e.to_string())?;
         match d.send(batch, rows) {
-            Ok(at_once) => refused.extend(at_once.into_iter().map(|r| ((batch, r.doc), r.reason))),
+            Ok(at_once) => refused.extend(at_once.into_iter().map(|r| Refusal {
+                batch,
+                doc: r.doc,
+                why: r.reason,
+            })),
             Err(e) => return Err(format!("batch {batch} was not handed over: {e:?}")),
         }
         Ok::<(), String>(())
@@ -410,7 +421,11 @@ fn deliver(d: &dyn Destination, batches: &[(u64, &[OwnedRecord])]) -> Result<Vec
         for completion in done {
             let batch = completion.batch;
             let rows = waiting.remove(&batch).ok_or(format!("batch {batch} answered twice"))?;
-            refused.extend(completion.rejections.into_iter().map(|r| ((batch, r.doc), r.reason)));
+            refused.extend(completion.rejections.into_iter().map(|r| Refusal {
+                batch,
+                doc: r.doc,
+                why: r.reason,
+            }));
             if completion.undelivered.is_some() {
                 tries += 1;
                 if tries > 4 {

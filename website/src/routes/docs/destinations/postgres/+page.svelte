@@ -44,7 +44,7 @@ GRANT INSERT ON web.access_log TO smeltr_writer;`;
       <a href="#columns">Columns</a>.
     </li>
     <li>
-      Create a user for smeltr. Grant it <code>INSERT</code> on the table, and
+      Create a user for Smeltr. Grant it <code>INSERT</code> on the table, and
       <code>USAGE</code> on the table's schema. See PostgreSQL's
       <a href="https://www.postgresql.org/docs/current/sql-grant.html">GRANT</a>.
     </li>
@@ -53,7 +53,7 @@ GRANT INSERT ON web.access_log TO smeltr_writer;`;
       <a href="https://www.postgresql.org/docs/current/auth-pg-hba-conf.html">pg_hba.conf</a>.
     </li>
     <li>
-      With <code>tls</code> <code>require</code>, the default, turn on the server's
+      <code>tls</code> defaults to <code>require</code>. Turn on the server's
       <a href="https://www.postgresql.org/docs/current/ssl-tcp.html">SSL</a>, with a certificate
       that names <code>host</code>.
     </li>
@@ -81,15 +81,17 @@ GRANT INSERT ON web.access_log TO smeltr_writer;`;
   <dl>
     <dt><strong>The record has fields the table has no columns for</strong></dt>
     <dd>
-      Add a column for each field the message names, or remove the field in the pipeline. Every
+      Add a column for each field the refusal names, or remove the field in the pipeline. Every
       record is refused until then.
     </dd>
-    <dt><strong>A column is of one type in the table, and the record writes another</strong></dt>
+    <dt><strong>A field's type does not fit its column</strong></dt>
     <dd>
       Change the column's type, or the field's type in the pipeline. See <a href="#columns"
         >Columns</a
       >.
     </dd>
+    <dt><strong>A NOT NULL column has no default and no field</strong></dt>
+    <dd>Add the field in the pipeline, or give the column a default.</dd>
     <dt><strong>Permission denied</strong></dt>
     <dd>Grant the user <code>INSERT</code> on the table and <code>USAGE</code> on its schema.</dd>
     <dt><strong>Duplicate key refusals after a failure</strong></dt>
@@ -107,8 +109,9 @@ GRANT INSERT ON web.access_log TO smeltr_writer;`;
 
   <h2 id="columns">Columns</h2>
   <p>
-    Each field is written to the column of the same name. A column with no field is left to its
-    default, or null. Each column must be of a type that takes its field's
+    Each field is written to the column of the same name. A column with no field takes its default,
+    or null. A <code>NOT NULL</code> column with no default needs a field: without one, every record
+    is refused. Each column must be of a type that takes its field's
     <a href="/docs/code-reference#types">record type</a>:
   </p>
   <div class="table-scroll">
@@ -164,11 +167,13 @@ GRANT INSERT ON web.access_log TO smeltr_writer;`;
     </table>
   </div>
   <p>A domain takes what its base type takes.</p>
-  <p>
-    A value its column cannot hold refuses its record alone: a number past a
-    <code>smallint</code>, a string that is no <code>uuid</code>, a null in a
-    <code>NOT NULL</code> column. So does a value the table's constraints refuse.
-  </p>
+  <p>Smeltr refuses a record alone when one of its values cannot go in its column. For example:</p>
+  <ul>
+    <li>a number too large for a <code>smallint</code> column;</li>
+    <li>a string that is no <code>uuid</code>, for a <code>uuid</code> column;</li>
+    <li>a null, for a <code>NOT NULL</code> column;</li>
+    <li>a value one of the table's constraints refuses.</li>
+  </ul>
 
   <h2 id="how-it-works">Transactions and retries</h2>
   <p>
@@ -181,8 +186,8 @@ GRANT INSERT ON web.access_log TO smeltr_writer;`;
     copy as a duplicate key.
   </p>
   <p>
-    If a column the destination writes is dropped or changes type, the destination reads the table
-    again and sends the batch again, checked against the new columns.
+    If a column Smeltr writes is dropped or changes type, Smeltr reads the table again and sends the
+    batch again, checked against the new columns.
   </p>
 
   <h2 id="see-also">See also</h2>

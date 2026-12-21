@@ -1034,7 +1034,7 @@ fn deliver(d: &dyn Destination, rows: &[OwnedRecord]) -> Vec<(usize, String)> {
 /// `deliver`, as `batch`.
 fn deliver_as(d: &dyn Destination, batch: u64, rows: &[OwnedRecord]) -> Vec<(usize, String)> {
     d.prepare(rows).expect("prepared");
-    let mut refused: Vec<(usize, String)> = (d.send(batch, rows).ok().expect("handed over").into_iter())
+    let mut refused: Vec<(usize, String)> = (d.send(batch, rows).expect("handed over").into_iter())
         .map(|r| (r.doc, r.reason))
         .collect();
     let done = harness::wait_for("the delivery unit to commit", COMMITTED, || {
@@ -1130,7 +1130,7 @@ fn a_table_changed_under_a_running_destination_fails_the_send_and_is_read_again(
     let sent = rows(&plan, &[r#"{"id": 1, "name": "a"}"#]);
     assert_eq!(deliver(d.as_ref(), &sent), []);
     owner.run(&format!("ALTER TABLE {table} DROP COLUMN name"));
-    assert_eq!(d.send(2, &sent).ok().expect("handed over"), []);
+    assert_eq!(d.send(2, &sent).expect("handed over"), []);
     let done = harness::wait_for("the delivery unit to fail", COMMITTED, || {
         d.poll_completions().expect("polled").into_iter().next()
     })

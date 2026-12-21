@@ -7047,7 +7047,11 @@ fn a_postgres_destination_names_its_table_and_takes_no_column_for_each_key() {
     }
     for (json, field, says) in [
         (postgres(" ", ""), "table", "names no `table`"),
-        (postgres("t", r#","otherKeys":"each""#), "otherKeys", "never changes a PostgreSQL table"),
+        (
+            postgres("t", r#","otherKeys":"each""#),
+            "otherKeys",
+            "never changes a PostgreSQL table",
+        ),
     ] {
         assert!(refused_at(&json, field, says), "{json}: {}", refusal(&json));
     }

@@ -69,7 +69,7 @@
         "title": "Sources and destinations",
         "items": [
           {
-            "text": "A new PostgreSQL destination writes each record as a row of a table you create, each field to the column of the same name. A row the table refuses, such as one that breaks a constraint, is refused alone, and the rest of its batch is written.",
+            "text": "A new PostgreSQL destination writes each record as a row of a table you create, each field to the column of the same name. A row the table refuses, such as one that breaks a constraint, is refused alone. The rest of its batch is written.",
             "prs": []
           },
           {
