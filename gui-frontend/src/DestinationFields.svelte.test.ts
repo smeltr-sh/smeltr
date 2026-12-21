@@ -152,3 +152,34 @@ it.each<[string, DestinationDto]>([
   );
   expect(name?.querySelector('.pop')?.textContent).toContain('__destination.table');
 });
+
+it.each([
+  ['event', undefined, "A document's own sourcetype wins."],
+  ['raw', 'raw', 'Every record gets this sourcetype.'],
+] as const)(
+  'explains a Splunk HEC destination’s sourcetype on the %s endpoint',
+  (_, endpoint, explained) => {
+    const destination = $state<DestinationDto>({
+      id: 'out',
+      type: 'splunkHec',
+      url: 'https://s:8088',
+      token: 't',
+      endpoint,
+    });
+    const target = document.body.appendChild(document.createElement('div'));
+    shown = mount(DestinationFields, {
+      target,
+      props: { destination, kafka: NO_KAFKA_FACTS },
+    });
+    flushSync();
+    const help = (label: string) =>
+      [...target.querySelectorAll('.name')]
+        .find((n) => n.querySelector('span')?.textContent === label)
+        ?.querySelector('.pop')
+        ?.textContent?.replace(/\s+/g, ' ')
+        .trim();
+    expect(help('sourcetype')).toBe(`Optional. ${explained}`);
+    // A `?` on every one of the four, whatever the endpoint.
+    for (const key of ['index', 'source', 'host']) expect(help(key)).toBeDefined();
+  },
+);
