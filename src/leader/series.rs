@@ -2865,6 +2865,7 @@ impl RegistryStore {
             "SELECT day_ms, rows FROM stream_parser_days \
              WHERE group_id = ?1 AND pipeline = ?2 AND step = ?3 AND day_ms >= ?4",
         )?;
+        let needed = usize::try_from(window / super::senders::TIER.bucket_ms()).unwrap_or(usize::MAX);
         for f in &mut fields {
             let Some(present_ms) = f.gone_since_ms else { continue };
             let present_bucket = super::senders::TIER.align(present_ms);
@@ -2875,13 +2876,14 @@ impl RegistryStore {
                 f.step,
                 super::senders::day_of(present_bucket)
             ])?;
-            while let Some(row) = rows.next()? {
+            while read_buckets.len() < needed
+                && let Some(row) = rows.next()?
+            {
                 let kept: Rows = row.get(1)?;
                 let held = super::senders::each_held(row.get(0)?, &kept).map(|(bucket, _)| bucket);
                 read_buckets.extend(held.filter(|&bucket| bucket > present_bucket));
             }
-            let needed = window / super::senders::TIER.bucket_ms();
-            if i64::try_from(read_buckets.len()).is_ok_and(|read| read < needed) {
+            if read_buckets.len() < needed {
                 f.gone_since_ms = None;
             }
         }
