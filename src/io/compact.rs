@@ -199,7 +199,11 @@ pub(crate) fn rewrite(
     // A file written before the table widened a column's type, such as a 32-bit to a 64-bit integer, holds the
     // narrower type, so it is cast to the table's.
     let differ = |array: &ArrayRef, to: &Arrow| -> Result<ArrayRef, String> {
-        arrow_cast::cast(array, to)
+        let fails = arrow_cast::CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        arrow_cast::cast_with_options(array, to, &fails)
             .map_err(|e| format!("a column is {} in a file and {to} in the table: {e}", array.data_type()))
     };
     let mut held = objects.memory.grant();
@@ -444,5 +448,25 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(read.column(0).as_primitive::<Int64Type>().values().to_vec(), [1]);
+    }
+
+    #[test]
+    fn a_value_that_does_not_fit_the_tables_type_fails_the_rewrite() {
+        let objects = objects();
+        let file = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![Field::new("v", Arrow::Utf8, true)])),
+            vec![Arc::new(arrow_array::StringArray::from(vec!["x"]))],
+        )
+        .unwrap();
+        let inputs = [put(&objects, "t/a.parquet", &file)];
+        let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
+        let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
+        let Err(refused) = rewrite(&objects, &inputs, &schema, By::Name, |_, _| Ok(None), writer, "lake") else {
+            panic!("a string cast to a 64-bit integer was written");
+        };
+        assert!(
+            refused.contains("a column is Utf8 in a file and Int64 in the table"),
+            "{refused}"
+        );
     }
 }
