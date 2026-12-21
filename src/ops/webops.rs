@@ -1,9 +1,11 @@
-//! Text from the web: `urlDecode`, `htmlStrip`, `parseUrl` and `registeredDomain`.
+//! Text from the web: `urlDecode`, `htmlStrip`, `htmlDecode`, `parseUrl` and `registeredDomain`.
 //!
-//! Each reads text the way Elasticsearch's ingest processor of the same job does (urldecode, html_strip,
-//! uri_parts, registered_domain), and an object it returns names its fields as that processor does, so a pipeline
-//! moved from Elastic keeps its field names. Text that does not read is a null row with a `CoercionRefused`, as
-//! `parseInt` gives one; a blank text is null and clean.
+//! All but `htmlDecode`, which has no Elasticsearch counterpart, read text as Elasticsearch's ingest processor of the
+//! same job does (urldecode, html_strip, uri_parts, registered_domain), and an object one returns names its fields as
+//! that processor does, so a pipeline moved from Elastic keeps its field names.
+//!
+//! Text that `parseUrl` or `registeredDomain` cannot read is a null row. The row carries a `CoercionRefused`, as
+//! `parseInt` gives one, unless the text is blank. `urlDecode`, `htmlStrip` and `htmlDecode` read every text.
 
 use super::helpers::map_i64;
 use super::stdfuncs::{Field, object_type};
@@ -46,8 +48,9 @@ fn text_map(ctx: &mut Ctx, ins: &[&Column], f: impl Fn(&[u8], &mut Vec<u8>) -> b
 // urlDecode
 // ---------------------------------------------------------------------------
 
-/// `urlDecode(text)`: `+` is a space and `%XX` a byte, the bytes read as UTF-8, as a form's fields are encoded. A `%`
-/// that two hex digits do not follow does not read.
+/// `urlDecode(text)`: returns the text with each `+` as a space and each `%XX` as a byte, the bytes read as UTF-8, as
+/// an HTML form encodes them. A byte that is not UTF-8 becomes U+FFFD. A `%` that two hex digits do not follow stays a
+/// `%`.
 pub(crate) fn url_decode(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     text_map(ctx, ins, |text, out| form_decode(text, out).is_some())
 }
@@ -117,6 +120,31 @@ pub(crate) fn html_strip(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     })
 }
 
+/// `htmlDecode(text)`: returns the text with each character reference replaced by its character, read as `htmlStrip`
+/// reads one. Everything else, tags too, stays as it is.
+pub(crate) fn html_decode(ctx: &mut Ctx, ins: &[&Column]) -> Column {
+    text_map(ctx, ins, |text, out| {
+        let mut rest = &*String::from_utf8_lossy(text);
+        while let Some(at) = rest.find('&') {
+            out.extend_from_slice(&rest.as_bytes()[..at]);
+            rest = decode_reference(&rest[at..], out);
+        }
+        out.extend_from_slice(rest.as_bytes());
+        true
+    })
+}
+
+/// Writes to `out` the character the reference at the start of `text` stands for, or the `&` when no reference reads
+/// there. Returns the text after the reference, or after the `&`.
+fn decode_reference<'t>(text: &'t str, out: &mut Vec<u8>) -> &'t str {
+    let Some((c, used)) = char_reference(text) else {
+        out.push(b'&');
+        return &text[1..];
+    };
+    out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+    &text[used..]
+}
+
 /// The tags whose start or end breaks the line, as Lucene's HTMLStripCharFilter has them.
 const BLOCK_TAGS: &[&str] = &[
     "address",
@@ -167,16 +195,7 @@ fn strip_html(text: &str, out: &mut Vec<u8>) {
         out.extend_from_slice(&rest.as_bytes()[..at]);
         rest = &rest[at..];
         if rest.starts_with('&') {
-            match char_reference(rest) {
-                Some((c, used)) => {
-                    out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
-                    rest = &rest[used..];
-                }
-                None => {
-                    out.push(b'&');
-                    rest = &rest[1..];
-                }
-            }
+            rest = decode_reference(rest, out);
             continue;
         }
         // Markup that never closes is text.

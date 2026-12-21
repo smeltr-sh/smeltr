@@ -62,6 +62,10 @@
           {
             "text": "You can also file a row by holding it until it lifts, then dragging it onto a folder's band. Drop it on no folder to take it out of its folder.",
             "prs": [1598]
+          },
+          {
+            "text": "Use `htmlDecode()` to decode HTML character references without removing tags. It decodes plain text too: `A &amp; B` becomes `A & B`.",
+            "prs": [1653]
           }
         ]
       },
