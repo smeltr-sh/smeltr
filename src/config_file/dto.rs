@@ -2271,6 +2271,13 @@ pub enum ParserKindDto {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         split_dots: Option<bool>,
     },
+    /// ArcSight's Common Event Format.
+    #[serde(rename_all = "camelCase")]
+    Cef {
+        /// Whether a key is split at its dots into a path; absent is the parser's default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        split_dots: Option<bool>,
+    },
     /// The columns are the step's own `declared` list, in order -- see `StepDto::Parser`.
     #[serde(rename_all = "camelCase")]
     Csv {

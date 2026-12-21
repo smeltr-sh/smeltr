@@ -1655,6 +1655,45 @@ test('A2: the parser proposes its declared fields from a sample, and the analyst
   expect(names.sort()).toEqual(['discount', 'id', 'total']);
 });
 
+// A2, a CEF sample: chosen as the Parser's format, its header fields and extension keys are suggested like any other.
+test('A2: a CEF parser proposes its header fields and extension keys, and saves as CEF', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await jsonPipeline(api, 'firewall', [], {
+    id: 'firewall-sample',
+    name: 'firewall',
+    records: [
+      'CEF:0|Acme|Firewall|5.2|100|Connection denied|7|src=10.0.0.5 dpt=443 act=deny',
+      'CEF:0|Acme|Firewall|5.2|101|Connection allowed|3|src=10.0.0.6 dpt=80 act=allow',
+    ],
+  });
+
+  await goto(admin, leader, '#/build/pipelines/firewall/for/firewall-sample');
+  await expect(admin.getByRole('table').getByRole('row', { name: /^row 0 / })).toBeVisible();
+  await admin.getByRole('button', { name: /^Parser _raw as JSON/ }).click();
+  await admin.getByRole('combobox', { name: 'format' }).selectOption('CEF');
+  await admin.getByRole('button', { name: 'Suggest fields' }).click();
+  const suggested = admin.getByRole('group', { name: 'Suggested fields' });
+  await expect(
+    suggested.getByRole('group', { name: 'severity' }).getByRole('combobox'),
+  ).toHaveValue('i64');
+  await expect(suggested.getByRole('group', { name: 'deviceVendor' })).toBeVisible();
+  await expect(suggested.getByRole('group', { name: 'dpt' }).getByRole('combobox')).toHaveValue(
+    'i64',
+  );
+  await suggested.getByRole('button', { name: 'Add all' }).click();
+  await suggested.getByRole('button', { name: 'Done' }).click();
+
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Saved.')).toBeVisible();
+  const step = (await api.get(`/api/areas/shared/pipelines/firewall${ON}`)).pipeline.steps[0];
+  expect(step.kind).toEqual({ type: 'cef' });
+  expect(step.declared.map((f: { name: string }) => f.name)).toContain('act');
+  await admin.screenshot({ path: 'results/cef-parser.png', fullPage: true });
+});
+
 // A2, where the parsed fields go: under one object the analyst names, declared and suggested by their own names.
 test('A2: a parser writes into the object it names, and its fields are suggested and declared under it', async ({
   admin,

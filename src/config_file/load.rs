@@ -850,6 +850,9 @@ fn to_parser_kind(dto: &ParserKindDto, declared: &[FieldDto]) -> Result<(ParserK
         ParserKindDto::Json { split_dots } => ParserKind::Json {
             split_dots: split_dots.unwrap_or(split_dots_default("json")),
         },
+        ParserKindDto::Cef { split_dots } => ParserKind::Cef {
+            split_dots: split_dots.unwrap_or(split_dots_default("cef")),
+        },
         ParserKindDto::Csv {
             delimiter,
             split_dots,
@@ -2103,6 +2106,42 @@ mod tests {
                 time_source: None,
             }
         );
+    }
+
+    /// A CEF Parser step loads as the CEF parse, keeping a dotted key whole unless the step says to split it.
+    #[test]
+    fn a_cef_parser_step_loads() {
+        let kind_of = |kind: &str| {
+            let json = format!(
+                r#"{{
+                  "version": 1,
+                  "pipelines": [{{
+                    "id": "p", "name": "p",
+                    "steps": [{{
+                      "id": "parse", "type": "parser", "input": "_raw", "kind": {kind},
+                      "declared": [{{ "name": "severity", "type": "i64" }}]
+                    }}]
+                  }}]
+                }}"#
+            );
+            let system = load_str(&json).unwrap();
+            let Step::Function(f) = &system.pipelines[0].body[0] else {
+                unreachable!()
+            };
+            let FunctionKind::Parser { kind, declared, .. } = &f.kind else {
+                unreachable!()
+            };
+            assert_eq!(declared[0].name, "severity");
+            kind.clone()
+        };
+        assert!(matches!(
+            kind_of(r#"{ "type": "cef" }"#),
+            ParserKind::Cef { split_dots: false }
+        ));
+        assert!(matches!(
+            kind_of(r#"{ "type": "cef", "splitDots": true }"#),
+            ParserKind::Cef { split_dots: true }
+        ));
     }
 
     /// A JSON config with one parser step declaring a single field of `ty`, for the refusal tests below.
