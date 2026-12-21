@@ -176,9 +176,9 @@ GRANT INSERT ON web.access_log TO smeltr_writer;`;
     rest are committed together.
   </p>
   <p>
-    A batch that fails is sent again, so a row can be written twice. To keep one copy, give the table
-    a unique column the record fills, such as an event id. The table then refuses the second copy as
-    a duplicate key.
+    A batch that fails is sent again, so a row can be written twice. To keep one copy, give the
+    table a unique column the record fills, such as an event id. The table then refuses the second
+    copy as a duplicate key.
   </p>
   <p>
     If a column the destination writes is dropped or changes type, the destination reads the table

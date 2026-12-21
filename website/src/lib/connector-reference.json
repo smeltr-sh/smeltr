@@ -7732,14 +7732,14 @@
             "name": "database",
             "type": "string",
             "required": true,
-            "examples": ["auth", "shop"],
+            "examples": ["logs", "warehouse"],
             "what": "The database the table is in."
           },
           {
             "name": "user",
             "type": "string",
             "required": true,
-            "examples": ["smeltr_reader"],
+            "examples": ["smeltr_writer"],
             "what": "The user it connects as. Give it `INSERT` on the table and nothing more: it reads the table's columns and never changes them."
           },
           {
@@ -7749,7 +7749,7 @@
             "examples": [
               "PG_PASSWORD",
               {
-                "secret": "auth-db-reader",
+                "secret": "warehouse-db-writer",
                 "version": 1
               }
             ],
