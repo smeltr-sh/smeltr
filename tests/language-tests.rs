@@ -250,6 +250,19 @@ cases! {
     o7_a_converted_object_replaces_an_object: r#"o = {a: 1}; o = {b: "x"} as {b: str};"#,
         ["{}"], Rows(&[(r#"{"o": {"b": "x"}}"#, None)]);
 
+    probe_one_value_is_an_array: r#"a = 7 as array<i64>; b = "7" as array<i64>; c = {x: "1"} as array<{x: i64}>; d = [1, 2] as array<array<i64>>;"#,
+        ["{}"], Rows(&[(r#"{"a": [7], "b": [7], "c": [{"x": 1}], "d": [[1], [2]]}"#, None)]);
+    probe_text_is_an_objects_text: "a = \"42\" as {\"#text\": i64}; b = \"42\" as {x: i64, ...};",
+        ["{}"], Rows(&[(r##"{"a": {"#text": 42}, "b": {"#text": "42"}}"##, None)]);
+    probe_closed_without_text: r#"a = "42" as {x: i64};"#,
+        ["{}"], Error(&["cannot coerce str to {x: i64}"]);
+    probe_closed_drops_in_array: "Object.assign($, json(_raw)) o: array<{a: i64, ...}> = o; c = o as array<{a: i64}>;",
+        [r#"{"o": [{"a": 1, "z": 9}]}"#], Rows(&[(r#"{"o": [{"a": 1, "z": 9}], "c": [{"a": 1}]}"#, None)]);
+    probe_closed_drops_into_array: "Object.assign($, json(_raw)) o: {a: i64, ...} = o; c = o as array<{a: i64}>;",
+        [r#"{"o": {"a": 1, "z": 9}}"#], Rows(&[(r#"{"o": {"a": 1, "z": 9}, "c": [{"a": 1}]}"#, None)]);
+    probe_closed_drops: "Object.assign($, json(_raw)) o: {a: i64, ...} = o; c = o as {a: i64};",
+        [r#"{"o": {"a": 1, "z": 9}}"#], Rows(&[(r#"{"o": {"a": 1, "z": 9}, "c": {"a": 1}}"#, None)]);
+
     // -- a write adds a field
     a_write_adds_a_field_after_csv: r#"Object.assign($, csv(_raw, ["a", "b"])) c = 1;"#,
         ["x,y"], Rows(&[(r#"{"a": "x", "b": "y", "c": 1}"#, None)]);

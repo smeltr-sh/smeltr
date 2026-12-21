@@ -486,6 +486,26 @@ impl Column {
         }
     }
 
+    /// Set the bit of each row that holds a value. An object holds one where any of its fields does.
+    pub(crate) fn mark_present(&self, rows: &mut [u64]) {
+        match &self.storage {
+            Storage::Empty(_) => {}
+            Storage::Constant(_) => bits::fill_valid(rows, self.len),
+            Storage::Struct(fields, unclaimed) => {
+                let unclaimed = unclaimed.as_deref();
+                fields
+                    .iter()
+                    .map(|(_, f)| f)
+                    .chain(unclaimed)
+                    .for_each(|f| f.mark_present(rows));
+            }
+            Storage::Fixed { validity, .. }
+            | Storage::Bits { validity, .. }
+            | Storage::VarLen { validity, .. }
+            | Storage::List { validity, .. } => rows.iter_mut().zip(validity.bits()).for_each(|(r, v)| *r |= v),
+        }
+    }
+
     pub fn validity_mut(&mut self) -> Option<&mut Validity> {
         match &mut self.storage {
             Storage::Empty(_) | Storage::Struct(..) | Storage::Constant(_) => None,

@@ -295,13 +295,7 @@ impl TypedBuilder {
                 (parsed.is_some(), arrived(cell, false, Kind::Str))
             }
             Store::Duration(values) => {
-                let parsed = match cell {
-                    Cell::Text { text, .. } => timeparse_duration(text),
-                    Cell::Tag(Tag::Str(s)) => timeparse_duration(s),
-                    Cell::Tag(Tag::Duration(x) | Tag::I64(x)) => Some(*x),
-                    Cell::Tag(Tag::F64(x)) => round_i64(*x),
-                    _ => None,
-                };
+                let parsed = duration_of(cell);
                 values.push(parsed);
                 (parsed.is_some(), arrived(cell, false, Kind::Str))
             }
@@ -725,7 +719,8 @@ fn words(ty: &DataType, values: Vec<Option<i64>>, pool: &mut BufferPool) -> Colu
 
 /// Whether `cell` holds nothing: a null, or, where `blank_is_null`, text with nothing in it, which under a typed column
 /// is an empty cell rather than a value.
-fn is_empty(cell: Cell<'_, '_>, blank_is_null: bool) -> bool {
+#[inline(always)]
+pub(crate) fn is_empty(cell: Cell<'_, '_>, blank_is_null: bool) -> bool {
     match cell {
         Cell::Text { text, .. } => blank_is_null && text.trim().is_empty(),
         Cell::Tag(Tag::Str(s)) => blank_is_null && s.trim().is_empty(),
@@ -734,7 +729,8 @@ fn is_empty(cell: Cell<'_, '_>, blank_is_null: bool) -> bool {
     }
 }
 
-fn bool_of(cell: Cell<'_, '_>) -> Option<bool> {
+#[inline(always)]
+pub(crate) fn bool_of(cell: Cell<'_, '_>) -> Option<bool> {
     match cell {
         Cell::Text { text, .. } => parse_bool(text),
         Cell::Tag(Tag::Str(s)) => parse_bool(s),
@@ -743,7 +739,8 @@ fn bool_of(cell: Cell<'_, '_>) -> Option<bool> {
     }
 }
 
-fn i64_of(cell: Cell<'_, '_>) -> Option<i64> {
+#[inline(always)]
+pub(crate) fn i64_of(cell: Cell<'_, '_>) -> Option<i64> {
     match cell {
         Cell::Text { text, .. } => parse_i64(text),
         Cell::Tag(Tag::Str(s)) => parse_i64(s),
@@ -754,7 +751,8 @@ fn i64_of(cell: Cell<'_, '_>) -> Option<i64> {
 }
 
 /// Widening is always a coercion.
-fn f64_of(cell: Cell<'_, '_>) -> Option<f64> {
+#[inline(always)]
+pub(crate) fn f64_of(cell: Cell<'_, '_>) -> Option<f64> {
     match cell {
         Cell::Text { text, .. } => parse_f64(text),
         Cell::Tag(Tag::Str(s)) => parse_f64(s),
@@ -765,13 +763,26 @@ fn f64_of(cell: Cell<'_, '_>) -> Option<f64> {
 }
 
 /// A number is an epoch, its unit by magnitude.
-fn time_of(cell: Cell<'_, '_>, format: Option<&str>, hint: &mut usize, now: i64) -> Option<i64> {
+#[inline(always)]
+pub(crate) fn time_of(cell: Cell<'_, '_>, format: Option<&str>, hint: &mut usize, now: i64) -> Option<i64> {
     match cell {
         Cell::Text { text, .. } => read_time(text, format, hint, now),
         Cell::Tag(Tag::Str(s)) => read_time(s, format, hint, now),
         Cell::Tag(Tag::DateTime(x)) => Some(*x),
         Cell::Tag(Tag::I64(x)) => parse_epoch_digits(&x.to_string()),
         Cell::Tag(Tag::F64(x)) => parse_epoch_digits(&x.to_string()),
+        _ => None,
+    }
+}
+
+/// A number is a count of microseconds.
+#[inline(always)]
+pub(crate) fn duration_of(cell: Cell<'_, '_>) -> Option<i64> {
+    match cell {
+        Cell::Text { text, .. } => timeparse_duration(text),
+        Cell::Tag(Tag::Str(s)) => timeparse_duration(s),
+        Cell::Tag(Tag::Duration(x) | Tag::I64(x)) => Some(*x),
+        Cell::Tag(Tag::F64(x)) => round_i64(*x),
         _ => None,
     }
 }
