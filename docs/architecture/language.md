@@ -172,6 +172,16 @@ and the record carries an exception.
   one  an array of that one element, converted to T
 ```
 
+If a field sometimes contains one value and sometimes a list, declare it as an
+array. For example, with `array<i64>`, the string `"7"` becomes `[7]`. Each
+item must convert to the declared type.
+
+If a field can contain either text or an object, declare it as an object with a
+`#text` field. Declare `#text` as `str` to keep the text or as `i64` to convert
+`"42"` to `{"#text": 42}`. If you omit `#text`, an open object still keeps the
+text under that name. A closed object rejects the text, so the field becomes
+null and Smeltr records an exception.
+
 An `f64` into `i64` rounds, half away from zero: `2.5` is `3` and `-2.5` is
 `-3`; nothing truncates, and a value out of `i64`'s range refuses. Text into
 `i64` reads the number, `"007"`, `"+5"` and `"2.5"` alike, then rounds the
@@ -181,11 +191,7 @@ convert through base64, and text that is not base64 refuses. One element that re
 whole array; a leaf the object lacks is null, and a key an open object type
 does not name is kept as it arrived, among the object's unclaimed fields. A
 closed object type keeps its fields and drops each such key, silently: the
-type says so. An array type takes a single value as an array of one, so a
-record that holds one where others hold several still fits. Text under an
-object type is the object's `#text`, as XML writes an element that has
-attributes. A closed object type that does not name `#text` refuses it. A
-blank value under a declared number, bool, datetime or duration is nothing: the field is null
+type says so. A blank value under a declared number, bool, datetime or duration is nothing: the field is null
 and the record is clean. A declared `str` keeps the empty text. A time with no format,
 declared or given to `parseTime`, is recognized from its text, and a batch
 whose rows share one format pays for that search once, not once a row. A
