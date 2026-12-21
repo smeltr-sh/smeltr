@@ -164,8 +164,9 @@ enum ToRuntime {
     Stop,
 }
 
-/// What one runtime process holds for as long as it runs, shared by the deployment it starts and the supervisor's
-/// commands it obeys: the captures it serves, the secrets it was sent, its metrics registry and the sources it holds.
+/// What one runtime process keeps for as long as it runs, shared by the deployment it starts and the supervisor's
+/// commands it obeys: the captures it serves, the secrets it was sent, its metrics registry and the sources assigned
+/// to it.
 #[derive(Clone, Default)]
 pub(crate) struct Runtime {
     pub(crate) captures: Arc<super::capture::session::Captures>,

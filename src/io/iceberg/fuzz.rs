@@ -811,7 +811,7 @@ fn drive(
     }
     d.finish();
     land(d, &mut waiting, &mut refused, true)?;
-    // The worker runs maintenance on the tables it holds, beside the other writers' commits.
+    // The worker runs maintenance on the tables assigned to it, beside the other writers' commits.
     crate::io::table::maintain_now(crate::io::table::Maintenance::Daily);
     Ok(refused)
 }

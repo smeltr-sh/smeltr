@@ -62,9 +62,9 @@ health, sampling and access.
 A short-interval poll, not a standing connection. Up: the worker's identity,
 the commit it runs, its threads and what each holds, the metrics
 accumulated since the last acknowledged heartbeat, and the progress of every
-single-worker source it holds. Down: only what the leader
+single-worker source assigned to it. Down: only what the leader
 alone knows, such as every capture it still wants from this worker, the
-single-worker sources it holds, a
+single-worker sources assigned to it, a
 certificate authority it has just minted, or an operator's directive to restart
 its deployment or shut down. Every answer carries the heartbeat interval. A
 worker uses a built-in default until its first heartbeat is answered. A directive names no commit: what to
