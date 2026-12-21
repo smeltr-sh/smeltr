@@ -411,6 +411,15 @@ impl Schema {
         &self.arrow
     }
 
+    /// The place in a batch cut to this schema of each column of `named`: the index of its column, or None for a key
+    /// among the other keys (`OtherKeys::Each`).
+    pub(crate) fn sources(&self) -> &[Option<usize>] {
+        match &self.own.kind {
+            Kind::Struct(s) => &s.sources,
+            _ => unreachable!("Schema::new takes only a struct"),
+        }
+    }
+
     /// The record's columns as the destination writes them (`with_other_keys`), for a format or a table that maps
     /// them to its own by name.
     pub(crate) fn named(&self) -> &Arc<ArrowSchema> {

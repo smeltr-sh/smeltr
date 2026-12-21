@@ -176,8 +176,8 @@ fn shape(quoted: &str, record: &DataType, other_keys: &OtherKeys, columns: &[Col
     let rest = parquet::other_keys_columns(record, other_keys);
     let named = schema.named().clone();
     let (mut written, mut copied, mut missing) = (Vec::new(), Vec::new(), Vec::new());
-    for (i, field) in named.fields().iter().enumerate() {
-        let name = field.name();
+    for (field, source) in named.fields().iter().zip(schema.sources()) {
+        let (name, i) = (field.name(), source.expect("`each` is refused at load"));
         // A field beyond the record's own holds its other keys' JSON text.
         let t = (fields.iter().find(|(n, _)| n == name)).map_or(DataType::Str, |(_, t)| t.clone());
         let Some(column) = columns.iter().find(|c| c.name == *name) else {
@@ -772,6 +772,16 @@ mod tests {
             shape.copy,
             r#"COPY public.t ("small", "id", "code", "day", "counts", "obj") FROM STDIN (FORMAT binary)"#
         );
+    }
+
+    /// A struct that writes nothing under `drop` is not written, and each column after it is still read from its own
+    /// place in the batch.
+    #[test]
+    fn a_column_after_a_struct_that_writes_nothing_is_read_from_its_place_in_the_batch() {
+        let record = record(&[("o", record(&[], true)), ("b", DataType::I64)], false);
+        let shape = shape("t", &record, &OtherKeys::Drop, &[column("b", Type::INT8, false)]).unwrap();
+        let (i, name, ..) = &shape.columns[0];
+        assert_eq!((name.as_str(), *i), ("b", shape.schema.arrow().index_of("b").unwrap()));
     }
 
     /// A table that lacks a column for a field, holds a field in a column that does not take its type, or has a
