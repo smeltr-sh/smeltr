@@ -30,14 +30,14 @@ use smeltr::io::values::Value;
 use smeltr::io::{Destination, OwnedRecord, Progress, RecordObject, RecordOf, Source, SourceRecord, Unsent};
 use smeltr::plan::fields::SourceMeta;
 
-const OWNER: &str = "smeltr";
-const READER: &str = "smeltr_reader";
-const PASSWORD: &str = "smeltr-live-1";
-const DATABASE: &str = "smeltr";
+pub(crate) const OWNER: &str = "smeltr";
+pub(crate) const READER: &str = "smeltr_reader";
+pub(crate) const PASSWORD: &str = "smeltr-live-1";
+pub(crate) const DATABASE: &str = "smeltr";
 const PLACE: &str = "postgres-live";
 
 /// A table name no earlier run used.
-fn unique(prefix: &str) -> String {
+pub(crate) fn unique(prefix: &str) -> String {
     format!(
         "{prefix}_{}",
         std::time::SystemTime::now()
@@ -80,13 +80,13 @@ fn driver_with(host: &str, port: u16, user: &str, encrypted: Encrypted, authorit
 }
 
 /// The database's owner, for writing the rows a source reads.
-struct Owner {
+pub(crate) struct Owner {
     runtime: tokio::runtime::Runtime,
     client: tokio_postgres::Client,
 }
 
 impl Owner {
-    fn connect(host: &str, port: u16) -> Owner {
+    pub(crate) fn connect(host: &str, port: u16) -> Owner {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -102,14 +102,14 @@ impl Owner {
         Owner { runtime, client }
     }
 
-    fn run(&self, sql: &str) {
+    pub(crate) fn run(&self, sql: &str) {
         self.runtime
             .block_on(self.client.batch_execute(sql))
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 
     /// The first column of the first row `sql` returns, as text.
-    fn one(&self, sql: &str) -> String {
+    pub(crate) fn one(&self, sql: &str) -> String {
         let messages = self
             .runtime
             .block_on(self.client.simple_query(sql))
@@ -969,7 +969,7 @@ fn held() -> smeltr::io::sql_source::DriverGrant {
 }
 
 /// The PostgreSQL destination of `table`, signed in as `user`, built for `plan`'s record.
-fn table_destination(
+pub(crate) fn table_destination(
     host: &str,
     port: u16,
     user: &str,
@@ -1007,7 +1007,7 @@ fn table_destination(
 }
 
 /// `texts` as the rows of `plan`'s record, as egress hands them to a table destination.
-fn rows(plan: &smeltr::plan::compile::Plan, texts: &[&str]) -> Vec<OwnedRecord> {
+pub(crate) fn rows(plan: &smeltr::plan::compile::Plan, texts: &[&str]) -> Vec<OwnedRecord> {
     let chunk = harness::cut(plan, texts);
     (0..texts.len() as u32)
         .map(|row| OwnedRecord {
@@ -1023,7 +1023,7 @@ fn rows(plan: &smeltr::plan::compile::Plan, texts: &[&str]) -> Vec<OwnedRecord> 
 }
 
 /// How long a delivery unit may take to commit.
-const COMMITTED: Duration = Duration::from_secs(60);
+pub(crate) const COMMITTED: Duration = Duration::from_secs(60);
 
 /// Sends `rows` as batch 1, and returns every row refused, by its place, with why: those refused at once and those
 /// the database refused.
