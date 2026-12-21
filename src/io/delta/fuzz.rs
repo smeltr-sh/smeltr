@@ -1664,15 +1664,15 @@ fn run(seed: u64) -> Result<(), String> {
 }
 
 impl Run {
-    /// Runs one maintenance chore on the table, as the worker holding it does every hour and every day.
+    /// Runs maintenance on the table once, as the worker holding it does every hour and every day.
     fn maintain(&mut self) -> Result<(), String> {
         let before = self.latest();
-        let chore = if self.rng.chance(2) {
-            Chore::Daily
+        let maintenance = if self.rng.chance(2) {
+            Maintenance::Daily
         } else {
-            Chore::Hourly
+            Maintenance::Hourly
         };
-        crate::io::table::maintain_now(chore);
+        crate::io::table::maintain_now(maintenance);
         self.harvest()?;
         if self.latest() > before {
             reach("files compacted");

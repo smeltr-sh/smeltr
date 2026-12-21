@@ -55,7 +55,7 @@ use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
     AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, Records, S3Access,
 };
-use crate::io::table::{Chore, Listed, Maintain, NOT_CREATED, ROW_GROUP_BYTES, not_evolved, sweep};
+use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUP_BYTES, not_evolved, sweep};
 use crate::io::vended::{self, Credential};
 use crate::memory_bank::MemoryGrant;
 use crate::plan::config::OtherKeys;
@@ -929,7 +929,7 @@ impl Committer for IcebergCommitter {
 }
 
 impl Maintain for IcebergCommitter {
-    fn maintain(&mut self, chore: Chore, until: Instant) {
+    fn maintain(&mut self, maintenance: Maintenance, until: Instant) {
         let objects = self.objects.clone();
         if let Err(why) = objects.waiting(|| self.reload()) {
             tracing::warn!(name: "table_not_maintained", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table could not be read for its maintenance: the worker tries again in an hour");
@@ -938,13 +938,13 @@ impl Maintain for IcebergCommitter {
         if let Err(why) = objects.waiting(|| self.expire()) {
             tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's snapshots could not all be expired: the worker tries again in an hour");
         }
-        if chore == Chore::Daily
+        if maintenance == Maintenance::Daily
             && gc_enabled(&self.metadata)
             && let Err(why) = objects.waiting(|| self.sweep(SystemTime::now() - ORPHAN_AGE))
         {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
         }
-        if let Err(why) = objects.waiting(|| self.compact(chore, until)) {
+        if let Err(why) = objects.waiting(|| self.compact(maintenance, until)) {
             tracing::warn!(name: "files_not_compacted", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's small files could not all be rewritten: the worker tries again in an hour");
         }
     }
@@ -952,7 +952,7 @@ impl Maintain for IcebergCommitter {
 
 impl IcebergCommitter {
     /// Removes the snapshots and refs the table's retention policy lets go; the files only they used are left to
-    /// orphan-file removal. This is maintenance: when another writer commits first, it is left to the next hour's chore.
+    /// orphan-file removal. This is maintenance: when another writer commits first, it is left to the next hour's run.
     fn expire(&mut self) -> Result<(), String> {
         let Some(expiry) = Expiry::of(&self.metadata, now_millis()) else {
             return Ok(());
@@ -2484,7 +2484,7 @@ mod tests {
             }
             snapshots.reverse();
         }
-        committer.maintain(Chore::Hourly, Instant::now());
+        committer.maintain(Maintenance::Hourly, Instant::now());
         // Orphan-file removal deletes what only the expired snapshots used.
         committer.sweep(SystemTime::now() + Duration::from_secs(1)).unwrap();
 
@@ -2570,7 +2570,7 @@ mod tests {
                 let table = fake.table.as_mut().unwrap();
                 table.properties.insert("gc.enabled".into(), "false".into());
             }
-            committer.maintain(Chore::Daily, Instant::now());
+            committer.maintain(Maintenance::Daily, Instant::now());
             let runtime = committer.objects.runtime.clone();
             let left = runtime.block_on(aged.inner.head(&Path::from(orphan.as_str()))).is_ok();
             assert_eq!(left, gc_off, "gc off: {gc_off}");

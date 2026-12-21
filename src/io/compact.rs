@@ -21,17 +21,17 @@ use tokio_util::bytes::Bytes;
 use crate::io::files::Upload;
 use crate::io::objects::{self, Objects};
 use crate::io::parquet::FileWriter;
-use crate::io::table::{self, Chore, ROW_GROUP_BYTES};
+use crate::io::table::{self, Maintenance, ROW_GROUP_BYTES};
 use crate::memory_bank::MemoryGrant;
 
 /// The data files to rewrite together, each group into one file filled up to `target` bytes, from `files`: each one's
 /// partition, size in bytes and name. A file under three quarters of the target is small, as in Iceberg's own
 /// compaction (https://iceberg.apache.org/docs/latest/maintenance/#compact-data-files). A partition's small files are
-/// rewritten once they add up to the target or, on the daily chore, once there are two.
+/// rewritten once they add up to the target or, on the daily run, once there are two.
 pub(crate) fn rewrites<P: Ord, F>(
     files: impl IntoIterator<Item = (P, u64, F)>,
     target: u64,
-    chore: Chore,
+    maintenance: Maintenance,
 ) -> Vec<Vec<F>> {
     let mut small: BTreeMap<P, Vec<(u64, F)>> = BTreeMap::new();
     for (partition, bytes, file) in files {
@@ -41,9 +41,9 @@ pub(crate) fn rewrites<P: Ord, F>(
     }
     let mut groups = Vec::new();
     for mut files in small.into_values() {
-        let due = match chore {
-            Chore::Daily => files.len() >= 2,
-            Chore::Hourly => files.iter().map(|(bytes, _)| bytes).sum::<u64>() >= target,
+        let due = match maintenance {
+            Maintenance::Daily => files.len() >= 2,
+            Maintenance::Hourly => files.iter().map(|(bytes, _)| bytes).sum::<u64>() >= target,
         };
         if !due {
             continue;
@@ -285,14 +285,17 @@ mod tests {
             // A small file alone.
             ("c", 10, "c1"),
         ];
-        assert_eq!(rewrites(files, 100, Chore::Hourly), [vec!["a4", "a3", "a2", "a1"]]);
         assert_eq!(
-            rewrites(files, 100, Chore::Daily),
+            rewrites(files, 100, Maintenance::Hourly),
+            [vec!["a4", "a3", "a2", "a1"]]
+        );
+        assert_eq!(
+            rewrites(files, 100, Maintenance::Daily),
             [vec!["a4", "a3", "a2", "a1"], vec!["b1", "b2"]]
         );
         // A group closes before the file that would take it past the target, and a file left alone stays.
         let files = [("a", 60, "a1"), ("a", 60, "a2"), ("a", 60, "a3")];
-        assert_eq!(rewrites(files, 100, Chore::Hourly), [vec!["a1", "a2"]]);
+        assert_eq!(rewrites(files, 100, Maintenance::Hourly), [vec!["a1", "a2"]]);
     }
 
     fn objects() -> Objects {

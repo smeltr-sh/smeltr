@@ -26,7 +26,7 @@ use crate::io::iceberg::manifest::{self, DataFileEntry, FileContent, Status};
 use crate::io::iceberg::metadata::Snapshot;
 use crate::io::iceberg::schema::{parquet_annotations, with_field_ids};
 use crate::io::parquet::FileWriter;
-use crate::io::table::{self, Chore};
+use crate::io::table::{self, Maintenance};
 
 /// The field ids the spec reserves for a row's lineage, and for a position delete file's columns.
 const ROW_ID: i32 = 2147483540;
@@ -77,10 +77,10 @@ fn read_column(batch: &RecordBatch, id: i32, path: &object_store::path::Path) ->
 type Deleted = HashSet<Vec<Option<Vec<u8>>>>;
 
 impl IcebergCommitter {
-    /// Rewrites the table's small files as `chore` says, each group in a snapshot of its own, starting none after
+    /// Rewrites the table's small files as `maintenance` says, each group in a snapshot of its own, starting none after
     /// `until`. Gives how many groups were rewritten. When a group fails, tries every other group, then gives the
     /// first failure as Err.
-    pub(super) fn compact(&mut self, chore: Chore, until: Instant) -> Result<usize, String> {
+    pub(super) fn compact(&mut self, maintenance: Maintenance, until: Instant) -> Result<usize, String> {
         let Some(read) = self.metadata.current_snapshot().cloned() else {
             return Ok(0);
         };
@@ -101,7 +101,7 @@ impl IcebergCommitter {
             .filter(|l| l.spec_id == self.spec.spec_id)
             .map(|l| (format!("{:?}", l.entry.partition), l.entry.file_size_in_bytes as u64, l));
         let (mut rewritten, mut failed) = (0, None);
-        for group in compact::rewrites(small, target, chore) {
+        for group in compact::rewrites(small, target, maintenance) {
             if Instant::now() >= until {
                 break;
             }
@@ -656,16 +656,16 @@ mod tests {
         let ((first_row, first_seq), (second_row, second_seq)) = (lineage(&first), lineage(&second));
 
         assert_eq!(
-            committer.compact(Chore::Daily, Instant::now()),
+            committer.compact(Maintenance::Daily, Instant::now()),
             Ok(0),
             "no group starts after the deadline"
         );
         assert_eq!(
-            committer.compact(Chore::Hourly, an_hour()),
+            committer.compact(Maintenance::Hourly, an_hour()),
             Ok(0),
             "two small files do not add up to the target"
         );
-        assert_eq!(committer.compact(Chore::Daily, an_hour()), Ok(1));
+        assert_eq!(committer.compact(Maintenance::Daily, an_hour()), Ok(1));
 
         let live = live_files(&committer);
         let a = data_of(&live, "a");
@@ -731,7 +731,7 @@ mod tests {
         let entry = delete(&committer, FileContent::PositionDeletes, &name, 2, bytes.len());
         commit_deletes(&mut committer, &store, vec![(entry, bytes)]);
 
-        assert_eq!(committer.compact(Chore::Daily, an_hour()), Ok(1));
+        assert_eq!(committer.compact(Maintenance::Daily, an_hour()), Ok(1));
 
         let live = live_files(&committer);
         let a = data_of(&live, "a");
@@ -762,7 +762,7 @@ mod tests {
         commit_deletes(&mut other, &store, vec![dv]);
 
         // This committer read the table before the other's delete.
-        assert_eq!(committer.compact(Chore::Daily, an_hour()), Ok(0));
+        assert_eq!(committer.compact(Maintenance::Daily, an_hour()), Ok(0));
 
         committer.reload().unwrap();
         let live = live_files(&committer);
@@ -785,7 +785,7 @@ mod tests {
         let gone = committer.location.key_of(&first).unwrap();
         objects::runtime().unwrap().block_on(store.delete(&gone)).unwrap();
 
-        let failed = committer.compact(Chore::Daily, an_hour()).unwrap_err();
+        let failed = committer.compact(Maintenance::Daily, an_hour()).unwrap_err();
 
         assert!(failed.contains(gone.as_ref()), "{failed}");
         let live = live_files(&committer);
@@ -815,7 +815,7 @@ mod tests {
         commit_rows(&mut writing, &store, "a", &[2]);
         committer.reload().unwrap();
 
-        assert_eq!(committer.compact(Chore::Daily, an_hour()), Ok(1));
+        assert_eq!(committer.compact(Maintenance::Daily, an_hour()), Ok(1));
 
         let live = live_files(&committer);
         let key = committer.location.key_of(&data_of(&live, "a")[0].file_path).unwrap();

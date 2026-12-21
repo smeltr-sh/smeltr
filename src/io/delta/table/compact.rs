@@ -22,7 +22,7 @@ use crate::io::delta::checkpoint::{self, to_json};
 use crate::io::delta::log::{Action, DeletionVector, DomainMetadata, FileAction, commit_name, each_since, line};
 use crate::io::files::{DataFile, MAX_CONFLICT_RETRIES, Partition};
 use crate::io::parquet::{FileWriter, WriteOptions};
-use crate::io::table::{self, Chore};
+use crate::io::table::{self, Maintenance};
 
 /// The options the destination writes the table's files with, which its rewrites use too.
 #[derive(Clone)]
@@ -49,10 +49,10 @@ struct Live {
 }
 
 impl DeltaCommitter {
-    /// Rewrites the table's small files as `chore` says, from the live files of its newest checkpoint that no commit
-    /// since has changed, each group in a commit of its own, starting none after `until`. Gives how many groups were
-    /// rewritten. When a group fails, tries every other group, then gives the first failure as Err.
-    pub(super) fn compact(&mut self, chore: Chore, until: Instant) -> Result<usize, String> {
+    /// Rewrites the table's small files as `maintenance` says, from the live files of its newest checkpoint that no
+    /// commit since has changed, each group in a commit of its own, starting none after `until`. Gives how many groups
+    /// were rewritten. When a group fails, tries every other group, then gives the first failure as Err.
+    pub(super) fn compact(&mut self, maintenance: Maintenance, until: Instant) -> Result<usize, String> {
         let Some(Rewrites { options, file_bytes }) = &self.rewrites else {
             return Ok(0);
         };
@@ -89,7 +89,7 @@ impl DeltaCommitter {
                 Ok(())
             })?;
         }
-        let groups = compact::rewrites(small, target, chore);
+        let groups = compact::rewrites(small, target, maintenance);
         let (mut rewritten, mut failed) = (0, None);
         for group in groups {
             if Instant::now() >= until {

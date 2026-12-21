@@ -43,8 +43,8 @@ use crate::io::objects::Location;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DeltaDestinationConfig, DestinationConfig, Records, TableChanges, UnityCatalogTable};
 use crate::io::table::{
-    Chore, Kind, Listed, Literal, Maintain, NOT_CREATED, ROW_GROUP_BYTES, column_at, column_stats, in_chunk, iso_date,
-    not_evolved, read, url_encode,
+    Kind, Listed, Literal, Maintain, Maintenance, NOT_CREATED, ROW_GROUP_BYTES, column_at, column_stats, in_chunk,
+    iso_date, not_evolved, read, url_encode,
 };
 use crate::io::vended::vended;
 use crate::io::{IoError, OwnedRecord, objects, parquet};
@@ -775,7 +775,7 @@ impl DeltaCommitter {
 }
 
 impl Maintain for DeltaCommitter {
-    fn maintain(&mut self, chore: Chore, until: Instant) {
+    fn maintain(&mut self, maintenance: Maintenance, until: Instant) {
         let (subject, objects) = (self.log.subject().to_string(), self.log.objects().clone());
         if let Err(why) = objects.waiting(|| self.advance().and_then(|()| self.snapshot.rebase(&self.log))) {
             tracing::warn!(name: "table_not_maintained", target: "destinations", destination = subject, error = %why, "the table could not be read for its maintenance: the worker tries again in an hour");
@@ -786,12 +786,12 @@ impl Maintain for DeltaCommitter {
         {
             tracing::warn!(name: "log_not_cleaned", target: "destinations", destination = subject, error = %why, "the table's expired log entries could not be deleted: the worker tries again in an hour");
         }
-        if chore == Chore::Daily
+        if maintenance == Maintenance::Daily
             && let Err(why) = objects.waiting(|| checkpoint::sweep(&self.log, &self.root, &self.snapshot))
         {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = subject, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
         }
-        if let Err(why) = objects.waiting(|| self.compact(chore, until)) {
+        if let Err(why) = objects.waiting(|| self.compact(maintenance, until)) {
             tracing::warn!(name: "files_not_compacted", target: "destinations", destination = subject, error = %why, "the table's small files could not all be rewritten: the worker tries again in an hour");
         }
     }
@@ -3275,16 +3275,16 @@ mod tests {
             .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
 
         assert_eq!(
-            committer.compact(Chore::Hourly, an_hour()),
+            committer.compact(Maintenance::Hourly, an_hour()),
             Ok(0),
             "three small files short of the target"
         );
         assert_eq!(
-            committer.compact(Chore::Daily, Instant::now()),
+            committer.compact(Maintenance::Daily, Instant::now()),
             Ok(0),
             "past its deadline"
         );
-        assert_eq!(committer.compact(Chore::Daily, an_hour()), Ok(1));
+        assert_eq!(committer.compact(Maintenance::Daily, an_hour()), Ok(1));
         let actions = table.commit(version + 2).unwrap();
         let removed: Vec<&Value> = actions.iter().filter_map(|a| a.get("remove")).collect();
         assert_eq!(removed.len(), 3);
@@ -3341,7 +3341,7 @@ mod tests {
         committer
             .snapshot
             .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
-        assert_eq!(committer.compact(Chore::Daily, an_hour()), Ok(1));
+        assert_eq!(committer.compact(Maintenance::Daily, an_hour()), Ok(1));
         let actions = table.commit(committer.snapshot.version).unwrap();
         // The first commit took ids 10 and 11 at version 1, the second 12 at version 2; the rewrite takes fresh ones.
         assert_eq!(adds(&actions)[0]["baseRowId"], json!(13));
@@ -3393,7 +3393,7 @@ mod tests {
         table.runtime.block_on(table.store.inner.delete(&gone)).unwrap();
         let version = committer.snapshot.version;
 
-        let failed = committer.compact(Chore::Daily, an_hour()).unwrap_err();
+        let failed = committer.compact(Maintenance::Daily, an_hour()).unwrap_err();
 
         assert!(failed.contains(gone.as_ref()), "{failed}");
         let actions = table
@@ -3435,7 +3435,7 @@ mod tests {
             version + 1,
             &[json!({"remove": {"path": add["path"], "dataChange": true, "deletionTimestamp": 1}})],
         );
-        assert_eq!(committer.compact(Chore::Daily, an_hour()), Ok(0));
+        assert_eq!(committer.compact(Maintenance::Daily, an_hour()), Ok(0));
         assert_eq!(table.commit(version + 2), None);
     }
 
