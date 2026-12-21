@@ -90,13 +90,15 @@
             <code>_time</code>, <code>host</code>, <code>source</code> and
             <code>sourcetype</code> file the event; the destination's settings fill in any it lacks.
             <code>_time</code>
-            is Unix seconds or a datetime. <code>__destination.index</code> picks the index.</td
+            is Unix seconds or a datetime. <code>__destination.index</code> picks the index. Without it,
+            the record goes to the destination's index.</td
           ></tr
         >
         <tr
           ><th scope="row">raw</th><td
             >Each record is sent as one line of text. Every line gets the destination's host, source
-            and sourcetype. <code>__destination.index</code> picks the index.</td
+            and sourcetype. <code>__destination.index</code> picks the index. Without it, the record goes
+            to the destination's index.</td
           ></tr
         >
       </tbody>
