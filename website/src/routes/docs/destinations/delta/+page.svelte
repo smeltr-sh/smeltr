@@ -104,11 +104,14 @@
           does not enable deletion vectors, gives every array's element an id in
           <code>delta.columnMapping.nested.ids</code>, and records only type changes Iceberg allows;
         </li>
+        <li>no column is generated or has an invariant;</li>
         <li>
-          no column is generated or carries an invariant, any default is a
-          <a href="#column-defaults">literal</a>, and every column is nullable, as is every array's
-          element, except an <a href="#identity-columns">identity column</a> or a column with a default
-          that the record does not write;
+          any default is a supported <a href="#column-defaults">literal</a> on a top-level column;
+        </li>
+        <li>every array's element allows null values;</li>
+        <li>
+          every column your pipeline omits allows null values, has a supported non-null default, or
+          is an <a href="#identity-columns">identity column</a>;
         </li>
         <li>it has a column a data file can hold, one that is not <code>void</code> alone;</li>
         <li>
@@ -297,8 +300,9 @@
     </dd>
     <dt><strong>the table's column … is not nullable …</strong></dt>
     <dd>
-      Every column the destination writes is nullable. Make the column nullable in the table, or
-      send the records to a table of their own.
+      Your pipeline omits a column that is not nullable. Add the missing field to your pipeline,
+      make the column nullable, set a supported non-null default on the top-level column, or write
+      to a separate table.
     </dd>
     <dt>
       <strong>the table needs writer version …</strong>, <strong>reader version …</strong>, or
@@ -543,8 +547,9 @@
     fields as structs and arrays as arrays. A missing table is created with that schema, as a plain
     Delta table, with <code>partitionBy</code> as its partition columns. A table that exists keeps
     its columns and its partitioning: a field it lacks, at any depth, is added as a nullable column
-    before any file is written, and a column the record lacks reads as null in the rows written. A
-    field that can hold no value,
+    before any file is written, and a column the record lacks reads as null in the rows written,
+    unless it has a supported non-null default or is an identity column. A field that can hold no
+    value,
     <code>null</code> or a list or closed struct of nothing else, has no column. With
     <code>autoCreate</code> off, the destination refuses to start until the table exists. With
     <code>evolveSchema</code> off, it never changes the table's columns: it refuses to start while
@@ -588,6 +593,23 @@
     It refuses to start when the table holds a field as another type, or has two columns of one
     struct whose names differ only in case. A partition column is a top-level column of a primitive
     type other than <code>bytes</code>.
+  </p>
+  <p>
+    Smeltr refuses a record if it supplies <code>null</code> for a non-nullable column. Other valid records
+    can still be written.
+  </p>
+  <p>
+    Delta
+    <a
+      href="https://github.com/delta-io/delta/blob/master/PROTOCOL.md#partition-value-serialization"
+      >treats an empty partition value as null</a
+    >. If a partition column is non-nullable, Smeltr also refuses records with an empty value in
+    that column.
+  </p>
+  <p>
+    By default, Smeltr retries <a href="/docs/delivery#refused">refused records</a> while the source
+    waits. To send refused records to another destination for investigation or drop them, configure
+    <strong>Exceptions</strong> on the Routes page.
   </p>
   <p>
     In a table that sets <code>delta.enableIcebergCompatV2</code> to <code>true</code>, each new

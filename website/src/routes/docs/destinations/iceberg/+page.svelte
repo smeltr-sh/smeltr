@@ -321,8 +321,9 @@
     </dd>
     <dt><strong>the table's column … is required …</strong></dt>
     <dd>
-      Make the column optional or use a separate table. For a version 3 column omitted from the
-      record, you can also set a write default.
+      Add the missing field to your pipeline, make the column optional, or write to a separate
+      table. If the table uses Iceberg format version 3, you can also set a write default for the
+      omitted column.
     </dd>
     <dt><strong>the table's column … has the write default …, which is not of type …</strong></dt>
     <dd>Set a write default that matches the column type and Iceberg encoding.</dd>
@@ -416,10 +417,20 @@
       to version 3 nanosecond timestamp, geometry, geography and variant columns.
     </li>
     <li>
-      <strong>Incompatible columns.</strong> Smeltr cannot start if types conflict, a field can be null
-      in a required column, or the record omits a required column without a write default.
+      <strong>Required columns.</strong> Suppose the table requires <code>user_id</code>. If your
+      pipeline includes that field but one record supplies <code>null</code>, Smeltr refuses that
+      record. Other valid records can still be written.
+    </li>
+    <li>
+      <strong>Incompatible columns.</strong> If your pipeline omits a required column and the column has
+      no write default, the destination cannot start. Incompatible field types also prevent startup.
     </li>
   </ul>
+  <p>
+    By default, Smeltr retries <a href="/docs/delivery#refused">refused records</a> while the source
+    waits. To send refused records to another destination for investigation or drop them, configure
+    <strong>Exceptions</strong> on the Routes page.
+  </p>
   <p>
     Iceberg <code>unknown</code> columns are always null and absent from data files. Smeltr skips
     fields that can only hold <code>null</code>, including lists and closed structs made up entirely

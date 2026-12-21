@@ -8,7 +8,8 @@
 //! - a writer that cannot take the table, for a partition term its record cannot fill or a column of another type,
 //!   is refused before it writes anything;
 //! - every row taken is in exactly one live data file, with the values it was delivered with;
-//! - every unfit row is refused in its batch, and none is written;
+//! - every unfit row is refused in its batch, and none is written, and every row that leaves a required column null is
+//!   refused too;
 //! - each data file's row count and partition values are its rows', and it lies under the table's location;
 //! - the table's schema holds every column of the record, the earlier table's ids kept;
 //! - every data file holds every column the earlier table has and the record lacks, as another engine may have added
@@ -127,6 +128,8 @@ const COVERED: &[&str] = &[
     "map of a struct",
     "map of a variant",
     "row unfit for a narrowed column",
+    "required written",
+    "row null in a required column",
     "partition narrowed int",
     "partition narrowed float",
     "partition narrowed date",
@@ -2036,6 +2039,8 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut evolve_needed = false;
     // The leaves the earlier table holds narrower, and as what.
     let mut narrow: BTreeMap<String, &'static str> = BTreeMap::new();
+    // The columns the earlier table holds required that the record writes.
+    let mut required: Vec<String> = Vec::new();
     // The ids of the columns the earlier table has and the record lacks, and whether each has a write default.
     let mut lacked: Vec<(i32, Held)> = Vec::new();
     let mut version_3 = false;
@@ -2090,6 +2095,17 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 let Some(field) = schema.fields.iter_mut().find(|f| f.name == *name) else {
                     continue;
                 };
+                // Required, so that a row that leaves it null is refused. Drawn apart, so the seeds reach what they
+                // reached before the move existed.
+                let filled = matches!(
+                    *kind,
+                    "str" | "i64" | "datetime" | "bool" | "f64" | "duration" | "variant"
+                );
+                if filled && apart.chance(5) {
+                    field.required = true;
+                    required.push(name.to_string());
+                    reached.push("required written".into());
+                }
                 let (field, leaf, to) = match *kind {
                     "i64" => (field, name.to_string(), (Primitive::Int, "int")),
                     "f64" => (field, name.to_string(), (Primitive::Float, "float")),
@@ -2572,6 +2588,12 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                             }
                             None => {}
                         }
+                    }
+                    // As the table reads it: a variant that holds null is a null map.
+                    if required.iter().any(|leaf| read.get(leaf) == Some(&Val::Null)) {
+                        reached.push("row null in a required column".into());
+                        refused.push(i);
+                        return Some(row);
                     }
                     taken.insert(id, read);
                     Some(row)
