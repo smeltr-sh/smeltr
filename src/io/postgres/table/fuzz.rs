@@ -549,12 +549,9 @@ fn run(seed: u64) -> Result<(), String> {
         let expect: Vec<(usize, Expect)> = (shape.columns.iter())
             .map(|(i, name, t, ty)| {
                 let w = written.iter().position(|w| w.name == *name).expect("a written column");
-                let rest = written[w].rest;
                 let required = table.iter().any(|c| c.name == *name && c.required);
                 let m = &cells[w][at];
                 let e = match (m, required) {
-                    // The other keys' column is the batch's `OTHER_KEYS` column, which the database refuses null in.
-                    (M::Null, true) if rest => Expect::Reads(Value::Null),
                     (M::Null, true) => {
                         reach("refused null in a required column");
                         Expect::Refused

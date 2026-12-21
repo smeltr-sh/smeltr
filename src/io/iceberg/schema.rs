@@ -1459,6 +1459,28 @@ mod tests {
         );
     }
 
+    /// A required other keys' column, at any depth, takes a row that has other keys (`parquet::Schema::unfit`).
+    #[test]
+    fn a_required_other_keys_column_takes_a_row_with_other_keys() {
+        use crate::io::parquet::tests::{record_with_other_keys, row_with_other_keys};
+        fn required(fields: &mut [NestedField]) {
+            for field in fields {
+                field.required = true;
+                if let Type::Struct(inner) = &mut field.field_type {
+                    required(&mut inner.fields);
+                }
+            }
+        }
+        let record = record_with_other_keys();
+        let mut table = table_schema(&record, &OtherKeys::default(), None, 0, 2).unwrap().schema;
+        required(&mut table.fields);
+        let route = crate::io::parquet::Schema::route(&record).unwrap();
+        let row = row_with_other_keys(&route, 2, r#"{"j":1}"#);
+        let schema = route.with_other_keys(&OtherKeys::default()).unwrap();
+        let (written, _) = with_field_ids(schema.named(), &table).unwrap();
+        assert_eq!(schema.with_written(written).unfit(&row), None);
+    }
+
     #[test]
     fn a_field_that_never_holds_a_value_is_no_column() {
         let empty = st(

@@ -191,9 +191,7 @@ fn shape(quoted: &str, record: &DataType, other_keys: &OtherKeys, columns: &[Col
                 .as_ref()
                 .clone()
                 .with_data_type(to)
-                // The other keys' column is the batch's `OTHER_KEYS` column, which `unfit` does not find by this name:
-                // a row that leaves it null is refused by the database.
-                .with_nullable(!column.required || rest.contains(name)),
+                .with_nullable(!column.required),
         );
         copied.push((i, name.clone(), t, column.ty.clone()));
     }

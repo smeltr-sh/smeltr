@@ -1144,6 +1144,22 @@ fn a_table_that_is_missing_or_in_a_schema_the_user_may_not_use_refuses_every_row
 }
 
 #[test]
+fn a_not_null_other_keys_column_takes_rows_with_other_keys() {
+    let Some((host, port)) = live::postgres("a_not_null_other_keys_column_takes_rows_with_other_keys") else {
+        return;
+    };
+    let owner = Owner::connect(&host, port);
+    let table = unique("rest_required");
+    owner.run(&format!(
+        "CREATE TABLE {table} (id bigint, _raw text, smeltr jsonb, rest jsonb NOT NULL); GRANT INSERT ON {table} TO {READER};"
+    ));
+    let plan = harness::compile_ok(vec![harness::code(0, "id: i64; Object.assign($, json(_raw));")]);
+    let d = table_destination(&host, port, READER, &table, &plan);
+    assert_eq!(deliver(d.as_ref(), &rows(&plan, &[r#"{"id": 1, "k": "v"}"#])), []);
+    assert_eq!(owner.one(&format!("SELECT rest->>'k' FROM {table}")), "v");
+}
+
+#[test]
 fn a_table_changed_under_a_running_destination_fails_the_send_and_is_read_again() {
     let Some((host, port)) =
         live::postgres("a_table_changed_under_a_running_destination_fails_the_send_and_is_read_again")

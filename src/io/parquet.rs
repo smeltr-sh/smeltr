@@ -378,15 +378,13 @@ impl Schema {
         let written = self.written.as_ref().filter(|_| self.checked)?;
         let (root, variants) = &columns.chunk.root;
         let to = Arrow::Struct(written.fields().clone());
-        unfit_at(
-            root,
-            variants.as_ref(),
-            &self.own,
-            &to,
-            &self.defaults,
-            columns.row as usize,
-            &String::new,
-        )
+        let as_written = Written {
+            node: &self.own,
+            to: &to,
+            defaults: &self.defaults,
+            others: self.others,
+        };
+        unfit_at(root, variants.as_ref(), as_written, columns.row as usize, &String::new)
     }
 
     /// Whether `columns` were cut to this schema, so they can be written by a writer opened on it.
@@ -958,19 +956,34 @@ fn parquet_variant(variants: &BinaryArray, fields: &Fields) -> ArrayRef {
     Arc::new(StructArray::new(fields.clone(), children, nulls(valid)))
 }
 
-/// Returns why value `i` of `array` cannot be written as `to`, naming the value by `path`. `node` is the node of
-/// `own` that `array` is cut to, and `to` is `written`'s type for it. `defaults` are what the fields of the nearest
-/// struct at or below `to` take when a row does not write them (`WriteDefault`). `path` is called only when the value
-/// is unfit.
+/// How a value of the rows is written, as `unfit_at` checks it.
+#[derive(Clone, Copy)]
+struct Written<'a> {
+    /// The node of `own` the value is cut to.
+    node: &'a Node,
+    /// `written`'s type for it.
+    to: &'a Arrow,
+    /// What the fields of the nearest struct at or below `to` take when a row does not write them (`WriteDefault`).
+    defaults: &'a [WriteDefault],
+    /// What the file holds of each struct's `OTHER_KEYS` column.
+    others: Others,
+}
+
+/// Returns why value `i` of `array` cannot be written `as_written`, naming the value by `path`. `path` is called only
+/// when the value is unfit.
 fn unfit_at(
     array: &ArrayRef,
     variants: Option<&ArrayRef>,
-    node: &Node,
-    to: &Arrow,
-    defaults: &[WriteDefault],
+    as_written: Written<'_>,
     i: usize,
     path: &dyn Fn() -> String,
 ) -> Option<String> {
+    let Written {
+        node,
+        to,
+        defaults,
+        others,
+    } = as_written;
     use arrow_array::cast::AsArray;
     if array.is_null(i) {
         return None;
@@ -982,11 +995,21 @@ fn unfit_at(
                 let parent = array.as_struct();
                 let path = || at(&path(), name);
                 let default = defaults.get(f);
-                match (parent.column_by_name(name), to.data_type()) {
+                // A file that keeps the other keys writes them under the column's name: the one column the rows lack.
+                let kept = (others == Others::Kept)
+                    .then(|| parent.column_by_name(OTHER_KEYS))
+                    .flatten();
+                match (parent.column_by_name(name).or(kept), to.data_type()) {
                     (Some(child), _) if !to.is_nullable() && child.is_null(i) => null(&path),
                     (Some(child), t) => {
                         let variants = variants.and_then(|v| v.as_struct().column_by_name(name));
-                        unfit_at(child, variants, node, t, fields_of(default), i, &path)
+                        let as_written = Written {
+                            node,
+                            to: t,
+                            defaults: fields_of(default),
+                            others,
+                        };
+                        unfit_at(child, variants, as_written, i, &path)
                     }
                     // Under `each`, a key's value is held in its struct's other keys until the file is written
                     // (`expanded`), so it is looked up there. A key that holds null takes the column's default, as a
@@ -1014,8 +1037,19 @@ fn unfit_at(
             let (items, offsets) = (list.values(), list.value_offsets());
             let variants = variants.map(|v| v.as_list::<i32>().values());
             let path = || format!("{}[]", path());
-            (offsets[i] as usize..offsets[i + 1] as usize)
-                .find_map(|e| unfit_at(items, variants, element, to.data_type(), defaults, e, &path))
+            (offsets[i] as usize..offsets[i + 1] as usize).find_map(|e| {
+                unfit_at(
+                    items,
+                    variants,
+                    Written {
+                        node: element,
+                        to: to.data_type(),
+                        ..as_written
+                    },
+                    e,
+                    &path,
+                )
+            })
         }
         // A map takes the other keys only when its values are strings, which hold any text, so no row is refused.
         (Kind::Text, Arrow::Map(..)) => None,
@@ -2328,7 +2362,7 @@ fn nulls(valid: Vec<bool>) -> Option<NullBuffer> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn st(fields: &[(&str, DataType)], open: bool) -> DataType {
@@ -2760,13 +2794,19 @@ mod tests {
         let lists: ArrayRef = Arc::new(lists);
         let to = Arrow::List(Arc::new(Field::new_list_field(Arrow::Int32, true)));
         let own = node(&DataType::Array(Box::new(DataType::I64)), "").unwrap();
-        assert_eq!(unfit_at(&lists, None, &own, &to, &[], 0, &|| "n".into()), None);
+        let as_written = Written {
+            node: &own,
+            to: &to,
+            defaults: &[],
+            others: Others::Expanded,
+        };
+        assert_eq!(unfit_at(&lists, None, as_written, 0, &|| "n".into()), None);
         assert_eq!(
-            unfit_at(&lists, None, &own, &to, &[], 1, &|| "n".into()).as_deref(),
+            unfit_at(&lists, None, as_written, 1, &|| "n".into()).as_deref(),
             Some("n[] is 1099511627776, which a 32-bit integer column cannot hold")
         );
         assert_eq!(
-            unfit_at(&lists, None, &own, &to, &[], 2, &|| "n".into()),
+            unfit_at(&lists, None, as_written, 2, &|| "n".into()),
             None,
             "a null list holds nothing"
         );
@@ -3102,7 +3142,7 @@ mod tests {
 
     /// A row of `{a: 1, o: {k, j: 3}, x: 1}` cut to `record`, `{a: i64, o: {k: i64, ...}, ...}`, its other keys in
     /// each open struct's `OTHER_KEYS` column.
-    fn row_with_other_keys(schema: &Schema, k: i64, o_keys: &str) -> Columns {
+    pub(crate) fn row_with_other_keys(schema: &Schema, k: i64, o_keys: &str) -> Columns {
         let Arrow::Struct(o) = schema.arrow().field(1).data_type().clone() else {
             panic!("o is a struct")
         };
@@ -3126,7 +3166,7 @@ mod tests {
         }
     }
 
-    fn record_with_other_keys() -> DataType {
+    pub(crate) fn record_with_other_keys() -> DataType {
         st(&[("a", DataType::I64), ("o", st(&[("k", DataType::I64)], true))], true)
     }
 
@@ -3374,6 +3414,25 @@ mod tests {
         );
         assert_eq!(batch.column(0).as_primitive::<Int64Type>().values(), &[1, 3]);
         assert!(batch.column(1).is_null(1));
+    }
+
+    /// A table whose other keys' column holds no null takes a row that has other keys, at any depth.
+    #[test]
+    fn a_required_other_keys_column_takes_a_row_with_other_keys() {
+        let route = Schema::route(&record_with_other_keys()).unwrap();
+        let row = row_with_other_keys(&route, 2, r#"{"j":1}"#);
+        let schema = route.with_other_keys(&OtherKeys::Column("rest".into())).unwrap();
+        fn required(fields: &Fields) -> Fields {
+            (fields.iter())
+                .map(|f| match f.data_type() {
+                    Arrow::Struct(inner) => f.as_ref().clone().with_data_type(Arrow::Struct(required(inner))),
+                    _ => f.as_ref().clone(),
+                })
+                .map(|f| f.with_nullable(false))
+                .collect()
+        }
+        let written = Arc::new(ArrowSchema::new(required(schema.named().fields())));
+        assert_eq!(schema.with_written(written).unfit(&row), None);
     }
 
     /// Under `each`, a row that lacks a key, or whose key holds null, is unfit when the key's column holds no null and

@@ -1713,6 +1713,38 @@ mod tests {
         );
     }
 
+    /// An other keys' column that is not nullable, at any depth, takes a row that has other keys
+    /// (`parquet::Schema::unfit`).
+    #[test]
+    fn an_other_keys_column_that_is_not_nullable_takes_a_row_with_other_keys() {
+        use crate::io::parquet::tests::{record_with_other_keys, row_with_other_keys};
+        fn not_nullable(fields: &mut [StructField]) {
+            for field in fields {
+                field.nullable = false;
+                if let Type::Struct(inner) = &mut field.data_type {
+                    not_nullable(&mut inner.fields);
+                }
+            }
+        }
+        let record = record_with_other_keys();
+        let mut table = table_schema(
+            &record,
+            &OtherKeys::default(),
+            None,
+            Mapping::None,
+            None,
+            Variants::Json,
+        )
+        .unwrap()
+        .schema;
+        not_nullable(&mut table.fields);
+        let route = crate::io::parquet::Schema::route(&record).unwrap();
+        let row = row_with_other_keys(&route, 2, r#"{"j":1}"#);
+        let schema = route.with_other_keys(&OtherKeys::default()).unwrap();
+        let written = physical(schema.named(), &table);
+        assert_eq!(schema.with_written(written).unfit(&row), None);
+    }
+
     /// When the record writes a column that is not nullable, the column is kept and the files hold it required, so
     /// that a row that leaves it null is refused alone (`parquet::Schema::unfit`). When the record does not write it,
     /// the table is refused, unless the column has a default or is an identity column.
