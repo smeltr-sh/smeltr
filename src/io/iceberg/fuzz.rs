@@ -1075,8 +1075,9 @@ fn spec_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
     Ok(())
 }
 
-/// Rows another writer deletes from an unpartitioned table, by a deletion vector, a position delete file or an
-/// equality delete, as the seed picks: once compaction rewrites the table's files, it holds every other row once.
+/// Another writer deletes rows from an unpartitioned table by a deletion vector, a position delete file or an equality
+/// delete, as the seed picks. Once compaction rewrites the table's files, the table holds every row that was not
+/// deleted, once.
 fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
     use super::compact::tests::{commit_deletes, deletion_vector, equality_delete, position_delete};
     use crate::io::iceberg::manifest::FileContent;
@@ -1088,10 +1089,11 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
         partition_by: Vec::new(),
         ..w.config.clone()
     };
-    // The other writer opens the table first, so it is made before any row is written.
+    // The other writer opens the table first, which makes it, so it can be set to format version 3 before any row is
+    // written.
     let mut other = committer(&config, w.d, w.secrets, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
     let how = rng.below(3);
-    // A deletion vector is a delete of format version 3.
+    // A deletion vector needs format version 3.
     if how == 0 {
         let mut fake = fake.lock();
         let table = fake.table.as_mut().ok_or("no table was made")?;

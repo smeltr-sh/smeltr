@@ -1576,7 +1576,7 @@ struct Run {
     ours: BTreeMap<String, Expected>,
     /// Another writer's files in the table, and its last transaction.
     other_files: Vec<String>,
-    /// How many rows each of another writer's files holds, and its size, by its path.
+    /// Each of another writer's files, by path: how many rows it holds, and its size.
     other_records: BTreeMap<String, (i64, usize)>,
     other_txn: i64,
     /// A column another writer dropped, to add again.
@@ -2351,15 +2351,15 @@ impl Run {
                 .position(|f| f.name == d.name && f.data_type == d.data_type())
         });
         let vectors = (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == "deletionVectors");
-        // A file whose rows took identity values is left out: adding it again would give them a second time.
+        // A file whose rows took identity values is left out, since adding it again would give those values a second time.
         let deletable: Vec<usize> = (0..self.other_files.len())
             .filter(|&i| !self.other_identity.contains_key(&file_key(&self.other_files[i], None)))
             .collect();
         match rng.below(12) {
-            // Drawn apart, so the seeds reach what they reached before the move existed.
+            // Drawn from a seed of its own, so the seeds reach what they reached before this move existed.
             _ if vectors && !deletable.is_empty() && self.apart.chance(3) => {
                 reach("other deletion vector");
-                // Deletes some of a file's rows by a deletion vector in a file of its own: a version, then the vector's
+                // Deletes rows of a file by a deletion vector in a file of its own: a version, then the vector's
                 // size, its magic number and bitmap, and a checksum.
                 let path = self.other_files.remove(deletable[self.apart.below(deletable.len())]);
                 let (records, size) = self.other_records[&path];
@@ -3063,7 +3063,8 @@ impl Run {
 }
 
 impl Run {
-    /// Each file compaction writes holds the rows of the files it replaces, less those their deletion vectors delete.
+    /// Each file that compaction writes holds the rows of the files it replaces, except the rows their deletion vectors
+    /// delete.
     fn check_compacted_rows(&self) -> Result<(), String> {
         let records = |file: &Value| -> Option<i64> {
             serde_json::from_str::<Value>(file["stats"].as_str()?).ok()?["numRecords"].as_i64()
