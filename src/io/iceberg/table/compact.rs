@@ -83,6 +83,11 @@ impl IcebergCommitter {
         let Some(read) = self.metadata.current_snapshot().cloned() else {
             return Ok(0);
         };
+        // The table's schema as it is now, so a rewrite keeps every column added since this copy was made.
+        self.schema = (self.metadata.schema())
+            .ok_or("the table has no current schema")?
+            .clone();
+        self.respec()?;
         let listed = self.listed(&read)?;
         let unpartitioned: HashSet<i32> = (self.metadata.partition_specs.iter())
             .filter(|s| s.fields.is_empty())
@@ -490,7 +495,8 @@ mod tests {
         let columns: Vec<ArrayRef> = (schema.fields().iter())
             .map(|f| match f.name().as_str() {
                 "id" => Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef,
-                _ => Arc::new(StringArray::from(vec![host; ids.len()])),
+                "host" => Arc::new(StringArray::from(vec![host; ids.len()])),
+                _ => Arc::new(StringArray::from(vec!["e"; ids.len()])),
             })
             .collect();
         let bytes = parquet(&RecordBatch::try_new(schema, columns).unwrap());
@@ -784,5 +790,48 @@ mod tests {
         let live = live_files(&committer);
         assert_eq!(data_of(&live, "a").len(), 2, "host a's files stay");
         assert_eq!(data_of(&live, "b").len(), 1, "host b's are rewritten all the same");
+    }
+
+    #[test]
+    fn a_rewrite_keeps_a_column_added_since_the_maintenance_copy_was_made() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let config = crate::io::settings::IcebergDestinationConfig {
+            other_keys: crate::plan::config::OtherKeys::Each,
+            ..config(&url, &["host"])
+        };
+        let route = DataType::Struct(vec![("id".into(), DataType::I64), ("host".into(), DataType::Str)], true);
+        let mut committer = committer(&url, &config, &route, &store);
+        commit_rows(&mut committer, &store, "a", &[1]);
+        // The destination's own committer adds a column for a key that arrived.
+        let mut writing = self::committer(&url, &config, &route, &store);
+        let mut widened = route.clone();
+        if let DataType::Struct(fields, _) = &mut widened {
+            fields.push(("extra".into(), DataType::Variant));
+        }
+        writing.widen(&config, &route, &widened).unwrap();
+        commit_rows(&mut writing, &store, "a", &[2]);
+        committer.reload().unwrap();
+
+        assert_eq!(committer.compact(Chore::Daily, an_hour()), Ok(1));
+
+        let live = live_files(&committer);
+        let key = committer.location.key_of(&data_of(&live, "a")[0].file_path).unwrap();
+        let runtime = objects::runtime().unwrap();
+        let bytes = runtime.block_on(async { store.get(&key).await.unwrap().bytes().await.unwrap() });
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+        let mut kept: Vec<(i64, Option<String>)> = Vec::new();
+        for batch in reader.build().unwrap() {
+            let batch = batch.unwrap();
+            let (ids, extra) = (
+                batch.column_by_name("id").unwrap(),
+                batch.column_by_name("extra").unwrap(),
+            );
+            let (ids, extra) = (ids.as_primitive::<Int64Type>(), extra.as_string::<i32>());
+            kept.extend((ids.iter().zip(extra.iter())).map(|(id, e)| (id.unwrap(), e.map(String::from))));
+        }
+        kept.sort();
+        assert_eq!(kept, [(1, None), (2, Some("e".to_string()))]);
     }
 }
