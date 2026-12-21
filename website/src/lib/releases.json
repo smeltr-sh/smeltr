@@ -27,7 +27,7 @@
             "prs": [1627, 1633]
           },
           {
-            "text": "Grant Iceberg destinations read access to their tables' data files before you upgrade, or turn maintain table off. With maintain table on, the destination now compacts small files, which reads the data files. Without read access, compaction fails and the destination logs a warning.",
+            "text": "If Smeltr maintains your Iceberg tables, grant the destination read access to their data files before upgrading, or turn off maintain table. Skip this step for Amazon S3 Tables, which manages its own maintenance. With maintain table on, the destination now compacts small files, which reads the data files. Without read access, compaction fails and the destination logs a warning.",
             "prs": [1640]
           },
           {
