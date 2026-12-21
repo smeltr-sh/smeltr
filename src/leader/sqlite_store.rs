@@ -520,7 +520,7 @@ pub(crate) const STEPS: &[&str] = &[
     // unknown.
     "ALTER TABLE secret_versions ADD COLUMN format TEXT;",
     // 23 -- the type of key each issued certificate's versions take (`tls::KeyType`). A certificate issued before
-    // this step has a P-256 key and takes the current default from its next version on.
+    // this step takes P-384 from its next version on.
     "ALTER TABLE issued_certificates ADD COLUMN key_type TEXT NOT NULL DEFAULT 'p384';",
 ];
 

@@ -1430,10 +1430,10 @@ fn signed_by(
 ) -> bool {
     use aws_lc_rs::signature::{ML_DSA_44, ML_DSA_65, ML_DSA_87, UnparsedPublicKey};
     let signed_as = cert.signature_algorithm.algorithm.to_id_string();
-    let ml_dsa = crate::io::trust::ML_DSA
+    let mut ml_dsa = crate::io::trust::ML_DSA
         .iter()
         .zip([&ML_DSA_44, &ML_DSA_65, &ML_DSA_87]);
-    let Some((_, algorithm)) = ml_dsa.into_iter().find(|(oid, _)| **oid == signed_as) else {
+    let Some((_, algorithm)) = ml_dsa.find(|(oid, _)| **oid == signed_as) else {
         return cert.verify_signature(Some(key)).is_ok();
     };
     let key = UnparsedPublicKey::new(algorithm, &key.subject_public_key.data);

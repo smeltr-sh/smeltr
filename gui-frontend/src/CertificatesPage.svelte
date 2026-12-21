@@ -237,10 +237,20 @@
           </select>
         </Field>
         <Advanced modified={keyType !== DEFAULT_KEY_TYPE}>
-          <KeyTypeField
-            bind:value={keyType}
-            help="Kafka sources and destinations cannot use an ML-DSA-87 certificate."
-          />
+          <KeyTypeField bind:value={keyType}>
+            {#snippet help()}
+              ECDSA P-384 is the default. Keep it unless a client of this certificate needs another
+              type:
+              <ul>
+                <li>ECDSA P-256: a client does not accept P-384.</li>
+                <li>RSA 3072: a client accepts only RSA.</li>
+                <li>
+                  ML-DSA-87: you need a post-quantum signature (FIPS 204). Every client must accept
+                  ML-DSA-87.
+                </li>
+              </ul>
+            {/snippet}
+          </KeyTypeField>
         </Advanced>
       {:else}
         <Field

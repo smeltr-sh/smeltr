@@ -14,13 +14,14 @@
 </script>
 
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import Field from './Field.svelte';
 
   let {
     value = $bindable(),
     offered = KEY_TYPES.map((k) => k.value),
     help,
-  }: { value: KeyType; offered?: KeyType[]; help?: string } = $props();
+  }: { value: KeyType; offered?: KeyType[]; help?: Snippet | string } = $props();
 </script>
 
 <Field label="Key type" {help}>
