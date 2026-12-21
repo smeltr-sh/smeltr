@@ -660,33 +660,44 @@ impl<'d> Spread<'d> {
         pool: &mut BufferPool,
     ) {
         for (k, v) in entries {
-            let value = variant::read(v);
-            let arrives = match value {
-                Value::Object(_) => Arrives::Object,
-                Value::Str(_) => Arrives::Text,
-                _ => Arrives::Other,
-            };
-            match self.enter(key(k), arrives) {
-                Step::Into => {
-                    if let Value::Object(inner) = value {
-                        self.walk(inner, key, pool);
-                    }
-                }
-                Step::Whole => tag::emit(v, &mut self.whole(pool)),
-                Step::Copy if arrives == Arrives::Object && self.split_dots => {
-                    if let Value::Object(inner) = value {
-                        self.walk(inner, key, pool);
-                    }
-                }
-                Step::Copy => {
-                    self.copy().0.extend_from_slice(v.bytes());
-                    self.copied();
-                }
-                Step::Refused => self.refused(v),
-                Step::Skip => {}
-            }
-            self.leave();
+            self.walk_key(key(k), v, key, pool);
         }
+    }
+
+    /// Walk `v` at `k` of the object the walk is at, each key under it made a key of the walk by `key`.
+    fn walk_key<'v>(
+        &mut self,
+        k: Cow<'d, str>,
+        v: Encoded<'v>,
+        key: impl Fn(&'v str) -> Cow<'d, str> + Copy,
+        pool: &mut BufferPool,
+    ) {
+        let value = variant::read(v);
+        let arrives = match value {
+            Value::Object(_) => Arrives::Object,
+            Value::Str(_) => Arrives::Text,
+            _ => Arrives::Other,
+        };
+        match self.enter(k, arrives) {
+            Step::Into => {
+                if let Value::Object(inner) = value {
+                    self.walk(inner, key, pool);
+                }
+            }
+            Step::Whole => tag::emit(v, &mut self.whole(pool)),
+            Step::Copy if arrives == Arrives::Object && self.split_dots => {
+                if let Value::Object(inner) = value {
+                    self.walk(inner, key, pool);
+                }
+            }
+            Step::Copy => {
+                self.copy().0.extend_from_slice(v.bytes());
+                self.copied();
+            }
+            Step::Refused => self.refused(v),
+            Step::Skip => {}
+        }
+        self.leave();
     }
 
     /// Note a value landing at the walk's key: under every name above it, and at the key's own node. Whether that
@@ -971,6 +982,12 @@ impl Scanner for Variant {
             Value::Object(entries) => {
                 spread.row(row, pool);
                 spread.walk(entries, Cow::Borrowed, pool);
+                Some(true)
+            }
+            // Text where the declared object takes it is that object's `#text` (`typed::takes_text`).
+            Value::Str(_) if spread.takes_text() => {
+                spread.row(row, pool);
+                spread.walk_key(Cow::Borrowed(typed::TEXT), v.get(row), Cow::Borrowed, pool);
                 Some(true)
             }
             Value::Null => None,
