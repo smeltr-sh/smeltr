@@ -32,9 +32,7 @@ use super::metadata::{ListType, NestedField, Primitive, Schema, StructTag, Struc
 use crate::core::column::DataType;
 use crate::format::bytes_text::BytesForm;
 use crate::io::parquet::{WriteDefault, at, columns, other_keys_columns, variant_group, written_type};
-use crate::io::table::{
-    Kind, fills_map, left_null, mismatch, parse_date, parse_timestamp, takes as takes_leaf, uuid_bytes,
-};
+use crate::io::table::{Kind, fills_map, left_null, mismatch, parse_date, parse_timestamp, takes_leaf, uuid_bytes};
 use crate::plan::config::OtherKeys;
 
 /// The table's schema for a record, and whether it differs from the table's current one.

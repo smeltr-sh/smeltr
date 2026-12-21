@@ -183,7 +183,7 @@ pub(crate) fn left_null(path: &str, term: &str) -> String {
 
 /// Returns whether a table's column takes the record's leaf `t`: `own` says whether the column's own type is `t`'s
 /// type, and `narrow` is the narrower type the column is written as, or `None` (`parquet::narrows`).
-pub(crate) fn takes(t: &DataType, own: impl FnOnce(&DataType) -> bool, narrow: Option<Arrow>) -> bool {
+pub(crate) fn takes_leaf(t: &DataType, own: impl FnOnce(&DataType) -> bool, narrow: Option<Arrow>) -> bool {
     !matches!(t, DataType::Array(_) | DataType::Struct(..))
         && (own(t) || narrow.is_some_and(|to| crate::io::parquet::narrows(t, &to)))
 }
@@ -575,15 +575,15 @@ mod tests {
     fn a_column_takes_its_own_type_or_one_it_holds_narrower_and_never_a_nested_type() {
         let own = |_: &DataType| true;
         let other = |_: &DataType| false;
-        assert!(takes(&DataType::I64, own, None));
+        assert!(takes_leaf(&DataType::I64, own, None));
         assert!(
-            takes(&DataType::I64, other, Some(Arrow::Int32)),
+            takes_leaf(&DataType::I64, other, Some(Arrow::Int32)),
             "an int column takes a long narrower"
         );
-        assert!(!takes(&DataType::Str, other, Some(Arrow::Int32)));
-        assert!(!takes(&DataType::I64, other, None));
+        assert!(!takes_leaf(&DataType::Str, other, Some(Arrow::Int32)));
+        assert!(!takes_leaf(&DataType::I64, other, None));
         let array = DataType::Array(Box::new(DataType::I64));
-        assert!(!takes(&array, own, None), "a nested type is no leaf");
+        assert!(!takes_leaf(&array, own, None), "a nested type is no leaf");
     }
 
     #[test]

@@ -23,7 +23,7 @@ use super::default::{self, CURRENT_DEFAULT};
 use super::log::uuid;
 use crate::core::column::DataType;
 use crate::io::parquet::{at, columns, other_keys_columns, variant_group, written_type};
-use crate::io::table::{Kind, fills_map, left_null, mismatch, takes as takes_leaf};
+use crate::io::table::{Kind, fills_map, left_null, mismatch, takes_leaf};
 use crate::plan::config::OtherKeys;
 
 const PHYSICAL_NAME: &str = "delta.columnMapping.physicalName";
