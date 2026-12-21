@@ -162,8 +162,8 @@ unsafe impl Sync for Key {}
 
 impl Key {
     /// The key `der` holds, PKCS#8, SEC1 or PKCS#1, and the name of the algorithm it signs with. `None` for a key of a
-    /// type Roles Anywhere does not name, RSA outside 2048 to 8192 bits, or ECDSA on a curve but P-256, P-384 and
-    /// P-521, the three a live test found it accepting.
+    /// type Roles Anywhere does not name, for RSA outside 2048 to 8192 bits, and for ECDSA on any curve except P-256,
+    /// P-384 and P-521, the three a live test found Roles Anywhere accepting.
     fn read(der: &[u8]) -> Option<(Key, &'static str)> {
         let mut at = der.as_ptr();
         let len = std::ffi::c_long::try_from(der.len()).ok()?;
@@ -185,7 +185,7 @@ impl Key {
             )
         };
         let algorithm = match (kind, curve) {
-            // The sizes aws-lc-rs, and so rustls, takes an RSA key in.
+            // An RSA key must be 2048 to 8192 bits, the sizes aws-lc-rs supports.
             (openssl_sys::EVP_PKEY_RSA, _) if (2048..=8192).contains(&bits) => "AWS4-X509-RSA-SHA256",
             (openssl_sys::EVP_PKEY_PQDSA, _) => "AWS4-X509-MLDSA",
             (
@@ -197,9 +197,9 @@ impl Key {
         Some((key, algorithm))
     }
 
-    /// `message` signed, DER-encoded: hashed with SHA-256 first for RSA and for ECDSA on every curve, and as it is for
-    /// ML-DSA. A live probe found Roles Anywhere refusing a P-384 signature over SHA-384. `Err` when AWS-LC does not
-    /// sign.
+    /// `message` signed: hashed with SHA-256 first for RSA and for ECDSA on every curve, and unhashed for ML-DSA. An
+    /// ECDSA signature is DER-encoded. A live probe found Roles Anywhere refusing a P-384 signature over SHA-384. `Err`
+    /// when AWS-LC does not sign.
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, String> {
         // SAFETY: the key is live, and `EVP_PKEY_id`, `EVP_PKEY_size`, `EVP_DigestSignInit` and `EVP_DigestSign` do not
         // mutate it. `EVP_sha256` answers a static. `out` is as long as `EVP_PKEY_size` says a signature can be, and
