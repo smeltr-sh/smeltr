@@ -131,11 +131,14 @@ GRANT INSERT ON web.access_log TO smeltr_writer;`;
 
   <h2 id="columns">Columns</h2>
   <p>
-    Each field is written to the column of the same name. You can omit identity and generated
-    columns that PostgreSQL fills in. For other columns, a missing field uses the column default, or
-    NULL if there's no default. If a required column has no default and your pipeline omits the
-    field, Smeltr refuses every record. If the field exists but one record supplies NULL, only that
-    record is refused. Each column must be of a type that takes its field's
+    Each field is written to the column of the same name. You can omit identity columns and let
+    PostgreSQL assign their values. For generated columns, PostgreSQL calculates the value itself.
+    If your pipeline outputs a field with the same name as a generated column, Smeltr refuses every
+    record. Remove that field from the pipeline before sending another test record. For other
+    columns, a missing field uses the column default, or NULL if there's no default. If a required
+    column has no default and your pipeline omits the field, Smeltr refuses every record. If the
+    field exists but one record supplies NULL, only that record is refused. Each column must be of a
+    type that takes its field's
     <a href="/docs/code-reference#types">record type</a>:
   </p>
   <div class="table-scroll">

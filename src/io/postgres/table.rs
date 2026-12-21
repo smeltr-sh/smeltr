@@ -190,7 +190,7 @@ fn shape(quoted: &str, record: &DataType, other_keys: &OtherKeys, columns: &[Col
         };
         if column.generated {
             return Err(format!(
-                "the table's column {name} is generated, and the record has a field for it; remove the field from the pipeline"
+                "the table's column {name} is generated, so no row can write it; rename or remove the field {name} in the pipeline"
             ));
         }
         let to = takes(&t, &column.ty, field.data_type(), rest.contains(name))
