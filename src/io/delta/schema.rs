@@ -22,8 +22,8 @@ use serde_json::{Map, Value, json};
 use super::default::{self, CURRENT_DEFAULT};
 use super::log::uuid;
 use crate::core::column::DataType;
-use crate::io::parquet::{at, columns, narrows, other_keys_columns, variant_group, written_type};
-use crate::io::table::{Kind, fills_map};
+use crate::io::parquet::{at, columns, other_keys_columns, variant_group, written_type};
+use crate::io::table::{Kind, fills_map, left_null, mismatch, takes_leaf};
 use crate::plan::config::OtherKeys;
 
 const PHYSICAL_NAME: &str = "delta.columnMapping.physicalName";
@@ -836,9 +836,7 @@ impl Ids {
             let generated = top && !written && field.metadata.keys().any(|k| k.starts_with("delta.identity."));
             let defaulted = top && !written && default_of(field).is_some_and(|(_, v)| v.is_valid(0));
             if !field.nullable && !generated && !defaulted {
-                return Err(format!(
-                    "the table's column {path} is not nullable, and the record may leave it null"
-                ));
+                return Err(left_null(&path, "not nullable"));
             }
             match columns.iter().find(|(name, _)| *name == field.name) {
                 Some((_, t)) => {
@@ -947,13 +945,7 @@ impl Ids {
         match (table, record) {
             (Type::Primitive(p), DataType::Variant) if p == VARIANT => Ok(table.clone()),
             (Type::Primitive(p), t) if takes(p, t) => Ok(table.clone()),
-            _ => Err(format!(
-                "{path} is {} in the table, and the record writes {} there as {}; rename the field in the pipeline \
-                 or the column in the table",
-                table.name(),
-                record.spell(),
-                written(record),
-            )),
+            _ => Err(mismatch(path, table.name(), record, written(record))),
         }
     }
 }
@@ -961,8 +953,7 @@ impl Ids {
 /// Whether a column of the primitive the log names `p` takes the record's leaf `t`: `p` is its type, or holds it
 /// narrower (`narrows`).
 fn takes(p: &str, t: &DataType) -> bool {
-    !matches!(t, DataType::Array(_) | DataType::Struct(..))
-        && (p == primitive(t) || narrow(p).is_some_and(|to| narrows(t, &to)))
+    takes_leaf(t, |t| p == primitive(t), narrow(p))
 }
 
 /// Refuses two columns of one struct whose names differ only in case, as Delta's column names must not.
