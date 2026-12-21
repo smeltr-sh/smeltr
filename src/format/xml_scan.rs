@@ -418,6 +418,14 @@ mod tests {
         assert_eq!(doc.text(Some(ms[0]), "x"), None);
     }
 
+    /// A byte order mark before the document is not text outside its element.
+    #[test]
+    fn a_byte_order_mark_reads_as_nothing() {
+        let doc = Document::of("\u{feff}<a><b>1</b></a>");
+        assert_eq!(doc.text(None, "b"), Some("1"));
+        assert!(read("\u{feff}<a>1</a>", &mut Scratch::default()).is_some());
+    }
+
     /// An answer that breaks off still names what came before the break.
     #[test]
     fn a_broken_document_holds_what_came_before() {

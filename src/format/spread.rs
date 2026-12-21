@@ -801,7 +801,10 @@ impl<'d> Spread<'d> {
             out.push((slot, col));
         }
         if let (Some(mut discovered), Some(tally)) = (self.discovered, ctx.fields.as_deref_mut()) {
-            discovered.fold_text();
+            // Only XML writes one element as text or as an object holding `#text`.
+            if self.sniffs {
+                discovered.fold_text();
+            }
             for (name, s) in discovered.seen {
                 tally.saw(FieldSeen {
                     name,
