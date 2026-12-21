@@ -3765,10 +3765,6 @@ pub(crate) fn commit_a_symlink(repo_path: &Path, branch: &str, path: &str, targe
 }
 
 #[cfg(test)]
-#[path = "../../tests/harness/wait.rs"]
-mod wait;
-
-#[cfg(test)]
 mod tests {
     /// Every ref moves through `edit_refs`, so every move is said. A second way to move one would move it unsaid.
     #[test]
@@ -3909,7 +3905,7 @@ mod tests {
             let repo = repo.clone();
             std::thread::spawn(move || repack(&repo))
         };
-        super::wait::wait_until("the pass to write its pack", PASS_WAIT, || {
+        crate::wait::wait_until("the pass to write its pack", PASS_WAIT, || {
             packs_in(&pack_dir).unwrap().len() > packs
         });
         std::thread::sleep(PASS_HELD);
@@ -3975,7 +3971,7 @@ mod tests {
             let repo = repo.clone();
             std::thread::spawn(move || crate::logs::said(|| repack(&repo).unwrap()))
         };
-        super::wait::wait_until("the pass to write its pack", PASS_WAIT, || {
+        crate::wait::wait_until("the pass to write its pack", PASS_WAIT, || {
             packs_in(&pack_dir).unwrap().len() > packs
         });
         let main = main_head(&repo).unwrap();

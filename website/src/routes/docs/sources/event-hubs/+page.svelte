@@ -9,14 +9,14 @@
   import { SOURCES, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'fields-it-gives', title: 'Fields it gives' },
-    { id: 'start-and-stop', title: 'Where it starts and stops' },
-    { id: 'how-it-works', title: 'How it works' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'before-you-start', title: 'Grant listen access' },
+    { id: 'example', title: 'Configure the source' },
+    { id: 'verify', title: 'Verify delivery' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-gives', title: 'Source fields' },
+    { id: 'start-and-stop', title: 'Choose the read range' },
+    { id: 'how-it-works', title: 'Partitions and checkpoints' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -24,32 +24,20 @@
 
 <GuideLayout
   title="Azure Event Hubs source"
-  description="Read Azure Event Hubs through its Kafka endpoint: an example, every setting, the fields it gives, and what to have ready."
+  description="Smeltr consumes Azure Event Hubs events through the Kafka endpoint. Configure the source and verify delivery."
   {sections}
 >
   <h1>Azure Event Hubs</h1>
-  <p class="lede">Reads events from the Event Hubs namespace through its Kafka endpoint only.</p>
+  <p class="lede">
+    Smeltr consumes Azure Event Hubs events through the Kafka endpoint. For Azure resource logs,
+    first configure a diagnostic setting to send the log categories you need to the namespace.
+  </p>
   <p>
-    Workers reading in one <strong>consumer group</strong> share the work, and a source in a different
-    group reads the same events independently. It reads the Azure logs a diagnostic setting streams to
-    an event hub.
+    Workers in the same consumer group share the events. Use a different group for each independent
+    reader.
   </p>
 
-  <h2 id="example">Example</h2>
-  <p>
-    Reads the sign-in logs Entra ID streams to the hub <code>insights-logs-signinlogs</code>, with
-    the connection string from the worker-host variable <code>EVENT_HUBS_CONNECTION_STRING</code>.
-  </p>
-  <pre><code>{@html highlight(json(examples.eventHubsSource))}</code></pre>
-  <ProductScreenshot
-    source="event-hubs-source-form"
-    height={2100}
-    crop={{ x: 608, y: 272, width: 1664, height: 1556 }}
-    alt="The Azure Event Hubs form in the add source dialog: id entra-logs, namespace acme-logs, event hub insights-logs-signinlogs, consumer group smeltr."
-    caption="The same source in the add source dialog, before you pick a connection string."
-  />
-
-  <h2 id="before-you-start">Before you start</h2>
+  <h2 id="before-you-start">Grant listen access</h2>
   <ul>
     <li>
       Use a namespace with a
@@ -80,7 +68,8 @@
             >shared access policy</a
           >
           on the namespace with the Listen right, and put it in a
-          <a href="/docs/secrets">credential</a>. Use the namespace's, not one that ends in
+          <a href="/docs/secrets">credential</a>. Use a namespace connection string. Exclude strings
+          that contain
           <code>EntityPath=</code>.
         </li>
       </EntraSignIn>
@@ -96,34 +85,36 @@
     </li>
   </ul>
 
-  <h2 id="settings">Settings</h2>
-  <p>It also takes the settings <a href="/docs/sources#settings">every source</a> takes.</p>
-  <KindSettings group={SOURCES} type="eventHubs" />
-
-  <h2 id="fields-it-gives">Fields it gives</h2>
-  <p><code>__source.topic</code> holds the event hub's name.</p>
-  <FieldsTable names={kind(SOURCES, 'eventHubs').fields ?? []} />
-
-  <h2 id="start-and-stop">Where it starts and stops</h2>
-  <StartAndStop topic="event hub" topics="event hubs" record="event" />
-
-  <h2 id="how-it-works">How it works</h2>
+  <h2 id="example">Configure the source</h2>
   <p>
-    The source reads through the namespace's Kafka endpoint, as the
-    <a href="/docs/sources/kafka">Kafka source</a> does, over TLS, signed in with the connection string,
-    the service principal or the host's identity. Smeltr commits the consumer group's progress as the
-    records it read are delivered, so a restarted worker resumes where its group left off.
+    In <a href="/docs/sources#create">Build → Routes</a>, choose <strong>+ Add source</strong>.
+    Enter the namespace, hub names and consumer group. Use a separate group if another consumer
+    needs an independent copy of the stream.
   </p>
   <p>
-    Event Hubs keeps events only for the hub's retention period, so a group that falls further
-    behind than that loses the oldest.
+    This example reads Entra ID sign-in logs from <code>insights-logs-signinlogs</code>. Store the
+    namespace connection string in <code>EVENT_HUBS_CONNECTION_STRING</code> on each worker.
   </p>
+  <pre><code>{@html highlight(json(examples.eventHubsSource))}</code></pre>
+  <ProductScreenshot
+    source="event-hubs-source-form"
+    height={2100}
+    crop={{ x: 608, y: 272, width: 1664, height: 1556 }}
+    alt="The Azure Event Hubs form in the add source dialog: id entra-logs, namespace acme-logs, event hub insights-logs-signinlogs, consumer group smeltr."
+    caption="The same source in the add source dialog, before you pick a connection string."
+  />
 
-  <h2 id="verify">Verify</h2>
-  <p>
-    Send an event you can recognize, such as with the event hub's Data Explorer in the portal, then
-    find it at the destination.
-  </p>
+  <h2 id="verify">Verify delivery</h2>
+  <ol>
+    <li>
+      Send a test event with a unique value through Data Explorer, or generate a sign-in if you are
+      collecting Entra ID logs.
+    </li>
+    <li>
+      Confirm the event reaches the intended hub, then find the same value at the route’s
+      destination.
+    </li>
+  </ol>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
   <dl>
@@ -144,6 +135,29 @@
       show incoming messages.
     </dd>
   </dl>
+
+  <h2 id="settings">Settings</h2>
+  <p>See also the settings <a href="/docs/sources#settings">common to all sources</a>.</p>
+  <KindSettings group={SOURCES} type="eventHubs" />
+
+  <h2 id="fields-it-gives">Source fields</h2>
+  <p><code>__source.topic</code> holds the event hub's name.</p>
+  <FieldsTable names={kind(SOURCES, 'eventHubs').fields ?? []} />
+
+  <h2 id="start-and-stop">Choose the read range</h2>
+  <StartAndStop topic="event hub" topics="event hubs" record="event" />
+
+  <h2 id="how-it-works">Partitions and checkpoints</h2>
+  <p>
+    The source reads through the namespace's Kafka endpoint, as the
+    <a href="/docs/sources/kafka">Kafka source</a> does, over TLS, signed in with the connection string,
+    the service principal or the host's identity. Smeltr commits the consumer group's progress as the
+    records it read are delivered, so a restarted worker resumes where its group left off.
+  </p>
+  <p>
+    Event Hubs keeps events only for the hub's retention period, so a group that falls further
+    behind than that loses the oldest.
+  </p>
 
   <h2 id="see-also">See also</h2>
   <ul>

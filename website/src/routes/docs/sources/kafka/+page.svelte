@@ -8,14 +8,14 @@
   import { SOURCES, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'fields-it-gives', title: 'Fields it gives' },
-    { id: 'start-and-stop', title: 'Where it starts and stops' },
-    { id: 'how-it-works', title: 'How it works' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'before-you-start', title: 'Prepare the topic and consumer group' },
+    { id: 'example', title: 'Configure the source' },
+    { id: 'verify', title: 'Verify delivery' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-gives', title: 'Source fields' },
+    { id: 'start-and-stop', title: 'Choose the read range' },
+    { id: 'how-it-works', title: 'Offsets and commits' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -23,40 +23,27 @@
 
 <GuideLayout
   title="Kafka source"
-  description="Read Kafka topics as records arrive, or a range of them: an example, every setting, the fields it gives, and what to have ready."
+  description="Smeltr reads Kafka topics continuously or over a range you specify. Configure the source and verify delivery."
   {sections}
 >
   <h1>Kafka</h1>
   <p class="lede">
-    Reads records from Kafka topics, as they arrive or as a range of existing records.
+    Smeltr reads Kafka topics continuously or over a range you specify. Choose the consumer group
+    carefully because it determines which workers share records and offsets.
   </p>
   <p>
-    Workers reading in one <strong>consumer group</strong> share the work, and a source in a different
-    group reads the same records independently.
+    Workers in the same consumer group share the records. Different groups read the same stream
+    independently.
   </p>
 
-  <h2 id="example">Example</h2>
-  <p>
-    Reads UTF-8 records from a plaintext test broker. Replace <code>localhost:9092</code> with an address
-    reachable from the worker; localhost means the worker's own host.
-  </p>
-  <pre><code>{@html highlight(json(examples.kafkaSource))}</code></pre>
-  <ProductScreenshot
-    source="kafka-source-form"
-    height={2600}
-    crop={{ x: 608, y: 348, width: 1664, height: 1904 }}
-    alt="The Kafka form in the add source dialog: id events-in, broker localhost:9092, topic smeltr-events-in."
-    caption="The same source in the add source dialog."
-  />
-
-  <h2 id="before-you-start">Before you start</h2>
+  <h2 id="before-you-start">Prepare the topic and consumer group</h2>
   <ul>
     <li>Create the input topic.</li>
     <li>
-      Leave the group id blank unless this source needs offsets of its own. Blank reads as its
-      worker group's consumer group, <code>smeltr.&lt;worker group&gt;</code>, so every worker group
-      reads every record and rebalances only among its own workers. The leader refuses two sources
-      that read one topic in one consumer group on the same brokers.
+      Leave the group ID blank to use <code>smeltr.&lt;worker group&gt;</code>. Each worker group
+      then reads the full stream and balances work among its own workers. Specify a group ID if this
+      source needs independent offsets. Smeltr rejects two sources that share a topic, consumer
+      group and brokers.
     </li>
     <li>
       Allow workers to reach the initial broker addresses you enter and every broker address Kafka
@@ -70,27 +57,37 @@
     </li>
   </ul>
 
-  <h2 id="settings">Settings</h2>
-  <p>It also takes the settings <a href="/docs/sources#settings">every source</a> takes.</p>
-  <KindSettings group={SOURCES} type="kafka" />
-
-  <h2 id="fields-it-gives">Fields it gives</h2>
-  <FieldsTable names={kind(SOURCES, 'kafka').fields ?? []} />
-
-  <h2 id="start-and-stop">Where it starts and stops</h2>
-  <StartAndStop topic="topic" topics="topics" record="record" />
-
-  <h2 id="how-it-works">How it works</h2>
+  <h2 id="example">Configure the source</h2>
   <p>
-    Smeltr manages the consumer's commits. The extra properties refuse Kafka settings Smeltr sets
-    itself, such as auto-commit.
+    In <a href="/docs/sources#create">Build → Routes</a>, choose <strong>+ Add source</strong>.
+    Enter the bootstrap addresses and input topics. Check the starting position before deploying,
+    especially if the topic contains a backlog.
   </p>
-
-  <h2 id="verify">Verify</h2>
   <p>
-    Produce a record you can recognize to the input topic, then find it at the destination. The
-    <a href="/docs/first-pipeline#verify">tutorial's delivery check</a> shows the commands.
+    This example reads UTF-8 records from a plaintext test broker. Replace <code
+      >localhost:9092</code
+    >
+    with an address reachable from each worker. On a worker, <code>localhost</code> points to that worker
+    itself.
   </p>
+  <pre><code>{@html highlight(json(examples.kafkaSource))}</code></pre>
+  <ProductScreenshot
+    source="kafka-source-form"
+    height={2600}
+    crop={{ x: 608, y: 348, width: 1664, height: 1904 }}
+    alt="The Kafka form in the add source dialog: id events-in, broker localhost:9092, topic smeltr-events-in."
+    caption="The same source in the add source dialog."
+  />
+
+  <h2 id="verify">Verify delivery</h2>
+  <ol>
+    <li>Produce a record with a unique value to the input topic.</li>
+    <li>
+      Find that value at the destination. See the <a href="/docs/first-pipeline#verify"
+        >Kafka test commands</a
+      >.
+    </li>
+  </ol>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
   <dl>
@@ -122,6 +119,22 @@
       >.
     </dd>
   </dl>
+
+  <h2 id="settings">Settings</h2>
+  <p>See also the settings <a href="/docs/sources#settings">common to all sources</a>.</p>
+  <KindSettings group={SOURCES} type="kafka" />
+
+  <h2 id="fields-it-gives">Source fields</h2>
+  <FieldsTable names={kind(SOURCES, 'kafka').fields ?? []} />
+
+  <h2 id="start-and-stop">Choose the read range</h2>
+  <StartAndStop topic="topic" topics="topics" record="record" />
+
+  <h2 id="how-it-works">Offsets and commits</h2>
+  <p>
+    Smeltr commits consumer offsets. Leave auto-commit and other settings that Smeltr manages out of
+    the extra Kafka properties. Smeltr rejects conflicting settings.
+  </p>
 
   <h2 id="see-also">See also</h2>
   <ul>

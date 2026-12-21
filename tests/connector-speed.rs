@@ -40,6 +40,7 @@ mod reference;
 mod table;
 
 use std::io::{Read, Write};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -50,6 +51,7 @@ use serde_json::{Value, json};
 
 use clock::{Gauge, Paced, Ran, Speed, Sweep, ran_out_at};
 use engines::results;
+use harness::receiver::{free_loopback, free_port};
 use table::{Ended, Run, Subject};
 
 /// One source or destination, as a row of the table.
@@ -227,16 +229,6 @@ const CASES: &[Case] = &[
         services: &["prometheus"],
         leg: Leg::MetricsDestination(remote_write),
     },
-    Case {
-        name: "event hubs source",
-        services: &["event-hubs", "azurite"],
-        leg: Leg::Source(event_hubs::source),
-    },
-    Case {
-        name: "event hubs destination",
-        services: &["event-hubs", "azurite"],
-        leg: Leg::Destination(event_hubs::destination),
-    },
 ];
 
 /// The records a row moves before its clock starts: the worker's start, its first connection and its heap's growth
@@ -308,7 +300,41 @@ fn a_row_of_lines_runs_json_app_and_counts_what_it_drops() {
     assert!(other.kept == 1.0, "a pass-through dropped records");
 }
 
-/// The files put are the corpus's first records in order, each once, under the names returned.
+/// A process runs until it exits, and not after, reaped or not.
+#[test]
+fn running_ends_when_a_process_exits() {
+    assert!(running(std::process::id()));
+    let mut child = Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    harness::wait::wait_until("true to exit", Duration::from_secs(10), || !running(pid));
+    child.wait().unwrap();
+    assert!(!running(pid), "a reaped process runs");
+}
+
+/// A worker that exited fails its row with what its console says, rather than leaving its row to wait for records.
+#[test]
+#[should_panic(expected = "exited-worker: the worker exited: smeltr: refusing to start")]
+fn check_fails_once_the_worker_exits() {
+    let data_dir = repo().join("target/connector-speed/exited-worker");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let console = "smeltr: refusing to start -- the metrics endpoint could not listen";
+    std::fs::write(data_dir.join("console.log"), console).unwrap();
+    let mut process = Command::new("true");
+    std::os::unix::process::CommandExt::process_group(&mut process, 0);
+    let process = process.spawn().unwrap();
+    let pid = process.id();
+    let worker = Smeltr {
+        process,
+        data_dir,
+        rest: Vec::new(),
+        transform: Vec::new(),
+        metrics: 0,
+    };
+    harness::wait::wait_until("true to exit", Duration::from_secs(10), || !running(pid));
+    worker.check("exited-worker");
+}
+
+/// The files put, once decompressed, are the corpus's first records in order, each once, under the names returned.
 #[test]
 fn put_files_puts_the_corpus_once_in_order() {
     let rows = 3 * FILE_ROWS + 7;
@@ -318,14 +344,22 @@ fn put_files_puts_the_corpus_once_in_order() {
     put.sort();
     assert_eq!(
         names,
-        ["000000.ndjson", "000001.ndjson", "000002.ndjson", "000003.ndjson"]
+        [
+            "000000.ndjson.zst",
+            "000001.ndjson.zst",
+            "000002.ndjson.zst",
+            "000003.ndjson.zst"
+        ]
     );
     assert_eq!(
         put.iter().map(|p| p.0.clone()).collect::<Vec<_>>(),
         names,
         "a file was not put once"
     );
-    let lines: String = put.into_iter().map(|p| String::from_utf8(p.1).unwrap()).collect();
+    let lines: String = put
+        .into_iter()
+        .map(|p| String::from_utf8(zstd::decode_all(&p.1[..]).unwrap()).unwrap())
+        .collect();
     let corpus: String = (0..rows).map(|i| line(i) + "\n").collect();
     assert!(
         lines == corpus,
@@ -1413,7 +1447,7 @@ fn time_destination(
 ) -> Ran<Measured> {
     let (receiver, push) = feed;
     let files = decl.get("fileIntervalSecs").is_some();
-    let port = free_port();
+    let port = free_loopback().port();
     let worker = Smeltr::start(run, cores);
     // The sender counts the records it sent that were answered, so a pipeline that drops some does not change the
     // count.
@@ -1452,7 +1486,7 @@ fn time_receiver(
     cores: &Cores,
 ) -> Ran<Measured> {
     let sink = Sink::start();
-    let port = free_port();
+    let port = free_loopback().port();
     // A syslog record is the whole message, not a line in `_raw`.
     let pipeline = pipeline(matches!(sending, Sending::Requests(_)).then_some(0), rows);
     let worker = Smeltr::start(run, cores);
@@ -1565,25 +1599,6 @@ fn network_image() -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-/// A port nothing holds, and one this process has not handed out before: what it hands out is bound only later, by a
-/// container, so the OS may offer the same free port again in the meantime.
-fn free_port() -> u16 {
-    // A panic while the set is held leaves it whole, so a poisoned lock still guards good data.
-    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
-    let mut given = GIVEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    loop {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        if !given.contains(&port) {
-            given.push(port);
-            return port;
-        }
-    }
-}
-
 /// The worker-local credentials the declarations name, as the worker's environment holds them.
 pub const SECRETS: &[(&str, &str)] = &[
     ("SM_RECEIVER_TOKEN", RECEIVER_TOKEN),
@@ -1599,7 +1614,6 @@ pub const SECRETS: &[(&str, &str)] = &[
     ("SM_HEC_TOKEN", splunk::TOKEN),
     ("SM_HEC_AUTH", splunk::AUTHORIZATION),
     ("SM_ENTRA_SECRET", engines::entra::SECRET),
-    ("SM_EH_CONNECTION", live::EVENT_HUBS_CONNECTION_STRING),
 ];
 
 /// What the sender presents to the receiver.
@@ -1625,7 +1639,9 @@ impl Smeltr {
         std::fs::create_dir_all(&data_dir).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_smeltr"));
         let worker = cores.transform.clone();
-        let metrics = free_port();
+        // The worker's metrics endpoint listens on every address, and on IPv4's alone where the host has no IPv6, so
+        // the port is checked on IPv4's every address, which every host has.
+        let metrics = free_port(Ipv4Addr::UNSPECIFIED.into());
         // SAFETY: between fork and exec it makes two system calls, on memory made before the fork.
         unsafe {
             command.pre_exec(move || {
@@ -1642,7 +1658,7 @@ impl Smeltr {
             .env("SMELTR_WORKER_GROUP", "standalone")
             .env("SMELTR_LEADER_DATA_DIR", &data_dir)
             .env("SMELTR_GUI_BIND", "127.0.0.1")
-            .env("SMELTR_GUI_PORT", free_port().to_string())
+            .env("SMELTR_GUI_PORT", free_loopback().port().to_string())
             .env("SMELTR_WORKER_THREAD_LIMIT", cores.transform.len().to_string())
             .env(
                 "SMELTR_WORKER_MEMORY",
@@ -1673,6 +1689,7 @@ impl Smeltr {
         // deadline is 120 seconds.
         let deadline = Instant::now() + Duration::from_secs(120);
         while !ca.exists() {
+            smeltr.check(run);
             assert!(Instant::now() < deadline, "{run}: the leader never started");
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -1704,12 +1721,13 @@ impl Smeltr {
         )
     }
 
-    /// Panics with the worker's reason when it refuses the deployment.
+    /// Panics with the worker's reason when it refuses the deployment or has exited.
     fn check(&self, run: &str) {
         let console = std::fs::read_to_string(self.data_dir.join("console.log")).unwrap_or_default();
         if let Some(refused) = console.lines().find(|l| l.contains("does not load")) {
             panic!("{run}: the worker refused the deployment: {refused}");
         }
+        assert!(running(self.process.id()), "{run}: the worker exited: {console}");
     }
 
     /// The process running the deployment, once there is one.
@@ -1732,10 +1750,7 @@ impl Drop for Smeltr {
         if let Some(runtime) = runtime {
             // SAFETY: signals the group the runtime leads, which holds only it and what it started.
             unsafe { libc::kill(-(runtime as i32), libc::SIGKILL) };
-            // Gone, or dead and waiting on whoever reaps orphans here.
-            while std::fs::read_to_string(format!("/proc/{runtime}/stat"))
-                .is_ok_and(|stat| stat.rsplit(')').next().and_then(|r| r.split_whitespace().next()) != Some("Z"))
-            {
+            while running(runtime) {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
@@ -1936,6 +1951,12 @@ fn processes() -> Vec<u32> {
     (entries.flatten())
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
         .collect()
+}
+
+/// Whether process `pid` runs: neither gone nor dead and waiting to be reaped.
+fn running(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|stat| stat.rsplit(')').next().and_then(|r| r.split_whitespace().next()) != Some("Z"))
 }
 
 fn children_of(pid: u32) -> Vec<u32> {
@@ -2299,8 +2320,7 @@ impl Sender {
                     }
                 }
                 let _out = Out(live);
-                let agent =
-                    ureq::Agent::new_with_config(ureq::Agent::config_builder().http_status_as_error(false).build());
+                let agent = agent();
                 loop {
                     let at = next.fetch_add(per_request(), Ordering::Relaxed);
                     if at >= to || stop.load(Ordering::Relaxed) {
@@ -2550,9 +2570,8 @@ fn remove(services: &[&str], run: &str) {
                     ok("POST", &format!("{api}/admin/tsdb/clean_tombstones"), &[], "");
                 }
             }
-            // The Collector keeps nothing. The Event Hubs emulator cannot delete events: it keeps them for its
-            // retention, which Microsoft documents as at least an hour.
-            "otel-collector" | "event-hubs" => {}
+            // The Collector keeps nothing.
+            "otel-collector" => {}
             // A second node of a cluster: the first node's arm removes what the run made, so these have nothing of
             // their own to remove.
             "kafka-2" | "elasticsearch-2" => {}
@@ -2568,8 +2587,6 @@ fn named(run: &str) -> String {
 
 mod kafka {
     use super::*;
-    use rdkafka::ClientConfig;
-    use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
 
     /// Has the source read the last `rows` records of the one corpus topic, which grows to the most any row reads, so
     /// records are seeded once rather than for each row.
@@ -2591,75 +2608,12 @@ mod kafka {
         ))
     }
 
-    /// Writes `rows` records of the corpus to `topic`, using a producer that reaches the brokers as `config` says.
-    pub fn produce(config: &mut ClientConfig, topic: &str, rows: u64) {
-        let producer: BaseProducer = config.set("linger.ms", "20").create().expect("a Kafka producer");
-        for i in 0..rows {
-            let line = line(i);
-            let mut record = BaseRecord::<(), String>::to(topic).payload(&line);
-            loop {
-                match producer.send(record) {
-                    Ok(()) => break,
-                    Err((_, r)) => {
-                        producer.poll(Duration::from_millis(50));
-                        record = r;
-                    }
-                }
-            }
-            producer.poll(Duration::ZERO);
-        }
-        producer
-            .flush(Duration::from_secs(60))
-            .expect("the corpus reaches the broker");
-    }
-
     /// Returns a destination that writes to a topic of its own, made with as many partitions as the source's corpus
     /// topic, so that a row's threads are not all held to the throughput of one partition.
     pub fn destination(run: &str) -> Option<Value> {
         let brokers = live::kafka(&named(run))?;
         engines::Broker::attach(&brokers, containers(&["kafka", "kafka-2"])).create(run);
         Some(json!({"id": "out", "type": "kafka", "brokers": brokers, "defaultTopic": run}))
-    }
-}
-
-/// The Event Hubs source and destination, against the emulator's Kafka endpoint.
-mod event_hubs {
-    use super::*;
-    use rdkafka::ClientConfig;
-
-    /// The hub every run uses, and the consumer group that reads it (`tests/fixtures/event-hubs-emulator.json`). The
-    /// emulator creates only the hubs in that file.
-    const HUB: &str = "smeltr-speed";
-
-    /// Seeds the hub and reads it from the time seeding began, so a run reads only its own records.
-    pub fn source(run: &str, rows: u64) -> Option<(Value, u64)> {
-        let namespace = live::event_hubs(&named(run))?;
-        let since_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-        let began = u64::try_from(since_epoch.expect("after 1970").as_millis()).expect("milliseconds fit in 64 bits");
-        kafka::produce(
-            ClientConfig::new()
-                .set("bootstrap.servers", &namespace)
-                .set("security.protocol", "SASL_PLAINTEXT")
-                .set("sasl.mechanism", "PLAIN")
-                .set("sasl.username", "$ConnectionString")
-                .set("sasl.password", live::EVENT_HUBS_CONNECTION_STRING),
-            HUB,
-            rows,
-        );
-        Some((
-            json!({"id": "in", "type": "eventHubs", "namespace": namespace, "eventHubs": [HUB],
-                    "consumerGroup": HUB, "connectionString": "SM_EH_CONNECTION",
-                    "start": {"type": "timestamp", "millis": began}}),
-            0,
-        ))
-    }
-
-    pub fn destination(run: &str) -> Option<Value> {
-        let namespace = live::event_hubs(&named(run))?;
-        Some(
-            json!({"id": "out", "type": "eventHubs", "namespace": namespace, "defaultEventHub": HUB,
-                    "connectionString": "SM_EH_CONNECTION"}),
-        )
     }
 }
 
@@ -2699,16 +2653,18 @@ const FILE_ROWS: u64 = 5_000;
 
 /// Returns the name of file `f`: its position in the corpus.
 fn file_name(f: u64) -> String {
-    format!("{f:06}.ndjson")
+    format!("{f:06}.ndjson.zst")
 }
 
-/// Returns file `f` of the corpus's first `rows` records, as lines. A file is made when it is put, because the whole
-/// corpus of a row at eight threads is more than this machine's memory holds.
+/// Returns file `f` of the corpus's first `rows` records, as lines compressed with zstd at level 3. A file is made when
+/// it is put, because the whole corpus of a row at eight threads is more than this host's memory holds. Compressed,
+/// a row's corpus at 2 threads fits in the store's page cache on this host; read from the store's disk, a row would
+/// time the disk.
 fn file(rows: u64, f: u64) -> Vec<u8> {
     let lines: String = (f * FILE_ROWS..((f + 1) * FILE_ROWS).min(rows))
         .map(|i| line(i) + "\n")
         .collect();
-    lines.into_bytes()
+    zstd::bulk::compress(lines.as_bytes(), 3).expect("zstd compresses a file in memory")
 }
 
 /// Puts each file of the corpus's first `rows` records with `put`, by its name, and returns the names in order.
@@ -2728,9 +2684,16 @@ fn sum(name: &str, metrics: &str) -> u64 {
         .sum::<f64>() as u64
 }
 
+/// What the harness sends a request with. A request gives up after `PATIENCE`, so a service that stops answering fails
+/// its row rather than holding the run.
+fn agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder().http_status_as_error(false);
+    config.timeout_global(Some(PATIENCE)).build().into()
+}
+
 /// One request, and its status and body.
 fn call(method: &str, url: &str, headers: &[(&str, &str)], body: impl Into<Vec<u8>>) -> (u16, String) {
-    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let agent = agent();
     let mut request = ureq::http::Request::builder().method(method).uri(url);
     for (name, value) in headers {
         request = request.header(*name, *value);
@@ -2908,7 +2871,7 @@ mod gcs {
             ok(
                 "POST",
                 &format!("{at}/upload/storage/v1/b/{bucket}/o?uploadType=media&name={key}"),
-                &[("content-type", "application/x-ndjson")],
+                &[("content-type", "application/zstd")],
                 body,
             );
         })
@@ -2960,9 +2923,11 @@ mod gcs {
     pub fn destination(run: &str) -> Option<Value> {
         let at = live::gcs(&named(run))?;
         bucket(&at, run);
+        // Each file under one of `io::files`' 8 MiB parts, so it goes up in one request: the emulator refuses a
+        // multipart upload (https://github.com/fsouza/fake-gcs-server/issues/852).
         Some(
             json!({"id": "out", "type": "gcs", "bucket": run, "endpoint": at, "serviceAccountKey": KEY,
-                    "fileIntervalSecs": FILE_SECS}),
+                    "fileIntervalSecs": FILE_SECS, "maxObjectBytes": "4 MiB"}),
         )
     }
 }
@@ -3610,7 +3575,11 @@ fn every_row_names_services_live_up_runs_and_what_they_depend_on() {
 #[test]
 #[ignore = "needs Docker"]
 fn a_relay_is_removed_with_its_harness_s_containers() {
-    let relay = Relay::start(free_port(), Link::Bare, &Cores::of(engines::cores_by_cpu(), 1));
+    let relay = Relay::start(
+        free_loopback().port(),
+        Link::Bare,
+        &Cores::of(engines::cores_by_cpu(), 1),
+    );
     remove_containers(&|harness| harness == std::process::id().to_string());
     let out = Command::new("docker")
         .args(["ps", "-aq", "--filter", &format!("id={}", relay.container.id)])
@@ -3655,6 +3624,11 @@ fn an_undo_is_listed_until_its_guard_is_dropped() {
     assert_eq!(listed(), before + 1);
     drop(guard);
     assert_eq!(listed(), before);
+}
+
+#[test]
+fn a_request_to_a_service_gives_up_after_patience() {
+    assert_eq!(agent().config().timeouts().global, Some(PATIENCE));
 }
 
 #[test]

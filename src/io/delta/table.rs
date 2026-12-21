@@ -42,7 +42,7 @@ use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DeltaDestinationConfig, DestinationConfig, Records, TableChanges, UnityCatalogTable};
 use crate::io::table::{
     Kind, Literal, NOT_CREATED, ROW_GROUP_BYTES, column_at, column_stats, in_chunk, iso_date, not_evolved, read,
-    url_encode,
+    sweep_due, url_encode,
 };
 use crate::io::vended::vended;
 use crate::io::{IoError, OwnedRecord, objects, parquet};
@@ -293,6 +293,7 @@ struct PartitionColumn {
     name: String,
     physical: String,
     kind: Kind,
+    nullable: bool,
 }
 
 /// Adds closed files to the table as the log's next commit.
@@ -670,6 +671,13 @@ impl DeltaCommitter {
             return Ok(());
         }
         let written = checkpoint::write(&self.log, &self.snapshot, self.changes.maintain_table)?;
+        // The checkpoint holds every file the table keeps, so orphan-file removal reads it, once a day.
+        if self.changes.maintain_table
+            && sweep_due(&self.root.uri(""))
+            && let Err(why) = checkpoint::sweep(&self.log, &self.root, &written, &self.snapshot.metadata)
+        {
+            tracing::warn!(name: "orphan_files_left", target: "destinations", destination = self.log.subject(), error = %why, "the table's orphan files could not all be removed: the next checkpoint after a day has passed tries again");
+        }
         self.snapshot.checkpointed(written);
         Ok(())
     }
@@ -1027,6 +1035,11 @@ fn partition_columns(metadata: &Metadata, schema: &StructType) -> Result<Vec<Par
                 name: name.clone(),
                 physical,
                 kind,
+                nullable: schema
+                    .fields
+                    .iter()
+                    .find(|f| f.name == *name)
+                    .is_none_or(|f| f.nullable),
             })
         })
         .collect()
@@ -1113,6 +1126,13 @@ impl Partitioner for DeltaPartitioner {
                 .as_ref()
                 .map(|v| partition_text(v, &column.kind))
                 .unwrap_or_default();
+            // A partition's empty value reads as null, so a file of it holds the column null.
+            if text.is_empty() && !column.nullable {
+                return Err(format!(
+                    "{} is empty. Delta reads an empty partition value as null, which the table's column cannot hold.",
+                    column.name
+                ));
+            }
             let segment = if text.is_empty() {
                 NULL_PARTITION.to_string()
             } else {
@@ -3045,6 +3065,53 @@ mod tests {
     }
 
     #[test]
+    fn a_maintained_checkpoint_removes_orphan_files_once_a_day_and_an_unmaintained_one_none() {
+        let record = st(&[("a", DataType::Str)]);
+        let orphans = |maintain_table: bool| {
+            let table = Table::new();
+            let mut meta = table.open(&record, &[]).unwrap().snapshot.metadata.clone();
+            meta.configuration.insert("delta.checkpointInterval".into(), "2".into());
+            // No retention, so a file put before the checkpoint is old enough to go.
+            (meta.configuration).insert("delta.deletedFileRetentionDuration".into(), "interval 0 seconds".into());
+            table.put(1, &[json!({"metaData": meta})]);
+            let changes = TableChanges {
+                maintain_table,
+                ..TableChanges::ALL
+            };
+            let mut committer = table
+                .open_changing(&record, &[], &OtherKeys::default(), changes)
+                .unwrap();
+            let put = |key: &str| {
+                let path = Path::from(key);
+                table
+                    .runtime
+                    .block_on(table.store.inner.put(&path, vec![0].into()))
+                    .unwrap();
+            };
+            let left = |key: &str| table.runtime.block_on(table.store.inner.head(&Path::from(key))).is_ok();
+            put("tbl/first.parquet");
+            committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+            put("tbl/second.parquet");
+            committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+            committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+            let checkpoints = [
+                "00000000000000000002.checkpoint.parquet",
+                "00000000000000000004.checkpoint.parquet",
+            ];
+            assert!(checkpoints.iter().all(|c| table.names().contains(&c.to_string())));
+            (left("tbl/first.parquet"), left("tbl/second.parquet"))
+        };
+
+        // The unmaintained table goes first: the maintained one's sweep marks the location swept for the day.
+        assert_eq!(orphans(false), (true, true));
+        assert_eq!(
+            orphans(true),
+            (false, true),
+            "the second checkpoint comes within the day"
+        );
+    }
+
+    #[test]
     fn a_checkpoint_that_fails_fails_no_commit() {
         let table = Table::new();
         let record = st(&[("a", DataType::Str)]);
@@ -3243,6 +3310,49 @@ mod tests {
         assert_eq!(timestamp(SPEC_TIME + 123_456, 3), "2017-11-16T22:31:08.123Z");
         assert_eq!(timestamp(-1, 6), "1969-12-31T23:59:59.999999Z");
         assert_eq!(wall_clock(SPEC_TIME + 123_456, 6, ' '), "2017-11-16 22:31:08.123456");
+    }
+
+    /// A partition's empty value reads as null, so a row whose value is empty in a partition column that is not
+    /// nullable is refused.
+    #[test]
+    fn an_empty_value_of_a_partition_column_that_is_not_nullable_is_refused() {
+        let record = st(&[("host", DataType::Str)]);
+        let mut schema = new_schema(&record);
+        let columns = |schema: &StructType| partition_columns(&metadata(schema, &[], &["host"]), schema).unwrap();
+        let partitioner = |columns: Vec<PartitionColumn>| DeltaPartitioner {
+            defaults: vec![None],
+            in_chunk: vec![vec!["host".to_string()]],
+            columns,
+            unpartitioned_key_bytes: 0,
+        };
+        let mut pool = BufferPool::new();
+        let host = str_col(&mut pool, &[Some("a"), Some("")]);
+        let file_schema = crate::io::parquet::Schema::new(&record).unwrap();
+        let chunk = {
+            let view = RecordView::from_named([("host", &host)]);
+            Arc::new(Chunk::cut(&file_schema, &[(&view, &[0, 1])], 0, &mut pool))
+        };
+        host.reclaim(&mut pool);
+        let row = |row| OwnedRecord {
+            columns: Some(Columns {
+                chunk: chunk.clone(),
+                row,
+            }),
+            ..Default::default()
+        };
+        let nullable = partitioner(columns(&schema));
+        assert_eq!(
+            nullable.partition(&row(1)).unwrap().path,
+            [format!("host={NULL_PARTITION}")]
+        );
+
+        schema.fields[0].nullable = false;
+        let required = partitioner(columns(&schema));
+        assert_eq!(required.partition(&row(0)).unwrap().path, ["host=a"]);
+        assert_eq!(
+            required.partition(&row(1)).unwrap_err(),
+            "host is empty. Delta reads an empty partition value as null, which the table's column cannot hold."
+        );
     }
 
     #[test]

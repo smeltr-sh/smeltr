@@ -6397,7 +6397,7 @@ fn a_postgres_source_loads_with_the_defaults() {
     assert_eq!(connection.port, 5432);
     assert!(matches!(
         connection.encrypted,
-        smeltr::io::sql_source::Encrypted::Require
+        smeltr::io::sql_connection::Encrypted::Require
     ));
     assert_eq!(
         sql.source.mode,

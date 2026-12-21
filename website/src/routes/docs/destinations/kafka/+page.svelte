@@ -6,12 +6,12 @@
   import { DESTINATIONS, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'fields-it-reads', title: 'Fields it reads' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'before-you-start', title: 'Prepare the output topic' },
+    { id: 'example', title: 'Configure the destination' },
+    { id: 'verify', title: 'Verify the first write' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-reads', title: 'Per-record overrides' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -19,24 +19,20 @@
 
 <GuideLayout
   title="Kafka destination"
-  description="Write records to Kafka topics: an example, every setting, the fields it reads, and what to have ready."
+  description="Smeltr publishes each record to a Kafka topic. Configure the destination and verify the first write."
   {sections}
 >
   <h1>Kafka</h1>
-  <p class="lede">Writes each record to a Kafka topic.</p>
+  <p class="lede">
+    Smeltr publishes each record to a Kafka topic. Use a separate output topic if your route also
+    reads from Kafka to avoid feeding records back into the same route.
+  </p>
   <p>
-    Smeltr manages the producer, including its protection against duplicates caused by producer
+    Smeltr manages the Kafka producer and protects against duplicate writes caused by producer
     retries.
   </p>
 
-  <h2 id="example">Example</h2>
-  <p>
-    Writes to a plaintext test broker. Replace its address with one reachable from the worker, and
-    keep input and output topics separate unless you mean to build a feedback path.
-  </p>
-  <pre><code>{@html highlight(json(examples.kafkaDestination))}</code></pre>
-
-  <h2 id="before-you-start">Before you start</h2>
+  <h2 id="before-you-start">Prepare the output topic</h2>
   <ul>
     <li>Create the output topic.</li>
     <li>Allow workers to reach every broker address Kafka advertises.</li>
@@ -48,21 +44,26 @@
     </li>
   </ul>
 
-  <h2 id="settings">Settings</h2>
+  <h2 id="example">Configure the destination</h2>
   <p>
-    It also takes the settings <a href="/docs/destinations#settings">every destination</a> takes.
+    In <a href="/docs/destinations#create">Build → Destinations</a>, choose
+    <strong>+ Add destination</strong>. Enter the bootstrap addresses in <code>brokers</code> and
+    set <code>defaultTopic</code> to the output topic. Match the broker’s authentication and TLS settings.
   </p>
-  <KindSettings group={DESTINATIONS} type="kafka" />
-
-  <h2 id="fields-it-reads">Fields it reads</h2>
-  <FieldsTable names={kind(DESTINATIONS, 'kafka').reads ?? []} />
-
-  <h2 id="verify">Verify</h2>
   <p>
-    Send a record you can recognize through the source, consume the output topic, and check the
-    record's fields, not just that the topic has messages. The
-    <a href="/docs/first-pipeline#verify">tutorial's delivery check</a> shows the commands.
+    This example uses a plaintext test broker. Replace the address with one the workers can reach.
   </p>
+  <pre><code>{@html highlight(json(examples.kafkaDestination))}</code></pre>
+
+  <h2 id="verify">Verify the first write</h2>
+  <ol>
+    <li>Send a record with a unique value through the route.</li>
+    <li>
+      Consume the output topic and check the record’s value and fields. See the <a
+        href="/docs/first-pipeline#verify">Kafka test commands</a
+      >.
+    </li>
+  </ol>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
   <dl>
@@ -84,6 +85,15 @@
       >.
     </dd>
   </dl>
+
+  <h2 id="settings">Settings</h2>
+  <p>
+    See also the settings <a href="/docs/destinations#settings">common to all destinations</a>.
+  </p>
+  <KindSettings group={DESTINATIONS} type="kafka" />
+
+  <h2 id="fields-it-reads">Per-record overrides</h2>
+  <FieldsTable names={kind(DESTINATIONS, 'kafka').reads ?? []} />
 
   <h2 id="see-also">See also</h2>
   <ul>

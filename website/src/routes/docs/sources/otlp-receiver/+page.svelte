@@ -7,19 +7,19 @@
   import { SOURCES, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'paths', title: 'Paths it serves' },
-    { id: 'records', title: 'Records it gives' },
-    { id: 'fields-it-gives', title: 'Fields it gives' },
-    { id: 'senders', title: 'Tokens and certificates' },
-    { id: 'answers', title: 'What it answers' },
-    { id: 'health', title: 'Health check' },
-    { id: 'clients', title: 'Senders it takes' },
-    { id: 'port', title: 'Open its port' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'before-you-start', title: 'Prepare the OTLP exporter' },
+    { id: 'example', title: 'Configure the source' },
+    { id: 'verify', title: 'Verify delivery' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-gives', title: 'Source fields' },
+    { id: 'paths', title: 'Supported endpoints' },
+    { id: 'records', title: 'Incoming records' },
+    { id: 'senders', title: 'Authenticate senders' },
+    { id: 'answers', title: 'Responses and errors' },
+    { id: 'health', title: 'Health check' },
+    { id: 'clients', title: 'Supported clients' },
+    { id: 'port', title: 'Open the listener port' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -55,31 +55,50 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
 
 <GuideLayout
   title="OTLP receiver source"
-  description="Take the logs, metrics and traces OpenTelemetry exporters send over OTLP, over HTTP or gRPC, to a port every worker listens on: an example, every setting, the records and fields it gives, what it answers, and which senders work."
+  description="Smeltr accepts OTLP over gRPC or HTTP (protobuf or JSON). Configure the source and verify delivery."
   {sections}
 >
   <h1>OTLP receiver</h1>
   <p class="lede">
-    Takes one signal OpenTelemetry exporters send over OTLP to its port, logs, metrics or traces:
-    over HTTP, as protobuf or JSON, and over gRPC. By default it answers each export as soon as it
-    is received. With <code>answerAfterDelivery</code> on, it answers only once every destination has
-    the export's records.
+    Smeltr accepts OTLP over gRPC or HTTP (protobuf or JSON). Each source handles one signal. You
+    can share a port across sources for logs, traces and metrics. By default, Smeltr responds as
+    soon as it receives the request. Enable <code>answerAfterDelivery</code> to wait for every destination
+    to receive the records before responding.
   </p>
   <p>
-    Receivers of different signals may share one port. Each signal is records of its own fields,
-    which its own pipelines read.
-  </p>
-  <p>
-    OpenTelemetry SDKs, Collectors and other OTLP clients send to it. Every worker in the group
-    listens on its port, and the sender, or a balancer in front of the workers, picks a worker for
-    each export. Add workers to take more.
+    Use an OpenTelemetry SDK, Collector or other OTLP client. Each signal has its own record fields
+    and pipelines. Every worker in the group listens on the configured port. Distribute traffic
+    across workers using the sender or a load balancer.
   </p>
 
-  <h2 id="example">Example</h2>
+  <h2 id="before-you-start">Prepare the OTLP exporter</h2>
+  <ul>
+    <li>
+      Reserve an unused port in the worker group. The one port takes both HTTP and gRPC. Point each
+      sender at the port you pick.
+    </li>
+    <li>
+      Require a token, a client certificate or both. See
+      <a href="#senders">Authenticate senders</a>.
+    </li>
+    <li>Put each token in a <a href="/docs/secrets">credential</a>.</li>
+    <li>
+      Open the port on every worker, and give senders one address that reaches them all. See
+      <a href="#port">Open the listener port</a>.
+    </li>
+  </ul>
+
+  <h2 id="example">Configure the source</h2>
   <p>
-    Takes OTLP logs on port 4318, over TLS with the
-    <a href="/docs/certificates#connectors">certificate</a> <code>receiver-tls</code>. Senders
-    present the token held in the worker-host variable <code>OTEL_TOKEN</code>.
+    In <a href="/docs/sources#create">Build → Routes</a>, choose <strong>+ Add source</strong>.
+    Select the signal and listener port. Point the matching exporter at the worker or load balancer
+    and configure the same authentication on both sides.
+  </p>
+  <p>
+    This example accepts logs on port 4318 using <a href="/docs/certificates#connectors"
+      ><code>receiver-tls</code></a
+    >. Set
+    <code>OTEL_TOKEN</code> on each worker and configure the exporter with the same token.
   </p>
   <pre><code>{@html highlight(json(examples.otlpReceiverSource))}</code></pre>
   <ProductScreenshot
@@ -89,33 +108,65 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
     alt="The OTLP receiver form in the add source dialog: id otel-logs, port 4318, signal logs, no tokens yet."
     caption="The same source in the add source dialog, before you add its token and certificate."
   />
-  <p>Takes traces on the same port, from the same senders:</p>
+  <p>To receive traces from the same senders, add a second source on the same port.</p>
   <pre><code>{@html highlight(json(examples.otlpTracesSource))}</code></pre>
   <p>A sender posts an export of logs like this:</p>
   <pre><code>{curl}</code></pre>
 
-  <h2 id="before-you-start">Before you start</h2>
-  <ul>
+  <h2 id="verify">Verify delivery</h2>
+  <ol>
     <li>
-      Pick a port no other receiver in the worker group uses. The one port takes both HTTP and gRPC.
-      Point each sender at the port you pick.
+      Send a recognizable export for the selected signal. For the <a href="#example"
+        >HTTP JSON example</a
+      >, check for HTTP 200 and an empty JSON object.
     </li>
-    <li>
-      Decide how senders prove who they are: a token, a client certificate, or both. See
-      <a href="#senders">Tokens and certificates</a>.
-    </li>
-    <li>Put each token in a <a href="/docs/secrets">credential</a>.</li>
-    <li>
-      Open the port on every worker, and give senders one address that reaches them all. See
-      <a href="#port">Open its port</a>.
-    </li>
-  </ul>
+    <li>Look for the exported record at the destination attached to that signal’s route.</li>
+  </ol>
+
+  <h2 id="troubleshooting">Troubleshooting</h2>
+  <dl>
+    <dt><strong>The sender cannot connect</strong></dt>
+    <dd>
+      Check that the port is open on every worker, that the sender's address reaches them, and that
+      its endpoint names the receiver's port. A receiver with <code>trustedAuthorities</code> refuses
+      a connection without a certificate that chains to one of them.
+    </dd>
+    <dt><strong>Every export gets 401</strong></dt>
+    <dd>
+      Check that the sender presents <code>Authorization: Bearer &lt;token&gt;</code>, with a token
+      one of the receiver's credentials holds.
+    </dd>
+    <dt><strong>Every export gets 404</strong></dt>
+    <dd>
+      No receiver on the port takes the signal it sends: add one for it, or stop sending it. Or the
+      sender posts to a path other than its signal's, such as <code>/v1/logs</code>.
+    </dd>
+    <dt><strong>Every export gets 503</strong></dt>
+    <dd>
+      Check the source's status. A blocked receiver takes nothing until its destinations take
+      records again. A full one takes more with more workers.
+    </dd>
+    <dt><strong>The same records arrive twice</strong></dt>
+    <dd>
+      An exporter that hears no answer may send the export again. With <code
+        >answerAfterDelivery</code
+      > on, give the exporter a timeout longer than its destinations take to deliver.
+    </dd>
+  </dl>
 
   <h2 id="settings">Settings</h2>
-  <p>It also takes the settings <a href="/docs/sources#settings">every source</a> takes.</p>
+  <p>See also the settings <a href="/docs/sources#settings">common to all sources</a>.</p>
   <KindSettings group={SOURCES} type="otlpReceiver" />
 
-  <h2 id="paths">Paths it serves</h2>
+  <h2 id="fields-it-gives">Source fields</h2>
+  <p>
+    The resource and instrumentation scope a record came under are <code>__source</code> fields,
+    which every record of that scope shares. <code>__source.remote</code> holds the IP address the export
+    came from: the balancer's, when one is in front of the workers.
+  </p>
+  <FieldsTable names={kind(SOURCES, 'otlpReceiver').fields ?? []} />
+
+  <h2 id="paths">Supported endpoints</h2>
   <dl>
     <dt>
       <strong>POST</strong> <code>/v1/logs</code>, <code>/v1/metrics</code>, <code>/v1/traces</code>
@@ -142,7 +193,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
     <code>UNIMPLEMENTED</code> over gRPC.
   </p>
 
-  <h2 id="records">Records it gives</h2>
+  <h2 id="records">Incoming records</h2>
   <p>
     Each log record, metric data point or span of an export becomes one record, its fields typed as
     OTLP types them. A field it leaves unset is null. Times are datetimes, to the microsecond; IDs
@@ -225,15 +276,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
     <dd>As the span gives them.</dd>
   </dl>
 
-  <h2 id="fields-it-gives">Fields it gives</h2>
-  <p>
-    The resource and instrumentation scope a record came under are <code>__source</code> fields,
-    which every record of that scope shares. <code>__source.remote</code> holds the IP address the export
-    came from: the balancer's, when one is in front of the workers.
-  </p>
-  <FieldsTable names={kind(SOURCES, 'otlpReceiver').fields ?? []} />
-
-  <h2 id="senders">Tokens and certificates</h2>
+  <h2 id="senders">Authenticate senders</h2>
   <p>
     Anyone a receiver admits can put records into the worker group's pipelines, so a receiver needs
     <code>tokens</code>, an <code>certificate</code> and <code>trustedAuthorities</code>, or both.
@@ -256,7 +299,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
   </ul>
   <p>With both, a sender presents a certificate and a token.</p>
 
-  <h2 id="answers">What it answers</h2>
+  <h2 id="answers">Responses and errors</h2>
   <p>
     The receiver answers success as soon as an export is received, so the exporter never waits on a
     destination. If the worker crashes before its records are delivered, they are lost. With
@@ -328,7 +371,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
     with authorities it needs a client certificate like any other request.
   </p>
 
-  <h2 id="clients">Senders it takes</h2>
+  <h2 id="clients">Supported clients</h2>
   <p>
     Any sender of OTLP works: over HTTP, as protobuf or JSON, or over gRPC, plain or gzipped. Over
     gRPC, a sender presents its token as the <code>authorization</code> metadata,
@@ -350,7 +393,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
   <p>An SDK reads the same from its environment:</p>
   <pre><code>{sdk}</code></pre>
 
-  <h2 id="port">Open its port</h2>
+  <h2 id="port">Open the listener port</h2>
   <p>
     Every worker in the group listens on the receiver's <code>port</code>. Open that port to senders
     on each worker, and give senders one address that reaches them all, such as a balancer's. On a
@@ -367,43 +410,6 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
       <a href="/docs/enroll-worker/host">Enroll a worker on a host</a>.
     </li>
   </ul>
-
-  <h2 id="verify">Verify</h2>
-  <p>
-    POST an export you can recognize, as in the <a href="#example">example</a>. The receiver answers
-    200 with <code>{'{}'}</code> once it is received. Then find it at the destination.
-  </p>
-
-  <h2 id="troubleshooting">Troubleshooting</h2>
-  <dl>
-    <dt><strong>The sender cannot connect</strong></dt>
-    <dd>
-      Check that the port is open on every worker, that the sender's address reaches them, and that
-      its endpoint names the receiver's port. A receiver with <code>trustedAuthorities</code> refuses
-      a connection without a certificate that chains to one of them.
-    </dd>
-    <dt><strong>Every export gets 401</strong></dt>
-    <dd>
-      Check that the sender presents <code>Authorization: Bearer &lt;token&gt;</code>, with a token
-      one of the receiver's credentials holds.
-    </dd>
-    <dt><strong>Every export gets 404</strong></dt>
-    <dd>
-      No receiver on the port takes the signal it sends: add one for it, or stop sending it. Or the
-      sender posts to a path other than its signal's, such as <code>/v1/logs</code>.
-    </dd>
-    <dt><strong>Every export gets 503</strong></dt>
-    <dd>
-      Check the source's status. A blocked receiver takes nothing until its destinations take
-      records again. A full one takes more with more workers.
-    </dd>
-    <dt><strong>The same records arrive twice</strong></dt>
-    <dd>
-      An exporter that hears no answer may send the export again. With <code
-        >answerAfterDelivery</code
-      > on, give the exporter a timeout longer than its destinations take to deliver.
-    </dd>
-  </dl>
 
   <h2 id="see-also">See also</h2>
   <ul>

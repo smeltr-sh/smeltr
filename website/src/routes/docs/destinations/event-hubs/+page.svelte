@@ -7,13 +7,13 @@
   import { DESTINATIONS, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'fields-it-reads', title: 'Fields it reads' },
-    { id: 'how-it-works', title: 'How it works' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'before-you-start', title: 'Grant send access' },
+    { id: 'example', title: 'Configure the destination' },
+    { id: 'verify', title: 'Verify the first write' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-reads', title: 'Per-record overrides' },
+    { id: 'how-it-works', title: 'Publishing and delivery' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -21,22 +21,16 @@
 
 <GuideLayout
   title="Azure Event Hubs destination"
-  description="Write records to Azure Event Hubs through its Kafka endpoint: an example, every setting, the fields it reads, and what to have ready."
+  description="Smeltr publishes records to Azure Event Hubs through the namespace’s Kafka endpoint. Configure the destination and verify the first write."
   {sections}
 >
   <h1>Azure Event Hubs</h1>
   <p class="lede">
-    Writes each record to the Event Hubs namespace through its Kafka endpoint only.
+    Smeltr publishes records to Azure Event Hubs through the namespace’s Kafka endpoint. Workers
+    need network access to port 9093 and permission to send events.
   </p>
 
-  <h2 id="example">Example</h2>
-  <p>
-    Writes to the event hub <code>alerts</code> in the namespace <code>acme-logs</code>, with the
-    connection string from the worker-host variable <code>EVENT_HUBS_CONNECTION_STRING</code>.
-  </p>
-  <pre><code>{@html highlight(json(examples.eventHubsDestination))}</code></pre>
-
-  <h2 id="before-you-start">Before you start</h2>
+  <h2 id="before-you-start">Grant send access</h2>
   <ul>
     <li>
       Use a namespace with a
@@ -47,7 +41,7 @@
         >recommends the Standard tier</a
       > for Kafka.
     </li>
-    <li>Create each event hub it writes to.</li>
+    <li>Create every event hub that the route can select.</li>
     <li>
       <EntraSignIn who="destination">
         <li>
@@ -56,7 +50,8 @@
             >shared access policy</a
           >
           on the namespace with the Send right, and put it in a
-          <a href="/docs/secrets">credential</a>. Use the namespace's, not one that ends in
+          <a href="/docs/secrets">credential</a>. Use a namespace connection string. Exclude strings
+          that contain
           <code>EntityPath=</code>.
         </li>
       </EntraSignIn>
@@ -79,27 +74,31 @@
     </li>
   </ul>
 
-  <h2 id="settings">Settings</h2>
+  <h2 id="example">Configure the destination</h2>
   <p>
-    It also takes the settings <a href="/docs/destinations#settings">every destination</a> takes.
+    In <a href="/docs/destinations#create">Build → Destinations</a>, choose
+    <strong>+ Add destination</strong>. Enter the namespace name and set
+    <code>defaultEventHub</code>
+    to the hub that should receive records by default. Check any route that sets
+    <code>__destination.topic</code> because it overrides that choice.
   </p>
-  <KindSettings group={DESTINATIONS} type="eventHubs" />
-
-  <h2 id="fields-it-reads">Fields it reads</h2>
-  <p><code>__destination.topic</code> names the event hub a record goes to.</p>
-  <FieldsTable names={kind(DESTINATIONS, 'eventHubs').reads ?? []} />
-
-  <h2 id="how-it-works">How it works</h2>
   <p>
-    The destination writes through the namespace's Kafka endpoint, as the
-    <a href="/docs/destinations/kafka">Kafka destination</a> does, over TLS, signed in with the
-    connection string, the service principal or the host's identity. A batch is acknowledged once
-    Event Hubs has every record in it. A record Event Hubs will not take is
-    <a href="/docs/delivery#refused">refused</a>.
+    To send to <code>alerts</code> in <code>acme-logs</code>, put the namespace connection string in
+    <code>EVENT_HUBS_CONNECTION_STRING</code> on each worker.
   </p>
+  <pre><code>{@html highlight(json(examples.eventHubsDestination))}</code></pre>
 
-  <h2 id="verify">Verify</h2>
-  <p>Send a record you can recognize through the source, then find it in the event hub.</p>
+  <h2 id="verify">Verify the first write</h2>
+  <ol>
+    <li>
+      Start a reader on the target hub, then send a uniquely identifiable record through the route.
+    </li>
+    <li>
+      Find the event in the reader and inspect its body. If it went to another hub, check <code
+        >__destination.topic</code
+      > on the outgoing record.
+    </li>
+  </ol>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
   <dl>
@@ -119,6 +118,25 @@
       The namespace does not take gzip. Set <code>compression</code> to <code>none</code>.
     </dd>
   </dl>
+
+  <h2 id="settings">Settings</h2>
+  <p>
+    See also the settings <a href="/docs/destinations#settings">common to all destinations</a>.
+  </p>
+  <KindSettings group={DESTINATIONS} type="eventHubs" />
+
+  <h2 id="fields-it-reads">Per-record overrides</h2>
+  <p><code>__destination.topic</code> names the event hub a record goes to.</p>
+  <FieldsTable names={kind(DESTINATIONS, 'eventHubs').reads ?? []} />
+
+  <h2 id="how-it-works">Publishing and delivery</h2>
+  <p>
+    The destination writes through the namespace's Kafka endpoint, as the
+    <a href="/docs/destinations/kafka">Kafka destination</a> does, over TLS, signed in with the
+    connection string, the service principal or the host's identity. A batch is acknowledged once
+    Event Hubs has every record in it. A record Event Hubs will not take is
+    <a href="/docs/delivery#refused">refused</a>.
+  </p>
 
   <h2 id="see-also">See also</h2>
   <ul>

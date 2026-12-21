@@ -6,18 +6,18 @@
   import { SOURCES, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
-    { id: 'framing', title: 'Where a message ends' },
+    { id: 'before-you-start', title: 'Check the sender’s protocol' },
+    { id: 'framing', title: 'Choose message framing' },
     { id: 'transport', title: 'TCP or UDP' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'senders', title: 'Who it admits' },
-    { id: 'messages', title: 'Messages it takes' },
-    { id: 'fields-it-gives', title: 'Fields it gives' },
-    { id: 'delivery', title: 'Delivery' },
-    { id: 'port', title: 'Open its port' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'example', title: 'Configure the source' },
+    { id: 'verify', title: 'Verify delivery' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-gives', title: 'Source fields' },
+    { id: 'senders', title: 'Restrict sender access' },
+    { id: 'messages', title: 'Message formats' },
+    { id: 'delivery', title: 'Delivery' },
+    { id: 'port', title: 'Open the listener port' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -35,51 +35,42 @@ EOF`;
 
 <GuideLayout
   title="Socket receiver source"
-  description="Take what senders send in a protocol of their own over TCP, TLS or UDP: lines, length-prefixed binary messages or messages of a fixed size. An example, every setting, framings, who it admits, and delivery."
+  description="Smeltr receives custom messages over TCP, TCP with TLS or UDP. Configure the source and verify delivery."
   {sections}
 >
   <h1>Socket receiver</h1>
   <p class="lede">
-    Takes what senders send to its port in a protocol of their own, over TCP, plain or under TLS, or
-    over UDP: lines, length-prefixed binary messages, or messages of a fixed size. Each message is a
-    record, its bytes as the sender sent them.
+    Smeltr receives custom messages over TCP, TCP with TLS or UDP. Each message becomes one record.
+    Match the sender’s framing so the receiver can identify message boundaries.
   </p>
   <p>
-    Every worker in the group listens on its port, and a sender, or a balancer in front of the
-    workers, picks one. Add workers to take more. For syslog, set its <code>framing</code> to
-    <code>syslog</code>, as the <a href="/docs/sources/syslog-receiver">syslog receiver</a> page shows.
+    For syslog messages, use the <a href="/docs/sources/syslog-receiver">syslog receiver</a>. Every
+    worker in the group listens on the configured port. Distribute traffic across workers using the
+    sender or a load balancer.
   </p>
 
-  <h2 id="example">Example</h2>
-  <p>
-    Takes binary messages on port 9000 from senders in <code>10.30.0.0/16</code>, each starting with
-    its length in 2 bytes, most significant first. <code>encoding</code> <code>none</code> keeps each
-    message as bytes, with no text decoded from it.
-  </p>
-  <pre><code>{@html highlight(json(examples.socketReceiverSource))}</code></pre>
-
-  <h2 id="before-you-start">Before you start</h2>
+  <h2 id="before-you-start">Check the sender’s protocol</h2>
   <ul>
     <li>
-      Find out how your sender ends each message. See <a href="#framing">Where a message ends</a>.
+      Find out how your sender ends each message. See <a href="#framing">Choose message framing</a>.
     </li>
     <li>
       Pick TCP or UDP, and a port no other receiver of that transport in the worker group uses.
     </li>
     <li>
       Decide how senders are admitted: the networks they connect from, a client certificate, or
-      both. See <a href="#senders">Who it admits</a>.
+      both. See <a href="#senders">Restrict sender access</a>.
     </li>
     <li>
       For TLS, add the receiver's <a href="/docs/certificates#connectors">certificate</a> and key under
       Admin → Certificates, and give each sender the authority that signed that certificate.
     </li>
     <li>
-      Open the port on every worker. See <a href="#port">Open its port</a>.
+      Open the port on every worker. See <a href="#port">Open the listener port</a>.
     </li>
   </ul>
 
-  <h2 id="framing">Where a message ends</h2>
+  <h2 id="framing">Choose message framing</h2>
   <p>
     Over TCP, <code>framing</code> says where one message ends and the next starts. Over UDP each
     datagram is one message, and the leader refuses any framing but <code>syslog</code>.
@@ -141,113 +132,20 @@ EOF`;
     </li>
   </ul>
 
-  <h2 id="settings">Settings</h2>
-  <p>It also takes the settings <a href="/docs/sources#settings">every source</a> takes.</p>
-  <KindSettings group={SOURCES} type="socketReceiver" />
-
-  <h2 id="senders">Who it admits</h2>
+  <h2 id="example">Configure the source</h2>
   <p>
-    Anyone a receiver admits can put records into the worker group's pipelines. What it receives
-    carries no token, so a receiver needs <code>allowFrom</code>, or a
-    <code>certificate</code> with <code>trustedAuthorities</code> or
-    <code>senderFingerprints</code>, or both of those. The leader refuses a receiver with neither.
+    In <a href="/docs/sources#create">Build → Routes</a>, choose <strong>+ Add source</strong>.
+    Choose the transport and port. Restrict access with <code>allowFrom</code> and match the sender’s
+    framing, byte order and encoding.
   </p>
-  <ul>
-    <li>
-      <strong>Networks:</strong> <code>allowFrom</code> lists the networks a sender may connect
-      from, as CIDR blocks such as <code>10.0.0.0/8</code> or as single addresses. The receiver closes
-      a connection from any other address before reading any of it.
-    </li>
-    <li>
-      <strong>Client certificates:</strong> with a
-      <a href="/docs/certificates#connectors">certificate</a>, the receiver serves TLS with it. With
-      <code>trustedAuthorities</code> or <code>senderFingerprints</code>, every sender must present
-      a certificate that chains to one of the authorities or is named by its fingerprint.
-    </li>
-    <li>
-      <strong>Fingerprints:</strong> <code>senderFingerprints</code> admits a sender by its own
-      certificate, whoever issued it, such as a self-signed one. Each is the certificate's
-      fingerprint as RFC 5425 writes one, <code>sha-256:AB:CD:…</code>, which
-      <a href="/docs/certificates">Admin &rarr; Certificates</a> copies for a certificate it holds. The
-      certificate's dates are not checked, so a sender stays admitted after its certificate expires until
-      its fingerprint is removed.
-    </li>
-    <li>
-      <strong>Host names:</strong> with <code>senderNames</code>, of the senders whose certificate
-      chains to <code>trustedAuthorities</code>, only those issued to one of the names are admitted.
-      <code>*.example.com</code> stands for any one host in example.com.
-    </li>
-  </ul>
-  <p>With both, a sender must connect from a listed network and present a certificate.</p>
   <p>
-    <code>allowFrom</code> checks the address the connection or datagram comes from. A balancer or address
-    translation in front of the workers makes that the balancer's address, unless it keeps the sender's.
+    This example accepts senders in <code>10.30.0.0/16</code> on port 9000. Each message starts with
+    a two-byte length, most significant byte first. Set <code>encoding</code> to <code>none</code> to
+    preserve the raw bytes.
   </p>
+  <pre><code>{@html highlight(json(examples.socketReceiverSource))}</code></pre>
 
-  <h2 id="messages">Messages it takes</h2>
-  <ul>
-    <li>
-      A message larger than <code>maxRequestBytes</code> is cut to that size. The messages after it arrive
-      as usual.
-    </li>
-    <li>
-      A length over 64 MiB, or one shorter than its own header, means the sender and the receiver
-      disagree on the framing. The receiver closes the connection, keeping the messages before it.
-    </li>
-    <li>
-      A message the sender hung up partway through is dropped. A TLS sender that hangs up without
-      saying so first is treated as any sender that hangs up: the messages it sent whole are taken.
-    </li>
-    <li>An empty datagram gives no record.</li>
-  </ul>
-
-  <h2 id="fields-it-gives">Fields it gives</h2>
-  <p>
-    Each message is a record. Its <code>__source.bytes</code> is the message as the sender sent it,
-    and its <code>_raw</code> is that decoded as <code>encoding</code> says, or absent when
-    <code>encoding</code> is <code>none</code>. <code>__source.remote</code> holds the address the
-    sender's connection or datagram came from. A destination whose format is <code>bytes</code> writes
-    each message's bytes as they arrived.
-  </p>
-  <FieldsTable names={kind(SOURCES, 'socketReceiver').fields ?? []} />
-
-  <h2 id="delivery">Delivery</h2>
-  <p>
-    The receiver never tells a sender a message arrived, so a sender cannot know that one was lost.
-  </p>
-  <ul>
-    <li>
-      Delivery is best-effort. What a connection carries when it is cut is lost, and so is what a
-      worker holds and has not yet delivered when it stops.
-    </li>
-    <li>
-      A receiver that is full, or <a href="/docs/delivery#hold">blocked</a>, stops reading from its
-      connections. The sender's TCP window fills, and the sender waits or drops by its own rules.
-    </li>
-    <li>
-      Over UDP nothing slows the sender. A receiver that is full or blocked drops each datagram that
-      arrives, and counts it in
-      <a href="/docs/logs-metrics#metrics"><code>smeltr_source_dropped_total</code></a>.
-    </li>
-  </ul>
-
-  <h2 id="port">Open its port</h2>
-  <p>
-    Every worker in the group listens on the receiver's <code>port</code>. Open that port to senders
-    on each worker, for TCP or UDP as its <code>transport</code> says.
-  </p>
-  <ul>
-    <li>
-      On Kubernetes, add a Service that sends to the port:
-      <a href="/docs/enroll-worker/kubernetes#receiver">Expose a receiver</a>.
-    </li>
-    <li>
-      On a host or in a container, open the host's firewall or publish the container's port:
-      <a href="/docs/enroll-worker/host">Enroll a worker on a host</a>.
-    </li>
-  </ul>
-
-  <h2 id="verify">Verify</h2>
+  <h2 id="verify">Verify delivery</h2>
   <ol>
     <li>
       From a host in <code>allowFrom</code>, send two messages framed as in the
@@ -290,6 +188,112 @@ EOF`;
       the hang-up. With <code>object</code>, everything arrives at the hang-up.
     </dd>
   </dl>
+
+  <h2 id="settings">Settings</h2>
+  <p>See also the settings <a href="/docs/sources#settings">common to all sources</a>.</p>
+  <KindSettings group={SOURCES} type="socketReceiver" />
+
+  <h2 id="fields-it-gives">Source fields</h2>
+  <p>
+    Each message is a record. Its <code>__source.bytes</code> is the message as the sender sent it,
+    and its <code>_raw</code> is that decoded as <code>encoding</code> says, or absent when
+    <code>encoding</code> is <code>none</code>. <code>__source.remote</code> holds the address the
+    sender's connection or datagram came from. A destination whose format is <code>bytes</code> writes
+    each message's bytes as they arrived.
+  </p>
+  <FieldsTable names={kind(SOURCES, 'socketReceiver').fields ?? []} />
+
+  <h2 id="senders">Restrict sender access</h2>
+  <p>
+    Anyone a receiver admits can put records into the worker group's pipelines. What it receives
+    carries no token, so a receiver needs <code>allowFrom</code>, or a
+    <code>certificate</code> with <code>trustedAuthorities</code> or
+    <code>senderFingerprints</code>, or both of those. The leader refuses a receiver with neither.
+  </p>
+  <ul>
+    <li>
+      <strong>Networks:</strong> <code>allowFrom</code> lists the networks a sender may connect
+      from, as CIDR blocks such as <code>10.0.0.0/8</code> or as single addresses. The receiver closes
+      a connection from any other address before reading any of it.
+    </li>
+    <li>
+      <strong>Client certificates:</strong> with a
+      <a href="/docs/certificates#connectors">certificate</a>, the receiver serves TLS with it. With
+      <code>trustedAuthorities</code> or <code>senderFingerprints</code>, every sender must present
+      a certificate that chains to one of the authorities or is named by its fingerprint.
+    </li>
+    <li>
+      <strong>Fingerprints:</strong> <code>senderFingerprints</code> admits a sender by its own
+      certificate, whoever issued it, such as a self-signed one. Each is the certificate's
+      fingerprint as RFC 5425 writes one, <code>sha-256:AB:CD:…</code>, which
+      <a href="/docs/certificates">Admin &rarr; Certificates</a> copies for a certificate it holds. The
+      certificate's dates are not checked, so a sender stays admitted after its certificate expires until
+      its fingerprint is removed.
+    </li>
+    <li>
+      <strong>Host names:</strong> with <code>senderNames</code>, of the senders whose certificate
+      chains to <code>trustedAuthorities</code>, only those issued to one of the names are admitted.
+      <code>*.example.com</code> stands for any one host in example.com.
+    </li>
+  </ul>
+  <p>With both, a sender must connect from a listed network and present a certificate.</p>
+  <p>
+    <code>allowFrom</code> checks the address the connection or datagram comes from. A balancer or address
+    translation in front of the workers makes that the balancer's address, unless it keeps the sender's.
+  </p>
+
+  <h2 id="messages">Message formats</h2>
+  <ul>
+    <li>
+      A message larger than <code>maxRequestBytes</code> is cut to that size. The messages after it arrive
+      as usual.
+    </li>
+    <li>
+      A length over 64 MiB, or one shorter than its own header, means the sender and the receiver
+      disagree on the framing. The receiver closes the connection, keeping the messages before it.
+    </li>
+    <li>
+      A message the sender hung up partway through is dropped. A TLS sender that hangs up without
+      saying so first is treated as any sender that hangs up: the messages it sent whole are taken.
+    </li>
+    <li>An empty datagram gives no record.</li>
+  </ul>
+
+  <h2 id="delivery">Delivery</h2>
+  <p>
+    The receiver never tells a sender a message arrived, so a sender cannot know that one was lost.
+  </p>
+  <ul>
+    <li>
+      Delivery is best-effort. What a connection carries when it is cut is lost, and so is what a
+      worker holds and has not yet delivered when it stops.
+    </li>
+    <li>
+      A receiver that is full, or <a href="/docs/delivery#hold">blocked</a>, stops reading from its
+      connections. The sender's TCP window fills, and the sender waits or drops by its own rules.
+    </li>
+    <li>
+      Over UDP nothing slows the sender. A receiver that is full or blocked drops each datagram that
+      arrives, and counts it in
+      <a href="/docs/logs-metrics#metrics"><code>smeltr_source_dropped_total</code></a>.
+    </li>
+  </ul>
+
+  <h2 id="port">Open the listener port</h2>
+  <p>
+    Every worker in the group listens on the receiver's <code>port</code>. Open that port to senders
+    on each worker, for TCP or UDP as its <code>transport</code> says.
+  </p>
+  <ul>
+    <li>
+      On Kubernetes, add a Service that sends to the port:
+      <a href="/docs/enroll-worker/kubernetes#receiver">Expose a receiver</a>.
+    </li>
+    <li>
+      On a host or in a container, open the host's firewall or publish the container's port:
+      <a href="/docs/enroll-worker/host">Enroll a worker on a host</a>.
+    </li>
+  </ul>
 
   <h2 id="see-also">See also</h2>
   <ul>

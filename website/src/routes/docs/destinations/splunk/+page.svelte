@@ -6,13 +6,13 @@
   import { DESTINATIONS, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'fields-it-reads', title: 'Fields it reads' },
-    { id: 'how-it-works', title: 'How it works' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'before-you-start', title: 'Prepare the collector and token' },
+    { id: 'example', title: 'Configure the destination' },
+    { id: 'verify', title: 'Verify the first write' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-reads', title: 'Per-record overrides' },
+    { id: 'how-it-works', title: 'Event formatting and delivery' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -20,20 +20,16 @@
 
 <GuideLayout
   title="Splunk HEC destination"
-  description="Send events to Splunk HTTP Event Collector: an example, every setting, the fields it reads, and what to have ready."
+  description="Smeltr sends events to Splunk through the HTTP Event Collector (HEC). Configure the destination and verify the first write."
   {sections}
 >
   <h1>Splunk HEC</h1>
-  <p class="lede">Sends each record to a Splunk HTTP Event Collector (HEC).</p>
-
-  <h2 id="example">Example</h2>
-  <p>
-    Reads the token from the worker-host variable <code>SPLUNK_HEC_TOKEN</code>. The URL is the
-    collector's base address; the destination adds the endpoint path itself.
+  <p class="lede">
+    Smeltr sends events to Splunk through the HTTP Event Collector (HEC). The token determines which
+    indexes the route can write to.
   </p>
-  <pre><code>{@html highlight(json(examples.splunkDestination))}</code></pre>
 
-  <h2 id="before-you-start">Before you start</h2>
+  <h2 id="before-you-start">Prepare the collector and token</h2>
   <ul>
     <li>Create a HEC token in Splunk and allow it to write to the target indexes.</li>
     <li>Allow workers to reach the collector's port.</li>
@@ -43,16 +39,46 @@
     </li>
   </ul>
 
+  <h2 id="example">Configure the destination</h2>
+  <p>
+    In <a href="/docs/destinations#create">Build → Destinations</a>, choose
+    <strong>+ Add destination</strong>. Set <code>url</code> to the collector’s base address. Smeltr adds
+    the endpoint path. Choose the index and sourcetype for incoming events.
+  </p>
+  <p>
+    Set <code>SPLUNK_HEC_TOKEN</code> on each worker to the token alone. Leave out the
+    <code>Splunk</code> prefix.
+  </p>
+  <pre><code>{@html highlight(json(examples.splunkDestination))}</code></pre>
+
+  <h2 id="verify">Verify the first write</h2>
+  <ol>
+    <li>Send an event with a unique value through the route and search the target index for it.</li>
+    <li>
+      Inspect the event time, host, source and sourcetype. If the event is missing, widen the search
+      time range and check the token’s allowed indexes.
+    </li>
+  </ol>
+
+  <h2 id="troubleshooting">Troubleshooting</h2>
+  <dl>
+    <dt><strong>The URL is refused</strong></dt>
+    <dd>
+      Give the base address, such as <code>https://splunk.example.com:8088</code>, not one ending in
+      <code>/services/collector</code>.
+    </dd>
+  </dl>
+
   <h2 id="settings">Settings</h2>
   <p>
-    It also takes the settings <a href="/docs/destinations#settings">every destination</a> takes.
+    See also the settings <a href="/docs/destinations#settings">common to all destinations</a>.
   </p>
   <KindSettings group={DESTINATIONS} type="splunkHec" />
 
-  <h2 id="fields-it-reads">Fields it reads</h2>
+  <h2 id="fields-it-reads">Per-record overrides</h2>
   <FieldsTable names={kind(DESTINATIONS, 'splunkHec').reads ?? []} />
 
-  <h2 id="how-it-works">How it works</h2>
+  <h2 id="how-it-works">Event formatting and delivery</h2>
   <h3 id="event-and-raw-endpoints">Event and raw endpoints</h3>
   <div class="table-scroll">
     <table>
@@ -107,21 +133,6 @@
     refused.
     <a href="/docs/delivery#refused">Choose what happens to it →</a>
   </p>
-
-  <h2 id="verify">Verify</h2>
-  <p>
-    Send a record with a unique marker through the source, then search the index for it in Splunk.
-    Check the event's time, host, source and sourcetype.
-  </p>
-
-  <h2 id="troubleshooting">Troubleshooting</h2>
-  <dl>
-    <dt><strong>The URL is refused</strong></dt>
-    <dd>
-      Give the base address, such as <code>https://splunk.example.com:8088</code>, not one ending in
-      <code>/services/collector</code>.
-    </dd>
-  </dl>
 
   <h2 id="see-also">See also</h2>
   <ul>

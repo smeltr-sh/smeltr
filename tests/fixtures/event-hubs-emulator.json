@@ -19,11 +19,6 @@
             "Name": "smeltr-live-routed",
             "PartitionCount": 1,
             "ConsumerGroups": [{ "Name": "smeltr-fuzz" }, { "Name": "smeltr-avro-fuzz" }]
-          },
-          {
-            "Name": "smeltr-speed",
-            "PartitionCount": 16,
-            "ConsumerGroups": [{ "Name": "smeltr-speed" }]
           }
         ]
       }

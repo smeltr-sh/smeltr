@@ -1426,7 +1426,7 @@ mod tests {
         assert_eq!(connection.port, 3306);
         assert!(matches!(
             connection.encrypted,
-            crate::io::sql_source::Encrypted::Require
+            crate::io::sql_connection::Encrypted::Require
         ));
         assert_eq!(
             sql.source.query,
