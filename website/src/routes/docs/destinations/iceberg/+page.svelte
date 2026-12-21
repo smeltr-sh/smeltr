@@ -255,16 +255,14 @@
       together.
     </li>
     <li>
-      <strong>Orphan removal.</strong> Once a day, the assigned worker checks for orphan files. It
-      deletes files under the table’s data and metadata paths when both conditions are met:
+      <strong>Orphan removal.</strong> Give each table its own data and metadata paths. Store no
+      other files there. Once a day, the assigned worker deletes any file there that meets both
+      conditions:
       <ul>
-        <li>The table no longer references the file.</li>
-        <li>The file was last modified more than three days ago.</li>
+        <li>The table does not reference it.</li>
+        <li>It was last modified more than three days ago.</li>
       </ul>
-      <p>
-        Orphan removal can delete failed uploads and data files used only by expired snapshots. The
-        three days start when the file was last modified, regardless of when the snapshot expired.
-      </p>
+      <p>The three days count from the last modification, not from when a snapshot expired.</p>
     </li>
     <li>
       <strong>Metadata history.</strong> Each commit leaves a previous metadata file. Use the

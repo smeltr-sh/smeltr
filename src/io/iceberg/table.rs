@@ -2757,8 +2757,9 @@ mod tests {
             committer.fit.put(&f.path, vec![0]).unwrap();
             committer.commit(&[f]).unwrap();
         }
-        // A metadata file the log names and a statistics file are reached; one the log no longer names, a data file no
-        // manifest lists, and a metadata or data file left by a failed write are not. A file outside the table's places is never looked at.
+        // The sweep keeps a metadata file the log names and a statistics file. It deletes a metadata file the log no
+        // longer names and a data file no manifest lists, once they are old enough. It never looks at a file outside the
+        // table's places.
         let [logged, statistics, unlogged, unlisted, outside] = [
             committer.fit.meta.key("00001-a.metadata.json"),
             committer.fit.meta.key("1.stats"),
