@@ -113,8 +113,8 @@ pub(crate) fn cast(array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
         .map_err(|e| format!("a column is {} in a file and {to} in the table: {e}", array.data_type()))
 }
 
-/// Returns `array` as a column of type `to`. Fields are matched `by`. A struct field `array` lacks takes what `by` gives
-/// it, and one `to` lacks is dropped. Any other difference of type is `differ`'s to settle, and Err is `differ`'s.
+/// Returns `array` as a column of type `to`. Fields are matched `by`. A struct field `array` lacks takes what `by`
+/// gives it, and one `to` lacks is dropped. Any other difference of type is `differ`'s to settle, and Err is `differ`'s.
 pub(crate) fn conform(
     array: &ArrayRef,
     to: &Arrow,
@@ -139,8 +139,8 @@ pub(crate) fn conform(
                 .map_err(|e| format!("a column of type {}: {e}", array.data_type()))?;
             Ok(Arc::new(conformed))
         }
-        // A list's or a map's struct fields are matched as a struct column's are. A cast would match them by place, which
-        // could put an old field's values in a new one.
+        // A list's or a map's struct fields are matched as a struct column's are. A cast would match them by place,
+        // which could put an old field's values in a new one.
         (Arrow::List(_), Arrow::List(element)) => {
             let list = array.as_list::<i32>();
             let values = conform(list.values(), element.data_type(), by, differ)?;
@@ -389,8 +389,8 @@ mod tests {
             field.with_metadata(HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())]))
         };
         let strings = |values: &[&str]| Arc::new(arrow_array::StringArray::from(values.to_vec())) as ArrayRef;
-        // A file's struct `{a, b}`. The table dropped `b` and added `c`. Matched by field id, the table also renamed `a` to
-        // `x`.
+        // A file's struct `{a, b}`. The table dropped `b` and added `c`. Matched by field id, the table also renamed
+        // `a` to `x`.
         let file = [with_id("a", "1"), with_id("b", "2")];
         let row = |fields: &[Field]| arrow_schema::Fields::from(fields.to_vec());
         let structs = StructArray::new(row(&file), vec![strings(&["a0", "a1"]), strings(&["b0", "b1"])], None);
