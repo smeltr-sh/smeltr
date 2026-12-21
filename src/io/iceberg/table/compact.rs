@@ -775,6 +775,21 @@ pub(super) mod tests {
         let summary = &committer.metadata.current_snapshot().unwrap().summary;
         assert_eq!(summary.get("added-data-files").map(String::as_str), Some("0"));
         assert_eq!(summary.get("deleted-data-files").map(String::as_str), Some("2"));
+        let runtime = objects::runtime().unwrap();
+        let listed = runtime.block_on(futures_util::StreamExt::collect::<Vec<_>>(
+            object_store::ObjectStore::list(store.as_ref(), None),
+        ));
+        let keys: Vec<String> = listed.into_iter().map(|m| m.unwrap().location.to_string()).collect();
+        let live = live_files(&committer);
+        let parquet = keys
+            .iter()
+            .filter(|k| k.ends_with(".parquet") && !k.ends_with("-eq.parquet"));
+        assert_eq!(
+            parquet.count(),
+            2,
+            "storage holds {keys:?}; expected only the two files compaction replaced, which stay for expiry to remove"
+        );
+        assert!(live.iter().all(|e| e.content != FileContent::Data));
     }
 
     #[test]
