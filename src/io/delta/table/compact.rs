@@ -36,7 +36,8 @@ pub(super) struct Rewrites {
 }
 
 /// Merges `field` into `fields`. A struct keeps every field either has, at any depth, because a writer may have added a
-/// field since one of the files was written. Of any other two types, `field`'s wins.
+/// field since one of the files was written. Of any other two types, the wider wins. A table's column types only
+/// widen, so the wider is the table's. A writer that opened the table earlier may still add files of the narrower type.
 fn merge(fields: &mut Vec<Field>, field: &Field) {
     let Some(at) = fields.iter().position(|f| f.name() == field.name()) else {
         return fields.push(field.clone());
@@ -52,6 +53,7 @@ fn merge(fields: &mut Vec<Field>, field: &Field) {
             merge(&mut merged, new);
             Arrow::List(Arc::new(merged.remove(0)))
         }
+        (old, new) if old.primitive_width() > new.primitive_width() => old.clone(),
         (_, new) => new.clone(),
     };
     fields[at] = field.clone().with_data_type(data_type);
@@ -72,8 +74,6 @@ pub(super) struct Live {
     #[serde(default)]
     partition_values: BTreeMap<String, Option<String>>,
     size: u64,
-    /// When the file was written, in milliseconds since 1970-01-01 UTC.
-    modification_time: i64,
     #[serde(default)]
     deletion_vector: Option<DeletionVector>,
     #[serde(default)]
@@ -163,7 +163,7 @@ impl DeltaCommitter {
             let footer = table::footer(&objects, &path, live.size, &mut held)?;
             let arrow = parquet_to_arrow_schema(footer.file_metadata().schema_descr(), None)
                 .map_err(|e| format!("{path} is no Parquet file this writer reads: {e}"))?;
-            schemas.push((live.modification_time, arrow));
+            schemas.push(arrow);
             let deleted = match &live.deletion_vector {
                 Some(dv) => checkpoint::deleted_rows(&self.log, &self.root, dv)?,
                 None => RoaringTreemap::new(),
@@ -179,10 +179,8 @@ impl DeltaCommitter {
                 live,
             ));
         }
-        // Oldest first, so a column takes the newest file's type: a table's column types only widen.
-        schemas.sort_by_key(|(modified, _)| *modified);
         let mut fields: Vec<Field> = Vec::new();
-        for field in schemas.iter().flat_map(|(_, arrow)| arrow.fields()) {
+        for field in schemas.iter().flat_map(|arrow| arrow.fields()) {
             merge(&mut fields, field);
         }
         // The table's columns, in its order, as the files hold them: a column the table dropped is left out.
@@ -348,7 +346,7 @@ mod tests {
                 true,
             )
         };
-        // The older file, read first, lacks `email`, and the newer file lacks `name`.
+        // The first file lacks `email`, and the second lacks `name`.
         let mut fields = Vec::new();
         for file in [
             vec![user(&["name"]), users(&["name"])],

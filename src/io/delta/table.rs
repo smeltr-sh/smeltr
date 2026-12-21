@@ -3344,7 +3344,7 @@ mod tests {
     }
 
     #[test]
-    fn compaction_casts_a_file_written_before_its_column_was_widened_to_the_newer_files_type() {
+    fn compaction_keeps_a_widened_columns_type_when_a_newer_file_holds_the_narrower_one() {
         let table = Table::new();
         let record = st(&[("n", DataType::I64)]);
         let mut committer = table.open(&record, &[]).unwrap();
@@ -3363,22 +3363,22 @@ mod tests {
             )
             .unwrap()
         };
-        // The older file, of 32-bit integers, is the larger, so it comes first in its group.
-        let older = written_batch(
-            &table,
-            &committer,
-            None,
-            &batch(Arc::new(arrow_array::Int32Array::from_iter_values(0..30))),
-        );
-        let newer = written_batch(
+        // A writer that opened the table before the column was widened still adds files of 32-bit integers. The newer
+        // file holds the narrower type. It has more rows, so it is larger and comes first in its group.
+        let wider = written_batch(
             &table,
             &committer,
             None,
             &batch(Arc::new(arrow_array::Int64Array::from(vec![1 << 40]))),
         );
-        for (file, modified) in [(&older, 1), (&newer, 2)] {
-            let mut add = committer.add(file, 0).unwrap();
-            add["modificationTime"] = json!(modified);
+        let narrower = written_batch(
+            &table,
+            &committer,
+            None,
+            &batch(Arc::new(arrow_array::Int32Array::from_iter_values(0..30))),
+        );
+        for file in [&wider, &narrower] {
+            let add = committer.add(file, 0).unwrap();
             table.put(committer.snapshot.version + 1, &[json!({ "add": add })]);
             committer.advance().unwrap();
         }
