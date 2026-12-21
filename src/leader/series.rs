@@ -2831,33 +2831,59 @@ impl RegistryStore {
         Ok(sources)
     }
 
-    /// Every declared field of every Parser shape, with when its step last read rows, it was last present and it
-    /// last failed: what a drift warning reads.
-    pub(crate) fn declared_fields(&self) -> Result<Vec<DeclaredField>, StoreError> {
+    /// Every declared field of every step, summed over the sources and routes of its group that ran the step, with
+    /// how it has drifted as of `now_ms`: what a drift warning reads.
+    pub(crate) fn declared_fields(&self, now_ms: i64) -> Result<Vec<DeclaredField>, StoreError> {
+        let window = millis(DRIFT_WINDOW);
         let conn = self.conn.lock();
-        let fields = conn
+        let mut fields: Vec<DeclaredField> = conn
             .prepare(
-                "SELECT f.group_id, f.pipeline, f.step, f.field, f.suggested, p.read_last_ms, f.present_last_ms, \
-                     f.failed_last_ms, f.failing_since_ms \
+                "SELECT f.group_id, f.pipeline, f.step, f.field, \
+                     MIN(CASE WHEN f.failed_last_ms >= ?1 THEN f.failing_since_ms END), \
+                     CASE WHEN MAX(p.read_last_ms) >= ?1 AND MAX(p.read_last_ms) - MAX(f.present_last_ms) > ?2 \
+                         THEN MAX(f.present_last_ms) END \
                  FROM stream_fields f JOIN stream_parsers p \
                      USING (group_id, source, route, pipeline, step) \
                  WHERE f.declared = 1 \
-                 ORDER BY f.group_id, f.pipeline, f.step, f.first_seen_ms, f.field",
+                 GROUP BY f.group_id, f.pipeline, f.step, f.field \
+                 ORDER BY f.group_id, f.pipeline, f.step, MIN(f.first_seen_ms), f.field",
             )?
-            .query_map([], |row| {
+            .query_map(params![now_ms - window, window], |row| {
                 Ok(DeclaredField {
                     group_id: row.get(0)?,
                     pipeline: row.get(1)?,
                     step: row.get(2)?,
                     field: row.get(3)?,
-                    declared: row.get(4)?,
-                    read_last_ms: row.get(5)?,
-                    present_last_ms: row.get(6)?,
-                    failed_last_ms: row.get(7)?,
-                    failing_since_ms: row.get(8)?,
+                    failing_since_ms: row.get(4)?,
+                    gone_since_ms: row.get(5)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
+        // The first rows after a quiet spell always come long after the field was last present, so elapsed time alone
+        // does not show that the field is gone.
+        let mut days = conn.prepare(
+            "SELECT day_ms, rows FROM stream_parser_days \
+             WHERE group_id = ?1 AND pipeline = ?2 AND step = ?3 AND day_ms >= ?4",
+        )?;
+        for f in &mut fields {
+            let Some(present_ms) = f.gone_since_ms else { continue };
+            let present_bucket = super::senders::TIER.align(present_ms);
+            let mut read_buckets: HashSet<i64> = HashSet::new();
+            let mut rows = days.query(params![
+                f.group_id,
+                f.pipeline,
+                f.step,
+                super::senders::day_of(present_bucket)
+            ])?;
+            while let Some(row) = rows.next()? {
+                let kept: Rows = row.get(1)?;
+                let held = super::senders::each_held(row.get(0)?, &kept).map(|(bucket, _)| bucket);
+                read_buckets.extend(held.filter(|&bucket| bucket > present_bucket));
+            }
+            if (read_buckets.len() as i64) < window / super::senders::TIER.bucket_ms() {
+                f.gone_since_ms = None;
+            }
+        }
         Ok(fields)
     }
 }
@@ -2873,28 +2899,25 @@ pub(crate) struct UnroutedSource {
     pub(crate) keys: Vec<String>,
 }
 
-/// How long a declared field may go without a row that holds it, while its step reads rows, before it is gone; and
-/// how far apart two failures may fall and still be one run of them. An hour of tallied batches is enough that a
+/// How long a step reads without a row that holds a declared field before the field is gone, counted in the
+/// five-minute buckets it read rows in, so quiet time does not count. An hour of tallied batches is enough that a
 /// field most rows hold is not missed by chance.
+///
+/// Two failures of a field further apart than this belong to separate runs of failures.
 pub(crate) const DRIFT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
-/// One declared field of one Parser shape (`RegistryStore::declared_fields`). `None` where no window since the
-/// store began keeping it said so.
+/// One declared field of one step of a group's pipeline (`RegistryStore::declared_fields`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DeclaredField {
     pub(crate) group_id: String,
     pub(crate) pipeline: String,
     pub(crate) step: String,
     pub(crate) field: String,
-    /// Its declared type.
-    declared: String,
-    /// When its step last read a row on this shape.
-    pub(crate) read_last_ms: Option<i64>,
-    pub(crate) present_last_ms: Option<i64>,
-    pub(crate) failed_last_ms: Option<i64>,
-    /// When the run of failures that ends at `failed_last_ms` began: no two of its failures fell further apart than
-    /// [`DRIFT_WINDOW`].
+    /// When its current run of failures began: no two of them fell further apart than [`DRIFT_WINDOW`]. `None` when
+    /// no failure fell within the last drift window.
     pub(crate) failing_since_ms: Option<i64>,
+    /// When it was last present, which is when it began to be gone. `None` when it is not gone ([`DRIFT_WINDOW`]).
+    pub(crate) gone_since_ms: Option<i64>,
 }
 
 // -- logs ---------------------------------------------------------------------
@@ -2979,6 +3002,20 @@ mod tests {
         report
     }
 
+    /// When the one step held last read a row, and when its one field was last present, last failed and began failing.
+    fn drift_times(store: &RegistryStore) -> (Option<i64>, Option<i64>, Option<i64>, Option<i64>) {
+        store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT read_last_ms, present_last_ms, failed_last_ms, failing_since_ms \
+                 FROM stream_fields JOIN stream_parsers USING (group_id, source, route, pipeline, step)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap()
+    }
+
     /// A declared field keeps when it was last present and last failed, apart from when it was last reported, and
     /// a failure further than the drift window from the one before starts a new run.
     #[test]
@@ -2997,8 +3034,7 @@ mod tests {
             store
                 .record_streams("prod", &declared_window(present, failed), true, None, at)
                 .unwrap();
-            let f = store.declared_fields().unwrap().remove(0);
-            seen.push((f.read_last_ms, f.present_last_ms, f.failed_last_ms, f.failing_since_ms));
+            seen.push(drift_times(&store));
         }
         assert_eq!(
             seen,
@@ -3027,11 +3063,11 @@ mod tests {
         let mut guarded = declared_window(0, 0);
         guarded.parsers[0].rows = 0;
         store.record_streams("prod", &guarded, true, None, 2_000).unwrap();
-        assert_eq!(store.declared_fields().unwrap()[0].read_last_ms, Some(1_000));
+        assert_eq!(drift_times(&store).0, Some(1_000));
         let mut undeclared = declared_window(0, 0);
         undeclared.parsers[0].fields.clear();
         store.record_streams("prod", &undeclared, true, None, 3_000).unwrap();
-        assert!(store.declared_fields().unwrap().is_empty());
+        assert!(store.declared_fields(3_000).unwrap().is_empty());
     }
 
     /// A step whose declarations change starts its counts over; one that keeps them adds to them.
@@ -3285,14 +3321,9 @@ mod tests {
             (field.present, field.strings, field.failed, field.times),
             (10, 10, 2, 4)
         );
-        let declared = store.declared_fields().unwrap().remove(0);
         assert_eq!(
-            (
-                declared.read_last_ms,
-                declared.present_last_ms,
-                declared.failing_since_ms
-            ),
-            (Some(1_000), Some(1_000), Some(1_000))
+            drift_times(&store),
+            (Some(1_000), Some(1_000), Some(1_000), Some(1_000))
         );
         drop(store);
         cleanup(&path);
