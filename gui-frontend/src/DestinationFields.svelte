@@ -511,8 +511,16 @@
     {@const toEvent = (destination.endpoint ?? 'event') === 'event'}
     {#each ['index', 'sourcetype', 'source', 'host'] as const as key (key)}
       {#snippet keyHelp()}
-        {#if toEvent}A document's own <code>{key}</code> wins.{:else}Every record gets this
-          <code>{key}</code>.{/if}
+        {#if toEvent}
+          A document's own <code>{key}</code> wins.
+        {:else}
+          Every record gets this <code>{key}</code>.
+          {#if key === 'index'}
+            Smeltr refuses records that set a different <code>__destination.index</code>.
+          {:else}
+            Leave it blank to omit it from the request.
+          {/if}
+        {/if}
       {/snippet}
       <Field
         optional

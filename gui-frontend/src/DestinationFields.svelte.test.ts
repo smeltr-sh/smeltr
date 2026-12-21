@@ -154,11 +154,20 @@ it.each<[string, DestinationDto]>([
 });
 
 it.each([
-  ['event', undefined, "A document's own sourcetype wins."],
-  ['raw', 'raw', 'Every record gets this sourcetype.'],
+  ['sourcetype', undefined, "A document's own sourcetype wins."],
+  [
+    'sourcetype',
+    'raw',
+    'Every record gets this sourcetype. Leave it blank to omit it from the request.',
+  ],
+  [
+    'index',
+    'raw',
+    'Every record gets this index. Smeltr refuses records that set a different __destination.index.',
+  ],
 ] as const)(
-  'explains a Splunk HEC destination’s sourcetype on the %s endpoint',
-  (_, endpoint, explained) => {
+  'explains a Splunk HEC destination’s %s on the %s endpoint',
+  (key, endpoint, explained) => {
     const destination = $state<DestinationDto>({
       id: 'out',
       type: 'splunkHec',
@@ -178,8 +187,9 @@ it.each([
         ?.querySelector('.pop')
         ?.textContent?.replace(/\s+/g, ' ')
         .trim();
-    expect(help('sourcetype')).toBe(`Optional. ${explained}`);
+    expect(help(key)).toBe(`Optional. ${explained}`);
     // A `?` on every one of the four, whatever the endpoint.
-    for (const key of ['index', 'source', 'host']) expect(help(key)).toBeDefined();
+    for (const other of ['index', 'sourcetype', 'source', 'host'])
+      expect(help(other)).toBeDefined();
   },
 );
