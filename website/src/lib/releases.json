@@ -109,7 +109,7 @@
             "prs": [1633]
           },
           {
-            "text": "A Splunk HEC destination on the raw endpoint now sends each record to the index its `__destination.index` names, as the event endpoint does. Before, it refused a record that named an index other than the destination's.",
+            "text": "You can now use `__destination.index` to set the Splunk HEC index for each record on both the raw and event endpoints. Previously, Smeltr rejected records that overrode the destination’s index on the raw endpoint.",
             "prs": [1645]
           }
         ]
