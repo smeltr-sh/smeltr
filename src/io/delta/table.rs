@@ -1524,7 +1524,6 @@ mod tests {
     use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema, TimeUnit};
     use futures_util::StreamExt;
     use futures_util::stream::BoxStream;
-    use object_store::memory::InMemory;
     use object_store::path::Path;
     use object_store::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
@@ -1557,7 +1556,7 @@ mod tests {
     /// An in-memory bucket whose creates fail as armed.
     #[derive(Debug, Default)]
     pub(super) struct Faulty {
-        pub(super) inner: InMemory,
+        pub(super) inner: crate::io::delta::Aged,
         faults: Mutex<VecDeque<Fault>>,
         pub(super) late: Mutex<Option<(Path, PutPayload)>>,
         taken: Mutex<Option<PutPayload>>,
