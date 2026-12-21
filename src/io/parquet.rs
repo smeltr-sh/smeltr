@@ -151,6 +151,9 @@ enum Kind {
 #[derive(Debug)]
 struct Struct {
     fields: Vec<(String, Node)>,
+    /// Where each field's value is in a batch's struct: the index of its column, or None for a key among the struct's
+    /// other keys (`OtherKeys::Each`). Each field is at its own index until `sourced` points it at another struct's.
+    sources: Vec<Option<usize>>,
     /// The record's fields that never hold a value. They are not columns (`columns`).
     valueless: Vec<String>,
     open: bool,
@@ -266,13 +269,14 @@ impl Schema {
                 ty: DataType::Struct(Vec::new(), false),
                 kind: Kind::Struct(Struct {
                     fields: Vec::new(),
+                    sources: Vec::new(),
                     valueless: Vec::new(),
                     open: false,
                     arrow: Fields::empty(),
                 }),
                 arrow: Arrow::Struct(Fields::empty()),
             },
-            written => node(&written, "")?,
+            written => sourced(node(&written, "")?, &self.root, other_keys),
         };
         let Arrow::Struct(fields) = &own.arrow else {
             unreachable!("Schema::new takes only a struct")
@@ -378,13 +382,15 @@ impl Schema {
         let written = self.written.as_ref().filter(|_| self.checked)?;
         let (root, variants) = &columns.chunk.root;
         let to = Arrow::Struct(written.fields().clone());
-        let as_written = Written {
-            node: &self.own,
-            to: &to,
-            defaults: &self.defaults,
-            others: self.others,
-        };
-        unfit_at(root, variants.as_ref(), as_written, columns.row as usize, &String::new)
+        unfit_at(
+            root,
+            variants.as_ref(),
+            &self.own,
+            &to,
+            &self.defaults,
+            columns.row as usize,
+            &String::new,
+        )
     }
 
     /// Whether `columns` were cut to this schema, so they can be written by a writer opened on it.
@@ -956,34 +962,42 @@ fn parquet_variant(variants: &BinaryArray, fields: &Fields) -> ArrayRef {
     Arc::new(StructArray::new(fields.clone(), children, nulls(valid)))
 }
 
-/// How a value is written, as `unfit_at` checks it.
-#[derive(Clone, Copy)]
-struct Written<'a> {
-    /// The node of `own` the value is cut to.
-    node: &'a Node,
-    /// `written`'s type for it.
-    to: &'a Arrow,
-    /// What the fields of the nearest struct at or below `to` take when a row does not write them (`WriteDefault`).
-    defaults: &'a [WriteDefault],
-    /// Whether the file keeps each struct's `OTHER_KEYS` column under the setting's name, or expands it.
-    others: Others,
+/// `own`, each field of its structs at any depth pointed at where a batch cut to `batch` holds its value: the column of
+/// its name; for the column `other_keys` names, its struct's `OTHER_KEYS` column; else a key among them.
+fn sourced(mut own: Node, batch: &Node, other_keys: &OtherKeys) -> Node {
+    fn point(own: &mut Node, batch: &Node, other_keys: &OtherKeys) {
+        match (&mut own.kind, &batch.kind) {
+            (Kind::Struct(own), Kind::Struct(batch)) => {
+                for ((name, child), source) in own.fields.iter_mut().zip(&mut own.sources) {
+                    let kept = matches!(other_keys, OtherKeys::Column(c) if **c == **name);
+                    let read = if kept { OTHER_KEYS } else { name.as_str() };
+                    *source = batch.arrow.iter().position(|f| f.name() == read);
+                    if let Some((_, from)) = source.and_then(|c| batch.fields.get(c)) {
+                        point(child, from, other_keys);
+                    }
+                }
+            }
+            (Kind::List(own, _), Kind::List(batch, _)) => point(own, batch, other_keys),
+            _ => {}
+        }
+    }
+    point(&mut own, batch, other_keys);
+    own
 }
 
-/// Returns why value `i` of `array` cannot be written `as_written`, naming the value by `path`, which is called only
-/// when the value is unfit. None when it can be written.
+/// Returns why value `i` of `array` cannot be written as `to`, naming the value by `path`. `node` is the node of
+/// `own` that `array` is cut to, and `to` is `written`'s type for it. `defaults` are what the fields of the nearest
+/// struct at or below `to` take when a row does not write them (`WriteDefault`). `path` is called only when the value
+/// is unfit.
 fn unfit_at(
     array: &ArrayRef,
     variants: Option<&ArrayRef>,
-    as_written: Written<'_>,
+    node: &Node,
+    to: &Arrow,
+    defaults: &[WriteDefault],
     i: usize,
     path: &dyn Fn() -> String,
 ) -> Option<String> {
-    let Written {
-        node,
-        to,
-        defaults,
-        others,
-    } = as_written;
     use arrow_array::cast::AsArray;
     if array.is_null(i) {
         return None;
@@ -995,24 +1009,11 @@ fn unfit_at(
                 let parent = array.as_struct();
                 let path = || at(&path(), name);
                 let default = defaults.get(f);
-                // A file that keeps the other keys writes the batch's `OTHER_KEYS` column under the setting's name,
-                // which is the one column the rows lack by name.
-                let kept = || {
-                    (others == Others::Kept)
-                        .then(|| parent.column_by_name(OTHER_KEYS))
-                        .flatten()
-                };
-                match (parent.column_by_name(name).or_else(kept), to.data_type()) {
+                match (s.sources[f].map(|c| parent.column(c)), to.data_type()) {
                     (Some(child), _) if !to.is_nullable() && child.is_null(i) => null(&path),
                     (Some(child), t) => {
                         let variants = variants.and_then(|v| v.as_struct().column_by_name(name));
-                        let as_written = Written {
-                            node,
-                            to: t,
-                            defaults: fields_of(default),
-                            others,
-                        };
-                        unfit_at(child, variants, as_written, i, &path)
+                        unfit_at(child, variants, node, t, fields_of(default), i, &path)
                     }
                     // Under `each`, a key's value is held in its struct's other keys until the file is written
                     // (`expanded`), so it is looked up there. A key that holds null takes the column's default, as a
@@ -1040,19 +1041,8 @@ fn unfit_at(
             let (items, offsets) = (list.values(), list.value_offsets());
             let variants = variants.map(|v| v.as_list::<i32>().values());
             let path = || format!("{}[]", path());
-            (offsets[i] as usize..offsets[i + 1] as usize).find_map(|e| {
-                unfit_at(
-                    items,
-                    variants,
-                    Written {
-                        node: element,
-                        to: to.data_type(),
-                        ..as_written
-                    },
-                    e,
-                    &path,
-                )
-            })
+            (offsets[i] as usize..offsets[i + 1] as usize)
+                .find_map(|e| unfit_at(items, variants, element, to.data_type(), defaults, e, &path))
         }
         // A map takes the other keys only when its values are strings, which hold any text, so no row is refused.
         (Kind::Text, Arrow::Map(..)) => None,
@@ -1844,6 +1834,7 @@ fn node(ty: &DataType, path: &str) -> Result<Node, String> {
             let arrow = Fields::from(arrow);
             (
                 Kind::Struct(Struct {
+                    sources: (0..fields.len()).map(Some).collect(),
                     fields,
                     valueless: valueless.into_iter().map(|(name, _)| name.clone()).collect(),
                     open: *open,
@@ -2281,6 +2272,7 @@ fn variant_bytes(node: &Node) -> Option<Node> {
                 .map(|(name, n)| Field::new(name, n.arrow.clone(), true))
                 .collect();
             let s = Struct {
+                sources: (0..fields.len()).map(Some).collect(),
                 fields,
                 valueless: Vec::new(),
                 open: false,
@@ -2797,19 +2789,13 @@ pub(crate) mod tests {
         let lists: ArrayRef = Arc::new(lists);
         let to = Arrow::List(Arc::new(Field::new_list_field(Arrow::Int32, true)));
         let own = node(&DataType::Array(Box::new(DataType::I64)), "").unwrap();
-        let as_written = Written {
-            node: &own,
-            to: &to,
-            defaults: &[],
-            others: Others::Expanded,
-        };
-        assert_eq!(unfit_at(&lists, None, as_written, 0, &|| "n".into()), None);
+        assert_eq!(unfit_at(&lists, None, &own, &to, &[], 0, &|| "n".into()), None);
         assert_eq!(
-            unfit_at(&lists, None, as_written, 1, &|| "n".into()).as_deref(),
+            unfit_at(&lists, None, &own, &to, &[], 1, &|| "n".into()).as_deref(),
             Some("n[] is 1099511627776, which a 32-bit integer column cannot hold")
         );
         assert_eq!(
-            unfit_at(&lists, None, as_written, 2, &|| "n".into()),
+            unfit_at(&lists, None, &own, &to, &[], 2, &|| "n".into()),
             None,
             "a null list holds nothing"
         );
