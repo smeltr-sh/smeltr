@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
-use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StructArray, new_null_array};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, StructArray, new_null_array,
+};
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
 use object_store::path::Path;
 use parquet::file::metadata::ParquetMetaData;
@@ -18,11 +20,12 @@ use crate::io::files::Upload;
 use crate::io::objects::Objects;
 use crate::io::parquet::FileWriter;
 use crate::io::table::{self, Chore, ROW_GROUP_BYTES};
+use crate::memory_bank::{Claim, Refused};
 
 /// The data files to rewrite together, each group into one file of about `target` bytes, from `files`: each one's
 /// partition, size in bytes and name. A file under three quarters of the target is small, as in Iceberg's own
 /// compaction (https://iceberg.apache.org/docs/latest/maintenance/#compact-data-files). A partition's small files are
-/// rewritten once they add up to the target or, on `chore` `Sweep`, once there are two.
+/// rewritten once they add up to the target or, on the daily chore, once there are two.
 pub(crate) fn rewrites<P: Ord, F>(
     files: impl IntoIterator<Item = (P, u64, F)>,
     target: u64,
@@ -37,8 +40,8 @@ pub(crate) fn rewrites<P: Ord, F>(
     let mut groups = Vec::new();
     for mut files in small.into_values() {
         let due = match chore {
-            Chore::Sweep => files.len() >= 2,
-            Chore::Compact => files.iter().map(|(bytes, _)| bytes).sum::<u64>() >= target,
+            Chore::Daily => files.len() >= 2,
+            Chore::Hourly => files.iter().map(|(bytes, _)| bytes).sum::<u64>() >= target,
         };
         if !due {
             continue;
@@ -98,7 +101,7 @@ pub(crate) fn conform(
                     },
                 )
                 .collect::<Result<Vec<_>, String>>()?;
-            let conformed = StructArray::try_new(fields.clone(), children, s.nulls().cloned())
+            let conformed = StructArray::try_new_with_length(fields.clone(), children, s.nulls().cloned(), s.len())
                 .map_err(|e| format!("a column of type {}: {e}", array.data_type()))?;
             Ok(Arc::new(conformed))
         }
@@ -133,18 +136,40 @@ pub(crate) struct Rewritten {
     pub(crate) metadata: ParquetMetaData,
 }
 
-/// Writes the rows of `inputs` that are not deleted, and that `kept` keeps, to `upload` through `writer`, as rows of
-/// `schema`, their columns matched `by`. Err when a file cannot be read, a column's type differs from the table's, or
-/// the destination has no memory for a row group.
+/// The file a rewrite writes: the writer that encodes its rows, and the upload that puts them.
+pub(crate) struct Output {
+    pub(crate) writer: FileWriter,
+    pub(crate) upload: Upload,
+}
+
+/// Why a rewrite failed.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Failed {
+    /// The destination's memory had no room now for the rewrite to hold `need` bytes: it gave back what it held, and
+    /// may wait with a claim for `need` before it starts again.
+    NoRoom { need: usize },
+    /// A file could not be read or written, or a column's type differs from the table's.
+    Other(String),
+}
+
+impl From<String> for Failed {
+    fn from(why: String) -> Failed {
+        Failed::Other(why)
+    }
+}
+
+/// Writes the rows of `inputs` that are not deleted, and that `kept` keeps, to `output`, as rows of `schema`, their
+/// columns matched `by`. What it holds it takes from `claim`'s room first.
 pub(crate) fn rewrite(
     objects: &Objects,
     inputs: &[Input],
     schema: &Arc<ArrowSchema>,
     by: By,
     kept: impl Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>,
-    mut writer: FileWriter,
-    mut upload: Upload,
-) -> Result<Rewritten, String> {
+    output: Output,
+    mut claim: Option<&mut Claim>,
+) -> Result<Rewritten, Failed> {
+    let Output { mut writer, mut upload } = output;
     let table = Arrow::Struct(schema.fields().clone());
     let differ = |array: &ArrayRef, to: &Arrow| -> Result<ArrayRef, String> {
         Err(format!(
@@ -153,10 +178,11 @@ pub(crate) fn rewrite(
         ))
     };
     let mut held = objects.memory.grant();
+    let mut refused = None;
     let mut size = 0;
     for input in inputs {
         let mut position = 0u64;
-        table::for_each_batch(objects, &input.path, input.size, None, |batch| {
+        let read = table::for_each_batch(objects, &input.path, input.size, None, |batch| {
             let rows = batch.num_rows() as u64;
             let from = position;
             position += rows;
@@ -165,7 +191,9 @@ pub(crate) fn rewrite(
             for inherited in &input.inherited {
                 columns[inherited.column] = filled(&columns[inherited.column], inherited, from);
             }
-            let batch = RecordBatch::try_new(schema.clone(), columns).map_err(|e| e.to_string())?;
+            let options = RecordBatchOptions::new().with_row_count(Some(batch.len()));
+            let batch =
+                RecordBatch::try_new_with_options(schema.clone(), columns, &options).map_err(|e| e.to_string())?;
             let kept = kept(&batch)?;
             let live: BooleanArray = (0..batch.num_rows())
                 .map(|row| {
@@ -180,8 +208,24 @@ pub(crate) fn rewrite(
                 size += group.len();
                 upload.write(group)?;
             }
-            held.resize(writer.in_progress_bytes() + writer.codec_bytes() + upload.pending())
-        })?;
+            let holds = writer.in_progress_bytes() + writer.codec_bytes() + upload.pending();
+            match holds.checked_sub(held.bytes()) {
+                None => drop(held.split(held.bytes() - holds)),
+                Some(more) => match held.try_grow_from(claim.as_deref_mut(), more) {
+                    Ok(()) => {}
+                    Err(Refused::NoRoom { need }) => {
+                        refused = Some(need);
+                        return Err(format!("no memory free for {need} bytes now"));
+                    }
+                    Err(Refused::TooLarge(e)) => return Err(e.to_string()),
+                },
+            }
+            Ok(())
+        });
+        if let Some(need) = refused {
+            return Err(Failed::NoRoom { need });
+        }
+        read?;
     }
     let rows = writer.rows();
     let (tail, metadata) = writer.finish();
@@ -230,14 +274,14 @@ mod tests {
             // A small file alone.
             ("c", 10, "c1"),
         ];
-        assert_eq!(rewrites(files, 100, Chore::Compact), [vec!["a4", "a3", "a2", "a1"]]);
+        assert_eq!(rewrites(files, 100, Chore::Hourly), [vec!["a4", "a3", "a2", "a1"]]);
         assert_eq!(
-            rewrites(files, 100, Chore::Sweep),
+            rewrites(files, 100, Chore::Daily),
             [vec!["a4", "a3", "a2", "a1"], vec!["b1", "b2"]]
         );
         // A group closes before the file that would take it past the target, and a file left alone stays.
         let files = [("a", 60, "a1"), ("a", 60, "a2"), ("a", 60, "a3")];
-        assert_eq!(rewrites(files, 100, Chore::Compact), [vec!["a1", "a2"]]);
+        assert_eq!(rewrites(files, 100, Chore::Hourly), [vec!["a1", "a2"]]);
     }
 
     fn objects() -> Objects {
@@ -335,7 +379,16 @@ mod tests {
             Ok(Some(v.iter().map(|v| Some(v != Some(5))).collect()))
         };
         let inputs = [older, newer];
-        let written = rewrite(&objects, &inputs, &schema, By::Name, kept, writer, upload).unwrap();
+        let written = rewrite(
+            &objects,
+            &inputs,
+            &schema,
+            By::Name,
+            kept,
+            Output { writer, upload },
+            None,
+        )
+        .unwrap();
         assert_eq!(written.rows, 4);
         let bytes = objects
             .runtime
@@ -379,10 +432,18 @@ mod tests {
         )
         .unwrap();
         let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
-        let failed = rewrite(&objects, &inputs, &schema, By::Name, |_| Ok(None), writer, upload);
+        let failed = rewrite(
+            &objects,
+            &inputs,
+            &schema,
+            By::Name,
+            |_| Ok(None),
+            Output { writer, upload },
+            None,
+        );
         assert_eq!(
             failed.err().unwrap(),
-            "a column is Int32 in a file and Int64 in the table"
+            Failed::Other("a column is Int32 in a file and Int64 in the table".into())
         );
     }
 }

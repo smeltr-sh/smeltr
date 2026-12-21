@@ -237,6 +237,7 @@ const COVERED: &[&str] = &[
     "restart",
     "checkpoint checked",
     "log cleaned",
+    "files compacted",
     "table maintenance off",
     "table not held",
 ];
@@ -1421,15 +1422,17 @@ fn array(rng: &mut Rng, t: &Arrow, nullable: bool, rows: usize) -> ArrayRef {
     }
 }
 
-/// The footer of a Parquet file of `rows` random rows of `schema`.
-fn footer(rng: &mut Rng, schema: &Arc<ArrowSchema>, rows: usize) -> Arc<ParquetMetaData> {
+/// A Parquet file of `rows` random rows of `schema`, and its footer.
+fn parquet_file(rng: &mut Rng, schema: &Arc<ArrowSchema>, rows: usize) -> (Vec<u8>, Arc<ParquetMetaData>) {
     let columns = (schema.fields().iter())
         .map(|f| array(rng, f.data_type(), f.is_nullable(), rows))
         .collect();
     let batch = RecordBatch::try_new(schema.clone(), columns).expect("the arrays are of the schema's types");
-    let mut writer = ArrowWriter::try_new(Vec::new(), schema.clone(), None).unwrap();
+    let mut bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut bytes, schema.clone(), None).unwrap();
     writer.write(&batch).unwrap();
-    Arc::new(writer.close().unwrap())
+    let footer = Arc::new(writer.close().unwrap());
+    (bytes, footer)
 }
 
 /// A column of `rows` random values of `t`, or None for a type no row is built of here.
@@ -1621,6 +1624,7 @@ fn run(seed: u64) -> Result<(), String> {
             9 | 10 => run.land(),
             11..=15 => run.other_commit()?,
             16 => run.other_checkpoint()?,
+            17 => run.maintain()?,
             _ => {
                 reach("restart");
                 run.open(None)?;
@@ -1633,6 +1637,22 @@ fn run(seed: u64) -> Result<(), String> {
 }
 
 impl Run {
+    /// The worker's maintenance does a chore on the table, as it does each hour and each day on the table's holder.
+    fn maintain(&mut self) -> Result<(), String> {
+        let before = self.latest();
+        let chore = if self.rng.chance(2) {
+            Chore::Daily
+        } else {
+            Chore::Hourly
+        };
+        crate::io::table::maintain_now(chore);
+        self.harvest()?;
+        if self.latest() > before {
+            reach("files compacted");
+        }
+        Ok(())
+    }
+
     /// Under `each`, a row brings a key no column holds: the writer adds its column, or with `evolve schema` off refuses
     /// the row and commits nothing.
     fn key_arrives(&mut self) -> Result<(), String> {
@@ -2218,9 +2238,15 @@ impl Run {
                     identity.push((c.field().name().clone(), values));
                 }
             }
+            // The file is put, for compaction to read; its footer is given to the commit or not.
+            let (bytes, footer) = parquet_file(&mut self.rng, &committer.written, record_count as usize);
+            let size_bytes = bytes.len() as u64;
+            let object = Path::parse(&path).map_err(|e| e.to_string())?;
+            let put = (self.table.store.inner).put_opts(&object, PutPayload::from(bytes), PutMode::Create.into());
+            self.table.runtime.block_on(put).map_err(|e| e.to_string())?;
             let metadata = (!self.rng.chance(4)).then(|| {
                 reach("footer");
-                footer(&mut self.rng, &committer.written, record_count as usize)
+                footer
             });
             let partition_values: Map<String, Value> = (partition.values.iter())
                 .map(|(physical, text)| {
@@ -2233,7 +2259,7 @@ impl Run {
             let file = DataFile {
                 path,
                 partition,
-                size_bytes: 1 + self.rng.below(1000) as u64,
+                size_bytes,
                 record_count,
                 metadata,
             };
@@ -2323,7 +2349,18 @@ impl Run {
                 let path = format!("other-{}.parquet", self.other_txn);
                 lines.push(json!({"txn": {"appId": OTHER, "version": self.other_txn}}));
                 let records = 1 + rng.below(5) as i64;
-                let mut add = json!({"path": path, "partitionValues": {}, "size": 1, "modificationTime": 0,
+                // A file of its own rows, of a column the table lacks, for compaction to read.
+                let other = Arc::new(ArrowSchema::new(vec![Field::new("zz_other", Arrow::Int64, true)]));
+                let batch = RecordBatch::try_new(other.clone(), vec![new_null_array(&Arrow::Int64, records as usize)])
+                    .expect("a column of the schema's type");
+                let mut writer = ArrowWriter::try_new(Vec::new(), other, None).unwrap();
+                writer.write(&batch).unwrap();
+                let bytes = writer.into_inner().unwrap();
+                let size = bytes.len();
+                let key = Path::from(format!("tbl/{path}"));
+                let put = (self.table.store.inner).put_opts(&key, PutPayload::from(bytes), PutMode::Create.into());
+                self.table.runtime.block_on(put).map_err(|e| e.to_string())?;
+                let mut add = json!({"path": path, "partitionValues": {}, "size": size, "modificationTime": 0,
                                      "dataChange": true, "stats": json!({"numRecords": records}).to_string()});
                 let high = (snapshot.domains.values()).find_map(|d| high_water_mark(&serde_json::to_value(d).unwrap()));
                 let protocol = serde_json::to_value(&snapshot.protocol).unwrap();
@@ -2472,7 +2509,7 @@ impl Run {
         // That checkpoint cleans no log, so a log cleaned is this writer's doing, and `finish` can tell whether it may
         // have been.
         reach("other checkpoint");
-        let _ = checkpoint::write(&self.log, &snapshot, false);
+        let _ = checkpoint::write(&self.log, &snapshot);
         Ok(())
     }
 
@@ -2937,8 +2974,21 @@ impl Run {
                 return Err(format!("{key} is added {times} times"));
             }
         }
+        // A file compaction rewrote is removed as data the table still has.
+        let mut compacted = BTreeSet::new();
+        for bytes in self.history.values() {
+            for line in std::str::from_utf8(bytes).unwrap().lines() {
+                if let Action::File(f) = Action::parse(line)?
+                    && !f.add
+                    && serde_json::from_str::<Value>(f.json.get()).is_ok_and(|v| v["dataChange"] == json!(false))
+                {
+                    compacted.insert(f.key);
+                }
+            }
+        }
         for key in &self.acked {
-            if added.get(key) != Some(&1) || replayed.files.get(key) != Some(&true) {
+            let live = replayed.files.get(key) == Some(&true) || compacted.contains(key);
+            if added.get(key) != Some(&1) || !live {
                 return Err(format!("{key} was acknowledged and is not in the table once"));
             }
         }

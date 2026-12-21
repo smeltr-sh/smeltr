@@ -807,6 +807,8 @@ fn drive(
     }
     d.finish();
     land(d, &mut waiting, &mut refused, true)?;
+    // The worker's maintenance does its chore on the tables it holds, beside the other writers' commits.
+    crate::io::table::maintain_now(crate::io::table::Chore::Daily);
     Ok(refused)
 }
 

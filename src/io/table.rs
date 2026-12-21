@@ -119,23 +119,37 @@ pub enum Literal {
     Binary(Vec<u8>),
 }
 
-/// What a table's holder does after a commit, each at most once a period.
+/// What a table's holder does on the maintenance thread, each at most once a period.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Chore {
-    /// Removing the table's orphan files, and rewriting any partition's small files.
-    Sweep,
-    /// Rewriting a partition's small files once they add up to a file of the table's target size.
-    Compact,
+    /// The hourly chore, with orphan-file removal, and rewriting any partition's small files.
+    Daily,
+    /// Expiring what the table's retention lets go, and rewriting a partition's small files once they add up to a file
+    /// of the table's target size.
+    Hourly,
 }
 
 impl Chore {
     /// How long this process waits after doing it before it does it again.
     fn every(self) -> Duration {
         match self {
-            Chore::Sweep => Duration::from_secs(24 * 60 * 60),
-            Chore::Compact => Duration::from_secs(60 * 60),
+            Chore::Daily => Duration::from_secs(24 * 60 * 60),
+            Chore::Hourly => Duration::from_secs(60 * 60),
         }
     }
+}
+
+/// How long one chore starts rewrites for: what is left stays due, for the next table's turn and the next run.
+const REWRITING_FOR: Duration = Duration::from_secs(30);
+
+/// How long the maintenance thread waits between its runs.
+const MAINTENANCE_PAUSE: Duration = Duration::from_secs(60);
+
+/// A table's maintenance: a copy of its committer that commits as another writer of the table would, so no commit of
+/// the destination waits on a chore.
+pub(crate) trait Maintain: Send {
+    /// Does `chore` on the table as it is now, starting no rewrite after `until`. What it leaves undone it logs.
+    fn maintain(&mut self, chore: Chore, until: Instant);
 }
 
 /// What this process knows of one table it may maintain.
@@ -147,6 +161,22 @@ struct Upkeep {
     held: bool,
     /// When this process last did each chore.
     done: BTreeMap<Chore, Instant>,
+    /// The newest open committer's copy, while one is open; None too while the maintenance thread runs it.
+    keeper: Option<Box<dyn Maintain>>,
+}
+
+impl Upkeep {
+    /// The chore due now, counted as done now: the daily one counts as the hourly one too.
+    fn due(&mut self) -> Option<Chore> {
+        let due = |chore: Chore| self.done.get(&chore).is_none_or(|at| at.elapsed() >= chore.every());
+        let chore = [Chore::Daily, Chore::Hourly].into_iter().find(|&c| due(c))?;
+        let now = Instant::now();
+        self.done.insert(Chore::Hourly, now);
+        if chore == Chore::Daily {
+            self.done.insert(Chore::Daily, now);
+        }
+        Some(chore)
+    }
 }
 
 /// Every table this process may maintain. It outlives a committer, which closes when its table goes idle. If a thread
@@ -158,35 +188,24 @@ static TABLES: crate::sync::Mutex<BTreeMap<TableKey, Upkeep>> = crate::sync::Mut
 pub(crate) struct Listed(TableKey);
 
 impl Listed {
-    pub(crate) fn new(key: TableKey) -> Listed {
-        TABLES.lock().entry(key.clone()).or_default().open += 1;
-        Listed(key)
-    }
-
-    /// Whether this worker holds the table's maintenance.
-    pub(crate) fn held(&self) -> bool {
-        TABLES.lock().get(&self.0).is_some_and(|t| t.held)
-    }
-
-    /// Whether `chore` is due: this worker holds the table and has not done it within its period. A `true` answer
-    /// counts it as done now.
-    pub(crate) fn due(&self, chore: Chore) -> bool {
+    /// Lists `key`, which `keeper` maintains while this worker holds it.
+    pub(crate) fn new(key: TableKey, keeper: Box<dyn Maintain>) -> Listed {
         let mut tables = TABLES.lock();
-        let Some(table) = tables.get_mut(&self.0).filter(|t| t.held) else {
-            return false;
-        };
-        let due = table.done.get(&chore).is_none_or(|at| at.elapsed() >= chore.every());
-        if due {
-            table.done.insert(chore, Instant::now());
-        }
-        due
+        let table = tables.entry(key.clone()).or_default();
+        table.open += 1;
+        table.keeper = Some(keeper);
+        Listed(key)
     }
 }
 
 impl Drop for Listed {
     fn drop(&mut self) {
-        if let Some(table) = TABLES.lock().get_mut(&self.0) {
+        let mut tables = TABLES.lock();
+        if let Some(table) = tables.get_mut(&self.0) {
             table.open -= 1;
+            if table.open == 0 {
+                table.keeper = None;
+            }
         }
     }
 }
@@ -199,6 +218,53 @@ pub(crate) fn listed() -> Vec<TableKey> {
         .filter(|(_, t)| t.open > 0)
         .map(|(key, _)| key.clone())
         .collect()
+}
+
+/// Starts the thread that maintains the tables this worker holds, in turn, for as long as the process lives.
+pub(crate) fn start_maintaining() -> std::io::Result<()> {
+    crate::sync::spawn("smeltr-table-maintenance", || {
+        loop {
+            std::thread::sleep(MAINTENANCE_PAUSE);
+            maintain_held();
+        }
+    })
+    .map(drop)
+}
+
+/// Does the chore due on each table this worker holds, one table at a time.
+pub(crate) fn maintain_held() {
+    maintain_each(Upkeep::due);
+}
+
+/// Does on each table this worker holds the chore `due` gives it, one table at a time. The table's copy is run outside
+/// the lock, so its committers open and close meanwhile; a copy whose table closed meanwhile, or was opened again, is
+/// let go.
+fn maintain_each(mut due: impl FnMut(&mut Upkeep) -> Option<Chore>) {
+    let held: Vec<TableKey> = (TABLES.lock().iter())
+        .filter(|(_, t)| t.held && t.keeper.is_some())
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in held {
+        let taken = (TABLES.lock().get_mut(&key))
+            .filter(|t| t.held && t.keeper.is_some())
+            .and_then(|t| Some((due(t)?, t.keeper.take()?)));
+        let Some((chore, mut keeper)) = taken else {
+            continue;
+        };
+        keeper.maintain(chore, Instant::now() + REWRITING_FOR);
+        if let Some(table) = TABLES.lock().get_mut(&key)
+            && table.open > 0
+            && table.keeper.is_none()
+        {
+            table.keeper = Some(keeper);
+        }
+    }
+}
+
+/// Does `chore` on each table this worker holds, due or not.
+#[cfg(test)]
+pub(crate) fn maintain_now(chore: Chore) {
+    maintain_each(|_| Some(chore));
 }
 
 /// Takes the tables the leader has given this worker, whole: each one this leaves out it no longer holds.
@@ -822,44 +888,69 @@ mod tests {
         }
     }
 
+    /// A table's maintenance that only notes each chore it is given.
+    struct Noted(Arc<crate::sync::Mutex<Vec<Chore>>>);
+
+    impl Maintain for Noted {
+        fn maintain(&mut self, chore: Chore, until: Instant) {
+            assert!(until > Instant::now(), "a chore is given time to rewrite");
+            self.0.lock().push(chore);
+        }
+    }
+
+    fn noted() -> (Box<dyn Maintain>, Arc<crate::sync::Mutex<Vec<Chore>>>) {
+        let chores = Arc::new(crate::sync::Mutex::new(Vec::new()));
+        (Box::new(Noted(chores.clone())), chores)
+    }
+
     #[test]
-    fn a_chore_is_due_once_each_period_and_only_on_the_holder() {
-        let due = Listed::new(table("s3://b/due-once"));
-        let other = Listed::new(table("s3://b/due-once-other"));
-        assert!(!due.due(Chore::Sweep));
-        hold(vec![table("s3://b/due-once"), table("s3://b/due-once-other")]);
-        assert!(due.held());
-        assert!(due.due(Chore::Sweep));
-        assert!(!due.due(Chore::Sweep));
-        assert!(other.due(Chore::Sweep));
-        let ago = Instant::now().checked_sub(Chore::Sweep.every()).unwrap();
-        let mut tables = TABLES.lock();
-        tables
-            .get_mut(&table("s3://b/due-once"))
-            .unwrap()
-            .done
-            .insert(Chore::Sweep, ago);
-        drop(tables);
-        hold(vec![table("s3://b/due-once-other")]);
-        assert!(!due.held());
-        assert!(!due.due(Chore::Sweep));
-        hold(vec![table("s3://b/due-once")]);
-        assert!(due.due(Chore::Sweep));
+    fn the_holder_maintains_a_table_daily_then_hourly_while_a_committer_has_it_open() {
+        let (keeper, chores) = noted();
+        let listed = Listed::new(table("s3://b/maintained"), keeper);
+        let (other, others) = noted();
+        let _other = Listed::new(table("s3://b/maintained-elsewhere"), other);
+        maintain_held();
+        assert!(chores.lock().is_empty(), "no chore before the hold");
+        hold(vec![table("s3://b/maintained")]);
+        maintain_held();
+        maintain_held();
+        assert_eq!(
+            *chores.lock(),
+            [Chore::Daily],
+            "the daily chore counts as the hourly one"
+        );
+        let ago = |chore: Chore| Instant::now().checked_sub(chore.every()).unwrap();
+        let backdate = |chore: Chore| {
+            let mut tables = TABLES.lock();
+            tables
+                .get_mut(&table("s3://b/maintained"))
+                .unwrap()
+                .done
+                .insert(chore, ago(chore));
+        };
+        backdate(Chore::Hourly);
+        maintain_held();
+        backdate(Chore::Daily);
+        backdate(Chore::Hourly);
+        maintain_held();
+        assert_eq!(*chores.lock(), [Chore::Daily, Chore::Hourly, Chore::Daily]);
+        assert!(others.lock().is_empty(), "a table another worker holds");
+        drop(listed);
+        backdate(Chore::Hourly);
+        maintain_held();
+        assert_eq!(chores.lock().len(), 3, "a table no committer has open");
     }
 
     #[test]
     fn a_table_is_listed_while_a_committer_has_it_open() {
         let place = "s3://b/listed";
-        let first = Listed::new(table(place));
-        let second = Listed::new(table(place));
+        let first = Listed::new(table(place), noted().0);
+        let second = Listed::new(table(place), noted().0);
         assert!(listed().contains(&table(place)));
         drop(first);
         assert!(listed().contains(&table(place)));
         drop(second);
         assert!(!listed().contains(&table(place)));
-        // A table held before a committer opens it is held once one does.
-        hold(vec![table(place)]);
-        assert!(Listed::new(table(place)).held());
     }
 
     /// A partition on the name of the other keys' column is read from the chunk's `OTHER_KEYS` at that open struct, and

@@ -24,7 +24,7 @@ use crate::format::bytes_text::BytesForm;
 use crate::sync::Mutex;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use object_store::aws::AwsCredential;
 use object_store::azure::AzureCredential;
@@ -55,7 +55,7 @@ use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
     AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, Records, S3Access,
 };
-use crate::io::table::{Chore, Listed, NOT_CREATED, ROW_GROUP_BYTES, not_evolved, sweep};
+use crate::io::table::{Chore, Listed, Maintain, NOT_CREATED, ROW_GROUP_BYTES, not_evolved, sweep};
 use crate::io::vended::{self, Credential};
 use crate::memory_bank::MemoryGrant;
 use crate::plan::config::OtherKeys;
@@ -922,17 +922,6 @@ impl Committer for IcebergCommitter {
             Ok(committed) => {
                 self.metadata = committed.metadata;
                 self.lost.clear();
-                if self.maintained.as_ref().is_some_and(Listed::held) {
-                    if let Err(why) = self.expire() {
-                        tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's snapshots could not all be expired: the next commit tries again");
-                    }
-                    if gc_enabled(&self.metadata)
-                        && self.maintained.as_ref().is_some_and(|t| t.due(Chore::Sweep))
-                        && let Err(why) = self.sweep(SystemTime::now() - ORPHAN_AGE)
-                    {
-                        tracing::warn!(name: "orphan_files_left", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's orphan files could not all be removed: the next commit after a day has passed tries again");
-                    }
-                }
                 Ok(())
             }
             Err(CommitFailure::Conflict) => {
@@ -958,15 +947,29 @@ impl Committer for IcebergCommitter {
     }
 }
 
+impl Maintain for IcebergCommitter {
+    fn maintain(&mut self, chore: Chore, _until: Instant) {
+        if let Err(why) = self.reload() {
+            tracing::warn!(name: "table_not_maintained", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table could not be read for its upkeep: the next hour's upkeep tries again");
+            return;
+        }
+        if let Err(why) = self.expire() {
+            tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's snapshots could not all be expired: the next hour's upkeep tries again");
+        }
+        if chore == Chore::Daily
+            && gc_enabled(&self.metadata)
+            && let Err(why) = self.sweep(SystemTime::now() - ORPHAN_AGE)
+        {
+            tracing::warn!(name: "orphan_files_left", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's orphan files could not all be removed: the next day's upkeep tries again");
+        }
+    }
+}
+
 impl IcebergCommitter {
     /// Removes the snapshots and refs the table's retention policy lets go; the files only they used are left to
-    /// orphan-file removal. This is upkeep: when another writer commits first, it is left to the next commit.
+    /// orphan-file removal. This is upkeep: when another writer commits first, it is left to the next hour's.
     fn expire(&mut self) -> Result<(), String> {
-        let now = now_millis();
-        // Expire only when something was already past its age an hour ago, so snapshots that age out go in batches,
-        // not one commit each. A snapshot no ref reaches, as a rollback leaves one, goes at once.
-        let an_hour_ago = now - 60 * 60 * 1000;
-        let Some(expiry) = Expiry::of(&self.metadata, an_hour_ago).and_then(|_| Expiry::of(&self.metadata, now)) else {
+        let Some(expiry) = Expiry::of(&self.metadata, now_millis()) else {
             return Ok(());
         };
         // Retention was judged on every ref: each must still point where it did, or a catalog may drop one moved onto
@@ -1091,7 +1094,7 @@ impl IcebergCommitter {
         } else if maintain_table && !deleting {
             tracing::info!(name: "metadata_files_kept", target: "destinations", destination = %d.name, table = %config.table, "the table's old metadata files stay in storage, as it does not set write.metadata.delete-after-commit.enabled to true");
         }
-        Ok(IcebergCommitter {
+        let mut committer = IcebergCommitter {
             catalog,
             subject: d.name.clone(),
             namespace: config.namespace.clone(),
@@ -1106,14 +1109,40 @@ impl IcebergCommitter {
             partition_types,
             metrics,
             lost: Lost::none(),
-            maintained: maintain_table.then(|| {
-                Listed::new(TableKey {
-                    destination: d.name.clone(),
-                    place: location.uri(""),
-                })
-            }),
+            maintained: None,
             location,
-        })
+        };
+        if maintain_table {
+            let key = TableKey {
+                destination: d.name.clone(),
+                place: committer.location.uri(""),
+            };
+            committer.maintained = Some(Listed::new(key, Box::new(committer.copy())));
+        }
+        Ok(committer)
+    }
+
+    /// A copy of this committer for this worker to maintain the table with: another writer of the table, with a
+    /// catalog client of its own.
+    fn copy(&self) -> IcebergCommitter {
+        IcebergCommitter {
+            catalog: self.catalog.another(),
+            subject: self.subject.clone(),
+            namespace: self.namespace.clone(),
+            table: self.table.clone(),
+            uuid: self.uuid.clone(),
+            objects: self.objects.clone(),
+            location: self.location.clone(),
+            data: self.data.clone(),
+            meta: self.meta.clone(),
+            metadata: self.metadata.clone(),
+            schema: self.schema.clone(),
+            spec: self.spec.clone(),
+            partition_types: self.partition_types.clone(),
+            metrics: self.metrics.clone(),
+            lost: Lost::none(),
+            maintained: None,
+        }
     }
 
     /// `schema`, its files carrying the table's field ids, the table's columns it lacks taking their write defaults.
@@ -2352,7 +2381,7 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_expires_old_snapshots_and_orphan_file_removal_deletes_what_only_they_used() {
+    fn maintenance_expires_old_snapshots_and_orphan_file_removal_deletes_what_only_they_used() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
         let store = Arc::new(InMemory::new());
@@ -2417,14 +2446,13 @@ mod tests {
             }
             snapshots.reverse();
         }
-        committer.reload().unwrap();
-        committer.commit(&[file(&committer, &[], 5)]).unwrap();
+        committer.maintain(Chore::Hourly, Instant::now());
         // Orphan-file removal deletes what only the expired snapshots used.
         committer.sweep(SystemTime::now() + Duration::from_secs(1)).unwrap();
 
         let table = fake.lock().table.clone().unwrap();
         let ids: Vec<i64> = table.snapshots.iter().map(|s| s.snapshot_id).collect();
-        assert_eq!(ids, [s3.snapshot_id, table.refs[MAIN].snapshot_id]);
+        assert_eq!(ids, [s3.snapshot_id]);
         assert!(!exists(&first_uri), "the file the expired snapshot removed");
         assert!(!exists(&s1.manifest_list));
         for id in [removed, 78, 79] {
@@ -2432,7 +2460,7 @@ mod tests {
         }
         assert!(!exists(&first_manifest), "a manifest no kept snapshot lists");
         assert!(exists(&s3.manifest_list));
-        assert_eq!(live_files(&committer).len(), 2);
+        assert_eq!(live_files(&committer).len(), 1);
     }
 
     #[test]
@@ -2456,41 +2484,33 @@ mod tests {
                     s.timestamp_ms -= 6 * 24 * 60 * 60 * 1000;
                 }
             }
-            committer.reload().unwrap();
-            committer.commit(&[file(&committer, &[], 5)]).unwrap();
-            assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 3);
+            crate::io::table::maintain_held();
+            assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 2);
         }
     }
 
     #[test]
-    fn an_expiry_waits_until_a_snapshot_is_an_hour_past_its_age_and_runs_on_the_holder() {
+    fn only_the_holder_s_maintenance_expires_old_snapshots_and_no_commit_does() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
         let record = st(&[("host", DataType::Str)]);
         let mut committer = committer(&url, &config(&url, &[]), &record, &Arc::new(InMemory::new()));
         committer.commit(&[file(&committer, &[], 3)]).unwrap();
         committer.commit(&[file(&committer, &[], 4)]).unwrap();
-        let backdate = |ms: i64| {
-            for s in &mut fake.lock().table.as_mut().unwrap().snapshots {
-                s.timestamp_ms -= ms;
-            }
-        };
-        // Both are past the five days a table keeps by default, by half an hour.
-        backdate(5 * 24 * 60 * 60 * 1000 + 30 * 60 * 1000);
+        // Both are past the five days a table keeps by default.
+        for s in &mut fake.lock().table.as_mut().unwrap().snapshots {
+            s.timestamp_ms -= 6 * 24 * 60 * 60 * 1000;
+        }
         committer.reload().unwrap();
         committer.commit(&[file(&committer, &[], 5)]).unwrap();
         assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 3);
 
-        backdate(60 * 60 * 1000);
-        // Only the worker the leader gives the table's hold expires it.
         crate::io::table::hold(Vec::new());
-        committer.reload().unwrap();
-        committer.commit(&[file(&committer, &[], 6)]).unwrap();
-        assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 4);
-        crate::io::table::hold(crate::io::table::listed());
-        committer.reload().unwrap();
-        committer.commit(&[file(&committer, &[], 7)]).unwrap();
+        crate::io::table::maintain_held();
         assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 3);
+        crate::io::table::hold(crate::io::table::listed());
+        crate::io::table::maintain_held();
+        assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 1);
     }
 
     #[test]
@@ -2603,12 +2623,8 @@ mod tests {
     }
 
     #[test]
-    fn a_maintained_commit_removes_orphan_files_once_a_day_unless_gc_is_off_or_the_table_is_in_s3_tables() {
-        for (gc_off, location, swept) in [
-            (false, "s3://bucket/wh/swept", true),
-            (true, "s3://bucket/wh/gc-off", false),
-            (false, "s3://7f2a--table-s3/t", false),
-        ] {
+    fn a_table_in_s3_tables_is_not_listed_for_maintenance() {
+        for location in ["s3://bucket/wh/listed", "s3://7f2a--table-s3/t"] {
             let fake = Arc::new(Mutex::new(Fake {
                 location: location.into(),
                 ..Fake::default()
@@ -2617,29 +2633,15 @@ mod tests {
             let record = st(&[("host", DataType::Str)]);
             let config = config(&url, &[]);
             let store = Arc::new(InMemory::new());
+            let s3_tables = location.contains("--table-s3");
             let said = crate::logs::said(|| drop(committer(&url, &config, &record, &store)));
             let told = said
                 .iter()
                 .filter(|(_, _, kind, _)| kind == "table_maintained_by_s3_tables")
                 .count();
-            assert_eq!(told, usize::from(location.contains("--table-s3")));
-            let mut committer = committer(&url, &config, &record, &store);
-            if gc_off {
-                let mut fake = fake.lock();
-                fake.table
-                    .as_mut()
-                    .unwrap()
-                    .properties
-                    .insert("gc.enabled".into(), "false".into());
-            }
-            committer.reload().unwrap();
-            committer.commit(&[file(&committer, &[], 3)]).unwrap();
-            let maintained = committer.maintained.as_ref();
-            assert_eq!(
-                maintained.is_some_and(|t| !t.due(Chore::Sweep)),
-                swept,
-                "gc off: {gc_off}, at {location:?}"
-            );
+            assert_eq!(told, usize::from(s3_tables));
+            let committer = committer(&url, &config, &record, &store);
+            assert_eq!(committer.maintained.is_some(), !s3_tables, "at {location:?}");
         }
     }
 

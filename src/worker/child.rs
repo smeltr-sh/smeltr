@@ -605,6 +605,7 @@ pub fn run_runtime_child() -> ! {
         })
         .expect("start the thread that reads the supervisor's commands");
     }
+    crate::io::table::start_maintaining().expect("start the thread that maintains the tables this worker holds");
 
     let out = std::io::stdout();
     let deployment = match super::supervisor::start_deployment(&spec, &runtime) {

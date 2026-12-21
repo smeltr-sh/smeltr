@@ -22,6 +22,7 @@
 use crate::core::time::now_millis;
 use crate::sync::Mutex;
 use std::sync::Arc;
+use std::time::Instant;
 
 use ::parquet::file::metadata::ParquetMetaData;
 use arrow_schema::{Field, Schema as ArrowSchema};
@@ -42,7 +43,7 @@ use crate::io::objects::Location;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DeltaDestinationConfig, DestinationConfig, Records, TableChanges, UnityCatalogTable};
 use crate::io::table::{
-    Chore, Kind, Listed, Literal, NOT_CREATED, ROW_GROUP_BYTES, column_at, column_stats, in_chunk, iso_date,
+    Chore, Kind, Listed, Literal, Maintain, NOT_CREATED, ROW_GROUP_BYTES, column_at, column_stats, in_chunk, iso_date,
     not_evolved, read, url_encode,
 };
 use crate::io::vended::vended;
@@ -202,6 +203,7 @@ fn target(
         options: config.compression.into(),
         file_bytes: config.max_object_bytes,
     });
+    committer.list().map_err(refused)?;
     let committer = Arc::new(Mutex::new(committer));
     let reopen: Reopen = Box::new({
         let (table, record, config) = (committer.clone(), record.clone(), config.clone());
@@ -565,12 +567,6 @@ impl DeltaCommitter {
         let defaulted = schema::defaulted(&arrow, &schema);
         let written = files(&arrow, &schema, &defaulted);
         let sequences = Arc::new(Sequences::new(generated, log.clone()));
-        let maintained = changes.maintain_table.then(|| {
-            Listed::new(TableKey {
-                destination: log.subject().to_string(),
-                place: root.uri(""),
-            })
-        });
         Ok(DeltaCommitter {
             log,
             root,
@@ -590,7 +586,7 @@ impl DeltaCommitter {
             txn_version: 0,
             lost: Lost::none(),
             unfit: None,
-            maintained,
+            maintained: None,
             rewrites: None,
         })
     }
@@ -603,6 +599,43 @@ impl DeltaCommitter {
         *self = DeltaCommitter::open(log, root, partition_by, &self.record, &self.other_keys, self.changes)
             .map_err(|e| e.to_string())?;
         self.rewrites = rewrites;
+        self.list()
+    }
+
+    /// Lists the table for this worker to maintain, where the destination maintains it, with a copy of this committer
+    /// to maintain it: another writer of the table, reading it from the log itself.
+    fn list(&mut self) -> Result<(), String> {
+        if !self.changes.maintain_table {
+            return Ok(());
+        }
+        let snapshot = Snapshot::load(&self.log, &uuid())?.ok_or("the table is gone")?;
+        let copy = DeltaCommitter {
+            log: self.log.clone(),
+            root: self.root.clone(),
+            identities: self.identities.clone(),
+            sequences: self.sequences.clone(),
+            table_id: self.table_id.clone(),
+            snapshot,
+            record: self.record.clone(),
+            widened: self.widened.clone(),
+            other_keys: self.other_keys.clone(),
+            arrow: self.arrow.clone(),
+            changes: self.changes,
+            written: self.written.clone(),
+            defaulted: self.defaulted.clone(),
+            schema: self.schema.clone(),
+            partitions: self.partitions.clone(),
+            txn_version: 0,
+            lost: Lost::none(),
+            unfit: None,
+            maintained: None,
+            rewrites: self.rewrites.clone(),
+        };
+        let key = TableKey {
+            destination: self.log.subject().to_string(),
+            place: self.root.uri(""),
+        };
+        self.maintained = Some(Listed::new(key, Box::new(copy)));
         Ok(())
     }
 
@@ -694,25 +727,8 @@ impl DeltaCommitter {
         if !self.snapshot.rebase(&self.log)? || !checkpoint::due(&self.snapshot) {
             return Ok(());
         }
-        let held = self.maintained.as_ref().is_some_and(Listed::held);
-        let written = checkpoint::write(&self.log, &self.snapshot, held)?;
-        // The checkpoint holds every file the table keeps, so orphan-file removal and compaction read it: the first
-        // once a day, with any partition's small files; compaction hourly, once they fill a file.
-        let daily = self.maintained.as_ref().is_some_and(|t| t.due(Chore::Sweep));
-        if daily && let Err(why) = checkpoint::sweep(&self.log, &self.root, &written, &self.snapshot.metadata) {
-            tracing::warn!(name: "orphan_files_left", target: "destinations", destination = self.log.subject(), error = %why, "the table's orphan files could not all be removed: the next checkpoint after a day has passed tries again");
-        }
-        self.snapshot.checkpointed(written.clone());
-        let chore = if daily {
-            Some(Chore::Sweep)
-        } else {
-            (self.maintained.as_ref().is_some_and(|t| t.due(Chore::Compact))).then_some(Chore::Compact)
-        };
-        if let Some(chore) = chore
-            && let Err(why) = self.compact(&written, chore)
-        {
-            tracing::warn!(name: "files_not_compacted", target: "destinations", destination = self.log.subject(), error = %why, "the table's small files could not all be rewritten: the next checkpoint after an hour has passed tries again");
-        }
+        let written = checkpoint::write(&self.log, &self.snapshot)?;
+        self.snapshot.checkpointed(written);
         Ok(())
     }
 
@@ -754,6 +770,29 @@ impl DeltaCommitter {
             add["stats"] = json!(stats.to_string());
         }
         Ok(add)
+    }
+}
+
+impl Maintain for DeltaCommitter {
+    fn maintain(&mut self, chore: Chore, until: Instant) {
+        let subject = self.log.subject().to_string();
+        if let Err(why) = self.advance().and_then(|()| self.snapshot.rebase(&self.log)) {
+            tracing::warn!(name: "table_not_maintained", target: "destinations", destination = subject, error = %why, "the table could not be read for its upkeep: the next hour's upkeep tries again");
+            return;
+        }
+        if let Some(newest) = &self.snapshot.checkpoint
+            && let Err(why) = checkpoint::clean(&self.log, &self.snapshot.metadata, newest, now_millis())
+        {
+            tracing::warn!(name: "log_not_cleaned", target: "destinations", destination = subject, error = %why, "a Delta table's expired log entries could not be deleted, so the log keeps them until a cleanup lands");
+        }
+        if chore == Chore::Daily
+            && let Err(why) = checkpoint::sweep(&self.log, &self.root, &self.snapshot)
+        {
+            tracing::warn!(name: "orphan_files_left", target: "destinations", destination = subject, error = %why, "the table's orphan files could not all be removed: the next day's upkeep tries again");
+        }
+        if let Err(why) = self.compact(chore, until) {
+            tracing::warn!(name: "files_not_compacted", target: "destinations", destination = subject, error = %why, "the table's small files could not all be rewritten: the next hour's upkeep tries again");
+        }
     }
 }
 
@@ -1634,7 +1673,14 @@ mod tests {
         ) -> Result<DeltaCommitter, IoError> {
             let root = Location::parse("s3://b/tbl").unwrap();
             let partition_by: Vec<String> = partition_by.iter().map(|p| p.to_string()).collect();
-            DeltaCommitter::open(self.log(), root, &partition_by, record, other_keys, changes)
+            let mut committer = DeltaCommitter::open(self.log(), root, &partition_by, record, other_keys, changes)?;
+            // As `target` has it.
+            committer.rewrites = Some(Rewrites {
+                options: crate::io::settings::Compression::Snappy.into(),
+                file_bytes: 1 << 20,
+            });
+            committer.list().map_err(IoError::rejected)?;
+            Ok(committer)
         }
 
         fn refused(&self, record: &DataType, partition_by: &[&str]) -> String {
@@ -3087,13 +3133,12 @@ mod tests {
     }
 
     #[test]
-    fn a_held_checkpoint_removes_orphan_files_once_a_day_and_any_other_none() {
+    fn the_holder_s_maintenance_removes_orphan_files_once_a_day_and_any_other_none() {
         let record = st(&[("a", DataType::Str)]);
         let orphans = |maintain_table: bool, held: bool| {
             let table = Table::new();
             let mut meta = table.open(&record, &[]).unwrap().snapshot.metadata.clone();
-            meta.configuration.insert("delta.checkpointInterval".into(), "2".into());
-            // No retention, so a file put before the checkpoint is old enough to go.
+            // No retention, so a file put before the sweep is old enough to go.
             (meta.configuration).insert("delta.deletedFileRetentionDuration".into(), "interval 0 seconds".into());
             table.put(1, &[json!({"metaData": meta})]);
             let changes = TableChanges {
@@ -3115,14 +3160,9 @@ mod tests {
             let left = |key: &str| table.runtime.block_on(table.store.inner.head(&Path::from(key))).is_ok();
             put("tbl/first.parquet");
             committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+            crate::io::table::maintain_held();
             put("tbl/second.parquet");
-            committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
-            committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
-            let checkpoints = [
-                "00000000000000000002.checkpoint.parquet",
-                "00000000000000000004.checkpoint.parquet",
-            ];
-            assert!(checkpoints.iter().all(|c| table.names().contains(&c.to_string())));
+            crate::io::table::maintain_held();
             (left("tbl/first.parquet"), left("tbl/second.parquet"))
         };
 
@@ -3132,8 +3172,13 @@ mod tests {
         assert_eq!(
             orphans(true, true),
             (false, true),
-            "the second checkpoint comes within the day"
+            "the second sweep comes within the day"
         );
+    }
+
+    /// A deadline an hour from now, which no test reaches.
+    fn an_hour() -> Instant {
+        Instant::now() + Duration::from_secs(60 * 60)
     }
 
     /// A data file of `values` in column `a` under the table's root, as `committer` commits it.
@@ -3203,15 +3248,21 @@ mod tests {
         add["deletionVector"] = json!({"storageType": "p", "pathOrInlineDv": "s3://b/tbl/dv.bin", "offset": 1, "sizeInBytes": vector.len(), "cardinality": 6});
         table.put(version + 1, &[json!({"remove": remove}), json!({"add": add})]);
         committer.advance().unwrap();
-        let written = checkpoint::write(&committer.log, &committer.snapshot, true).unwrap();
-        committer.snapshot.checkpointed(written.clone());
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
 
         assert_eq!(
-            committer.compact(&written, Chore::Compact),
+            committer.compact(Chore::Hourly, an_hour()),
             Ok(0),
             "three small files short of the target"
         );
-        assert_eq!(committer.compact(&written, Chore::Sweep), Ok(1));
+        assert_eq!(
+            committer.compact(Chore::Daily, Instant::now()),
+            Ok(0),
+            "past its deadline"
+        );
+        assert_eq!(committer.compact(Chore::Daily, an_hour()), Ok(1));
         let actions = table.commit(version + 2).unwrap();
         let removed: Vec<&Value> = actions.iter().filter_map(|a| a.get("remove")).collect();
         assert_eq!(removed.len(), 3);
@@ -3265,9 +3316,10 @@ mod tests {
         for file in &files {
             committer.commit(std::slice::from_ref(file)).unwrap();
         }
-        let written = checkpoint::write(&committer.log, &committer.snapshot, true).unwrap();
-        committer.snapshot.checkpointed(written.clone());
-        assert_eq!(committer.compact(&written, Chore::Sweep), Ok(1));
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        assert_eq!(committer.compact(Chore::Daily, an_hour()), Ok(1));
         let actions = table.commit(committer.snapshot.version).unwrap();
         // The first commit took ids 10 and 11 at version 1, the second 12 at version 2; the rewrite takes fresh ones.
         assert_eq!(adds(&actions)[0]["baseRowId"], json!(13));
@@ -3310,8 +3362,9 @@ mod tests {
         for file in &files {
             committer.commit(std::slice::from_ref(file)).unwrap();
         }
-        let written = checkpoint::write(&committer.log, &committer.snapshot, true).unwrap();
-        committer.snapshot.checkpointed(written.clone());
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
         // Another writer removes the first file after the checkpoint.
         let version = committer.snapshot.version;
         let add = committer.add(&files[0], 0).unwrap();
@@ -3319,7 +3372,7 @@ mod tests {
             version + 1,
             &[json!({"remove": {"path": add["path"], "dataChange": true, "deletionTimestamp": 1}})],
         );
-        assert_eq!(committer.compact(&written, Chore::Sweep), Ok(0));
+        assert_eq!(committer.compact(Chore::Daily, an_hour()), Ok(0));
         assert_eq!(table.commit(version + 2), None);
     }
 

@@ -1,12 +1,13 @@
-//! Compaction of a Delta table. After a checkpoint, the table's holder takes the live files from it, rewrites each
+//! Compaction of a Delta table. The table's holder takes the live files from its newest checkpoint, rewrites each
 //! group of a partition's small files (`compact::rewrites`) into one file without the rows their deletion vectors
 //! delete, and commits it in place of the group, as data the table already had (`dataChange` false). A row keeps its
 //! row id and commit version where the table tracks rows: the new file holds them in the table's materialized columns.
 //! Before each commit the log is read since the checkpoint, and a group another writer removed or gave a deletion
 //! vector meanwhile is left as it is; the file written for it is an orphan file, which the sweep removes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use arrow_array::Array;
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
@@ -16,15 +17,17 @@ use serde_json::{Value, json};
 
 use super::{DeltaCommitter, high_water_mark, size_bytes};
 use crate::core::time::now_millis;
-use crate::io::compact::{self, By, Inherited, Input};
+use crate::io::compact::{self, By, Failed, Inherited, Input};
 use crate::io::delta::checkpoint::{self, to_json};
-use crate::io::delta::log::{Action, Checkpoint, DeletionVector, DomainMetadata, commit_name, each_since, line};
+use crate::io::delta::log::{Action, DeletionVector, DomainMetadata, FileAction, commit_name, each_since, line};
 use crate::io::files::{DataFile, MAX_CONFLICT_RETRIES, Partition, Upload};
 use crate::io::objects;
 use crate::io::parquet::{FileWriter, WriteOptions};
 use crate::io::table::{self, Chore};
+use crate::memory_bank::Claim;
 
 /// What the destination writes the table's files with, which its rewrites take too.
+#[derive(Clone)]
 pub(super) struct Rewrites {
     pub(super) options: WriteOptions,
     /// The files' size where the table sets no `delta.targetFileSize`.
@@ -48,10 +51,14 @@ struct Live {
 }
 
 impl DeltaCommitter {
-    /// Rewrites the table's small files as `chore` says, from the live files of `checkpoint`, written at the table's
-    /// version, each group in a commit of its own. Gives how many groups were rewritten.
-    pub(super) fn compact(&mut self, checkpoint: &Checkpoint, chore: Chore) -> Result<usize, String> {
+    /// Rewrites the table's small files as `chore` says, from the live files of its newest checkpoint that no commit
+    /// since has changed, each group in a commit of its own, starting none after `until`. Gives how many groups were
+    /// rewritten.
+    pub(super) fn compact(&mut self, chore: Chore, until: Instant) -> Result<usize, String> {
         let Some(Rewrites { options, file_bytes }) = &self.rewrites else {
+            return Ok(0);
+        };
+        let Some(checkpoint) = &self.snapshot.checkpoint else {
             return Ok(0);
         };
         if self.unfit.is_some() {
@@ -61,6 +68,11 @@ impl DeltaCommitter {
         let target = (self.snapshot.metadata.property("delta.targetFileSize"))
             .and_then(size_bytes)
             .unwrap_or(*file_bytes) as u64;
+        let mut changed = HashSet::new();
+        each_since(&self.log, &self.snapshot, |action, _| {
+            changed.insert(path_of(action).to_string());
+            Ok(())
+        })?;
         let mut small = Vec::new();
         for file in &checkpoint.files {
             let path = self.log.path(&file.name)?;
@@ -72,16 +84,32 @@ impl DeltaCommitter {
                     let add = to_json(adds, row)?;
                     let live: Live = serde_json::from_value(add.clone())
                         .map_err(|e| format!("an add action of a checkpoint: {e}"))?;
-                    small.push((live.partition_values.clone(), live.size, (live, add)));
+                    if !changed.contains(&live.path) {
+                        small.push((live.partition_values.clone(), live.size, (live, add)));
+                    }
                 }
                 Ok(())
             })?;
         }
         let groups = compact::rewrites(small, target, chore);
-        let mut rewritten = 0;
+        let (mut rewritten, mut claim) = (0, None);
         for group in groups {
-            if self.rewrite(group, &options)? {
-                rewritten += 1;
+            if Instant::now() >= until {
+                break;
+            }
+            // Refused room, the rewrite starts again once its claim holds what it needed (`memory_bank`, rule 5).
+            loop {
+                match self.rewrite(&group, &options, claim.as_mut()) {
+                    Ok(landed) => {
+                        rewritten += usize::from(landed);
+                        break;
+                    }
+                    Err(Failed::NoRoom { need }) => {
+                        let account = self.log.objects().memory.clone();
+                        account.wait_blocking(&mut claim, need).map_err(|e| e.to_string())?;
+                    }
+                    Err(Failed::Other(why)) => return Err(why),
+                }
             }
         }
         Ok(rewritten)
@@ -89,12 +117,17 @@ impl DeltaCommitter {
 
     /// Rewrites `group`, each file with its add action, into one file, and commits it in their place. Gives whether
     /// the commit landed: false when another writer changed one of the files first.
-    fn rewrite(&mut self, group: Vec<(Live, Value)>, options: &WriteOptions) -> Result<bool, String> {
+    fn rewrite(
+        &mut self,
+        group: &[(Live, Value)],
+        options: &WriteOptions,
+        claim: Option<&mut Claim>,
+    ) -> Result<bool, Failed> {
         let objects = self.log.objects().clone();
         let (row_id, row_version) = self.materialized();
         let mut inputs = Vec::new();
         let mut fields: Vec<Field> = Vec::new();
-        for (live, _) in &group {
+        for (live, _) in group {
             let path = checkpoint::object(&self.root, &live.path)?;
             let mut held = objects.memory.grant();
             let footer = table::footer(&objects, &path, live.size, &mut held)?;
@@ -170,7 +203,8 @@ impl DeltaCommitter {
             &key,
         )?;
         let writer = FileWriter::of_table(schema.clone(), options, &[]);
-        let written = compact::rewrite(&objects, &inputs, &schema, By::Name, |_| Ok(None), writer, upload)?;
+        let output = compact::Output { writer, upload };
+        let written = compact::rewrite(&objects, &inputs, &schema, By::Name, |_| Ok(None), output, claim)?;
         let values = &group[0].0.partition_values;
         let file = DataFile {
             path: key,
@@ -191,14 +225,13 @@ impl DeltaCommitter {
             self.advance()?;
             let mut touched = false;
             each_since(&self.log, &self.snapshot, |action, _| {
-                let path = action.key.split('\0').next().unwrap_or_default();
-                touched |= paths.contains(&path);
+                touched |= paths.contains(&path_of(action));
                 Ok(())
             })?;
             if touched || self.unfit.is_some() {
                 return Ok(false);
             }
-            if self.commit_rewrite(&group, &file)? {
+            if self.commit_rewrite(group, &file)? {
                 return Ok(true);
             }
         }
@@ -267,4 +300,9 @@ impl DeltaCommitter {
             named("delta.rowTracking.materializedRowCommitVersionColumnName"),
         )
     }
+}
+
+/// The path of the file `action` adds or removes.
+fn path_of(action: &FileAction) -> &str {
+    action.key.split('\0').next().unwrap_or_default()
 }
