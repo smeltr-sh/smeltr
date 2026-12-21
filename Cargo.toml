@@ -212,6 +212,8 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 tracing-log = "0.2.0"
 parquet = { version = "60", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "zstd", "lz4", "snap", "flate2-rust_backend"] }
 arrow-array = "60"
+# Compaction casts a file written before the table widened a column, such as int to long, to the table's type.
+arrow-cast = "60"
 arrow-schema = "60"
 arrow-buffer = "60"
 arrow-select = "60"

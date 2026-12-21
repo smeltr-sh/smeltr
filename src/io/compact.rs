@@ -196,11 +196,10 @@ pub(crate) fn rewrite(
         &key,
     )?;
     let table = Arrow::Struct(schema.fields().clone());
+    // A file written before the table widened a column's type, such as int to long, holds the narrower type.
     let differ = |array: &ArrayRef, to: &Arrow| -> Result<ArrayRef, String> {
-        Err(format!(
-            "a column is {} in a file and {to} in the table",
-            array.data_type()
-        ))
+        arrow_cast::cast(array, to)
+            .map_err(|e| format!("a column is {} in a file and {to} in the table: {e}", array.data_type()))
     };
     let mut held = objects.memory.grant();
     let mut size = 0;
@@ -415,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn a_column_whose_type_differs_from_the_tables_fails_the_rewrite() {
+    fn a_column_written_before_the_table_widened_it_is_cast_to_the_tables_type() {
         let objects = objects();
         let file = RecordBatch::try_new(
             Arc::new(ArrowSchema::new(vec![Field::new("v", Arrow::Int32, true)])),
@@ -425,10 +424,24 @@ mod tests {
         let inputs = [put(&objects, "t/a.parquet", &file)];
         let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
         let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
-        let failed = rewrite(&objects, &inputs, &schema, By::Name, |_, _| Ok(None), writer, "lake");
-        assert_eq!(
-            failed.err().unwrap(),
-            "a column is Int32 in a file and Int64 in the table"
-        );
+        let written = rewrite(&objects, &inputs, &schema, By::Name, |_, _| Ok(None), writer, "lake").unwrap();
+        let bytes = (objects.runtime)
+            .block_on(async {
+                objects
+                    .store
+                    .get(&Path::from(written.key.as_str()))
+                    .await?
+                    .bytes()
+                    .await
+            })
+            .unwrap();
+        let read = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.column(0).as_primitive::<Int64Type>().values().to_vec(), [1]);
     }
 }

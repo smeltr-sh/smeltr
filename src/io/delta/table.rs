@@ -3207,13 +3207,19 @@ mod tests {
             vec![Arc::new(StringArray::from(values.to_vec()))],
         )
         .unwrap();
+        written_batch(table, committer, p, &batch)
+    }
+
+    /// A data file of `batch`, in partition `p` when it is given, as `committer` commits it.
+    fn written_batch(table: &Table, committer: &DeltaCommitter, p: Option<&str>, batch: &RecordBatch) -> DataFile {
+        let values = batch.num_rows();
         let mut bytes = Vec::new();
         let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
-        writer.write(&batch).unwrap();
+        writer.write(batch).unwrap();
         let metadata = writer.close().unwrap();
         let file = DataFile {
             size_bytes: bytes.len() as u64,
-            record_count: values.len() as u64,
+            record_count: values as u64,
             metadata: Some(Arc::new(metadata)),
             ..match p {
                 Some(p) => file(committer, &[&format!("p={p}")], &[("p", p)], None),
@@ -3314,6 +3320,75 @@ mod tests {
         let mut read = read;
         read.sort();
         expected.sort();
+        assert_eq!(read, expected);
+    }
+
+    #[test]
+    fn compaction_casts_a_file_written_before_its_column_was_widened_to_the_newer_files_type() {
+        let table = Table::new();
+        let record = st(&[("n", DataType::I64)]);
+        let mut committer = table.open(&record, &[]).unwrap();
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 1 << 20,
+        });
+        let batch = |column: ArrayRef| {
+            RecordBatch::try_new(
+                Arc::new(ArrowSchema::new(vec![Field::new(
+                    "n",
+                    column.data_type().clone(),
+                    true,
+                )])),
+                vec![column],
+            )
+            .unwrap()
+        };
+        // The older file, of ints, is the larger, so it comes first in its group.
+        let older = written_batch(
+            &table,
+            &committer,
+            None,
+            &batch(Arc::new(arrow_array::Int32Array::from_iter_values(0..30))),
+        );
+        let newer = written_batch(
+            &table,
+            &committer,
+            None,
+            &batch(Arc::new(arrow_array::Int64Array::from(vec![1 << 40]))),
+        );
+        for (file, modified) in [(&older, 1), (&newer, 2)] {
+            let mut add = committer.add(file, 0).unwrap();
+            add["modificationTime"] = json!(modified);
+            table.put(committer.snapshot.version + 1, &[json!({ "add": add })]);
+            committer.advance().unwrap();
+        }
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+
+        let version = committer.snapshot.version;
+        assert_eq!(committer.compact(Maintenance::Daily, an_hour()), Ok(1));
+        let actions = table.commit(version + 1).unwrap();
+        let path = Path::from(format!("tbl/{}", adds(&actions)[0]["path"].as_str().unwrap()));
+        let bytes = table
+            .runtime
+            .block_on(async { table.store.inner.get(&path).await.unwrap().bytes().await })
+            .unwrap();
+        let mut read: Vec<i64> = ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .build()
+            .unwrap()
+            .flat_map(|b| {
+                let b = b.unwrap();
+                assert_eq!(b.column(0).data_type(), &Arrow::Int64);
+                arrow_array::cast::AsArray::as_primitive::<arrow_array::types::Int64Type>(b.column(0))
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        read.sort();
+        let mut expected: Vec<i64> = (0..30).collect();
+        expected.push(1 << 40);
         assert_eq!(read, expected);
     }
 

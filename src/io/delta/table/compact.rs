@@ -32,6 +32,28 @@ pub(super) struct Rewrites {
     pub(super) file_bytes: usize,
 }
 
+/// Merges `field` into `fields`, so a struct holds every field either has, at any depth, as a field a writer added
+/// since one of the files was written is in the other. Of two other types, `field`'s wins.
+fn merge(fields: &mut Vec<Field>, field: &Field) {
+    let Some(at) = fields.iter().position(|f| f.name() == field.name()) else {
+        return fields.push(field.clone());
+    };
+    let data_type = match (fields[at].data_type(), field.data_type()) {
+        (Arrow::Struct(old), Arrow::Struct(new)) => {
+            let mut merged: Vec<Field> = old.iter().map(|f| f.as_ref().clone()).collect();
+            new.iter().for_each(|f| merge(&mut merged, f));
+            Arrow::Struct(merged.into())
+        }
+        (Arrow::List(old), Arrow::List(new)) => {
+            let mut merged = vec![old.as_ref().clone()];
+            merge(&mut merged, new);
+            Arrow::List(Arc::new(merged.remove(0)))
+        }
+        (_, new) => new.clone(),
+    };
+    fields[at] = field.clone().with_data_type(data_type);
+}
+
 /// A live data file, as the checkpoint's add action has it.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,6 +62,8 @@ struct Live {
     #[serde(default)]
     partition_values: BTreeMap<String, Option<String>>,
     size: u64,
+    /// When the file was written, in milliseconds since the epoch.
+    modification_time: i64,
     #[serde(default)]
     deletion_vector: Option<DeletionVector>,
     #[serde(default)]
@@ -110,20 +134,14 @@ impl DeltaCommitter {
         let objects = self.log.objects().clone();
         let (row_id, row_version) = self.materialized();
         let mut inputs = Vec::new();
-        let mut fields: Vec<Field> = Vec::new();
+        let mut schemas = Vec::new();
         for (live, _) in group {
             let path = checkpoint::object(&self.root, &live.path)?;
             let mut held = objects.memory.grant();
             let footer = table::footer(&objects, &path, live.size, &mut held)?;
             let arrow = parquet_to_arrow_schema(footer.file_metadata().schema_descr(), None)
                 .map_err(|e| format!("{path} is no Parquet file this writer reads: {e}"))?;
-            // A later file's column wins: a column only widens.
-            for field in arrow.fields() {
-                match fields.iter().position(|f| f.name() == field.name()) {
-                    Some(at) => fields[at] = field.as_ref().clone(),
-                    None => fields.push(field.as_ref().clone()),
-                }
-            }
+            schemas.push((live.modification_time, arrow));
             let deleted = match &live.deletion_vector {
                 Some(dv) => checkpoint::deleted_rows(&self.log, &self.root, dv)?,
                 None => RoaringTreemap::new(),
@@ -137,6 +155,12 @@ impl DeltaCommitter {
                 },
                 live,
             ));
+        }
+        // Oldest first, so a column takes the newest file's type: a table's column types only widen.
+        schemas.sort_by_key(|(modified, _)| *modified);
+        let mut fields: Vec<Field> = Vec::new();
+        for field in schemas.iter().flat_map(|(_, arrow)| arrow.fields()) {
+            merge(&mut fields, field);
         }
         // The table's columns, in its order, as the files hold them: a column the table dropped is left out.
         let physical: Vec<&str> = self.schema.fields.iter().map(|f| f.physical_name()).collect();
@@ -282,4 +306,33 @@ impl DeltaCommitter {
 /// The path of the file `action` adds or removes.
 fn path_of(action: &FileAction) -> &str {
     action.key.split('\0').next().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_merge_keeps_each_nested_field_any_file_has_whichever_comes_first() {
+        let user = |names: &[&str]| {
+            let fields: Vec<Field> = names.iter().map(|n| Field::new(*n, Arrow::Utf8, true)).collect();
+            Field::new("user", Arrow::Struct(fields.into()), true)
+        };
+        let users = |names: &[&str]| {
+            Field::new_list(
+                "users",
+                Field::new_list_field(user(names).data_type().clone(), true),
+                true,
+            )
+        };
+        // The older file, read first, lacks `email`, and a newer one lacks `name`.
+        let mut fields = Vec::new();
+        for file in [
+            vec![user(&["name"]), users(&["name"])],
+            vec![user(&["email"]), users(&["email"])],
+        ] {
+            file.iter().for_each(|f| merge(&mut fields, f));
+        }
+        assert_eq!(fields, [user(&["name", "email"]), users(&["name", "email"])]);
+    }
 }
