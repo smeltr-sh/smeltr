@@ -21,7 +21,7 @@ use smeltr::io::postgres::{PostgresConnection, PostgresDriver};
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{SecretRef, Tls};
 use smeltr::io::sql::{Dialect, Poll, Query, ReadFrom, Statement};
-use smeltr::io::sql_source::Encrypted;
+use smeltr::io::sql_connection::Encrypted;
 use smeltr::io::sql_source::{Driver, Mode, Position, SqlSource, SqlSourceConfig, Start, Verdict};
 use smeltr::io::trust::Side;
 use smeltr::io::values::Value;

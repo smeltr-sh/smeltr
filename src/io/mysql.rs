@@ -17,10 +17,8 @@ use mysql_async::{ClientIdentity, Column, Conn, Opts, OptsBuilder, Params, SslOp
 
 use super::IoError;
 use super::sql::{Dialect, Statement};
-use super::sql_source::{
-    AsText, CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Described, Driver, DriverGrant, Encrypted, Failure, Rows,
-    STATEMENT_MARGIN, Shell, Verdict, cast_unreadable, text_at,
-};
+use super::sql_connection::{CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Encrypted, Failure, STATEMENT_MARGIN, Shell};
+use super::sql_source::{AsText, Described, Driver, DriverGrant, Rows, Verdict, cast_unreadable, text_at};
 use super::values::Value;
 use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded};
@@ -304,7 +302,7 @@ LIMIT 1";
 fn message(e: &mysql_async::Error) -> String {
     match e {
         mysql_async::Error::Server(s) => s.message.clone(),
-        other => super::sql_source::cause(other),
+        other => super::sql_connection::cause(other),
     }
 }
 
