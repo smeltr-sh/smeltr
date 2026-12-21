@@ -95,8 +95,8 @@
         >
         <tr
           ><th scope="row">raw</th><td
-            >Each record is sent as one line of text. Every line gets the destination's index, host,
-            source and sourcetype.</td
+            >Each record is sent as one line of text. Every line gets the destination's host, source
+            and sourcetype. <code>__destination.index</code> picks the index.</td
           ></tr
         >
       </tbody>

@@ -109,7 +109,7 @@ const OPTIONS: &[&str] = &[
     "row.array",
     "row.null",
     "row.placement",
-    "row.placementRefused",
+    "row.placementOwnRequest",
     "row.text",
     "row.textLossy",
     "row.bytes",
@@ -746,8 +746,6 @@ fn canonical(v: &Value) -> String {
 struct Sent {
     row: OwnedRecord,
     landed: Option<Landed>,
-    /// What the refusal of a row refused before it is sent must say.
-    refused_for: Option<String>,
 }
 
 /// Text with what JSON escapes and what a line break would split, or, live, what Splunk keeps as it is.
@@ -873,7 +871,7 @@ fn row_for(
         } else {
             vec!["main", "routed", "a\",\"event\":\"forged"]
         };
-        // On the raw endpoint a row naming the destination's own index is the one that lands.
+        // On the raw endpoint a row naming the destination's own index shares its request.
         if c.endpoint == Endpoint::Raw
             && let Some(own) = c.index.as_deref()
         {
@@ -893,9 +891,11 @@ fn row_for(
     };
 
     if c.endpoint == Endpoint::Raw {
-        // Each row is one line of the body, and the destination's own fields are the query.
+        // Each row is one line of the body, and the destination's own fields are the query, its index the row's where
+        // it names one.
+        let index = placement.clone().or(c.index.clone());
         let query: BTreeMap<String, String> = [
-            ("index", &c.index),
+            ("index", &index),
             ("sourcetype", &c.sourcetype),
             ("source", &c.source),
             ("host", &c.host),
@@ -927,26 +927,12 @@ fn row_for(
                 unreachable!("a Splunk HEC destination writes a record, text or bytes")
             }
         };
-        // The raw endpoint files every row of a request under the destination's index, so a row naming another is
-        // refused alone, before it is sent.
-        if let Some(own) = placement.as_ref().filter(|p| Some(*p) != c.index.as_ref()) {
-            cov.reach("row.placementRefused");
-            let filed = c
-                .index
-                .as_deref()
-                .map_or("the token's default index".to_string(), |i| format!("{i:?}"));
-            return Sent {
-                row: row(value),
-                landed: None,
-                refused_for: Some(format!(
-                    "names the index {own:?}, and the raw endpoint files every row under {filed}"
-                )),
-            };
+        if placement.as_ref().is_some_and(|p| Some(p) != c.index.as_ref()) {
+            cov.reach("row.placementOwnRequest");
         }
         return Sent {
             row: row(value.clone()),
             landed: Some(Landed::Raw { query, line: value }),
-            refused_for: None,
         };
     }
 
@@ -1051,7 +1037,6 @@ fn row_for(
     Sent {
         row: row(value),
         landed: (!blank).then_some(Landed::Event(Value::Object(envelope))),
-        refused_for: None,
     }
 }
 
@@ -1087,33 +1072,15 @@ fn batches_for(
         .collect()
 }
 
-/// Checks that each batch refused exactly the rows HEC refuses, and a row refused before it is sent for its reason.
+/// Checks that each batch refused exactly the rows HEC refuses.
 fn check_refused(sent: &[Vec<Sent>], refused: &[Vec<Rejection>]) -> Result<(), String> {
-    destination::check_refused(sent, refused, |s| s.landed.is_none())?;
-    for (batch, rows) in sent.iter().enumerate() {
-        for Rejection { doc, reason, .. } in &refused[batch] {
-            if let Some(says) = &rows[*doc].refused_for
-                && !reason.contains(says.as_str())
-            {
-                return Err(format!(
-                    "batch {batch}: row {doc} refused as {reason:?}, not for {says:?}"
-                ));
-            }
-        }
-    }
-    Ok(())
+    destination::check_refused(sent, refused, |s| s.landed.is_none())
 }
 
-/// Whether every row of `sent` is refused before it is sent, so no request goes at all.
-fn none_sent(sent: &[Vec<Sent>]) -> bool {
-    sent.iter().flatten().all(|s| s.refused_for.is_some())
-}
-
-/// Whether `refused` holds every row of `sent`: each refused before it went, or refused saying `says`.
+/// Whether `refused` holds every row of `sent`, each refused saying `says`.
 fn refused_saying(sent: &[Vec<Sent>], refused: &[Vec<Rejection>], says: &str) -> bool {
     sent.iter().zip(refused).all(|(rows, refused)| {
-        refused.len() == rows.len()
-            && (refused.iter()).all(|r| rows[r.doc].refused_for.is_some() || r.reason.contains(says))
+        refused.len() == rows.len() && (refused.iter()).all(|r| r.reason.contains(says))
     })
 }
 
@@ -1790,13 +1757,9 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
         reached.forget_where(|n| n.starts_with("row.") || n == "batches.several");
         let says = mismatch_says(token_acks);
         return match written {
-            Ok(refused) if !none_sent(&sent) && refused_saying(&sent, &refused, says) && seen.landed.is_empty() => {
+            Ok(refused) if refused_saying(&sent, &refused, says) && seen.landed.is_empty() => {
                 reached.reach(mismatch_option(c));
                 Ok(())
-            }
-            // Every row was refused before a request went, so the token was never asked.
-            Ok(refused) if none_sent(&sent) && seen.landed.is_empty() => {
-                check_refused(&sent, &refused).map_err(|e| format!("{e}\n{json}"))
             }
             Err(e) => Err(format!(
                 "on a token with acknowledgement {token_acks}, failed with {e}\n{json}"
@@ -1850,7 +1813,7 @@ fn live_options() -> Vec<&'static str> {
                     "token.lineBreak",
                     "token.pastedNewline",
                     "token.pastedScheme",
-                    "row.placementRefused",
+                    "row.placementOwnRequest",
                     "row.filedOther",
                     "row.textLossy",
                     "row.bytes",
@@ -2043,7 +2006,7 @@ fn live_seed(seed: u64, s: &live::Splunk, reached: &mut Reached) -> Result<(), S
         reached.forget_where(|n| n.starts_with("row.") || n == "batches.several" || overwritten(n));
         let says = mismatch_says(token_acks);
         return match written {
-            Ok(refused) if !none_sent(&sent) && refused_saying(&sent, &refused, says) => {
+            Ok(refused) if refused_saying(&sent, &refused, says) => {
                 // Nothing went out, so nothing turns up in the time a sent event takes to be searchable.
                 let found = search(s, &marker, |f| !f.is_empty(), Duration::from_secs(10))?;
                 if !found.is_empty() {
@@ -2052,8 +2015,6 @@ fn live_seed(seed: u64, s: &live::Splunk, reached: &mut Reached) -> Result<(), S
                 reached.reach(mismatch_option(c));
                 Ok(())
             }
-            // Every row was refused before a request went, so the token was never asked.
-            Ok(refused) if none_sent(&sent) => check_refused(&sent, &refused).map_err(|e| format!("{e}\n{json}")),
             Err(e) => Err(format!(
                 "on a token with acknowledgement {token_acks}, failed with {e}\n{json}"
             )),

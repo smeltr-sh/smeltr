@@ -514,20 +514,15 @@
         {#if toEvent}
           A document's own <code>{key}</code> wins.
         {:else}
-          Every record gets this <code>{key}</code>.
-          {#if key === 'index'}
-            Smeltr refuses records that set a different <code>__destination.index</code>.
-          {:else}
-            Leave it blank to omit it from the request.
-          {/if}
+          Every record gets this <code>{key}</code>. Leave it blank to omit it from the request.
         {/if}
       {/snippet}
       <Field
         optional
         field={key}
         label={key}
-        overriddenBy={key === 'index' && toEvent ? '__destination.index' : undefined}
-        help={key !== 'index' || !toEvent ? keyHelp : undefined}
+        overriddenBy={key === 'index' ? '__destination.index' : undefined}
+        help={key !== 'index' ? keyHelp : undefined}
       >
         <input
           type="text"

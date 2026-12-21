@@ -1721,7 +1721,8 @@ pub enum Endpoint {
     #[default]
     Event,
     /// `/services/collector/raw`: each document as one line of text, which Splunk breaks and timestamps by its
-    /// sourcetype. Index, host, source and sourcetype are the destination's, the same for every line.
+    /// sourcetype. Host, source and sourcetype are the destination's, the same for every line; the index is the
+    /// request's, so each index a batch names goes in a request of its own.
     Raw,
 }
 

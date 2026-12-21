@@ -163,7 +163,7 @@ it.each([
   [
     'index',
     'raw',
-    'Every record gets this index. Smeltr refuses records that set a different __destination.index.',
+    'A pipeline that sets __destination.index on a row overrides this setting for that row.',
   ],
 ] as const)(
   'explains a Splunk HEC destination’s %s on the %s endpoint',
