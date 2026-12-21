@@ -70,7 +70,7 @@
         "items": [
           {
             "text": "A new PostgreSQL destination writes each record as a row of a table you create, each field to the column of the same name. A row the table refuses, such as one that breaks a constraint, is refused alone. The rest of its batch is written.",
-            "prs": []
+            "prs": [1649]
           },
           {
             "text": "An Iceberg destination now writes each column's statistics as the table's metrics settings ask: `write.metadata.metrics.default`, `write.metadata.metrics.column.<name>` and `write.metadata.metrics.max-inferred-column-defaults`. A table that sets none gets statistics for its first 100 columns and none for the rest. This keeps the manifests of a table with many columns small. Before, every column got statistics, with a string's bounds cut to 16 characters, whatever the table set.",
