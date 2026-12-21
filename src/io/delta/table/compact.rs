@@ -59,7 +59,7 @@ fn merge(fields: &mut Vec<Field>, field: &Field) {
 
 /// The live files compaction may rewrite, and the grant that holds them.
 pub(super) struct LiveFiles {
-    /// Each file's add action, as it is read and as the checkpoint has it.
+    /// Each file's add action, as the checkpoint has it.
     pub(super) files: Vec<(Live, Value)>,
     pub(super) held: MemoryGrant,
 }
@@ -114,7 +114,7 @@ impl DeltaCommitter {
                 Err(why) => failed = failed.or(Some(why)),
             }
         }
-        // The live files are given back only once every group is done with them.
+        // The live files are given back only once every group is rewritten or skipped.
         drop(held);
         failed.map_or(Ok(rewritten), Err)
     }
@@ -139,7 +139,7 @@ impl DeltaCommitter {
                     let live: Live = serde_json::from_value(add.clone())
                         .map_err(|e| format!("an add action of a checkpoint: {e}"))?;
                     if !changed.contains(&live.path) {
-                        // The add's JSON text is about what its parsed copy takes.
+                        // The add's JSON text stands in for the size of its parsed copy, which is not measured.
                         let bytes = add.to_string().len() + size_of::<Live>();
                         self.log.objects().grow(&mut held, bytes)?;
                         files.push((live, add));
@@ -158,7 +158,7 @@ impl DeltaCommitter {
         let (row_id, row_version) = self.materialized();
         let mut inputs = Vec::new();
         let mut schemas = Vec::new();
-        // Holds the group's deletion vectors until it is rewritten.
+        // Holds the group's deletion vectors until the group is rewritten.
         let mut vectors_held = objects.memory.grant();
         for (live, _) in group {
             let path = checkpoint::object(&self.root, &live.path)?;

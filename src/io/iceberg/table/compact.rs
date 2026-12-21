@@ -115,7 +115,7 @@ impl IcebergCommitter {
                 Err(why) => failed = failed.or(Some(why)),
             }
         }
-        // The listed files are given back only once every group is done with them.
+        // The listed files are given back only once every group is rewritten or skipped.
         drop(held);
         failed.map_or(Ok(rewritten), Err)
     }
@@ -159,7 +159,7 @@ impl IcebergCommitter {
         let at_id = |id: i32| column_of(&schema, id);
         let mut inputs = Vec::new();
         let mut equality: Vec<Vec<(Vec<usize>, Deleted)>> = Vec::new();
-        // Holds the deletes read for the group until it is rewritten.
+        // Holds the deletes read for the group until the group is rewritten.
         let mut held = self.objects.memory.grant();
         for (file, deletes) in group.iter().zip(deletes) {
             let path = self.location.key_of(&file.entry.file_path)?;
@@ -386,7 +386,7 @@ impl IcebergCommitter {
     }
 
     /// The keys of the rows the equality delete file `delete` deletes, by its `equality_ids` in their order. `held`
-    /// grows by what they take.
+    /// grows by the bytes the keys take. Err when the file cannot be read or the account has no room.
     fn equality_deleted(&self, delete: &DataFileEntry, held: &mut MemoryGrant) -> Result<Deleted, String> {
         let path = self.location.key_of(&delete.file_path)?;
         let mut deleted = Deleted::new();
