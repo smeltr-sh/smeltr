@@ -184,8 +184,8 @@ closed object type keeps its fields and drops each such key, silently: the
 type says so. An array type takes a single value as an array of one, so a
 record that holds one where others hold several still fits. Text under an
 object type is the object's `#text`, as XML writes an element that has
-attributes. A closed object type that does not name `#text` refuses it. A blank value under a
-declared number, bool, datetime or duration is nothing: the field is null
+attributes. A closed object type that does not name `#text` refuses it. A
+blank value under a declared number, bool, datetime or duration is nothing: the field is null
 and the record is clean. A declared `str` keeps the empty text. A time with no format,
 declared or given to `parseTime`, is recognized from its text, and a batch
 whose rows share one format pays for that search once, not once a row. A
