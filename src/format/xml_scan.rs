@@ -18,6 +18,7 @@ use quick_xml::reader::Reader;
 
 use crate::core::buffer::check;
 use crate::core::column::DataType;
+use crate::core::keys::Keys;
 use crate::format::json::MAX_NESTING;
 use crate::format::json_scan::Sink;
 use crate::format::spread::Step;
@@ -246,15 +247,17 @@ pub(crate) fn unescape(text: &str) -> Cow<'_, str> {
 
 /// `children`, grouped by name in the order each name first appears: same-named siblings are one value.
 fn groups<'d>(children: &[usize], elements: &[Element<'d>]) -> Vec<(Cow<'d, str>, Vec<usize>)> {
-    let mut groups: Vec<(Cow<'d, str>, Vec<usize>)> = Vec::new();
+    let mut groups: Keys<Cow<'d, str>, Vec<usize>> = Keys::default();
     for &c in children {
         let name = &elements[c].name;
-        match groups.iter_mut().find(|(n, _)| n == name) {
-            Some((_, group)) => group.push(c),
-            None => groups.push((name.clone(), vec![c])),
+        match groups.find(name) {
+            Some(g) => groups.at_mut(g).expect("a found name is held").1.push(c),
+            None => {
+                groups.push(name.clone(), vec![c]);
+            }
         }
     }
-    groups
+    groups.into_iter().collect()
 }
 
 /// The type a value written at a name takes its shape from: the element of an array, a struct's field.
@@ -292,7 +295,7 @@ impl<'d> Scratch<'d> {
                 let ty = sink.typed().cloned();
                 let (out, _, split) = sink.copy();
                 // A key holding a dot splits only in a walk key by key.
-                if split && group.len() == 1 && !self.bare(last) {
+                if split && group.len() == 1 && ty.is_none() && !self.bare(last) {
                     sink.uncopy();
                     self.lay_keys(last, sink);
                 } else {
@@ -419,13 +422,17 @@ mod tests {
         assert_eq!(doc.text(None, "Code"), Some("QueueNotFound"));
     }
 
-    /// What a preview suggests is the most general shape the records showed: an element that some records write with
-    /// an attribute is the object, and its text is a guess at what it holds.
-    #[test]
-    fn a_preview_suggests_the_object_where_some_records_add_an_attribute() {
+    /// Run an XML Parser step of `_raw` into the record over `rows`, and hand `check` the batch, the step's open
+    /// object and what a preview tallied.
+    fn parse_rows(
+        split_dots: bool,
+        produces: Vec<std::sync::Arc<crate::schema::Schema>>,
+        rows: &[&[u8]],
+        check: impl FnOnce(&crate::core::batch::Batch, &crate::plan::compile::ParseObject, &crate::core::tally::FieldTally),
+    ) {
         use crate::core::batch::{Batch, SLOT_RAW};
         use crate::core::buffer::BufferPool;
-        use crate::core::column::{DataType, StrBuilder, VarType};
+        use crate::core::column::{StrBuilder, VarType};
         use crate::core::ctx::Ctx;
         use crate::core::error::ErrorSink;
         use crate::core::id::FunctionId;
@@ -442,14 +449,14 @@ mod tests {
                 FunctionKind::Parser {
                     input: "_raw".into(),
                     into: crate::plan::tree::ROOT.to_string(),
-                    kind: ParserKind::Xml { split_dots: false },
+                    kind: ParserKind::Xml { split_dots },
                     declared: Vec::new(),
                 },
             ))],
             step_ids: vec!["p".into()].into(),
             lookup_tables: Default::default(),
             grok_patterns: Default::default(),
-            produces: Vec::new(),
+            produces,
         };
         let plan = compile(&p, &crate::plan::fields::SourceMeta::KAFKA).expect("compiles");
         let (fields, objects) = plan
@@ -464,10 +471,6 @@ mod tests {
                 _ => None,
             })
             .expect("a parse");
-        let rows = [
-            b"<Event><System><EventID>4624</EventID></System></Event>".as_slice(),
-            b"<Event><System><EventID Qualifiers=\"0\">4625</EventID></System></Event>".as_slice(),
-        ];
         let mut pool = BufferPool::new();
         let mut errors = ErrorSink::new();
         let mut batch = Batch::new(&plan.slot_layout, rows.len(), 0);
@@ -482,7 +485,7 @@ mod tests {
         let mut ctx = Ctx::new(&mut pool, &mut errors).tallying(&mut tally);
         let every = vec![true; rows.len()];
         spread::parse_batch(
-            json_parse::Xml(false),
+            json_parse::Xml(split_dots),
             SLOT_RAW,
             &fields,
             &objects,
@@ -490,28 +493,71 @@ mod tests {
             &mut batch,
             &mut ctx,
         );
-
-        let [parse] = tally.parses() else {
-            panic!("one parser step ran")
-        };
-        let suggested = |name: &str| {
-            parse
-                .fields
-                .iter()
-                .find(|s| s.name == name)
-                .map(|s| s.suggested.clone())
-        };
-        assert_eq!(
-            suggested("Event.System.EventID.#text"),
-            Some(DataType::I64),
-            "both records' text"
-        );
-        assert_eq!(suggested("Event.System.EventID.@Qualifiers"), Some(DataType::I64));
-        assert_eq!(
-            suggested("Event.System.EventID"),
-            None,
-            "the text alone is folded into the object"
-        );
+        check(&batch, &objects[0], &tally);
         batch.reclaim(&mut pool);
+    }
+
+    /// What a preview suggests is the most general shape the records showed: an element that some records write with
+    /// an attribute is the object, and its text is a guess at what it holds.
+    #[test]
+    fn a_preview_suggests_the_object_where_some_records_add_an_attribute() {
+        let rows = [
+            b"<Event><System><EventID>4624</EventID></System></Event>".as_slice(),
+            b"<Event><System><EventID Qualifiers=\"0\">4625</EventID></System></Event>".as_slice(),
+        ];
+        parse_rows(false, Vec::new(), &rows, |_, _, tally| {
+            let [parse] = tally.parses() else {
+                panic!("one parser step ran")
+            };
+            let suggested = |name: &str| {
+                parse
+                    .fields
+                    .iter()
+                    .find(|s| s.name == name)
+                    .map(|s| s.suggested.clone())
+            };
+            assert_eq!(
+                suggested("Event.System.EventID.#text"),
+                Some(DataType::I64),
+                "both records' text"
+            );
+            assert_eq!(suggested("Event.System.EventID.@Qualifiers"), Some(DataType::I64));
+            assert_eq!(
+                suggested("Event.System.EventID"),
+                None,
+                "the text alone is folded into the object"
+            );
+        });
+    }
+
+    /// A type a produced schema gives a name shapes its element under split dots as it does without.
+    #[test]
+    fn a_schema_type_holds_under_split_dots() {
+        use crate::config_file::{SchemaDto, SchemaFieldDto};
+        let schema = crate::schema::read(&SchemaDto {
+            id: "s".into(),
+            fields: vec![SchemaFieldDto {
+                field: "n".into(),
+                ty: "i64".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        parse_rows(
+            true,
+            vec![std::sync::Arc::new(schema)],
+            &[b"<n a=\"x\">42</n>"],
+            |batch, object, _| {
+                let row = crate::format::tag::decode(batch.peek(object.out).variant().unwrap().get(0));
+                assert_eq!(
+                    row,
+                    Some(crate::format::tag::Tag::Object(vec![(
+                        "n".into(),
+                        crate::format::tag::Tag::I64(42)
+                    )]))
+                );
+            },
+        );
     }
 }
