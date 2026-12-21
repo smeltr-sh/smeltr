@@ -726,7 +726,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["worker-1", "onprem-docker"],
-            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. The certificate's key must be RSA, ECDSA (P-256, P-384 or P-521) or ML-DSA."
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. The certificate's key must be RSA (2048 to 8192 bits), ECDSA (P-256, P-384 or P-521) or ML-DSA."
           },
           {
             "name": "trustAnchorArn",
@@ -1104,7 +1104,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["worker-1", "onprem-docker"],
-            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. The certificate's key must be RSA, ECDSA (P-256, P-384 or P-521) or ML-DSA."
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. The certificate's key must be RSA (2048 to 8192 bits), ECDSA (P-256, P-384 or P-521) or ML-DSA."
           },
           {
             "name": "trustAnchorArn",
@@ -6539,7 +6539,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["worker-1", "onprem-docker"],
-            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. The certificate's key must be RSA, ECDSA (P-256, P-384 or P-521) or ML-DSA."
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. The certificate's key must be RSA (2048 to 8192 bits), ECDSA (P-256, P-384 or P-521) or ML-DSA."
           },
           {
             "name": "trustAnchorArn",
@@ -7232,7 +7232,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["worker-1", "onprem-docker"],
-            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. The certificate's key must be RSA, ECDSA (P-256, P-384 or P-521) or ML-DSA."
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. The certificate's key must be RSA (2048 to 8192 bits), ECDSA (P-256, P-384 or P-521) or ML-DSA."
           },
           {
             "name": "trustAnchorArn",
@@ -7551,7 +7551,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["worker-1", "onprem-docker"],
-            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. The certificate's key must be RSA, ECDSA (P-256, P-384 or P-521) or ML-DSA."
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. The certificate's key must be RSA (2048 to 8192 bits), ECDSA (P-256, P-384 or P-521) or ML-DSA."
           },
           {
             "name": "trustAnchorArn",

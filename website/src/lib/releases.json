@@ -77,7 +77,7 @@
         "title": "Sources and destinations",
         "items": [
           {
-            "text": "Smeltr now signs in to IAM Roles Anywhere with a certificate whose key is ECDSA P-384 or P-521.",
+            "text": "You can now use certificates with ECDSA P-384 or P-521 keys to sign in to IAM Roles Anywhere.",
             "prs": [1661]
           },
           {
