@@ -310,7 +310,8 @@ impl Destination for PostgresTable {
 
     /// Reads the table, the first time and after a send found it changed.
     fn prepare(&self, _records: &[OwnedRecord]) -> Result<(), IoError> {
-        if self.shape.read().is_some() {
+        // A table that did not fit is read again, so one the admin fixes is written without a restart.
+        if matches!(*self.shape.read(), Some(Ok(_))) {
             return Ok(());
         }
         let shape = match &self.record {

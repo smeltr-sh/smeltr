@@ -1088,10 +1088,10 @@ fn a_table_destination_writes_each_row_and_refuses_alone_those_the_table_cannot_
 }
 
 #[test]
-fn a_table_that_lacks_a_column_for_a_field_refuses_every_row_with_what_it_lacks() {
-    let Some((host, port)) =
-        live::postgres("a_table_that_lacks_a_column_for_a_field_refuses_every_row_with_what_it_lacks")
-    else {
+fn a_table_that_lacks_a_column_for_a_field_refuses_every_row_with_what_it_lacks_until_it_is_fixed() {
+    let Some((host, port)) = live::postgres(
+        "a_table_that_lacks_a_column_for_a_field_refuses_every_row_with_what_it_lacks_until_it_is_fixed",
+    ) else {
         return;
     };
     let owner = Owner::connect(&host, port);
@@ -1107,6 +1107,14 @@ fn a_table_that_lacks_a_column_for_a_field_refuses_every_row_with_what_it_lacks(
     let refused = deliver(d.as_ref(), &rows(&plan, &[r#"{"id": 1}"#]));
     assert_eq!(refused.len(), 1);
     assert!(refused[0].1.contains("extra"), "{refused:?}");
+    owner.run(&format!(
+        "ALTER TABLE {table} ADD COLUMN extra text, ALTER COLUMN must DROP NOT NULL"
+    ));
+    assert_eq!(deliver_as(d.as_ref(), 2, &rows(&plan, &[r#"{"id": 2}"#])), []);
+    assert_eq!(
+        owner.one(&format!("SELECT string_agg(id::text, ',') FROM {table}")),
+        "2"
+    );
 }
 
 #[test]
