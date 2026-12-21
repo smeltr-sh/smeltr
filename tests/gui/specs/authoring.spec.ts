@@ -4769,6 +4769,10 @@ test('A10: a PostgreSQL destination is added from its form and saved as the lead
   await expect(admin.getByText(/Create the table first/)).toBeVisible();
   await admin.screenshot({ path: test.info().outputPath('postgres-destination-table-help.png') });
   await dialog.getByRole('button', { name: 'About table', exact: true }).click();
+  await dialog.getByRole('button', { name: 'About user', exact: true }).click();
+  await expect(admin.getByText(/INSERT on the table and USAGE on its schema/)).toBeVisible();
+  await admin.screenshot({ path: test.info().outputPath('postgres-destination-user-help.png') });
+  await dialog.getByRole('button', { name: 'About user', exact: true }).click();
   await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
   await admin.screenshot({ path: test.info().outputPath('postgres-destination-advanced.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
