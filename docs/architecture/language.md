@@ -191,7 +191,8 @@ convert through base64, and text that is not base64 refuses. One element that re
 whole array; a leaf the object lacks is null, and a key an open object type
 does not name is kept as it arrived, among the object's unclaimed fields. A
 closed object type keeps its fields and drops each such key, silently: the
-type says so. A blank value under a declared number, bool, datetime or duration is nothing: the field is null
+type says so. A blank value under a
+declared number, bool, datetime or duration is nothing: the field is null
 and the record is clean. A declared `str` keeps the empty text. A time with no format,
 declared or given to `parseTime`, is recognized from its text, and a batch
 whose rows share one format pays for that search once, not once a row. A
