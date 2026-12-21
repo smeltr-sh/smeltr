@@ -18,6 +18,9 @@ use crate::format::bytes_text::BytesForm;
 use crate::format::tag::{self, Bytes, Emit, Tag};
 use crate::ops::convert::{parse_bool, parse_f64, parse_i64, read_time, round_i64, timeparse_duration};
 use crate::ops::timeparse::parse_epoch_digits;
+
+/// The key an object type keeps text under, where text or a scalar arrives in its place.
+pub(crate) const TEXT: &str = "#text";
 use crate::plan::config::TimeSource;
 
 /// One value on its way into a column: a text parser's field, a tag another parser typed already, or a value's
@@ -190,6 +193,19 @@ impl TypedBuilder {
         if is_empty(cell, self.blank_is_null) {
             return self.set_null(row, pool);
         }
+        // Text under an object type that can hold `#text` is that text, as XML writes an element that has attributes.
+        // A closed object without one refuses it, rather than drop it.
+        let text = match cell {
+            Cell::Text { text, .. } => Some(Cow::Borrowed(text)),
+            Cell::Tag(Tag::Str(s)) => Some(Cow::Borrowed(s.as_ref())),
+            _ => None,
+        };
+        if let (Store::Struct { fields, open, .. }, Some(t)) = (&self.store, text)
+            && (*open || fields.iter().any(|(name, _)| name == TEXT))
+        {
+            let object = Tag::Object(vec![(Cow::Borrowed(TEXT), Tag::Str(t))]);
+            return self.set(row, Cell::Tag(&object), pool);
+        }
         self.open_row(row, pool);
         let (fits, kind) = self.write(row, cell, pool);
         self.close_row(row, fits, kind);
@@ -308,12 +324,14 @@ impl TypedBuilder {
                 }
                 (bytes.is_some(), arrived(cell, false, Kind::Str))
             }
-            // An array or an object the column takes apart arrives through `Slot`; anything else here does not fit.
+            // An array arrives through `Slot`. Any other value is the list's one element.
             Store::List { offsets, valid, child } => {
-                offsets.push(child.filled as u32);
-                valid.push(false);
-                (false, arrived(cell, false, Kind::Array))
+                let before = child.failed.len();
+                child.set(child.filled, cell, pool);
+                let fits = end_list(offsets, valid, child, before);
+                (fits, arrived(cell, false, Kind::Array))
             }
+            // An object arrives through `Slot`, and text or a scalar as an object holding it. An array does not fit.
             Store::Struct { unclaimed, .. } => {
                 unclaimed.push_null_grow(pool);
                 (false, arrived(cell, false, Kind::Object))
@@ -565,15 +583,11 @@ impl Emit for Slot<'_> {
         }
     }
 
-    // Every element must fit, or the row fails whole.
     fn end_array(&mut self, count: usize) {
         match self {
             Slot::Row(c) => match (&mut c.state, &mut c.b.store) {
                 (State::List { before }, Store::List { offsets, valid, child }) => {
-                    let fits = child.failed.len() == *before;
-                    child.failed.truncate(*before);
-                    offsets.push(child.filled as u32);
-                    valid.push(fits);
+                    let fits = end_list(offsets, valid, child, *before);
                     c.b.close_row(c.row, fits, Kind::Array);
                 }
                 (State::Whole(bytes), _) => {
@@ -826,6 +840,16 @@ fn bump(counts: &mut TagCounts, kind: Kind, up: bool) {
     } else {
         *slot -= 1;
     }
+}
+
+/// End a list's row, whose elements began at `before` of the child's failures. Every element must fit, or the row
+/// fails whole.
+fn end_list(offsets: &mut Vec<u32>, valid: &mut Vec<bool>, child: &mut TypedBuilder, before: usize) -> bool {
+    let fits = child.failed.len() == before;
+    child.failed.truncate(before);
+    offsets.push(child.filled as u32);
+    valid.push(fits);
+    fits
 }
 
 /// `values` written into a builder for `ty`, row by row: a column of `ty`, and the rows that did not fit.
@@ -1184,6 +1208,84 @@ mod tests {
             Tag::Array(vec![Some(object_tag(vec![("x", Tag::I64(1))]))]),
         )]);
         assert_eq!(tag::decode(v.variant().unwrap().get(0)), Some(want));
+        v.reclaim(&mut pool);
+        c.reclaim(&mut pool);
+    }
+
+    /// A lone value or object under an array type is the array's one element, converted as an element is: text, a
+    /// scalar and an object alike, at the top or inside an object. An element that does not fit fails its row.
+    #[test]
+    fn a_lone_value_is_an_arrays_one_element() {
+        let elem = DataType::Struct(vec![("n".into(), DataType::I64)], false);
+        let ty = DataType::Struct(
+            vec![
+                ("a".into(), DataType::Array(Box::new(DataType::I64))),
+                ("o".into(), DataType::Array(Box::new(elem))),
+            ],
+            false,
+        );
+        let row = object_tag(vec![
+            ("a", Tag::Str("7".into())),
+            ("o", object_tag(vec![("n", Tag::I64(1))])),
+        ]);
+        let mut pool = BufferPool::new();
+        let mut b = TypedBuilder::new(&ty, None, 0, 0, &mut pool);
+        b.set(0, Cell::Tag(&row), &mut pool);
+        b.set(1, Cell::Tag(&object_tag(vec![("a", Tag::Str("x".into()))])), &mut pool);
+        let (c, failed) = b.finish(2, &mut pool);
+        assert_eq!(failed.iter().map(|f| f.0).collect::<Vec<_>>(), vec![1]);
+        let v = tag::to_variant(&c, &mut pool);
+        let rows = v.variant().unwrap();
+        let want = object_tag(vec![
+            ("a", Tag::Array(vec![Some(Tag::I64(7))])),
+            ("o", Tag::Array(vec![Some(object_tag(vec![("n", Tag::I64(1))]))])),
+        ]);
+        assert_eq!(tag::decode(rows.get(0)), Some(want));
+        v.reclaim(&mut pool);
+        c.reclaim(&mut pool);
+
+        let (c, failed, mut pool) = {
+            let mut vb = Rows::new(2);
+            vb.set(0, Tag::I64(5));
+            vb.set(1, Tag::Str("x".into()));
+            built(vb, &DataType::Array(Box::new(DataType::I64)))
+        };
+        assert_eq!(failed, vec![1]);
+        let v = tag::to_variant(&c, &mut pool);
+        assert_eq!(
+            tag::decode(v.variant().unwrap().get(0)),
+            Some(Tag::Array(vec![Some(Tag::I64(5))]))
+        );
+        v.reclaim(&mut pool);
+        c.reclaim(&mut pool);
+    }
+
+    /// Text under an object type is the object's `#text`: a declared `#text` converts it, an open object without one
+    /// keeps it among its unclaimed fields, and a closed one without one refuses it. At the top and inside an object
+    /// alike. Any other scalar does not fit.
+    #[test]
+    fn text_under_an_object_type_is_its_text() {
+        let elem = DataType::Struct(vec![(TEXT.into(), DataType::I64), ("@a".into(), DataType::Str)], false);
+        let ty = DataType::Struct(
+            vec![("d".into(), elem), ("o".into(), DataType::Struct(vec![], true))],
+            false,
+        );
+        let row = object_tag(vec![("d", Tag::Str("42".into())), ("o", Tag::Str("x".into()))]);
+        let mut pool = BufferPool::new();
+        let mut b = TypedBuilder::new(&ty, None, 0, 0, &mut pool);
+        b.set(0, Cell::Tag(&row), &mut pool);
+        b.set(1, text("bob"), &mut pool);
+        b.set(2, Cell::Tag(&object_tag(vec![("d", Tag::I64(5))])), &mut pool);
+        let (c, failed) = b.finish(3, &mut pool);
+        assert_eq!(failed.iter().map(|f| f.0).collect::<Vec<_>>(), vec![1, 2]);
+        let v = tag::to_variant(&c, &mut pool);
+        let rows = v.variant().unwrap();
+        let want = object_tag(vec![
+            ("d", object_tag(vec![(TEXT, Tag::I64(42))])),
+            ("o", object_tag(vec![(TEXT, Tag::Str("x".into()))])),
+        ]);
+        assert_eq!(tag::decode(rows.get(0)), Some(want));
+        assert!(!rows.validity.is_valid(1));
         v.reclaim(&mut pool);
         c.reclaim(&mut pool);
     }

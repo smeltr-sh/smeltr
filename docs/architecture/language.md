@@ -165,10 +165,11 @@ and the record carries an exception.
   datetime  a time, recognized or by format  epoch   epoch   ·       keep      ·         ·      ·
   duration  a duration, recognized           micros  micros  ·       ·         keep      ·      ·
   bytes     base64, untrimmed                ·       ·       ·       ·         ·         keep   ·
-  array<T>  ·                                ·       ·       ·       ·         ·         ·      each element to T
-  struct    ·                                ·       ·       ·       ·         ·         ·      each declared leaf; the rest kept if open, else dropped
+  array<T>  one                              one     one     one     one       one       one    an array: each element to T; an object: one
+  struct    its #text                        ·       ·       ·       ·         ·         ·      each declared leaf; the rest kept if open, else dropped
 
   ·  refused: null and an exception
+  one  an array of that one element, converted to T
 ```
 
 An `f64` into `i64` rounds, half away from zero: `2.5` is `3` and `-2.5` is
@@ -180,7 +181,10 @@ convert through base64, and text that is not base64 refuses. One element that re
 whole array; a leaf the object lacks is null, and a key an open object type
 does not name is kept as it arrived, among the object's unclaimed fields. A
 closed object type keeps its fields and drops each such key, silently: the
-type says so. A blank value under a
+type says so. An array type takes a lone value as an array of one, so a
+record that holds one where others hold several still fits. Text under an
+object type is the object's `#text`, as XML writes an element that has
+attributes. A closed object type that does not name `#text` refuses it. A blank value under a
 declared number, bool, datetime or duration is nothing: the field is null
 and the record is clean. A declared `str` keeps the empty text. A time with no format,
 declared or given to `parseTime`, is recognized from its text, and a batch
