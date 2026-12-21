@@ -211,6 +211,7 @@ mod tests {
             "receiver",
             "roles_anywhere",
             "socket_receiver",
+            "sql_connection",
             "vended",
         ];
         // Each talks to no outside service.
