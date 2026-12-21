@@ -997,10 +997,12 @@ fn unfit_at(
                 let default = defaults.get(f);
                 // A file that keeps the other keys writes the batch's `OTHER_KEYS` column under the setting's name,
                 // which is the one column the rows lack by name.
-                let kept = (others == Others::Kept)
-                    .then(|| parent.column_by_name(OTHER_KEYS))
-                    .flatten();
-                match (parent.column_by_name(name).or(kept), to.data_type()) {
+                let kept = || {
+                    (others == Others::Kept)
+                        .then(|| parent.column_by_name(OTHER_KEYS))
+                        .flatten()
+                };
+                match (parent.column_by_name(name).or_else(kept), to.data_type()) {
                     (Some(child), _) if !to.is_nullable() && child.is_null(i) => null(&path),
                     (Some(child), t) => {
                         let variants = variants.and_then(|v| v.as_struct().column_by_name(name));
