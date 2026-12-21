@@ -13,8 +13,6 @@ use aws_lc_rs::digest::{SHA256, digest};
 use base64::Engine;
 use object_store::aws::AwsCredential;
 use object_store::client::HttpRequestBody;
-use rustls::SignatureScheme;
-use rustls::sign::Signer;
 
 use super::IoError;
 use super::secrets::HeldSecrets;
@@ -32,16 +30,10 @@ pub(crate) struct Certificate {
     intermediates: Option<String>,
     /// The leaf's serial number, in decimal.
     serial: String,
-    signer: Signing,
-}
-
-/// What signs the string to sign.
-enum Signing {
-    /// An RSA or ML-DSA key, through rustls.
-    Rustls(Box<dyn Signer>),
-    /// An ECDSA key, which signs over SHA-256 on every curve. A live probe found Roles Anywhere refusing a P-384
-    /// signature over SHA-384, and rustls pairs P-384 with SHA-384 alone.
-    Ecdsa(Ecdsa),
+    key: Key,
+    /// The name Roles Anywhere gives the algorithm the key signs with
+    /// (<https://docs.aws.amazon.com/rolesanywhere/latest/userguide/authentication-sign-process.html>).
+    algorithm: &'static str,
 }
 
 impl std::fmt::Debug for Certificate {
@@ -58,23 +50,13 @@ impl Certificate {
     pub(crate) fn held(of: &str, name: &str, secrets: &HeldSecrets) -> Result<Certificate, IoError> {
         let presented = super::trust::held_certificate(of, name, secrets)?;
         let refused = |why: String| IoError::transient(format!("{of}: the certificate {name:?} {why}"));
-        let signer = match Ecdsa::read(presented.key.secret_der()) {
-            Some(key) => Signing::Ecdsa(key),
-            None => rustls::crypto::aws_lc_rs::sign::any_supported_type(&presented.key)
-                .map_err(|e| refused(format!("has a key that cannot sign: {e}")))?
-                .choose_scheme(&[
-                    SignatureScheme::RSA_PKCS1_SHA256,
-                    SignatureScheme::ML_DSA_44,
-                    SignatureScheme::ML_DSA_65,
-                    SignatureScheme::ML_DSA_87,
-                ])
-                .map(Signing::Rustls)
-                .ok_or_else(|| refused(
-                    "has a key that is not RSA, ECDSA (P-256, P-384 or P-521) or ML-DSA; use a certificate with one of these \
-                     keys"
-                        .to_string(),
-                ))?,
-        };
+        let (key, algorithm) = Key::read(presented.key.secret_der()).ok_or_else(|| {
+            refused(
+                "has a key that is not RSA (2048 to 8192 bits), ECDSA (P-256, P-384 or P-521) or ML-DSA; use a \
+                 certificate with one of these keys"
+                    .to_string(),
+            )
+        })?;
         let (leaf, intermediates) = presented
             .chain
             .split_first()
@@ -103,21 +85,9 @@ impl Certificate {
                     .join(",")
             }),
             serial: parsed.tbs_certificate.serial.to_string(),
-            signer,
+            key,
+            algorithm,
         })
-    }
-
-    /// The name Roles Anywhere gives the algorithm this key signs with
-    /// (<https://docs.aws.amazon.com/rolesanywhere/latest/userguide/authentication-sign-process.html>).
-    fn algorithm(&self) -> &'static str {
-        let Signing::Rustls(signer) = &self.signer else {
-            return "AWS4-X509-ECDSA-SHA256";
-        };
-        match signer.scheme() {
-            SignatureScheme::RSA_PKCS1_SHA256 => "AWS4-X509-RSA-SHA256",
-            SignatureScheme::ML_DSA_44 | SignatureScheme::ML_DSA_65 | SignatureScheme::ML_DSA_87 => "AWS4-X509-MLDSA",
-            other => unreachable!("`held` chose {other:?}, which it does not offer"),
-        }
     }
 
     /// The CreateSession request for `role`, sent to `endpoint` in `region` at `now`, signed.
@@ -159,13 +129,9 @@ impl Certificate {
             sha256_hex(body.as_bytes())
         );
         let scope = format!("{date}/{region}/rolesanywhere/aws4_request");
-        let algorithm = self.algorithm();
+        let algorithm = self.algorithm;
         let to_sign = format!("{algorithm}\n{stamp}\n{scope}\n{}", sha256_hex(canonical.as_bytes()));
-        let signature = match &self.signer {
-            Signing::Rustls(signer) => signer.sign(to_sign.as_bytes()).map_err(|e| e.to_string()),
-            Signing::Ecdsa(key) => key.sign(to_sign.as_bytes()),
-        }
-        .map_err(|e| format!("signing: {e}"))?;
+        let signature = self.key.sign(to_sign.as_bytes()).map_err(|e| format!("signing: {e}"))?;
         let authorization = format!(
             "{algorithm} Credential={}/{scope}, SignedHeaders={signed}, Signature={}",
             self.serial,
@@ -184,58 +150,71 @@ impl Certificate {
     }
 }
 
-/// An ECDSA private key on P-256, P-384 or P-521, held by AWS-LC. A live test found Roles Anywhere accepting these
-/// three. It signs through AWS-LC's own API because neither rustls nor aws-lc-rs signs P-384 over SHA-256.
-struct Ecdsa(NonNull<openssl_sys::EVP_PKEY>);
+/// A private key held by AWS-LC. It signs through AWS-LC's own API because neither rustls nor aws-lc-rs signs P-384
+/// over SHA-256.
+struct Key(NonNull<openssl_sys::EVP_PKEY>);
 
 // SAFETY: AWS-LC lets one `EVP_PKEY` be used from any thread, and from several at once by functions that do not
 // mutate it (`openssl/evp.h`, "Public key objects"). `sign` calls only those, and `drop` runs when nothing else can.
-unsafe impl Send for Ecdsa {}
+unsafe impl Send for Key {}
 // SAFETY: as for `Send`.
-unsafe impl Sync for Ecdsa {}
+unsafe impl Sync for Key {}
 
-impl Ecdsa {
-    /// The key `der` holds, PKCS#8 or SEC1, when it is ECDSA on one of those curves. `None` for any other key.
-    fn read(der: &[u8]) -> Option<Ecdsa> {
+impl Key {
+    /// The key `der` holds, PKCS#8, SEC1 or PKCS#1, and the name of the algorithm it signs with. `None` for a key of a
+    /// type Roles Anywhere does not name, RSA outside 2048 to 8192 bits, or ECDSA on a curve but P-256, P-384 and
+    /// P-521, the three a live test found it accepting.
+    fn read(der: &[u8]) -> Option<(Key, &'static str)> {
         let mut at = der.as_ptr();
         let len = std::ffi::c_long::try_from(der.len()).ok()?;
         // SAFETY: `at` and `len` describe `der`, which outlives the call. A null `out` asks for a new key, which the
-        // returned `Ecdsa` owns and frees.
-        let key = Ecdsa(NonNull::new(unsafe {
+        // returned `Key` owns and frees.
+        let key = Key(NonNull::new(unsafe {
             openssl_sys::d2i_AutoPrivateKey(ptr::null_mut(), &mut at, len)
         })?);
         // SAFETY: `key` is live. `EVP_PKEY_get0_EC_KEY` answers null for a key that is not EC, and a live EC key's
         // group is live.
-        let curve = unsafe {
+        let (kind, curve, bits) = unsafe {
             let ec = openssl_sys::EVP_PKEY_get0_EC_KEY(key.0.as_ptr());
-            (!ec.is_null()).then(|| openssl_sys::EC_GROUP_get_curve_name(openssl_sys::EC_KEY_get0_group(ec)))
-        }?;
-        [
-            openssl_sys::NID_X9_62_prime256v1,
-            openssl_sys::NID_secp384r1,
-            openssl_sys::NID_secp521r1,
-        ]
-        .contains(&curve)
-        .then_some(key)
+            let curve =
+                (!ec.is_null()).then(|| openssl_sys::EC_GROUP_get_curve_name(openssl_sys::EC_KEY_get0_group(ec)));
+            (
+                openssl_sys::EVP_PKEY_id(key.0.as_ptr()),
+                curve,
+                openssl_sys::EVP_PKEY_bits(key.0.as_ptr()),
+            )
+        };
+        let algorithm = match (kind, curve) {
+            // The sizes aws-lc-rs, and so rustls, takes an RSA key in.
+            (openssl_sys::EVP_PKEY_RSA, _) if (2048..=8192).contains(&bits) => "AWS4-X509-RSA-SHA256",
+            (openssl_sys::EVP_PKEY_PQDSA, _) => "AWS4-X509-MLDSA",
+            (
+                openssl_sys::EVP_PKEY_EC,
+                Some(openssl_sys::NID_X9_62_prime256v1 | openssl_sys::NID_secp384r1 | openssl_sys::NID_secp521r1),
+            ) => "AWS4-X509-ECDSA-SHA256",
+            _ => return None,
+        };
+        Some((key, algorithm))
     }
 
-    /// `message` hashed with SHA-256 and signed, DER-encoded. `Err` when AWS-LC does not sign.
+    /// `message` signed, DER-encoded: hashed with SHA-256 first for RSA and for ECDSA on every curve, and as it is for
+    /// ML-DSA. A live probe found Roles Anywhere refusing a P-384 signature over SHA-384. `Err` when AWS-LC does not
+    /// sign.
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, String> {
-        // SAFETY: the key is live, and `EVP_PKEY_size`, `EVP_DigestSignInit` and `EVP_DigestSign` do not mutate it.
-        // `out` is as long as `EVP_PKEY_size` says a signature can be, and `len` says so. `EVP_MD_CTX_free` takes the
-        // context even when it is null, and runs once.
+        // SAFETY: the key is live, and `EVP_PKEY_id`, `EVP_PKEY_size`, `EVP_DigestSignInit` and `EVP_DigestSign` do not
+        // mutate it. `EVP_sha256` answers a static. `out` is as long as `EVP_PKEY_size` says a signature can be, and
+        // `len` says so. `EVP_MD_CTX_free` takes the context even when it is null, and runs once.
         unsafe {
+            let digest = match openssl_sys::EVP_PKEY_id(self.0.as_ptr()) {
+                openssl_sys::EVP_PKEY_PQDSA => ptr::null(),
+                _ => openssl_sys::EVP_sha256(),
+            };
             let context = openssl_sys::EVP_MD_CTX_new();
             let mut out = vec![0; usize::try_from(openssl_sys::EVP_PKEY_size(self.0.as_ptr())).unwrap_or(0)];
             let mut len = out.len();
             let signed = !context.is_null()
-                && openssl_sys::EVP_DigestSignInit(
-                    context,
-                    ptr::null_mut(),
-                    openssl_sys::EVP_sha256(),
-                    ptr::null_mut(),
-                    self.0.as_ptr(),
-                ) == 1
+                && openssl_sys::EVP_DigestSignInit(context, ptr::null_mut(), digest, ptr::null_mut(), self.0.as_ptr())
+                    == 1
                 && openssl_sys::EVP_DigestSign(context, out.as_mut_ptr(), &mut len, message.as_ptr(), message.len())
                     == 1;
             openssl_sys::EVP_MD_CTX_free(context);
@@ -247,7 +226,7 @@ impl Ecdsa {
     }
 }
 
-impl Drop for Ecdsa {
+impl Drop for Key {
     fn drop(&mut self) {
         // SAFETY: `self` owns the key, and nothing uses it after this.
         unsafe { openssl_sys::EVP_PKEY_free(self.0.as_ptr()) }
@@ -454,37 +433,46 @@ mod tests {
     /// without an unstable feature, so the certificate beside the key is P-256.
     #[test]
     fn an_ml_dsa_key_signs_the_string_to_sign() {
-        use aws_lc_rs::signature::{KeyPair, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair};
+        use aws_lc_rs::signature::{
+            KeyPair, ML_DSA_44, ML_DSA_44_SIGNING, ML_DSA_65, ML_DSA_65_SIGNING, ML_DSA_87, ML_DSA_87_SIGNING,
+            PqdsaKeyPair,
+        };
 
-        let pair = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
-        let pkcs8 = pair.to_pkcs8v1().unwrap().as_ref().to_vec();
-        // rcgen issues no certificate for an ML-DSA key without an unstable feature, so the test pairs the key with a
-        // P-256 certificate: what is signed, and how, depends on the key alone.
-        let leaf = rcgen::CertificateParams::new(vec!["worker-1".to_string()])
-            .map(|mut params| {
-                params.serial_number = Some(rcgen::SerialNumber::from(7u64));
-                params
-            })
-            .unwrap()
-            .self_signed(&rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap())
-            .unwrap();
-        let held = holding_certificate(leaf.pem(), private_key_pem(&pkcs8));
-        let certificate = Certificate::held("source \"in\"", "acme", &held).unwrap();
-        let now = noon();
-        let request = certificate
-            .session_request("https://rolesanywhere.eu-west-2.amazonaws.com", "eu-west-2", &ROLE, now)
-            .unwrap();
-        let body = session_body();
-        assert!(
-            request.headers()["authorization"]
-                .to_str()
+        for (signing, verify) in [
+            (&ML_DSA_44_SIGNING, &ML_DSA_44),
+            (&ML_DSA_65_SIGNING, &ML_DSA_65),
+            (&ML_DSA_87_SIGNING, &ML_DSA_87),
+        ] {
+            let pair = PqdsaKeyPair::generate(signing).unwrap();
+            let pkcs8 = pair.to_pkcs8v1().unwrap().as_ref().to_vec();
+            // rcgen issues no certificate for an ML-DSA key without an unstable feature, so the test pairs the key with a
+            // P-256 certificate: what is signed, and how, depends on the key alone.
+            let leaf = rcgen::CertificateParams::new(vec!["worker-1".to_string()])
+                .map(|mut params| {
+                    params.serial_number = Some(rcgen::SerialNumber::from(7u64));
+                    params
+                })
                 .unwrap()
-                .starts_with("AWS4-X509-MLDSA Credential=7/")
-        );
-        let (_, to_sign, signature) = signed_over(&request, &body);
-        UnparsedPublicKey::new(&ML_DSA_65, pair.public_key().as_ref())
-            .verify(to_sign.as_bytes(), &signature)
-            .expect("ML-DSA verifies");
+                .self_signed(&rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap())
+                .unwrap();
+            let held = holding_certificate(leaf.pem(), private_key_pem(&pkcs8));
+            let certificate = Certificate::held("source \"in\"", "acme", &held).unwrap();
+            let now = noon();
+            let request = certificate
+                .session_request("https://rolesanywhere.eu-west-2.amazonaws.com", "eu-west-2", &ROLE, now)
+                .unwrap();
+            let body = session_body();
+            assert!(
+                request.headers()["authorization"]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("AWS4-X509-MLDSA Credential=7/")
+            );
+            let (_, to_sign, signature) = signed_over(&request, &body);
+            UnparsedPublicKey::new(verify, pair.public_key().as_ref())
+                .verify(to_sign.as_bytes(), &signature)
+                .expect("ML-DSA verifies");
+        }
     }
 
     #[test]
@@ -493,7 +481,7 @@ mod tests {
         let e = Certificate::held("source \"in\"", "acme", &held).unwrap_err();
         assert!(
             e.message
-                .contains("not RSA, ECDSA (P-256, P-384 or P-521) or ML-DSA; use a certificate"),
+                .contains("not RSA (2048 to 8192 bits), ECDSA (P-256, P-384 or P-521) or ML-DSA; use a certificate"),
             "{}",
             e.message
         );
@@ -530,6 +518,21 @@ mod tests {
             .expect("a SEC1 key verifies");
     }
 
+    /// An RSA key shorter than 2048 bits is refused.
+    #[test]
+    fn a_short_rsa_key_is_refused() {
+        const RSA_1024: &str = "-----BEGIN PRIVATE KEY-----\nMIICeAIBADANBgkqhkiG9w0BAQEFAASCAmIwggJeAgEAAoGBAN3dOZLFkNxIRd4A\nwN2z8oGGMSQuBMaeiqybMAIv3TJjrYJi4rS7lq+FQe9+4RfQOnYiD+meviEmSE5a\nwidzf+2T/TSSaYbiDTXnlh05E592ePqycdFOdBLkRT33DoAADPTbK4vHZz4sdI5J\nBZqpeDGCJRliJtbOS0BeUiadrGcPAgMBAAECgYEAhXrkeYY9ehpNVpxzbK8ntn+K\nry60lt6ppeEUCCzN0tQffrOJm5zEssLkgXd/azlPAuXJVw+3afBDTkjSSLP3gVRA\nwC3kGg/ZXrqTGzrv+GrbB7Vs1sqwVRUYp6MZGzduqzurwwCuG1DMIzohG98ikcPw\nR5cTpEOseK8l2jh7Y6ECQQD14BRxEDZFK5DzFMgeeBm6VsK1KmKEi9qsr5yI3RAO\n2bwa5Y5FZF/OEC0ImkomkITxOyUvszV0vgkdmIdNpGBxAkEA5wAHa+O56VYh3+sA\niv6a3PvWODdPXf93AvaHdG8q6+V0Wgh8uP2TvhC6XlQssIuxYV4fwRGGC8izEHR6\nthD/fwJBAPIHohep3cI5IHYn/tX/Y1QKE6BCGLhg8uEJ/Qy8jxIPQxs23NVx+Nzf\nD3Voa5WKrVLI5dIOlpBUgKShgI7tQAECQEsutTumKJILGIdaYxjZ+OlHhddSGSDM\nzp1GQ5vfuqaATbgn3wAOeBF6PE4LM2habubzzX33CBu5vJ30ayPqsF0CQQC0GcCG\nUVf5Hj9+Wc7oniVkp04iJ3KWZN9lK2FxDRVk+X0poxrwYPj55SM+NG1B/m5iAbVf\n9uxpOrkae0yBONO1\n-----END PRIVATE KEY-----\n";
+        let (leaf, _) = holding(&rcgen::PKCS_ECDSA_P256_SHA256, 1);
+        let (chain, _) = leaf.certificate("acme").unwrap();
+        let e = Certificate::held(
+            "source \"in\"",
+            "acme",
+            &holding_certificate(chain, RSA_1024.to_string()),
+        )
+        .unwrap_err();
+        assert!(e.message.contains("is not RSA (2048 to 8192 bits)"), "{}", e.message);
+    }
+
     /// An ECDSA key on a curve outside P-256, P-384 and P-521 is refused.
     #[test]
     fn an_ecdsa_key_on_another_curve_is_refused() {
@@ -543,7 +546,12 @@ mod tests {
         let (chain, _) = leaf.certificate("acme").unwrap();
         let held = holding_certificate(chain, private_key_pem(pkcs8.as_ref()));
         let e = Certificate::held("source \"in\"", "acme", &held).unwrap_err();
-        assert!(e.message.contains("has a key that cannot sign"), "{}", e.message);
+        assert!(
+            e.message
+                .contains("is not RSA (2048 to 8192 bits), ECDSA (P-256, P-384 or P-521) or ML-DSA"),
+            "{}",
+            e.message
+        );
     }
 
     /// A certificate's Extended Key Usage does not matter to Roles Anywhere, but its Key Usage must permit signing.
