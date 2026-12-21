@@ -387,8 +387,10 @@ pub trait FileEncoder: Send {
 pub struct ParquetFormat {
     /// The schemas the destination writes, a part for each record type at first. A table has one record type.
     parts: Parts<Schema>,
-    /// Under `each`, what builds the schema of record type `i` widened by the keys seen (`other_keys::widened`).
-    widen: Option<Widen>,
+    /// Under `each`, what builds the schema of record type `i` widened by the keys seen (`other_keys::widened`), and
+    /// the route schema of each record type. A row is cut to its route schema, and its other keys are read by it
+    /// (`keys_of_row`). A record type Parquet cannot write has no route schema, and its part refuses its rows.
+    widen: Option<(Widen, Vec<Option<Schema>>)>,
     options: WriteOptions,
     /// What a file of the part whose schema has the most columns holds in its columns' codecs.
     codec_bytes: AtomicUsize,
@@ -427,7 +429,7 @@ impl ParquetFormat {
         });
         ParquetFormat {
             parts,
-            widen: Some(widen),
+            widen: Some((widen, records.iter().map(|r| Schema::route(r).ok()).collect())),
             options,
             codec_bytes,
         }
@@ -464,8 +466,9 @@ impl FileFormat for ParquetFormat {
         let record = partition.part;
         let (part, schema) = match &self.widen {
             None => (record, self.parts.schema(record)?),
-            Some(widen) => {
-                let keys = super::parquet::keys_of_row(columns);
+            Some((widen, routes)) => {
+                let route = (routes.get(record).and_then(Option::as_ref)).filter(|r| r.matches(columns));
+                let keys = route.map_or_else(Vec::new, |r| super::parquet::keys_of_row(r, columns));
                 self.parts.place(record, &keys, |widened| {
                     widen(record, widened).inspect(|s| {
                         (self.codec_bytes).fetch_max(super::parquet::codec_bytes(s, &self.options), Ordering::Relaxed);
@@ -1981,6 +1984,39 @@ mod tests {
     use super::*;
     use futures_util::stream::BoxStream;
     use object_store::{CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta};
+
+    /// Under `each`, a row whose open struct declares a field named like the other keys' column widens its part by
+    /// the keys in the other keys' column, and the declared field stays a column of its own.
+    #[test]
+    fn under_each_a_field_named_like_the_other_keys_column_is_not_read_as_them() {
+        use crate::io::parquet::tests::{record_with_a_field_named_other_keys, row_with_a_field_named_other_keys};
+        let record = record_with_a_field_named_other_keys(&[]);
+        let route = record.clone();
+        let widen = move |_: usize, widened: &DataType| Ok(Schema::route(&route)?.with_keys(widened)?);
+        let format = ParquetFormat::widening(&[&record], Box::new(widen), Compression::None.into());
+        let route = Schema::route(&record).unwrap();
+        let row = OwnedRecord {
+            columns: Some(row_with_a_field_named_other_keys(&route)),
+            ..Default::default()
+        };
+        let mut partition = Partition {
+            table: None,
+            part: 0,
+            path: Vec::new(),
+            values: Vec::new(),
+        };
+        assert!(matches!(format.admit(&row, &mut partition), Ok(FileRow::Columns(_))));
+        assert_eq!(
+            partition.part, 1,
+            "the row's key `j` widens the record type to a new part"
+        );
+        let widened = format.parts.schema(1).unwrap();
+        let arrow_schema::DataType::Struct(o) = widened.named().field(0).data_type() else {
+            panic!("o is a struct")
+        };
+        let names: Vec<&str> = o.iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(names, [super::super::parquet::OTHER_KEYS, "j"]);
+    }
 
     /// `wait` gives a store call's answer, its refusal as text, or an error naming the bound when the call does not
     /// answer within it.

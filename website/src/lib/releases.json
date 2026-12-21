@@ -168,6 +168,15 @@
     ],
     "fixes": [
       {
+        "title": "Sources and destinations",
+        "items": [
+          {
+            "text": "Destinations that write Parquet, Iceberg or Delta no longer crash. The crash happened when `other keys` was set to `a column each` (`otherKeys: each`) and the pipeline declared a field named `__other_keys` of a type other than `str`.",
+            "prs": [1664]
+          }
+        ]
+      },
+      {
         "title": "Run a fleet",
         "items": [
           {
