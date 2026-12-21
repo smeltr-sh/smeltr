@@ -214,12 +214,12 @@
     checkpoints even when <code>maintainTable</code> is off.
   </p>
   <p>
-    Smeltr assigns one worker in the group to maintain each table. While the assigned worker writes
-    to the table, it does these tasks:
+    Smeltr assigns one worker in the group to maintain each table. The assigned worker runs
+    maintenance in the background while it has the table open:
   </p>
   <ul>
-    <li>Every hour, it deletes old log entries and compacts small files.</li>
-    <li>Once a day, it also deletes orphan files.</li>
+    <li>Every hour, it checks for old log entries to delete and small files to compact.</li>
+    <li>Once a day, it also checks for orphan files to delete.</li>
   </ul>
   <h3>Old log entries</h3>
   <p>
@@ -247,25 +247,36 @@
   </p>
   <h3>Compaction</h3>
   <p>
-    Compaction rewrites a partition's small files into one file. A file is small when it is less
-    than three quarters of the target file size.
+    Compaction combines small files in the same partition into fewer, larger files. Smeltr considers
+    a file small if it's less than 75% of the target size.
   </p>
   <p>
-    The table's <code>delta.targetFileSize</code> property sets the target file size. If the table doesn't
-    set it, the target is the destination's largest file setting.
+    The table's <code>delta.targetFileSize</code> property sets the target size. If the table
+    doesn't set it, the target is <strong>Largest file</strong> (<code>maxObjectBytes</code>).
   </p>
   <ul>
     <li>
-      Every hour, the assigned worker compacts a partition once its small files add up to the target
-      file size.
+      <strong>Hourly check.</strong> A partition qualifies when its small files total at least the target
+      size.
     </li>
-    <li>Once a day, it compacts every partition that has two or more small files.</li>
+    <li>
+      <strong>Daily check.</strong> A partition qualifies if it has at least two small files, even if
+      their combined size is below the target.
+    </li>
   </ul>
   <p>
-    The new file leaves out deleted rows. If the table uses row tracking, each row keeps its row ID
+    A partition can still contain several files after compaction. Smeltr can finish the remaining
+    work in later runs.
+  </p>
+  <p>
+    Each new file leaves out deleted rows. If the table uses row tracking, each row keeps its row ID
     and row commit version. If another writer changes those files during compaction, the assigned
-    worker leaves them for the next compaction. Orphan removal deletes the replaced files once they
-    are older than <code>delta.deletedFileRetentionDuration</code>.
+    worker leaves them for the next compaction.
+  </p>
+  <p>
+    Compaction leaves the original files in storage. Orphan removal can delete them once the table
+    no longer references them and their last modification is older than
+    <code>delta.deletedFileRetentionDuration</code> (seven days by default).
   </p>
   <h3>Incomplete uploads in S3</h3>
   <p>
@@ -406,8 +417,7 @@
     </dd>
     <dt>
       <strong
-        >the table's orphan files could not all be removed: the next checkpoint after a day has
-        passed tries again</strong
+        >the table's orphan files could not all be removed: the worker tries again in a day</strong
       >
     </dt>
     <dd>

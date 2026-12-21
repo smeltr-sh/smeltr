@@ -86,8 +86,8 @@
       route.
     </li>
     <li>
-      <code>maintainTable</code> expires snapshots and removes orphan files. Turn it off if another tool
-      handles cleanup.
+      <code>maintainTable</code> expires snapshots, compacts small files and removes orphan files. Turn
+      it off if another tool maintains the table.
     </li>
   </ul>
   <h2 id="sign-in">Grant access</h2>
@@ -124,7 +124,10 @@
   <h3>Storage permissions</h3>
   <p>Grant the storage identity these permissions on the table’s paths.</p>
   <ul>
-    <li><strong>Data</strong> — list, write and delete objects.</li>
+    <li>
+      <strong>Data</strong> — list, write and delete objects. With <code>maintainTable</code> on, also
+      grant read access to the data files.
+    </li>
     <li><strong>Metadata</strong> — list, read, write and delete objects.</li>
   </ul>
   <p>Smeltr uses the first available credentials in this order.</p>
@@ -197,18 +200,18 @@
     Set <code>maintainTable</code> to <code>false</code> if another service maintains the table.
   </p>
   <p>
-    Otherwise, Smeltr assigns one worker in the group to maintain each table. While the assigned
-    worker writes to the table, it does these tasks:
+    Otherwise, Smeltr assigns one worker in the group to maintain each table. The assigned worker
+    runs maintenance in the background while it has the table open:
   </p>
   <ul>
-    <li>Every hour, it expires old snapshots and compacts small files.</li>
-    <li>Once a day, it also removes orphan files.</li>
+    <li>Every hour, it checks for old snapshots to expire and small files to compact.</li>
+    <li>Once a day, it also checks for orphan files to remove.</li>
   </ul>
   <p>All workers can continue writing to the table.</p>
   <p>
-    Smeltr skips snapshot expiry and orphan removal if the table’s <code>gc.enabled</code> property
-    is
-    <code>false</code>. It skips every task for
+    Setting <code>gc.enabled</code> to <code>false</code> stops snapshot expiry and orphan removal.
+    Smeltr can still compact files. To stop all three tasks, turn off <code>maintainTable</code>.
+    Smeltr skips every task for
     <a
       href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html"
       >Amazon S3 Tables, which manages its own maintenance</a
@@ -216,22 +219,29 @@
   </p>
   <h3>Compaction</h3>
   <p>
-    Compaction rewrites a partition’s small files into one file. A file is small when it is less
-    than three quarters of the target file size.
+    Compaction combines small files in the same partition into fewer, larger files. Smeltr considers
+    a file small if it’s less than 75% of the target size.
   </p>
   <p>
-    The table’s <code>write.target-file-size-bytes</code> property sets the target file size. If the table
-    doesn’t set it, the target is the destination’s largest file setting.
+    The table’s <code>write.target-file-size-bytes</code> property sets the target size. If the
+    table doesn’t set it, the target is <strong>Largest file</strong> (<code>maxObjectBytes</code>).
   </p>
   <ul>
     <li>
-      Every hour, the assigned worker compacts a partition once its small files add up to the target
-      file size.
+      <strong>Hourly check.</strong> A partition qualifies when its small files total at least the target
+      size.
     </li>
-    <li>Once a day, it compacts every partition that has two or more small files.</li>
+    <li>
+      <strong>Daily check.</strong> A partition qualifies if it has at least two small files, even if
+      their combined size is below the target.
+    </li>
   </ul>
   <p>
-    The new file leaves out deleted rows. If the table uses row lineage, each row keeps its row ID
+    A partition can still contain several files after compaction. Smeltr can finish the remaining
+    work in later runs.
+  </p>
+  <p>
+    Each new file leaves out deleted rows. If the table uses row lineage, each row keeps its row ID
     and last updated sequence number. If another writer changes those files during compaction, the
     assigned worker leaves them for the next compaction. The replaced files stay in older snapshots.
     Orphan removal deletes them after those snapshots expire.
@@ -349,14 +359,10 @@
   <dl>
     <dt>
       <strong
-        >the table's orphan files could not all be removed: the next commit after a day has passed
-        tries again</strong
+        >the table's orphan files could not all be removed: the worker tries again in a day</strong
       >
     </dt>
-    <dd>
-      Check list and delete permissions on both paths. Smeltr retries on the next commit after a day
-      has passed.
-    </dd>
+    <dd>Check list and delete permissions on both paths.</dd>
     <dt>
       <strong
         >the table's old metadata files stay in storage, as it does not set
