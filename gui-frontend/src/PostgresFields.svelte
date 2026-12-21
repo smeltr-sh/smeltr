@@ -16,13 +16,13 @@
 
 <SqlConnectionFields value={d} defaultPort={5432} farEnd="destination">
   {#snippet userHelp()}
-    A user that may insert into the table. smeltr reads the table's columns, and never changes them.
+    Use a user that may insert into the table. Each worker reads the table's columns and never changes them.
   {/snippet}
 </SqlConnectionFields>
 <Field required field="table" label="table">
   {#snippet help()}
-    The table it writes, as schema.table. Create it first: smeltr writes each field of the record to
-    the column of its name.
+    Create the table first. Each worker writes every field of a record to the column of the same name, and
+    refuses a record with a field that has no column. Enter it as schema.table.
   {/snippet}
   <input type="text" bind:value={d.table} placeholder="public.access_log" />
 </Field>
