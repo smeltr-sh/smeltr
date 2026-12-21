@@ -51,7 +51,7 @@ struct Live {
 impl DeltaCommitter {
     /// Rewrites the table's small files as `chore` says, from the live files of its newest checkpoint that no commit
     /// since has changed, each group in a commit of its own, starting none after `until`. Gives how many groups were
-    /// rewritten, or the first group's failure once every other group was tried.
+    /// rewritten. When a group fails, tries every other group, then gives the first failure as Err.
     pub(super) fn compact(&mut self, chore: Chore, until: Instant) -> Result<usize, String> {
         let Some(Rewrites { options, file_bytes }) = &self.rewrites else {
             return Ok(0);
@@ -97,7 +97,7 @@ impl DeltaCommitter {
             }
             match self.rewrite(&group, &options) {
                 Ok(committed) => rewritten += usize::from(committed),
-                // A group that cannot be rewritten leaves the others to be.
+                // A group that fails does not stop the others.
                 Err(why) => failed = failed.or(Some(why)),
             }
         }

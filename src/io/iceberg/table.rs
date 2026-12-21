@@ -1214,7 +1214,7 @@ impl IcebergCommitter {
         self.respec()
     }
 
-    /// Partitions the files written from now on by the default spec of the table as last read, with its metrics.
+    /// Sets the files written from now on to the table's default partition spec and metrics settings, as last read.
     fn respec(&mut self) -> Result<(), String> {
         (self.spec, self.partition_types) = default_spec(&self.metadata, &self.schema)?;
         self.metrics = Metrics::of(&self.metadata.properties, &self.schema, &self.table);

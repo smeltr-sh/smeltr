@@ -78,7 +78,8 @@ type Deleted = HashSet<Vec<Option<Vec<u8>>>>;
 
 impl IcebergCommitter {
     /// Rewrites the table's small files as `chore` says, each group in a snapshot of its own, starting none after
-    /// `until`. Gives how many groups were rewritten, or the first group's failure once every other group was tried.
+    /// `until`. Gives how many groups were rewritten. When a group fails, tries every other group, then gives the
+    /// first failure as Err.
     pub(super) fn compact(&mut self, chore: Chore, until: Instant) -> Result<usize, String> {
         let Some(read) = self.metadata.current_snapshot().cloned() else {
             return Ok(0);
@@ -109,7 +110,7 @@ impl IcebergCommitter {
                 .collect();
             match self.rewrite(&read, &group, &applying) {
                 Ok(committed) => rewritten += usize::from(committed),
-                // A group that cannot be rewritten leaves the others to be.
+                // A group that fails does not stop the others.
                 Err(why) => failed = failed.or(Some(why)),
             }
         }
