@@ -166,10 +166,9 @@
     other as it is. An empty blob holds no record, and the source does not read it.
   </p>
   <p>
-    One worker of the group reads the source at a time, the one the leader assigns it to; the others
-    read nothing. The leader assigns it to another worker after three heartbeat intervals without
-    hearing from the assigned worker. The next assigned worker delivers again what the previous one
-    delivered after the last progress the leader kept.
+    Normally, only one worker in the group reads this source. If the leader misses three heartbeats
+    from that worker, the next worker in the group to report this source can take over. It resumes
+    from the last progress the leader saved, so you may receive duplicate records.
   </p>
   <p>
     With <code>keep</code>, the source's progress is a <strong>ledger</strong>: the blobs it has

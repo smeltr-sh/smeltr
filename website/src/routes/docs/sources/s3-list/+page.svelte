@@ -104,10 +104,7 @@
       an object already there when it first started until it changes.
     </dd>
     <dt><strong>The worker column is empty</strong></dt>
-    <dd>
-      The source is assigned to no worker: check that a worker of the group is running and reaches
-      the leader.
-    </dd>
+    <dd>Check that at least one worker in the group is running and can reach the leader.</dd>
     <dt><strong>Objects stay in the bucket with delete or move</strong></dt>
     <dd>
       Check <code>s3:DeleteObject</code> under the prefix, and for <code>move</code>
@@ -133,12 +130,11 @@
     and the source does not read it.
   </p>
   <p>
-    One worker of the group reads the source at a time: the leader <strong>assigns</strong> it to that
-    worker, and the others run it and read nothing. The leader assigns it to another worker after three
-    heartbeat intervals without hearing from the assigned worker, and that worker resumes from the last
-    progress the leader kept. That worker delivers again what the previous assigned worker delivered after
-    that progress. An assigned worker cut off from the leader keeps reading, so until that heals two workers
-    can read the same objects: that costs duplicates, never lost records.
+    Normally, only one worker in the group reads this source. If the leader misses three heartbeats
+    from that worker, the next worker in the group to report this source can take over. It resumes
+    from the last progress the leader saved, so you may receive duplicate records. A worker that
+    loses contact with the leader can keep reading. Until it reconnects, both workers may read the
+    same objects.
   </p>
   <p>
     <code>afterCommit</code> says what the source does with an object once Smeltr delivers every record

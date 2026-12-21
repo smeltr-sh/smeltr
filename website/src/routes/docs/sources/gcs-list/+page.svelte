@@ -108,18 +108,18 @@
     <dd>
       Check that the object's name starts with <code>prefix</code>, and that the poll interval has
       passed. With <code>start</code> <code>new</code>, the source does not read what was there when
-      it first started until it changes. The worker log of the assigned worker says why a listing
-      failed, such as a missing role.
+      it first started until it changes. If a listing fails, check the assigned worker’s log for the
+      cause, such as a missing role.
     </dd>
     <dt><strong>The worker column is empty</strong></dt>
     <dd>
-      The source is assigned to no worker: check that a worker of its group runs the deployment that
-      has it.
+      Check that at least one worker in the group is running the deployment that includes this
+      source.
     </dd>
     <dt><strong>The worker column says last heard</strong></dt>
     <dd>
-      The leader has not heard from that worker. It assigns the source to another worker after three
-      heartbeat intervals without hearing from the assigned worker.
+      Check that the worker is running and can reach the leader. After three missed heartbeats,
+      another worker running this source can take over.
     </dd>
     <dt><strong>An object stays under the prefix</strong></dt>
     <dd>
@@ -145,11 +145,9 @@
     or framed lz4 object first and reads any other as it is.
   </p>
   <p>
-    One worker of the group is assigned the source and reads it; every other worker running it reads
-    nothing. The leader chooses the assigned worker from the workers' heartbeats. The leader assigns
-    the source to another worker after three heartbeat intervals without hearing from the assigned
-    worker, and that worker resumes from the last progress the leader kept. That worker delivers
-    again what the previous assigned worker delivered after that progress.
+    Normally, only one worker in the group reads this source. If the leader misses three heartbeats
+    from that worker, the next worker in the group to report this source can take over. It resumes
+    from the last progress the leader saved, so you may receive duplicate records.
   </p>
   <p>
     With <code>afterCommit</code> <code>keep</code>, the progress is a <strong>ledger</strong>: each

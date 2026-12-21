@@ -133,10 +133,7 @@
       <code>move</code> the source skips it with a warning.
     </dd>
     <dt><strong>The worker column is empty</strong></dt>
-    <dd>
-      The source is assigned to no worker: check that a worker of the group is running and reaches
-      the leader.
-    </dd>
+    <dd>Check that at least one worker in the group is running and can reach the leader.</dd>
   </dl>
 
   <h2 id="settings">Settings</h2>
@@ -170,11 +167,9 @@
   </p>
   <h3>One worker reads it</h3>
   <p>
-    Every worker of the group runs the source, and the leader <strong>assigns</strong> it to one of them,
-    which reads it. The leader assigns it to another worker after three heartbeat intervals without hearing
-    from the assigned worker, and that worker resumes from the last progress the leader kept. That worker
-    delivers again what the previous assigned worker delivered after that progress, so a takeover can
-    cost duplicates, never lost records.
+    Normally, only one worker in the group reads this source. If the leader misses three heartbeats
+    from that worker, the next worker in the group to report this source can take over. It resumes
+    from the last progress the leader saved, so you may receive duplicate records.
   </p>
   <h3>After commit</h3>
   <p>
