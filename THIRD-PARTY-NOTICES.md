@@ -1548,7 +1548,7 @@ requirements of the license of GCC.
 
 ## Rust crates
 
-- Apache License 2.0 (395)
+- Apache License 2.0 (396)
 - MIT License (94)
 - Unicode License v3 (21)
 - BSD 3-Clause "New" or "Revised" License (15)
@@ -8542,6 +8542,7 @@ Used by:
 - [regex-lite 0.1.9](https://github.com/rust-lang/regex)
 - [regex-syntax 0.8.12](https://github.com/rust-lang/regex)
 - [regex 1.13.2](https://github.com/rust-lang/regex)
+- [roaring 0.11.5](https://github.com/RoaringBitmap/roaring-rs)
 - [rusticata-macros 4.1.0](https://github.com/rusticata/rusticata-macros.git)
 - [rustix 1.1.6](https://github.com/bytecodealliance/rustix)
 - [rustls-ffi 0.15.7](https://github.com/rustls/rustls-ffi)
