@@ -20,7 +20,7 @@ use super::store::{
     Spend, StoreError, StoredValue, Unopenable, UsableEnrollmentCode, UserRecord, WorkerCredentialRecord, WorkerKind,
 };
 use super::tls::KeyType;
-use crate::heartbeat::{LedgerEntry, SourceKey};
+use crate::heartbeat::{HoldKey, HoldKind, LedgerEntry, SourceKey};
 use crate::io::Progress;
 
 /// The setting that lists the keys a regeneration replaced, comma-separated.
@@ -519,7 +519,26 @@ pub(crate) const STEPS: &[&str] = &[
     // offers a secret only where it can work. Additive: an older build stores a value without it, which reads as
     // unknown.
     "ALTER TABLE secret_versions ADD COLUMN format TEXT;",
-    // 23 -- the type of key each issued certificate's versions take (`tls::KeyType`). A certificate issued before
+    // 23 -- holds of every kind: a single-worker source to read, or a table to maintain (`holds`). A source and a
+    // destination may share an id, so the key names the kind. The ledgers and their sizes stay in `ledgers.db`; the
+    // triggers that counted `source_ledger` go with that table. Breaking: an older build cannot read the holds this step writes.
+    "CREATE TABLE holds (
+         grp    TEXT NOT NULL,
+         kind   TEXT NOT NULL CHECK (kind IN ('source', 'table')),
+         -- The source's id, or the destination's.
+         name   TEXT NOT NULL,
+         place  TEXT NOT NULL,
+         holder TEXT NOT NULL,
+         -- NULL until a source names a position. A table never does.
+         cursor TEXT,
+         PRIMARY KEY (grp, kind, name, place)
+     );
+     INSERT INTO holds (grp, kind, name, place, holder, cursor)
+     SELECT grp, 'source', source, place, holder, cursor FROM source_holds;
+     DROP TRIGGER source_ledger_added;
+     DROP TRIGGER source_ledger_removed;
+     DROP TABLE source_holds;",
+    // 24 -- the type of key each issued certificate's versions take (`tls::KeyType`). A certificate issued before
     // this step takes P-384 from its next version on.
     "ALTER TABLE issued_certificates ADD COLUMN key_type TEXT NOT NULL DEFAULT 'p384';",
 ];
@@ -1880,15 +1899,15 @@ impl Store {
         Ok(())
     }
 
-    // -- single-worker sources -------------------------------------------------
+    // -- holds ----------------------------------------------------------------
 
-    /// Which worker holds `key` in `group`, and the cursor it resumes from. `None` where no worker ever has.
-    pub(crate) fn source_hold(&self, group: &str, key: &SourceKey) -> Result<Option<SourceHold>, StoreError> {
+    /// Which worker holds `key` in `group`, and the cursor a source resumes from. `None` when no worker ever has.
+    pub(crate) fn hold(&self, group: &str, key: &HoldKey) -> Result<Option<SourceHold>, StoreError> {
         let conn = self.conn();
         let hold = conn
             .query_row(
-                "SELECT holder, cursor FROM source_holds WHERE grp = ?1 AND source = ?2 AND place = ?3",
-                (group, &key.source, &key.place),
+                "SELECT holder, cursor FROM holds WHERE grp = ?1 AND kind = ?2 AND name = ?3 AND place = ?4",
+                (group, key.kind.as_str(), &key.name, &key.place),
                 |row| {
                     Ok(SourceHold {
                         holder: row.get(0)?,
@@ -1900,13 +1919,13 @@ impl Store {
         Ok(hold)
     }
 
-    /// Gives `key` in `group` to `holder`. Its progress stays, which is what the next holder resumes from.
-    pub(crate) fn set_source_holder(&self, group: &str, key: &SourceKey, holder: &str) -> Result<(), StoreError> {
+    /// Gives `key` in `group` to `holder`. A source's progress stays, which is what the next holder resumes from.
+    pub(crate) fn set_holder(&self, group: &str, key: &HoldKey, holder: &str) -> Result<(), StoreError> {
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO source_holds (grp, source, place, holder) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(grp, source, place) DO UPDATE SET holder = excluded.holder",
-            (group, &key.source, &key.place, holder),
+            "INSERT INTO holds (grp, kind, name, place, holder) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(grp, kind, name, place) DO UPDATE SET holder = excluded.holder",
+            (group, key.kind.as_str(), &key.name, &key.place, holder),
         )?;
         Ok(())
     }
@@ -1928,7 +1947,8 @@ impl Store {
         if let Some(cursor) = &progress.cursor {
             // A hold that moved since the caller checked keeps its new holder's cursor.
             self.conn().execute(
-                "UPDATE source_holds SET cursor = ?4 WHERE grp = ?1 AND source = ?2 AND place = ?3 AND holder = ?5",
+                "UPDATE holds SET cursor = ?4 WHERE grp = ?1 AND kind = 'source' AND name = ?2 AND place = ?3
+                   AND holder = ?5",
                 (group, &key.source, &key.place, cursor, holder),
             )?;
         }
@@ -1946,14 +1966,14 @@ impl Store {
         self.ledgers.page(group, key, after, limit)
     }
 
-    /// Every hold, in every group and at every place, with its ledger's size. One read of each store for the whole
-    /// fleet, so a page polling it costs two queries however many sources there are. The size is kept as the ledger
-    /// changes, so reading it counts nothing.
+    /// Every hold of a source, in every group and at every place, with its ledger's size. One read of each store for
+    /// the whole fleet, so a page polling it costs two queries however many sources there are. The size is kept as
+    /// the ledger changes, so reading it counts nothing.
     pub fn held_sources(&self) -> Result<Vec<HeldSource>, StoreError> {
         let sizes = self.ledgers.sizes()?;
         let conn = self.conn();
         let mut stmt =
-            conn.prepare("SELECT grp, source, place, holder FROM source_holds ORDER BY grp, source, place")?;
+            conn.prepare("SELECT grp, name, place, holder FROM holds WHERE kind = 'source' ORDER BY grp, name, place")?;
         let rows = stmt
             .query_map([], |row| {
                 let name: (String, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
@@ -1970,22 +1990,61 @@ impl Store {
         Ok(rows)
     }
 
-    /// Forgets `key` in `group`: its hold, its cursor and its whole ledger. For a source no bundle reads any more;
-    /// one that comes back starts afresh. The ledger goes first, so an error between the two leaves a hold that reads
-    /// everything again rather than a ledger nobody holds.
-    pub(crate) fn forget_source(&self, group: &str, key: &SourceKey) -> Result<(), StoreError> {
-        self.ledgers.forget(group, key)?;
+    /// Every hold of either kind, by group.
+    pub(crate) fn held(&self) -> Result<Vec<(String, HoldKey)>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT grp, kind, name, place FROM holds ORDER BY grp, kind, name, place")?;
+        let rows = stmt
+            .query_map([], |row| {
+                let kind = match row.get::<_, String>(1)?.as_str() {
+                    "source" => HoldKind::Source,
+                    "table" => HoldKind::Table,
+                    other => {
+                        let unknown = format!("a hold of the unknown kind {other:?}").into();
+                        return Err(rusqlite::Error::FromSqlConversionFailure(
+                            1,
+                            rusqlite::types::Type::Text,
+                            unknown,
+                        ));
+                    }
+                };
+                Ok((
+                    row.get(0)?,
+                    HoldKey {
+                        kind,
+                        name: row.get(2)?,
+                        place: row.get(3)?,
+                    },
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Forgets `key` in `group`: its hold, and a source's cursor and whole ledger. For a source no bundle reads any
+    /// more, or a table no worker writes; a source or table that comes back starts afresh. The ledger goes first, so an
+    /// error between the two leaves a hold that reads everything again rather than a ledger nobody holds.
+    pub(crate) fn forget(&self, group: &str, key: &HoldKey) -> Result<(), StoreError> {
+        let source = key.kind == HoldKind::Source;
+        if source {
+            let ledger = SourceKey {
+                source: key.name.clone(),
+                place: key.place.clone(),
+            };
+            self.ledgers.forget(group, &ledger)?;
+        }
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        // The hold first, so the trigger that counts each removed item finds no hold row left to update.
         tx.execute(
-            "DELETE FROM source_holds WHERE grp = ?1 AND source = ?2 AND place = ?3",
-            (group, &key.source, &key.place),
+            "DELETE FROM holds WHERE grp = ?1 AND kind = ?2 AND name = ?3 AND place = ?4",
+            (group, key.kind.as_str(), &key.name, &key.place),
         )?;
-        tx.execute(
-            "DELETE FROM source_ledger WHERE grp = ?1 AND source = ?2 AND place = ?3",
-            (group, &key.source, &key.place),
-        )?;
+        if source {
+            tx.execute(
+                "DELETE FROM source_ledger WHERE grp = ?1 AND source = ?2 AND place = ?3",
+                (group, &key.name, &key.place),
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -6454,7 +6513,8 @@ mod tests {
              INSERT INTO source_ledger (grp, source, place, item, entry) VALUES ('g', 'logs', 'p', 'a', 'v'), ('g', 'logs', 'p', 'b', 'v');",
         )
         .unwrap();
-        super::super::steps::upgrade_sqlite(&mut conn, "leader.db", STEPS).unwrap();
+        // Up to the step that moved the holds out of `source_holds`.
+        super::super::steps::upgrade_sqlite(&mut conn, "leader.db", &STEPS[..22]).unwrap();
         conn.execute("DELETE FROM source_ledger WHERE item = 'a'", []).unwrap();
         conn.execute(
             "INSERT INTO source_ledger (grp, source, place, item, entry) VALUES ('g', 'empty', 'p', 'c', 'v')",
@@ -6469,6 +6529,57 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(sizes, [("empty".to_string(), 1), ("logs".to_string(), 1)]);
+    }
+
+    /// The step to holds of every kind is breaking, and keeps every source's hold, its holder and its cursor.
+    #[test]
+    fn the_holds_step_keeps_every_source_s_hold() {
+        assert!(!super::super::steps::is_additive(STEPS[22]));
+        let mut conn = Connection::open_in_memory().unwrap();
+        super::super::steps::upgrade_sqlite(&mut conn, "leader.db", &STEPS[..22]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO source_holds (grp, source, place, holder, cursor) VALUES ('g', 'logs', 'p', 'w1', 'c'), ('h', 'files', 'q', 'w2', NULL);",
+        )
+        .unwrap();
+        super::super::steps::upgrade_sqlite(&mut conn, "leader.db", &STEPS[..23]).unwrap();
+        let holds: Vec<(String, String, String, String, String, Option<String>)> = conn
+            .prepare("SELECT grp, kind, name, place, holder, cursor FROM holds ORDER BY grp")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let hold = |grp: &str, name: &str, place: &str, holder: &str, cursor: Option<&str>| {
+            let text = |t: &str| t.to_string();
+            (
+                text(grp),
+                text("source"),
+                text(name),
+                text(place),
+                text(holder),
+                cursor.map(text),
+            )
+        };
+        assert_eq!(
+            holds,
+            [
+                hold("g", "logs", "p", "w1", Some("c")),
+                hold("h", "files", "q", "w2", None)
+            ]
+        );
+        let min_reader: i64 = conn
+            .query_row("SELECT steps FROM min_reader", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(min_reader, 23);
     }
 
     /// A fresh file takes the step, and a hold with its cursor and ledger reads back the same after reopening.
@@ -6489,8 +6600,8 @@ mod tests {
         };
 
         let first = Store::open(&db, &key).unwrap();
-        assert_eq!(first.source_hold("g", &source).unwrap(), None);
-        first.set_source_holder("g", &source, "w1").unwrap();
+        assert_eq!(first.hold("g", &HoldKey::from(&source)).unwrap(), None);
+        first.set_holder("g", &HoldKey::from(&source), "w1").unwrap();
         first
             .apply_source_progress(
                 "g",
@@ -6517,7 +6628,7 @@ mod tests {
             .unwrap();
         // A new holder keeps what the old one delivered, and a late beat from the old one leaves the new holder's
         // cursor.
-        first.set_source_holder("g", &source, "w2").unwrap();
+        first.set_holder("g", &HoldKey::from(&source), "w2").unwrap();
         let late = Progress {
             cursor: Some("late".to_string()),
             added: Vec::new(),
@@ -6528,7 +6639,7 @@ mod tests {
 
         let again = Store::open(&db, &key).unwrap();
         assert_eq!(
-            again.source_hold("g", &source).unwrap(),
+            again.hold("g", &HoldKey::from(&source)).unwrap(),
             Some(SourceHold {
                 holder: "w2".to_string(),
                 cursor: Some("c1".to_string()),
@@ -6541,7 +6652,7 @@ mod tests {
             [entry("c", "v1")]
         );
         // Another group, another place: nothing of this one's.
-        assert_eq!(again.source_hold("h", &source).unwrap(), None);
+        assert_eq!(again.hold("h", &HoldKey::from(&source)).unwrap(), None);
         let moved = SourceKey {
             place: "bucket/other".to_string(),
             ..source.clone()
@@ -6571,13 +6682,13 @@ mod tests {
             removed: Vec::new(),
         };
         for (group, key) in [("g", &here), ("g", &there), ("h", &here)] {
-            store.set_source_holder(group, key, "w1").unwrap();
+            store.set_holder(group, &HoldKey::from(key), "w1").unwrap();
             store.apply_source_progress(group, key, "w1", &progress).unwrap();
         }
 
-        store.forget_source("g", &here).unwrap();
+        store.forget("g", &HoldKey::from(&here)).unwrap();
 
-        assert_eq!(store.source_hold("g", &here).unwrap(), None);
+        assert_eq!(store.hold("g", &HoldKey::from(&here)).unwrap(), None);
         assert!(store.ledger_page("g", &here, None, 10).unwrap().is_empty());
         let left: Vec<_> = store
             .held_sources()
@@ -6593,9 +6704,9 @@ mod tests {
             ]
         );
 
-        store.set_source_holder("g", &here, "w2").unwrap();
+        store.set_holder("g", &HoldKey::from(&here), "w2").unwrap();
         assert_eq!(
-            store.source_hold("g", &here).unwrap(),
+            store.hold("g", &HoldKey::from(&here)).unwrap(),
             Some(SourceHold {
                 holder: "w2".to_string(),
                 cursor: None,
@@ -6625,16 +6736,16 @@ mod tests {
             removed: Vec::new(),
         };
         let (logs, moved, cursor) = (key("logs", "s3://b/new"), key("logs", "s3://b/old"), key("tables", "t"));
-        store.set_source_holder("g", &logs, "w1").unwrap();
+        store.set_holder("g", &HoldKey::from(&logs), "w1").unwrap();
         store
             .apply_source_progress("g", &logs, "w1", &items(&["a", "b"]))
             .unwrap();
-        store.set_source_holder("g", &moved, "w0").unwrap();
+        store.set_holder("g", &HoldKey::from(&moved), "w0").unwrap();
         store
             .apply_source_progress("g", &moved, "w0", &items(&["a", "b", "c"]))
             .unwrap();
-        store.set_source_holder("g", &cursor, "w2").unwrap();
-        store.set_source_holder("h", &logs, "w3").unwrap();
+        store.set_holder("g", &HoldKey::from(&cursor), "w2").unwrap();
+        store.set_holder("h", &HoldKey::from(&logs), "w3").unwrap();
         store.apply_source_progress("h", &logs, "w3", &items(&["z"])).unwrap();
 
         let held = |group: &str, key: &SourceKey, holder: &str, ledger_entries: u64| HeldSource {
@@ -6679,7 +6790,7 @@ mod tests {
             entry: "v".to_string(),
         };
         let rows = super::super::ledgers::ROWS_AT_ONCE + 5;
-        store.set_source_holder("g", &key, "w1").unwrap();
+        store.set_holder("g", &HoldKey::from(&key), "w1").unwrap();
         let first = Progress {
             cursor: Some("c0".to_string()),
             added: (0..rows).map(|i| entry(format!("old-{i}"))).collect(),
@@ -6701,7 +6812,7 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'refused'); END;",
         );
         store.apply_source_progress("g", &key, "w1", &progress).unwrap_err();
-        let cursor = || store.source_hold("g", &key).unwrap().unwrap().cursor;
+        let cursor = || store.hold("g", &HoldKey::from(&key)).unwrap().unwrap().cursor;
         assert_eq!(
             cursor().as_deref(),
             Some("c0"),
@@ -6743,7 +6854,7 @@ mod tests {
             .unwrap()
             .conn()
             .execute_batch(
-                "INSERT INTO source_holds (grp, source, place, holder) VALUES ('g', 'logs', 'p', 'w1');
+                "INSERT INTO holds (grp, kind, name, place, holder) VALUES ('g', 'source', 'logs', 'p', 'w1');
                  INSERT INTO source_ledger (grp, source, place, item, entry)
                  VALUES ('g', 'logs', 'p', 'a', 'v'), ('g', 'logs', 'p', 'b', 'v'), ('g', 'forgotten', 'p', 'c', 'v');",
             )

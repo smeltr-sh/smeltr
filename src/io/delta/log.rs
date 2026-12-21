@@ -64,6 +64,14 @@ impl Log {
         }
     }
 
+    /// Returns this log for a maintenance run. The run waits in line for its memory (`Objects::maintaining`).
+    pub(crate) fn maintaining(&self) -> Log {
+        Log {
+            objects: self.objects.maintaining(),
+            ..self.clone()
+        }
+    }
+
     /// Name the destination as its author did in the log's lines.
     pub(crate) fn named(mut self, subject: &str) -> Log {
         self.subject = subject.to_string();
@@ -89,7 +97,7 @@ impl Log {
         self.objects.memory.grant()
     }
 
-    fn path(&self, name: &str) -> Result<Path, String> {
+    pub(crate) fn path(&self, name: &str) -> Result<Path, String> {
         Path::parse(format!("{}/{name}", self.dir)).map_err(|e| format!("_delta_log/{name} is no path: {e}"))
     }
 
@@ -97,7 +105,7 @@ impl Log {
     /// JSON object of the log may be, or the destination has no memory for it now.
     pub(crate) fn get(&self, name: &str) -> Result<Option<(Bytes, MemoryGrant)>, String> {
         let path = self.path(name)?;
-        let store = self.objects.store.clone();
+        let (store, objects) = (self.objects.store.clone(), &self.objects);
         let mut held = self.grant();
         let got = wait(&self.objects.runtime, self.objects.stall_after, async {
             let got = match store.get(&path).await {
@@ -112,7 +120,7 @@ impl Log {
                 ))));
             }
             // `size as usize` is exact: it is at most MAX_JSON_BYTES.
-            if let Err(why) = held.resize(got.meta.size as usize) {
+            if let Err(why) = objects.resize(&mut held, got.meta.size as usize) {
                 return Ok(Some(Err(format!("reading _delta_log/{name}: {why}"))));
             }
             got.bytes().await.map(|b| Some(Ok(b)))
@@ -172,31 +180,12 @@ impl Log {
             too_long(&line)?;
             // Counted after the chunk is read, not before: its size is known only once it has arrived, so a chunk is
             // held a moment before it is counted.
-            held.resize(line.capacity() + chunk.len()).map_err(reading)?;
+            self.objects
+                .resize(&mut held, line.capacity() + chunk.len())
+                .map_err(reading)?;
         }
         take(&mut line)?;
         Ok(true)
-    }
-
-    /// Byte ranges of `name`, fetched together, their bytes taken of `held`; Err when the account has no room for them.
-    pub(crate) fn ranges(
-        &self,
-        name: &str,
-        ranges: &[std::ops::Range<u64>],
-        held: &mut MemoryGrant,
-    ) -> Result<Vec<Bytes>, String> {
-        let path = self.path(name)?;
-        let bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
-        let reading = |e: String| format!("reading _delta_log/{name}: {e}");
-        // What does not fit `usize` is more than any account holds.
-        held.resize(usize::try_from(bytes).unwrap_or(usize::MAX))
-            .map_err(reading)?;
-        wait(
-            &self.objects.runtime,
-            self.objects.stall_after,
-            self.objects.store.get_ranges(&path, ranges),
-        )
-        .map_err(|e| reading(e.to_string()))
     }
 
     /// Writes `name` only where there is none. Ok(false) when there is one; Err when the answer is lost and it may or
@@ -441,6 +430,9 @@ pub(crate) struct DeletionVector {
     pub(crate) path_or_inline_dv: String,
     #[serde(default)]
     pub(crate) offset: Option<i32>,
+    /// The vector's bytes, before any Z85 encoding.
+    #[serde(default)]
+    pub(crate) size_in_bytes: i32,
 }
 
 /// What a file action names: two actions of one key are of one file, and the later wins.
@@ -719,11 +711,18 @@ impl Snapshot {
         Ok(Some(snapshot))
     }
 
-    /// Reads the commits after this version until there are none. Gives how many there were.
+    /// Reads the commits after this version until there are none. Gives how many versions it moved.
     pub(crate) fn advance(&mut self, log: &Log) -> Result<usize, String> {
         let mut read = 0;
         while self.read_next(log)? {
             read += 1;
+        }
+        // Cleanup deleted the next commit once a later checkpoint held it: writing that commit again would put a
+        // second commit in the gap, and no reader reads it.
+        if !checkpoints(log, Some(self.version), self.version)?.is_empty() {
+            let behind = self.version;
+            *self = Snapshot::load(log, &self.app_id)?.ok_or("the table is gone")?;
+            read += usize::try_from(self.version - behind).map_err(|e| e.to_string())?;
         }
         Ok(read)
     }
@@ -1100,6 +1099,7 @@ mod tests {
                 runtime,
                 stall_after: Duration::from_secs(5),
                 memory,
+                room: None,
             },
             "t",
         )
@@ -1308,6 +1308,7 @@ mod tests {
             storage_type: "u".to_string(),
             path_or_inline_dv: "ab^-aqEH.-t@S}K{vb[*k^".to_string(),
             offset,
+            size_in_bytes: 0,
         };
         assert_eq!(file_key("p", None), "p");
         assert_eq!(file_key("p", Some(&dv(None))), "p\0uab^-aqEH.-t@S}K{vb[*k^");

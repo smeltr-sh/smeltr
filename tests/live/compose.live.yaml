@@ -263,6 +263,22 @@ services:
       timeout: 5s
       retries: 60
 
+  # Trino, reading back the Iceberg tables in the REST fixture and the Delta tables in SeaweedFS that the live tests
+  # write, as a query engine reads them after the destination maintains them. Its catalogs are in tests/live/trino.
+  trino:
+    image: trinodb/trino:484
+    ports:
+      - "8095:8080"
+    volumes:
+      - ./trino/iceberg.properties:/etc/trino/catalog/iceberg.properties:ro
+      - ./trino/delta.properties:/etc/trino/catalog/delta.properties:ro
+    depends_on: [iceberg-rest, seaweedfs]
+    healthcheck:
+      test: ["CMD", "/usr/lib/trino/bin/health-check"]
+      interval: 2s
+      timeout: 5s
+      retries: 90
+
   # A schema registry, for Kafka's Avro: Apicurio, kept in memory, answering Confluent's API under
   # /apis/ccompat/v7. A new container starts empty.
   schema-registry:

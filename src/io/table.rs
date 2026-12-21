@@ -5,23 +5,37 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{
     Date32Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, TimestampMicrosecondType,
 };
-use arrow_array::{Array, ArrayRef};
+use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::{DataType as Arrow, TimeUnit};
 use object_store::path::Path;
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use parquet::basic::{LogicalType, TimeUnit as ParquetTimeUnit};
-use parquet::file::metadata::ParquetMetaData;
+use parquet::errors::ParquetError;
+use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
+use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::statistics::Statistics;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
+use tokio_util::bytes::{Buf, Bytes};
 
 use crate::core::column::DataType;
 use crate::format::bytes_text::BytesForm;
+use crate::heartbeat::TableKey;
 use crate::io::objects::Objects;
 use crate::io::parquet::OTHER_KEYS;
+use crate::memory_bank::MemoryGrant;
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, valid_date_days};
 use crate::plan::config::OtherKeys;
+
+/// Rows read or converted at a time.
+pub(crate) const ROWS_PER_BATCH: usize = 8192;
+
+/// Bytes read from a Parquet file's end in the hope of its whole footer.
+const FOOTER_GUESS: u64 = 64 * 1024;
 
 /// A row group's size where a table sets none: Iceberg's default, and Spark's for Delta.
 pub(crate) const ROW_GROUP_BYTES: usize = 128 * 1024 * 1024;
@@ -105,22 +119,175 @@ pub enum Literal {
     Binary(Vec<u8>),
 }
 
-/// How often a worker removes a table's orphan files, after a commit.
-const SWEEP_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// What a table's holder does on the maintenance thread, each at most once a period.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Maintenance {
+    /// Does what Hourly does. It also removes orphan files. It rewrites any partition's small files once
+    /// there are two.
+    Daily,
+    /// Expires what the table's retention lets go. It rewrites a partition's small files once they add up to the
+    /// table's target file size.
+    Hourly,
+}
 
-/// When this process last removed each table's orphan files, keyed by the table's location. It outlives a committer,
-/// which closes when its table goes idle. If a thread panics holding the lock, the times it holds are still used.
-static SWEPT: crate::sync::Mutex<BTreeMap<String, Instant>> = crate::sync::Mutex::new(BTreeMap::new());
-
-/// Returns whether orphan-file removal is due for the table at `location`, at most once each [`SWEEP_EVERY`]. A `true`
-/// answer counts the removal as done now.
-pub(crate) fn sweep_due(location: &str) -> bool {
-    let mut swept = SWEPT.lock();
-    let due = swept.get(location).is_none_or(|at| at.elapsed() >= SWEEP_EVERY);
-    if due {
-        swept.insert(location.to_string(), Instant::now());
+impl Maintenance {
+    /// How long this process waits after doing it before it does it again.
+    fn every(self) -> Duration {
+        match self {
+            Maintenance::Daily => Duration::from_secs(24 * 60 * 60),
+            Maintenance::Hourly => Duration::from_secs(60 * 60),
+        }
     }
-    due
+}
+
+/// How long one run starts rewrites for, so each table gets its turn: what is left waits for the table's next run.
+const REWRITING_FOR: Duration = Duration::from_secs(30);
+
+/// How long the maintenance thread waits between its runs.
+const MAINTENANCE_PAUSE: Duration = Duration::from_secs(60);
+
+/// Maintains one table with a copy of its committer, which commits as another writer of the table would, so no commit
+/// of the destination waits on maintenance.
+pub(crate) trait Maintain: Send {
+    /// Runs `maintenance` on the table as it is now, starting no rewrite after `until`. What it leaves undone it logs.
+    fn maintain(&mut self, maintenance: Maintenance, until: Instant);
+}
+
+/// What this process knows of one table it may maintain.
+#[derive(Default)]
+struct MaintainedTable {
+    /// How many committers here have it open.
+    open: usize,
+    /// Whether the leader has given this worker the hold.
+    held: bool,
+    /// When this process last ran each kind of maintenance.
+    done: BTreeMap<Maintenance, Instant>,
+    /// The newest open committer's copy, while one is open; None too while the maintenance thread runs it.
+    keeper: Option<Box<dyn Maintain>>,
+}
+
+impl MaintainedTable {
+    /// The kind of maintenance due now, counted as done now: Daily counts as Hourly too.
+    fn due(&mut self) -> Option<Maintenance> {
+        let due = |maintenance: Maintenance| {
+            self.done
+                .get(&maintenance)
+                .is_none_or(|at| at.elapsed() >= maintenance.every())
+        };
+        let maintenance = [Maintenance::Daily, Maintenance::Hourly]
+            .into_iter()
+            .find(|&m| due(m))?;
+        let now = Instant::now();
+        self.done.insert(Maintenance::Hourly, now);
+        if maintenance == Maintenance::Daily {
+            self.done.insert(Maintenance::Daily, now);
+        }
+        Some(maintenance)
+    }
+}
+
+/// Every table this process may maintain. It outlives a committer, which closes when its table goes idle. If a thread
+/// panics holding the lock, what it holds is still used.
+static TABLES: crate::sync::Mutex<BTreeMap<TableKey, MaintainedTable>> = crate::sync::Mutex::new(BTreeMap::new());
+
+/// A table a committer here writes and maintains, listed to the leader for as long as the committer lives, so this
+/// worker may be given its hold.
+pub(crate) struct Listed(TableKey);
+
+impl Listed {
+    /// Lists `key`, which `keeper` maintains while this worker holds it.
+    pub(crate) fn new(key: TableKey, keeper: Box<dyn Maintain>) -> Listed {
+        let mut tables = TABLES.lock();
+        let table = tables.entry(key.clone()).or_default();
+        table.open += 1;
+        table.keeper = Some(keeper);
+        Listed(key)
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        let mut tables = TABLES.lock();
+        if let Some(table) = tables.get_mut(&self.0) {
+            table.open -= 1;
+            if table.open == 0 {
+                table.keeper = None;
+            }
+        }
+    }
+}
+
+/// Every table a committer here has open and maintains.
+pub fn listed() -> Vec<TableKey> {
+    TABLES
+        .lock()
+        .iter()
+        .filter(|(_, t)| t.open > 0)
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+/// Starts the thread that maintains the tables this worker holds, in turn, for as long as the process lives.
+pub(crate) fn start_maintaining() -> std::io::Result<()> {
+    crate::sync::spawn("smeltr-table-maintenance", || {
+        loop {
+            std::thread::sleep(MAINTENANCE_PAUSE);
+            maintain_held();
+        }
+    })
+    .map(drop)
+}
+
+/// Runs the maintenance due on each table this worker holds, one table at a time.
+pub(crate) fn maintain_held() {
+    maintain_each(MaintainedTable::due);
+}
+
+/// Runs on each table this worker holds the kind of maintenance `due` gives it, one table at a time. The table's copy
+/// is run outside the lock, so its committers open and close meanwhile; a copy whose table closed meanwhile, or was
+/// opened again, is let go.
+fn maintain_each(mut due: impl FnMut(&mut MaintainedTable) -> Option<Maintenance>) {
+    let held: Vec<TableKey> = (TABLES.lock().iter())
+        .filter(|(_, t)| t.held && t.keeper.is_some())
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in held {
+        let taken = (TABLES.lock().get_mut(&key))
+            .filter(|t| t.held && t.keeper.is_some())
+            .and_then(|t| Some((due(t)?, t.keeper.take()?)));
+        let Some((maintenance, mut keeper)) = taken else {
+            continue;
+        };
+        // A panic fails this table's run only. The keeper reads the table again at the start of each run, so it is
+        // kept for the next.
+        let run = std::panic::AssertUnwindSafe(|| keeper.maintain(maintenance, Instant::now() + REWRITING_FOR));
+        if let Err(panic) = std::panic::catch_unwind(run) {
+            let panic = crate::logs::panic_text(&*panic);
+            tracing::error!(name: "table_maintenance_panicked", target: "destinations", destination = %key.destination, place = %key.place, %panic, "the table's maintenance failed: the worker tries again at its next run");
+        }
+        if let Some(table) = TABLES.lock().get_mut(&key)
+            && table.open > 0
+            && table.keeper.is_none()
+        {
+            table.keeper = Some(keeper);
+        }
+    }
+}
+
+/// Runs `maintenance` on each table this worker holds, due or not.
+pub fn maintain_now(maintenance: Maintenance) {
+    maintain_each(|_| Some(maintenance));
+}
+
+/// Takes the tables the leader has given this worker, whole: each one this leaves out it no longer holds.
+pub fn hold(tables: Vec<TableKey>) {
+    let mut known = TABLES.lock();
+    for table in known.values_mut() {
+        table.held = false;
+    }
+    for key in tables {
+        known.entry(key).or_default().held = true;
+    }
 }
 
 /// Deletes every object under `places` for which `keep` is false and that was last written before `before`, and
@@ -149,6 +316,137 @@ pub(crate) fn sweep(
         }
     }
     Ok(deleted)
+}
+
+/// Calls `each` with every row group of the Parquet file at `path`, `size` bytes long, as one batch of its root columns
+/// named in `roots`, or of every column when `roots` is None. Only the footer and those columns are fetched, a row
+/// group at a time.
+pub(crate) fn for_each_batch(
+    objects: &Objects,
+    path: &Path,
+    size: u64,
+    roots: Option<&[&str]>,
+    mut each: impl FnMut(RecordBatch) -> Result<(), String>,
+) -> Result<(), String> {
+    let bad = |e: ParquetError| format!("{path} is no Parquet file this writer reads: {e}");
+    let mut held = objects.memory.grant();
+    let metadata = Arc::new(footer(objects, path, size, &mut held)?);
+    // A column reads as its Parquet type says, whatever Arrow type a writer embedded: a string is always `Utf8`.
+    let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
+    let reader_metadata = ArrowReaderMetadata::try_new(metadata.clone(), options).map_err(bad)?;
+    let descr = metadata.file_metadata().schema_descr();
+    let fields = descr.root_schema().get_fields();
+    let picked: Vec<usize> = (0..fields.len())
+        .filter(|&i| roots.is_none_or(|roots| roots.contains(&fields[i].name())))
+        .collect();
+    if picked.is_empty() {
+        return Ok(());
+    }
+    for (i, group) in metadata.row_groups().iter().enumerate() {
+        if group.num_rows() == 0 {
+            continue;
+        }
+        let ranges: Vec<std::ops::Range<u64>> = (0..group.num_columns())
+            .filter(|&c| picked.contains(&descr.get_column_root_idx(c)))
+            .map(|c| {
+                let (start, length) = group.column(c).byte_range();
+                start..start + length
+            })
+            .collect();
+        let mut fetched_held = objects.memory.grant();
+        let pieces = objects.ranges(path, &ranges, &mut fetched_held)?;
+        let fetched = Fetched {
+            len: size,
+            pieces: ranges.iter().map(|r| r.start).zip(pieces).collect(),
+        };
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(fetched, reader_metadata.clone())
+            .with_row_groups(vec![i])
+            .with_projection(ProjectionMask::roots(descr, picked.iter().copied()))
+            .with_batch_size(ROWS_PER_BATCH)
+            .build()
+            .map_err(bad)?;
+        let mut batch_held = objects.memory.grant();
+        for batch in reader {
+            let batch = batch.map_err(|e| format!("reading {path}: {e}"))?;
+            objects.resize(&mut batch_held, batch.get_array_memory_size())?;
+            each(batch)?;
+        }
+    }
+    Ok(())
+}
+
+/// The footer of the Parquet file at `path`, `size` bytes long; `held` counts its bytes.
+pub(crate) fn footer(
+    objects: &Objects,
+    path: &Path,
+    size: u64,
+    held: &mut MemoryGrant,
+) -> Result<ParquetMetaData, String> {
+    let bad = |e: ParquetError| format!("{path} is no Parquet file this writer reads: {e}");
+    let mut tail = FOOTER_GUESS.min(size);
+    loop {
+        let start = size - tail;
+        let fetched = Fetched {
+            len: size,
+            pieces: (objects
+                .ranges(path, std::slice::from_ref(&(start..size)), held)?
+                .into_iter())
+            .map(|bytes| (start, bytes))
+            .collect(),
+        };
+        match ParquetMetaDataReader::new().parse_and_finish(&fetched) {
+            Ok(metadata) => {
+                objects.resize(held, metadata.memory_size())?;
+                return Ok(metadata);
+            }
+            Err(ParquetError::NeedMoreData(needed)) if (needed as u64) > tail && (needed as u64) <= size => {
+                tail = needed as u64;
+            }
+            Err(e) => return Err(bad(e)),
+        }
+    }
+}
+
+/// Parts of a file fetched from the store, read as the whole file is.
+struct Fetched {
+    len: u64,
+    /// Each part's offset in the file, and its bytes.
+    pieces: Vec<(u64, Bytes)>,
+}
+
+impl Fetched {
+    fn slice(&self, start: u64, length: Option<usize>) -> parquet::errors::Result<Bytes> {
+        for (offset, bytes) in &self.pieces {
+            let end = offset + bytes.len() as u64;
+            if (*offset..end).contains(&start) {
+                let from = (start - offset) as usize;
+                let to = length.map_or(bytes.len(), |l| from + l);
+                if to <= bytes.len() {
+                    return Ok(bytes.slice(from..to));
+                }
+            }
+        }
+        // The footer reader asks for more than was fetched to learn how much it needs.
+        Err(ParquetError::NeedMoreData((self.len - start) as usize))
+    }
+}
+
+impl Length for Fetched {
+    fn len(&self) -> u64 {
+        self.len
+    }
+}
+
+impl ChunkReader for Fetched {
+    type T = tokio_util::bytes::buf::Reader<Bytes>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        Ok(self.slice(start, None)?.reader())
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        self.slice(start, Some(length))
+    }
 }
 
 /// Why a missing table is not written: its destination may not create it (`TableChanges::auto_create`).
@@ -593,6 +891,7 @@ mod tests {
             runtime: crate::io::objects::runtime().unwrap(),
             stall_after: Duration::from_secs(10),
             memory: crate::memory_bank::ample(),
+            room: None,
         };
         let keys = [
             "t/data/kept",
@@ -634,16 +933,103 @@ mod tests {
         assert_eq!(left, [true, false, false, false, true]);
     }
 
+    fn table(place: &str) -> TableKey {
+        TableKey {
+            destination: "lake".into(),
+            place: place.into(),
+        }
+    }
+
+    /// Maintenance of a table that only notes each kind it is asked to run.
+    struct Noted(Arc<crate::sync::Mutex<Vec<Maintenance>>>);
+
+    impl Maintain for Noted {
+        fn maintain(&mut self, maintenance: Maintenance, until: Instant) {
+            assert!(until > Instant::now(), "a run of maintenance is given time to rewrite");
+            self.0.lock().push(maintenance);
+        }
+    }
+
+    fn noted() -> (Box<dyn Maintain>, Arc<crate::sync::Mutex<Vec<Maintenance>>>) {
+        let runs = Arc::new(crate::sync::Mutex::new(Vec::new()));
+        (Box::new(Noted(runs.clone())), runs)
+    }
+
     #[test]
-    fn a_sweep_is_due_once_each_day_for_each_table() {
-        assert!(sweep_due("s3://b/due-once"));
-        assert!(!sweep_due("s3://b/due-once"));
-        assert!(sweep_due("s3://b/due-once-other"));
-        SWEPT.lock().insert(
-            "s3://b/due-once".into(),
-            Instant::now().checked_sub(SWEEP_EVERY).unwrap(),
+    fn the_holder_maintains_a_table_daily_then_hourly_while_a_committer_has_it_open() {
+        let (keeper, runs) = noted();
+        let listed = Listed::new(table("s3://b/maintained"), keeper);
+        let (other, others) = noted();
+        let _other = Listed::new(table("s3://b/maintained-elsewhere"), other);
+        maintain_held();
+        assert!(runs.lock().is_empty(), "no maintenance before the hold");
+        hold(vec![table("s3://b/maintained")]);
+        maintain_held();
+        maintain_held();
+        assert_eq!(
+            *runs.lock(),
+            [Maintenance::Daily],
+            "a daily run counts as an hourly run"
         );
-        assert!(sweep_due("s3://b/due-once"));
+        let ago = |maintenance: Maintenance| Instant::now().checked_sub(maintenance.every()).unwrap();
+        let backdate = |maintenance: Maintenance| {
+            let mut tables = TABLES.lock();
+            tables
+                .get_mut(&table("s3://b/maintained"))
+                .unwrap()
+                .done
+                .insert(maintenance, ago(maintenance));
+        };
+        backdate(Maintenance::Hourly);
+        maintain_held();
+        backdate(Maintenance::Daily);
+        backdate(Maintenance::Hourly);
+        maintain_held();
+        assert_eq!(
+            *runs.lock(),
+            [Maintenance::Daily, Maintenance::Hourly, Maintenance::Daily]
+        );
+        assert!(others.lock().is_empty(), "a table another worker holds");
+        drop(listed);
+        backdate(Maintenance::Hourly);
+        maintain_held();
+        assert_eq!(runs.lock().len(), 3, "a table no committer has open");
+    }
+
+    /// Maintenance of a table that panics, counting its runs.
+    struct Panics(Arc<crate::sync::Mutex<usize>>);
+
+    impl Maintain for Panics {
+        fn maintain(&mut self, _: Maintenance, _: Instant) {
+            *self.0.lock() += 1;
+            panic!("a file no rule reads");
+        }
+    }
+
+    #[test]
+    fn a_panic_in_one_tables_maintenance_fails_its_run_and_the_others_still_run() {
+        let runs = Arc::new(crate::sync::Mutex::new(0));
+        let _panics = Listed::new(table("s3://b/panics"), Box::new(Panics(runs.clone())));
+        let (keeper, noted) = noted();
+        let _noted = Listed::new(table("s3://b/runs"), keeper);
+        hold(vec![table("s3://b/panics"), table("s3://b/runs")]);
+
+        maintain_now(Maintenance::Hourly);
+        assert_eq!(*noted.lock(), [Maintenance::Hourly]);
+        maintain_now(Maintenance::Hourly);
+        assert_eq!(*runs.lock(), 2, "the table is tried again on a later run");
+    }
+
+    #[test]
+    fn a_table_is_listed_while_a_committer_has_it_open() {
+        let place = "s3://b/listed";
+        let first = Listed::new(table(place), noted().0);
+        let second = Listed::new(table(place), noted().0);
+        assert!(listed().contains(&table(place)));
+        drop(first);
+        assert!(listed().contains(&table(place)));
+        drop(second);
+        assert!(!listed().contains(&table(place)));
     }
 
     /// A partition on the name of the other keys' column is read from the chunk's `OTHER_KEYS` at that open struct, and

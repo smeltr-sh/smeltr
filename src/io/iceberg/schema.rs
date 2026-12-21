@@ -13,7 +13,7 @@
 //! table. A column the table has and the record lacks is written with its write default, or null
 //! (`with_field_ids`). The table's name mapping, when it has one, takes each column added (`name_mapping`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arrow_array::{
@@ -229,6 +229,53 @@ fn with_id(field: &Field, id: i32, ty: &Type, path: &str) -> Result<(Field, Writ
 /// default, or when that field is one no data file holds.
 pub(crate) fn write_default(field: &NestedField, arrow: &Arrow, path: &str) -> Result<ArrayRef, String> {
     single_value(field.other.get("write-default"), &field.field_type, arrow, path)
+}
+
+/// Returns the initial default of each of `table`'s columns that has one, at any depth, by field id. It is the value a
+/// row of a file written before the column was added reads as, held as one row of the column's type in `fields`. A
+/// struct's is `{}`, a row of no fields, and each of its fields takes its own initial default. Err names the column
+/// when its initial default is not of its type.
+pub(crate) fn initial_defaults(
+    fields: &Fields,
+    table: &[NestedField],
+    path: &str,
+) -> Result<HashMap<String, ArrayRef>, String> {
+    let mut initial = HashMap::new();
+    for field in fields {
+        let Some(t) = table.iter().find(|t| t.name == *field.name()) else {
+            continue;
+        };
+        let path = at(path, &t.name);
+        let value = t.other.get("initial-default").filter(|v| !v.is_null());
+        if value.is_some() {
+            let one = match field.data_type() {
+                Arrow::Struct(_) => Arc::new(StructArray::new_empty_fields(1, None)) as ArrayRef,
+                arrow => single_value(value, &t.field_type, arrow, &path)?,
+            };
+            initial.insert(t.id.to_string(), one);
+        }
+        initial.extend(held_defaults(field.data_type(), &t.field_type, &path)?);
+    }
+    Ok(initial)
+}
+
+/// The initial defaults of the fields of type `ty` holds, at any depth, as `initial_defaults` gives them: a struct's
+/// own fields, and those of each struct a list or a map holds. `arrow` is `ty` as the files hold it.
+fn held_defaults(arrow: &Arrow, ty: &Type, path: &str) -> Result<HashMap<String, ArrayRef>, String> {
+    let parts: Vec<&Field> = match (arrow, ty) {
+        (Arrow::Struct(fields), Type::Struct(s)) => return initial_defaults(fields, &s.fields, path),
+        (Arrow::List(element), _) => vec![element],
+        (Arrow::Map(entries, _), _) => match entries.data_type() {
+            Arrow::Struct(parts) => parts.iter().map(AsRef::as_ref).collect(),
+            _ => Vec::new(),
+        },
+        _ => return Ok(HashMap::new()),
+    };
+    let mut initial = HashMap::new();
+    for (field, (_, name, t)) in parts.into_iter().zip(ty.held()) {
+        initial.extend(held_defaults(field.data_type(), &t, &at(path, &name))?);
+    }
+    Ok(initial)
 }
 
 /// `value`, the spec's JSON single value of a `ty`, as one row of `arrow`; null where there is none.
