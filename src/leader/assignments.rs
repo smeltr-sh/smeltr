@@ -386,7 +386,7 @@ fn settle(
                     %group,
                     %from,
                     to = %worker,
-                    "an assignment moved to another worker, which resumes from the saved progress"
+                    "an assignment moved to another worker; a source resumes there from the saved progress"
                 ),
                 Some(_) => {}
                 None => tracing::info!(
