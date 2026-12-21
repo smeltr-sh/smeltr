@@ -1548,8 +1548,8 @@ requirements of the license of GCC.
 
 ## Rust crates
 
-- Apache License 2.0 (395)
-- MIT License (94)
+- Apache License 2.0 (404)
+- MIT License (95)
 - Unicode License v3 (21)
 - BSD 3-Clause "New" or "Revised" License (15)
 - ISC License (7)
@@ -2703,9 +2703,11 @@ Used by:
 
 - [arrow-array 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-buffer 60.2.0](https://github.com/apache/arrow-rs)
+- [arrow-cast 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-cmp 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-data 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-ipc 60.2.0](https://github.com/apache/arrow-rs)
+- [arrow-ord 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-schema 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-select 60.2.0](https://github.com/apache/arrow-rs)
 - [parquet 60.2.0](https://github.com/apache/arrow-rs)
@@ -8542,6 +8544,7 @@ Used by:
 - [regex-lite 0.1.9](https://github.com/rust-lang/regex)
 - [regex-syntax 0.8.12](https://github.com/rust-lang/regex)
 - [regex 1.13.2](https://github.com/rust-lang/regex)
+- [roaring 0.11.5](https://github.com/RoaringBitmap/roaring-rs)
 - [rusticata-macros 4.1.0](https://github.com/rusticata/rusticata-macros.git)
 - [rustix 1.1.6](https://github.com/bytecodealliance/rustix)
 - [rustls-ffi 0.15.7](https://github.com/rustls/rustls-ffi)
@@ -9196,6 +9199,12 @@ limitations under the License.
 
 Used by:
 
+- [lexical-core 1.0.6](https://github.com/Alexhuszagh/rust-lexical)
+- [lexical-parse-float 1.0.6](https://github.com/Alexhuszagh/rust-lexical)
+- [lexical-parse-integer 1.0.6](https://github.com/Alexhuszagh/rust-lexical)
+- [lexical-util 1.0.7](https://github.com/Alexhuszagh/rust-lexical)
+- [lexical-write-float 1.0.6](https://github.com/Alexhuszagh/rust-lexical)
+- [lexical-write-integer 1.0.6](https://github.com/Alexhuszagh/rust-lexical)
 - [minimal-lexical 0.2.1](https://github.com/Alexhuszagh/minimal-lexical)
 
 ```
@@ -9678,9 +9687,9 @@ Used by:
 - [signature 3.0.0](https://github.com/RustCrypto/traits)
 - [spki 0.8.1](https://github.com/RustCrypto/formats)
 - [sponge-cursor 0.1.0](https://github.com/RustCrypto/utils)
-- [ssh-cipher 0.3.0](https://github.com/RustCrypto/SSH)
-- [ssh-encoding 0.3.0](https://github.com/RustCrypto/SSH)
-- [ssh-key 0.7.0-rc.12](https://github.com/RustCrypto/SSH)
+- [ssh-cipher 0.4.0-rc.0](https://github.com/RustCrypto/SSH)
+- [ssh-encoding 0.4.0-rc.2](https://github.com/RustCrypto/SSH)
+- [ssh-key 0.7.0-rc.13](https://github.com/RustCrypto/SSH)
 - [universal-hash 0.6.1](https://github.com/RustCrypto/traits)
 - [wnaf 0.14.1](https://github.com/RustCrypto/elliptic-curves)
 
@@ -12053,9 +12062,9 @@ Used by:
 - [quote 1.0.47](https://github.com/dtolnay/quote)
 - [rand 0.10.4](https://github.com/rust-random/rand)
 - [rcgen 0.14.11](https://github.com/rustls/rcgen)
-- [russh-cryptovec 0.62.0](https://github.com/warp-tech/russh)
-- [russh-util 0.52.0](https://github.com/warp-tech/russh)
-- [russh 0.65.4](https://github.com/warp-tech/russh)
+- [russh-cryptovec 0.66.0](https://github.com/warp-tech/russh)
+- [russh-util 0.66.0](https://github.com/warp-tech/russh)
+- [russh 0.66.1](https://github.com/warp-tech/russh)
 - [rustversion 1.0.23](https://github.com/dtolnay/rustversion)
 - [ryu 1.0.23](https://github.com/dtolnay/ryu)
 - [sasl2-sys 0.1.22+2.1.28](https://github.com/MaterializeInc/rust-sasl)
@@ -15874,6 +15883,37 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+### MIT License
+
+Used by:
+
+- [atoi 3.1.1](https://github.com/pacman82/atoi-rs)
+
+```
+MIT License
+
+Copyright (c) 2017 
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 ```
 
 ### MIT License

@@ -148,7 +148,17 @@ rustls = { version = "0.23.43", default-features = false, features = ["aws_lc_rs
 
 #For ctrl-c clean exit from the leader
 object_store = { version = "0.14", default-features = false, features = ["aws", "azure", "gcp"] }
-russh = { version = "0.65", default-features = false, features = ["aws-lc-rs", "rsa"] }
+# The algorithms russh's default lists name, which the SFTP client offers, and every private-key format russh reads.
+russh = { version = "0.66", default-features = false, features = [
+    "aws-lc-rs",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-mlkem",
+    "key-ecdsa",
+    "key-encryption",
+    "key-rsa",
+] }
 russh-sftp = "3.0"
 futures-util = "0.3"
 async-trait = "0.1"
@@ -214,9 +224,14 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 tracing-log = "0.2.0"
 parquet = { version = "60", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "zstd", "lz4", "snap", "flate2-rust_backend"] }
 arrow-array = "60"
+# Compaction casts a file written before the table widened a column, such as a 32-bit to a 64-bit integer, to the
+# table's type.
+arrow-cast = "60"
 arrow-schema = "60"
 arrow-buffer = "60"
 arrow-select = "60"
+# Delta's deletion vectors and Iceberg's, read when compaction leaves their rows out. Already in the graph.
+roaring = "0.11"
 # Iceberg's manifests and manifest lists. Its deflate codec, the one they are written with, is `miniz_oxide`, Rust
 # only; every other codec is a feature left off.
 apache-avro = { version = "0.22", default-features = false }

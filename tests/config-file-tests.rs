@@ -2297,7 +2297,7 @@ fn a_minimal_splunk_hec_destination_loads_with_the_defaults() {
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
 }
 
-/// Elasticsearch, Splunk HEC and OTLP compress with gzip unless told not to, at a level, and take no other codec.
+/// Elasticsearch, Splunk HEC and OTLP compress with gzip by default, accept a gzip level and refuse any other codec.
 #[test]
 fn elasticsearch_splunk_hec_and_otlp_compress_with_gzip_alone() {
     use smeltr::io::settings::{DestinationKind, IgzipLevel};

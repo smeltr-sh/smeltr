@@ -1864,7 +1864,7 @@ impl CompressionDto {
         *self == CompressionDto::Zstd
     }
 
-    /// The default of a destination that POSTs requests.
+    /// The default `compression` of a destination that POSTs requests: gzip or none, as its kind's type chooses.
     pub(crate) fn of_requests<const GZIP_BY_DEFAULT: bool>() -> Self {
         if GZIP_BY_DEFAULT {
             CompressionDto::Gzip

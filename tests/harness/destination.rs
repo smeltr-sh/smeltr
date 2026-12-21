@@ -165,8 +165,9 @@ pub fn drawn_zones(d: &serde_json::Map<String, serde_json::Value>) -> std::colle
         .collect()
 }
 
-/// Draws the compression of a destination that POSTs requests onto `d`: none or gzip, its kind's default `absent`
-/// sometimes left unstated, and gzip sometimes at a level. Reaches `compression.none`, `compression.gzip` and `compressionLevel`.
+/// Draws the compression of a destination that POSTs requests onto `d`: none or gzip, and gzip sometimes with a level.
+/// `absent` is the codec the kind uses when the destination names none, which the draw sometimes leaves out. Reaches
+/// `compression.none`, `compression.gzip` and `compressionLevel`.
 pub fn draw_request_compression(
     rng: &mut Rng,
     cov: &mut Reached,
@@ -210,8 +211,8 @@ pub fn break_request_compression(
     "compressionLevel"
 }
 
-/// The gzip level drawn onto `d`, as a loaded destination whose kind defaults to `absent` holds it: `None` for no
-/// compression.
+/// The gzip level a loaded `d` holds, given what was drawn: `None` when it does not compress. `absent` is the kind's
+/// default codec.
 pub fn drawn_request_compression(
     d: &serde_json::Map<String, serde_json::Value>,
     absent: &str,

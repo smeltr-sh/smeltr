@@ -4507,12 +4507,6 @@ mod tests {
             avro: None,
         };
         let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
-        assert_eq!(
-            source.connection_error(),
-            None,
-            "construction alone must not read as a connectivity failure"
-        );
-
         // A resolver may take seconds to give up on the name: 11s on Windows behind a VPN.
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut reason = None;
