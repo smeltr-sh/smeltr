@@ -6,22 +6,23 @@ use std::sync::Arc;
 
 use arrow_array::{Array, RecordBatch, cast::AsArray, types};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use smeltr::io::parquet::{Chunk, Columns, write};
+use smeltr::io::parquet::{Chunk, Columns, Schema, write};
 use smeltr::io::settings::Compression;
 use smeltr::io::settings::GzipLevel;
 
-use harness::{code, compile_ok, cut};
+use harness::{code, compile_ok, cut, record};
 
 const JSON: &str = "Object.assign($, json(_raw));";
 
-/// `declarations` then the JSON parse, over `rows`: the chunk egress would cut.
-fn chunk(declarations: &str, rows: &[&str]) -> Arc<Chunk> {
+/// `declarations` then the JSON parse, over `rows`: the chunk egress would cut, and the schema it is cut to.
+fn chunk(declarations: &str, rows: &[&str]) -> (Schema, Arc<Chunk>) {
     let plan = compile_ok(vec![code(0, &format!("{declarations} {JSON}"))]);
-    cut(&plan, rows)
+    (Schema::new(&record(&plan)).unwrap(), cut(&plan, rows))
 }
 
-/// Every row of `chunk`, written as one file and read back as one batch, checking it holds one row group.
-fn round_trip(chunk: &Arc<Chunk>, rows: u32, codec: Compression) -> RecordBatch {
+/// Every row of `chunk`, cut to `schema`, written as one file and read back as one batch, checking it holds one row
+/// group.
+fn round_trip(schema: &Schema, chunk: &Arc<Chunk>, rows: u32, codec: Compression) -> RecordBatch {
     let rows: Vec<Columns> = (0..rows)
         .map(|row| Columns {
             chunk: chunk.clone(),
@@ -33,7 +34,7 @@ fn round_trip(chunk: &Arc<Chunk>, rows: u32, codec: Compression) -> RecordBatch 
         std::process::id(),
         std::thread::current().id()
     ));
-    std::fs::write(&path, write(&rows, codec)).unwrap();
+    std::fs::write(&path, write(schema, &rows, codec)).unwrap();
     let builder = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&path).unwrap()).unwrap();
     assert_eq!(builder.metadata().num_row_groups(), 1);
     let batches: Vec<RecordBatch> = builder.build().unwrap().map(Result::unwrap).collect();
@@ -48,14 +49,14 @@ fn strs(a: &dyn Array) -> Vec<Option<&str>> {
 
 #[test]
 fn every_scalar_type_is_its_column_and_an_absent_field_is_null() {
-    let c = chunk(
+    let (schema, c) = chunk(
         "b: bool; i: i64; f: f64; t: datetime; d: duration; s: str;",
         &[
             r#"{"b":true,"i":-5,"f":1,"t":"2023-11-14T22:13:20.000001Z","d":90,"s":"é\""}"#,
             r#"{"f":2.5}"#,
         ],
     );
-    let b = round_trip(&c, 2, Compression::None);
+    let b = round_trip(&schema, &c, 2, Compression::None);
     let col = |n: &str| b.column_by_name(n).unwrap().clone();
     assert_eq!(col("b").as_boolean().iter().collect::<Vec<_>>(), [Some(true), None]);
     assert_eq!(
@@ -82,7 +83,7 @@ fn every_scalar_type_is_its_column_and_an_absent_field_is_null() {
 
 #[test]
 fn nested_structs_lists_variants_and_rest_are_their_columns() {
-    let c = chunk(
+    let (schema, c) = chunk(
         "o: {x: i64, ...}; l: array<{s: str}>; v: variant;",
         &[
             r#"{"o":{"x":1,"k":[1, 2],"q\"":"w"},"l":[{"s":"a"},{},null],"v":"a","z":true}"#,
@@ -90,7 +91,7 @@ fn nested_structs_lists_variants_and_rest_are_their_columns() {
             r#"{"v":null}"#,
         ],
     );
-    let b = round_trip(&c, 3, Compression::None);
+    let b = round_trip(&schema, &c, 3, Compression::None);
     let o = b.column_by_name("o").unwrap().as_struct();
     assert_eq!(o.nulls().unwrap().iter().collect::<Vec<_>>(), [true, true, false]);
     assert_eq!(o.column(0).as_primitive::<types::Int64Type>().values()[..2], [1, 2]);
@@ -116,7 +117,7 @@ fn nested_structs_lists_variants_and_rest_are_their_columns() {
 
 #[test]
 fn every_codec_is_readable() {
-    let c = chunk("s: str;", &[r#"{"s":"a"}"#; 3]);
+    let (schema, c) = chunk("s: str;", &[r#"{"s":"a"}"#; 3]);
     for codec in [
         Compression::None,
         Compression::Gzip(GzipLevel::Zlib(6)),
@@ -124,7 +125,7 @@ fn every_codec_is_readable() {
         Compression::Lz4(0),
         Compression::Zstd(3),
     ] {
-        let b = round_trip(&c, 3, codec);
+        let b = round_trip(&schema, &c, 3, codec);
         assert_eq!(strs(b.column_by_name("s").unwrap()), [Some("a"); 3], "{codec:?}");
     }
 }
@@ -133,7 +134,7 @@ fn every_codec_is_readable() {
 /// not fit it, and is refused alone.
 #[test]
 fn a_row_that_does_not_fit_the_record_is_marked_with_its_path() {
-    let c = chunk("s: str;", &[r#"{"s":"a"}"#, r#"{"s":"b","smeltr":5}"#]);
+    let (_, c) = chunk("s: str;", &[r#"{"s":"a"}"#, r#"{"s":"b","smeltr":5}"#]);
     assert_eq!(c.unfit(0), None);
     assert_eq!(c.unfit(1), Some("smeltr is 5, which is no struct"));
 }
@@ -142,7 +143,7 @@ fn a_row_that_does_not_fit_the_record_is_marked_with_its_path() {
 #[test]
 fn a_row_counts_its_own_bytes() {
     let long = "x".repeat(10_000);
-    let c = chunk(
+    let (_, c) = chunk(
         "s: str; n: i64;",
         &[r#"{"s":"a","n":1}"#, &format!(r#"{{"s":"{long}","n":2}}"#)],
     );
@@ -155,7 +156,7 @@ fn a_row_counts_its_own_bytes() {
 #[test]
 fn queued_rows_hold_their_chunk_whole_and_once() {
     let long = "x".repeat(10_000);
-    let c = chunk("s: str;", &[r#"{"s":"a"}"#, &format!(r#"{{"s":"{long}"}}"#)]);
+    let (_, c) = chunk("s: str;", &[r#"{"s":"a"}"#, &format!(r#"{{"s":"{long}"}}"#)]);
     let row = |at: u32| smeltr::io::OwnedRecord {
         columns: Some(Columns {
             chunk: c.clone(),
@@ -178,7 +179,7 @@ fn queued_rows_hold_their_chunk_whole_and_once() {
 /// A row taken alone holds only itself, and keeps why it does not fit.
 #[test]
 fn a_row_alone_is_a_chunk_of_one() {
-    let c = chunk("s: str; n: i64;", &[r#"{"s":"a","n":1}"#, r#"{"s":"bb","n":2}"#]);
+    let (schema, c) = chunk("s: str; n: i64;", &[r#"{"s":"a","n":1}"#, r#"{"s":"bb","n":2}"#]);
     let alone = Columns {
         chunk: c.clone(),
         row: 1,
@@ -186,7 +187,7 @@ fn a_row_alone_is_a_chunk_of_one() {
     .alone();
     assert_eq!(alone.row, 0);
     assert_eq!(alone.chunk.row_bytes(0), c.row_bytes(1));
-    let b = round_trip(&alone.chunk, 1, Compression::None);
+    let b = round_trip(&schema, &alone.chunk, 1, Compression::None);
     assert_eq!(strs(b.column_by_name("s").unwrap()), [Some("bb")]);
     assert_eq!(
         b.column_by_name("n")
@@ -203,8 +204,9 @@ fn bytes_are_a_binary_column_as_they_are() {
         0,
         r#"s: str; Object.assign($, json(_raw)); b = encode(s, "latin1");"#,
     )]);
+    let schema = Schema::new(&record(&plan)).unwrap();
     let c = cut(&plan, &[r#"{"s":"café"}"#, r#"{}"#]);
-    let b = round_trip(&c, 2, Compression::None);
+    let b = round_trip(&schema, &c, 2, Compression::None);
     let col = b.column_by_name("b").unwrap();
     assert_eq!(col.data_type(), &arrow_schema::DataType::Binary);
     assert_eq!(

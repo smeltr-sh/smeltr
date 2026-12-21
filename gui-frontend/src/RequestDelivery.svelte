@@ -28,7 +28,7 @@
   ): boolean {
     return (
       (d.inFlight ?? LIMITS.inFlight.default) !== LIMITS.inFlight.default ||
-      byteCount(d[size], sizeDefault) !== sizeDefault ||
+      (sizeDefault > 0 && byteCount(d[size], sizeDefault) !== sizeDefault) ||
       (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default
     );
   }
@@ -52,9 +52,9 @@
     value: RequestDelivery;
     size?: SizeKey;
     sizeLabel?: string;
-    /** The size's least, most and default: a `LIMITS` entry. */
-    sizeLimit: { min: number; max: number; default: number };
-    sizeHelp: Snippet;
+    /** The size's least, most and default: a `LIMITS` entry. A destination that sends no requests has none. */
+    sizeLimit?: { min: number; max: number; default: number };
+    sizeHelp?: Snippet;
     /** What is in flight, as "Requests" or "Bulk requests". */
     requests?: string;
     /** What one batch's delivery time counts besides the request, as "retries included". */
@@ -68,9 +68,11 @@
   {/snippet}
   <LimitedInput value={d.inFlight} limit={LIMITS.inFlight} onchange={(n) => (d.inFlight = n)} />
 </Field>
-<Field optional field={size} label={sizeLabel} help={sizeHelp}>
-  <LimitedInput bytes value={d[size]} limit={sizeLimit} onchange={(n) => (d[size] = n)} />
-</Field>
+{#if sizeLimit}
+  <Field optional field={size} label={sizeLabel} help={sizeHelp}>
+    <LimitedInput bytes value={d[size]} limit={sizeLimit} onchange={(n) => (d[size] = n)} />
+  </Field>
+{/if}
 <Field optional field="stallAfterSecs" label="stall after (seconds)">
   {#snippet help()}
     How long one batch may take to deliver, {including}, before this destination counts as stalled.
