@@ -116,40 +116,7 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String
     out.write(&rows.take()?)?;
 
     if let Some(last) = &snapshot.checkpoint {
-        for file in &last.files {
-            if file.name.ends_with(".json") {
-                log.lines(&file.name, |text| {
-                    if let Action::File(f) = Action::parse(text)?
-                        && keep.keeps(&f.key, f.deleted, None)
-                    {
-                        rows.push_file(&f)?;
-                        if rows.len() == table::ROWS_PER_BATCH {
-                            out.write(&rows.take()?)?;
-                        }
-                    }
-                    Ok(())
-                })?;
-                out.write(&rows.take()?)?;
-            } else {
-                table::for_each_batch(
-                    log.objects(),
-                    &log.path(&file.name)?,
-                    file.size,
-                    Some(&["add", "remove"]),
-                    |batch| out.write_files(filtered(batch, &keep)?),
-                )?;
-            }
-        }
-        for sidecar in &last.sidecars {
-            let name = format!("{SIDECARS}/{}", sidecar_name(&sidecar.path));
-            table::for_each_batch(
-                log.objects(),
-                &log.path(&name)?,
-                sidecar.size_in_bytes as u64,
-                Some(&["add", "remove"]),
-                |batch| out.write_files(filtered(batch, &keep)?),
-            )?;
-        }
+        for_each_file_batch(log, last, |batch| out.write_files(filtered(batch, &keep)?))?;
     }
     write_since(log, snapshot, &keep, &mut out)?;
     let (size, actions) = out.finish()?;
@@ -169,6 +136,39 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String
         sidecars: Vec::new(),
     };
     Ok(checkpoint)
+}
+
+/// Calls `each` with every `RecordBatch` of the file actions in `checkpoint`'s `add` and `remove` columns: from each
+/// of its parts, Parquet or JSON, and, for a V2 checkpoint, from its sidecars, which list the actions its parts point
+/// to. Err when a part or sidecar cannot be read, or `each` fails.
+pub(crate) fn for_each_file_batch(
+    log: &Log,
+    checkpoint: &Checkpoint,
+    mut each: impl FnMut(RecordBatch) -> Result<(), String>,
+) -> Result<(), String> {
+    let parts = checkpoint.files.iter().map(|f| (f.name.clone(), f.size));
+    // A file's length is never negative, so the cast to u64 is exact.
+    let sidecars =
+        (checkpoint.sidecars.iter()).map(|s| (format!("{SIDECARS}/{}", sidecar_name(&s.path)), s.size_in_bytes as u64));
+    for (name, size) in parts.chain(sidecars) {
+        if name.ends_with(".json") {
+            let mut rows = Rows::default();
+            log.lines(&name, |text| {
+                if let Action::File(f) = Action::parse(text)? {
+                    rows.push_file(&f)?;
+                    if rows.len() == table::ROWS_PER_BATCH {
+                        each(rows.take()?)?;
+                    }
+                }
+                Ok(())
+            })?;
+            each(rows.take()?)?;
+        } else {
+            let path = log.path(&name)?;
+            table::for_each_batch(log.objects(), &path, size, Some(&["add", "remove"]), &mut each)?;
+        }
+    }
+    Ok(())
 }
 
 /// Deletes the orphan files under the table at `root`, and returns how many it deleted. A file is deleted when:
@@ -195,22 +195,16 @@ pub(crate) fn sweep(log: &Log, root: &Location, snapshot: &Snapshot) -> Result<u
         }
         Ok(())
     };
-    for file in snapshot.checkpoint.iter().flat_map(|c| &c.files) {
-        table::for_each_batch(
-            log.objects(),
-            &log.path(&file.name)?,
-            file.size,
-            Some(&["add", "remove"]),
-            |batch| {
-                for column in ["add", "remove"].iter().filter_map(|c| batch.column_by_name(c)) {
-                    actions(column.as_struct())?
-                        .into_iter()
-                        .flatten()
-                        .try_for_each(&mut reach)?;
-                }
-                Ok(())
-            },
-        )?;
+    if let Some(checkpoint) = &snapshot.checkpoint {
+        for_each_file_batch(log, checkpoint, |batch| {
+            for column in ["add", "remove"].iter().filter_map(|c| batch.column_by_name(c)) {
+                actions(column.as_struct())?
+                    .into_iter()
+                    .flatten()
+                    .try_for_each(&mut reach)?;
+            }
+            Ok(())
+        })?;
     }
     each_since(log, snapshot, |action, _| {
         let names: Names =
@@ -1480,6 +1474,42 @@ pub(crate) mod tests {
         );
         assert!(keys[..6].iter().all(|k| left.contains(&k.to_string())), "{left:?}");
         assert_eq!(listed("t/_delta_log"), log_before);
+    }
+
+    #[test]
+    fn orphan_file_removal_keeps_a_file_only_a_v2_checkpoints_sidecar_names() {
+        let (store, log) = table();
+        let root = Location::parse("s3://b/t").unwrap();
+        let sidecar = put_parquet(&log, &format!("{SIDECARS}/s.parquet"), &[add("side.parquet")]);
+        let lines = [
+            json!({"checkpointMetadata": {"version": 0}}),
+            protocol(),
+            json!({"metaData": metadata_json(&[("delta.deletedFileRetentionDuration", "interval 1 days")])}),
+            add("inline.parquet"),
+            json!({"sidecar": {"path": "s.parquet", "sizeInBytes": sidecar.size, "modificationTime": 1}}),
+        ];
+        let body: Vec<String> = lines.iter().map(Value::to_string).collect();
+        log.put(
+            "00000000000000000000.checkpoint.80a083e8-7026-4e79-81be-64bd76c43a11.json",
+            body.join("\n").into_bytes(),
+        )
+        .unwrap();
+        let runtime = log.objects().runtime.clone();
+        for key in ["t/side.parquet", "t/inline.parquet", "t/lost.parquet"] {
+            runtime
+                .block_on(store.put(&Path::parse(key).unwrap(), vec![0].into()))
+                .unwrap();
+            store.aged.lock().insert(key.to_string(), 2);
+        }
+        let snapshot = load(&log);
+        assert_eq!(snapshot.checkpoint.as_ref().unwrap().sidecars.len(), 1);
+
+        assert_eq!(sweep(&log, &root, &snapshot), Ok(1));
+        let listing = runtime.block_on(store.inner.list(Some(&Path::from("t"))).collect::<Vec<_>>());
+        let left: Vec<String> = listing.into_iter().map(|m| m.unwrap().location.to_string()).collect();
+        assert!(left.contains(&"t/side.parquet".to_string()), "{left:?}");
+        assert!(left.contains(&"t/inline.parquet".to_string()), "{left:?}");
+        assert!(!left.contains(&"t/lost.parquet".to_string()), "{left:?}");
     }
 
     #[test]

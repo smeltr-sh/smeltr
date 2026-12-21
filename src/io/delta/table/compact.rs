@@ -128,26 +128,23 @@ impl DeltaCommitter {
         })?;
         let mut files = Vec::new();
         let mut held = self.log.grant();
-        for file in &checkpoint.files {
-            let path = self.log.path(&file.name)?;
-            table::for_each_batch(self.log.objects(), &path, file.size, Some(&["add"]), |batch| {
-                let Some(adds) = batch.column_by_name("add") else {
-                    return Ok(());
-                };
-                for row in (0..adds.len()).filter(|&row| adds.is_valid(row)) {
-                    let add = to_json(adds, row)?;
-                    let live: Live = serde_json::from_value(add.clone())
-                        .map_err(|e| format!("an add action of a checkpoint: {e}"))?;
-                    if !changed.contains(&live.path) {
-                        // The add's JSON text stands in for the size of its parsed copy, which is not measured.
-                        let bytes = add.to_string().len() + size_of::<Live>();
-                        self.log.objects().grow(&mut held, bytes)?;
-                        files.push((live, add));
-                    }
+        checkpoint::for_each_file_batch(&self.log, checkpoint, |batch| {
+            let Some(adds) = batch.column_by_name("add") else {
+                return Ok(());
+            };
+            for row in (0..adds.len()).filter(|&row| adds.is_valid(row)) {
+                let add = to_json(adds, row)?;
+                let live: Live =
+                    serde_json::from_value(add.clone()).map_err(|e| format!("an add action of a checkpoint: {e}"))?;
+                if !changed.contains(&live.path) {
+                    // The add's JSON text stands in for the size of its parsed copy, which is not measured.
+                    let bytes = add.to_string().len() + size_of::<Live>();
+                    self.log.objects().grow(&mut held, bytes)?;
+                    files.push((live, add));
                 }
-                Ok(())
-            })?;
-        }
+            }
+            Ok(())
+        })?;
         Ok(LiveFiles { files, held })
     }
 
