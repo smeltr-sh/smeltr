@@ -7114,7 +7114,7 @@
             "type": "bool",
             "default": true,
             "examples": [false],
-            "what": "Whether Smeltr expires snapshots and removes orphan files. Smeltr assigns one worker in the group to maintain each table. After its own commits, the assigned worker expires snapshots according to the table's retention settings and removes orphan files up to once a day. Turn this off if another tool maintains the table."
+            "what": "Whether Smeltr expires snapshots, compacts small files and removes orphan files. Smeltr assigns one worker in the group to maintain each table. Every hour, the assigned worker expires snapshots according to the table's retention settings and compacts small files. Once a day, it also removes orphan files. Turn this off if another tool maintains the table."
           },
           {
             "name": "token",
@@ -7487,7 +7487,7 @@
             "type": "bool",
             "default": true,
             "examples": [false],
-            "what": "Whether Smeltr cleans up old log entries and removes orphan files. Smeltr assigns one worker in the group to maintain each table. When the assigned worker writes a checkpoint, it deletes log entries older than `delta.logRetentionDuration` and removes orphan files up to once a day. Turn this off if another tool maintains the table. Smeltr continues writing checkpoints either way."
+            "what": "Whether Smeltr cleans up old log entries, compacts small files and removes orphan files. Smeltr assigns one worker in the group to maintain each table. Every hour, the assigned worker deletes log entries older than `delta.logRetentionDuration` and compacts small files. Once a day, it also removes orphan files. Turn this off if another tool maintains the table. Smeltr continues writing checkpoints either way."
           },
           {
             "name": "accessKeyId",

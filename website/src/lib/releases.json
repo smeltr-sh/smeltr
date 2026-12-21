@@ -19,7 +19,7 @@
             "prs": [1592]
           },
           {
-            "text": "If you query Iceberg snapshots older than five days, review your retention settings before upgrading. Smeltr now expires old snapshots automatically after commits. Once a snapshot expires, you can no longer query the table as it was at that snapshot. Smeltr can also delete data files that only expired snapshots used. To keep more than five days, set `history.expire.max-snapshot-age-ms` on the table to a longer time, in milliseconds. To keep every snapshot, set `gc.enabled` to `false` on the table.",
+            "text": "If you query Iceberg snapshots older than five days, review your retention settings before upgrading. Smeltr now expires old snapshots automatically every hour. Once a snapshot expires, you can no longer query the table as it was at that snapshot. Smeltr can also delete data files that only expired snapshots used. To keep more than five days, set `history.expire.max-snapshot-age-ms` on the table to a longer time, in milliseconds. To keep every snapshot, set `gc.enabled` to `false` on the table.",
             "prs": [1618]
           },
           {
@@ -93,24 +93,32 @@
             "prs": [1606]
           },
           {
-            "text": "Smeltr now expires old Iceberg snapshots automatically after commits. It follows the table's `history.expire.*` settings. By default, it keeps five days of snapshot history, and always the newest snapshot. Before, snapshots stayed until another engine expired them.",
+            "text": "Smeltr now expires old Iceberg snapshots automatically every hour. It follows the table's `history.expire.*` settings. By default, it keeps five days of snapshot history, and always the newest snapshot. Before, snapshots stayed until another engine expired them.",
             "prs": [1618]
           },
           {
-            "text": "Iceberg and Delta destinations now have a maintain table switch under Advanced. It's on by default. Smeltr assigns one worker in the group to maintain each table. Turn it off if another tool maintains the table. Smeltr then stops expiring Iceberg snapshots, deleting old Delta log entries and removing orphan files from either kind of table.",
+            "text": "Iceberg and Delta destinations now have a maintain table switch under Advanced. It's on by default. Smeltr assigns one worker in the group to maintain each table. Turn it off if another tool maintains the table. Smeltr then stops expiring Iceberg snapshots and deleting old Delta log entries. It also stops compacting small files and removing orphan files in either kind of table.",
             "prs": [1621, 1640]
           },
           {
-            "text": "An Iceberg destination now waits until a snapshot is an hour past its age, then expires all the snapshots that are due in one commit. A table it creates now sets `write.metadata.delete-after-commit.enabled` to `true`. With maintain table on, it logs once when a table it opens does not set it.",
+            "text": "An Iceberg destination now expires all the snapshots that are due together, in one commit. A table it creates now sets `write.metadata.delete-after-commit.enabled` to `true`. With maintain table on, it logs once when a table it opens does not set it.",
             "prs": [1625]
           },
           {
-            "text": "An Iceberg destination with maintain table on now removes a table's orphan files once a day, after a commit. Those are the files under its data and metadata locations that are older than 3 days and that the table no longer uses. These include old metadata files the table no longer lists. Files that only expired snapshots used are now deleted this way, not when the snapshots expire. The destination never maintains a table in S3 Tables.",
+            "text": "An Iceberg destination with maintain table on now removes a table's orphan files once a day. Those are the files under its data and metadata locations that are older than 3 days and that the table no longer uses. These include old metadata files the table no longer lists. Files that only expired snapshots used are now deleted this way, not when the snapshots expire. The destination never maintains a table in S3 Tables.",
             "prs": [1627]
           },
           {
-            "text": "A Delta destination with maintain table on now removes a table's orphan files once a day, after a checkpoint. Those are the files under the table's location that the table no longer uses and that are older than `delta.deletedFileRetentionDuration`, 7 days when the table does not set it. A file stays when its name, or the name of a folder it is in, starts with `_` or `.`, as the files in `_delta_log/` do. Storage now needs permission to list the whole location. Without it, the destination logs a warning and keeps writing.",
+            "text": "A Delta destination with maintain table on now removes a table's orphan files once a day. Those are the files under the table's location that the table no longer uses and that are older than `delta.deletedFileRetentionDuration`, 7 days when the table does not set it. A file stays when its name, or the name of a folder it is in, starts with `_` or `.`, as the files in `_delta_log/` do. Storage now needs permission to list the whole location. Without it, the destination logs a warning and keeps writing.",
             "prs": [1633]
+          },
+          {
+            "text": "Iceberg and Delta destinations with maintain table on now compact small files. A file is small when it is under three quarters of the table's target file size. Every hour, the destination rewrites a partition's small files into one file once they add up to the target. Once a day, it rewrites every partition that has two or more small files. The new file leaves out deleted rows, and each row keeps its row ID. Before, small files stayed until another engine compacted them.",
+            "prs": [1640]
+          },
+          {
+            "text": "A Delta destination with maintain table on now deletes old log entries every hour. Before, it deleted them when it wrote a checkpoint.",
+            "prs": [1640]
           }
         ]
       },

@@ -11,7 +11,7 @@
     { id: 'sign-in', title: 'Grant access' },
     { id: 'example', title: 'Configure the destination' },
     { id: 'verify', title: 'Verify the first write' },
-    { id: 'maintenance', title: 'Manage retention and cleanup' },
+    { id: 'maintenance', title: 'Manage retention, cleanup and compaction' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'settings', title: 'Settings' },
     { id: 'fields-it-reads', title: 'Choose the target table' },
@@ -191,36 +191,62 @@
       record to a different table.
     </li>
   </ol>
-  <h2 id="maintenance">Manage retention and cleanup</h2>
+  <h2 id="maintenance">Manage retention, cleanup and compaction</h2>
 
   <p>
-    Set <code>maintainTable</code> to <code>false</code> if another service manages retention.
+    Set <code>maintainTable</code> to <code>false</code> if another service maintains the table.
   </p>
   <p>
-    Otherwise, Smeltr assigns one worker in the group to maintain each table. The assigned worker
-    expires old snapshots and removes orphan files. All workers can continue writing to the table.
+    Otherwise, Smeltr assigns one worker in the group to maintain each table. While the assigned
+    worker writes to the table, it does these tasks:
   </p>
+  <ul>
+    <li>Every hour, it expires old snapshots and compacts small files.</li>
+    <li>Once a day, it also removes orphan files.</li>
+  </ul>
+  <p>All workers can continue writing to the table.</p>
   <p>
-    Smeltr skips both tasks if the table’s <code>gc.enabled</code> property is <code>false</code>.
-    It also skips both tasks for
+    Smeltr skips snapshot expiry and orphan removal if the table’s <code>gc.enabled</code> property
+    is
+    <code>false</code>. It skips every task for
     <a
       href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html"
       >Amazon S3 Tables, which manages its own maintenance</a
     >.
   </p>
+  <h3>Compaction</h3>
+  <p>
+    Compaction rewrites a partition’s small files into one file. A file is small when it is less
+    than three quarters of the target file size.
+  </p>
+  <p>
+    The table’s <code>write.target-file-size-bytes</code> property sets the target file size. If the table
+    doesn’t set it, the target is the destination’s largest file setting.
+  </p>
+  <ul>
+    <li>
+      Every hour, the assigned worker compacts a partition once its small files add up to the target
+      file size.
+    </li>
+    <li>Once a day, it compacts every partition that has two or more small files.</li>
+  </ul>
+  <p>
+    The new file leaves out deleted rows. If the table uses row lineage, each row keeps its row ID
+    and last updated sequence number. If another writer changes those files during compaction, the
+    assigned worker leaves them for the next compaction. The replaced files stay in older snapshots.
+    Orphan removal deletes them after those snapshots expire.
+  </p>
   <h3>When files are deleted</h3>
   <ul>
     <li>
-      <strong>Snapshot expiry.</strong> After each successful commit, the assigned worker checks the
-      table’s
+      <strong>Snapshot expiry.</strong> Every hour, the assigned worker checks the table’s
       <a href="https://iceberg.apache.org/spec/#snapshot-retention-policy">retention policy</a>. The
-      default retention period is five days. Once a snapshot has been eligible for expiry for an
-      hour, the assigned worker expires all eligible snapshots together.
+      default retention period is five days. The assigned worker expires all eligible snapshots
+      together.
     </li>
     <li>
-      <strong>Orphan removal.</strong> After committing to the table, the assigned worker checks for
-      orphan files up to once a day. It deletes files under the table’s data and metadata paths when
-      both conditions are met:
+      <strong>Orphan removal.</strong> Once a day, the assigned worker checks for orphan files. It
+      deletes files under the table’s data and metadata paths when both conditions are met:
       <ul>
         <li>The table no longer references the file.</li>
         <li>The file was last modified more than three days ago.</li>

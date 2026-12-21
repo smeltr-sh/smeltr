@@ -11,7 +11,7 @@
     { id: 'permissions', title: 'Storage permissions' },
     { id: 'example', title: 'Configure the destination' },
     { id: 'verify', title: 'Verify the first write' },
-    { id: 'maintenance', title: 'Manage retention and cleanup' },
+    { id: 'maintenance', title: 'Manage retention, cleanup and compaction' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'settings', title: 'Settings' },
     { id: 'fields-it-reads', title: 'Per-record overrides' },
@@ -196,10 +196,10 @@
     </li>
   </ol>
 
-  <h2 id="maintenance">Manage retention and cleanup</h2>
+  <h2 id="maintenance">Manage retention, cleanup and compaction</h2>
   <p>
     Turn off <code>maintainTable</code> if another tool maintains the table. Smeltr then stops deleting
-    old log entries and orphan files.
+    old log entries and orphan files, and stops compacting small files.
   </p>
   <p>
     Give each table its own storage location. If two tables share a location, orphan removal for one
@@ -211,15 +211,24 @@
     checkpoints even when <code>maintainTable</code> is off.
   </p>
   <p>
-    Smeltr assigns one worker in the group to maintain each table. When the assigned worker writes a
-    checkpoint, it deletes log entries older than <code>delta.logRetentionDuration</code>. The
+    Smeltr assigns one worker in the group to maintain each table. While the assigned worker writes
+    to the table, it does these tasks:
+  </p>
+  <ul>
+    <li>Every hour, it deletes old log entries and compacts small files.</li>
+    <li>Once a day, it also deletes orphan files.</li>
+  </ul>
+  <h3>Old log entries</h3>
+  <p>
+    The assigned worker deletes log entries older than <code>delta.logRetentionDuration</code>. The
     default retention period is 30 days. The assigned worker keeps the checkpoint needed to read the
     retained history. Set <code>delta.enableExpiredLogCleanup</code> to <code>false</code> to keep every
     log entry.
   </p>
+  <h3>Orphan files</h3>
   <p>
-    Up to once a day, after writing a checkpoint, the assigned worker deletes orphan files under the
-    table's location. A file is an orphan file when both conditions are met:
+    The assigned worker deletes orphan files under the table's location. A file is an orphan file
+    when both conditions are met:
   </p>
   <ul>
     <li>The table no longer uses the file.</li>
@@ -233,10 +242,32 @@
     assigned worker never deletes a file whose name, or the name of a folder it is in, starts with
     <code>_</code> or <code>.</code>, such as the files in <code>_delta_log/</code>.
   </p>
+  <h3>Compaction</h3>
   <p>
-    The destination only appends. Compact small files with the table's own maintenance. Large files
-    go up as multipart uploads, and a worker that stops without shutting down can leave one
-    unfinished. In S3, give the bucket a
+    Compaction rewrites a partition's small files into one file. A file is small when it is less
+    than three quarters of the target file size.
+  </p>
+  <p>
+    The table's <code>delta.targetFileSize</code> property sets the target file size. If the table doesn't
+    set it, the target is the destination's largest file setting.
+  </p>
+  <ul>
+    <li>
+      Every hour, the assigned worker compacts a partition once its small files add up to the target
+      file size.
+    </li>
+    <li>Once a day, it compacts every partition that has two or more small files.</li>
+  </ul>
+  <p>
+    The new file leaves out deleted rows. If the table uses row tracking, each row keeps its row ID
+    and row commit version. If another writer changes those files during compaction, the assigned
+    worker leaves them for the next compaction. Orphan removal deletes the replaced files once they
+    are older than <code>delta.deletedFileRetentionDuration</code>.
+  </p>
+  <h3>Incomplete uploads in S3</h3>
+  <p>
+    Large files go up as multipart uploads, and a worker that stops without shutting down can leave
+    one unfinished. In S3, give the bucket a
     <a
       href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html"
       >lifecycle rule that aborts incomplete multipart uploads</a

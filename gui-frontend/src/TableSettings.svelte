@@ -69,9 +69,14 @@
     Turn this off if another tool maintains the table. Smeltr assigns one worker in the group to
     maintain each table.
     <ul>
-      <li>Iceberg: expires old snapshots according to the table's retention settings.</li>
-      <li>Delta: deletes old log entries when the assigned worker writes a checkpoint.</li>
-      <li>Both: removes files the table no longer uses, up to once a day.</li>
+      <li>
+        Iceberg: expires old snapshots every hour, according to the table's retention settings.
+      </li>
+      <li>Delta: deletes old log entries every hour.</li>
+      <li>
+        Both: compacts small files every hour, and removes files the table no longer uses once a
+        day.
+      </li>
     </ul>
   {/snippet}
   <Toggle
