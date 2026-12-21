@@ -1085,7 +1085,11 @@ fn encode(at: At<'_>, ty: &Type, value: &Value) -> Result<Vec<u8>, BoxError> {
         }
     } else if *ty == Type::TIMESTAMP || *ty == Type::TIMESTAMPTZ {
         match value {
-            Value::Time(t) => t.checked_sub(EPOCH_OFFSET).ok_or_else(cannot)?.to_be_bytes().to_vec(),
+            // i64::MIN is -infinity.
+            Value::Time(t) => (t.checked_sub(EPOCH_OFFSET).filter(|t| *t != i64::MIN))
+                .ok_or_else(cannot)?
+                .to_be_bytes()
+                .to_vec(),
             _ => return Err(cannot()),
         }
     } else if *ty == Type::DATE {

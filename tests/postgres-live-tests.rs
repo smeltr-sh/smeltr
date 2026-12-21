@@ -1122,7 +1122,10 @@ fn a_table_changed_under_a_running_destination_fails_the_send_and_is_read_again(
         "CREATE TABLE {table} (id bigint, name text, _raw text, smeltr jsonb, rest jsonb); \
          GRANT INSERT ON {table} TO {READER};"
     ));
-    let plan = harness::compile_ok(vec![harness::code(0, "id: i64; name: str; Object.assign($, json(_raw));")]);
+    let plan = harness::compile_ok(vec![harness::code(
+        0,
+        "id: i64; name: str; Object.assign($, json(_raw));",
+    )]);
     let d = table_destination(&host, port, READER, &table, &plan);
     let sent = rows(&plan, &[r#"{"id": 1, "name": "a"}"#]);
     assert_eq!(deliver(d.as_ref(), &sent), []);

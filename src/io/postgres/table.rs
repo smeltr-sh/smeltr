@@ -24,7 +24,7 @@ use tokio_postgres::types::{IsNull, Kind, ToSql, Type, to_sql_checked};
 use tokio_postgres::{Client, Transaction};
 use tokio_util::bytes::Bytes;
 
-use super::{At, BoxError, encode, failed, message, readable, suggested};
+use super::{At, BoxError, encode, failed, message, readable, suggested, text_like};
 use crate::core::column::{DataType, Scalar};
 use crate::format::json;
 use crate::io::parquet::{self, Columns, OTHER_KEYS};
@@ -181,7 +181,9 @@ fn shape(quoted: &str, record: &DataType, other_keys: &OtherKeys, columns: &[Col
                 .as_ref()
                 .clone()
                 .with_data_type(to)
-                .with_nullable(!column.required),
+                // The other keys' column is the chunk's own, which `unfit` does not find by this name: a row that
+                // leaves it null is refused by the database.
+                .with_nullable(!column.required || rest.contains(name)),
         );
         copied.push((i, name.clone(), t, column.ty.clone()));
     }
@@ -208,14 +210,17 @@ fn shape(quoted: &str, record: &DataType, other_keys: &OtherKeys, columns: &[Col
 
 /// The type a column of `ty` is written as for the record's field of type `t`, whose rows are `arrow`; `None` when
 /// the column does not take it. A JSON column takes a struct, an array or a variant, and `rest`, a column of an open
-/// struct's other keys. Any other column takes what the PostgreSQL source reads it as.
+/// struct's other keys, which a text column also takes. Any other column takes what the PostgreSQL source reads it as.
 fn takes(t: &DataType, ty: &Type, arrow: &Arrow, rest: bool) -> Option<Arrow> {
     match (ty.kind(), t, arrow) {
         (Kind::Domain(base), ..) => takes(t, base, arrow, rest),
         _ if is_json(ty) => {
             (rest || matches!(t, DataType::Struct(..) | DataType::Array(_) | DataType::Variant)).then(|| arrow.clone())
         }
-        (Kind::Array(member), DataType::Array(element), Arrow::List(field)) => {
+        // The other keys are a JSON object's text, which only a text column holds as it is.
+        _ if rest => text_like(ty).then(|| arrow.clone()),
+        // An element is bound as a value, which JSON is not.
+        (Kind::Array(member), DataType::Array(element), Arrow::List(field)) if !is_json(member) => {
             let to = takes(element, member, field.data_type(), false)?;
             Some(Arrow::List(Arc::new(field.as_ref().clone().with_data_type(to))))
         }
@@ -624,6 +629,9 @@ impl ToSql for Raw {
 }
 
 #[cfg(test)]
+mod fuzz;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use arrow_schema::Field;
@@ -700,7 +708,10 @@ mod tests {
         let why = fails(&[column("id", Type::INT8, false)]);
         assert!(why.contains("no columns for: name"), "{why}");
         let why = fails(&[column("id", Type::INT8, false), column("name", Type::JSONB, false)]);
-        assert!(why.starts_with("name is jsonb in the table, and the record writes"), "{why}");
+        assert!(
+            why.starts_with("name is jsonb in the table, and the record writes"),
+            "{why}"
+        );
         let why = fails(&[
             column("id", Type::INT8, false),
             column("name", Type::TEXT, false),
@@ -709,7 +720,15 @@ mod tests {
         assert!(why.contains("must is NOT NULL with no default"), "{why}");
         // A domain takes what its base type takes.
         let domain = Type::new("label".into(), 90_000, Kind::Domain(Type::VARCHAR), "public".into());
-        assert!(shape("t", &record, &OtherKeys::Drop, &[column("id", Type::INT8, false), column("name", domain, false)]).is_ok());
+        assert!(
+            shape(
+                "t",
+                &record,
+                &OtherKeys::Drop,
+                &[column("id", Type::INT8, false), column("name", domain, false)]
+            )
+            .is_ok()
+        );
     }
 
     /// An open record's other keys are a column of their JSON text, which a JSON or a text column takes.
@@ -718,10 +737,16 @@ mod tests {
         let record = record(&[("id", DataType::I64)], true);
         let other_keys = OtherKeys::default();
         for ty in [Type::JSONB, Type::JSON, Type::TEXT] {
-            let columns = [column("id", Type::INT8, false), column(OtherKeys::COLUMN, ty.clone(), false)];
+            let columns = [
+                column("id", Type::INT8, false),
+                column(OtherKeys::COLUMN, ty.clone(), false),
+            ];
             assert!(shape("t", &record, &other_keys, &columns).is_ok(), "{ty}");
         }
-        let columns = [column("id", Type::INT8, false), column(OtherKeys::COLUMN, Type::INT8, false)];
+        let columns = [
+            column("id", Type::INT8, false),
+            column(OtherKeys::COLUMN, Type::INT8, false),
+        ];
         assert!(shape("t", &record, &other_keys, &columns).is_err());
     }
 
@@ -731,7 +756,10 @@ mod tests {
     fn a_struct_is_its_json_with_its_other_keys() {
         use arrow_array::{Float64Array, ListArray, StringArray, StructArray};
         let t = DataType::Struct(
-            vec![("a".into(), DataType::F64), ("b".into(), DataType::Array(Box::new(DataType::Str)))],
+            vec![
+                ("a".into(), DataType::F64),
+                ("b".into(), DataType::Array(Box::new(DataType::Str))),
+            ],
             true,
         );
         let b = ListArray::from_iter_primitive::<arrow_array::types::Int32Type, _, _>([Some([Some(1)]), None]);
@@ -743,8 +771,14 @@ mod tests {
             b.nulls().cloned(),
         );
         let column: ArrayRef = Arc::new(StructArray::from(vec![
-            (Arc::new(Field::new("a", Arrow::Float64, true)), Arc::new(Float64Array::from(vec![1.5, f64::NAN])) as ArrayRef),
-            (Arc::new(Field::new("b", b.data_type().clone(), true)), Arc::new(b) as ArrayRef),
+            (
+                Arc::new(Field::new("a", Arrow::Float64, true)),
+                Arc::new(Float64Array::from(vec![1.5, f64::NAN])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("b", b.data_type().clone(), true)),
+                Arc::new(b) as ArrayRef,
+            ),
             (
                 Arc::new(Field::new(OTHER_KEYS, Arrow::Utf8, true)),
                 Arc::new(StringArray::from(vec![Some(r#"{"z":2}"#), Some("{}")])) as ArrayRef,
