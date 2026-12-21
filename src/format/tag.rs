@@ -428,9 +428,9 @@ pub(crate) fn json_text(v: Encoded) -> String {
 }
 
 /// What a preview proposes to declare a field as, from the values it held: one kind is that kind's type, integers
-/// beside floats are `f64`, an array proposes its elements' own suggestion, values beside arrays propose the array of
-/// both, and any other mix is `str`. A suggestion
-/// narrows nothing: an undeclared key stays in the unclaimed fields as it arrived.
+/// beside floats are `f64`, an array proposes its elements' own suggestion, values beside arrays propose an array of
+/// what the values and the arrays' elements suggest together, and any other mix is `str`. A suggestion narrows
+/// nothing: an undeclared key stays in the unclaimed fields as it arrived.
 #[derive(Default)]
 pub(crate) struct Suggestion {
     counts: TagCounts,
@@ -487,7 +487,7 @@ impl Suggestion {
 
     pub(crate) fn suggest(&self) -> DataType {
         let c = self.counts;
-        // A value beside arrays is one element more, as an array type takes a lone value.
+        // A value beside arrays is one element more, as an array type takes a single value.
         if c.arrays > 0 && c.kinds() > 1 {
             let inner = self.elements.as_deref();
             let mut each = inner.map_or_else(TagCounts::default, |e| e.counts);
@@ -502,7 +502,7 @@ impl Suggestion {
     }
 }
 
-/// The type values of the kinds `c` counts suggest, where `elements` saw what their arrays held.
+/// Returns the type suggested by the kinds `c` counts. `elements` saw what their arrays held.
 fn suggested(c: TagCounts, elements: Option<&Suggestion>) -> DataType {
     match c.kinds() {
         0 => DataType::Null,

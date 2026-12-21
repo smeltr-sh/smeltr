@@ -80,7 +80,7 @@
             "prs": [1663]
           },
           {
-            "text": "Text under a field declared as an object is now the object's `#text` field. Declare `#text` to give it a type. An object that keeps only the fields it names must declare `#text`, or the field is null, with an exception. Before, text under an object field was always null, with an exception.",
+            "text": "Text under a field declared as an object is now the object's `#text` field. Declare `#text` to give it a type. A closed object, which keeps only the fields it names, must declare `#text`, or the field is null, with an exception. Before, text under an object field was always null, with an exception.",
             "prs": [1663]
           }
         ]
