@@ -1089,8 +1089,8 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
         partition_by: Vec::new(),
         ..w.config.clone()
     };
-    // The other writer opens the table first, which creates the table. It can then be set to format version 3 before any
-    // row is written.
+    // The other writer opens the table first, which creates the table. It can then be set to format version 3 before
+    // any row is written.
     let mut other = committer(&config, w.d, w.secrets, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
     let how = rng.below(3);
     // A deletion vector needs format version 3.
