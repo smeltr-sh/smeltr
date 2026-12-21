@@ -397,7 +397,7 @@ pub struct ParquetFormat {
 }
 
 /// Why a row whose columns are not its part's is refused.
-const NOT_ITS_SCHEMA: &str = "the row's record is not its part's schema";
+const NOT_ITS_SCHEMA: &str = "the row's columns are not its part's schema";
 
 /// Builds the schema of a record type, by its index, widened to the record given.
 type Widen = Box<dyn Fn(usize, &DataType) -> Result<Schema, Refused> + Send + Sync>;
