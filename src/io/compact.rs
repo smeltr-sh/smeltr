@@ -9,8 +9,8 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, StructArray, UInt32Array,
-    new_null_array,
+    Array, ArrayRef, BooleanArray, Int64Array, ListArray, MapArray, RecordBatch, RecordBatchOptions, StructArray,
+    UInt32Array, new_null_array,
 };
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
 use object_store::path::Path;
@@ -137,6 +137,29 @@ pub(crate) fn conform(
                 .collect::<Result<Vec<_>, String>>()?;
             let conformed = StructArray::try_new_with_length(fields.clone(), children, s.nulls().cloned(), s.len())
                 .map_err(|e| format!("a column of type {}: {e}", array.data_type()))?;
+            Ok(Arc::new(conformed))
+        }
+        // A list's or a map's struct fields are matched as a struct column's are. A cast would match them by place, which
+        // could put an old field's values in a new one.
+        (Arrow::List(_), Arrow::List(element)) => {
+            let list = array.as_list::<i32>();
+            let values = conform(list.values(), element.data_type(), by, differ)?;
+            let conformed = ListArray::try_new(element.clone(), list.offsets().clone(), values, list.nulls().cloned())
+                .map_err(|e| format!("a column of type {}: {e}", array.data_type()))?;
+            Ok(Arc::new(conformed))
+        }
+        (Arrow::Map(_, _), Arrow::Map(entries, sorted)) => {
+            let map = array.as_map();
+            let from = Arc::new(map.entries().clone()) as ArrayRef;
+            let conformed = conform(&from, entries.data_type(), by, differ)?.as_struct().clone();
+            let conformed = MapArray::try_new(
+                entries.clone(),
+                map.offsets().clone(),
+                conformed,
+                map.nulls().cloned(),
+                *sorted,
+            )
+            .map_err(|e| format!("a column of type {}: {e}", array.data_type()))?;
             Ok(Arc::new(conformed))
         }
         _ => differ(array, to),
@@ -357,6 +380,88 @@ mod tests {
 
     fn longs(name: &str) -> Field {
         Field::new(name, Arrow::Int64, true)
+    }
+
+    #[test]
+    fn a_struct_in_a_list_or_a_map_has_its_fields_matched_by_name_or_field_id() {
+        let with_id = |name: &str, id: &str| {
+            let field = Field::new(name, Arrow::Utf8, true);
+            field.with_metadata(HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())]))
+        };
+        let strings = |values: &[&str]| Arc::new(arrow_array::StringArray::from(values.to_vec())) as ArrayRef;
+        // A file's struct `{a, b}`. The table dropped `b` and added `c`. Matched by field id, the table also renamed `a` to
+        // `x`.
+        let file = [with_id("a", "1"), with_id("b", "2")];
+        let row = |fields: &[Field]| arrow_schema::Fields::from(fields.to_vec());
+        let structs = StructArray::new(row(&file), vec![strings(&["a0", "a1"]), strings(&["b0", "b1"])], None);
+        let list_of = |fields: &[Field]| Field::new_list_field(Arrow::Struct(row(fields)), true);
+        let list = ListArray::try_new(
+            Arc::new(list_of(&file)),
+            arrow_buffer::OffsetBuffer::from_lengths([2]),
+            Arc::new(structs.clone()),
+            None,
+        )
+        .unwrap();
+        let entries_of = |fields: &[Field]| {
+            let id = |field: Field, id: &str| {
+                field.with_metadata(HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())]))
+            };
+            let value = id(Field::new("value", Arrow::Struct(row(fields)), true), "11");
+            Arc::new(Field::new(
+                "entries",
+                Arrow::Struct(vec![id(Field::new("key", Arrow::Utf8, false), "10"), value].into()),
+                false,
+            ))
+        };
+        let entries = StructArray::new(
+            match entries_of(&file).data_type() {
+                Arrow::Struct(fields) => fields.clone(),
+                _ => unreachable!("entries are a struct"),
+            },
+            vec![strings(&["k0", "k1"]), Arc::new(structs)],
+            None,
+        );
+        let map = MapArray::try_new(
+            entries_of(&file),
+            arrow_buffer::OffsetBuffer::from_lengths([2]),
+            entries,
+            None,
+            false,
+        )
+        .unwrap();
+        for (by, table) in [
+            (By::Name, [with_id("a", "1"), with_id("c", "3")]),
+            (
+                By::FieldId {
+                    initial: HashMap::new(),
+                },
+                [with_id("x", "1"), with_id("c", "3")],
+            ),
+        ] {
+            let lists = conform(
+                &(Arc::new(list.clone()) as ArrayRef),
+                &Arrow::List(Arc::new(list_of(&table))),
+                &by,
+                &cast,
+            )
+            .unwrap();
+            let maps = conform(
+                &(Arc::new(map.clone()) as ArrayRef),
+                &Arrow::Map(entries_of(&table), false),
+                &by,
+                &cast,
+            )
+            .unwrap();
+            for values in [
+                lists.as_list::<i32>().values().clone(),
+                maps.as_map().entries().column(1).clone(),
+            ] {
+                let values = values.as_struct();
+                let kept: Vec<_> = values.column(0).as_string::<i32>().iter().collect();
+                assert_eq!(kept, [Some("a0"), Some("a1")], "{by:?}");
+                assert_eq!(values.column(1).null_count(), 2, "`c` is not `b`: {by:?}");
+            }
+        }
     }
 
     #[test]
