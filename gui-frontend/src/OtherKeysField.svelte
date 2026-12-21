@@ -18,8 +18,8 @@
     below.<br />
     {#if each}
       <code>a column each</code>: a column for each key. The destination adds it when the key first
-      arrives, unless it writes a table with <code>evolve schema</code> off: then it refuses the row.<br
-      />
+      arrives, unless it writes a table with <code>evolve schema</code> off: then it refuses the
+      row.<br />
     {/if}
     <code>drop</code>: not written.
   {/snippet}

@@ -16,13 +16,14 @@
 
 <SqlConnectionFields value={d} defaultPort={5432} farEnd="destination">
   {#snippet userHelp()}
-    Give this user INSERT on the table and USAGE on its schema, and nothing more. Each worker reads the table's columns and never changes them.
+    Give this user INSERT on the table and USAGE on its schema, and nothing more. Each worker reads
+    the table's columns and never changes them.
   {/snippet}
 </SqlConnectionFields>
 <Field required field="table" label="table">
   {#snippet help()}
-    Create the table first. Each worker writes every field of a record to the column of the same name, and
-    refuses a record with a field that has no column. Enter it as schema.table.
+    Create the table first. Each worker writes every field of a record to the column of the same
+    name, and refuses a record with a field that has no column. Enter it as schema.table.
   {/snippet}
   <input type="text" bind:value={d.table} placeholder="public.access_log" />
 </Field>
