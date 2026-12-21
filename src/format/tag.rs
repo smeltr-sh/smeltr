@@ -479,6 +479,11 @@ impl Suggestion {
         self.counts
     }
 
+    /// Count what `other` saw beside what this saw.
+    pub(crate) fn absorb(&mut self, other: &Suggestion) {
+        self.counts.add(&other.counts);
+    }
+
     pub(crate) fn suggest(&self) -> DataType {
         let c = &self.counts;
         match c.kinds() {

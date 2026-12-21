@@ -106,6 +106,7 @@ pub(crate) struct Xml(pub(crate) bool);
 
 impl Scanner for Xml {
     const NAME: &'static str = "xml";
+    const TEXT: bool = true;
     type Scratch<'d> = xml_scan::Scratch<'d>;
 
     fn split_dots(&self) -> bool {

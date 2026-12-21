@@ -24,6 +24,17 @@ pub struct TagCounts {
 }
 
 impl TagCounts {
+    pub(crate) fn add(&mut self, other: &TagCounts) {
+        self.present += other.present;
+        self.bools += other.bools;
+        self.ints += other.ints;
+        self.floats += other.floats;
+        self.strings += other.strings;
+        self.arrays += other.arrays;
+        self.objects += other.objects;
+        self.times += other.times;
+    }
+
     /// How many kinds appeared. One is a field every row agreed on; more is what widens a suggestion.
     pub(crate) fn kinds(&self) -> usize {
         [

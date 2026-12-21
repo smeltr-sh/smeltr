@@ -419,4 +419,76 @@ mod tests {
         let doc = Document::of("<Error><Code>QueueNotFound</Code><Message>gone");
         assert_eq!(doc.text(None, "Code"), Some("QueueNotFound"));
     }
+
+    /// What a preview suggests is the most general shape the records showed: an element that some records write with
+    /// an attribute is the object, and its text is a guess at what it holds.
+    #[test]
+    fn a_preview_suggests_the_object_where_some_records_add_an_attribute() {
+        use crate::core::batch::{Batch, SLOT_RAW};
+        use crate::core::buffer::BufferPool;
+        use crate::core::column::{DataType, StrBuilder, VarType};
+        use crate::core::ctx::Ctx;
+        use crate::core::error::ErrorSink;
+        use crate::core::id::FunctionId;
+        use crate::core::tally::FieldTally;
+        use crate::format::{json_parse, spread};
+        use crate::plan::compile::{Call, Op, compile};
+        use crate::plan::config::{FunctionConfig, FunctionKind, ParserKind, PipelineConfig, Step};
+
+        let p = PipelineConfig {
+            id: 0,
+            name: "test".into(),
+            body: vec![Step::Function(FunctionConfig::new(
+                FunctionId::new(0),
+                FunctionKind::Parser {
+                    input: "_raw".into(),
+                    into: crate::plan::tree::ROOT.to_string(),
+                    kind: ParserKind::Xml { split_dots: false },
+                    declared: Vec::new(),
+                },
+            ))],
+            step_ids: vec!["p".into()].into(),
+            lookup_tables: Default::default(),
+            grok_patterns: Default::default(),
+            produces: Vec::new(),
+        };
+        let plan = compile(&p, &crate::plan::fields::SourceMeta::KAFKA).expect("compiles");
+        let (fields, objects) = plan
+            .instrs
+            .iter()
+            .find_map(|i| match &i.op {
+                Op::Call {
+                    outputs,
+                    call: Call::Parse { objects, .. },
+                    ..
+                } => Some((outputs.clone(), objects.clone())),
+                _ => None,
+            })
+            .expect("a parse");
+        let rows = [
+            b"<Event><System><EventID>4624</EventID></System></Event>".as_slice(),
+            b"<Event><System><EventID Qualifiers=\"0\">4625</EventID></System></Event>".as_slice(),
+        ];
+        let mut pool = BufferPool::new();
+        let mut errors = ErrorSink::new();
+        let mut batch = Batch::new(&plan.slot_layout, rows.len(), 0);
+        let mut b = StrBuilder::new(&mut pool, VarType::Str, rows.len());
+        b.reserve(&mut pool, rows.iter().map(|r| r.len()).sum());
+        for r in rows {
+            b.push(r);
+        }
+        batch.put(SLOT_RAW, b.finish(), &mut pool);
+
+        let mut tally = FieldTally::new();
+        let mut ctx = Ctx::new(&mut pool, &mut errors).tallying(&mut tally);
+        let every = vec![true; rows.len()];
+        spread::parse_batch(json_parse::Xml(false), SLOT_RAW, &fields, &objects, &every, &mut batch, &mut ctx);
+
+        let [parse] = tally.parses() else { panic!("one parser step ran") };
+        let suggested = |name: &str| parse.fields.iter().find(|s| s.name == name).map(|s| s.suggested.clone());
+        assert_eq!(suggested("Event.System.EventID.#text"), Some(DataType::I64), "both records' text");
+        assert_eq!(suggested("Event.System.EventID.@Qualifiers"), Some(DataType::I64));
+        assert_eq!(suggested("Event.System.EventID"), None, "the text alone is folded into the object");
+        batch.reclaim(&mut pool);
+    }
 }
