@@ -71,6 +71,12 @@ describe('a parser step’s split keys at dots', () => {
     expect(body).toContain('Off by default for JSON');
   });
 
+  it('names CEF’s own default, which is off', () => {
+    const body = render_(parser({ type: 'cef', splitDots: true }));
+    expect(names(body, 'split keys at dots', 'on')).toBe(true);
+    expect(body).toContain('Off by default for CEF');
+  });
+
   it('names Key/value’s own default, which is on', () => {
     const body = render_(
       parser({ type: 'keyValue', pairSep: '&', kvSep: '=', quote: '', splitDots: false }),
@@ -158,8 +164,9 @@ describe('a parser step’s fields', () => {
   });
   const render_ = (step: Step) => render(StepEditor, { props: { steps: [step], index: 0 } }).body;
 
-  it('offers Suggest fields for JSON, and not for CSV, whose columns are its own', () => {
+  it('offers Suggest fields for JSON and CEF, and not for CSV, whose columns are its own', () => {
     expect(render_(parser({ type: 'json' }, []))).toContain('Suggest fields');
+    expect(render_(parser({ type: 'cef' }, []))).toContain('Suggest fields');
     expect(render_(parser({ type: 'csv', delimiter: ',' }, []))).not.toContain('Suggest fields');
   });
 

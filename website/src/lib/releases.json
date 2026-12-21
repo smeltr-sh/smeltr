@@ -62,6 +62,10 @@
           {
             "text": "You can also file a row by holding it until it lifts, then dragging it onto a folder's band. Drop it on no folder to take it out of its folder.",
             "prs": [1598]
+          },
+          {
+            "text": "A Parser step can now read CEF. Choose CEF as its format, then declare its fields or use Suggest fields, as for JSON. Starting a pipeline from a CEF capture now gives a CEF Parser step. It gave a Code step before.",
+            "prs": []
           }
         ]
       },

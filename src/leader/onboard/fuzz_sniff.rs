@@ -414,7 +414,13 @@ fn fuzz_sniff_names_the_format_it_was_given() {
                     ..
                 }),
             ) => true,
-            (Format::Cef, Some(StepDto::Code { .. })) => true,
+            (
+                Format::Cef,
+                Some(StepDto::Parser {
+                    kind: ParserKindDto::Cef { .. },
+                    ..
+                }),
+            ) => true,
             (
                 Format::Line(_),
                 Some(StepDto::Parser {

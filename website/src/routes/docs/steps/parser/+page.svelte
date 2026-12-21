@@ -19,7 +19,7 @@
 
 <GuideLayout
   title="Parser step"
-  description="Turn text into fields with a Parser step: JSON, CSV, Key/value and Regex/Grok formats, declared fields and types, and unparsable records."
+  description="Turn text into fields with a Parser step: JSON, CEF, CSV, Key/value and Regex/Grok formats, declared fields and types, and unparsable records."
   {sections}
 >
   <p class="eyebrow">Pipeline reference</p>
@@ -65,6 +65,12 @@
   <p>
     <code>{'{ "type": "json" }'}</code> reads one <a href="#json-objects">JSON object</a> with named fields.
     It has no settings of its own.
+  </p>
+
+  <h4 id="cef">CEF</h4>
+  <p>
+    <code>{'{ "type": "cef" }'}</code> reads one
+    <a href="#cef-lines">ArcSight Common Event Format line</a>. It has no settings of its own.
   </p>
 
   <h4 id="csv">CSV</h4>
@@ -119,6 +125,21 @@
     fields. A closed object keeps only the fields you list and drops its other fields; turn on
     <strong>open</strong> to keep them.
   </p>
+
+  <h3 id="cef-lines">CEF lines</h3>
+  <p>
+    A CEF line is <code>CEF:</code>, seven header fields separated by <code>|</code>, and then pairs
+    such as <code>src=10.0.0.5</code>. The header fields become the fields <code>version</code>,
+    <code>deviceVendor</code>, <code>deviceProduct</code>, <code>deviceVersion</code>,
+    <code>deviceEventClassId</code>, <code>name</code> and <code>severity</code>. Each pair becomes
+    a field named by its key. The parser skips text before <code>CEF:</code>, such as a syslog
+    header.
+  </p>
+  <p>
+    Every value is text until you declare its type. This step declares <code>severity</code> as
+    <code>i64</code>:
+  </p>
+  <StepExample example={examples.cef} />
 
   <h3 id="csv-columns">CSV columns and quoting</h3>
   <p>
@@ -294,9 +315,10 @@
   <p>
     On, a dot in a field name nests the field: <code>geo.city</code> is the field <code>city</code>
     inside the object <code>geo</code>. Off, <code>geo.city</code> is one field name with a dot in
-    it, which a later step reads as <code>$["geo.city"]</code>. The default follows the format. JSON
-    has its own way to nest, so it is off. Key/value can nest only through a dot, and you name CSV
-    columns and Regex/Grok captures yourself, so it is on.
+    it, which a later step reads as <code>$["geo.city"]</code>. The default follows the format. It
+    is off for JSON, which has its own way to nest, and for CEF, whose keys are data. It is on for
+    Key/value, which can nest only through a dot, and for CSV and Regex/Grok, whose fields you name
+    yourself.
   </p>
   <p>Turned on for JSON, a dotted field name becomes a nested object:</p>
   <StepExample example={examples.splitDotsJson} />
