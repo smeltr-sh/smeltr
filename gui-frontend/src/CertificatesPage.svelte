@@ -7,6 +7,8 @@
   upload and goes back to that chooser once the certificate is added.
 -->
 <script lang="ts">
+  import Advanced from './Advanced.svelte';
+  import KeyTypeField, { type KeyType } from './KeyTypeField.svelte';
   import { Busy } from './busy.svelte';
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import { untrack } from 'svelte';
@@ -68,6 +70,7 @@
   ];
   let issuedNames = $state('');
   let validityDays = $state(365);
+  let keyType = $state<KeyType>('p384');
   const namesAsked = $derived(
     issuedNames
       .split(/[\s,]+/)
@@ -84,6 +87,7 @@
     origin = 'upload';
     issuedNames = '';
     validityDays = 365;
+    keyType = 'p384';
   }
 
   const nameProblem = (name: string): string | null =>
@@ -224,6 +228,12 @@
             {/each}
           </select>
         </Field>
+        <Advanced>
+          <KeyTypeField
+            bind:value={keyType}
+            help="Kafka sources and destinations do not list an ML-DSA-87 certificate."
+          />
+        </Advanced>
       {:else}
         <Field
           required

@@ -51,6 +51,7 @@
   import Collapsible from './Collapsible.svelte';
   import Segmented from './Segmented.svelte';
   import Advanced from './Advanced.svelte';
+  import KeyTypeField, { type KeyType } from './KeyTypeField.svelte';
   import PasswordField from './PasswordField.svelte';
   import LeaderSecretField from './LeaderSecretField.svelte';
   import TokenListInput from './TokenListInput.svelte';
@@ -194,6 +195,8 @@
     };
   }
 
+  let authorityKeyType = $state<KeyType>('p384');
+  let acmeKeyType = $state<KeyType>('p384');
   let waitHours = $state(24);
   // Rotation is the one intentional authority mint. Default to the platform
   // policy, while making any shorter-lived authority a deliberate choice.
@@ -818,10 +821,10 @@
                     >
                   </div>
                 </Field>
-                <div class="algorithm">
-                  <span>Key algorithm</span>
-                  <strong>ECDSA P-256</strong>
-                </div>
+                <KeyTypeField
+                  bind:value={authorityKeyType}
+                  help="Check that everything that trusts this authority accepts this key type."
+                />
               </div>
               <div class="buttons">
                 <Button
@@ -931,6 +934,7 @@
           </label>
           <Advanced modified={advancedChanged}>
             <div class="acme-advanced">
+              <KeyTypeField bind:value={acmeKeyType} offered={['p384', 'p256', 'rsa3072']} />
               <div class="challenge-group">
                 <Field
                   label="Challenge"
@@ -1195,15 +1199,6 @@
     align-items: start;
   }
 
-  .algorithm {
-    display: grid;
-    gap: 0.3rem;
-    font-size: var(--text-label);
-  }
-
-  .algorithm > span {
-    font-weight: 600;
-  }
 
   .buttons {
     display: flex;
