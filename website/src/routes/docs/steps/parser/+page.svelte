@@ -128,9 +128,10 @@
 
   <h3 id="xml-elements">XML elements</h3>
   <p>
-    Each element is a field under its own name, the outermost element too:
-    <code>Event.System.EventID</code> is the <code>EventID</code> element inside
-    <code>System</code> inside <code>Event</code>.
+    Choose <strong>XML</strong> in a Parser step when each input record contains an XML document.
+    The output includes the root element. For example,
+    <code>&lt;order&gt;&lt;id&gt;42&lt;/id&gt;&lt;/order&gt;</code>
+    becomes <code>{'{"order":{"id":"42"}}'}</code>.
   </p>
   <ul>
     <li>An element that holds only text is that text.</li>
@@ -158,7 +159,11 @@
       A type such as <code>i64</code> or <code>str</code> takes the element's text and leaves its attributes
       out.
     </li>
-    <li>An array is an array even where the record holds one such element.</li>
+    <li>
+      Declare <code>Event.EventData.Data</code> as an array if you need every entry, even when some
+      events have only one. If you declare a single value and the element repeats, Smeltr records a
+      <code>KeyContradiction</code> exception and keeps only the last value.
+    </li>
     <li>
       An object is an object even where the element holds only text, under <code>#text</code>.
     </li>

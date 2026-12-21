@@ -32,7 +32,7 @@
         "title": "Build pipelines",
         "items": [
           {
-            "text": "A Parser step reads XML, and so does `xml()` in a Code step. Each element becomes a field under its name. An attribute becomes a field named `@` plus its name, and an element's own text becomes `#text`. Declare a field to give it one shape in every record: an array even when a record holds one such element, or a number taken from the element's text.",
+            "text": "Choose XML in a Parser step or use `xml()` in a Code step. Smeltr turns XML elements into fields. Declare types when you need consistent output, such as a numeric event ID or an array even for a single item.",
             "prs": [1652]
           },
           {
