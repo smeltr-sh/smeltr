@@ -396,7 +396,7 @@ impl<'d> Spread<'d> {
         } else {
             self.push(key);
         }
-        if arrives == Arrives::Text && self.takes_text() {
+        while arrives == Arrives::Text && self.takes_text() {
             self.push(Cow::Borrowed(typed::TEXT));
             n += 1;
         }
