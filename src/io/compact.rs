@@ -12,7 +12,7 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, Int64Array, ListArray, MapArray, RecordBatch, RecordBatchOptions, StructArray,
     UInt32Array, new_null_array,
 };
-use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
+use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema};
 use object_store::path::Path;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::file::metadata::ParquetMetaData;
@@ -113,6 +113,22 @@ pub(crate) fn cast(array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
         .map_err(|e| format!("a column is {} in a file and {to} in the table: {e}", array.data_type()))
 }
 
+/// Returns the key and value fields of `entries`, a map's entry struct, renamed to `to`'s names and given `to`'s
+/// metadata. They are matched by place, key first and value second, because a file may name them anything.
+pub(crate) fn named_as(entries: &Field, to: &Field) -> Fields {
+    let (Arrow::Struct(parts), Arrow::Struct(names)) = (entries.data_type(), to.data_type()) else {
+        unreachable!("a map's entries are a struct");
+    };
+    (parts.iter().zip(names))
+        .map(|(part, name)| {
+            part.as_ref()
+                .clone()
+                .with_name(name.name())
+                .with_metadata(name.metadata().clone())
+        })
+        .collect()
+}
+
 /// Returns `array` as a column of type `to`. Fields are matched `by`. A struct field `array` lacks takes what `by`
 /// gives it, and one `to` lacks is dropped. Any other difference of type is `differ`'s to settle, and Err is `differ`'s.
 pub(crate) fn conform(
@@ -148,9 +164,11 @@ pub(crate) fn conform(
                 .map_err(|e| format!("a column of type {}: {e}", array.data_type()))?;
             Ok(Arc::new(conformed))
         }
-        (Arrow::Map(_, _), Arrow::Map(entries, sorted)) => {
+        (Arrow::Map(from, _), Arrow::Map(entries, sorted)) => {
             let map = array.as_map();
-            let from = Arc::new(map.entries().clone()) as ArrayRef;
+            let parts = named_as(from, entries);
+            let from = StructArray::new(parts, map.entries().columns().to_vec(), map.entries().nulls().cloned());
+            let from = Arc::new(from) as ArrayRef;
             let conformed = conform(&from, entries.data_type(), by, differ)?.as_struct().clone();
             let conformed = MapArray::try_new(
                 entries.clone(),
@@ -380,6 +398,44 @@ mod tests {
 
     fn longs(name: &str) -> Field {
         Field::new(name, Arrow::Int64, true)
+    }
+
+    #[test]
+    fn a_maps_key_and_value_are_matched_by_place_whatever_a_file_names_them() {
+        let entries = |key: &str, value: &str| {
+            let parts = vec![
+                Field::new(key, Arrow::Utf8, false),
+                Field::new(value, Arrow::Int64, true),
+            ];
+            Arc::new(Field::new("entries", Arrow::Struct(parts.into()), false))
+        };
+        let (file, table) = (entries("keys", "values"), entries("key", "value"));
+        let Arrow::Struct(parts) = file.data_type() else {
+            unreachable!("entries are a struct");
+        };
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(arrow_array::StringArray::from(vec!["k"])),
+            Arc::new(Int64Array::from(vec![7])),
+        ];
+        let entries_array = StructArray::new(parts.clone(), columns, None);
+        let offsets = arrow_buffer::OffsetBuffer::from_lengths([1]);
+        let map = MapArray::try_new(file, offsets, entries_array, None, false).unwrap();
+        for by in [
+            By::Name,
+            By::FieldId {
+                initial: HashMap::new(),
+            },
+        ] {
+            let to = Arrow::Map(table.clone(), false);
+            let conformed = conform(&(Arc::new(map.clone()) as ArrayRef), &to, &by, &cast).unwrap();
+            let entries = conformed.as_map().entries();
+            assert_eq!(entries.column(0).as_string::<i32>().value(0), "k", "{by:?}");
+            assert_eq!(
+                entries.column(1).as_primitive::<Int64Type>().values().to_vec(),
+                [7],
+                "{by:?}"
+            );
+        }
     }
 
     #[test]

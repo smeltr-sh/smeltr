@@ -55,7 +55,11 @@ fn merge(fields: &mut Vec<Field>, field: &Field) {
         }
         (Arrow::Map(old, _), Arrow::Map(new, sorted)) => {
             let mut merged = vec![old.as_ref().clone()];
-            merge(&mut merged, new);
+            let named = Arrow::Struct(compact::named_as(new, old));
+            merge(
+                &mut merged,
+                &new.as_ref().clone().with_name(old.name()).with_data_type(named),
+            );
             Arrow::Map(Arc::new(merged.remove(0)), *sorted)
         }
         (Arrow::Decimal128(p, s), Arrow::Decimal128(q, t)) if p >= q && s >= t => fields[at].data_type().clone(),
@@ -366,6 +370,22 @@ mod tests {
                 assert_eq!(fields[0].data_type(), &wider, "{order:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_merge_matches_a_maps_key_and_value_by_place_whatever_a_file_names_them() {
+        let map = |value: Arrow, names: [&str; 3]| {
+            let entries = vec![
+                Field::new(names[1], Arrow::Utf8, false),
+                Field::new(names[2], value, true),
+            ];
+            let entries = Field::new(names[0], Arrow::Struct(entries.into()), false);
+            Field::new("m", Arrow::Map(Arc::new(entries), false), true)
+        };
+        let mut fields = Vec::new();
+        merge(&mut fields, &map(Arrow::Float64, ["key_value", "key", "value"]));
+        merge(&mut fields, &map(Arrow::Float32, ["entries", "keys", "values"]));
+        assert_eq!(fields, [map(Arrow::Float64, ["key_value", "key", "value"])]);
     }
 
     #[test]
