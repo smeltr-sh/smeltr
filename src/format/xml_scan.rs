@@ -55,6 +55,9 @@ pub struct Scratch<'d> {
 /// it read as XML with at least one element, and the object, which holds the elements read before any break.
 pub fn parse_document<'d, 's>(bytes: &'d [u8], scratch: &'s mut Scratch<'d>) -> (bool, Encoded<'s>) {
     scratch.compact.clear();
+    scratch.elements.clear();
+    scratch.attrs.clear();
+    scratch.roots.clear();
     let whole = match simdutf8::basic::from_utf8(bytes) {
         Ok(text) => read(text, scratch).is_some() && !scratch.roots.is_empty(),
         Err(_) => false,
@@ -99,9 +102,6 @@ impl Scanner for Xml {
 /// Build `scratch`'s tree from `text`, each element's text trimmed. `None` where the text breaks off or is not
 /// well-formed; the tree then holds what was read before the break.
 fn read<'d>(text: &'d str, scratch: &mut Scratch<'d>) -> Option<()> {
-    scratch.elements.clear();
-    scratch.attrs.clear();
-    scratch.roots.clear();
     let read = tokens(text, scratch);
     for element in &mut scratch.elements {
         element.text = trim(std::mem::take(&mut element.text));
@@ -356,6 +356,19 @@ mod tests {
         assert_eq!(doc.text(Some(ms[1]), "id"), Some("2"));
         assert_eq!(doc.text(None, "x"), Some(""));
         assert_eq!(doc.text(Some(ms[0]), "x"), None);
+    }
+
+    /// Bytes that are no UTF-8 read as no document, whatever the scratch read before.
+    #[test]
+    fn bytes_that_are_no_text_keep_nothing_of_the_last_document() {
+        let mut scratch = Scratch::default();
+        assert!(parse_document(b"<a>1</a>", &mut scratch).0);
+        let (whole, compact) = parse_document(b"\xff", &mut scratch);
+        assert!(!whole);
+        let Value::Object(entries) = variant::read(compact) else {
+            panic!("an object")
+        };
+        assert_eq!(entries.count(), 0);
     }
 
     /// A byte order mark before the document is not text outside its element.
