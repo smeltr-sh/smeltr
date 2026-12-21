@@ -1720,9 +1720,8 @@ pub enum Endpoint {
     /// and sourcetype are read from the document, and every other member is an indexed field.
     #[default]
     Event,
-    /// `/services/collector/raw`: each document as one line of text, which Splunk breaks and timestamps by its
-    /// sourcetype. Host, source and sourcetype are the destination's, the same for every line; the index is the
-    /// request's, so each index a batch names goes in a request of its own.
+    /// `/services/collector/raw`: each record as one line of text. Host, source and sourcetype are the destination's,
+    /// the same for every line; the index is the request's, so each index a batch names goes in a request of its own.
     Raw,
 }
 

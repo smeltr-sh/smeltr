@@ -10,7 +10,7 @@ pub struct SplunkHecDestinationDto {
     address: AddressDto,
     /// The credential holding the HEC token, never the token itself.
     token: SecretRefDto,
-    /// Where a row with no `__destination.index` goes. Absent leaves the token's own default index.
+    /// Where a record with no `__destination.index` goes. When absent, the token's default index applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     index: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

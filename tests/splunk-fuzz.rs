@@ -1079,9 +1079,9 @@ fn check_refused(sent: &[Vec<Sent>], refused: &[Vec<Rejection>]) -> Result<(), S
 
 /// Whether `refused` holds every row of `sent`, each refused saying `says`.
 fn refused_saying(sent: &[Vec<Sent>], refused: &[Vec<Rejection>], says: &str) -> bool {
-    sent.iter().zip(refused).all(|(rows, refused)| {
-        refused.len() == rows.len() && (refused.iter()).all(|r| r.reason.contains(says))
-    })
+    sent.iter()
+        .zip(refused)
+        .all(|(rows, refused)| refused.len() == rows.len() && (refused.iter()).all(|r| r.reason.contains(says)))
 }
 
 /// What a refusal says when the token's acknowledgement is not the destination's.

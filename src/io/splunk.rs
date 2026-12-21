@@ -46,12 +46,12 @@ pub struct Hec {
     path: String,
 }
 
-/// What [`Hec`] sends of a row: its envelope, or on the raw endpoint its line, without its newline.
+/// What [`Hec`] sends for a row: on the event endpoint its envelope, on the raw endpoint its line without the newline.
 #[derive(Clone, Debug)]
 pub struct Item {
     bytes: Vec<u8>,
     /// On the raw endpoint, the path of a row whose `__destination.index` is not the destination's. The raw endpoint
-    /// takes its index from the request, so such a row goes in a request for its own index.
+    /// takes its index from the request, so such a row goes in a request for its own index. None otherwise.
     path: Option<String>,
 }
 
@@ -85,7 +85,8 @@ impl Hec {
         format!("/services/collector/raw?{}", query.trim_start_matches('&'))
     }
 
-    /// On the raw endpoint, the path of `row` when it names an index other than the destination's.
+    /// Returns the path of `row` on the raw endpoint when it names an index other than the destination's. None
+    /// otherwise.
     fn own_path(&self, row: Sent<'_>) -> Option<String> {
         let own = row.placement.filter(|&own| Some(own) != self.index.as_deref())?;
         (self.endpoint == Endpoint::Raw).then(|| self.raw_path(Some(own)))
@@ -481,7 +482,10 @@ impl Protocol for Hec {
     const COPIES: usize = 2;
 
     fn item_heap(&self, item: &Item) -> usize {
-        let path = item.path.as_ref().map_or(0, |p| crate::core::buffer::allocated(p.capacity()));
+        let path = item
+            .path
+            .as_ref()
+            .map_or(0, |p| crate::core::buffer::allocated(p.capacity()));
         crate::core::buffer::allocated(item.bytes.capacity()) + path
     }
 
@@ -497,12 +501,14 @@ impl Protocol for Hec {
         item.path.as_deref().unwrap_or(&self.path)
     }
 
-    /// On the event endpoint, the envelope; the placement is the index. On the raw endpoint, the document; the
-    /// placement picks its request.
+    /// On the event endpoint, the envelope, which carries the row's index. On the raw endpoint, the line; the row's
+    /// index picks the request it goes in.
     fn item(&self, row: Sent<'_>) -> Result<Item, String> {
         let path = self.own_path(row);
         // Transform wrote the envelope, all but the index, which goes first.
-        let envelope = (self.endpoint == Endpoint::Event).then(|| self.index_field(row)).flatten();
+        let envelope = (self.endpoint == Endpoint::Event)
+            .then(|| self.index_field(row))
+            .flatten();
         let (Some(index), Some(members)) = (envelope, row.payload.strip_prefix(b"{")) else {
             let bytes = row.payload.to_vec();
             return Ok(Item { bytes, path });
@@ -517,7 +523,8 @@ impl Protocol for Hec {
     /// What `item` holds, worked out without copying the payload.
     fn held(&self, row: Sent<'_>) -> usize {
         let len = match self.endpoint {
-            // A row in a request of its own index holds that request's path too. Rare, so worked out from its item.
+            // A row in a request of its own index holds that request's path too. The path is worked out from the row's
+            // item, since this is the exception.
             Endpoint::Raw if self.own_path(row).is_some() => return super::http::held_by_item(self, row),
             Endpoint::Raw => row.payload.len(),
             Endpoint::Event => match (self.index_field(row), row.payload.first()) {
@@ -784,7 +791,10 @@ mod tests {
         };
         let main = "/services/collector/raw?index=main&sourcetype=st%201";
         assert_eq!((route(None), route(Some("main"))), (main.to_string(), main.to_string()));
-        assert_eq!(route(Some("a&b")), "/services/collector/raw?index=a%26b&sourcetype=st%201");
+        assert_eq!(
+            route(Some("a&b")),
+            "/services/collector/raw?index=a%26b&sourcetype=st%201"
+        );
         let token_default = Hec::new(&config(Endpoint::Raw, None));
         let item = token_default.item(sent_as(b"line", None)).unwrap();
         assert_eq!(token_default.route(&item), "/services/collector/raw?");
