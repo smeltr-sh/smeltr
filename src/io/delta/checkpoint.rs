@@ -942,7 +942,7 @@ pub(crate) mod tests {
     /// An in-memory store that lists each object in `aged` that many days older than it is, as no test can wait for.
     #[derive(Debug, Default)]
     pub(crate) struct Aged {
-        pub(crate) inner: InMemory,
+        pub(crate) inner: Arc<InMemory>,
         pub(crate) aged: Mutex<HashMap<String, u64>>,
     }
 

@@ -121,7 +121,7 @@ pub enum Literal {
 
 /// What a table's assigned worker does on the maintenance thread, each at most once a period.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Maintenance {
+pub enum Maintenance {
     /// Does what Hourly does. It also removes orphan files. It rewrites any partition's small files once
     /// there are two.
     Daily,
@@ -218,7 +218,7 @@ impl Drop for Listed {
 }
 
 /// Every table a committer here has open and maintains.
-pub(crate) fn listed() -> Vec<TableKey> {
+pub fn listed() -> Vec<TableKey> {
     TABLES
         .lock()
         .iter()
@@ -275,14 +275,13 @@ fn maintain_each(mut due: impl FnMut(&mut MaintainedTable) -> Option<Maintenance
 }
 
 /// Runs `maintenance` on each table assigned to this worker, due or not.
-#[cfg(test)]
-pub(crate) fn maintain_now(maintenance: Maintenance) {
+pub fn maintain_now(maintenance: Maintenance) {
     maintain_each(|_| Some(maintenance));
 }
 
 /// Takes the tables the leader has assigned to this worker, whole: each one this leaves out is no longer assigned to
 /// it.
-pub(crate) fn assign(tables: Vec<TableKey>) {
+pub fn assign(tables: Vec<TableKey>) {
     let mut known = TABLES.lock();
     for table in known.values_mut() {
         table.assigned = false;

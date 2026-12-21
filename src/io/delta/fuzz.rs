@@ -242,6 +242,9 @@ const COVERED: &[&str] = &[
     "files compacted",
     "other deletion vector",
     "compacted after a deletion vector",
+    "orphans removed",
+    "old file the table names kept",
+    "orphans kept, the table not maintained here",
     "table maintenance off",
     "table not assigned",
 ];
@@ -1665,6 +1668,9 @@ fn run(seed: u64) -> Result<(), String> {
         run.harvest()?;
     }
     run.key_arrives()?;
+    if run.apart.chance(3) {
+        run.orphans_removed()?;
+    }
     run.finish()
 }
 
@@ -1681,6 +1687,108 @@ impl Run {
         self.harvest()?;
         if self.latest() > before {
             reach("files compacted");
+        }
+        Ok(())
+    }
+
+    /// Ages the table's files as the seed draws, plants files that are not the table's (in a table whose name starts
+    /// with this one's, and under names starting with `_` or `.`), then runs the day's maintenance. Afterwards:
+    /// - every file a commit added or removed is still there;
+    /// - the planted files are still there;
+    /// - the assigned worker deleted each unreferenced file older than the table's
+    ///   `delta.deletedFileRetentionDuration`, and kept each younger one;
+    /// - a worker not assigned to the table deleted none.
+    fn orphans_removed(&mut self) -> Result<(), String> {
+        use futures_util::TryStreamExt;
+        use object_store::ObjectStoreExt;
+        let Some(root) = self.committer.as_ref().map(|c| c.root.clone()) else {
+            return Ok(());
+        };
+        let faulty = self.table.store.clone();
+        let store = &faulty.inner;
+        let runtime = self.table.runtime.clone();
+        let keys = || -> Result<BTreeSet<String>, String> {
+            let listed = runtime.block_on(store.inner.list(None).try_collect::<Vec<_>>());
+            Ok(listed
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|m| m.location.to_string())
+                .collect())
+        };
+        let others = [
+            "tbl2/x.parquet",
+            "tbl/_other/x.parquet",
+            "tbl/.hidden/x.parquet",
+            "tbl/p=1/.x.crc",
+        ];
+        let unreached = [
+            ("tbl/orphan.parquet", 8),
+            ("tbl/p=1/q=2/orphan.parquet", 30),
+            ("tbl/young.parquet", 6),
+            ("tbl/p=1/young.parquet", 0),
+        ];
+        for key in others.iter().chain(unreached.iter().map(|(k, _)| k)) {
+            (runtime.block_on(store.inner.put(&Path::from(*key), vec![0u8].into())))
+                .map_err(|e| format!("{key}: {e}"))?;
+        }
+        let before = keys()?;
+        let (old, young): (Vec<&str>, Vec<&str>) = {
+            let mut ages = store.aged.lock();
+            for key in &before {
+                ages.insert(key.clone(), self.apart.below(15) as u64);
+            }
+            for key in others {
+                ages.insert(key.to_string(), 30);
+            }
+            for (key, days) in unreached {
+                ages.insert(key.to_string(), days);
+            }
+            unreached.iter().map(|(k, _)| *k).partition(|k| ages[*k] > 7)
+        };
+        // The files in the bucket that a commit added or removed.
+        let named: BTreeSet<String> = (self.replay(self.latest())?.files.keys())
+            .map(|key| checkpoint::object(&root, key.split('\0').next().unwrap_or_default()))
+            .map(|key| key.map(|k| k.to_string()))
+            .collect::<Result<_, _>>()?;
+        let named_old = (named.iter()).any(|k| before.contains(k) && store.aged.lock().get(k).is_some_and(|d| *d > 7));
+
+        crate::io::table::maintain_now(Maintenance::Daily);
+        self.harvest()?;
+
+        let after = keys()?;
+        let maintains = self.changes.maintain_table && self.assigned;
+        for key in named
+            .iter()
+            .filter(|k| before.contains(*k))
+            .chain(others.iter().map(|k| k.to_string()).collect::<Vec<_>>().iter())
+        {
+            if !after.contains(key) {
+                return Err(format!(
+                    "orphan removal deleted {key}, which the table names or is not the table's"
+                ));
+            }
+        }
+        for key in young {
+            if !after.contains(key) {
+                return Err(format!(
+                    "orphan removal deleted {key}, younger than the table's retention"
+                ));
+            }
+        }
+        for key in old {
+            match (after.contains(key), maintains) {
+                (true, true) => return Err(format!("{key}, old and named by no commit, was kept")),
+                (false, false) => return Err(format!("{key} was deleted, and this worker may not maintain the table")),
+                _ => {}
+            }
+        }
+        if maintains {
+            reach("orphans removed");
+            if named_old {
+                reach("old file the table names kept");
+            }
+        } else {
+            reach("orphans kept, the table not maintained here");
         }
         Ok(())
     }

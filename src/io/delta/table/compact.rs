@@ -302,8 +302,11 @@ fn materialized(snapshot: &Snapshot) -> (Option<String>, Option<String>) {
 }
 
 /// The partition value `value`, as the log writes it, as one row of `to`; an empty value is null
-/// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#partition-value-serialization). Err for a timestamp's
-/// value without a zone, which is in the time zone of the writer that wrote it, and the log does not say which.
+/// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#partition-value-serialization). A zoned timestamp's value
+/// that names no zone is read as UTC, because the log does not say which zone its writer used. delta-kernel-rs reads it
+/// the same way
+/// (https://github.com/delta-io/delta-kernel-rs/blob/e3581cf0079cd1353fb68c5b2fb53f974ead40fb/kernel/src/expressions/scalars.rs#L1015).
+/// Err when `value` does not parse as the type of `to`.
 fn partition_value(value: Option<&str>, to: &Arrow) -> Result<ArrayRef, String> {
     let value = value.filter(|v| !v.is_empty());
     let fails = arrow_cast::CastOptions {
@@ -316,9 +319,6 @@ fn partition_value(value: Option<&str>, to: &Arrow) -> Result<ArrayRef, String> 
     let Arrow::Timestamp(unit, Some(_)) = to else {
         return parse(to);
     };
-    if value.is_some_and(|v| !v.ends_with('Z')) {
-        return Err(format!("the timestamp {value:?} names no time zone"));
-    }
     // Arrow reads a time zone it is given by name only with `chrono-tz`: the UTC time is read, then named.
     let utc = parse(&Arrow::Timestamp(*unit, None))?
         .into_data()
@@ -347,10 +347,14 @@ mod tests {
         assert_eq!(at.as_primitive::<TimestampMicrosecondType>().value(0), 1_500_000);
         let wall = partition_value(Some("1970-01-01 00:00:01"), &Arrow::Timestamp(Microsecond, None)).unwrap();
         assert_eq!(wall.as_primitive::<TimestampMicrosecondType>().value(0), 1_000_000);
-        assert!(
-            partition_value(Some("1970-01-01 00:00:01"), &utc).is_err(),
-            "a timestamp with no zone"
+        let unzoned = partition_value(Some("1970-01-01 00:00:01"), &utc).unwrap();
+        assert_eq!(
+            unzoned.as_primitive::<TimestampMicrosecondType>().value(0),
+            1_000_000,
+            "read as UTC"
         );
+        let offset = partition_value(Some("1970-01-01T01:00:01+01:00"), &utc).unwrap();
+        assert_eq!(offset.as_primitive::<TimestampMicrosecondType>().value(0), 1_000_000);
         assert!(partition_value(Some(""), &Arrow::Int32).unwrap().is_null(0));
         assert!(partition_value(Some("x"), &Arrow::Int32).is_err());
     }

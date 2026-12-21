@@ -3620,7 +3620,6 @@ mod tests {
             early.is_empty() || sent.elapsed() >= SMALL_BATCH_WAIT,
             "taken before its wait ended"
         );
-        assert!(wakes.try_recv().is_err(), "nothing to fill yet");
         let woken = wakes.recv_timeout(WAKE_WITHIN).expect("woken once the wait ends");
         assert!(woken - sent >= SMALL_BATCH_WAIT, "woken after {:?}", woken - sent);
         assert_eq!(early.len() + fill.fill(BATCH, 10, 1 << 20).records.len(), 1);

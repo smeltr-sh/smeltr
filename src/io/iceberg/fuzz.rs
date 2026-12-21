@@ -151,6 +151,9 @@ const COVERED: &[&str] = &[
     "compacted after a deletion vector",
     "compacted after a position delete file",
     "compacted after an equality delete",
+    "orphans removed",
+    "old file the table reaches kept",
+    "orphans removed after expiry",
     "table maintenance off",
     "table not assigned",
     "table bloom filter ndv",
@@ -1179,6 +1182,184 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
         ));
     }
     reached.push(format!("compacted after {how}"));
+    Ok(())
+}
+
+/// Ages the table's files as the seed draws, plants files that are not the table's (under a sibling of its data path,
+/// in a table whose name starts with this one's, and at its root), then runs the day's maintenance. The table's files
+/// may be compacted, and the table's snapshots expired, first. Afterwards:
+/// - every snapshot the table keeps reads back: each of its files is in the bucket and holds the rows its manifest
+///   counts;
+/// - the planted files are still there;
+/// - each unreferenced file under the table's data and metadata paths is deleted once it is older than `ORPHAN_AGE`,
+///   and kept while it is younger.
+fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
+    let (fake, aged) = (
+        Arc::new(Mutex::new(Fake::default())),
+        Arc::new(crate::io::delta::Aged::default()),
+    );
+    let config = IcebergDestinationConfig {
+        catalog: serve(fake.clone()),
+        file_interval: SHORT_INTERVAL,
+        changes: TableChanges::ALL,
+        partition_by: Vec::new(),
+        ..w.config.clone()
+    };
+    let store = &aged.inner;
+    let mut other = committer(&config, w.d, w.secrets, w.record, store, w.runtime).map_err(|e| format!("{e:?}"))?;
+    let expiring = rng.chance(2);
+    if expiring {
+        let mut fake = fake.lock();
+        fake.backdate_ms = 2 * 60 * 60 * 1000;
+        let table = fake.table.as_mut().ok_or("no table was made")?;
+        let mut set = |key: &str, value: &str| table.properties.insert(key.into(), value.into());
+        set("history.expire.max-snapshot-age-ms", "1");
+        set("history.expire.min-snapshots-to-keep", "2");
+    }
+    let mut dest = writer(&config, w.d, w.secrets, w.record, store, w.runtime).map_err(|e| format!("{e:?}"))?;
+    let mut taken = Vec::new();
+    for batch in 1..=2 + rng.below(3) as u64 {
+        let rows: Vec<_> = (0..1 + rng.below(6))
+            .map(|i| {
+                let id = batch as i64 * 100 + i as i64;
+                let mut row = BTreeMap::from([("id".to_string(), Val::Long(id))]);
+                for (leaf, kind) in w.leaves.iter().skip(1) {
+                    row.insert(leaf.clone(), value(rng, kind));
+                }
+                taken.push(id);
+                Some(row)
+            })
+            .collect();
+        let (refused, _) = drive_one(&mut dest, w.record, w.leaves, batch, &rows)?;
+        if !refused.is_empty() {
+            return Err(format!("batch {batch}: rows {refused:?} were refused"));
+        }
+    }
+    drop(dest);
+    other.reload()?;
+    other.fit.objects.store = aged.clone();
+    // After compaction, only older snapshots reference the files it replaced.
+    if rng.chance(2) {
+        super::tests::compaction(&mut other, Maintenance::Daily, Instant::now() + Duration::from_secs(60))?;
+    }
+
+    let fit = &other.fit;
+    let root = fit.location.key("");
+    // Files that are not the table's, aged past `ORPHAN_AGE`. The sweep deletes none.
+    let others = [
+        format!("{root}/data2/x.parquet"),
+        format!("{root}2/data/x.parquet"),
+        format!("{root}/x.txt"),
+    ];
+    // Files no snapshot references, under the table's data and metadata paths. The sweep deletes an old one and keeps
+    // a young one.
+    let unreached = [
+        (fit.data.key("orphan.parquet"), 4),
+        (fit.meta.key("00009-orphan.metadata.json"), 30),
+        (fit.meta.key("snap-orphan.avro"), 3),
+        (fit.data.key("young.parquet"), 2),
+        (fit.meta.key("00010-young.metadata.json"), 0),
+    ];
+    let put = |key: &str| {
+        let path = Path::from(key);
+        w.runtime
+            .block_on(store.put(&path, vec![0u8].into()))
+            .map(drop)
+            .map_err(|e| format!("{key}: {e}"))
+    };
+    for key in others.iter().chain(unreached.iter().map(|(k, _)| k)) {
+        put(key)?;
+    }
+    let listed: Vec<String> = (w.runtime.block_on(store.list(None).try_collect::<Vec<_>>()))
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|m| m.location.to_string())
+        .collect();
+    {
+        let mut ages = aged.aged.lock();
+        // The table's own files, each aged 0 to 9 days as the seed draws, so some are younger and some older than
+        // `ORPHAN_AGE`.
+        for key in &listed {
+            ages.insert(key.clone(), rng.below(10) as u64);
+        }
+        for key in &others {
+            ages.insert(key.clone(), 30);
+        }
+        for (key, days) in &unreached {
+            ages.insert(key.clone(), *days);
+        }
+    }
+    let ages = aged.aged.lock().clone();
+    let kept_old = (listed.iter()).any(|key| !unreached.iter().any(|(k, _)| k == key) && ages[key] >= 3);
+
+    other
+        .maintainer()
+        .maintain(Maintenance::Daily, Instant::now() + Duration::from_secs(60));
+
+    let after: Vec<String> = (w.runtime.block_on(store.list(None).try_collect::<Vec<_>>()))
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|m| m.location.to_string())
+        .collect();
+    for key in &others {
+        if !after.contains(key) {
+            return Err(format!(
+                "orphan removal deleted {key}, which is outside the table's paths"
+            ));
+        }
+    }
+    for (key, days) in &unreached {
+        match (after.contains(key), *days >= 3) {
+            (true, true) => return Err(format!("{key}, {days} days old and reached by nothing, was kept")),
+            (false, false) => return Err(format!("{key}, {days} days old, was deleted before its time")),
+            _ => (),
+        }
+    }
+    // Every snapshot the table keeps reads back with all its files.
+    let table = fake.lock().table.clone().ok_or("no table was made")?;
+    let location = Location::parse(fake.lock().location())?;
+    let objects = objects_in(store, w.runtime, &location.at(""))?;
+    let bytes: BTreeMap<String, Vec<u8>> = objects.iter().cloned().collect();
+    for snapshot in &table.snapshots {
+        let mut metadata = serde_json::to_value(&table).map_err(|e| e.to_string())?;
+        metadata["current-snapshot-id"] = serde_json::json!(snapshot.snapshot_id);
+        metadata["refs"] = serde_json::json!({"main": {"snapshot-id": snapshot.snapshot_id, "type": "branch"}});
+        let read = read_back::read(&metadata, objects.clone())
+            .map_err(|e| format!("snapshot {} no longer reads: {e}", snapshot.snapshot_id))?;
+        for file in &read.files {
+            let held = (bytes.get(&file.path)).ok_or(format!(
+                "{} of snapshot {} was deleted",
+                file.path, snapshot.snapshot_id
+            ))?;
+            let rows = file_rows(held.clone(), w.leaves)?;
+            if rows.len() as u64 != file.record_count {
+                return Err(format!(
+                    "{} holds {} rows, not {}",
+                    file.path,
+                    rows.len(),
+                    file.record_count
+                ));
+            }
+        }
+    }
+    let mut ids: Vec<i64> = live_ids(&fake, store, w.runtime, w.leaves)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    ids.sort();
+    taken.sort();
+    if ids != taken {
+        return Err(format!(
+            "after orphan removal the table holds rows {ids:?}, not {taken:?}"
+        ));
+    }
+    reached.push("orphans removed".into());
+    if kept_old {
+        reached.push("old file the table reaches kept".into());
+    }
+    if expiring && table.snapshots.len() < usize::try_from(table.last_sequence_number).map_err(|e| e.to_string())? {
+        reached.push("orphans removed after expiry".into());
+    }
     Ok(())
 }
 
@@ -2787,6 +2968,9 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     }
     if rng.chance(4) {
         tables_named(&mut rng, &w, reached)?;
+    }
+    if rng.chance(4) {
+        orphans_removed(&mut rng, &w, reached)?;
     }
     let fake = fake.lock();
     if let Some(wrong) = fake.signed.iter().find(|s| *s != signed_as) {
