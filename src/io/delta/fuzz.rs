@@ -2351,7 +2351,8 @@ impl Run {
                 .position(|f| f.name == d.name && f.data_type == d.data_type())
         });
         let vectors = (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == "deletionVectors");
-        // A file whose rows took identity values is left out, since adding it again would give those values a second time.
+        // A file whose rows took identity values is left out, since adding it again would give those values a second
+        // time.
         let deletable: Vec<usize> = (0..self.other_files.len())
             .filter(|&i| !self.other_identity.contains_key(&file_key(&self.other_files[i], None)))
             .collect();
