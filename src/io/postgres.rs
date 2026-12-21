@@ -107,28 +107,28 @@ fn opening(
     secrets: &HeldSecrets,
     what: &str,
 ) -> Result<Opening, IoError> {
-        let mut config = Config::new();
-        config
-            .host(&connection.host)
-            .port(connection.port)
-            .dbname(&connection.database)
-            .user(&connection.user)
-            .application_name("smeltr")
-            .connect_timeout(CONNECT_TIMEOUT);
-        if let Some(reference) = &connection.password {
-            config.password(super::held(secrets, reference, what, "password")?);
+    let mut config = Config::new();
+    config
+        .host(&connection.host)
+        .port(connection.port)
+        .dbname(&connection.database)
+        .user(&connection.user)
+        .application_name("smeltr")
+        .connect_timeout(CONNECT_TIMEOUT);
+    if let Some(reference) = &connection.password {
+        config.password(super::held(secrets, reference, what, "password")?);
+    }
+    let tls = match connection.encrypted {
+        Encrypted::Disable => {
+            config.ssl_mode(SslMode::Disable);
+            None
         }
-        let tls = match connection.encrypted {
-            Encrypted::Disable => {
-                config.ssl_mode(SslMode::Disable);
-                None
-            }
-            Encrypted::Require => {
-                config.ssl_mode(SslMode::Require);
-                Some(super::objects::client_config(tls, secrets)?)
-            }
-        };
-        Ok(Opening { config, tls })
+        Encrypted::Require => {
+            config.ssl_mode(SslMode::Require);
+            Some(super::objects::client_config(tls, secrets)?)
+        }
+    };
+    Ok(Opening { config, tls })
 }
 
 impl Connection for Client {
@@ -1009,13 +1009,7 @@ impl ToSql for Param<'_> {
 
 /// `value` in the binary form of `ty`, for `at`. Never called with `Value::Null`.
 fn encode(at: At<'_>, ty: &Type, value: &Value) -> Result<Vec<u8>, BoxError> {
-    let cannot = || {
-        refuse(format!(
-            "{at} is a {}, and {} cannot be one",
-            ty.name(),
-            what(value)
-        ))
-    };
+    let cannot = || refuse(format!("{at} is a {}, and {} cannot be one", ty.name(), what(value)));
     match ty.kind() {
         Kind::Array(_) => {
             let Value::Array(items) = value else {
@@ -1408,17 +1402,27 @@ mod tests {
 
     #[test]
     fn values_bind_only_as_a_type_that_holds_them() {
-        assert_eq!(encode(At::Placeholder(1), &Type::INT4, &Value::Int(-7)).unwrap(), (-7i32).to_be_bytes());
+        assert_eq!(
+            encode(At::Placeholder(1), &Type::INT4, &Value::Int(-7)).unwrap(),
+            (-7i32).to_be_bytes()
+        );
         let over = encode(At::Placeholder(2), &Type::INT4, &Value::Int(3_000_000_000))
             .unwrap_err()
             .to_string();
         assert_eq!(over, "$2 is a int4, and the integer 3000000000 cannot be one");
         assert!(encode(At::Placeholder(1), &Type::INT2, &Value::Int(40_000)).is_err());
         assert!(encode(At::Placeholder(1), &Type::OID, &Value::Int(-1)).is_err());
-        let text = encode(At::Placeholder(3), &Type::INT8, &Value::Str("1".into())).unwrap_err().to_string();
+        let text = encode(At::Placeholder(3), &Type::INT8, &Value::Str("1".into()))
+            .unwrap_err()
+            .to_string();
         assert_eq!(text, "$3 is a int8, and a string cannot be one");
         assert_eq!(
-            encode(At::Placeholder(1), &Type::JSONB, &crate::io::values::json(b"[1]").unwrap()).unwrap(),
+            encode(
+                At::Placeholder(1),
+                &Type::JSONB,
+                &crate::io::values::json(b"[1]").unwrap()
+            )
+            .unwrap(),
             b"\x01[1]"
         );
         let id = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";

@@ -15,12 +15,13 @@ pub(super) use crate::io::line_breaker::{LineBreaker, PER_LINE};
 pub(super) use crate::io::logs::LogsSourceConfig;
 pub(super) use crate::io::settings::{
     AccessKey, Acknowledgement, Address, AfterCommit, AssumedBy, AssumedRole, AwsSignIn, AzureAccess, AzureCredential,
-    BulkAction, CatalogSignIn, Cloud, ConnectionLimits, DeltaDestinationConfig, DestinationKind, PostgresDestinationConfig, Endpoint, EntraSignIn,
+    BulkAction, CatalogSignIn, Cloud, ConnectionLimits, DeltaDestinationConfig, DestinationKind, Endpoint, EntraSignIn,
     GcsAccess, HttpDestinationConfig, IcebergDestinationConfig, KafkaDelivery, KafkaDestinationConfig, KafkaProps,
     KafkaService, KafkaSourceConfig, ListPlace, ListStart, LogAnalyticsDestinationConfig, Newlines, ObjectFormat,
     ObjectQueue, ObjectSourceConfig, ObjectsDestinationConfig, OktaSignIn, OtlpDestinationConfig,
-    PrometheusDestinationConfig, ReadWhen, RemoteWriteVersion, RequestBody, S3Access, SftpAccess, SftpCredential,
-    SftpStore, SourceKind, SplunkHecDestinationConfig, StartPosition, StopPosition, Tls, Transport, UnityCatalogTable,
+    PostgresDestinationConfig, PrometheusDestinationConfig, ReadWhen, RemoteWriteVersion, RequestBody, S3Access,
+    SftpAccess, SftpCredential, SftpStore, SourceKind, SplunkHecDestinationConfig, StartPosition, StopPosition, Tls,
+    Transport, UnityCatalogTable,
 };
 pub(super) use crate::io::trust::Side;
 pub(super) use crate::metrics::MetricsSourceConfig;

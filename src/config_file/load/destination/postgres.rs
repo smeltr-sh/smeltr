@@ -45,9 +45,9 @@ impl DestinationSpec for PostgresDestinationDto {
         let what = format!("destination {id:?}");
         check_sql_connection(connection, tls, &what, "the database the table is in", errors);
         if table.trim().is_empty() {
-            errors
-                .at("table")
-                .push(format!("{what} names no `table`; give the table it writes, as schema.table"));
+            errors.at("table").push(format!(
+                "{what} names no `table`; give the table it writes, as schema.table"
+            ));
         }
         check_in_flight(id, *in_flight, errors);
         check_stall_after(*stall_after_secs, id, errors);

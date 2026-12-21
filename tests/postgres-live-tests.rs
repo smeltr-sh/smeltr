@@ -17,15 +17,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use smeltr::core::column::DataType;
+use smeltr::io::parquet::Columns;
 use smeltr::io::postgres::{PostgresConnection, PostgresDriver};
 use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{DestinationKind, PostgresDestinationConfig, Records};
 use smeltr::io::settings::{SecretRef, Tls};
 use smeltr::io::sql::{Dialect, Poll, Query, ReadFrom, Statement};
 use smeltr::io::sql_connection::Encrypted;
 use smeltr::io::sql_source::{Driver, Mode, Position, SqlSource, SqlSourceConfig, Start, Verdict};
 use smeltr::io::trust::Side;
 use smeltr::io::values::Value;
-use smeltr::io::{Progress, RecordObject, Source, SourceRecord};
+use smeltr::io::{Destination, OwnedRecord, Progress, RecordObject, RecordOf, Source, SourceRecord};
 use smeltr::plan::fields::SourceMeta;
 
 const OWNER: &str = "smeltr";
@@ -964,4 +966,140 @@ fn held() -> smeltr::io::sql_source::DriverGrant {
     smeltr::io::sql_source::DriverGrant::of(
         &smeltr::memory_bank::MemoryBank::new(0).open(smeltr::io::PAYLOAD_RESERVE as usize),
     )
+}
+
+/// The PostgreSQL destination of `table`, signed in as `user`, built for `plan`'s record.
+fn table_destination(
+    host: &str,
+    port: u16,
+    user: &str,
+    table: &str,
+    plan: &smeltr::plan::compile::Plan,
+) -> Box<dyn Destination> {
+    let mut secrets = HeldSecrets::default();
+    secrets.set_stored([("postgres-password".to_string(), 1, PASSWORD.to_string())]);
+    let config = PostgresDestinationConfig {
+        connection: PostgresConnection {
+            host: host.to_string(),
+            port,
+            database: DATABASE.to_string(),
+            user: user.to_string(),
+            password: Some(SecretRef::LeaderStored {
+                name: "postgres-password".to_string(),
+                version: 1,
+            }),
+            encrypted: Encrypted::Disable,
+        },
+        table: table.to_string(),
+        in_flight: 2,
+        other_keys: Default::default(),
+    };
+    let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "live");
+    let records = Records::from([(RecordOf::Route(0), harness::record(plan))]);
+    smeltr::io::build_destination(
+        &harness::destination(DestinationKind::Postgres(config)),
+        &harness::queue_account(),
+        metrics,
+        &secrets,
+        Some(&records),
+    )
+    .expect("built")
+}
+
+/// `texts` as the rows of `plan`'s record, as egress hands them to a table destination.
+fn rows(plan: &smeltr::plan::compile::Plan, texts: &[&str]) -> Vec<OwnedRecord> {
+    let chunk = harness::cut(plan, texts);
+    (0..texts.len() as u32)
+        .map(|row| OwnedRecord {
+            payload: smeltr::plan::config::Payload::Record,
+            columns: Some(Columns {
+                chunk: chunk.clone(),
+                row,
+            }),
+            record_of: Some(RecordOf::Route(0)),
+            ..OwnedRecord::default()
+        })
+        .collect()
+}
+
+/// How long a delivery unit may take to commit.
+const COMMITTED: Duration = Duration::from_secs(60);
+
+/// Sends `rows` as batch 1, and returns every row refused, by its place, with why: those refused at once and those
+/// the database refused.
+fn deliver(d: &dyn Destination, rows: &[OwnedRecord]) -> Vec<(usize, String)> {
+    d.prepare(rows).expect("prepared");
+    let mut refused: Vec<(usize, String)> = (d.send(1, rows).ok().expect("handed over").into_iter())
+        .map(|r| (r.doc, r.reason))
+        .collect();
+    let done = harness::wait_for("the delivery unit to commit", COMMITTED, || {
+        d.poll_completions().expect("polled").into_iter().next()
+    })
+    .expect("committed");
+    assert!(done.undelivered.is_none(), "{:?}", done.undelivered);
+    refused.extend(done.rejections.into_iter().map(|r| (r.doc, r.reason)));
+    refused.sort();
+    refused
+}
+
+#[test]
+fn a_table_destination_writes_each_row_and_refuses_alone_those_the_table_cannot_hold() {
+    let Some((host, port)) =
+        live::postgres("a_table_destination_writes_each_row_and_refuses_alone_those_the_table_cannot_hold")
+    else {
+        return;
+    };
+    let owner = Owner::connect(&host, port);
+    let table = unique("written");
+    // The writer may only insert: it reads the table's columns from the catalog.
+    owner.run(&format!(
+        "CREATE TABLE {table} (id bigint NOT NULL, name text, n int4, at timestamptz, obj jsonb, tags text[], \
+         code uuid UNIQUE, made date DEFAULT now(), _raw text, smeltr jsonb, rest jsonb); GRANT INSERT ON {table} TO {READER};"
+    ));
+    let plan = harness::compile_ok(vec![harness::code(
+        0,
+        "id: i64; name: str; n: i64; at: datetime; obj: {a: i64, ...}; tags: array<str>; code: str; \
+         Object.assign($, json(_raw));",
+    )]);
+    let d = table_destination(&host, port, READER, &table, &plan);
+    let texts = [
+        r#"{"id": 1, "name": "a", "n": 5, "at": "2026-01-02T03:04:05.123456Z", "obj": {"a": 1, "b": [true]}, "tags": ["x", "y"], "code": "f79c3e09-677c-4bbd-a479-3f349cb785e7"}"#,
+        r#"{"id": 2, "n": 3000000000}"#,
+        r#"{"name": "no id"}"#,
+        r#"{"id": 4, "code": "f79c3e09-677c-4bbd-a479-3f349cb785e7"}"#,
+        r#"{"id": 5, "code": "not a uuid"}"#,
+        r#"{"id": 6, "tags": [], "obj": {}}"#,
+    ];
+    let refused = deliver(d.as_ref(), &rows(&plan, &texts));
+    let docs: Vec<usize> = refused.iter().map(|(doc, _)| *doc).collect();
+    assert_eq!(docs, [1, 2, 3, 4], "{refused:?}");
+    assert!(refused[2].1.contains("duplicate key"), "{refused:?}");
+    assert_eq!(
+        owner.one(&format!(
+            "SELECT string_agg(concat_ws('|', id, name, n, at, obj, tags, code, made IS NOT NULL), ';' ORDER BY id) FROM {table}"
+        )),
+        "1|a|5|2026-01-02 03:04:05.123456+00|{\"a\": 1, \"b\": [true]}|{x,y}|f79c3e09-677c-4bbd-a479-3f349cb785e7|t;6|{}|t"
+    );
+}
+
+#[test]
+fn a_table_that_lacks_a_column_for_a_field_refuses_every_row_with_what_it_lacks() {
+    let Some((host, port)) =
+        live::postgres("a_table_that_lacks_a_column_for_a_field_refuses_every_row_with_what_it_lacks")
+    else {
+        return;
+    };
+    let owner = Owner::connect(&host, port);
+    let table = unique("lacking");
+    owner.run(&format!(
+        "CREATE TABLE {table} (id bigint, must text NOT NULL, _raw text, smeltr jsonb, rest jsonb); GRANT INSERT ON {table} TO {READER};"
+    ));
+    let plan = harness::compile_ok(vec![harness::code(
+        0,
+        "id: i64; extra: str; Object.assign($, json(_raw));",
+    )]);
+    let d = table_destination(&host, port, READER, &table, &plan);
+    let refused = deliver(d.as_ref(), &rows(&plan, &[r#"{"id": 1}"#]));
+    assert_eq!(refused.len(), 1);
+    assert!(refused[0].1.contains("extra"), "{refused:?}");
 }

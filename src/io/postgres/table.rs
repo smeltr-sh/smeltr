@@ -34,7 +34,9 @@ use crate::io::settings::{DestinationConfig, PostgresDestinationConfig, Records}
 use crate::io::sql::{Dialect, quote};
 use crate::io::sql_connection::{Failure, Shell};
 use crate::io::values::Value;
-use crate::io::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, RejectionKind, Undelivered, Unsent};
+use crate::io::{
+    BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, RejectionKind, Undelivered, Unsent,
+};
 use crate::plan::config::OtherKeys;
 use crate::sync::{Mutex, RwLock};
 
@@ -92,7 +94,12 @@ pub(crate) fn destination(
     records: Option<&Records>,
     secrets: &HeldSecrets,
 ) -> Result<PostgresTable, IoError> {
-    let opening = super::opening(&config.connection, d.tls.as_ref(), secrets, "the PostgreSQL destination")?;
+    let opening = super::opening(
+        &config.connection,
+        d.tls.as_ref(),
+        secrets,
+        "the PostgreSQL destination",
+    )?;
     let shape = Arc::new(RwLock::new(None));
     let make = {
         let (opening, shape) = (opening.clone(), shape.clone());
@@ -125,7 +132,10 @@ impl PostgresTable {
                 let quoted: String = client.query_one(QUOTED, &[&table]).await.map_err(failed)?.get(0);
                 let flags = client.query(COLUMNS, &[&table]).await.map_err(failed)?;
                 // A statement's columns carry their types, a domain's, an enum's and an array's resolved.
-                let typed = client.prepare(&format!("SELECT * FROM {quoted} LIMIT 0")).await.map_err(failed)?;
+                let typed = client
+                    .prepare(&format!("SELECT * FROM {quoted} LIMIT 0"))
+                    .await
+                    .map_err(failed)?;
                 let columns = (typed.columns().iter().zip(flags))
                     .map(|(c, row)| Column {
                         name: row.get(0),
@@ -166,13 +176,22 @@ fn shape(quoted: &str, record: &DataType, other_keys: &OtherKeys, columns: &[Col
         };
         let to = takes(&t, &column.ty, field.data_type(), rest.contains(name))
             .ok_or_else(|| crate::io::table::mismatch(name, column.ty.name(), &t, &written_as(&t)))?;
-        written.push(field.as_ref().clone().with_data_type(to).with_nullable(!column.required));
+        written.push(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(to)
+                .with_nullable(!column.required),
+        );
         copied.push((i, name.clone(), t, column.ty.clone()));
     }
     if !missing.is_empty() {
         return Err(crate::io::table::not_evolved(&missing));
     }
-    if let Some(column) = columns.iter().find(|c| c.required && !copied.iter().any(|(_, n, ..)| *n == c.name)) {
+    if let Some(column) = columns
+        .iter()
+        .find(|c| c.required && !copied.iter().any(|(_, n, ..)| *n == c.name))
+    {
         return Err(format!(
             "the table's column {} is NOT NULL with no default, and the record has no field for it",
             column.name
@@ -193,15 +212,18 @@ fn shape(quoted: &str, record: &DataType, other_keys: &OtherKeys, columns: &[Col
 fn takes(t: &DataType, ty: &Type, arrow: &Arrow, rest: bool) -> Option<Arrow> {
     match (ty.kind(), t, arrow) {
         (Kind::Domain(base), ..) => takes(t, base, arrow, rest),
-        _ if is_json(ty) => (rest || matches!(t, DataType::Struct(..) | DataType::Array(_) | DataType::Variant))
-            .then(|| arrow.clone()),
+        _ if is_json(ty) => {
+            (rest || matches!(t, DataType::Struct(..) | DataType::Array(_) | DataType::Variant)).then(|| arrow.clone())
+        }
         (Kind::Array(member), DataType::Array(element), Arrow::List(field)) => {
             let to = takes(element, member, field.data_type(), false)?;
             Some(Arrow::List(Arc::new(field.as_ref().clone().with_data_type(to))))
         }
-        _ if readable(ty) && !matches!(ty.kind(), Kind::Array(_)) && suggested(ty).as_ref() == Some(t) => {
-            Some(narrowed(ty).filter(|to| parquet::narrows(t, to)).unwrap_or_else(|| arrow.clone()))
-        }
+        _ if readable(ty) && !matches!(ty.kind(), Kind::Array(_)) && suggested(ty).as_ref() == Some(t) => Some(
+            narrowed(ty)
+                .filter(|to| parquet::narrows(t, to))
+                .unwrap_or_else(|| arrow.clone()),
+        ),
         _ => None,
     }
 }
@@ -266,7 +288,13 @@ impl Destination for PostgresTable {
             }
         }
         match (shape, sent.is_empty()) {
-            (Ok(shape), false) => self.pool.submit(batch, vec![Job { shape, rows: sent.into() }]),
+            (Ok(shape), false) => self.pool.submit(
+                batch,
+                vec![Job {
+                    shape,
+                    rows: sent.into(),
+                }],
+            ),
             _ => self.ready.lock().push(BatchCompletion::answered(batch, Vec::new())),
         }
         Ok(refused)
@@ -446,7 +474,14 @@ fn row(shape: &Shape, columns: &Columns) -> Result<Vec<Raw>, String> {
 }
 
 /// Row `at` of `column`, of the record's type `t`, in the binary form of the table's `ty`: `None` for null.
-fn cell(column: &ArrayRef, at: usize, t: &DataType, ty: &Type, name: &str, other_keys: bool) -> Result<Option<Vec<u8>>, String> {
+fn cell(
+    column: &ArrayRef,
+    at: usize,
+    t: &DataType,
+    ty: &Type,
+    name: &str,
+    other_keys: bool,
+) -> Result<Option<Vec<u8>>, String> {
     if column.is_null(at) {
         return Ok(None);
     }
