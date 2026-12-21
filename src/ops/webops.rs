@@ -48,8 +48,9 @@ fn text_map(ctx: &mut Ctx, ins: &[&Column], f: impl Fn(&[u8], &mut Vec<u8>) -> b
 // urlDecode
 // ---------------------------------------------------------------------------
 
-/// `urlDecode(text)`: `+` is a space and `%XX` a byte, the bytes read as UTF-8, as a form's fields are encoded. A `%`
-/// that two hex digits do not follow does not read.
+/// `urlDecode(text)`: returns the text with each `+` as a space and each `%XX` as a byte, the bytes read as UTF-8, as
+/// an HTML form encodes them. A byte that is not UTF-8 becomes U+FFFD. A `%` that two hex digits do not follow stays a
+/// `%`.
 pub(crate) fn url_decode(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     text_map(ctx, ins, |text, out| form_decode(text, out).is_some())
 }

@@ -64,7 +64,7 @@
             "prs": [1598]
           },
           {
-            "text": "A new function, `htmlDecode()`, turns HTML character references, such as `&nbsp;` or `&#233;`, into their characters. It leaves tags as they are.",
+            "text": "Use `htmlDecode()` to decode HTML character references without removing tags. It decodes plain text too: `A &amp; B` becomes `A & B`.",
             "prs": [1653]
           }
         ]
