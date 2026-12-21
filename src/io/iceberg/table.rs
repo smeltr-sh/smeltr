@@ -1023,7 +1023,7 @@ impl IcebergCommitter {
                 .filter_map(move |e| e.get(field)?.as_str())
         };
         // Reaching the current metadata file keeps the sweep from deleting the file the catalog reads the table from.
-        let unknown = "the catalog did not say where the table's metadata is, so no orphan file was removed";
+        let unknown = "Smeltr skipped orphan removal because the catalog didn’t return the location of the table’s current metadata file.";
         reach(self.metadata_location.as_deref().ok_or(unknown)?, held)?;
         for uri in other("metadata-log", "metadata-file")
             .chain(other("statistics", "statistics-path"))
