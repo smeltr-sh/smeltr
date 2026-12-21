@@ -171,6 +171,7 @@ fn starting_senders(kind: &DestinationKind) -> Option<usize> {
         DestinationKind::LogAnalytics(LogAnalyticsDestinationConfig { http, .. }) => http.in_flight,
         DestinationKind::Prometheus(p) => p.in_flight,
         DestinationKind::Otlp(OtlpDestinationConfig { http, .. }) => http.in_flight,
+        DestinationKind::Postgres(p) => p.in_flight,
         DestinationKind::Kafka(_)
         | DestinationKind::Objects(_)
         | DestinationKind::Iceberg(_)

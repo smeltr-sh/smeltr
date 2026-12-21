@@ -42,6 +42,8 @@ use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{SecretRef, Tls};
 use crate::ops::civil::MICROS_PER_DAY;
 
+pub(crate) mod table;
+
 type BoxError = Box<dyn StdError + Sync + Send>;
 
 /// Microseconds from the Unix epoch to PostgreSQL's, 2000-01-01T00:00:00Z.
@@ -91,6 +93,20 @@ impl PostgresDriver {
         tls: Option<&Tls>,
         secrets: &HeldSecrets,
     ) -> Result<PostgresDriver, IoError> {
+        Ok(PostgresDriver {
+            shell: Shell::new(opening(&connection, tls, secrets, "the PostgreSQL source")?)?,
+        })
+    }
+}
+
+/// How `connection` is opened, its password resolved from `secrets` now: an absent secret is an IoError naming `what`
+/// needs it, never an unauthenticated try. It connects over `tls` when the connection is encrypted.
+fn opening(
+    connection: &PostgresConnection,
+    tls: Option<&Tls>,
+    secrets: &HeldSecrets,
+    what: &str,
+) -> Result<Opening, IoError> {
         let mut config = Config::new();
         config
             .host(&connection.host)
@@ -100,7 +116,7 @@ impl PostgresDriver {
             .application_name("smeltr")
             .connect_timeout(CONNECT_TIMEOUT);
         if let Some(reference) = &connection.password {
-            config.password(super::held(secrets, reference, "the PostgreSQL source", "password")?);
+            config.password(super::held(secrets, reference, what, "password")?);
         }
         let tls = match connection.encrypted {
             Encrypted::Disable => {
@@ -112,10 +128,7 @@ impl PostgresDriver {
                 Some(super::objects::client_config(tls, secrets)?)
             }
         };
-        Ok(PostgresDriver {
-            shell: Shell::new(Opening { config, tls })?,
-        })
-    }
+        Ok(Opening { config, tls })
 }
 
 impl Connection for Client {
@@ -474,7 +487,10 @@ fn params(values: &[Value]) -> Vec<Param<'_>> {
     values
         .iter()
         .enumerate()
-        .map(|(i, value)| Param { number: i + 1, value })
+        .map(|(i, value)| Param {
+            at: At::Placeholder(i + 1),
+            value,
+        })
         .collect()
 }
 
@@ -949,10 +965,28 @@ fn inet_bytes(text: &str, cidr: bool) -> Option<Vec<u8>> {
     (bits <= full).then(|| [&[family, bits, u8::from(cidr), address.len() as u8][..], &address].concat())
 }
 
-/// One value bound to placeholder `$number`, encoded as whatever type PostgreSQL inferred for it.
+/// Where a value is bound, as a message about binding it names the place.
+#[derive(Clone, Copy, Debug)]
+enum At<'a> {
+    /// The statement's placeholder `$n`.
+    Placeholder(usize),
+    /// The table's column of this name.
+    Column(&'a str),
+}
+
+impl fmt::Display for At<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            At::Placeholder(n) => write!(f, "${n}"),
+            At::Column(name) => write!(f, "the column {name}"),
+        }
+    }
+}
+
+/// One value bound at `at`, encoded as whatever type PostgreSQL inferred for it.
 #[derive(Debug)]
 struct Param<'a> {
-    number: usize,
+    at: At<'a>,
     value: &'a Value,
 }
 
@@ -961,7 +995,7 @@ impl ToSql for Param<'_> {
         if *self.value == Value::Null {
             return Ok(IsNull::Yes);
         }
-        out.extend_from_slice(&encode(self.number, ty, self.value)?);
+        out.extend_from_slice(&encode(self.at, ty, self.value)?);
         Ok(IsNull::No)
     }
 
@@ -973,11 +1007,11 @@ impl ToSql for Param<'_> {
     to_sql_checked!();
 }
 
-/// `value` in the binary form of `ty`, for placeholder `$number`. Never called with `Value::Null`.
-fn encode(number: usize, ty: &Type, value: &Value) -> Result<Vec<u8>, BoxError> {
+/// `value` in the binary form of `ty`, for `at`. Never called with `Value::Null`.
+fn encode(at: At<'_>, ty: &Type, value: &Value) -> Result<Vec<u8>, BoxError> {
     let cannot = || {
         refuse(format!(
-            "${number} is a {}, and {} cannot be one",
+            "{at} is a {}, and {} cannot be one",
             ty.name(),
             what(value)
         ))
@@ -987,12 +1021,12 @@ fn encode(number: usize, ty: &Type, value: &Value) -> Result<Vec<u8>, BoxError> 
             let Value::Array(items) = value else {
                 return Err(cannot());
             };
-            let items: Vec<Param> = items.iter().map(|value| Param { number, value }).collect();
+            let items: Vec<Param> = items.iter().map(|value| Param { at, value }).collect();
             let mut out = BytesMut::new();
             items.to_sql(ty, &mut out)?;
             return Ok(out.to_vec());
         }
-        Kind::Domain(base) => return encode(number, base, value),
+        Kind::Domain(base) => return encode(at, base, value),
         Kind::Enum(_) => {
             return match value {
                 Value::Str(s) => Ok(s.as_bytes().to_vec()),
@@ -1049,7 +1083,7 @@ fn encode(number: usize, ty: &Type, value: &Value) -> Result<Vec<u8>, BoxError> 
             Value::Str(s) => s.clone(),
             _ => return Err(cannot()),
         };
-        numeric_bytes(&text).map_err(|e| refuse(format!("${number} is a numeric, and {e}")))?
+        numeric_bytes(&text).map_err(|e| refuse(format!("{at} is a numeric, and {e}")))?
     } else if text_like(ty) {
         match value {
             Value::Str(s) => s.as_bytes().to_vec(),
