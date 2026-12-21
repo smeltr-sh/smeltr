@@ -62,6 +62,8 @@ struct Column {
 struct Shape {
     /// The record's columns, with the table's types where they are narrower and nullability: what `unfit` checks.
     schema: parquet::Schema,
+    /// The table's name, quoted.
+    table: String,
     /// `COPY table (columns) FROM STDIN (FORMAT binary)`, the columns in the record's order.
     copy: String,
     /// Each column the COPY writes: its place in the row's columns, its name, the record's type and the table's.
@@ -131,12 +133,8 @@ impl PostgresTable {
             Box::pin(async move {
                 let quoted: String = client.query_one(QUOTED, &[&table]).await.map_err(failed)?.get(0);
                 let flags = client.query(COLUMNS, &[&table]).await.map_err(failed)?;
-                // A statement's columns carry their types, a domain's, an enum's and an array's resolved.
-                let typed = client
-                    .prepare(&format!("SELECT * FROM {quoted} LIMIT 0"))
-                    .await
-                    .map_err(failed)?;
-                let columns = (typed.columns().iter().zip(flags))
+                let statement = client.prepare(&typed(&quoted)).await.map_err(failed)?;
+                let columns = (statement.columns().iter().zip(flags))
                     .map(|(c, row)| Column {
                         name: row.get(0),
                         ty: c.type_().clone(),
@@ -201,6 +199,7 @@ fn shape(quoted: &str, record: &DataType, other_keys: &OtherKeys, columns: &[Col
     }
     let names: Vec<String> = copied.iter().map(|(_, n, ..)| quote(Dialect::Postgres, n)).collect();
     Ok(Shape {
+        table: quoted.to_string(),
         schema: schema.with_written(Arc::new(ArrowSchema::new(Fields::from(written)))),
         copy: format!("COPY {quoted} ({}) FROM STDIN (FORMAT binary)", names.join(", ")),
         columns: copied,
@@ -402,7 +401,7 @@ impl Sender for Writer {
 enum Answer {
     /// It committed every row but these, each by its place in the batch with why it was refused.
     Committed(BTreeMap<usize, String>),
-    /// It committed nothing: the table is not what the shape says, as an error of class 42 tells.
+    /// It committed nothing: the table is not what the shape says, as its columns or an error of class 42 tell.
     Changed(String),
 }
 
@@ -410,19 +409,45 @@ enum Answer {
 /// found by writing the rows again in halves, each under a savepoint, so k refused rows of n cost about k·log n COPYs.
 async fn deliver(client: &mut Client, shape: Arc<Shape>, rows: Arc<[(usize, Columns)]>) -> Result<Answer, Failure> {
     let tx = client.transaction().await.map_err(failed)?;
+    let answer = write(&tx, &shape, &rows).await;
+    match &answer {
+        Ok(Answer::Committed(_)) => tx.commit().await.map_err(failed)?,
+        // Ended now: a transaction left to its drop stays open, holding the table's lock, until the connection is next
+        // used. A rollback that fails has lost the connection, which ends the transaction with it.
+        _ => drop(tx.rollback().await),
+    }
+    answer
+}
+
+/// The rows of one delivery unit written in `tx`, which the caller commits or rolls back.
+async fn write(tx: &Transaction<'_>, shape: &Shape, rows: &[(usize, Columns)]) -> Result<Answer, Failure> {
+    // The lock an INSERT takes, held to the commit, keeps an ALTER TABLE from landing between this look and the COPY,
+    // which would otherwise write a column changed to another type as bytes of the old one.
+    let look = async {
+        (tx.batch_execute(&format!("LOCK TABLE {} IN ROW EXCLUSIVE MODE", shape.table))).await?;
+        tx.prepare(&typed(&shape.table)).await
+    };
+    match look.await {
+        Ok(now) => {
+            if let Some(why) = changed(shape, now.columns()) {
+                return Ok(Answer::Changed(why));
+            }
+        }
+        Err(e) if class(&e) == Some("42") => return Ok(Answer::Changed(message(&e))),
+        Err(e) => return Err(failed(e)),
+    }
     let mut refused = BTreeMap::new();
     let mut left = vec![0..rows.len()];
     while let Some(range) = left.pop() {
         tx.batch_execute("SAVEPOINT unit").await.map_err(failed)?;
-        let e = match copy(&tx, &shape, &rows[range.clone()], &mut refused).await {
+        let e = match copy(tx, shape, &rows[range.clone()], &mut refused).await {
             Ok(()) => {
                 tx.batch_execute("RELEASE SAVEPOINT unit").await.map_err(failed)?;
                 continue;
             }
             Err(e) => e,
         };
-        let class = e.code().map(|c| &c.code()[..2]);
-        match class {
+        match class(&e) {
             Some("42") => return Ok(Answer::Changed(message(&e))),
             Some("22" | "23") => {}
             _ => return Err(failed(e)),
@@ -438,8 +463,30 @@ async fn deliver(client: &mut Client, shape: Arc<Shape>, rows: Arc<[(usize, Colu
             }
         }
     }
-    tx.commit().await.map_err(failed)?;
     Ok(Answer::Committed(refused))
+}
+
+/// A statement whose columns carry the table's types, a domain's, an enum's and an array's resolved.
+fn typed(quoted: &str) -> String {
+    format!("SELECT * FROM {quoted} LIMIT 0")
+}
+
+/// The class of `e`'s SQLSTATE: 42 for a table that is not as the statement says, 22 and 23 for a row it refuses.
+fn class(e: &tokio_postgres::Error) -> Option<&str> {
+    e.code().map(|c| &c.code()[..2])
+}
+
+/// Why the table, whose columns are now `now`, is no longer `shape`'s: a column the COPY writes is gone or has
+/// another type.
+fn changed(shape: &Shape, now: &[tokio_postgres::Column]) -> Option<String> {
+    shape
+        .columns
+        .iter()
+        .find_map(|(_, name, _, ty)| match now.iter().find(|c| c.name() == name) {
+            Some(c) if c.type_() == ty => None,
+            Some(c) => Some(format!("the table's column {name} is now {}", c.type_().name())),
+            None => Some(format!("the table's column {name} is gone")),
+        })
 }
 
 /// Writes `rows` by one COPY, one row at a time. A row whose value its column cannot take goes into `refused` and is

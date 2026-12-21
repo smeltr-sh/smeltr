@@ -8,7 +8,7 @@
 //! - every row no column refuses, once, with the values it was written with;
 //! - no row a column refuses, each refused with why;
 //! - of the rows that share a unique value, exactly one, the others refused as duplicates;
-//! - after a column changes type, no row written to it as it was.
+//! - after a column changes type, no row, each refused once the table is read again.
 //!
 //! Point it at `POSTGRES_TEST_HOST`. Under `SMELTR_LIVE_TESTS=required` a missing one fails rather than skips.
 
@@ -162,6 +162,7 @@ const COVERED: &[&str] = &[
     "refused at once",
     "refused by the database",
     "refused null",
+    "refused once the table is read again",
     "duplicate refused",
     "batches in flight at once",
     "column changed",
@@ -296,7 +297,7 @@ fn run(host: &str, port: u16, seed: u64, reached: &mut BTreeSet<String>) -> Resu
                 },
             };
             let refusal = match (changed == Some(c) && written_after_change.contains(&row.id), v) {
-                (true, Some(_)) => Some(("refused by the database", Refused::Database)),
+                (true, _) => Some(("refused once the table is read again", Refused::Database)),
                 _ => refusal,
             };
             why = why.or(refusal);
@@ -357,7 +358,8 @@ fn run(host: &str, port: u16, seed: u64, reached: &mut BTreeSet<String>) -> Resu
             let literal = |v: &str| format!("'{}'", v.replace('\'', "''"));
             checks.push(match v {
                 None => format!("{} IS NULL", column.name),
-                Some(_) if changed == Some(c) && written_after_change.contains(&row.id) => unreachable!("refused"),
+                // The change set the column null in every row it held.
+                Some(_) if changed == Some(c) => format!("{} IS NULL", column.name),
                 Some(v) => {
                     let ty = column
                         .declared
@@ -388,7 +390,7 @@ fn deliver(d: &dyn Destination, batches: &[(u64, &[OwnedRecord])]) -> Result<Vec
     let mut refused = Vec::new();
     let mut waiting: BTreeMap<u64, &[OwnedRecord]> = BTreeMap::new();
     let mut tries = 0;
-    let mut send = |batch: u64, rows: &[OwnedRecord], refused: &mut Vec<((u64, usize), String)>| {
+    let send = |batch: u64, rows: &[OwnedRecord], refused: &mut Vec<((u64, usize), String)>| {
         d.prepare(rows).map_err(|e| e.to_string())?;
         match d.send(batch, rows) {
             Ok(at_once) => refused.extend(at_once.into_iter().map(|r| ((batch, r.doc), r.reason))),
