@@ -976,6 +976,7 @@ fn verify(
         assert_eq!(data, live, "the bucket's data files and the table's live files differ");
     }
     // Every snapshot the table keeps reads back, each of its files in the bucket.
+    let mut kept = BTreeSet::new();
     for snapshot in answer["metadata"]["snapshots"].as_array().expect("snapshots") {
         let id = snapshot["snapshot-id"].clone();
         let mut metadata = answer["metadata"].clone();
@@ -989,8 +990,15 @@ fn verify(
                 "{} of snapshot {id} is not in the bucket",
                 entry.path
             );
+            kept.insert(key_of(&entry.path));
         }
     }
+    // With no snapshot expired, every data file is one a kept snapshot references.
+    let unreferenced: Vec<_> = data.difference(&kept).collect();
+    assert!(
+        case.expire || unreferenced.is_empty(),
+        "data files no snapshot references: {unreferenced:?}"
+    );
     let snapshots = answer["metadata"]["snapshots"].as_array().map_or(0, Vec::len);
     let sequence = answer["metadata"]["last-sequence-number"].as_u64().unwrap_or(0);
     seen.expired = (snapshots as u64) < sequence;
