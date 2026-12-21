@@ -19,7 +19,7 @@ use crate::format::tag::{self, Bytes, Emit, Tag};
 use crate::ops::convert::{parse_bool, parse_f64, parse_i64, read_time, round_i64, timeparse_duration};
 use crate::ops::timeparse::parse_epoch_digits;
 
-/// The key an object type keeps text under, where text or a scalar arrives in its place.
+/// The key an object type keeps text under, when text arrives in the object's place.
 pub(crate) const TEXT: &str = "#text";
 use crate::plan::config::TimeSource;
 
@@ -193,8 +193,8 @@ impl TypedBuilder {
         if is_empty(cell, self.blank_is_null) {
             return self.set_null(row, pool);
         }
-        // Text under an object type that can hold `#text` is that text, as XML writes an element that has attributes.
-        // A closed object without one refuses it, rather than drop it.
+        // Text under an object type that can hold `#text` becomes that `#text`, as XML writes an element that has
+        // attributes. A closed object that does not name `#text` refuses the text instead of dropping it.
         let text = match cell {
             Cell::Text { text, .. } => Some(Cow::Borrowed(text)),
             Cell::Tag(Tag::Str(s)) => Some(Cow::Borrowed(s.as_ref())),
@@ -842,8 +842,8 @@ fn bump(counts: &mut TagCounts, kind: Kind, up: bool) {
     }
 }
 
-/// End a list's row, whose elements began at `before` of the child's failures. Every element must fit, or the row
-/// fails whole.
+/// Ends a list's row. `before` is the length of the child's failures when the row's elements began. Every element
+/// must fit, or the row fails whole. Returns whether the row fits.
 fn end_list(offsets: &mut Vec<u32>, valid: &mut Vec<bool>, child: &mut TypedBuilder, before: usize) -> bool {
     let fits = child.failed.len() == before;
     child.failed.truncate(before);
@@ -1212,10 +1212,10 @@ mod tests {
         c.reclaim(&mut pool);
     }
 
-    /// A lone value or object under an array type is the array's one element, converted as an element is: text, a
+    /// A single value or object under an array type is the array's one element, converted as an element is: text, a
     /// scalar and an object alike, at the top or inside an object. An element that does not fit fails its row.
     #[test]
-    fn a_lone_value_is_an_arrays_one_element() {
+    fn a_single_value_is_an_arrays_one_element() {
         let elem = DataType::Struct(vec![("n".into(), DataType::I64)], false);
         let ty = DataType::Struct(
             vec![

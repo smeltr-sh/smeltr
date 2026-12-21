@@ -166,7 +166,7 @@ and the record carries an exception.
   duration  a duration, recognized           micros  micros  ·       ·         keep      ·      ·
   bytes     base64, untrimmed                ·       ·       ·       ·         ·         keep   ·
   array<T>  one                              one     one     one     one       one       one    an array: each element to T; an object: one
-  struct    its #text                        ·       ·       ·       ·         ·         ·      each declared leaf; the rest kept if open, else dropped
+  struct    its `#text`                      ·       ·       ·       ·         ·         ·      each declared leaf; the rest kept if open, else dropped
 
   ·  refused: null and an exception
   one  an array of that one element, converted to T
@@ -181,7 +181,7 @@ convert through base64, and text that is not base64 refuses. One element that re
 whole array; a leaf the object lacks is null, and a key an open object type
 does not name is kept as it arrived, among the object's unclaimed fields. A
 closed object type keeps its fields and drops each such key, silently: the
-type says so. An array type takes a lone value as an array of one, so a
+type says so. An array type takes a single value as an array of one, so a
 record that holds one where others hold several still fits. Text under an
 object type is the object's `#text`, as XML writes an element that has
 attributes. A closed object type that does not name `#text` refuses it. A blank value under a
