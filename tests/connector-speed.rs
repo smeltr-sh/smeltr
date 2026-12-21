@@ -72,6 +72,8 @@ enum Leg {
     /// The destination's declaration, writing under a name unique to this run. `None` when its service is not
     /// configured.
     Destination(fn(run: &str) -> Option<Value>),
+    /// A `Destination` fed the corpus's lines as they came, with no pipeline: each record is its `_raw`.
+    LineDestination(fn(run: &str) -> Option<Value>),
     /// A `Destination` of metric records, which the Prometheus receiver feeds.
     MetricsDestination(fn(run: &str) -> Option<Value>),
     /// A receiver on this host, and how the harness sends it the corpus across the link.
@@ -182,7 +184,9 @@ const CASES: &[Case] = &[
     Case {
         name: "splunk hec destination",
         services: &["splunk"],
-        leg: Leg::Destination(splunk::hec),
+        // Each line is sent as its event, as it came, as the engine benchmark's HEC row sends it: json_app's record
+        // would go as indexed fields, which a single Splunk indexes too unsteadily to time.
+        leg: Leg::LineDestination(splunk::hec),
     },
     Case {
         name: "http destination",
@@ -258,9 +262,8 @@ struct Pipeline {
     kept: f64,
 }
 
-/// Returns the pipeline a row's worker runs: `json_app` when each record holds a line of the corpus in `_raw`, else
-/// pass-through. `first` is the corpus record read first, `None` when records do not hold `_raw`. `kept` is measured
-/// over the `rows` records from it.
+/// Returns the pipeline a row's worker runs: `json_app` over records that hold a line of the corpus in `_raw`, the
+/// first of them `first`, or pass-through for `None`. `kept` is measured over the `rows` records from `first`.
 fn pipeline(first: Option<u64>, rows: u64) -> Pipeline {
     let Some(first) = first else {
         return Pipeline {
@@ -332,6 +335,19 @@ fn check_fails_once_the_worker_exits() {
     };
     harness::wait::wait_until("true to exit", Duration::from_secs(10), || !running(pid));
     worker.check("exited-worker");
+}
+
+/// The Splunk HEC destination's row sends each line as it came, with no pipeline, so no member is an indexed field.
+#[test]
+fn the_splunk_hec_row_sends_each_line_as_it_came() {
+    let hec = CASES
+        .iter()
+        .find(|c| c.name == "splunk hec destination")
+        .expect("the HEC destination's row");
+    assert!(
+        matches!(hec.leg, Leg::LineDestination(_)),
+        "the HEC destination's row runs json_app"
+    );
 }
 
 /// The files put, once decompressed, are the corpus's first records in order, each once, under the names returned.
@@ -1319,9 +1335,10 @@ fn time_row(case: &Case, run: &str, rows: u64, link: Link, cores: &Cores) -> Opt
             seed(run, rows).map(|(decl, first)| time_source(run, decl, Some(first), rows, case, cores))
         }
         Leg::TableSource(seed) => seed(run, rows).map(|decl| time_source(run, decl, None, rows, case, cores)),
-        Leg::Destination(declare) => declare(run).map(|decl| {
+        Leg::Destination(declare) | Leg::LineDestination(declare) => declare(run).map(|decl| {
             let feed = (receivers::http as Receiver, &receivers::HTTP);
-            time_destination(run, decl, feed, pipeline(Some(0), rows).steps, rows, case, cores)
+            let first = matches!(case.leg, Leg::Destination(_)).then_some(0);
+            time_destination(run, decl, feed, pipeline(first, rows).steps, rows, case, cores)
         }),
         Leg::MetricsDestination(declare) => declare(run).map(|decl| {
             let feed = (receivers::prometheus as Receiver, &receivers::PROMETHEUS);
