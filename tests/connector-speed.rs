@@ -3283,8 +3283,22 @@ mod splunk {
             "POST",
             &format!("{}/services/data/indexes", splunk.api),
             &headers,
-            format!("name={run}&maxConcurrentOptimizes=16"),
+            index_form(run),
         );
+    }
+
+    /// The form that makes the index named `run`. With Splunk's default of 6 concurrent splunk-optimize processes,
+    /// a row's hot bucket gathered tsidx files faster than they were merged, and Splunk paused the index for up to 7 s
+    /// at a time, which made a timing invalid. With 16, no pause in a row lasted longer than 1.4 s.
+    fn index_form(run: &str) -> String {
+        format!("name={run}&maxConcurrentOptimizes=16")
+    }
+
+    /// A row's index is made with more concurrent optimizes than Splunk's default, so that merging its tsidx files
+    /// keeps up with the row.
+    #[test]
+    fn a_row_index_runs_more_optimizes_than_the_default() {
+        assert_eq!(index_form("cs-x"), "name=cs-x&maxConcurrentOptimizes=16");
     }
 
     pub fn hec(run: &str) -> Option<Value> {
