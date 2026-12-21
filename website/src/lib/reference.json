@@ -3611,7 +3611,7 @@
       "name": "__destination.index",
       "type": "str",
       "setBy": "pipeline",
-      "what": "The index an Elasticsearch or Splunk HEC destination files the record under. Null means the destination's default index. A Splunk HEC destination on the `raw` endpoint refuses a record naming an index other than its own."
+      "what": "The index an Elasticsearch or Splunk HEC destination files the record under. Null means the destination's default index."
     },
     {
       "name": "__destination.prefix",

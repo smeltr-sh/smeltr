@@ -511,14 +511,19 @@
     {@const toEvent = (destination.endpoint ?? 'event') === 'event'}
     {#each ['index', 'sourcetype', 'source', 'host'] as const as key (key)}
       {#snippet keyHelp()}
-        A document's own <code>{key}</code> wins.
+        {#if toEvent}
+          Every record gets this <code>{key}</code> by default. A record's own <code>{key}</code> overwrites
+          it. Leave it blank to send none.
+        {:else}
+          Every record gets this <code>{key}</code>. Leave it blank to omit it from the request.
+        {/if}
       {/snippet}
       <Field
         optional
         field={key}
         label={key}
-        overriddenBy={key === 'index' && toEvent ? '__destination.index' : undefined}
-        help={key !== 'index' && toEvent ? keyHelp : undefined}
+        overriddenBy={key === 'index' ? '__destination.index' : undefined}
+        help={key !== 'index' ? keyHelp : undefined}
       >
         <input
           type="text"
