@@ -1666,9 +1666,9 @@ pub(crate) enum OtherKeysDto {
     Each,
 }
 
-/// What a table destination may change of its table: `autoCreate`, create it when missing, and `evolveSchema`, add a
-/// column for each field of the record that the table lacks. Each is on unless the config sets it to `false`, and the
-/// config names it only then.
+/// What a table destination may change of its table: `autoCreate`, create it when missing, `evolveSchema`, add a
+/// column for each field of the record that the table lacks, and `maintainTable`, expire what the table no longer
+/// needs after a commit. Each is on unless the config sets it to `false`, and the config names it only then.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TableChangesDto {
@@ -1676,6 +1676,8 @@ pub(crate) struct TableChangesDto {
     auto_create: bool,
     #[serde(default = "on", skip_serializing_if = "is_on")]
     evolve_schema: bool,
+    #[serde(default = "on", skip_serializing_if = "is_on")]
+    maintain_table: bool,
 }
 
 fn on() -> bool {
@@ -1691,6 +1693,7 @@ impl TableChangesDto {
         crate::io::settings::TableChanges {
             auto_create: self.auto_create,
             evolve_schema: self.evolve_schema,
+            maintain_table: self.maintain_table,
         }
     }
 }
@@ -2570,6 +2573,9 @@ mod tests {
         let off = read(r#"{"evolveSchema":false}"#);
         assert!(off.to_plan().auto_create && !off.to_plan().evolve_schema);
         assert_eq!(serde_json::to_string(&off).unwrap(), r#"{"evolveSchema":false}"#);
+        let off = read(r#"{"maintainTable":false}"#);
+        assert!(off.to_plan().evolve_schema && !off.to_plan().maintain_table);
+        assert_eq!(serde_json::to_string(&off).unwrap(), r#"{"maintainTable":false}"#);
     }
 
     /// A postgres source as an earlier build stored it: every field it has, in the order it writes them.

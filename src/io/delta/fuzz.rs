@@ -12,6 +12,7 @@
 //!   writer's is added twice, and each add's path and partition values are the file's;
 //! - a column an earlier table holds narrower, as another engine may have made it, is written as that type, and a
 //!   partition value of it reads as that type or its row is refused;
+//! - a column the record writes is written required where the table holds it not nullable;
 //! - every identity value a file of this writer's holds is on its column's grid, within the mark its commit leaves,
 //!   and no other row's, this writer's or another's, and a row past a long's range is refused;
 //! - a column the record does not write whose default is a literal of its type is written as that value, a partition
@@ -169,6 +170,7 @@ const COVERED: &[&str] = &[
     "identity written",
     "identity written refused",
     "identity not nullable",
+    "not nullable written",
     "identity step 0",
     "identity negative step",
     "identity mark",
@@ -237,6 +239,7 @@ const COVERED: &[&str] = &[
     "restart",
     "checkpoint checked",
     "log cleaned",
+    "table maintenance off",
 ];
 
 thread_local! {
@@ -610,10 +613,10 @@ fn configuration(
     refused
 }
 
-/// Narrows some of `record`'s top-level columns in `metadata`'s schema, or makes a struct or a variant a map of
-/// strings, as another engine may have. A partition column is left as it is: its random rows' values do not all fit,
-/// and the run partitions every one. Returns whether it made a map, whose key and value have no ids.
-fn narrow(rng: &mut Rng, metadata: &mut Value, record: &DataType) -> bool {
+/// Narrows some of `record`'s top-level columns in `metadata`'s schema, makes others not nullable, or makes a struct or
+/// a variant a map of strings, as another engine may have. A partition column is left as it is: its random rows' values
+/// do not all fit, and the run partitions every one. Returns whether it made a map, whose key and value have no ids.
+fn narrow(rng: &mut Rng, apart: &mut Rng, metadata: &mut Value, record: &DataType) -> bool {
     let DataType::Struct(fields, _) = record else {
         unreachable!("a record is a struct")
     };
@@ -646,6 +649,17 @@ fn narrow(rng: &mut Rng, metadata: &mut Value, record: &DataType) -> bool {
                 ));
                 mapped = true;
             }
+            continue;
+        }
+        // Not nullable, as a type the random footers fill. Drawn apart, so the seeds reach what they reached before the
+        // move existed.
+        let filled = matches!(
+            column["type"].as_str(),
+            Some("long" | "double" | "string" | "boolean" | "timestamp")
+        );
+        if filled && !partitions.contains(&column["name"]) && apart.chance(5) {
+            column["nullable"] = json!(false);
+            reach("not nullable written");
             continue;
         }
         // An array's element narrows as a column does.
@@ -852,7 +866,9 @@ fn identity_column(rng: &mut Rng, metadata: &mut Value, record: &DataType, other
         meta["delta.identity.allowExplicitInsert"] = json!(false);
     }
     metadata["schemaString"] = json!(schema.to_string());
-    let refused = written && (!explicit || !nullable);
+    // A row that leaves a column the record writes null is refused alone, so the table is refused only for an identity
+    // column the writer may not write.
+    let refused = written && !explicit;
     if refused {
         reach("identity written refused");
     }
@@ -1195,7 +1211,7 @@ fn variants(record: &DataType, table: &[schema::StructField], written: &Fields) 
         };
         let held = match &column.data_type {
             schema::Type::Primitive(p) => p.as_str(),
-            // Checked as every map is (`kept_narrow`).
+            // Checked as every map is (`written_as_held`).
             schema::Type::Map { .. } => continue,
             _ => "",
         };
@@ -1338,8 +1354,20 @@ fn ids(schema: &StructType) -> Vec<i64> {
     ids
 }
 
-fn kept_narrow(committer: &DeltaCommitter) -> Result<(), String> {
+/// Whether the files write each column the record writes as the table holds it: narrower, as a map, or not nullable.
+fn written_as_held(committer: &DeltaCommitter) -> Result<(), String> {
     for column in &committer.schema.fields {
+        // A row that leaves a column that is not nullable null is refused before its file is written.
+        if let Ok(at) = committer.arrow.index_of(&column.name)
+            && committer.written.field(at).is_nullable() != column.nullable
+        {
+            return Err(format!(
+                "{} is nullable {} in the table, and its files write it nullable {}",
+                column.name,
+                column.nullable,
+                committer.written.field(at).is_nullable()
+            ));
+        }
         if let (schema::Type::Map { .. }, Ok(at)) = (&column.data_type, committer.arrow.index_of(&column.name)) {
             let written = committer.written.field(at).data_type();
             if !matches!(written, Arrow::Map(..)) {
@@ -1567,6 +1595,7 @@ fn run(seed: u64) -> Result<(), String> {
     let changes = TableChanges {
         auto_create: !apart.chance(5),
         evolve_schema: !apart.chance(5),
+        maintain_table: !apart.chance(5),
     };
     if !changes.auto_create {
         reach("auto-create off");
@@ -1769,7 +1798,7 @@ impl Run {
                 "type widening disabled"
             });
         }
-        if (knows || !self.rng.chance(3)) && narrow(&mut self.rng, metadata, &earlier) && iceberg {
+        if (knows || !self.rng.chance(3)) && narrow(&mut self.rng, &mut self.apart, metadata, &earlier) && iceberg {
             reach("iceberg map without ids");
             refused = true;
         }
@@ -1915,7 +1944,7 @@ impl Run {
                 if no_max {
                     reach("mapping without maxColumnId written");
                 }
-                kept_narrow(&committer)?;
+                written_as_held(&committer)?;
                 variants(&self.record, &committer.schema.fields, committer.written.fields())?;
                 field_ids(&committer.schema.fields, committer.written.fields())?;
                 element_ids(&committer.schema.fields, committer.written.fields())?;
@@ -2456,8 +2485,10 @@ impl Run {
     fn other_checkpoint(&mut self) -> Result<(), String> {
         let snapshot = self.load()?;
         // A checkpoint the table's properties keep from being written is no concern here: the log reads without it.
+        // That checkpoint cleans no log, so a log cleaned is this writer's doing, and `finish` can tell whether it may
+        // have been.
         reach("other checkpoint");
-        let _ = checkpoint::write(&self.log, &snapshot);
+        let _ = checkpoint::write(&self.log, &snapshot, false);
         Ok(())
     }
 
@@ -2843,8 +2874,11 @@ impl Run {
             held += matches!(Name::of(&e.name), Name::Commit(_)) as i64;
             true
         })?;
-        if held <= latest {
-            reach("log cleaned");
+        match (held <= latest, self.changes.maintain_table) {
+            (true, false) => return Err("the log was cleaned, and the destination may not maintain the table".into()),
+            (true, true) => reach("log cleaned"),
+            (false, false) => reach("table maintenance off"),
+            (false, true) => {}
         }
         let snapshot = self.load()?;
         if snapshot.version != latest {

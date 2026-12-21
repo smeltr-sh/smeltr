@@ -80,6 +80,10 @@ impl Log {
         self.objects.stall_after
     }
 
+    pub(crate) fn objects(&self) -> &Objects {
+        &self.objects
+    }
+
     /// A grant of nothing yet on the destination's account, for what reading or writing the log holds.
     pub(crate) fn grant(&self) -> MemoryGrant {
         self.objects.memory.grant()
@@ -248,48 +252,19 @@ impl Log {
 
     /// The log's entries whose names sort after `after`, in name order, until `more` says to stop.
     pub(crate) fn list(&self, after: Option<&str>, mut more: impl FnMut(Entry) -> bool) -> Result<(), String> {
-        let base = self.dir.clone();
-        let prefix = Path::parse(&base).map_err(|e| format!("{base} is no path: {e}"))?;
-        let mut stream = match after {
-            Some(after) => {
-                let offset = self.path(after)?;
-                self.objects.store.list_with_offset(Some(&prefix), &offset)
-            }
-            None => self.objects.store.list(Some(&prefix)),
-        };
-        let mut ended = false;
-        while !ended {
-            // A listing comes a page at a time; the entries of one page are taken in order before the next is asked.
-            let page = wait(&self.objects.runtime, self.objects.stall_after, async {
-                let mut page = Vec::new();
-                while page.len() < 1000 {
-                    match stream.next().await {
-                        Some(meta) => page.push(meta?),
-                        None => {
-                            ended = true;
-                            break;
-                        }
-                    }
-                }
-                Ok::<_, object_store::Error>(page)
+        let prefix = Path::parse(&self.dir).map_err(|e| format!("{} is no path: {e}", self.dir))?;
+        let after = after.map(|after| self.path(after)).transpose()?;
+        let listed = self.objects.list(&prefix, after.as_ref(), |meta| {
+            let Some(name) = meta.location.as_ref().strip_prefix(&format!("{}/", self.dir)) else {
+                return true;
+            };
+            more(Entry {
+                name: name.to_string(),
+                size: meta.size,
+                modified: meta.last_modified.timestamp_millis(),
             })
-            .map_err(|e| format!("listing _delta_log: {e}"))?;
-            // S3 lists in name order, which `more` relies on.
-            for meta in page {
-                let Some(name) = meta.location.as_ref().strip_prefix(&format!("{base}/")) else {
-                    continue;
-                };
-                let entry = Entry {
-                    name: name.to_string(),
-                    size: meta.size,
-                    modified: meta.last_modified.timestamp_millis(),
-                };
-                if !more(entry) {
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
+        });
+        listed.map_err(|e| format!("listing _delta_log: {e}"))
     }
 }
 

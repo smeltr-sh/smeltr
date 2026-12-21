@@ -7,19 +7,19 @@
   import { SOURCES, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
+    { id: 'before-you-start', title: 'Prepare HEC clients' },
+    { id: 'example', title: 'Configure the source' },
+    { id: 'verify', title: 'Verify delivery' },
+    { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'settings', title: 'Settings' },
-    { id: 'paths', title: 'Paths it serves' },
-    { id: 'fields-it-gives', title: 'Fields it gives' },
-    { id: 'senders', title: 'Tokens and certificates' },
-    { id: 'answers', title: 'What it answers' },
+    { id: 'fields-it-gives', title: 'Source fields' },
+    { id: 'paths', title: 'Supported endpoints' },
+    { id: 'senders', title: 'Authenticate senders' },
+    { id: 'answers', title: 'Responses and errors' },
     { id: 'acks', title: 'Indexer acknowledgement' },
     { id: 'health', title: 'Health check' },
-    { id: 'clients', title: 'Senders it takes' },
-    { id: 'port', title: 'Open its port' },
-    { id: 'verify', title: 'Verify' },
-    { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'clients', title: 'Supported clients' },
+    { id: 'port', title: 'Open the listener port' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -46,27 +46,48 @@ service:
 
 <GuideLayout
   title="HEC receiver source"
-  description="Take what Splunk HTTP Event Collector clients send to a port every worker listens on: an example, every setting, what it answers, which senders work, and how to open its port."
+  description="Point Splunk HTTP Event Collector (HEC) clients at Smeltr to route their events to your destinations. Configure the source and verify delivery."
   {sections}
 >
   <h1>HEC receiver</h1>
   <p class="lede">
-    Takes what Splunk HTTP Event Collector (HEC) clients send to its port, at Splunk's paths. By
-    default it answers each request as soon as it is received. With <code>answerAfterDelivery</code> on,
-    it answers only once every destination has the request's records.
+    Point Splunk HTTP Event Collector (HEC) clients at Smeltr to route their events to your
+    destinations. Clients can keep using the standard HEC paths. By default, Smeltr responds as soon
+    as it receives the request. Enable <code>answerAfterDelivery</code> to wait for every destination
+    to receive the records before responding.
   </p>
   <p>
-    OpenTelemetry Collectors, Fluent Bit, Vector, logging libraries and Splunk forwarders' <code
-      >httpout</code
-    > send to it. Every worker in the group listens on its port, and the sender, or a balancer in front
-    of the workers, picks a worker for each request. Add workers to take more.
+    Supported senders include OpenTelemetry Collectors, Fluent Bit, Vector, logging libraries and
+    Splunk forwarders using <code>httpout</code>. Every worker in the group listens on the
+    configured port. Distribute traffic across workers using the sender or a load balancer.
   </p>
 
-  <h2 id="example">Example</h2>
+  <h2 id="before-you-start">Prepare HEC clients</h2>
+  <ul>
+    <li>Reserve an unused port in the worker group.</li>
+    <li>
+      Require a token, a client certificate or both. See
+      <a href="#senders">Authenticate senders</a>.
+    </li>
+    <li>Put each token in a <a href="/docs/secrets">credential</a>.</li>
+    <li>
+      Open the port on every worker, and give senders one address that reaches them all. See
+      <a href="#port">Open the listener port</a>.
+    </li>
+  </ul>
+
+  <h2 id="example">Configure the source</h2>
   <p>
-    Takes HEC events on port 8088, over TLS with the
-    <a href="/docs/certificates#connectors">certificate</a> <code>receiver-tls</code>. Senders
-    present the token held in the worker-host variable <code>HEC_TOKEN</code>.
+    In <a href="/docs/sources#create">Build → Routes</a>, choose <strong>+ Add source</strong>.
+    Choose the listener port, configure authentication and give clients the worker or load balancer
+    address. Match the endpoint path to the client’s event format.
+  </p>
+  <p>
+    This example uses TLS on port 8088. Install <a href="/docs/certificates#connectors"
+      ><code>receiver-tls</code></a
+    >
+    and set
+    <code>HEC_TOKEN</code> on each worker. Configure the sender with the same token.
   </p>
   <pre><code>{@html highlight(json(examples.hecReceiverSource))}</code></pre>
   <ProductScreenshot
@@ -79,25 +100,73 @@ service:
   <p>A sender posts an event like this:</p>
   <pre><code>{curl}</code></pre>
 
-  <h2 id="before-you-start">Before you start</h2>
-  <ul>
-    <li>Pick a port no other receiver in the worker group uses.</li>
+  <h2 id="verify">Verify delivery</h2>
+  <ol>
     <li>
-      Decide how senders prove who they are: a token, a client certificate, or both. See
-      <a href="#senders">Tokens and certificates</a>.
+      Post an event with a unique value using the <a href="#example">example request</a>. Check for
+      a success response with code <code>0</code>.
     </li>
-    <li>Put each token in a <a href="/docs/secrets">credential</a>.</li>
     <li>
-      Open the port on every worker, and give senders one address that reaches them all. See
-      <a href="#port">Open its port</a>.
+      Find the value at the destination. With the default settings, the response confirms receipt
+      and delivery may still be in progress.
     </li>
-  </ul>
+  </ol>
+
+  <h2 id="troubleshooting">Troubleshooting</h2>
+  <dl>
+    <dt><strong>The sender cannot connect</strong></dt>
+    <dd>
+      Check that the port is open on every worker and that the sender's address reaches them. A
+      receiver with <code>trustedAuthorities</code> refuses a connection without a certificate that chains
+      to one of them.
+    </dd>
+    <dt><strong>Every request gets code 2, 3 or 4</strong></dt>
+    <dd>
+      Check that the sender presents <code>Authorization: Splunk &lt;token&gt;</code>, with a token
+      one of the receiver's credentials holds.
+    </dd>
+    <dt><strong>Every request gets code 9</strong></dt>
+    <dd>
+      Check the source's status. A blocked receiver takes nothing until its destinations take
+      records again. A full one takes more with more workers.
+    </dd>
+    <dt><strong>Acks never read true, and the sender sends everything again</strong></dt>
+    <dd>
+      The ack queries reach a different worker from the one that took the request. Keep each
+      sender's connections on one worker at the balancer, or turn indexer acknowledgement off in
+      both the sender and its token.
+    </dd>
+    <dt><strong>The sender reports code 10 or 14</strong></dt>
+    <dd>
+      The sender and its token disagree on indexer acknowledgement. Set
+      <code>acknowledgement: true</code> on the token when the sender has it on, and leave it out when
+      not.
+    </dd>
+    <dt><strong>A Splunk forwarder cannot send to it</strong></dt>
+    <dd>
+      A forwarder sending with <code>tcpout</code> needs an
+      <a href="/docs/sources/s2s-receiver">S2S receiver</a>. Point it at one, or switch it to
+      <code>httpout</code>, which this receiver takes at <code>/services/collector/s2s</code>.
+    </dd>
+    <dt><strong>The same events arrive twice</strong></dt>
+    <dd>
+      A sender that hears no answer may send the request again. With <code>answerAfterDelivery</code
+      > on, give the sender a timeout longer than its destinations take to deliver.
+    </dd>
+  </dl>
 
   <h2 id="settings">Settings</h2>
-  <p>It also takes the settings <a href="/docs/sources#settings">every source</a> takes.</p>
+  <p>See also the settings <a href="/docs/sources#settings">common to all sources</a>.</p>
   <KindSettings group={SOURCES} type="hecReceiver" />
 
-  <h2 id="paths">Paths it serves</h2>
+  <h2 id="fields-it-gives">Source fields</h2>
+  <p>
+    A field the sender did not set is null. <code>__source.remote</code> holds the IP address the request
+    came from: the balancer's, when one is in front of the workers.
+  </p>
+  <FieldsTable names={kind(SOURCES, 'hecReceiver').fields ?? []} />
+
+  <h2 id="paths">Supported endpoints</h2>
   <dl>
     <dt>
       <strong>POST</strong> <code>/services/collector</code>,
@@ -131,7 +200,7 @@ service:
       channels' events are broken by sourcetype as on the raw path, and the request ends each
       channel's last event. A record carries what the forwarder parsed, as an S2S receiver's does.
       See
-      <a href="#clients">Senders it takes</a>.
+      <a href="#clients">Supported clients</a>.
     </dd>
     <dt>
       <strong>GET</strong> <code>/services/collector/health</code>,
@@ -154,14 +223,7 @@ service:
     object. The receiver inflates a body sent with <code>Content-Encoding: gzip</code>.
   </p>
 
-  <h2 id="fields-it-gives">Fields it gives</h2>
-  <p>
-    A field the sender did not set is null. <code>__source.remote</code> holds the IP address the request
-    came from: the balancer's, when one is in front of the workers.
-  </p>
-  <FieldsTable names={kind(SOURCES, 'hecReceiver').fields ?? []} />
-
-  <h2 id="senders">Tokens and certificates</h2>
+  <h2 id="senders">Authenticate senders</h2>
   <p>
     Anyone a receiver admits can put records into the worker group's pipelines, so a receiver needs
     <code>tokens</code>, an <code>certificate</code> and <code>trustedAuthorities</code>, or both.
@@ -183,7 +245,7 @@ service:
   </ul>
   <p>With both, a sender presents a certificate and a token.</p>
 
-  <h2 id="answers">What it answers</h2>
+  <h2 id="answers">Responses and errors</h2>
   <p>
     The receiver answers in HEC's JSON, <code>{'{"text": ..., "code": ...}'}</code>. The receiver
     answers success as soon as a request is received, so the sender never waits on a destination. If
@@ -288,7 +350,7 @@ service:
     <code>trustedAuthorities</code>, it needs a client certificate like any other request.
   </p>
 
-  <h2 id="clients">Senders it takes</h2>
+  <h2 id="clients">Supported clients</h2>
   <p>Any sender that speaks HEC over HTTP works:</p>
   <ul>
     <li>The OpenTelemetry Collector's <code>splunk_hec</code> exporter.</li>
@@ -314,7 +376,7 @@ service:
   </p>
   <pre><code>{otel}</code></pre>
 
-  <h2 id="port">Open its port</h2>
+  <h2 id="port">Open the listener port</h2>
   <p>
     Every worker in the group listens on the receiver's <code>port</code>. Open that port to senders
     on each worker, and give senders one address that reaches them all, such as a balancer's. On a
@@ -331,55 +393,6 @@ service:
       <a href="/docs/enroll-worker/host">Enroll a worker on a host</a>.
     </li>
   </ul>
-
-  <h2 id="verify">Verify</h2>
-  <p>
-    POST an event you can recognize, as in the <a href="#example">example</a>. The receiver answers
-    <code>{'{"text":"Success","code":0}'}</code> once it is received. Then find it at the destination.
-  </p>
-
-  <h2 id="troubleshooting">Troubleshooting</h2>
-  <dl>
-    <dt><strong>The sender cannot connect</strong></dt>
-    <dd>
-      Check that the port is open on every worker and that the sender's address reaches them. A
-      receiver with <code>trustedAuthorities</code> refuses a connection without a certificate that chains
-      to one of them.
-    </dd>
-    <dt><strong>Every request gets code 2, 3 or 4</strong></dt>
-    <dd>
-      Check that the sender presents <code>Authorization: Splunk &lt;token&gt;</code>, with a token
-      one of the receiver's credentials holds.
-    </dd>
-    <dt><strong>Every request gets code 9</strong></dt>
-    <dd>
-      Check the source's status. A blocked receiver takes nothing until its destinations take
-      records again. A full one takes more with more workers.
-    </dd>
-    <dt><strong>Acks never read true, and the sender sends everything again</strong></dt>
-    <dd>
-      The ack queries reach a different worker from the one that took the request. Keep each
-      sender's connections on one worker at the balancer, or turn indexer acknowledgement off in
-      both the sender and its token.
-    </dd>
-    <dt><strong>The sender reports code 10 or 14</strong></dt>
-    <dd>
-      The sender and its token disagree on indexer acknowledgement. Set
-      <code>acknowledgement: true</code> on the token when the sender has it on, and leave it out when
-      not.
-    </dd>
-    <dt><strong>A Splunk forwarder cannot send to it</strong></dt>
-    <dd>
-      A forwarder sending with <code>tcpout</code> needs an
-      <a href="/docs/sources/s2s-receiver">S2S receiver</a>. Point it at one, or switch it to
-      <code>httpout</code>, which this receiver takes at <code>/services/collector/s2s</code>.
-    </dd>
-    <dt><strong>The same events arrive twice</strong></dt>
-    <dd>
-      A sender that hears no answer may send the request again. With <code>answerAfterDelivery</code
-      > on, give the sender a timeout longer than its destinations take to deliver.
-    </dd>
-  </dl>
 
   <h2 id="see-also">See also</h2>
   <ul>

@@ -7,13 +7,13 @@
   import { SOURCES, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'fields-it-gives', title: 'Fields it gives' },
-    { id: 'how-it-works', title: 'How it works' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'before-you-start', title: 'Connect S3 notifications to SQS' },
+    { id: 'example', title: 'Configure the source' },
+    { id: 'verify', title: 'Verify delivery' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-gives', title: 'Source fields' },
+    { id: 'how-it-works', title: 'Queue visibility and retries' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -21,32 +21,20 @@
 
 <GuideLayout
   title="Amazon S3 via SQS source"
-  description="Read the objects S3 announces on an SQS queue: an example, every setting, the fields it gives, and what to have ready."
+  description="Smeltr reads S3 objects announced by an SQS queue. Configure the source and verify delivery."
   {sections}
 >
   <h1>Amazon S3 via SQS</h1>
   <p class="lede">
-    Reads each object S3 announces on an SQS queue, splits it into records, and deletes the message
-    once Smeltr delivers every record.
+    Smeltr reads S3 objects announced by an SQS queue. After delivering every record from an object,
+    Smeltr deletes the notification from the queue.
   </p>
   <p>
-    The source receives a bucket's object-created notifications from an SQS queue and reads the
-    objects they name, from whichever bucket each one names. It reads a notification that reaches
-    the queue directly from the bucket, through an SNS topic, or through an EventBridge rule.
+    S3 can notify SQS directly, through SNS or through EventBridge. Grant workers read access to
+    each bucket that sends notifications.
   </p>
 
-  <h2 id="example">Example</h2>
-  <p>Reads each announced object one line per record, with the worker host's AWS credentials.</p>
-  <pre><code>{@html highlight(json(examples.s3SqsSource))}</code></pre>
-  <ProductScreenshot
-    source="s3-sqs-source-form"
-    height={2600}
-    crop={{ x: 608, y: 446, width: 1664, height: 1708 }}
-    alt="The S3 via SQS form in the add source dialog: id bucket-logs, its queue URL, framing lines."
-    caption="The same source in the add source dialog."
-  />
-
-  <h2 id="before-you-start">Before you start</h2>
+  <h2 id="before-you-start">Connect S3 notifications to SQS</h2>
   <ul>
     <li>
       Create an SQS queue in the bucket's region, and have the bucket's object-created events reach
@@ -92,35 +80,33 @@
     </li>
   </ul>
 
-  <h2 id="settings">Settings</h2>
-  <p>It also takes the settings <a href="/docs/sources#settings">every source</a> takes.</p>
-  <KindSettings group={SOURCES} type="s3Sqs" />
+  <h2 id="example">Configure the source</h2>
+  <p>
+    In <a href="/docs/sources#create">Build → Routes</a>, choose <strong>+ Add source</strong>. Set
+    <code>queueUrl</code> to the queue receiving object creation events. Check access to the queue and
+    the objects referenced by its messages.
+  </p>
+  <p>This example uses the worker’s AWS credentials and reads one record per line.</p>
+  <pre><code>{@html highlight(json(examples.s3SqsSource))}</code></pre>
+  <ProductScreenshot
+    source="s3-sqs-source-form"
+    height={2600}
+    crop={{ x: 608, y: 446, width: 1664, height: 1708 }}
+    alt="The S3 via SQS form in the add source dialog: id bucket-logs, its queue URL, framing lines."
+    caption="The same source in the add source dialog."
+  />
 
-  <h2 id="fields-it-gives">Fields it gives</h2>
-  <FieldsTable names={kind(SOURCES, 's3Sqs').fields ?? []} />
-
-  <h2 id="how-it-works">How it works</h2>
-  <p>
-    The source reads the object version the notification names, and decodes a URL-encoded key. The
-    source deletes a message that announces anything other than a created object without reading
-    anything. A message that is not about S3 at all stays on the queue, like one whose object the
-    source cannot read.
-  </p>
-  <p>
-    The source decompresses a gzip, zstd, framed snappy or framed lz4 object first and reads any
-    other as it is.
-  </p>
-  <p>
-    The source keeps a message hidden while it reads the message's objects and Smeltr delivers them,
-    and deletes it once Smeltr commits every record of every object it names. It never deletes a
-    message whose object it cannot read.
-  </p>
-
-  <h2 id="verify">Verify</h2>
-  <p>
-    Upload an object with a line you can recognize to the bucket, then find that line at the
-    destination. The queue's message count returns to zero once Smeltr delivers it.
-  </p>
+  <h2 id="verify">Verify delivery</h2>
+  <ol>
+    <li>
+      Upload an object with a unique line to a key that matches the bucket’s notification filters.
+      Check that S3 sends an event to SQS.
+    </li>
+    <li>
+      Find the line at the destination. On an otherwise idle queue, the message count should return
+      to zero after delivery.
+    </li>
+  </ol>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
   <dl>
@@ -137,6 +123,30 @@
       log for the reason. A dead-letter queue stops the repeats.
     </dd>
   </dl>
+
+  <h2 id="settings">Settings</h2>
+  <p>See also the settings <a href="/docs/sources#settings">common to all sources</a>.</p>
+  <KindSettings group={SOURCES} type="s3Sqs" />
+
+  <h2 id="fields-it-gives">Source fields</h2>
+  <FieldsTable names={kind(SOURCES, 's3Sqs').fields ?? []} />
+
+  <h2 id="how-it-works">Queue visibility and retries</h2>
+  <p>
+    The source reads the object version the notification names, and decodes a URL-encoded key. The
+    source deletes a message that announces anything other than a created object without reading
+    anything. A message that is not about S3 at all stays on the queue, like one whose object the
+    source cannot read.
+  </p>
+  <p>
+    The source decompresses a gzip, zstd, framed snappy or framed lz4 object first and reads any
+    other as it is.
+  </p>
+  <p>
+    The source keeps a message hidden while it reads the message's objects and Smeltr delivers them,
+    and deletes it once Smeltr commits every record of every object it names. It never deletes a
+    message whose object it cannot read.
+  </p>
 
   <h2 id="see-also">See also</h2>
   <ul>

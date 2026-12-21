@@ -1,8 +1,9 @@
 <!--
   The table settings that open a table destination's Advanced section: how a
   created table is partitioned, what the destination writes of an object's
-  other keys, whether it creates a missing table, and whether it adds the
-  record's new fields to the table as columns. The two switches are on unless
+  other keys, whether it creates a missing table, whether it adds the
+  record's new fields to the table as columns, and whether it maintains the
+  table after each commit. The three switches are on unless
   the form turns them off, so the config names a switch only when it is off.
   Mutates `value` in place.
 -->
@@ -18,7 +19,8 @@
       d.otherKeys !== undefined ||
       d.otherKeysColumn !== undefined ||
       d.autoCreate === false ||
-      d.evolveSchema === false
+      d.evolveSchema === false ||
+      d.maintainTable === false
     );
   }
 </script>
@@ -60,5 +62,19 @@
   <Toggle
     bind:checked={() => d.evolveSchema !== false, (on) => (d.evolveSchema = on ? undefined : false)}
     ariaLabel="evolve schema"
+  />
+</Field>
+<Field optional field="maintainTable" label="maintain table">
+  {#snippet help()}
+    For an Iceberg table, removes orphan files once a day and expires old snapshots after each
+    commit, as the table's retention settings say. For a Delta table, removes orphan files once a
+    day and deletes old log entries when it writes a checkpoint. Turn it off when another tool
+    maintains the table.
+  {/snippet}
+  <Toggle
+    bind:checked={
+      () => d.maintainTable !== false, (on) => (d.maintainTable = on ? undefined : false)
+    }
+    ariaLabel="maintain table"
   />
 </Field>

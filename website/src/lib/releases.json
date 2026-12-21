@@ -21,6 +21,10 @@
           {
             "text": "Iceberg tables you query at snapshots older than 5 days: after the upgrade, the destination expires a table's old snapshots after each commit. It can also delete the data files only those snapshots used. Queries can then no longer read the table as it was at an expired snapshot. Before you upgrade, set `history.expire.max-snapshot-age-ms` on the table to keep more history, or set `gc.enabled` to `false` to keep every snapshot.",
             "prs": [1618]
+          },
+          {
+            "text": "Iceberg and Delta tables that keep other files under their locations: after the upgrade, the destination deletes any file there that the table does not use. An Iceberg table's file must be older than 3 days first. A Delta table's must be older than `delta.deletedFileRetentionDuration`, 7 days by default. Before you upgrade, move such files elsewhere, or turn maintain table off.",
+            "prs": [1627, 1633]
           }
         ]
       },
@@ -28,7 +32,7 @@
         "title": "Build pipelines",
         "items": [
           {
-            "text": "The Routes page now lists its routes as the Destinations page lists its destinations, with a search, columns that sort and a chip for each type of source. Each row is a source, and names each of its pipelines with the destinations that pipeline sends to. A row opens on that source's routes. A route's Exceptions show there only when the route sets an answer of its own. Otherwise, open them from its pipeline's ⋯ menu. Before, each source's routes were a card of their own with no search, and every route showed its Exceptions.",
+            "text": "The Routes page now lists its routes as the Sources and Destinations pages list theirs, with a search, columns that sort and a chip for each type of source. Each row is a source, and names each of its pipelines with the destinations that pipeline sends to. A row opens on that source's routes. A route's Exceptions show there only when the route sets an answer of its own. Otherwise, open them from its pipeline's ⋯ menu. Before, each source's routes were a card of their own with no search, and every route showed its Exceptions.",
             "prs": [1568]
           },
           {
@@ -87,6 +91,26 @@
           {
             "text": "An Iceberg destination now expires a table's old snapshots after each commit, as the table's `history.expire.*` properties ask. A table that sets none keeps 5 days of snapshots, and always its newest. Before, snapshots stayed until another engine expired them.",
             "prs": [1618]
+          },
+          {
+            "text": "Iceberg and Delta destinations have a new maintain table switch, under Advanced. Turn it off when another tool maintains the table. The destination then no longer expires an Iceberg table's snapshots or deletes a Delta table's old log entries.",
+            "prs": [1621]
+          },
+          {
+            "text": "An Iceberg destination now waits until a snapshot is an hour past its age, then expires all the snapshots that are due in one commit. A table it creates now sets `write.metadata.delete-after-commit.enabled` to `true`. With maintain table on, it logs once when a table it opens does not set it.",
+            "prs": [1625]
+          },
+          {
+            "text": "An Iceberg destination with maintain table on now removes a table's orphan files once a day, after a commit. Those are the files under its data and metadata locations that are older than 3 days and that the table no longer uses. These include old metadata files the table no longer lists. Files that only expired snapshots used are now deleted this way, not when the snapshots expire. The destination never maintains a table in S3 Tables.",
+            "prs": [1627]
+          },
+          {
+            "text": "A Delta destination with maintain table on now removes a table's orphan files once a day, after a checkpoint. Those are the files under the table's location that the table no longer uses and that are older than `delta.deletedFileRetentionDuration`, 7 days when the table does not set it. A file stays when its name, or the name of a folder it is in, starts with `_` or `.`, as the files in `_delta_log/` do. Storage now needs permission to list the whole location. Without it, the destination logs a warning and keeps writing.",
+            "prs": [1633]
+          },
+          {
+            "text": "Smeltr can now write to required Iceberg columns and non-nullable Delta columns. Previously, these columns could prevent the destination from starting. If an individual record supplies a null value for one of these columns, Smeltr refuses that record. Other valid records can still be written. Delta also treats empty partition values as null, so Smeltr refuses empty values in non-nullable Delta partition columns.",
+            "prs": [1644]
           }
         ]
       },

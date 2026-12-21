@@ -76,8 +76,8 @@ pub struct Schema {
     /// The schema a file is written with, when it differs from `arrow` in names and metadata, a table format's field
     /// ids or physical column names, or in a leaf a table holds narrower. Rows are cut to and matched against `arrow`.
     written: Option<Arc<ArrowSchema>>,
-    /// Whether `written` holds a leaf narrower than `arrow`, so a row's values are checked against it.
-    narrowed: bool,
+    /// Whether `written` may refuse a row (`refuses_rows`), so a row's values are checked against it.
+    checked: bool,
     /// What each of `written`'s root fields takes where the record does not write it; null for one beyond.
     defaults: Arc<[WriteDefault]>,
     /// The Parquet logical type of each column of `written` Arrow has none for, by its field id.
@@ -232,7 +232,7 @@ impl Schema {
             root,
             arrow,
             written: None,
-            narrowed: false,
+            checked: false,
             defaults: Arc::new([]),
             annotations: Arc::new([]),
             computed: Vec::new(),
@@ -298,11 +298,13 @@ impl Schema {
     /// table holds narrower of that type (`narrows`). A struct may end with fields the record lacks, such as a
     /// table's columns it does not write, which every row writes null.
     pub(crate) fn with_written(self, written: Arc<ArrowSchema>) -> Schema {
-        let Some(Arrow::Struct(fields)) = narrowed(&self.own, &Arrow::Struct(written.fields().clone())) else {
-            panic!("a written schema is the record's own, renamed, with metadata added or a leaf narrowed");
-        };
+        let to = Arrow::Struct(written.fields().clone());
+        assert!(
+            narrowed(&self.own, &to).is_some(),
+            "a written schema is the record's own, renamed, with metadata added or a leaf narrowed"
+        );
         Schema {
-            narrowed: narrows_a_leaf(&Arrow::Struct(self.named.fields().clone()), &Arrow::Struct(fields)),
+            checked: refuses_rows(&Arrow::Struct(self.named.fields().clone()), &to),
             written: Some(written),
             ..self
         }
@@ -370,9 +372,10 @@ impl Schema {
         self.computed.iter().try_for_each(|c| c.admit(columns))
     }
 
-    /// Why `columns`' row cannot be written, when a value of it is one a column its table holds narrower cannot hold.
+    /// Returns why `columns`' row cannot be written: a value is one the table's narrower column cannot hold, or the row
+    /// leaves null a column that holds no null. `None` when it can be written.
     pub(crate) fn unfit(&self, columns: &Columns) -> Option<String> {
-        let written = self.written.as_ref().filter(|_| self.narrowed)?;
+        let written = self.written.as_ref().filter(|_| self.checked)?;
         let (root, variants) = &columns.chunk.root;
         let to = Arrow::Struct(written.fields().clone());
         unfit_at(
@@ -380,6 +383,7 @@ impl Schema {
             variants.as_ref(),
             &self.own,
             &to,
+            &self.defaults,
             columns.row as usize,
             &String::new,
         )
@@ -568,15 +572,15 @@ fn native(node: &Node) -> Arrow {
     }
 }
 
-/// Whether `written`, which `narrowed` made of `ours`, holds a leaf narrower than ours, which a row may not fit. A
-/// variant held as Parquet's variant group always fits.
-fn narrows_a_leaf(ours: &Arrow, written: &Arrow) -> bool {
+/// Whether `written`, which `narrowed` matches to `ours`, may refuse a row: it holds a leaf narrower than ours, which a
+/// value may not fit, or holds no null in a field ours may leave null. A variant held as Parquet's variant group always
+/// fits.
+fn refuses_rows(ours: &Arrow, written: &Arrow) -> bool {
     match (ours, written) {
         (Arrow::Utf8, Arrow::Struct(fields)) if is_variant_group(fields) => false,
-        (Arrow::Struct(o), Arrow::Struct(w)) => {
-            (o.iter().zip(w)).any(|(o, w)| narrows_a_leaf(o.data_type(), w.data_type()))
-        }
-        (Arrow::List(o), Arrow::List(w)) => narrows_a_leaf(o.data_type(), w.data_type()),
+        (Arrow::Struct(o), Arrow::Struct(w)) => (o.iter().zip(w))
+            .any(|(o, w)| (o.is_nullable() && !w.is_nullable()) || refuses_rows(o.data_type(), w.data_type())),
+        (Arrow::List(o), Arrow::List(w)) => refuses_rows(o.data_type(), w.data_type()),
         (o, w) => o != w,
     }
 }
@@ -716,10 +720,7 @@ fn expanded_array(
         Arrow::Struct(fields) if array.data_type() != &Arrow::Utf8 => {
             let s = array.as_struct();
             let variants = variants.map(|v| v.as_struct());
-            let defaults = match default {
-                Some(WriteDefault::Struct(defaults)) => &defaults[..],
-                _ => &[],
-            };
+            let defaults = fields_of(default);
             let (columns, bytes) = expanded_fields(s.columns(), s.fields(), variants, fields, s.len(), defaults);
             let own: ArrayRef = Arc::new(StructArray::new(fields.clone(), columns, s.nulls().cloned()));
             let (fields, columns): (Vec<Arc<Field>>, Vec<ArrayRef>) = bytes.into_iter().unzip();
@@ -879,10 +880,7 @@ fn relabelled(
             let parent = array
                 .as_struct_opt()
                 .expect("a written schema the rows' own but for names, metadata and narrowed leaves");
-            let defaults = match default {
-                Some(WriteDefault::Struct(defaults)) => &defaults[..],
-                _ => &[],
-            };
+            let defaults = fields_of(default);
             let own = Own {
                 columns: parent.columns(),
                 names: parent.fields(),
@@ -961,12 +959,15 @@ fn parquet_variant(variants: &BinaryArray, fields: &Fields) -> ArrayRef {
 }
 
 /// Returns why value `i` of `array` cannot be written as `to`, naming the value by `path`. `node` is the node of
-/// `own` that `array` is cut to, and `to` is `written`'s type for it. `path` is called only when the value is unfit.
+/// `own` that `array` is cut to, and `to` is `written`'s type for it. `defaults` are what the fields of the nearest
+/// struct at or below `to` take when a row does not write them (`WriteDefault`). `path` is called only when the value
+/// is unfit.
 fn unfit_at(
     array: &ArrayRef,
     variants: Option<&ArrayRef>,
     node: &Node,
     to: &Arrow,
+    defaults: &[WriteDefault],
     i: usize,
     path: &dyn Fn() -> String,
 ) -> Option<String> {
@@ -974,42 +975,62 @@ fn unfit_at(
     if array.is_null(i) {
         return None;
     }
+    let null = |path: &dyn Fn() -> String| Some(format!("{} is null, which the table's column cannot hold", path()));
     match (&node.kind, to) {
-        (Kind::Struct(s), Arrow::Struct(fields)) => (s.fields.iter().zip(fields)).find_map(|((name, node), to)| {
-            let parent = array.as_struct();
-            let path = || at(&path(), name);
-            match (parent.column_by_name(name), to.data_type()) {
-                (Some(child), to) => {
-                    let variants = variants.and_then(|v| v.as_struct().column_by_name(name));
-                    unfit_at(child, variants, node, to, i, &path)
+        (Kind::Struct(s), Arrow::Struct(fields)) => {
+            (s.fields.iter().zip(fields).enumerate()).find_map(|(f, ((name, node), to))| {
+                let parent = array.as_struct();
+                let path = || at(&path(), name);
+                let default = defaults.get(f);
+                match (parent.column_by_name(name), to.data_type()) {
+                    (Some(child), _) if !to.is_nullable() && child.is_null(i) => null(&path),
+                    (Some(child), t) => {
+                        let variants = variants.and_then(|v| v.as_struct().column_by_name(name));
+                        unfit_at(child, variants, node, t, fields_of(default), i, &path)
+                    }
+                    // Under `each`, a key's value is held in its struct's other keys until the file is written
+                    // (`expanded`), so it is looked up there. A key that holds null takes the column's default, as a
+                    // row that lacks it does.
+                    (None, t) => {
+                        let defaulted = matches!(default, Some(WriteDefault::Value(v)) if v.is_valid(0));
+                        if !matches!(t, Arrow::Map(..)) && (to.is_nullable() || defaulted) {
+                            return None;
+                        }
+                        let keys = parent.column_by_name(OTHER_KEYS)?.as_string::<i32>();
+                        let keys = keys.is_valid(i).then(|| keys.value(i)).and_then(RowKeys::parse);
+                        let value = keys.as_ref().and_then(|k| variant::member(k.get(), name));
+                        let value = value.filter(|v| !matches!(variant::read(*v), Value::Null));
+                        match (value, t) {
+                            (Some(value), Arrow::Map(entries, _)) => map_unfit(value, entries, &path),
+                            (None, _) if !to.is_nullable() && !defaulted => null(&path),
+                            _ => None,
+                        }
+                    }
                 }
-                // Under `each`, a key's value is held in its struct's other keys until the file is written
-                // (`expanded`), so it is looked up there.
-                (None, Arrow::Map(entries, _)) => {
-                    let keys = parent.column_by_name(OTHER_KEYS)?.as_string::<i32>();
-                    let keys = RowKeys::parse(keys.is_valid(i).then(|| keys.value(i))?)?;
-                    // A key that holds null takes the column's default, as a row that lacks it does, so it is not
-                    // checked.
-                    let value =
-                        variant::member(keys.get(), name).filter(|v| !matches!(variant::read(*v), Value::Null))?;
-                    map_unfit(value, entries, &path)
-                }
-                (None, _) => None,
-            }
-        }),
+            })
+        }
         (Kind::List(element, _), Arrow::List(to)) => {
             let list = array.as_list::<i32>();
             let (items, offsets) = (list.values(), list.value_offsets());
             let variants = variants.map(|v| v.as_list::<i32>().values());
             let path = || format!("{}[]", path());
             (offsets[i] as usize..offsets[i + 1] as usize)
-                .find_map(|e| unfit_at(items, variants, element, to.data_type(), e, &path))
+                .find_map(|e| unfit_at(items, variants, element, to.data_type(), defaults, e, &path))
         }
         // A map takes the other keys only when its values are strings, which hold any text, so no row is refused.
         (Kind::Text, Arrow::Map(..)) => None,
         (_, Arrow::Map(entries, _)) => map_unfit(map_object(node, array, variants, i).get(), entries, path),
         _ if array.data_type() == to => None,
         _ => misfit(array, i, to).map(|why| format!("{} {why}", path())),
+    }
+}
+
+/// What the fields of the struct `default` is for take, through any lists: none when it is no struct's.
+fn fields_of(default: Option<&WriteDefault>) -> &[WriteDefault] {
+    match default {
+        Some(WriteDefault::Struct(defaults)) => defaults,
+        Some(WriteDefault::List(element)) => fields_of(Some(element)),
+        _ => &[],
     }
 }
 
@@ -2739,13 +2760,13 @@ mod tests {
         let lists: ArrayRef = Arc::new(lists);
         let to = Arrow::List(Arc::new(Field::new_list_field(Arrow::Int32, true)));
         let own = node(&DataType::Array(Box::new(DataType::I64)), "").unwrap();
-        assert_eq!(unfit_at(&lists, None, &own, &to, 0, &|| "n".into()), None);
+        assert_eq!(unfit_at(&lists, None, &own, &to, &[], 0, &|| "n".into()), None);
         assert_eq!(
-            unfit_at(&lists, None, &own, &to, 1, &|| "n".into()).as_deref(),
+            unfit_at(&lists, None, &own, &to, &[], 1, &|| "n".into()).as_deref(),
             Some("n[] is 1099511627776, which a 32-bit integer column cannot hold")
         );
         assert_eq!(
-            unfit_at(&lists, None, &own, &to, 2, &|| "n".into()),
+            unfit_at(&lists, None, &own, &to, &[], 2, &|| "n".into()),
             None,
             "a null list holds nothing"
         );
@@ -3282,6 +3303,135 @@ mod tests {
             "dy",
             "a key that holds null"
         );
+    }
+
+    /// A row that leaves null a column the table holds no null in is unfit, at any depth, except a field of a struct
+    /// the row leaves null; the file holds the column as required.
+    #[test]
+    fn a_row_that_leaves_a_required_column_null_is_unfit() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int64Type;
+        let record = st(
+            &[("n", DataType::I64), ("ctx", st(&[("m", DataType::I64)], false))],
+            false,
+        );
+        let schema = Schema::new(&record).unwrap();
+        let Arrow::Struct(ctx) = schema.arrow().field(1).data_type().clone() else {
+            panic!("ctx is a struct")
+        };
+        let m = Int64Array::from(vec![Some(5), Some(6), None, None]);
+        let ctx: ArrayRef = Arc::new(StructArray::new(
+            ctx,
+            vec![Arc::new(m)],
+            Some(NullBuffer::from(vec![true, true, true, false])),
+        ));
+        let n: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), None, Some(2), Some(3)]));
+        let batch = RecordBatch::try_new(schema.arrow().clone(), vec![n, ctx]).unwrap();
+        let chunk = Arc::new(Chunk::new(batch, None, Vec::new()));
+        let row = |row| Columns {
+            chunk: chunk.clone(),
+            row,
+        };
+        let required = Fields::from(vec![Field::new("m", Arrow::Int64, false)]);
+        let written = Arc::new(ArrowSchema::new(vec![
+            Field::new("n", Arrow::Int64, false),
+            Field::new("ctx", Arrow::Struct(required), true),
+        ]));
+        let table = schema.clone().with_written(written.clone());
+
+        assert_eq!(table.unfit(&row(0)), None);
+        assert_eq!(
+            table.unfit(&row(1)).as_deref(),
+            Some("n is null, which the table's column cannot hold")
+        );
+        assert_eq!(
+            table.unfit(&row(2)).as_deref(),
+            Some("ctx.m is null, which the table's column cannot hold")
+        );
+        assert_eq!(table.unfit(&row(3)), None, "a null struct holds none of its fields");
+        assert_eq!(
+            schema.unfit(&row(1)),
+            None,
+            "a schema that holds every column nullable checks nothing"
+        );
+
+        let mut w = FileWriter::open(&table, &Compression::None.into());
+        w.write([&row(0), &row(3)]);
+        let (file, _) = w.finish();
+        let batch = ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+            tokio_util::bytes::Bytes::from(file),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            batch.schema().fields(),
+            written.fields(),
+            "the file holds n and ctx.m as required"
+        );
+        assert_eq!(batch.column(0).as_primitive::<Int64Type>().values(), &[1, 3]);
+        assert!(batch.column(1).is_null(1));
+    }
+
+    /// Under `each`, a row that lacks a key, or whose key holds null, is unfit when the key's column holds no null and
+    /// has no default.
+    #[test]
+    fn under_each_a_row_without_a_key_a_required_column_has_no_default_for_is_unfit() {
+        use arrow_array::cast::AsArray;
+        let record = record_with_other_keys();
+        let route = Schema::route(&record).unwrap();
+        let row = row_with_other_keys(&route, 2, r#"{"j":null}"#);
+        let widened = st(
+            &[
+                ("a", DataType::I64),
+                ("o", st(&[("k", DataType::I64), ("j", DataType::Variant)], true)),
+                ("x", DataType::Variant),
+                ("y", DataType::Variant),
+            ],
+            true,
+        );
+        let schema = route.with_keys(&widened).unwrap();
+        fn required(fields: &Fields) -> Fields {
+            (fields.iter())
+                .map(|f| match f.data_type() {
+                    Arrow::Struct(inner) => f.as_ref().clone().with_data_type(Arrow::Struct(required(inner))),
+                    _ => f.as_ref().clone(),
+                })
+                .map(|f| f.with_nullable(false))
+                .collect()
+        }
+        let written = Arc::new(ArrowSchema::new(required(schema.named().fields())));
+        let default = |v: &str| WriteDefault::Value(Arc::new(StringArray::from(vec![v])));
+        let defaults = |j: WriteDefault, y: WriteDefault| {
+            let o = WriteDefault::Struct(vec![WriteDefault::Written, j]);
+            vec![WriteDefault::Written, o, WriteDefault::Written, y]
+        };
+
+        let table = schema.clone().with_written(written.clone());
+        let no_default = table
+            .clone()
+            .with_defaults(defaults(default("dj"), WriteDefault::Written));
+        assert_eq!(
+            no_default.unfit(&row).as_deref(),
+            Some("y is null, which the table's column cannot hold"),
+            "a row that lacks the key"
+        );
+        let no_default = table
+            .clone()
+            .with_defaults(defaults(WriteDefault::Written, default("dy")));
+        assert_eq!(
+            no_default.unfit(&row).as_deref(),
+            Some("o.j is null, which the table's column cannot hold"),
+            "a key that holds null"
+        );
+        let defaulted = table.with_defaults(defaults(default("dj"), default("dy")));
+        assert_eq!(defaulted.unfit(&row), None);
+        let file = written_file(&defaulted, &row);
+        assert_eq!(file.column(1).as_struct().column(1).as_string::<i32>().value(0), "dj");
+        assert_eq!(file.column(3).as_string::<i32>().value(0), "dy");
     }
 
     /// Under `each`, a table's partition reads a key as the file writes the key's column: the key's member of the other

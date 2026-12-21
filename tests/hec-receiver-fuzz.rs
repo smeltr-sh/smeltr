@@ -1147,6 +1147,9 @@ fn every_setting_answers_random_hec_requests_as_hec_does() {
                     answer.status
                 ));
             }
+            if receiver::refused_at_cap(&limits, i, answer) {
+                continue;
+            }
             check_answer(sent, answer, settings.max_request_bytes, &given).map_err(|why| format!("{what}: {why}"))?;
             cov.reach(format!("answered {}", answer.status));
             // An ack query refused for its size never reached its body.

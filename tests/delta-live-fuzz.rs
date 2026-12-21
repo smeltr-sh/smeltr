@@ -10,7 +10,9 @@
 //! - each checkpoint what replaying the commits up to it gives;
 //! - where the table has an identity column, a value of it in every row, on its grid, within the mark the row's
 //!   commit leaves, and in no other row;
-//! - where the table keeps in-commit timestamps, each commit opening with one later than the commit's before it.
+//! - where the table keeps in-commit timestamps, each commit opening with one later than the commit's before it;
+//! - where another writer makes columns not nullable, no row that leaves one of them null, or empty in a partition
+//!   column, and every such row refused.
 //!
 //! Point it at `S3_TEST_ENDPOINT` and `SEAWEEDFS_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a missing one
 //! fails rather than skips.
@@ -274,6 +276,16 @@ struct Batch {
     id: u64,
     rows: Vec<String>,
     then: Then,
+    /// The rows, by their place in `rows`, that a column made not nullable refuses.
+    refused: BTreeSet<usize>,
+}
+
+/// A batch as a writer hands it over.
+struct Sent {
+    id: u64,
+    rows: Vec<OwnedRecord>,
+    then: Then,
+    refused: BTreeSet<usize>,
 }
 
 struct Case {
@@ -289,8 +301,12 @@ struct Case {
     identity: Option<(i64, i64)>,
     /// Whether another writer enables in-commit timestamps before any row is written.
     in_commit_timestamps: bool,
+    /// The columns another writer makes not nullable before any row is written.
+    not_nullable: Vec<String>,
     /// Whether the writers may add columns. The table they create needs none.
     evolve_schema: bool,
+    /// Whether the writers may clean the table's log.
+    maintain_table: bool,
     writers: Vec<Vec<Batch>>,
     /// Each row's partition values by its id, in `partition_by`'s order.
     rows: BTreeMap<i64, Vec<Option<String>>>,
@@ -313,7 +329,7 @@ impl Case {
             .collect();
         format!(
             "fields [{}], partitionBy {:?}, unity {}, {:?}, maxObjectBytes {}, fileInterval {:?}, \
-             checkpointInterval {:?}, identity {:?}, inCommitTimestamps {}, batches {writers:?}",
+             checkpointInterval {:?}, identity {:?}, inCommitTimestamps {}, not nullable {:?}, batches {writers:?}",
             fields.join("; "),
             self.partition_by,
             self.unity,
@@ -322,7 +338,8 @@ impl Case {
             self.file_interval,
             self.checkpoint_interval,
             self.identity,
-            self.in_commit_timestamps
+            self.in_commit_timestamps,
+            self.not_nullable
         )
     }
 }
@@ -458,6 +475,7 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
                 id: batch_id,
                 rows: texts,
                 then,
+                refused: BTreeSet::new(),
             });
         }
         writers.push(batches);
@@ -482,6 +500,43 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
     } else {
         "evolve schema off"
     });
+    let maintain_table = rng.chance(2);
+    coverage.reach(if maintain_table {
+        "table maintenance on"
+    } else {
+        "table maintenance off"
+    });
+    // Drawn last, so the draws before it are each seed's as they were.
+    let not_nullable: Vec<String> = match rng.chance(3) {
+        true => (fields.iter())
+            .filter(|(name, t)| name != "pad" && (t.partitionable() || matches!(t, Ty::Double)))
+            .filter(|_| rng.chance(2))
+            .map(|(name, _)| name.clone())
+            .collect(),
+        false => Vec::new(),
+    };
+    coverage.reach(match not_nullable.iter().any(|n| partition_by.contains(n)) {
+        true => "not nullable partition column",
+        false if not_nullable.is_empty() => "every column nullable",
+        false => "not nullable column",
+    });
+    for batch in writers.iter_mut().flatten() {
+        for (i, text) in batch.rows.iter().enumerate() {
+            let object: Map<String, Value> = serde_json::from_str(text).unwrap();
+            let refusing = not_nullable.iter().find_map(|name| match object.get(name) {
+                None | Some(Value::Null) => Some("row null in a not nullable column"),
+                Some(Value::String(s)) if s.is_empty() && partition_by.contains(name) => {
+                    Some("row empty in a not nullable partition column")
+                }
+                Some(_) => None,
+            });
+            if let Some(reach) = refusing {
+                coverage.reach(reach);
+                batch.refused.insert(i);
+                rows.remove(&object["id"].as_i64().unwrap());
+            }
+        }
+    }
     Case {
         fields,
         partition_by,
@@ -492,7 +547,9 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
         checkpoint_interval,
         identity,
         in_commit_timestamps,
+        not_nullable,
         evolve_schema,
+        maintain_table,
         writers,
         rows,
     }
@@ -546,8 +603,15 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
                 "no identity column",
                 "in-commit timestamps",
                 "no in-commit timestamps",
+                "every column nullable",
+                "not nullable column",
+                "not nullable partition column",
+                "row null in a not nullable column",
+                "row empty in a not nullable partition column",
                 "evolve schema on",
                 "evolve schema off",
+                "table maintenance on",
+                "table maintenance off",
                 "writers 1",
                 "writers 2",
                 "then Nothing",
@@ -642,6 +706,7 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
             // Opened first with auto-create off, which the missing table refuses.
             auto_create: false,
             evolve_schema: case.evolve_schema,
+            maintain_table: case.maintain_table,
         },
     };
     let mut secrets = HeldSecrets::default();
@@ -677,7 +742,7 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
         )
         .expect("built")
     };
-    let writers: Vec<Vec<(u64, Vec<OwnedRecord>, Then)>> = (case.writers.iter())
+    let writers: Vec<Vec<Sent>> = (case.writers.iter())
         .map(|batches| {
             (batches.iter())
                 .map(|b| {
@@ -697,12 +762,17 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
                             ..OwnedRecord::default()
                         })
                         .collect();
-                    (b.id, rows, b.then)
+                    Sent {
+                        id: b.id,
+                        rows,
+                        then: b.then,
+                        refused: b.refused.clone(),
+                    }
                 })
                 .collect()
         })
         .collect();
-    let rows = &writers[0][0].1;
+    let rows = &writers[0][0].rows;
     uncreated.prepare(rows).expect("prepared");
     let refused = uncreated.send(0, rows).expect("answered");
     assert!(
@@ -717,18 +787,25 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
         d
     };
     // Setting the interval needs the table: the first writer makes it, and finds the change on its first commit.
-    // An identity column and in-commit timestamps are there before any writer opens the table, as they are for a
-    // table another engine made. Otherwise the writers race to make it.
-    let before = case.identity.is_some() || case.in_commit_timestamps;
+    // An identity column, in-commit timestamps and columns not nullable are there before any writer opens the table,
+    // as they are for a table another engine made. Otherwise the writers race to make it.
+    let before = case.identity.is_some() || case.in_commit_timestamps || !case.not_nullable.is_empty();
     let mut first = match (before, case.checkpoint_interval) {
         (true, interval) => {
             drop(made());
-            amend(s3, &root, interval, case.identity, case.in_commit_timestamps);
+            amend(
+                s3,
+                &root,
+                interval,
+                case.identity,
+                case.in_commit_timestamps,
+                &case.not_nullable,
+            );
             None
         }
         (false, Some(interval)) => {
             let d = made();
-            amend(s3, &root, Some(interval), None, false);
+            amend(s3, &root, Some(interval), None, false, &[]);
             Some(d)
         }
         (false, None) => None,
@@ -748,8 +825,16 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
 }
 
 /// Sets the table's `delta.checkpointInterval` in commit 1, adds the identity column `seq` of `identity`'s start and
-/// step, and enables in-commit timestamps where `timestamps` says, as another writer would.
-fn amend(s3: &str, root: &str, interval: Option<u32>, identity: Option<(i64, i64)>, timestamps: bool) {
+/// step, enables in-commit timestamps where `timestamps` says, and makes the columns `not_nullable` not nullable, as
+/// another writer would.
+fn amend(
+    s3: &str,
+    root: &str,
+    interval: Option<u32>,
+    identity: Option<(i64, i64)>,
+    timestamps: bool,
+    not_nullable: &[String],
+) {
     let created = commit(s3, root, 0).expect("commit 0");
     let mut metadata = created
         .iter()
@@ -768,17 +853,21 @@ fn amend(s3: &str, root: &str, interval: Option<u32>, identity: Option<(i64, i64
         metadata["configuration"]["delta.enableInCommitTimestamps"] = json!("true");
         features.push("inCommitTimestamp");
     }
+    let mut schema: Value = serde_json::from_str(metadata["schemaString"].as_str().unwrap()).unwrap();
+    let fields = schema["fields"].as_array_mut().unwrap();
+    for field in fields
+        .iter_mut()
+        .filter(|f| not_nullable.iter().any(|n| f["name"] == n.as_str()))
+    {
+        field["nullable"] = json!(false);
+    }
     if let Some((start, step)) = identity {
-        let mut schema: Value = serde_json::from_str(metadata["schemaString"].as_str().unwrap()).unwrap();
-        schema["fields"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"name": "seq", "type": "long", "nullable": false,
+        fields.push(json!({"name": "seq", "type": "long", "nullable": false,
             "metadata": {"delta.identity.start": start, "delta.identity.step": step,
                          "delta.identity.allowExplicitInsert": false}}));
-        metadata["schemaString"] = json!(schema.to_string());
         features.push("identityColumns");
     }
+    metadata["schemaString"] = json!(schema.to_string());
     if !features.is_empty() {
         actions.push(json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 7, "writerFeatures": features}}));
     }
@@ -794,7 +883,7 @@ fn amend(s3: &str, root: &str, interval: Option<u32>, identity: Option<(i64, i64
 const REACH_DESTINATION: Duration = Duration::from_secs(120);
 
 /// Hands `batches` to `d` as egress would, and waits until every one has landed.
-fn drive(d: &mut dyn Destination, batches: Vec<(u64, Vec<OwnedRecord>, Then)>, interval: Duration) {
+fn drive(d: &mut dyn Destination, batches: Vec<Sent>, interval: Duration) {
     let mut waiting = HashSet::new();
     let take = |d: &mut dyn Destination, waiting: &mut HashSet<u64>| {
         for c in d.poll_completions().expect("landed") {
@@ -802,10 +891,17 @@ fn drive(d: &mut dyn Destination, batches: Vec<(u64, Vec<OwnedRecord>, Then)>, i
             assert!(waiting.remove(&c.batch), "batch {} completed unasked", c.batch);
         }
     };
-    for (batch, rows, then) in batches {
+    for Sent {
+        id: batch,
+        rows,
+        then,
+        refused: expected,
+    } in batches
+    {
         d.prepare(&rows).expect("opened");
         let refused = d.send(batch, &rows).expect("delivered");
-        assert!(refused.is_empty(), "{refused:?}");
+        let docs: BTreeSet<usize> = refused.iter().map(|r| r.doc).collect();
+        assert_eq!(docs, expected, "batch {batch}'s refused rows: {refused:?}");
         waiting.insert(batch);
         match then {
             Then::Nothing => {}

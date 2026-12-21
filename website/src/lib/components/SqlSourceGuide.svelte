@@ -47,16 +47,16 @@
   } = $props();
 
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'fields-it-gives', title: 'Fields it gives' },
-    { id: 'modes', title: 'How it finds new rows' },
-    { id: 'types', title: 'Column types' },
-    { id: 'start-and-stop', title: 'Where it starts' },
-    { id: 'how-it-works', title: 'How it works' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'before-you-start', title: 'Prepare database access' },
+    { id: 'modes', title: 'Choose a polling mode' },
+    { id: 'example', title: 'Configure the query' },
+    { id: 'verify', title: 'Verify delivery' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-gives', title: 'Source fields' },
+    { id: 'types', title: 'Column types' },
+    { id: 'start-and-stop', title: 'Choose the starting row' },
+    { id: 'how-it-works', title: 'Polling and checkpoints' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -65,43 +65,20 @@
 <GuideLayout {title} {description} {sections}>
   {@render lede()}
 
-  <h2 id="example">Example</h2>
-  {@render exampleNote()}
-  <pre><code>{@html highlight(json(example))}</code></pre>
-  {@render screenshot?.()}
-
-  <h2 id="before-you-start">Before you start</h2>
+  <h2 id="before-you-start">Prepare database access</h2>
   {@render beforeYouStart()}
 
-  <h2 id="settings">Settings</h2>
+  <h2 id="modes">Choose a polling mode</h2>
   <p>
-    The add source dialog asks for the connection first, then the query. Its
-    <strong>Run</strong> button runs the query on a worker of the group and shows the rows it read,
-    so you choose the mode and the fields from the real result. The source also takes the settings
-    <a href="/docs/sources#settings">every source</a> takes.
-  </p>
-  <KindSettings group={SOURCES} {type} />
-
-  <h2 id="fields-it-gives">Fields it gives</h2>
-  <p>
-    Each record is one row. It holds a field for each entry of <code>fields</code>, read from the
-    result column of the same name and held as the type the entry declares. A column no entry names
-    is not read.
-  </p>
-  <FieldsTable names={kind(SOURCES, type).fields ?? []} />
-
-  <h2 id="modes">How it finds new rows</h2>
-  <p>
-    <code>mode</code> says which rows a poll sends. The form lists the modes cheapest first, and
-    suggests one from the result of <strong>Run</strong>.
+    Choose <code>mode</code> based on how the table changes. The form suggests a mode after you run the
+    query and lists the least expensive options first.
   </p>
   <dl>
     <dt><strong>Incrementing</strong></dt>
     <dd>
-      Sends each row once. <code>position</code> names a field whose value only grows as rows are
-      added, such as an id or the time a row was inserted. Each poll reads the rows past the last
-      row sent, in the order of <code>position</code>. A row added later with a smaller value than
-      one already sent is never read.
+      Use this for append-only data. Set <code>position</code> to a field that increases as rows arrive,
+      such as a sequential ID. Smeltr reads rows in that order and resumes after the last value it sent.
+      A late row with a smaller value will be skipped.
     </dd>
     <dt><strong>Updated at</strong></dt>
     <dd>
@@ -121,17 +98,20 @@
       a whole, such as current settings.
     </dd>
   </dl>
+  <h3>Prevent skipped rows</h3>
   <p>
-    In <code>position</code>, the fields after the first tell apart rows that share a value in it,
-    such as an id after a time. When many rows share one time, add such a field. Without one, a poll
-    that fills <code>batch</code> leaves its last rows sharing one value to the next poll, which
-    reads up to twice <code>batch</code>. Past that, the rest of the rows sharing the value are
-    skipped, and the worker log says so.
+    If several rows can share a timestamp, add a unique ID as the next field in <code>position</code
+    >. This lets Smeltr resume within a group of rows that share a timestamp.
   </p>
   <p>
-    A position that starts with a datetime reads only rows at least <code>settleSecs</code> behind
-    the database's clock. A transaction that commits after a later one is then still read, as long
-    as it commits within <code>settleSecs</code>. Rows arrive that much later.
+    Without a tie-breaker, Smeltr defers rows tied at the end of a full batch and reads up to twice <code
+      >batch</code
+    > on the next poll. If more rows share that value, Smeltr skips the excess and logs a warning.
+  </p>
+  <p>
+    For a datetime position, <code>settleSecs</code> delays reads relative to the database clock. Allow
+    enough time for transactions to finish out of order. Increasing the delay also increases the time
+    before rows reach the destination.
   </p>
   <p>
     <code>:last.&lt;field&gt;</code> in the query is the value that field held in the last row sent,
@@ -140,60 +120,17 @@
     >, not <code>&gt;</code>), because rows sharing it may not all have been sent.
   </p>
 
-  <h2 id="types">Column types</h2>
-  {@render types()}
+  <h2 id="example">Configure the query</h2>
+  <p>
+    In <a href="/docs/sources#create">Build → Routes</a>, choose <strong>+ Add source</strong> and
+    select {name}. Enter the connection details and query. Choose <strong>Run</strong> to inspect the
+    result before you select a polling mode.
+  </p>
+  {@render exampleNote()}
+  <pre><code>{@html highlight(json(example))}</code></pre>
+  {@render screenshot?.()}
 
-  <h2 id="start-and-stop">Where it starts</h2>
-  <p>
-    A source in Incrementing or Updated at with no progress begins where <code>start</code> says:
-  </p>
-  <ul>
-    <li>
-      <code>now</code>, the default: at the largest position the query returns on its first poll. It
-      sends the rows that hold that value, then the rows added after them.
-    </li>
-    <li><code>beginning</code>: every row the query returns.</li>
-    <li><code>from</code>: the rows whose position is at or past <code>startFrom</code>.</li>
-  </ul>
-  <p>
-    Comparing sends every row on its first poll. After that, the leader keeps how far every
-    destination has taken, and a restarted worker, or another worker that takes the source over,
-    resumes there. It may send a row twice and never skips one. Changing the connection's host, port
-    or database, the query, the mode, or the fields of <code>position</code> or <code>key</code>
-    starts the source afresh from <code>start</code>. The other settings keep its progress. The
-    source keeps reading until you remove it.
-  </p>
-
-  <h2 id="how-it-works">How it works</h2>
-  <p>
-    One worker of the group holds the source. Each poll runs your query inside a statement of
-    Smeltr's own, which adds the position test, the order and the batch limit. After the example's
-    first row, each of its polls runs:
-  </p>
-  <pre><code>{statement}</code></pre>
-  <p>
-    The form shows the exact statement for your settings under <strong
-      >what smeltr runs instead</strong
-    >. The query is one <code>SELECT</code> or <code>WITH</code>, with no <code>ORDER BY</code>,
-    <code>LIMIT</code> or placeholders of its own. The source runs the statement in a read-only
-    transaction, with the session's time zone set to UTC, and reads a time without a zone as UTC.
-    The settle test compares with <code>{clock}</code>, the database's own clock.
-  </p>
-  <p>
-    A poll that fills <code>batch</code> reads the next at once. Otherwise the next poll starts
-    <code>pollIntervalSecs</code> after this one. When <strong>Run</strong> checks a poll's plan and
-    finds that each poll would read a whole table of more than about 100,000 rows, the form warns.
-    Index the first field of <code>position</code>, or filter inside the query with
-    <code>:last.&lt;field&gt;</code>.
-  </p>
-  <p>
-    A poll's result may hold up to 256 MiB. The source has the database stop a statement after 290
-    seconds, or sooner if the database's own limit is shorter, and drops a connection that has not
-    answered in 300. After a failure, the source asks again after one second, then waits twice as
-    long each time, up to five minutes. It opens a new connection after one breaks.
-  </p>
-
-  <h2 id="verify">Verify</h2>
+  <h2 id="verify">Verify delivery</h2>
   <ol>
     <li>
       In the form, choose <strong>Run</strong>. It shows the first rows the query returns, the
@@ -249,6 +186,76 @@
       <a href="#types">Column types</a>.
     </dd>
   </dl>
+
+  <h2 id="settings">Settings</h2>
+  <p>
+    The add source dialog asks for the connection first, then the query. Its
+    <strong>Run</strong> button runs the query on a worker of the group and shows the rows it read,
+    so you choose the mode and the fields from the real result. The source also takes the settings
+    <a href="/docs/sources#settings">common to all sources</a>.
+  </p>
+  <KindSettings group={SOURCES} {type} />
+
+  <h2 id="fields-it-gives">Source fields</h2>
+  <p>
+    Each record is one row. It holds a field for each entry of <code>fields</code>, read from the
+    result column of the same name and held as the type the entry declares. A column no entry names
+    is not read.
+  </p>
+  <FieldsTable names={kind(SOURCES, type).fields ?? []} />
+
+  <h2 id="types">Column types</h2>
+  {@render types()}
+
+  <h2 id="start-and-stop">Choose the starting row</h2>
+  <p>
+    A source in Incrementing or Updated at with no progress begins where <code>start</code> says:
+  </p>
+  <ul>
+    <li>
+      <code>now</code>, the default: at the largest position the query returns on its first poll. It
+      sends the rows that hold that value, then the rows added after them.
+    </li>
+    <li><code>beginning</code>: every row the query returns.</li>
+    <li><code>from</code>: the rows whose position is at or past <code>startFrom</code>.</li>
+  </ul>
+  <p>
+    Comparing sends every row on its first poll. After that, the leader keeps how far every
+    destination has taken, and a restarted worker, or another worker that takes the source over,
+    resumes there. It may send a row twice and never skips one. Changing the connection's host, port
+    or database, the query, the mode, or the fields of <code>position</code> or <code>key</code>
+    starts the source afresh from <code>start</code>. The other settings keep its progress. The
+    source keeps reading until you remove it.
+  </p>
+
+  <h2 id="how-it-works">Polling and checkpoints</h2>
+  <p>
+    One worker of the group holds the source. Each poll runs your query inside a statement of
+    Smeltr's own, which adds the position test, the order and the batch limit. After the example's
+    first row, each of its polls runs:
+  </p>
+  <pre><code>{statement}</code></pre>
+  <p>
+    The form shows the exact statement for your settings under <strong
+      >what smeltr runs instead</strong
+    >. The query is one <code>SELECT</code> or <code>WITH</code>, with no <code>ORDER BY</code>,
+    <code>LIMIT</code> or placeholders of its own. The source runs the statement in a read-only
+    transaction, with the session's time zone set to UTC, and reads a time without a zone as UTC.
+    The settle test compares with <code>{clock}</code>, the database's own clock.
+  </p>
+  <p>
+    A poll that fills <code>batch</code> reads the next at once. Otherwise the next poll starts
+    <code>pollIntervalSecs</code> after this one. When <strong>Run</strong> checks a poll's plan and
+    finds that each poll would read a whole table of more than about 100,000 rows, the form warns.
+    Index the first field of <code>position</code>, or filter inside the query with
+    <code>:last.&lt;field&gt;</code>.
+  </p>
+  <p>
+    A poll's result may hold up to 256 MiB. The source has the database stop a statement after 290
+    seconds, or sooner if the database's own limit is shorter, and drops a connection that has not
+    answered in 300. After a failure, the source asks again after one second, then waits twice as
+    long each time, up to five minutes. It opens a new connection after one breaks.
+  </p>
 
   <h2 id="see-also">See also</h2>
   <ul>

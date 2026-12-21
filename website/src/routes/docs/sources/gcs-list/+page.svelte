@@ -7,13 +7,13 @@
   import { SOURCES, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'fields-it-gives', title: 'Fields it gives' },
-    { id: 'how-it-works', title: 'How it works' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'before-you-start', title: 'Choose bucket permissions' },
+    { id: 'example', title: 'Configure the source' },
+    { id: 'verify', title: 'Verify delivery' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-gives', title: 'Source fields' },
+    { id: 'how-it-works', title: 'Listing and delivery' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -21,26 +21,61 @@
 
 <GuideLayout
   title="Google Cloud Storage source"
-  description="Read the objects under a prefix of a Cloud Storage bucket by listing it: an example, every setting, the fields it gives, and what to have ready."
+  description="Smeltr polls a Google Cloud Storage prefix for new or changed objects. Configure the source and verify delivery."
   {sections}
 >
   <h1>Google Cloud Storage</h1>
   <p class="lede">
-    Lists a prefix of one Cloud Storage bucket every poll interval, reads each new or changed object
-    it finds, and splits it into records. Only one worker of each group reads this source at a time.
+    Smeltr polls a Google Cloud Storage prefix for new or changed objects. One worker per group
+    reads the objects and splits them into records.
   </p>
   <p>
-    Use it for a bucket that cannot send Pub/Sub notifications, or one you may not configure. When
-    the bucket can notify, use <a href="/docs/sources/gcs-pubsub"
+    If you can enable bucket notifications, <a href="/docs/sources/gcs-pubsub"
       >Google Cloud Storage via Pub/Sub</a
-    >: every worker of the group reads, and nothing lists the bucket.
+    > lets workers share the load without listing the bucket.
   </p>
 
-  <h2 id="example">Example</h2>
+  <h2 id="before-you-start">Choose bucket permissions</h2>
   <p>
-    Reads each object under <code>app/</code> one line per record, signed in with the worker host's
-    Application Default Credentials, and moves each object under <code>done/</code> once Smeltr delivers
-    every record.
+    <strong>The example moves objects after delivery.</strong> To leave the originals in place, set
+    <code>afterCommit</code>
+    to <code>keep</code>. If you use <code>move</code>, choose a <code>movePrefix</code> outside the input
+    prefix.
+  </p>
+  <ul>
+    <li>
+      For <code>keep</code>, grant Storage Object Viewer so the service account can list and read
+      objects.
+    </li>
+    <li>
+      For <code>delete</code> or <code>move</code>, grant Storage Object User. Both actions require
+      delete permission. A move also requires create permission because Smeltr copies each object
+      before deleting the original. See
+      <a href="https://cloud.google.com/storage/docs/access-control/iam-roles"
+        >Cloud Storage IAM roles</a
+      >.
+    </li>
+    <li>
+      If you omit the key, Smeltr uses the worker’s
+      <a href="https://cloud.google.com/docs/authentication/application-default-credentials"
+        >Application Default Credentials</a
+      >. To use a
+      <a href="https://cloud.google.com/iam/docs/keys-create-delete">service account key</a>, store
+      the entire JSON file in a <a href="/docs/secrets">credential</a>.
+    </li>
+  </ul>
+
+  <h2 id="example">Configure the source</h2>
+  <p>
+    In <a href="/docs/sources#create">Build → Routes</a>, choose <strong>+ Add source</strong>.
+    Enter the bucket and input prefix. Choose the record framing and grant the service account the
+    permissions required by your cleanup policy.
+  </p>
+  <p>
+    This example uses Application Default Credentials. Smeltr reads one record per line under <code
+      >app/</code
+    >
+    and moves each object to <code>done/</code> after delivery.
   </p>
   <pre><code>{@html highlight(json(examples.gcsListSource))}</code></pre>
   <ProductScreenshot
@@ -51,40 +86,55 @@
     caption="The same source in the add source dialog, as it is added."
   />
 
-  <h2 id="before-you-start">Before you start</h2>
-  <ul>
+  <h2 id="verify">Verify delivery</h2>
+  <ol>
     <li>
-      Choose what happens to an object once Smeltr delivers it, <code>afterCommit</code>.
-      <code>keep</code> leaves the bucket as it is. <code>delete</code> and <code>move</code> drain it,
-      so each listing finds only what is still to read.
+      Upload a test object containing a unique line under the input prefix. Allow one poll interval
+      for discovery.
     </li>
     <li>
-      Give the service account it reads as a role on the bucket. <code>keep</code> needs to list and
-      read objects: Storage Object Viewer. <code>delete</code> also needs to delete them, and
-      <code>move</code> to create them as well, since a move copies the object and then deletes it:
-      Storage Object User covers both. See
-      <a href="https://cloud.google.com/storage/docs/access-control/iam-roles"
-        >Cloud Storage IAM roles</a
-      >.
+      Find the line at the destination. Check the worker column on Routes for the assigned worker.
     </li>
     <li>
-      Choose how it signs in. With no key, it uses the worker host's
-      <a href="https://cloud.google.com/docs/authentication/application-default-credentials"
-        >Application Default Credentials</a
-      >. Otherwise put a
-      <a href="https://cloud.google.com/iam/docs/keys-create-delete">service account key</a>, the
-      whole JSON file, in a <a href="/docs/secrets">credential</a>.
+      Check the object after delivery. With <code>keep</code>, it stays in place and the worker
+      column shows the ledger count. With <code>move</code>, look under <code>movePrefix</code>.
+      With <code>delete</code>, confirm the original is gone.
     </li>
-  </ul>
+  </ol>
+
+  <h2 id="troubleshooting">Troubleshooting</h2>
+  <dl>
+    <dt><strong>Nothing arrives</strong></dt>
+    <dd>
+      Check that the object's name starts with <code>prefix</code>, and that the poll interval has
+      passed. With <code>start</code> <code>new</code>, the source does not read what was there when
+      it first started until it changes. The worker log of the holder says why a listing failed,
+      such as a missing role.
+    </dd>
+    <dt><strong>The worker column is empty</strong></dt>
+    <dd>
+      No worker holds the source: check that a worker of its group runs the deployment that has it.
+    </dd>
+    <dt><strong>The holder was last heard some time ago</strong></dt>
+    <dd>
+      The leader has not heard from that worker. It gives the hold to another worker after three
+      heartbeat intervals without hearing from the holder.
+    </dd>
+    <dt><strong>An object stays under the prefix</strong></dt>
+    <dd>
+      The source could not read it or could not delete it: check the role on the bucket and the
+      worker log for the reason.
+    </dd>
+  </dl>
 
   <h2 id="settings">Settings</h2>
-  <p>It also takes the settings <a href="/docs/sources#settings">every source</a> takes.</p>
+  <p>See also the settings <a href="/docs/sources#settings">common to all sources</a>.</p>
   <KindSettings group={SOURCES} type="gcsList" />
 
-  <h2 id="fields-it-gives">Fields it gives</h2>
+  <h2 id="fields-it-gives">Source fields</h2>
   <FieldsTable names={kind(SOURCES, 'gcsList').fields ?? []} />
 
-  <h2 id="how-it-works">How it works</h2>
+  <h2 id="how-it-works">Listing and delivery</h2>
   <p>
     Every <code>pollIntervalSecs</code>, counted from the start of the last listing, the source
     lists the objects whose names start with <code>prefix</code>. It reads each object the listing
@@ -137,40 +187,6 @@
     <code>move</code> it stays in the bucket. The worker log names it. With <code>delete</code> or
     <code>move</code> only the holder remembers it, so a restart or a new holder hands it out again.
   </p>
-
-  <h2 id="verify">Verify</h2>
-  <p>
-    Upload an object with a line you can recognize under the prefix, then find that line at the
-    destination after the next listing. On the Routes page, the source's
-    <strong>worker</strong> column names the worker holding it, and with <code>keep</code> how many
-    objects its ledger holds. With <code>delete</code> or <code>move</code>, the object leaves the
-    prefix once it is delivered.
-  </p>
-
-  <h2 id="troubleshooting">Troubleshooting</h2>
-  <dl>
-    <dt><strong>Nothing arrives</strong></dt>
-    <dd>
-      Check that the object's name starts with <code>prefix</code>, and that the poll interval has
-      passed. With <code>start</code> <code>new</code>, the source does not read what was there when
-      it first started until it changes. The worker log of the holder says why a listing failed,
-      such as a missing role.
-    </dd>
-    <dt><strong>The worker column is empty</strong></dt>
-    <dd>
-      No worker holds the source: check that a worker of its group runs the deployment that has it.
-    </dd>
-    <dt><strong>The holder was last heard some time ago</strong></dt>
-    <dd>
-      The leader has not heard from that worker. It gives the hold to another worker after three
-      heartbeat intervals without hearing from the holder.
-    </dd>
-    <dt><strong>An object stays under the prefix</strong></dt>
-    <dd>
-      The source could not read it or could not delete it: check the role on the bucket and the
-      worker log for the reason.
-    </dd>
-  </dl>
 
   <h2 id="see-also">See also</h2>
   <ul>

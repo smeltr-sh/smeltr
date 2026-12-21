@@ -188,8 +188,8 @@ pub(super) fn sql_database(sql: &SqlSourceDto) -> crate::io::settings::SqlDataba
     );
     let password = sql.password.as_ref().map(to_secret_ref);
     let encrypted = match sql.encrypted {
-        SqlTlsDto::Require => crate::io::sql_source::Encrypted::Require,
-        SqlTlsDto::Disable => crate::io::sql_source::Encrypted::Disable,
+        SqlTlsDto::Require => crate::io::sql_connection::Encrypted::Require,
+        SqlTlsDto::Disable => crate::io::sql_connection::Encrypted::Disable,
     };
     match kind {
         SqlKind::Postgres => crate::io::settings::SqlDatabase::Postgres(crate::io::postgres::PostgresConnection {

@@ -323,6 +323,10 @@ services:
   azurite:
     image: mcr.microsoft.com/azure-storage/azurite:3.35.0
     command: ["azurite", "--blobHost", "0.0.0.0", "--queueHost", "0.0.0.0", "--tableHost", "0.0.0.0", "--skipApiVersionCheck"]
+    # An azurite that answers nothing can still say what it is doing: `docker compose kill -s SIGUSR2 azurite` has it
+    # write its stack to /tmp/report.*.json in its container, and keep running.
+    environment:
+      NODE_OPTIONS: "--report-on-signal --report-signal=SIGUSR2 --report-directory=/tmp"
     ports:
       - "10000:10000"
       - "10001:10001"

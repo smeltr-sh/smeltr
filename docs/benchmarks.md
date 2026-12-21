@@ -69,13 +69,18 @@ end that takes whatever the worker gives it.
   for each vCPU): one transform thread for each hardware thread it is given (`SMELTR_WORKER_THREAD_LIMIT`), and 2 GiB of
   memory for each (`SMELTR_WORKER_MEMORY`).
 - **A source row** seeds its service before the worker starts, then reads it into a sink on this host. Object sources
-  read files of 5,000 lines. The Kafka source reads the end of one topic that all its rows share; the topic grows to the
-  largest input any row reads.
+  read files of 5,000 lines, compressed with zstd at level 3. Uncompressed, a row's files at 2 threads came to 22 GB,
+  which Azurite served from disk, so the row timed the disk: its disk reads tracked its slices. Compressed, they fit in
+  the memory of a host with 15 GB. Not measured at more threads. The Kafka source reads the end of one topic that all
+  its rows share; the topic grows to the largest input any row reads.
 - **A receiver row** sends from the harness's host through a relay container to the worker, which delivers to a sink on
   that host. On the shaped link the relay's link is shaped, so each request and its answer cross the link once.
 - **A destination row** sends to an HTTP receiver on this host, which answers each request once the destination has its
   records, and writes to the destination's service. The Prometheus receiver gives the remote write destination its
-  metric records. Destinations that write files close one every 5 seconds, the least they allow.
+  metric records. Destinations that write files close one every 5 seconds, the least they allow. The GCS destination
+  row finishes each file at 4 MiB, under the 8 MiB at which an upload becomes multipart, because its emulator refuses
+  multipart uploads ([fake-gcs-server#852](https://github.com/fsouza/fake-gcs-server/issues/852)). Its row times no
+  multipart upload, so its rate is not like for like with the S3 and Azure Blob rows, whose files go up to 512 MiB.
 - **Cleanup.** When a row ends, whether it succeeds or fails, the harness deletes the topic, bucket, container, queue,
   directory, table or index that the row made. The Kafka source's shared topic is kept on purpose, so later runs do not
   seed it again.

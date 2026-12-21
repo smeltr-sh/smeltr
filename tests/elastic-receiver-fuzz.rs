@@ -1113,6 +1113,9 @@ fn every_setting_answers_random_bulk_requests_as_elasticsearch_does() {
                     answer.status
                 ));
             }
+            if receiver::refused_at_cap(&limits, i, answer) {
+                continue;
+            }
             check_answer(sent, answer, &mut made).map_err(|why| format!("{what}: {why}"))?;
             cov.reach(format!("answered {}", answer.status));
             for (stage, label) in &sent.labels.0 {

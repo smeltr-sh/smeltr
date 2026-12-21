@@ -7,14 +7,18 @@ use arrow_array::types::{
 };
 use arrow_array::{Array, ArrayRef};
 use arrow_schema::{DataType as Arrow, TimeUnit};
+use object_store::path::Path;
 use parquet::basic::{LogicalType, TimeUnit as ParquetTimeUnit};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::statistics::Statistics;
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::core::column::DataType;
 use crate::format::bytes_text::BytesForm;
+use crate::io::objects::Objects;
 use crate::io::parquet::OTHER_KEYS;
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, valid_date_days};
 use crate::plan::config::OtherKeys;
@@ -101,6 +105,52 @@ pub enum Literal {
     Binary(Vec<u8>),
 }
 
+/// How often a worker removes a table's orphan files, after a commit.
+const SWEEP_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// When this process last removed each table's orphan files, keyed by the table's location. It outlives a committer,
+/// which closes when its table goes idle. If a thread panics holding the lock, the times it holds are still used.
+static SWEPT: crate::sync::Mutex<BTreeMap<String, Instant>> = crate::sync::Mutex::new(BTreeMap::new());
+
+/// Returns whether orphan-file removal is due for the table at `location`, at most once each [`SWEEP_EVERY`]. A `true`
+/// answer counts the removal as done now.
+pub(crate) fn sweep_due(location: &str) -> bool {
+    let mut swept = SWEPT.lock();
+    let due = swept.get(location).is_none_or(|at| at.elapsed() >= SWEEP_EVERY);
+    if due {
+        swept.insert(location.to_string(), Instant::now());
+    }
+    due
+}
+
+/// Deletes every object under `places` for which `keep` is false and that was last written before `before`, and
+/// returns how many it deleted. A newer file may belong to a commit still being made.
+pub(crate) fn sweep(
+    objects: &Objects,
+    places: &[Path],
+    keep: impl Fn(&Path) -> bool,
+    before: SystemTime,
+) -> Result<usize, String> {
+    let mut deleted = 0;
+    let mut failed = None;
+    for place in places {
+        objects.list(place, None, |meta| {
+            if SystemTime::from(meta.last_modified) >= before || keep(&meta.location) {
+                return true;
+            }
+            match objects.delete(&meta.location) {
+                Ok(()) => deleted += 1,
+                Err(why) => failed = Some(why),
+            }
+            failed.is_none()
+        })?;
+        if let Some(why) = failed {
+            return Err(why);
+        }
+    }
+    Ok(deleted)
+}
+
 /// Why a missing table is not written: its destination may not create it (`TableChanges::auto_create`).
 pub(crate) const NOT_CREATED: &str =
     "the table does not exist, and `auto-create` is off. Create the table, or turn on `auto-create`";
@@ -113,6 +163,29 @@ pub(crate) fn not_evolved(columns: &[String]) -> String {
          the pipeline, add the columns to the table, or turn on `evolve schema`",
         columns.join(", ")
     )
+}
+
+/// Returns why a table's column at `path`, of type `table`, does not take the record's field of type `record`, which a
+/// file writes as `written`.
+pub(crate) fn mismatch(path: &str, table: impl fmt::Display, record: &DataType, written: &str) -> String {
+    format!(
+        "{path} is {table} in the table, and the record writes {} there as {written}; rename the field in the \
+         pipeline or the column in the table",
+        record.spell()
+    )
+}
+
+/// Returns why a table's column at `path`, which `term` says holds no null, does not take a field the record may leave
+/// null.
+pub(crate) fn left_null(path: &str, term: &str) -> String {
+    format!("the table's column {path} is {term}, and the record may leave it null")
+}
+
+/// Returns whether a table's column takes the record's leaf `t`: `own` says whether the column's own type is `t`'s
+/// type, and `narrow` is the narrower type the column is written as, or `None` (`parquet::narrows`).
+pub(crate) fn takes_leaf(t: &DataType, own: impl FnOnce(&DataType) -> bool, narrow: Option<Arrow>) -> bool {
+    !matches!(t, DataType::Array(_) | DataType::Struct(..))
+        && (own(t) || narrow.is_some_and(|to| crate::io::parquet::narrows(t, &to)))
 }
 
 /// Why compile refuses a table destination whose routes writing its default table write different records.
@@ -492,10 +565,86 @@ mod tests {
         BinaryArray, FixedSizeBinaryArray, Float64Array, Int64Array, RecordBatch, StringArray,
         TimestampMicrosecondArray,
     };
+    use object_store::ObjectStoreExt;
     use parquet::arrow::ArrowWriter;
     use parquet::file::properties::WriterProperties;
 
     use super::*;
+
+    #[test]
+    fn a_column_takes_its_own_type_or_one_it_holds_narrower_and_never_a_nested_type() {
+        let own = |_: &DataType| true;
+        let other = |_: &DataType| false;
+        assert!(takes_leaf(&DataType::I64, own, None));
+        assert!(
+            takes_leaf(&DataType::I64, other, Some(Arrow::Int32)),
+            "an int column takes a long narrower"
+        );
+        assert!(!takes_leaf(&DataType::Str, other, Some(Arrow::Int32)));
+        assert!(!takes_leaf(&DataType::I64, other, None));
+        let array = DataType::Array(Box::new(DataType::I64));
+        assert!(!takes_leaf(&array, own, None), "a nested type is no leaf");
+    }
+
+    #[test]
+    fn a_sweep_deletes_old_unreachable_objects_and_keeps_the_rest() {
+        let objects = Objects {
+            store: Arc::new(object_store::memory::InMemory::new()),
+            runtime: crate::io::objects::runtime().unwrap(),
+            stall_after: Duration::from_secs(10),
+            memory: crate::memory_bank::ample(),
+        };
+        let keys = [
+            "t/data/kept",
+            "t/data/lost",
+            "t/metadata/lost",
+            "t/database/lost",
+            "u/lost",
+        ]
+        .map(Path::from);
+        let runtime = objects.runtime.clone();
+        for key in &keys {
+            runtime.block_on(objects.store.put(key, vec![0].into())).unwrap();
+        }
+        let reachable = std::collections::HashSet::from([keys[0].clone()]);
+        // `t/database` is under `t`, not `t/data`, and a place under another is listed again harmlessly.
+        let places = ["t/data", "t"].map(Path::from);
+        assert_eq!(
+            sweep(
+                &objects,
+                &places,
+                |p| reachable.contains(p),
+                SystemTime::now() - Duration::from_secs(60)
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            sweep(
+                &objects,
+                &places,
+                |p| reachable.contains(p),
+                SystemTime::now() + Duration::from_secs(1)
+            ),
+            Ok(3)
+        );
+        let left: Vec<bool> = keys
+            .iter()
+            .map(|k| runtime.block_on(objects.store.head(k)).is_ok())
+            .collect();
+        assert_eq!(left, [true, false, false, false, true]);
+    }
+
+    #[test]
+    fn a_sweep_is_due_once_each_day_for_each_table() {
+        assert!(sweep_due("s3://b/due-once"));
+        assert!(!sweep_due("s3://b/due-once"));
+        assert!(sweep_due("s3://b/due-once-other"));
+        SWEPT.lock().insert(
+            "s3://b/due-once".into(),
+            Instant::now().checked_sub(SWEEP_EVERY).unwrap(),
+        );
+        assert!(sweep_due("s3://b/due-once"));
+    }
 
     /// A partition on the name of the other keys' column is read from the chunk's `OTHER_KEYS` at that open struct, and
     /// under `each` a partition on a key's name is read from that key in `OTHER_KEYS`; every other name is read as it

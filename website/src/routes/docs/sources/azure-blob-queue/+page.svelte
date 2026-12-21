@@ -7,13 +7,13 @@
   import { SOURCES, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'fields-it-gives', title: 'Fields it gives' },
-    { id: 'how-it-works', title: 'How it works' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'before-you-start', title: 'Connect Event Grid to a queue' },
+    { id: 'example', title: 'Configure the source' },
+    { id: 'verify', title: 'Verify delivery' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-gives', title: 'Source fields' },
+    { id: 'how-it-works', title: 'Queue processing and retries' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -21,31 +21,17 @@
 
 <GuideLayout
   title="Azure Blob via Storage queue source"
-  description="Read the blobs Event Grid announces on a Storage queue: an example, every setting, the fields it gives, and what to have ready."
+  description="Smeltr reads blobs when Azure Event Grid sends a notification to a Storage queue. Configure the source and verify delivery."
   {sections}
 >
   <h1>Azure Blob via Storage queue</h1>
   <p class="lede">
-    Reads each blob Event Grid announces on a Storage queue, splits it into records, and deletes the
-    message once Smeltr delivers every record.
+    Smeltr reads blobs when Azure Event Grid sends a notification to a Storage queue. After
+    delivering every record from a blob, Smeltr deletes the queue message.
   </p>
-  <p>
-    The source receives a storage account's Event Grid <code>BlobCreated</code> events from a Storage
-    queue and reads the blobs they name.
-  </p>
+  <p>Subscribe the queue to <code>BlobCreated</code> events for the blobs you want to collect.</p>
 
-  <h2 id="example">Example</h2>
-  <p>Reads each announced blob one line per record, as the worker host's managed identity.</p>
-  <pre><code>{@html highlight(json(examples.azureBlobQueueSource))}</code></pre>
-  <ProductScreenshot
-    source="azure-blob-queue-source-form"
-    height={2600}
-    crop={{ x: 608, y: 380, width: 1664, height: 1840 }}
-    alt="The Azure Blob via Storage queue form in the add source dialog: id blob-logs, its queue URL, account acmelogs, framing lines."
-    caption="The same source in the add source dialog."
-  />
-
-  <h2 id="before-you-start">Before you start</h2>
+  <h2 id="before-you-start">Connect Event Grid to a queue</h2>
   <ul>
     <li>
       <a href="https://learn.microsoft.com/azure/storage/queues/storage-quickstart-queues-portal"
@@ -62,8 +48,8 @@
       The Event Grid schema and CloudEvents 1.0 both work.
     </li>
     <li>
-      Choose how it signs in, and give that identity permission to read the blobs and to work the
-      queue. A key, signature or client secret goes in a <a href="/docs/secrets">credential</a>.
+      Grant the chosen identity access to read blobs and process queue messages. A key, signature or
+      client secret goes in a <a href="/docs/secrets">credential</a>.
       <ul>
         <li>
           the worker host's
@@ -97,17 +83,60 @@
     </li>
   </ul>
 
+  <h2 id="example">Configure the source</h2>
+  <p>
+    In <a href="/docs/sources#create">Build → Routes</a>, choose <strong>+ Add source</strong>. Set
+    <code>account</code>
+    to the blob storage account and <code>queueUrl</code> to the queue subscribed to Blob Created events.
+    Verify access to both services.
+  </p>
+  <p>This example uses the worker’s managed identity and reads one record per line.</p>
+  <pre><code>{@html highlight(json(examples.azureBlobQueueSource))}</code></pre>
+  <ProductScreenshot
+    source="azure-blob-queue-source-form"
+    height={2600}
+    crop={{ x: 608, y: 380, width: 1664, height: 1840 }}
+    alt="The Azure Blob via Storage queue form in the add source dialog: id blob-logs, its queue URL, account acmelogs, framing lines."
+    caption="The same source in the add source dialog."
+  />
+
+  <h2 id="verify">Verify delivery</h2>
+  <ol>
+    <li>
+      Upload a new blob with a unique line that matches the subscription filters. Check that Event
+      Grid sends a notification to the queue.
+    </li>
+    <li>
+      Find the line at the destination. On an otherwise idle queue, the message count should return
+      to zero after delivery.
+    </li>
+  </ol>
+
+  <h2 id="troubleshooting">Troubleshooting</h2>
+  <dl>
+    <dt><strong>Nothing arrives</strong></dt>
+    <dd>
+      Check that the event subscription filters for Blob Created, sends to this queue, shows
+      delivered events in its metrics, and has no subject filter that leaves out your blobs.
+    </dd>
+    <dt><strong>Messages pile up on the poison queue</strong></dt>
+    <dd>
+      The source cannot read their blobs: check the identity's role on the container, or that the
+      blob's account is the source's <code>account</code>, and the worker log for the reason.
+    </dd>
+  </dl>
+
   <h2 id="settings">Settings</h2>
-  <p>It also takes the settings <a href="/docs/sources#settings">every source</a> takes.</p>
+  <p>See also the settings <a href="/docs/sources#settings">common to all sources</a>.</p>
   <KindSettings group={SOURCES} type="azureBlobQueue" />
 
-  <h2 id="fields-it-gives">Fields it gives</h2>
+  <h2 id="fields-it-gives">Source fields</h2>
   <p>
     <code>__source.bucket</code> holds the blob's container, and <code>__source.key</code> its name.
   </p>
   <FieldsTable names={kind(SOURCES, 'azureBlobQueue').fields ?? []} />
 
-  <h2 id="how-it-works">How it works</h2>
+  <h2 id="how-it-works">Queue processing and retries</h2>
   <p>
     A message may hold one event or an array of them, as plain text or base64. The source reads the
     blob a <code>BlobCreated</code> event names, at its latest version. For a Data Lake file it
@@ -129,26 +158,6 @@
     times to the queue named after this one with <code>-poison</code> added, making that queue if it is
     not there. A message on the poison queue stays until someone deletes it.
   </p>
-
-  <h2 id="verify">Verify</h2>
-  <p>
-    Upload a blob with a line you can recognize to the account, then find that line at the
-    destination. The queue's message count returns to zero once Smeltr delivers it.
-  </p>
-
-  <h2 id="troubleshooting">Troubleshooting</h2>
-  <dl>
-    <dt><strong>Nothing arrives</strong></dt>
-    <dd>
-      Check that the event subscription filters for Blob Created, sends to this queue, shows
-      delivered events in its metrics, and has no subject filter that leaves out your blobs.
-    </dd>
-    <dt><strong>Messages pile up on the poison queue</strong></dt>
-    <dd>
-      The source cannot read their blobs: check the identity's role on the container, or that the
-      blob's account is the source's <code>account</code>, and the worker log for the reason.
-    </dd>
-  </dl>
 
   <h2 id="see-also">See also</h2>
   <ul>

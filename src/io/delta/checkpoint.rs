@@ -14,12 +14,16 @@
 //! A checkpoint reads and writes every file action of the table, as every Delta writer's does, and holds a row group
 //! of them at a time. The last checkpoint may be any a reader takes: classic, in parts, or V2 with sidecars.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use crate::core::time::now_millis;
 use crate::io::files::Upload;
+use crate::io::objects::Location;
+use crate::io::table;
 use crate::memory_bank::MemoryGrant;
+use crate::ops::webops::percent_decode;
 use arrow_array::builder::BooleanBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type};
@@ -29,6 +33,7 @@ use arrow_array::{
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema};
+use object_store::path::Path;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
@@ -75,9 +80,9 @@ pub(crate) fn due(snapshot: &Snapshot) -> bool {
     snapshot.version / interval > since / interval
 }
 
-/// Writes the checkpoint of `snapshot`'s version, then deletes what the table's log retention lets go. Gives the
-/// checkpoint. A failed cleanup is logged: the checkpoint stands without it.
-pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String> {
+/// Writes the checkpoint of `snapshot`'s version, then, when `clean_log`, deletes what the table's log retention lets
+/// go. Returns the checkpoint. A failed cleanup is logged: the checkpoint stands without it.
+pub(crate) fn write(log: &Log, snapshot: &Snapshot, clean_log: bool) -> Result<Checkpoint, String> {
     let now = now_millis();
     let metadata = &snapshot.metadata;
     // A retention not read keeps every remove.
@@ -163,10 +168,103 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String
         }],
         sidecars: Vec::new(),
     };
-    if let Err(why) = clean(log, metadata, &checkpoint, now) {
+    if clean_log && let Err(why) = clean(log, metadata, &checkpoint, now) {
         tracing::warn!(name: "log_not_cleaned", target: "destinations", destination = log.subject(), error = %why, "a Delta table's expired log entries could not be deleted, so the log keeps them until a cleanup lands");
     }
     Ok(checkpoint)
+}
+
+/// Deletes the files under the table at `root` that no add or remove in `checkpoint` names, and that were last written
+/// longer ago than the table's `delta.deletedFileRetentionDuration`, 7 days when it sets none, as Delta's default is
+/// (https://docs.databricks.com/aws/en/sql/language-manual/delta-vacuum). Returns how many it deleted. A file stays
+/// when any part of its path under the root starts with `_` or `.`: Delta keeps its log and its change data under
+/// such names (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#change-data-files).
+pub(crate) fn sweep(log: &Log, root: &Location, checkpoint: &Checkpoint, metadata: &Metadata) -> Result<usize, String> {
+    let retention = retention_ms(metadata, "delta.deletedFileRetentionDuration")?.unwrap_or(7 * DAY_MS);
+    let (mut reachable, mut held) = (HashSet::new(), log.grant());
+    for file in &checkpoint.files {
+        for_each_batch(log, &file.name, file.size, &["add", "remove"], |batch| {
+            for column in ["add", "remove"].iter().filter_map(|c| batch.column_by_name(c)) {
+                for names in actions(column.as_struct())?.into_iter().flatten() {
+                    let dv = names
+                        .deletion_vector
+                        .map(|dv| dv_file(root, &dv))
+                        .transpose()?
+                        .flatten();
+                    for key in [Some(object(root, &names.path)?), dv].into_iter().flatten() {
+                        let len = key.as_ref().len();
+                        if reachable.insert(key) {
+                            held.add(len)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
+    let place = Path::parse(root.key("")).map_err(|e| e.to_string())?;
+    let depth = place.parts().count();
+    let kept = |key: &Path| {
+        reachable.contains(key)
+            || key
+                .parts()
+                .skip(depth)
+                .any(|part| part.as_ref().starts_with(['_', '.']))
+    };
+    // `retention` is not negative (`retention_ms`).
+    let before = SystemTime::now() - Duration::from_millis(retention as u64);
+    table::sweep(log.objects(), &[place], kept, before)
+}
+
+/// The key of the object a URL-encoded log path names: a URI, else a path under the table's root.
+fn object(root: &Location, path: &str) -> Result<Path, String> {
+    let decoded = percent_decode(path.as_bytes(), false, false).and_then(|bytes| String::from_utf8(bytes).ok());
+    let decoded = decoded.ok_or_else(|| format!("the log path {path:?} is not URL-encoded UTF-8"))?;
+    if decoded.contains("://") {
+        return root.key_of(&decoded);
+    }
+    Path::parse(root.key(&decoded)).map_err(|e| format!("the log path {path:?} is no key: {e}"))
+}
+
+/// The key of the file that holds a deletion vector; None for one inline in the log. A vector of storage type `u` is
+/// in `<prefix>/deletion_vector_<uuid>.bin` under the table's root, its `pathOrInlineDv` holds the prefix and then the
+/// uuid in Z85 (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deletion-vector-descriptor-schema).
+fn dv_file(root: &Location, dv: &DeletionVector) -> Result<Option<Path>, String> {
+    let text = &dv.path_or_inline_dv;
+    match dv.storage_type.as_str() {
+        "i" => Ok(None),
+        "p" => object(root, text).map(Some),
+        "u" => {
+            let unread = || format!("the deletion vector {text:?} names no file");
+            let at = text.len().checked_sub(20).ok_or_else(unread)?;
+            let (prefix, uuid) = text.split_at_checked(at).ok_or_else(unread)?;
+            let uuid = table::uuid_text(&z85(uuid).ok_or_else(unread)?);
+            let relative = format!("{prefix}/deletion_vector_{uuid}.bin");
+            Path::parse(root.key(relative.trim_start_matches('/')))
+                .map(Some)
+                .map_err(|_| unread())
+        }
+        other => Err(format!(
+            "the deletion vector's storage type {other:?} is not one Delta defines"
+        )),
+    }
+}
+
+/// Returns the bytes `text` holds, Z85-encoded (https://rfc.zeromq.org/spec/32/); `None` when `text` is not Z85.
+fn z85(text: &str) -> Option<Vec<u8>> {
+    const DIGITS: &[u8; 85] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
+    if !text.len().is_multiple_of(5) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    for chunk in text.as_bytes().chunks(5) {
+        let mut word: u64 = 0;
+        for c in chunk {
+            word = word * 85 + DIGITS.iter().position(|d| d == c)? as u64;
+        }
+        bytes.extend(u32::try_from(word).ok()?.to_be_bytes());
+    }
+    Some(bytes)
 }
 
 /// Which earlier file actions a checkpoint keeps.
@@ -450,6 +548,21 @@ fn filtered(batch: RecordBatch, keep: &Keep) -> Result<RecordBatch, String> {
 
 /// Each row's file key, from a column of `add` or `remove` structs; None where the row holds none.
 fn keys(column: &StructArray) -> Result<Vec<Option<String>>, String> {
+    let actions = actions(column)?;
+    Ok(actions
+        .iter()
+        .map(|a| a.as_ref().map(|a| file_key(&a.path, a.deletion_vector.as_ref())))
+        .collect())
+}
+
+/// What a file action names: its file and its deletion vector.
+struct Names {
+    path: String,
+    deletion_vector: Option<DeletionVector>,
+}
+
+/// Returns what each row names, from a column of `add` or `remove` structs; None when the row holds none.
+fn actions(column: &StructArray) -> Result<Vec<Option<Names>>, String> {
     let path = column
         .column_by_name("path")
         .and_then(|p| p.as_string_opt::<i32>())
@@ -476,7 +589,10 @@ fn keys(column: &StructArray) -> Result<Vec<Option<String>>, String> {
                 }),
                 _ => None,
             };
-            Some(file_key(path.value(row), dv.as_ref()))
+            Some(Names {
+                path: path.value(row).to_string(),
+                deletion_vector: dv,
+            })
         })
         .collect())
 }
@@ -902,8 +1018,8 @@ mod tests {
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions,
-        PutOptions, PutPayload, PutResult,
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
     };
 
     use super::*;
@@ -1188,7 +1304,7 @@ mod tests {
         commit(&log, 3, &[txn("other", 5)]);
         let snapshot = load(&log);
 
-        let checkpoint = write(&log, &snapshot).unwrap();
+        let checkpoint = write(&log, &snapshot, true).unwrap();
 
         assert_eq!(checkpoint.version, 3);
         assert_eq!(checkpoint.files[0].name, "00000000000000000003.checkpoint.parquet");
@@ -1244,7 +1360,7 @@ mod tests {
         let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
         create(&log, &[], &refs);
 
-        let checkpoint = write(&log, &load(&log)).unwrap();
+        let checkpoint = write(&log, &load(&log), true).unwrap();
 
         assert!(
             checkpoint.files[0].size > 8 * 1024 * 1024,
@@ -1260,7 +1376,7 @@ mod tests {
         let paths: Vec<String> = (0..ROWS_PER_BATCH * 2 + 1).map(|i| format!("p{i}")).collect();
         let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
         create(&log, &[], &refs);
-        let checkpoint = write(&log, &load(&log)).unwrap();
+        let checkpoint = write(&log, &load(&log), true).unwrap();
         let file = &checkpoint.files[0];
         let mut held = log.grant();
         assert_eq!(
@@ -1286,7 +1402,7 @@ mod tests {
         let snapshot = load(&log);
         let full = crate::memory_bank::MemoryBank::new(0).open(0);
 
-        let refused = write(&on(&store, full), &snapshot).unwrap_err();
+        let refused = write(&on(&store, full), &snapshot, true).unwrap_err();
 
         assert!(refused.contains("this worker"), "{refused}");
         assert!(last_checkpoint(&log).is_none());
@@ -1343,11 +1459,11 @@ mod tests {
         let (_, log) = table();
         create(&log, &[], &["a0"]);
         ours(&log, 1, &["a1"]);
-        write(&log, &load(&log)).unwrap();
+        write(&log, &load(&log), true).unwrap();
         ours(&log, 2, &["a2"]);
         ours(&log, 3, &["a3", "b3"]);
 
-        let second = write(&log, &load(&log)).unwrap();
+        let second = write(&log, &load(&log), true).unwrap();
 
         assert_eq!(named(&log, &second), ["add a0", "add a1", "add a2", "add a3", "add b3"]);
     }
@@ -1361,15 +1477,122 @@ mod tests {
             &["a0", "b0"],
         );
         ours(&log, 1, &["a1"]);
-        write(&log, &load(&log)).unwrap();
+        write(&log, &load(&log), true).unwrap();
         let now = now_millis();
         commit(&log, 2, &[remove("a0", now), remove("b0", now - 2 * DAY_MS)]);
         ours(&log, 3, &["a3"]);
 
-        let checkpoint = write(&log, &load(&log)).unwrap();
+        let checkpoint = write(&log, &load(&log), true).unwrap();
 
         assert_eq!(named(&log, &checkpoint), ["add a1", "remove a0", "add a3"]);
         assert!(file_rows(&log, &checkpoint).contains(&remove("a0", now)));
+    }
+
+    #[test]
+    fn orphan_file_removal_deletes_only_old_files_the_checkpoint_does_not_name() {
+        let (store, log) = table();
+        let root = Location::parse("s3://b/t").unwrap();
+        let now = now_millis();
+        let dv = |storage: &str, path: &str| json!({"storageType": storage, "pathOrInlineDv": path, "sizeInBytes": 1, "cardinality": 1});
+        let mut with_dv = add("p%3D1/v.parquet");
+        with_dv["add"]["deletionVector"] = dv("u", "ab^-aqEH.-t@S}K{vb[*k^");
+        let mut inline = add("i.parquet");
+        inline["add"]["deletionVector"] = dv("i", "wi5b=000010000siXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L");
+        let mut lines = vec![
+            protocol(),
+            json!({"metaData": metadata_json(&[("delta.deletedFileRetentionDuration", "interval 1 days")])}),
+        ];
+        lines.extend([
+            add("p%3D1/a%20b.parquet"),
+            with_dv,
+            inline,
+            add("gone.parquet"),
+            add("kept.parquet"),
+        ]);
+        commit(&log, 0, &lines);
+        commit(
+            &log,
+            1,
+            &[remove("gone.parquet", now - 2 * DAY_MS), remove("kept.parquet", now)],
+        );
+        // Stay: a file an add names, a deletion vector's file, a recent remove's file, the log, and the names Delta keeps
+        // for itself. Go: an expired remove's file and a file no action names.
+        let keys = [
+            "t/p=1/a b.parquet",
+            "t/ab/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin",
+            "t/kept.parquet",
+            "t/_change_data/c.parquet",
+            "t/.hidden",
+            "t/gone.parquet",
+            "t/lost.parquet",
+        ];
+        let runtime = log.objects().runtime.clone();
+        for key in keys {
+            runtime
+                .block_on(store.put(&Path::parse(key).unwrap(), vec![0].into()))
+                .unwrap();
+        }
+        let checkpoint = write(&log, &load(&log), true).unwrap();
+        let metadata = load(&log).metadata;
+        assert_eq!(
+            sweep(&log, &root, &checkpoint, &metadata),
+            Ok(0),
+            "every file is younger than the retention"
+        );
+
+        let listed = |prefix: &str| -> Vec<String> {
+            let listing = runtime.block_on(store.inner.list(Some(&Path::from(prefix))).collect::<Vec<_>>());
+            listing.into_iter().map(|m| m.unwrap().location.to_string()).collect()
+        };
+        for key in listed("t") {
+            store.aged.lock().insert(key, 2);
+        }
+        let log_before = listed("t/_delta_log");
+        assert_eq!(sweep(&log, &root, &checkpoint, &metadata), Ok(2));
+        let left = listed("t");
+        assert!(
+            left.iter()
+                .all(|k| !k.ends_with("gone.parquet") && !k.ends_with("lost.parquet")),
+            "{left:?}"
+        );
+        assert!(keys[..5].iter().all(|k| left.contains(&k.to_string())), "{left:?}");
+        assert_eq!(listed("t/_delta_log"), log_before);
+    }
+
+    #[test]
+    fn a_log_path_or_deletion_vector_names_its_object_and_one_that_cannot_ends_the_sweep() {
+        let root = Location::parse("s3://b/t").unwrap();
+        let dv = |storage: &str, text: &str| DeletionVector {
+            storage_type: storage.into(),
+            path_or_inline_dv: text.into(),
+            offset: None,
+        };
+        let key = |p: Result<Option<Path>, String>| p.map(|p| p.map(|p| p.to_string()));
+        assert_eq!(
+            object(&root, "s3a://b/t/a%20b.parquet").map(|p| p.to_string()),
+            Ok("t/a b.parquet".into())
+        );
+        assert!(object(&root, "s3://other/t/x.parquet").is_err());
+        assert!(object(&root, "bad%ZZ").is_err());
+        let uuid = "deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin";
+        assert_eq!(
+            key(dv_file(&root, &dv("u", "^-aqEH.-t@S}K{vb[*k^"))),
+            Ok(Some(format!("t/{uuid}")))
+        );
+        assert_eq!(
+            key(dv_file(&root, &dv("p", &format!("s3://b/t/{uuid}")))),
+            Ok(Some(format!("t/{uuid}")))
+        );
+        assert_eq!(
+            key(dv_file(
+                &root,
+                &dv("i", "wi5b=000010000siXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L")
+            )),
+            Ok(None)
+        );
+        assert!(dv_file(&root, &dv("u", "short")).is_err());
+        assert!(dv_file(&root, &dv("u", "ab~~~~~~~~~~~~~~~~~~~~")).is_err());
+        assert!(dv_file(&root, &dv("x", "")).is_err());
     }
 
     #[test]
@@ -1380,7 +1603,7 @@ mod tests {
         commit(&log, 1, &[remove("x", now)]);
         commit(&log, 2, &[add("y"), remove("y", now)]);
 
-        let checkpoint = write(&log, &load(&log)).unwrap();
+        let checkpoint = write(&log, &load(&log), true).unwrap();
 
         assert_eq!(named(&log, &checkpoint), ["add a0", "remove x", "remove y"]);
     }
@@ -1390,7 +1613,7 @@ mod tests {
         let (_, log) = table();
         create(&log, &[], &["a0", "b0"]);
         ours(&log, 1, &["a1"]);
-        write(&log, &load(&log)).unwrap();
+        write(&log, &load(&log), true).unwrap();
         commit(&log, 2, &[remove("a0", now_millis()), add("c2")]);
         ours(&log, 3, &["a3"]);
         commit(&log, 4, &[remove("c2", now_millis())]);
@@ -1400,9 +1623,9 @@ mod tests {
         spilled.since.spilled = true;
         spilled.since.actions.clear();
 
-        let from_held = write(&log, &held).unwrap();
+        let from_held = write(&log, &held, true).unwrap();
         let held_rows = file_rows(&log, &from_held);
-        let from_commits = write(&log, &spilled).unwrap();
+        let from_commits = write(&log, &spilled, true).unwrap();
 
         assert_eq!(file_rows(&log, &from_commits), held_rows);
         assert_eq!(
@@ -1438,7 +1661,7 @@ mod tests {
         let snapshot = load(&log);
         assert_eq!(snapshot.checkpoint.as_ref().unwrap().sidecars.len(), 1);
 
-        let checkpoint = write(&log, &snapshot).unwrap();
+        let checkpoint = write(&log, &snapshot, true).unwrap();
 
         assert_eq!(
             named(&log, &checkpoint),
@@ -1508,7 +1731,7 @@ mod tests {
         assert_eq!(snapshot.version, 4);
         assert_eq!(snapshot.our_version(), Some(4));
 
-        let checkpoint = write(&log, &snapshot).unwrap();
+        let checkpoint = write(&log, &snapshot, true).unwrap();
 
         assert_eq!(named(&log, &checkpoint), ["add p0", "add p1", "add a3", "add a4"]);
     }
@@ -1520,9 +1743,9 @@ mod tests {
         ours(&log, 1, &["a1"]);
         let early = load(&log);
         ours(&log, 2, &["a2"]);
-        write(&log, &load(&log)).unwrap();
+        write(&log, &load(&log), true).unwrap();
 
-        write(&log, &early).unwrap();
+        write(&log, &early, true).unwrap();
 
         let last: Value = serde_json::from_slice(&log.get("_last_checkpoint").unwrap().unwrap().0).unwrap();
         assert_eq!(last["version"], 2);
@@ -1534,7 +1757,7 @@ mod tests {
         create(&log, &[], &["a0"]);
         let mut mine = load(&log);
         ours(&log, 1, &["a1"]);
-        let theirs = write(&log, &load(&log)).unwrap();
+        let theirs = write(&log, &load(&log), true).unwrap();
         ours(&log, 2, &["a2"]);
         mine.advance(&log).unwrap();
 
@@ -1542,7 +1765,7 @@ mod tests {
         assert_eq!(mine.checkpoint.as_ref().unwrap().files[0].name, theirs.files[0].name);
         assert_eq!((mine.version, mine.since.actions.len()), (2, 1));
         let mut same = load(&log);
-        write(&log, &mine).unwrap();
+        write(&log, &mine, true).unwrap();
         assert!(!same.rebase(&log).unwrap());
     }
 
@@ -1746,8 +1969,9 @@ mod tests {
         assert_eq!(retention_ms(&metadata(&[]), "k"), Ok(None));
     }
 
-    /// A table of this writer's commits 0 to 6 with checkpoints at 2, 4 and 6, each after its commits have aged.
-    fn three_checkpoints(log: &Log, config: &[(&str, &str)]) -> Vec<Checkpoint> {
+    /// A table of this writer's commits 0 to 6 with checkpoints at 2, 4 and 6, each after its commits have aged, each
+    /// cleaning the log when `clean_log`.
+    fn three_checkpoints(log: &Log, config: &[(&str, &str)], clean_log: bool) -> Vec<Checkpoint> {
         create(log, config, &["a0"]);
         let mut checkpoints = Vec::new();
         for version in 1..=6 {
@@ -1755,7 +1979,7 @@ mod tests {
             if version % 2 == 0 {
                 // The entries before a checkpoint must be older than the time it is written at.
                 std::thread::sleep(Duration::from_millis(5));
-                checkpoints.push(write(log, &load(log)).unwrap());
+                checkpoints.push(write(log, &load(log), clean_log).unwrap());
             }
         }
         checkpoints
@@ -1764,7 +1988,7 @@ mod tests {
     #[test]
     fn log_entries_before_the_newest_expired_checkpoint_are_deleted_and_the_table_still_loads() {
         let (_, log) = table();
-        let checkpoints = three_checkpoints(&log, &[("delta.logRetentionDuration", "interval 0 days")]);
+        let checkpoints = three_checkpoints(&log, &[("delta.logRetentionDuration", "interval 0 days")], true);
 
         let names = listing(&log);
         let versions: Vec<&str> = names
@@ -1788,22 +2012,20 @@ mod tests {
     }
 
     #[test]
-    fn a_table_that_turns_expired_log_cleanup_off_keeps_its_whole_log() {
-        let (_, log) = table();
-        let checkpoints = three_checkpoints(
-            &log,
-            &[
-                ("delta.logRetentionDuration", "interval 0 days"),
-                ("delta.enableExpiredLogCleanup", "false"),
-            ],
-        );
+    fn a_table_that_turns_expired_log_cleanup_off_or_a_writer_that_may_not_clean_keeps_the_whole_log() {
+        let expired = ("delta.logRetentionDuration", "interval 0 days");
+        let cleanup_off = ("delta.enableExpiredLogCleanup", "false");
+        for (config, clean_log) in [(&[expired, cleanup_off][..], true), (&[expired][..], false)] {
+            let (_, log) = table();
+            let checkpoints = three_checkpoints(&log, config, clean_log);
 
-        let names = listing(&log);
-        for version in 0..=6 {
-            assert!(names.contains(&commit_name(version)), "commit {version} was deleted");
-        }
-        for checkpoint in &checkpoints {
-            assert!(names.contains(&checkpoint.files[0].name));
+            let names = listing(&log);
+            for version in 0..=6 {
+                assert!(names.contains(&commit_name(version)), "commit {version} was deleted");
+            }
+            for checkpoint in &checkpoints {
+                assert!(names.contains(&checkpoint.files[0].name));
+            }
         }
     }
 

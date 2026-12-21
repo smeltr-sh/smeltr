@@ -8,7 +8,8 @@
 //! - a writer that cannot take the table, for a partition term its record cannot fill or a column of another type,
 //!   is refused before it writes anything;
 //! - every row taken is in exactly one live data file, with the values it was delivered with;
-//! - every unfit row is refused in its batch, and none is written;
+//! - every unfit row is refused in its batch, and none is written, and every row that leaves a required column null is
+//!   refused too;
 //! - each data file's row count and partition values are its rows', and it lies under the table's location;
 //! - the table's schema holds every column of the record, the earlier table's ids kept;
 //! - every data file holds every column the earlier table has and the record lacks, as another engine may have added
@@ -127,6 +128,8 @@ const COVERED: &[&str] = &[
     "map of a struct",
     "map of a variant",
     "row unfit for a narrowed column",
+    "required written",
+    "row null in a required column",
     "partition narrowed int",
     "partition narrowed float",
     "partition narrowed date",
@@ -144,6 +147,7 @@ const COVERED: &[&str] = &[
     "table bloom filter",
     "table gc off",
     "snapshots expired",
+    "table maintenance off",
     "table bloom filter ndv",
     "table bloom filter max bytes",
     "table metrics none",
@@ -1995,6 +1999,9 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         changes: TableChanges {
             auto_create: seed % 7 != 3,
             evolve_schema: seed % 6 != 2 && !(each && seed.is_multiple_of(3)),
+            // The seed turns it off for some tables that set a short retention below; such a table must keep every
+            // snapshot.
+            maintain_table: seed % 10 != 6,
         },
     };
     let mut d = DestinationConfig {
@@ -2013,6 +2020,8 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut evolve_needed = false;
     // The leaves the earlier table holds narrower, and as what.
     let mut narrow: BTreeMap<String, &'static str> = BTreeMap::new();
+    // The columns the earlier table holds required that the record writes.
+    let mut required: Vec<String> = Vec::new();
     // The ids of the columns the earlier table has and the record lacks, and whether each has a write default.
     let mut lacked: Vec<(i32, Held)> = Vec::new();
     let mut version_3 = false;
@@ -2067,6 +2076,17 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 let Some(field) = schema.fields.iter_mut().find(|f| f.name == *name) else {
                     continue;
                 };
+                // Required, so that a row that leaves it null is refused. Drawn apart, so the seeds reach what they
+                // reached before the move existed.
+                let filled = matches!(
+                    *kind,
+                    "str" | "i64" | "datetime" | "bool" | "f64" | "duration" | "variant"
+                );
+                if filled && apart.chance(5) {
+                    field.required = true;
+                    required.push(name.to_string());
+                    reached.push("required written".into());
+                }
                 let (field, leaf, to) = match *kind {
                     "i64" => (field, name.to_string(), (Primitive::Int, "int")),
                     "f64" => (field, name.to_string(), (Primitive::Float, "float")),
@@ -2401,6 +2421,8 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         // or off. The seed decides it; it is not drawn.
         if matches!(seed % 5, 1 | 2) {
             let mut fake = fake.lock();
+            // Its snapshots dated two hours back, past the hour an expiry waits for.
+            fake.backdate_ms = 2 * 60 * 60 * 1000;
             let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
             let mut set = |key: &str, value: &str| table.properties.insert(key.into(), value.into());
             set("history.expire.max-snapshot-age-ms", "1");
@@ -2548,6 +2570,12 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                             None => {}
                         }
                     }
+                    // As the table reads it: a variant that holds null is a null map.
+                    if required.iter().any(|leaf| read.get(leaf) == Some(&Val::Null)) {
+                        reached.push("row null in a required column".into());
+                        refused.push(i);
+                        return Some(row);
+                    }
                     taken.insert(id, read);
                     Some(row)
                 })
@@ -2593,6 +2621,15 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         .map(|(leaf, kind)| (leaf.clone(), narrow.get(leaf).copied().unwrap_or(kind)))
         .collect();
     check_table(&fake, &store, &runtime, &read, &lacked, &taken, reached)?;
+    if !config.changes.maintain_table {
+        let fake = fake.lock();
+        let table = fake.table.as_ref().ok_or("no table was made")?;
+        // Each snapshot added took the next sequence number.
+        if table.snapshots.len() != usize::try_from(table.last_sequence_number).map_err(|e| e.to_string())? {
+            return Err("snapshots were expired, and the destination may not maintain the table".into());
+        }
+        reached.push("table maintenance off".into());
+    }
     let last = fake.lock().table.as_ref().map(|t| t.last_column_id);
     if mapped_at.is_some_and(|at| last > Some(at)) {
         reached.push("name mapping took a column".into());
