@@ -53,6 +53,11 @@ fn merge(fields: &mut Vec<Field>, field: &Field) {
             merge(&mut merged, new);
             Arrow::List(Arc::new(merged.remove(0)))
         }
+        (Arrow::Map(old, _), Arrow::Map(new, sorted)) => {
+            let mut merged = vec![old.as_ref().clone()];
+            merge(&mut merged, new);
+            Arrow::Map(Arc::new(merged.remove(0)), *sorted)
+        }
         (Arrow::Decimal128(p, s), Arrow::Decimal128(q, t)) if p >= q && s >= t => fields[at].data_type().clone(),
         (old, new) if old.primitive_width() > new.primitive_width() => old.clone(),
         (_, new) => new.clone(),
@@ -339,11 +344,19 @@ mod tests {
 
     #[test]
     fn a_merge_keeps_the_wider_of_two_types_whichever_comes_first() {
+        let map_of = |value: Arrow| {
+            let entries = vec![Field::new("key", Arrow::Utf8, false), Field::new("value", value, true)];
+            Arrow::Map(
+                Arc::new(Field::new("key_value", Arrow::Struct(entries.into()), false)),
+                false,
+            )
+        };
         for (wider, narrower) in [
             (Arrow::Float64, Arrow::Float32),
             (Arrow::Int64, Arrow::Int32),
             (Arrow::Decimal128(12, 2), Arrow::Decimal128(10, 2)),
             (Arrow::Decimal128(12, 3), Arrow::Decimal128(10, 2)),
+            (map_of(Arrow::Float64), map_of(Arrow::Float32)),
         ] {
             for order in [[&wider, &narrower], [&narrower, &wider]] {
                 let mut fields = Vec::new();
