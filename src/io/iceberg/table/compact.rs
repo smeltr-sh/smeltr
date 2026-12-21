@@ -42,12 +42,18 @@ struct Listed {
 }
 
 impl Listed {
+    /// Returns the file's partition as text, by which compaction groups files and matches deletes to them. Every NaN
+    /// prints alike, and -0.0 prints apart from 0.0.
+    fn partition(&self) -> String {
+        format!("{:?}", self.entry.partition)
+    }
+
     /// Whether a delete of `delete` applies to this data file: by the spec's scan planning, a position delete to an
     /// older or same file of its partition, an equality delete to an older file of its partition, or of any partition
     /// when it is unpartitioned.
     fn deleted_by(&self, delete: &Listed, unpartitioned: &HashSet<i32>) -> bool {
         let (data, deletes) = (self.entry.sequence_number, delete.entry.sequence_number);
-        let same_partition = delete.spec_id == self.spec_id && delete.entry.partition == self.entry.partition;
+        let same_partition = delete.spec_id == self.spec_id && delete.partition() == self.partition();
         match delete.entry.content {
             FileContent::Data => false,
             FileContent::PositionDeletes => {
@@ -100,7 +106,7 @@ impl IcebergCommitter {
         let target = WriteSettings::of(&self.metadata.properties, &self.config).file_bytes as u64;
         let small = (data.into_iter())
             .filter(|l| l.spec_id == self.spec.spec_id)
-            .map(|l| (format!("{:?}", l.entry.partition), l.entry.file_size_in_bytes as u64, l));
+            .map(|l| (l.partition(), l.entry.file_size_in_bytes as u64, l));
         let (mut rewritten, mut failed) = (0, None);
         for group in compact::rewrites(small, target, maintenance) {
             if Instant::now() >= until {
@@ -754,6 +760,21 @@ pub(super) mod tests {
         let z1 = Some("z1".to_string());
         assert_eq!(strings(ctx.column_by_name("zone").unwrap()), [z1.clone(), z1]);
         assert_eq!(strings(ctx.column_by_name("rack").unwrap()), [None, None]);
+    }
+
+    #[test]
+    fn a_delete_applies_to_a_nan_partition_and_keeps_a_negative_zero_partition_apart_from_zero() {
+        let listed = |value: f64, content: FileContent, sequence_number: i64| {
+            let partition = vec![Some(Literal::Double(value))];
+            let mut entry = DataFileEntry::added(0, "f".into(), partition, 1, 1, Default::default());
+            (entry.content, entry.sequence_number) = (content, Some(sequence_number));
+            Listed { spec_id: 0, entry }
+        };
+        let delete = |value: f64| listed(value, FileContent::EqualityDeletes, 2);
+        let none = HashSet::new();
+        assert!(listed(f64::NAN, FileContent::Data, 1).deleted_by(&delete(-f64::NAN), &none));
+        assert!(!listed(0.0, FileContent::Data, 1).deleted_by(&delete(-0.0), &none));
+        assert!(listed(-0.0, FileContent::Data, 1).deleted_by(&delete(-0.0), &none));
     }
 
     #[test]
