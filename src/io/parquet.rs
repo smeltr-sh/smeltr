@@ -151,8 +151,9 @@ enum Kind {
 #[derive(Debug)]
 struct Struct {
     fields: Vec<(String, Node)>,
-    /// Where each field's value is in a batch's struct: the index of its column, or None for a key among the struct's
-    /// other keys (`OtherKeys::Each`). Each field is at its own index until `sourced` points it at another struct's.
+    /// The place of each field's value in the batch's struct: the index of its column, or None for a key among the
+    /// struct's other keys (`OtherKeys::Each`). A field starts at its own index; `sourced` points it at its index in
+    /// the batch's struct.
     sources: Vec<Option<usize>>,
     /// The record's fields that never hold a value. They are not columns (`columns`).
     valueless: Vec<String>,
@@ -962,8 +963,9 @@ fn parquet_variant(variants: &BinaryArray, fields: &Fields) -> ArrayRef {
     Arc::new(StructArray::new(fields.clone(), children, nulls(valid)))
 }
 
-/// `own`, each field of its structs at any depth pointed at where a batch cut to `batch` holds its value: the column of
-/// its name; for the column `other_keys` names, its struct's `OTHER_KEYS` column; else a key among them.
+/// Returns `own` with each field of its structs, at any depth, pointed at where a batch cut to `batch` holds its value.
+/// That is the column of the field's name, or, for the column `other_keys` names, its struct's `OTHER_KEYS` column, or
+/// else a key among the other keys.
 fn sourced(mut own: Node, batch: &Node, other_keys: &OtherKeys) -> Node {
     fn point(own: &mut Node, batch: &Node, other_keys: &OtherKeys) {
         match (&mut own.kind, &batch.kind) {
