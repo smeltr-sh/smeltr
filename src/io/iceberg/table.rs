@@ -995,10 +995,7 @@ impl IcebergCommitter {
             self.location.key_of(&self.data.uri(""))?,
             self.location.key_of(&self.meta.uri(""))?,
         ];
-        // A `*.metadata.json` file is never deleted, even when the table's metadata does not reach it: the catalog may
-        // still read it, and deleting it loses the table.
-        let kept = |p: &Path| reachable.contains(p) || p.filename().is_some_and(|n| n.ends_with(".metadata.json"));
-        sweep(&self.objects, &places, kept, before)
+        sweep(&self.objects, &places, |p| reachable.contains(p), before)
     }
 
     /// The keys of the files the table's metadata reaches, whose memory `held` counts: its own metadata file, its
@@ -2633,9 +2630,8 @@ mod tests {
             committer.put(&f.path, vec![0]).unwrap();
             committer.commit(&[f]).unwrap();
         }
-        // A metadata file the log names and a statistics file are reached; one the log no longer names and a data file
-        // no manifest lists are not. A metadata file is kept either way. A file outside the table's places is never
-        // looked at.
+        // A metadata file the log names and a statistics file are reached; one the log no longer names, a data file no
+        // manifest lists, and a metadata or data file left by a failed write are not. A file outside the table's places is never looked at.
         let [logged, statistics, unlogged, unlisted, outside] = [
             committer.meta.key("00001-a.metadata.json"),
             committer.meta.key("1.stats"),
@@ -2675,10 +2671,10 @@ mod tests {
             Ok(0),
             "every file is younger than the margin"
         );
-        assert_eq!(committer.sweep(SystemTime::now() + Duration::from_secs(1)), Ok(1));
+        assert_eq!(committer.sweep(SystemTime::now() + Duration::from_secs(1)), Ok(2));
         let after = keys();
         let gone: Vec<&String> = before.iter().filter(|k| !after.contains(k)).collect();
-        assert_eq!(gone, [&unlisted]);
+        assert_eq!(gone, [&unlisted, &unlogged], "listed in key order");
         committer.commit(&[file(&committer, &[], 5)]).unwrap();
         assert_eq!(live_files(&committer).len(), 3);
     }
