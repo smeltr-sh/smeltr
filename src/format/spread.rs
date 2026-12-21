@@ -374,14 +374,14 @@ impl<'d> Spread<'d> {
         self.decide(arrives == Arrives::Object)
     }
 
-    /// Whether the walk's key is a declared object that takes text as its `#text`: one that names `#text`, or an
-    /// open one. A closed object that does not name it refuses the text.
+    /// Whether the walk's key is a declared object that takes text as its `#text` (`typed::takes_text`).
     fn takes_text(&self) -> bool {
         let Some(n) = self.frames.last().and_then(|f| f.node) else {
             return false;
         };
         let node = &self.nodes[n];
-        node.object.is_some_and(|o| !self.objects[o].closed) || node.children.find(typed::TEXT).is_some()
+        let open = node.object.is_some_and(|o| !self.objects[o].closed);
+        typed::takes_text(open, node.children.iter().map(|(k, _)| k.as_str()))
     }
 
     /// Leave the key `enter` entered last.
