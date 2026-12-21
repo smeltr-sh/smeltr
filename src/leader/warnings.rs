@@ -5160,6 +5160,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_field_missing_from_the_first_rows_after_a_quiet_spell_is_not_gone() {
+        let store = RegistryStore::open(Path::new(":memory:")).unwrap();
+        let beat = |present: u64, at: i64| {
+            store
+                .record_streams("prod", &declared_window("a", present, 0), true, None, at)
+                .unwrap();
+            declared_fields_drifted(Some(&store), at).len()
+        };
+        let resumed = 1_000 + 9 * HOUR;
+        let warned = [beat(10, 1_000), beat(0, resumed), beat(1, resumed + 10_000)];
+        assert_eq!(warned, [0, 0, 0]);
+    }
+
     // -- worker logged warnings ------------------------------------------------
 
     /// A log line at `at_ms`, for seeding [`RegistryStore::record_logs`].
