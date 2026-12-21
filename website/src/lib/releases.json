@@ -110,7 +110,7 @@
           },
           {
             "text": "Iceberg destinations now write to a table with a required column, and Delta destinations to a table with a column that is not nullable. A record that leaves such a column null is refused alone. The other records are written. Before, the destination refused to start. In a Delta table partitioned by such a column, a record whose value there is empty is refused too, because Delta reads an empty partition value as null.",
-            "prs": []
+            "prs": [1644]
           }
         ]
       },
