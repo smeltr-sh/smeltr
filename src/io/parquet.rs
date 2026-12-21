@@ -151,6 +151,10 @@ enum Kind {
 #[derive(Debug)]
 struct Struct {
     fields: Vec<(String, Node)>,
+    /// The place of each field's value in the batch's struct: the index of its column, or None for a key among the
+    /// struct's other keys (`OtherKeys::Each`). A field starts at its own index; `sourced` points it at its index in
+    /// the batch's struct.
+    sources: Vec<Option<usize>>,
     /// The record's fields that never hold a value. They are not columns (`columns`).
     valueless: Vec<String>,
     open: bool,
@@ -266,13 +270,14 @@ impl Schema {
                 ty: DataType::Struct(Vec::new(), false),
                 kind: Kind::Struct(Struct {
                     fields: Vec::new(),
+                    sources: Vec::new(),
                     valueless: Vec::new(),
                     open: false,
                     arrow: Fields::empty(),
                 }),
                 arrow: Arrow::Struct(Fields::empty()),
             },
-            written => node(&written, "")?,
+            written => sourced(node(&written, "")?, &self.root, other_keys),
         };
         let Arrow::Struct(fields) = &own.arrow else {
             unreachable!("Schema::new takes only a struct")
@@ -404,6 +409,15 @@ impl Schema {
     #[cfg(test)]
     pub(crate) fn arrow(&self) -> &Arc<ArrowSchema> {
         &self.arrow
+    }
+
+    /// Returns, for each column of `named`, its place in a batch cut to this schema: the index of its column, or None
+    /// for a key among the other keys (`OtherKeys::Each`).
+    pub(crate) fn sources(&self) -> &[Option<usize>] {
+        match &self.own.kind {
+            Kind::Struct(s) => &s.sources,
+            _ => unreachable!("Schema::new takes only a struct"),
+        }
     }
 
     /// The record's columns as the destination writes them (`with_other_keys`), for a format or a table that maps
@@ -958,6 +972,30 @@ fn parquet_variant(variants: &BinaryArray, fields: &Fields) -> ArrayRef {
     Arc::new(StructArray::new(fields.clone(), children, nulls(valid)))
 }
 
+/// Returns `own` with each field of its structs, at any depth, pointed at where a batch cut to `batch` holds its value.
+/// That is the column of the field's name, or, for the column `other_keys` names, its struct's `OTHER_KEYS` column, or
+/// else a key among the other keys.
+fn sourced(mut own: Node, batch: &Node, other_keys: &OtherKeys) -> Node {
+    fn point(own: &mut Node, batch: &Node, other_keys: &OtherKeys) {
+        match (&mut own.kind, &batch.kind) {
+            (Kind::Struct(own), Kind::Struct(batch)) => {
+                for ((name, child), source) in own.fields.iter_mut().zip(&mut own.sources) {
+                    let kept = batch.open && matches!(other_keys, OtherKeys::Column(c) if **c == **name);
+                    let read = if kept { OTHER_KEYS } else { name.as_str() };
+                    *source = batch.arrow.iter().position(|f| f.name() == read);
+                    if let Some((_, from)) = source.and_then(|c| batch.fields.get(c)) {
+                        point(child, from, other_keys);
+                    }
+                }
+            }
+            (Kind::List(own, _), Kind::List(batch, _)) => point(own, batch, other_keys),
+            _ => {}
+        }
+    }
+    point(&mut own, batch, other_keys);
+    own
+}
+
 /// Returns why value `i` of `array` cannot be written as `to`, naming the value by `path`. `node` is the node of
 /// `own` that `array` is cut to, and `to` is `written`'s type for it. `defaults` are what the fields of the nearest
 /// struct at or below `to` take when a row does not write them (`WriteDefault`). `path` is called only when the value
@@ -982,7 +1020,7 @@ fn unfit_at(
                 let parent = array.as_struct();
                 let path = || at(&path(), name);
                 let default = defaults.get(f);
-                match (parent.column_by_name(name), to.data_type()) {
+                match (s.sources[f].map(|c| parent.column(c)), to.data_type()) {
                     (Some(child), _) if !to.is_nullable() && child.is_null(i) => null(&path),
                     (Some(child), t) => {
                         let variants = variants.and_then(|v| v.as_struct().column_by_name(name));
@@ -1807,6 +1845,7 @@ fn node(ty: &DataType, path: &str) -> Result<Node, String> {
             let arrow = Fields::from(arrow);
             (
                 Kind::Struct(Struct {
+                    sources: (0..fields.len()).map(Some).collect(),
                     fields,
                     valueless: valueless.into_iter().map(|(name, _)| name.clone()).collect(),
                     open: *open,
@@ -2244,6 +2283,7 @@ fn variant_bytes(node: &Node) -> Option<Node> {
                 .map(|(name, n)| Field::new(name, n.arrow.clone(), true))
                 .collect();
             let s = Struct {
+                sources: (0..fields.len()).map(Some).collect(),
                 fields,
                 valueless: Vec::new(),
                 open: false,
@@ -2328,7 +2368,7 @@ fn nulls(valid: Vec<bool>) -> Option<NullBuffer> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn st(fields: &[(&str, DataType)], open: bool) -> DataType {
@@ -3102,7 +3142,7 @@ mod tests {
 
     /// A row of `{a: 1, o: {k, j: 3}, x: 1}` cut to `record`, `{a: i64, o: {k: i64, ...}, ...}`, its other keys in
     /// each open struct's `OTHER_KEYS` column.
-    fn row_with_other_keys(schema: &Schema, k: i64, o_keys: &str) -> Columns {
+    pub(crate) fn row_with_other_keys(schema: &Schema, k: i64, o_keys: &str) -> Columns {
         let Arrow::Struct(o) = schema.arrow().field(1).data_type().clone() else {
             panic!("o is a struct")
         };
@@ -3126,7 +3166,7 @@ mod tests {
         }
     }
 
-    fn record_with_other_keys() -> DataType {
+    pub(crate) fn record_with_other_keys() -> DataType {
         st(&[("a", DataType::I64), ("o", st(&[("k", DataType::I64)], true))], true)
     }
 
@@ -3374,6 +3414,46 @@ mod tests {
         );
         assert_eq!(batch.column(0).as_primitive::<Int64Type>().values(), &[1, 3]);
         assert!(batch.column(1).is_null(1));
+    }
+
+    /// A table whose column for the other keys holds no null takes a row that has other keys, at any depth.
+    #[test]
+    fn a_required_other_keys_column_takes_a_row_with_other_keys() {
+        let route = Schema::route(&record_with_other_keys()).unwrap();
+        let row = row_with_other_keys(&route, 2, r#"{"j":1}"#);
+        let schema = route.with_other_keys(&OtherKeys::Column("rest".into())).unwrap();
+        fn required(fields: &Fields) -> Fields {
+            (fields.iter())
+                .map(|f| match f.data_type() {
+                    Arrow::Struct(inner) => f.as_ref().clone().with_data_type(Arrow::Struct(required(inner))),
+                    _ => f.as_ref().clone(),
+                })
+                .map(|f| f.with_nullable(false))
+                .collect()
+        }
+        let written = Arc::new(ArrowSchema::new(required(schema.named().fields())));
+        assert_eq!(schema.with_written(written).unfit(&row), None);
+    }
+
+    /// A closed struct's field that is named like the other keys' column is an ordinary field, checked like any other.
+    #[test]
+    fn a_closed_struct_s_field_named_for_the_other_keys_column_is_checked() {
+        let route = Schema::route(&st(&[("rest", DataType::I64)], false)).unwrap();
+        let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![None::<i64>]))];
+        let row = Columns {
+            chunk: Arc::new(Chunk::new(
+                RecordBatch::try_new(route.arrow().clone(), columns).unwrap(),
+                None,
+                Vec::new(),
+            )),
+            row: 0,
+        };
+        let schema = route.with_other_keys(&OtherKeys::Column("rest".into())).unwrap();
+        let written = Arc::new(ArrowSchema::new(vec![Field::new("rest", Arrow::Int64, false)]));
+        assert_eq!(
+            schema.with_written(written).unfit(&row).as_deref(),
+            Some("rest is null, which the table's column cannot hold")
+        );
     }
 
     /// Under `each`, a row that lacks a key, or whose key holds null, is unfit when the key's column holds no null and

@@ -383,10 +383,9 @@ destination picker offers a new destination, and the pipeline picker's new
 pipeline captures from it as from any other.
 
 The leader reads the capture's text and proposes the step that
-parses it: a JSON, Key/value or CSV Parser, a Grok Parser on the built-in
-whole-line pattern of a syslog or web access log line, written out so each
-field it fills shows in the step, or for CEF a Code
-step that spreads `cef(_raw)`. A CSV capture that opens with a header row takes its
+parses it: a JSON, CEF, Key/value or CSV Parser, or a Grok Parser on the
+built-in whole-line pattern of a syslog or web access log line, written out so
+each field it fills shows in the step. A CSV capture that opens with a header row takes its
 column names from it, and a Drop step ahead of the Parser takes out that
 row, which a source sends once per file. Records that arrive as fields need
 none. A Parser's fields are declared from the capture the way the workspace

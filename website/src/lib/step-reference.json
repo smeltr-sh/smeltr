@@ -33,7 +33,7 @@
       {
         "type": "parser",
         "name": "Parser",
-        "summary": "Reads a text field as JSON, XML, CSV, Key/value or Regex/Grok into fields.",
+        "summary": "Reads a text field as JSON, XML, CEF, CSV, Key/value or Regex/Grok into fields.",
         "shared": true,
         "settings": [
           {
@@ -72,6 +72,12 @@
                   "type": "xml"
                 },
                 "what": "Reads one XML document. See [XML](#xml)."
+              },
+              {
+                "value": {
+                  "type": "cef"
+                },
+                "what": "Reads one ArcSight Common Event Format event. See [CEF](#cef)."
               },
               {
                 "value": {
@@ -433,7 +439,7 @@
       {
         "name": "splitDots",
         "type": "bool",
-        "absent": "`false` for JSON and XML, `true` for CSV, Key/value and Regex/Grok",
+        "absent": "`false` for JSON, XML and CEF, `true` for CSV, Key/value and Regex/Grok",
         "examples": [true],
         "what": "Whether a dot in a field name nests the field."
       }
@@ -449,6 +455,12 @@
         "type": "xml",
         "name": "XML",
         "summary": "Reads an XML document.",
+        "settings": []
+      },
+      {
+        "type": "cef",
+        "name": "CEF",
+        "summary": "Reads one ArcSight Common Event Format event.",
         "settings": []
       },
       {

@@ -932,7 +932,7 @@
                 onchange={(e) => {
                   const t = (e.target as HTMLSelectElement).value;
                   ps.kind =
-                    t === 'json' || t === 'xml'
+                    t === 'json' || t === 'xml' || t === 'cef'
                       ? { type: t }
                       : t === 'csv'
                         ? { type: 'csv', delimiter: ',' }
@@ -1255,6 +1255,10 @@
                       Off by default for JSON: the key <code>geo.city</code> is one key,
                       <code>{'{'}"geo.city": …{'}'}</code>. On, it splits into a path,
                       <code>{'{'}"geo": {'{'}"city": …{'}'}{'}'}</code>.
+                    {:else if parserKind.type === 'cef'}
+                      By default, CEF keeps <code>ad.user</code> as one field name. Turn this on if
+                      you want a field named <code>user</code> inside an object named
+                      <code>ad</code>.
                     {:else if parserKind.type === 'csv'}
                       On by default for CSV: the column <code>src.ip</code> becomes
                       <code>src: {'{'}ip: …{'}'}</code>. Off, <code>src.ip</code> is one key.

@@ -5,7 +5,8 @@
 pub use super::load::destination::{
     AzureBlobDestinationDto, DeltaDestinationDto, ElasticsearchDestinationDto, EventHubsDestinationDto,
     GcsDestinationDto, HttpDestinationDto, IcebergDestinationDto, KafkaDestinationDto, LogAnalyticsDestinationDto,
-    OtlpDestinationDto, PrometheusDestinationDto, S3DestinationDto, SftpDestinationDto, SplunkHecDestinationDto,
+    OtlpDestinationDto, PostgresDestinationDto, PrometheusDestinationDto, S3DestinationDto, SftpDestinationDto,
+    SplunkHecDestinationDto,
 };
 pub use super::load::source::{
     AzureBlobListSourceDto, AzureBlobQueueSourceDto, ElasticReceiverSourceDto, EventHubsSourceDto, GcsListSourceDto,
@@ -585,6 +586,9 @@ pub enum DestinationKindDto {
     /// Rows written as Parquet data files into a Delta table at a path in object storage, committed through its
     /// `_delta_log`.
     Delta(DeltaDestinationDto),
+    /// Rows written into a PostgreSQL table that already exists, one transaction for each delivery unit.
+    #[serde(deserialize_with = "PostgresDestinationDto::postgres")]
+    Postgres(PostgresDestinationDto),
 }
 
 /// A Databricks Unity Catalog external table, signed in to as a service principal with OAuth client credentials.
@@ -1071,25 +1075,13 @@ impl Default for PollIntervalSecs {
 
 /// What an SQL source names, whichever database it reads: where it connects, as whom, and what it reads.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SqlSourceDto {
     /// Which database this source reads, `postgres` or `mysql`.
     #[serde(skip)]
     pub(crate) kind: SqlKind,
-    pub(crate) host: String,
-    /// Absent is the kind's own port (`SqlKind::port`). A source naming that port reads as one naming none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) port: Option<u16>,
-    pub(crate) database: String,
-    pub(crate) user: String,
-    /// The credential holding the user's password. Absent is a server that asks for none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) password: Option<SecretRefDto>,
-    /// `"require"` (default) encrypts and verifies the server's certificate and name; `"disable"` sends
-    /// everything, the password too, in the clear.
-    // The file's `tls` is this mode; `tls` in Rust is the TLS settings below, as on every other connector.
-    #[serde(default, rename = "tls", skip_serializing_if = "SqlTlsDto::is_default")]
-    pub(crate) encrypted: SqlTlsDto,
+    #[serde(flatten)]
+    pub(crate) connection: SqlConnectionDto,
     #[serde(flatten)]
     pub(crate) tls: TlsDto,
     /// A `SELECT` or a `WITH`, with no `ORDER BY` or `LIMIT` of its own. smeltr runs it inside a statement of its
@@ -1104,6 +1096,44 @@ pub struct SqlSourceDto {
     /// The most rows one poll reads by a position, and every poll sends.
     #[serde(default, skip_serializing_if = "SqlBatch::is_default")]
     pub batch: SqlBatch,
+    #[serde(flatten, default)]
+    pub(crate) unknown: NoUnknownKeys,
+}
+
+/// Where an SQL source or destination connects, and as whom. The TLS settings beside it say how an encrypted
+/// connection is verified.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlConnectionDto {
+    pub(crate) host: String,
+    /// Absent is the kind's own port (`SqlKind::port`). A source naming that port reads as one naming none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) port: Option<u16>,
+    pub(crate) database: String,
+    pub(crate) user: String,
+    /// The credential holding the user's password. Absent is a server that asks for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) password: Option<SecretRefDto>,
+    /// `"require"` (default) encrypts and verifies the server's certificate and name; `"disable"` sends
+    /// everything, the password too, in the clear.
+    // The file's `tls` is this mode; `tls` in Rust is the TLS settings below, as on every other connector.
+    #[serde(default, rename = "tls", skip_serializing_if = "SqlTlsDto::is_default")]
+    pub(crate) encrypted: SqlTlsDto,
+}
+
+impl SqlConnectionDto {
+    /// The connection to a database of `kind`, its port left out when it is the kind's own.
+    pub(crate) fn read_as(mut self, kind: SqlKind) -> SqlConnectionDto {
+        if self.port == Some(kind.port()) {
+            self.port = None;
+        }
+        self
+    }
+
+    /// The port it connects to, the kind's own where it names none.
+    pub(crate) fn port(&self, kind: SqlKind) -> u16 {
+        self.port.unwrap_or(kind.port())
+    }
 }
 
 impl SqlSourceDto {
@@ -1117,9 +1147,7 @@ impl SqlSourceDto {
 
     fn read_as(mut self, kind: SqlKind) -> SqlSourceDto {
         self.kind = kind;
-        if self.port == Some(kind.port()) {
-            self.port = None;
-        }
+        self.connection = self.connection.read_as(kind);
         self
     }
 
@@ -1127,11 +1155,6 @@ impl SqlSourceDto {
     /// fallback, what the kind carries before it declares any, is never what a deployment runs.
     pub(crate) fn meta(&self, kind: SqlKind) -> crate::plan::fields::SourceMeta {
         SqlFieldDto::meta(kind.meta(), &self.fields).unwrap_or(kind.meta())
-    }
-
-    /// The port it connects to, the kind's own where it names none.
-    pub(crate) fn port(&self, kind: SqlKind) -> u16 {
-        self.port.unwrap_or(kind.port())
     }
 }
 
@@ -2271,6 +2294,13 @@ pub enum ParserKindDto {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         split_dots: Option<bool>,
     },
+    /// ArcSight's Common Event Format.
+    #[serde(rename_all = "camelCase")]
+    Cef {
+        /// Whether a key is split at its dots into a path; absent is the parser's default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        split_dots: Option<bool>,
+    },
     /// The columns are the step's own `declared` list, in order -- see `StepDto::Parser`.
     #[serde(rename_all = "camelCase")]
     Csv {
@@ -2610,8 +2640,8 @@ mod tests {
             };
             let dto: SourceDto = serde_json::from_str(&named(own)).unwrap();
             let (sql_kind, sql) = dto.kind.sql().unwrap();
-            assert_eq!(sql.port, None, "{kind}");
-            assert_eq!(sql.port(sql_kind), own);
+            assert_eq!(sql.connection.port, None, "{kind}");
+            assert_eq!(sql.connection.port(sql_kind), own);
             assert_eq!(
                 serde_json::to_string(&dto).unwrap(),
                 STORED_POSTGRES
@@ -2619,7 +2649,7 @@ mod tests {
                     .replace("PORT", "")
             );
             let dto: SourceDto = serde_json::from_str(&named(other)).unwrap();
-            assert_eq!(dto.kind.sql().unwrap().1.port(sql_kind), other, "{kind}");
+            assert_eq!(dto.kind.sql().unwrap().1.connection.port(sql_kind), other, "{kind}");
             assert_eq!(serde_json::to_string(&dto).unwrap(), named(other));
         }
     }

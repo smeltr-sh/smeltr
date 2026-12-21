@@ -145,6 +145,7 @@ export interface FieldSpec {
 export type ParserKind = { splitDots?: boolean } & (
   | { type: 'json' }
   | { type: 'xml' }
+  | { type: 'cef' }
   /** The columns are the step's own `declared` list, in order. */
   | { type: 'csv'; delimiter: string; rebuild?: boolean }
   | {
@@ -163,16 +164,16 @@ export type ParserKind = { splitDots?: boolean } & (
 export const PARSER_FORMAT_NAMES: Record<ParserKind['type'], string> = {
   json: 'JSON',
   xml: 'XML',
+  cef: 'CEF',
   csv: 'CSV',
   keyValue: 'Key/value',
   grok: 'Regex/Grok',
 };
 
-/** Each format a sample can be proposed as (`proposeOnboard`), as a reader names it. CEF has no parser of its own, and a
- * line format is read by a Regex/Grok parser on its own whole-line pattern. */
+/** Each format a sample can be proposed as (`proposeOnboard`), as a reader names it. A line format is read by a
+ * Regex/Grok parser on its own whole-line pattern. */
 export const PROPOSED_FORMAT_NAMES: Record<NonNullable<OnboardProposal['format']>, string> = {
   ...PARSER_FORMAT_NAMES,
-  cef: 'CEF',
   syslog: 'classic syslog',
   syslog5424: 'RFC 5424 syslog',
   ciscoAsa: 'Cisco ASA or FTD',
@@ -181,10 +182,11 @@ export const PROPOSED_FORMAT_NAMES: Record<NonNullable<OnboardProposal['format']
 };
 
 /** A name the author types is a path, as in code: a CSV column, a grok
- * capture. Dots are Key/value's only way to nest. A JSON key or an XML name is data, one key. */
+ * capture. Dots are Key/value's only way to nest. A JSON or CEF key or an XML name is data, one key. */
 export const SPLIT_DOTS_DEFAULT: Record<ParserKind['type'], boolean> = {
   json: false,
   xml: false,
+  cef: false,
   csv: true,
   keyValue: true,
   grok: true,
@@ -916,8 +918,7 @@ function dtoToParserKind(dto: unknown, where: string): ParserKind {
 
 function dtoToParserFormat(o: Record<string, unknown>, where: string): ParserKind {
   const t = o.type;
-  if (t === 'json') return { type: 'json' };
-  if (t === 'xml') return { type: 'xml' };
+  if (t === 'json' || t === 'xml' || t === 'cef') return { type: t };
   if (t === 'csv') {
     return {
       type: 'csv',
@@ -1181,7 +1182,7 @@ export const STEP_LABELS: Record<StepType, string> = {
 
 /** What each step does, as the website's step reference says it. */
 export const STEP_SUMMARIES: Record<StepType, string> = {
-  parser: 'Reads a text field as JSON, XML, CSV, Key/value or Regex/Grok into fields.',
+  parser: 'Reads a text field as JSON, XML, CEF, CSV, Key/value or Regex/Grok into fields.',
   eval: 'Sets fields to the values of expressions.',
   code: 'Runs a program on each record.',
   drop: 'Removes each record where a condition is true.',

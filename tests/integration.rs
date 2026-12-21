@@ -159,6 +159,8 @@ mod parquet_tests;
 mod pipeline_integration_tests;
 #[path = "pipelined-tests.rs"]
 mod pipelined_tests;
+#[path = "postgres-live-fuzz.rs"]
+mod postgres_live_fuzz;
 #[path = "postgres-live-tests.rs"]
 mod postgres_live_tests;
 #[path = "prometheus-receiver-fuzz.rs"]
