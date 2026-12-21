@@ -138,7 +138,9 @@
       An element with attributes or child elements is an object. Its own text is the field
       <code>#text</code>.
     </li>
-    <li>An attribute is a field named with <code>@</code> first, such as <code>@Name</code>.</li>
+    <li>
+      An attribute is a field whose name starts with <code>@</code>, such as <code>@Name</code>.
+    </li>
     <li>Elements of one name side by side are an array.</li>
     <li>
       A namespace prefix is left out of the name: <code>&lt;s:Body&gt;</code> is <code>Body</code>.
@@ -157,13 +159,18 @@
       out.
     </li>
     <li>An array is an array even where the record holds one such element.</li>
-    <li>An object always holds its <code>#text</code> and its attributes.</li>
+    <li>
+      An object is an object even where the element holds only text, under <code>#text</code>.
+    </li>
   </ul>
   <StepExample example={examples.xmlDeclared} />
-  <p>
-    Text is read with its surrounding spaces and line breaks trimmed. Comments are left out, and an
-    entity a document defines for itself stays as written.
-  </p>
+  <ul>
+    <li>Spaces and line breaks around text are trimmed.</li>
+    <li>Comments are left out.</li>
+    <li>
+      A name the document itself defines, such as <code>&amp;company;</code>, stays as written.
+    </li>
+  </ul>
 
   <h3 id="csv-columns">CSV columns and quoting</h3>
   <p>

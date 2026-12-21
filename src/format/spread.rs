@@ -142,8 +142,8 @@ impl Discovered {
         self.seen.at_mut(i).expect("a found key is held").1.saw(tag);
     }
 
-    /// Each leaf of the encoded value `b`, at `name` and the names under it. Where `sniff`, its text is a guess at what
-    /// it holds, as a key-value pair's is.
+    /// Each leaf of the encoded value `b`, at `name` and the names under it. When `sniff` is set, its text is a guess at
+    /// what it holds, as a key-value pair's is.
     fn saw_all(&mut self, name: String, v: Encoded, sniff: bool) {
         match variant::read(v) {
             Value::Object(entries) => {
@@ -159,8 +159,9 @@ impl Discovered {
         }
     }
 
-    /// A name seen as text in some records and as an object holding `#text` in others, as XML writes an element with
-    /// attributes and without: its text counts as that `#text`, so the suggestion is the object, which holds both.
+    /// A name seen as text in some records and as an object holding `#text` in others. XML writes an element with
+    /// attributes as an object and one without as text. Its text counts as that `#text`, so the suggestion is the
+    /// object, which holds both.
     fn fold_text(&mut self) {
         for i in (0..self.seen.len()).rev() {
             let Some((name, s)) = self.seen.at(i) else { continue };

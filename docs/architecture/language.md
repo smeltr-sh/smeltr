@@ -323,7 +323,7 @@ An attribute is `@` and its name, and an element's own text is `#text`; no XML
 name begins with either, so neither meets an element's. Text is trimmed, and an
 element's text and CDATA runs join. The five predefined entities and character
 references are read, and no other entity is expanded: one a DTD declares stays
-as written. Several top-level elements are one document.
+as written. A text with several top-level elements is read as one record.
 
 The type at an element's name sets its shape, so a declaration gives a field
 one shape in every record:

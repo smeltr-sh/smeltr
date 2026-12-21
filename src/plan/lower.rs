@@ -351,9 +351,9 @@ fn declare_around<'f>(
                     None => lowered.body.push(declare(name, ty.clone())),
                 }
             }
-            // `name: T = name`: the record's key, converted. A parse that lays the key as it finds it writes the key
-            // itself, so the conversion runs after it. Any other parse reads its own text in the declared format,
-            // through `formats`, so the key is converted before it.
+            // `name: T = name`: the record's key, converted. A parse that lays each key as found has already written
+            // the key, so the conversion runs after the parse. Any other parse reads its own text in the declared
+            // format, through `formats`, so the key is converted before the parse.
             Held::Key => {
                 let convert = Stmt::Assign {
                     target: name.to_string(),
