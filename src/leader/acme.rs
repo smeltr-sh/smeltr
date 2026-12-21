@@ -112,6 +112,8 @@ pub struct Settings {
     pub eab_hmac: Option<Secret>,
     /// Which provider publishes a DNS-01 record.
     pub dns_provider: acme_dns::Kind,
+    /// The type of the key of each order's certificate.
+    pub key_type: tls::KeyType,
     #[serde(skip)]
     pub cloudflare_token: Option<Secret>,
 }
@@ -288,7 +290,10 @@ pub async fn order(
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, settings.names[0].clone());
-    let key = rcgen::KeyPair::generate().map_err(|e| format!("a key for the certificate: {e}"))?;
+    let key = settings
+        .key_type
+        .generate()
+        .map_err(|e| format!("a key for the certificate: {e}"))?;
     let csr = params
         .serialize_request(&key)
         .map_err(|e| format!("the certificate request: {e}"))?;
@@ -923,6 +928,7 @@ mod tests {
             eab_hmac: None,
             dns_provider: acme_dns::Kind::Cloudflare,
             cloudflare_token: None,
+            key_type: tls::KeyType::default(),
         }
     }
 
@@ -1178,7 +1184,14 @@ mod tests {
     /// certificate from another authority.
     fn open_rotation(dir: &Path) {
         if !tls::current(dir).unwrap().supplied {
-            tls::begin_rotation(dir, A_YEAR, now() + 7 * 24 * 60 * 60 * 1000, now()).unwrap();
+            tls::begin_rotation(
+                dir,
+                A_YEAR,
+                tls::KeyType::default(),
+                now() + 7 * 24 * 60 * 60 * 1000,
+                now(),
+            )
+            .unwrap();
             return;
         }
         let switching = Authority::new("switching");
@@ -1376,7 +1389,7 @@ mod tests {
 
         let other = scratch("listed-taken");
         let taken = tls::tests::list_in(&other);
-        let (chain, key) = tls::issue(&other, names(), A_YEAR).unwrap();
+        let (chain, key) = tls::issue(&other, names(), A_YEAR, tls::KeyType::default()).unwrap();
         taken.create_certificate(ENTRY, "", &chain, &key, None).unwrap();
         let issued = runtime
             .block_on(order(&other, &ordered, &issuer, &proving, &names(), &[]))

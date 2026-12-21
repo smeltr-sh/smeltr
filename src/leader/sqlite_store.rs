@@ -19,6 +19,7 @@ use super::store::{
     NewLocalUser, OidcIdentityRecord, OidcSignIn, PresentedKey, SecretFormat, SecretRecord, SecurityEvent, SourceHold,
     Spend, StoreError, StoredValue, Unopenable, UsableEnrollmentCode, UserRecord, WorkerCredentialRecord, WorkerKind,
 };
+use super::tls::KeyType;
 use crate::heartbeat::{LedgerEntry, SourceKey};
 use crate::io::Progress;
 
@@ -518,6 +519,9 @@ pub(crate) const STEPS: &[&str] = &[
     // offers a secret only where it can work. Additive: an older build stores a value without it, which reads as
     // unknown.
     "ALTER TABLE secret_versions ADD COLUMN format TEXT;",
+    // 23 -- the type of key each issued certificate's versions take (`tls::KeyType`). A certificate issued before
+    // this step has a P-256 key and takes the current default from its next version on.
+    "ALTER TABLE issued_certificates ADD COLUMN key_type TEXT NOT NULL DEFAULT 'p384';",
 ];
 
 fn conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationRecord> {
@@ -910,8 +914,8 @@ impl Store {
             Some(Kept::Issued(issued)) => {
                 let names = serde_json::to_string(&issued.names).map_err(|e| StoreError::failed(e.to_string()))?;
                 tx.execute(
-                    "INSERT INTO issued_certificates (name, names, validity_days) VALUES (?1, ?2, ?3)",
-                    (name, names, issued.validity_days),
+                    "INSERT INTO issued_certificates (name, names, validity_days, key_type) VALUES (?1, ?2, ?3, ?4)",
+                    (name, names, issued.validity_days, issued.key_type.as_str()),
                 )?;
             }
             Some(Kept::Acme) => {
@@ -1595,19 +1599,30 @@ impl Store {
         for name in statement.query_map([], |row| row.get::<_, String>(0))? {
             out.insert(name?, Kept::Acme);
         }
-        let mut statement = conn.prepare("SELECT name, names, validity_days FROM issued_certificates")?;
+        let mut statement = conn.prepare("SELECT name, names, validity_days, key_type FROM issued_certificates")?;
         let rows = statement.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
             ))
         })?;
         for row in rows {
-            let (name, names, validity_days) = row?;
+            let (name, names, validity_days, key_type) = row?;
             let names =
                 serde_json::from_str(&names).map_err(|e| StoreError::failed(format!("{name:?}'s names: {e}")))?;
-            out.insert(name, Kept::Issued(Issued { names, validity_days }));
+            let key_type = KeyType::parse(&key_type).ok_or_else(|| {
+                StoreError::failed(format!("{name:?}'s key type {key_type:?} is not one this build makes"))
+            })?;
+            out.insert(
+                name,
+                Kept::Issued(Issued {
+                    names,
+                    validity_days,
+                    key_type,
+                }),
+            );
         }
         Ok(out)
     }
@@ -1617,8 +1632,8 @@ impl Store {
         let names = serde_json::to_string(&issued.names).map_err(|e| StoreError::failed(e.to_string()))?;
         let conn = self.conn();
         let updated = conn.execute(
-            "UPDATE issued_certificates SET names = ?2, validity_days = ?3 WHERE name = ?1",
-            (name, names, issued.validity_days),
+            "UPDATE issued_certificates SET names = ?2, validity_days = ?3, key_type = ?4 WHERE name = ?1",
+            (name, names, issued.validity_days, issued.key_type.as_str()),
         )?;
         if updated == 0 {
             return Err(StoreError::not_found(format!("this leader does not issue {name:?}")));
@@ -3974,6 +3989,7 @@ mod tests {
         let issued = Kept::Issued(Issued {
             names: vec!["a.example.com".to_string(), "10.0.0.7".to_string()],
             validity_days: 90,
+            key_type: KeyType::MlDsa87,
         });
         s.create_kept_certificate("issued", "", &issued, "chain", "key", None)
             .unwrap();
@@ -4000,6 +4016,7 @@ mod tests {
         let issued = |names: &[&str]| Issued {
             names: names.iter().map(|n| n.to_string()).collect(),
             validity_days: 90,
+            key_type: KeyType::default(),
         };
         s.create_kept_certificate(
             "issued",

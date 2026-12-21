@@ -72,6 +72,86 @@ const CUTOVER_MARGIN: Duration = Duration::from_secs(10 * 60);
 /// minted a second ago can be one that is not valid yet.
 const BACKDATE: Duration = Duration::from_secs(60 * 60);
 
+/// The type of a key this leader makes: for a certificate it issues, for its authority, or for an order over ACME.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyType {
+    #[default]
+    P384,
+    P256,
+    Rsa3072,
+    MlDsa87,
+}
+
+impl KeyType {
+    /// The spelling used in the database and the API.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            KeyType::P384 => "p384",
+            KeyType::P256 => "p256",
+            KeyType::Rsa3072 => "rsa3072",
+            KeyType::MlDsa87 => "mldsa87",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<KeyType> {
+        serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
+    }
+
+    /// A new key of this type. RSA signs over SHA-384.
+    pub(crate) fn generate(self) -> Result<KeyPair, rcgen::Error> {
+        match self {
+            KeyType::P384 => KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384),
+            KeyType::P256 => KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256),
+            KeyType::Rsa3072 => KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA384, rcgen::RsaKeySize::_3072),
+            KeyType::MlDsa87 => KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87),
+        }
+    }
+
+    /// The key [`KeyType::generate`] wrote as `pem`, signing as it did. rcgen reads an RSA key back as signing over
+    /// SHA-256, and cannot read an ML-DSA key back at all. `Err` when `pem` holds no key of a type this leader
+    /// makes.
+    fn read(pem: &str) -> Result<Box<dyn rcgen::SigningKey>, String> {
+        use rustls::pki_types::{PrivateKeyDer, pem::PemObject};
+        let unread = |e: &dyn std::fmt::Display| format!("read the authority's private key: {e}");
+        let der = PrivateKeyDer::from_pem_slice(pem.as_bytes()).map_err(|e| unread(&e))?;
+        let ml_dsa = &aws_lc_rs::signature::ML_DSA_87_SIGNING;
+        if let Ok(key) = aws_lc_rs::signature::PqdsaKeyPair::from_pkcs8(ml_dsa, der.secret_der()) {
+            return Ok(Box::new(MlDsa87(key)));
+        }
+        let key = KeyPair::from_pem(pem).map_err(|e| unread(&e))?;
+        if key.algorithm() != &rcgen::PKCS_RSA_SHA256 {
+            return Ok(Box::new(key));
+        }
+        let key = KeyPair::from_pem_and_sign_algo(pem, &rcgen::PKCS_RSA_SHA384).map_err(|e| unread(&e))?;
+        Ok(Box::new(key))
+    }
+}
+
+/// An ML-DSA-87 key read back from its PEM. rcgen's own key type cannot be read back from one.
+struct MlDsa87(aws_lc_rs::signature::PqdsaKeyPair);
+
+impl rcgen::PublicKeyData for MlDsa87 {
+    fn der_bytes(&self) -> &[u8] {
+        use aws_lc_rs::signature::KeyPair as _;
+        self.0.public_key().as_ref()
+    }
+
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_ML_DSA_87
+    }
+}
+
+impl rcgen::SigningKey for MlDsa87 {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        let mut signature = vec![0; self.0.algorithm().signature_len()];
+        self.0
+            .sign(message, &mut signature)
+            .map_err(|_| rcgen::Error::RemoteKeyError)?;
+        Ok(signature)
+    }
+}
+
 /// What the leader serves, and the one file a worker is given.
 #[derive(Debug)]
 pub struct Materials {
@@ -173,6 +253,7 @@ fn serve_temporary(dir: &Path, sans: &[String], validity: Duration, failed: Stri
         dir,
         sans.to_vec(),
         validity,
+        KeyType::default(),
         "the leader's certificate names are not usable",
     )?;
     let (chain, ca) = split_root(chain.as_bytes(), b"")?
@@ -299,6 +380,7 @@ fn own_entry(dir: &Path, sans: &[String], validity: Duration) -> Result<(Entry, 
     let issued = Issued {
         names: sans.to_vec(),
         validity_days: validity.as_secs().div_ceil(24 * 60 * 60) as i64,
+        key_type: KeyType::default(),
     };
     let entry = own_current(dir, &issued).or_else(|_| {
         issue_own(dir, &issued)?;
@@ -367,6 +449,7 @@ fn issue_own(dir: &Path, issued: &Issued) -> Result<(), String> {
         dir,
         issued.names.clone(),
         issued.validity(),
+        issued.key_type,
         "the leader's certificate names are not usable",
     )?;
     let kept = list.kept_certificates().map_err(|e| e.to_string())?;
@@ -383,13 +466,30 @@ fn issue_own(dir: &Path, issued: &Issued) -> Result<(), String> {
 /// A certificate this leader's authority issues for `names`, as a chain ending at that root and its private key,
 /// both PEM. For an entry of the certificate list, which a receiver serves and a client presents, so it permits
 /// both server and client authentication. Never outlives the authority.
-pub(crate) fn issue(dir: &Path, names: Vec<String>, validity: Duration) -> Result<(String, String), String> {
+pub(crate) fn issue(
+    dir: &Path,
+    names: Vec<String>,
+    validity: Duration,
+    key_type: KeyType,
+) -> Result<(String, String), String> {
     let _reading = changing();
-    issue_held(dir, names, validity, "those names cannot be put in a certificate")
+    issue_held(
+        dir,
+        names,
+        validity,
+        key_type,
+        "those names cannot be put in a certificate",
+    )
 }
 
 /// [`issue`], for a caller holding [`CHANGING`]. `unusable` opens the error for a name a certificate cannot carry.
-fn issue_held(dir: &Path, names: Vec<String>, validity: Duration, unusable: &str) -> Result<(String, String), String> {
+fn issue_held(
+    dir: &Path,
+    names: Vec<String>,
+    validity: Duration,
+    key_type: KeyType,
+    unusable: &str,
+) -> Result<(String, String), String> {
     let (ca_pem, ca_key_pem, authority) = authority_held(dir)?;
     let mut params = leaf_params(
         names,
@@ -398,7 +498,7 @@ fn issue_held(dir: &Path, names: Vec<String>, validity: Duration, unusable: &str
         unusable,
     )?;
     cap_at(&mut params, &authority)?;
-    let (leaf, key) = sign(params, &ca_key_pem, "the certificate")?;
+    let (leaf, key) = sign(params, &ca_key_pem, key_type, "the certificate")?;
     let (_, root) = signing_root_pem(&ca_pem, leaf.as_bytes())?;
     let described = crate::log_enabled!(name: "issued", target: "certificates", tracing::Level::TRACE)
         .then(|| describe(leaf.as_bytes(), "the certificate").ok())
@@ -930,6 +1030,7 @@ pub fn check_supplied(
         Unusable::NoSignature => "this leader would serve a certificate whose Key Usage does not permit a digital \
              signature, so it cannot sign the handshake a worker or browser requires"
             .to_string(),
+        Unusable::MlDsa => unreachable!("only a Kafka connector refuses an ML-DSA key"),
         Unusable::Unreadable(why) => format!("this leader would serve a certificate {why}"),
     })?;
 
@@ -1104,21 +1205,35 @@ pub fn rotation_may_begin(dir: &Path, installs: Installs) -> Result<(), Refused>
 /// `deadline_millis` is when [`cut_over_if_due`] stops waiting for the fleet.
 ///
 /// `Refused::Conflict` is a rotation that may not begin, and `Refused::Unavailable` one that failed to.
-pub fn begin_rotation(dir: &Path, validity: Duration, deadline_millis: i64, now_ms: i64) -> Result<Rotation, Refused> {
+pub fn begin_rotation(
+    dir: &Path,
+    validity: Duration,
+    key_type: KeyType,
+    deadline_millis: i64,
+    now_ms: i64,
+) -> Result<Rotation, Refused> {
     let _changing = changing();
     rotation_may_begin(dir, Installs::NextKey)?;
-    mint_rotation(dir, validity, deadline_millis, now_ms).map_err(Refused::Unavailable)
+    mint_rotation(dir, validity, key_type, deadline_millis, now_ms).map_err(Refused::Unavailable)
 }
 
 /// What [`begin_rotation`] does once a rotation may begin. Its `Err` is the file or key step that failed.
-fn mint_rotation(dir: &Path, validity: Duration, deadline_millis: i64, now_ms: i64) -> Result<Rotation, String> {
+fn mint_rotation(
+    dir: &Path,
+    validity: Duration,
+    key_type: KeyType,
+    deadline_millis: i64,
+    now_ms: i64,
+) -> Result<Rotation, String> {
     let ca_cert_path = dir.join(CA_CERT);
     let ca_key_path = dir.join(CA_KEY);
     let serving = std::fs::read(&ca_cert_path).map_err(|e| format!("{}: {e}", ca_cert_path.display()))?;
     let ca_key_pem = std::fs::read_to_string(&ca_key_path).map_err(|e| format!("{}: {e}", ca_key_path.display()))?;
     let outgoing = root_of_key(&serving, &ca_key_pem)?;
 
-    let key = KeyPair::generate().map_err(|e| format!("generate the incoming authority's key: {e}"))?;
+    let key = key_type
+        .generate()
+        .map_err(|e| format!("generate the incoming authority's key: {e}"))?;
     let cert = authority_params(validity)?
         .self_signed(&key)
         .map_err(|e| format!("sign the incoming authority's certificate: {e}"))?;
@@ -1305,7 +1420,25 @@ fn self_signed_authority(pem: &[u8]) -> Result<bool, String> {
     let der = der(pem, "the certificate")?;
     let (_, cert) = x509_parser::parse_x509_certificate(der.as_ref())
         .map_err(|e| format!("the certificate is not one this can read: {e}"))?;
-    Ok(cert.is_ca() && cert.subject() == cert.issuer() && cert.verify_signature(None).is_ok())
+    Ok(cert.is_ca() && cert.subject() == cert.issuer() && signed_by(&cert, cert.public_key()))
+}
+
+/// Whether `key` signed `cert`. x509-parser checks every signature but ML-DSA's, which aws-lc-rs checks.
+fn signed_by(
+    cert: &x509_parser::certificate::X509Certificate<'_>,
+    key: &x509_parser::x509::SubjectPublicKeyInfo<'_>,
+) -> bool {
+    use aws_lc_rs::signature::{ML_DSA_44, ML_DSA_65, ML_DSA_87, UnparsedPublicKey};
+    let signed_as = cert.signature_algorithm.algorithm.to_id_string();
+    let ml_dsa = crate::io::trust::ML_DSA
+        .iter()
+        .zip([&ML_DSA_44, &ML_DSA_65, &ML_DSA_87]);
+    let Some((_, algorithm)) = ml_dsa.into_iter().find(|(oid, _)| **oid == signed_as) else {
+        return cert.verify_signature(Some(key)).is_ok();
+    };
+    let key = UnparsedPublicKey::new(algorithm, &key.subject_public_key.data);
+    key.verify(cert.tbs_certificate.as_ref(), &cert.signature_value.data)
+        .is_ok()
 }
 
 /// The root `chain` is signed under, as the one PEM block of `ca` that holds it.
@@ -1808,12 +1941,12 @@ fn promoted(dir: &Path, state: &Rotation) -> Result<bool, String> {
 ///
 /// A rotation leaves two in there under one subject, so a signature is what tells them apart and a name is not.
 fn root_of_key(ca_pem: &[u8], key_pem: &str) -> Result<Described, String> {
-    let key = KeyPair::from_pem(key_pem).map_err(|e| format!("read the authority's private key: {e}"))?;
+    let key = KeyType::read(key_pem)?;
     for der in ders(ca_pem, CA_CERT)? {
         let Ok((_, candidate)) = x509_parser::parse_x509_certificate(der.as_ref()) else {
             continue;
         };
-        if candidate.public_key().subject_public_key.data.as_ref() == key.public_key_raw() {
+        if candidate.public_key().subject_public_key.data.as_ref() == key.der_bytes() {
             return from_der(der.as_ref(), CA_CERT);
         }
     }
@@ -1918,7 +2051,7 @@ pub fn signing_root(ca_pem: &[u8], chain: &[u8]) -> Result<Described, String> {
         if candidate.subject() != signed.issuer() || !candidate.is_ca() {
             continue;
         }
-        if signed.verify_signature(Some(candidate.public_key())).is_err() {
+        if !signed_by(&signed, candidate.public_key()) {
             continue;
         }
         let described = from_der(root.as_ref(), CA_CERT)?;
@@ -2027,7 +2160,9 @@ fn der(pem: &[u8], what: &str) -> Result<rustls::pki_types::CertificateDer<'stat
 }
 
 fn create_authority(cert_path: &Path, key_path: &Path, validity: Duration) -> Result<(), String> {
-    let key = KeyPair::generate().map_err(|e| format!("generate the authority's key: {e}"))?;
+    let key = KeyType::default()
+        .generate()
+        .map_err(|e| format!("generate the authority's key: {e}"))?;
     let cert = authority_params(validity)?
         .self_signed(&key)
         .map_err(|e| format!("sign the authority's certificate: {e}"))?;
@@ -2070,13 +2205,20 @@ fn warn_unsynced(path: &Path, synced: std::io::Result<()>) {
 }
 
 /// `params` signed by the authority whose key is `ca_key_pem` under a new key: the certificate and that key, PEM.
-fn sign(params: CertificateParams, ca_key_pem: &str, what: &str) -> Result<(String, String), String> {
-    let ca_key = KeyPair::from_pem(ca_key_pem).map_err(|e| format!("read the authority's private key: {e}"))?;
+fn sign(
+    params: CertificateParams,
+    ca_key_pem: &str,
+    key_type: KeyType,
+    what: &str,
+) -> Result<(String, String), String> {
+    let ca_key = KeyType::read(ca_key_pem)?;
     // The issuer carries the subject, key usages and key-identifier method to write into the signed certificate;
     // its own validity is never read, so any period builds the same issuer. [`AUTHORITY_SUBJECT`] is what makes
     // rebuilding it from the same constants match the authority on disk, and `verify` is what proves it did.
-    let issuer = Issuer::new(authority_params(Duration::ZERO)?, ca_key);
-    let key = KeyPair::generate().map_err(|e| format!("generate the key for {what}: {e}"))?;
+    let issuer = Issuer::new(authority_params(Duration::ZERO)?, &*ca_key);
+    let key = key_type
+        .generate()
+        .map_err(|e| format!("generate the key for {what}: {e}"))?;
     let cert = params
         .signed_by(&key, &issuer)
         .map_err(|e| format!("sign {what}: {e}"))?;
@@ -2118,8 +2260,8 @@ fn leaf_params(
     let mut params = CertificateParams::new(names).map_err(|e| format!("{unusable}: {e}"))?;
     params.distinguished_name = subject(&common_name);
     params.is_ca = IsCa::NoCa;
-    // `KeyPair::generate` gives an ECDSA key, which signs and never enciphers, so a key-encipherment bit here
-    // would claim a use the key does not have.
+    // Every key this leader makes only signs. rustls offers only ephemeral key exchange, so no peer enciphers with
+    // its certificate's key. A key-encipherment bit would claim a use the key does not have.
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = extended;
     params.use_authority_key_identifier_extension = true;
@@ -2263,6 +2405,7 @@ pub(crate) mod tests {
             &Issued {
                 names: names(),
                 validity_days: 365,
+                key_type: KeyType::default(),
             },
         )?;
         give_back(dir)
@@ -2324,7 +2467,7 @@ pub(crate) mod tests {
         let dir = rotating("mint");
         let before = signing(&dir);
 
-        let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
+        let state = begin_rotation(&dir, A_YEAR, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
 
         assert_eq!(state.outgoing, before);
         assert_ne!(state.incoming, before, "the incoming authority is a new one");
@@ -2346,7 +2489,7 @@ pub(crate) mod tests {
     #[test]
     fn cutting_over_signs_under_the_incoming_root_and_retires_the_outgoing_one() {
         let dir = rotating("cutover");
-        let state = begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("a rotation");
+        let state = begin_rotation(&dir, A_DECADE, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
 
         cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("a cutover");
 
@@ -2372,12 +2515,83 @@ pub(crate) mod tests {
         ensure(&dir, names(), A_YEAR, &[]).expect("a start after the retirement");
     }
 
+    /// Every key type this leader makes, 4 for its authority and 4 for each certificate it issues under it, carries a
+    /// handshake through the TLS a worker, a connector and a receiver speak: each end presents the certificate and
+    /// verifies the other's against the authority.
+    #[test]
+    fn every_key_type_carries_a_handshake_both_ways() {
+        let types = [KeyType::P384, KeyType::P256, KeyType::Rsa3072, KeyType::MlDsa87];
+        for authority in types {
+            let dir = rotating(&format!("handshake-{}", authority.as_str()));
+            begin_rotation(&dir, A_YEAR, authority, A_WEEK_OUT, NOW).expect("a rotation");
+            cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("a cutover");
+            let root = std::fs::read(dir.join(CA_CERT)).unwrap();
+            for leaf in types {
+                let (chain, key) = issue(&dir, names(), A_YEAR, leaf).expect("a certificate");
+                handshake(&root, &chain, &key)
+                    .unwrap_or_else(|e| panic!("{authority:?} authority, {leaf:?} certificate: {e}"));
+            }
+        }
+    }
+
+    /// Runs a handshake in memory between a client and a server each presenting `chain` and trusting `root`.
+    fn handshake(root: &[u8], chain: &str, key: &str) -> Result<(), rustls::Error> {
+        use rustls::pki_types::{PrivateKeyDer, pem::PemObject};
+        let provider = crate::crypto::in_use();
+        let certs = ders(chain.as_bytes(), "the certificate").unwrap();
+        let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        for der in ders(root, CA_CERT).unwrap() {
+            roots.add(der).unwrap();
+        }
+        let roots = std::sync::Arc::new(roots);
+        let clients = rustls::server::WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
+            .build()
+            .unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()?
+            .with_client_cert_verifier(clients)
+            .with_single_cert(certs.clone(), key.clone_key())?;
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_client_auth_cert(certs, key)?;
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut client = rustls::ClientConnection::new(std::sync::Arc::new(client), name)?;
+        let mut server = rustls::ServerConnection::new(std::sync::Arc::new(server))?;
+        // A handshake with client authentication is two round trips; a third would be one that stalled.
+        for _ in 0..3 {
+            pass(&mut client, &mut server)?;
+            pass(&mut server, &mut client)?;
+        }
+        assert!(
+            !client.is_handshaking() && !server.is_handshaking(),
+            "the handshake stalled"
+        );
+        Ok(())
+    }
+
+    /// Hands `to` all `from` has to send. One read takes a bounded part of it, and an ML-DSA certificate is more.
+    fn pass<A, B>(
+        from: &mut rustls::ConnectionCommon<A>,
+        to: &mut rustls::ConnectionCommon<B>,
+    ) -> Result<(), rustls::Error> {
+        let mut flight = Vec::new();
+        from.write_tls(&mut flight).unwrap();
+        let mut flight = flight.as_slice();
+        while !flight.is_empty() {
+            to.read_tls(&mut flight).unwrap();
+            to.process_new_packets()?;
+        }
+        Ok(())
+    }
+
     /// The intent outlives the promotion. A cutover that promoted the key and then could not write a certificate
     /// under it would, with the intent already gone, be a rotation nothing could show and nothing could finish.
     #[test]
     fn a_cutover_that_cannot_issue_a_certificate_leaves_the_rotation_settleable() {
         let dir = rotating("cutover-fails");
-        let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
+        let state = begin_rotation(&dir, A_YEAR, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
 
         // A name no certificate can carry, which is where `prepare` refuses before anything is written.
         let refused =
@@ -2397,7 +2611,7 @@ pub(crate) mod tests {
         let dir = scratch("ceiling");
         // A short-lived authority, so a decade-long certificate under the incoming root would be obvious.
         ensure(&dir, names(), A_YEAR, &[]).expect("an authority");
-        begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("a rotation");
+        begin_rotation(&dir, A_DECADE, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
         cut_over(&dir, &open_incoming(&dir), names(), A_DECADE).expect("a cutover");
 
         let pem = std::fs::read(dir.join(CA_CERT)).unwrap();
@@ -2421,7 +2635,7 @@ pub(crate) mod tests {
     fn abandoning_a_rotation_leaves_the_authority_in_force_alone() {
         let dir = rotating("abandon");
         let before = roots(&dir);
-        let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
+        let state = begin_rotation(&dir, A_YEAR, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
 
         abandon_rotation(&dir, &state.incoming).expect("abandoned");
 
@@ -2441,7 +2655,8 @@ pub(crate) mod tests {
         let key = served_key(&dir).unwrap();
         install(&dir, &chain, &key, &materials.ca_pem, &names(), &[]).expect("a supplied set");
 
-        let refused = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect_err("not this leader's to rotate");
+        let refused =
+            begin_rotation(&dir, A_YEAR, KeyType::default(), A_WEEK_OUT, NOW).expect_err("not this leader's to rotate");
         assert!(
             matches!(&refused, Refused::Conflict(why) if why.contains("supplied")),
             "{refused}"
@@ -2452,7 +2667,7 @@ pub(crate) mod tests {
     #[test]
     fn cutting_over_waits_for_the_fleet_and_then_stops_waiting() {
         let dir = rotating("due");
-        let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
+        let state = begin_rotation(&dir, A_YEAR, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
         let behind = vec![vec![state.outgoing.clone()]];
 
         assert!(
@@ -2465,7 +2680,7 @@ pub(crate) mod tests {
         );
 
         let dir = rotating("ready");
-        let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
+        let state = begin_rotation(&dir, A_YEAR, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
         let caught_up = vec![vec![state.outgoing.clone(), state.incoming.clone()]];
         assert!(
             cut_over_if_due(&dir, names(), A_YEAR, Some(&caught_up), NOW).unwrap(),
@@ -2479,7 +2694,7 @@ pub(crate) mod tests {
     #[test]
     fn a_rotation_with_no_workers_to_wait_for_cuts_over_at_once() {
         let dir = rotating("nofleet");
-        let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
+        let state = begin_rotation(&dir, A_YEAR, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
         assert!(cut_over_if_due(&dir, names(), A_YEAR, Some(&[]), NOW).unwrap());
         assert_eq!(signing(&dir), state.incoming);
     }
@@ -2498,7 +2713,7 @@ pub(crate) mod tests {
 
         // Between the intent and the bundle: the root was minted and never published.
         let dir = rotating("torn-bundle");
-        let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
+        let state = begin_rotation(&dir, A_YEAR, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
         let outgoing_only = without(&std::fs::read(dir.join(CA_CERT)).unwrap(), &state.incoming).unwrap();
         write_whole(&dir.join(CA_CERT), &outgoing_only, Readers::Anyone).unwrap();
         ensure(&dir, names(), A_YEAR, &[]).expect("a start");
@@ -2509,7 +2724,7 @@ pub(crate) mod tests {
 
         // The incoming key lost while the intent stands: nothing left to cut over with.
         let dir = rotating("lost-key");
-        let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
+        let state = begin_rotation(&dir, A_YEAR, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
         std::fs::remove_file(dir.join(NEXT_CA_KEY)).unwrap();
         ensure(&dir, names(), A_YEAR, &[]).expect("a start");
         assert!(
@@ -2523,7 +2738,7 @@ pub(crate) mod tests {
 
         // Between promoting the key and dropping the intent: the cutover already happened.
         let dir = rotating("torn-cutover");
-        let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
+        let state = begin_rotation(&dir, A_YEAR, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
         rename_durably(&dir.join(NEXT_CA_KEY), &dir.join(CA_KEY)).unwrap();
         ensure(&dir, names(), A_YEAR, &[]).expect("a start");
         assert!(rotation(&dir).unwrap().is_none(), "a finished rotation was left open");
@@ -2595,7 +2810,8 @@ pub(crate) mod tests {
             list_in(&dir).kept_certificates().unwrap().get(OWN_ENTRY),
             Some(&Kept::Issued(Issued {
                 names: more,
-                validity_days: 365
+                validity_days: 365,
+                key_type: KeyType::default(),
             })),
             "the renewal pass would issue it for the old names"
         );
@@ -2616,12 +2832,13 @@ pub(crate) mod tests {
             list_in(&dir).kept_certificates().unwrap().get(OWN_ENTRY),
             Some(&Kept::Issued(Issued {
                 names: names(),
-                validity_days: 183
+                validity_days: 183,
+                key_type: KeyType::default(),
             })),
         );
 
         // A version that has run out its renewal window, as one left by a leader stopped for months would be.
-        let (chain, key) = issue(&dir, names(), Duration::from_secs(60)).unwrap();
+        let (chain, key) = issue(&dir, names(), Duration::from_secs(60), KeyType::default()).unwrap();
         list_in(&dir)
             .add_certificate_version(OWN_ENTRY, &chain, &key, None)
             .unwrap();
@@ -3075,7 +3292,7 @@ pub(crate) mod tests {
     #[test]
     fn a_cutover_that_failed_after_promoting_can_be_finished() {
         let dir = rotating("retry");
-        let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
+        let state = begin_rotation(&dir, A_YEAR, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
         cut_over(&dir, &open_incoming(&dir), vec![String::new()], A_YEAR).expect_err("a certificate for no name");
         assert!(!dir.join(NEXT_CA_KEY).exists(), "the key was promoted");
 
@@ -3089,7 +3306,7 @@ pub(crate) mod tests {
     #[test]
     fn a_rotation_past_its_promotion_cannot_be_abandoned() {
         let dir = rotating("no-abandon");
-        let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
+        let state = begin_rotation(&dir, A_YEAR, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
         cut_over(&dir, &open_incoming(&dir), vec![String::new()], A_YEAR).expect_err("a certificate for no name");
 
         let refused = abandon_rotation(&dir, &state.incoming).expect_err("nothing to go back to");
@@ -3107,7 +3324,7 @@ pub(crate) mod tests {
     fn a_rotation_does_not_cut_over_under_a_supplied_certificate() {
         let dir = scratch("supplied-midway");
         let materials = ensure(&dir, names(), A_YEAR, &[]).expect("an authority");
-        let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
+        let state = begin_rotation(&dir, A_YEAR, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
         let chain = materials.served.clone();
         let key = served_key(&dir).unwrap();
         install(&dir, &chain, &key, &materials.ca_pem, &names(), &[]).expect("a supplied set");
@@ -3130,7 +3347,14 @@ pub(crate) mod tests {
         ensure(&dir, names(), Duration::from_secs(24 * 60 * 60), &[]).expect("an authority");
         let now_ms = now_millis();
         let a_fortnight = now_ms + 14 * 24 * 60 * 60 * 1000;
-        let state = begin_rotation(&dir, Duration::from_secs(24 * 60 * 60), a_fortnight, now_ms).expect("a rotation");
+        let state = begin_rotation(
+            &dir,
+            Duration::from_secs(24 * 60 * 60),
+            KeyType::default(),
+            a_fortnight,
+            now_ms,
+        )
+        .expect("a rotation");
 
         let outgoing = describe_each(&std::fs::read(dir.join(CA_CERT)).unwrap(), CA_CERT)
             .unwrap()
@@ -3152,7 +3376,14 @@ pub(crate) mod tests {
         let a_day = Duration::from_secs(24 * 60 * 60);
         ensure(&dir, names(), a_day, &[]).expect("an authority");
         let now_ms = now_millis();
-        let state = begin_rotation(&dir, a_day, now_ms + 14 * 24 * 60 * 60 * 1000, now_ms).expect("a rotation");
+        let state = begin_rotation(
+            &dir,
+            a_day,
+            KeyType::default(),
+            now_ms + 14 * 24 * 60 * 60 * 1000,
+            now_ms,
+        )
+        .expect("a rotation");
 
         let incoming = describe(state.incoming_pem.as_bytes(), "the incoming authority").unwrap();
         assert!(
@@ -3184,7 +3415,7 @@ pub(crate) mod tests {
 
         // Long enough after that it has run out.
         let later = NOW + 400 * 24 * 60 * 60 * 1000;
-        let state = begin_rotation(&dir, A_YEAR, later + 1000, later).expect("a rotation");
+        let state = begin_rotation(&dir, A_YEAR, KeyType::default(), later + 1000, later).expect("a rotation");
         let held = roots(&dir);
         assert!(
             !held.contains(&stale.fingerprint),
@@ -3201,14 +3432,14 @@ pub(crate) mod tests {
         let dir = rotating("began");
         assert!(!cut_over_began(&dir).unwrap(), "nothing is rotating");
 
-        let untouched = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
+        let untouched = begin_rotation(&dir, A_YEAR, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
         assert!(!cut_over_began(&dir).unwrap(), "the key has not moved yet");
         assert!(
             abandon_rotation(&dir, &untouched.incoming).is_ok(),
             "an untouched rotation is abandonable"
         );
 
-        let promoted = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("another rotation");
+        let promoted = begin_rotation(&dir, A_YEAR, KeyType::default(), A_WEEK_OUT, NOW).expect("another rotation");
         cut_over(&dir, &open_incoming(&dir), vec![String::new()], A_YEAR).expect_err("a certificate for no name");
         assert!(
             cut_over_began(&dir).unwrap(),
@@ -3229,7 +3460,7 @@ pub(crate) mod tests {
         // and the intent land, and only the publish cannot.
         let beside = dir.join(format!("{CA_CERT}.new"));
         std::fs::create_dir(&beside).unwrap();
-        let refused = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW);
+        let refused = begin_rotation(&dir, A_YEAR, KeyType::default(), A_WEEK_OUT, NOW);
         std::fs::remove_dir(&beside).unwrap();
 
         assert!(refused.is_err(), "the publish cannot have succeeded onto a directory");
@@ -3434,7 +3665,7 @@ pub(crate) mod tests {
         let mut params = leaf_params(names(), A_YEAR, vec![ExtendedKeyUsagePurpose::ClientAuth], "names").unwrap();
         // As `issue` does: signed a second after the authority, a year's certificate would outlive it.
         cap_at(&mut params, &authority_held(&dir).unwrap().2).unwrap();
-        let (chain, key) = sign(params, &ca_key, "a client certificate").unwrap();
+        let (chain, key) = sign(params, &ca_key, KeyType::default(), "a client certificate").unwrap();
 
         let refused =
             check_supplied(chain.as_bytes(), key.as_bytes(), &ca, &names(), &[]).expect_err("a client's was accepted");
@@ -3550,7 +3781,8 @@ pub(crate) mod tests {
         let dir = rotating("expired-incoming");
         let outgoing_key = std::fs::read(dir.join(CA_KEY)).expect("the outgoing key");
         // Less life than a certificate signed under it would need, so it is already past signing one that serves.
-        let state = begin_rotation(&dir, Duration::from_secs(1), A_WEEK_OUT, NOW).expect("a rotation");
+        let state =
+            begin_rotation(&dir, Duration::from_secs(1), KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
 
         let refused = cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect_err("an authority that cannot sign");
         assert!(refused.contains("too little life left"), "{refused}");
@@ -3568,7 +3800,7 @@ pub(crate) mod tests {
     #[test]
     fn a_fleet_that_could_not_be_asked_is_not_a_fleet_that_is_ready() {
         let dir = rotating("unasked");
-        let state = begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("a rotation");
+        let state = begin_rotation(&dir, A_DECADE, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
 
         assert!(
             !cut_over_if_due(&dir, names(), A_YEAR, None, NOW).unwrap(),
@@ -3586,7 +3818,7 @@ pub(crate) mod tests {
     #[test]
     fn abandoning_a_rotation_that_finished_underneath_is_refused() {
         let dir = rotating("finished-underneath");
-        let state = begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("a rotation");
+        let state = begin_rotation(&dir, A_DECADE, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
         cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("the cutover finishes");
 
         let refused = abandon_rotation(&dir, &state.incoming).expect_err("nothing was abandoned");
@@ -3598,9 +3830,10 @@ pub(crate) mod tests {
     #[test]
     fn an_act_naming_a_rotation_no_longer_open_is_refused() {
         let dir = rotating("named");
-        let shown = begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("the rotation the page shows");
+        let shown =
+            begin_rotation(&dir, A_DECADE, KeyType::default(), A_WEEK_OUT, NOW).expect("the rotation the page shows");
         abandon_rotation(&dir, &shown.incoming).expect("abandoned in another tab");
-        let open = begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("and begun again");
+        let open = begin_rotation(&dir, A_DECADE, KeyType::default(), A_WEEK_OUT, NOW).expect("and begun again");
         assert_ne!(open.incoming, shown.incoming);
         let signer = signing(&dir);
 
@@ -3637,14 +3870,14 @@ pub(crate) mod tests {
             "nothing is rotating and this says it could be cut over"
         );
 
-        let state = begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("a rotation");
+        let state = begin_rotation(&dir, A_DECADE, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
         assert!(cut_over_is_possible(&dir).is_ok(), "an open rotation is cuttable");
         cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("and so it cuts over");
         assert_eq!(signing(&dir), state.incoming);
 
         // An incoming root with no room left: refused, in the same words, and no longer counted as under way.
         let dir = rotating("possible-expired");
-        begin_rotation(&dir, Duration::from_secs(1), A_WEEK_OUT, NOW).expect("a rotation");
+        begin_rotation(&dir, Duration::from_secs(1), KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
         let preflight = cut_over_is_possible(&dir).expect_err("no room to sign");
         let attempted = cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect_err("no room to sign");
         assert_eq!(
@@ -3658,7 +3891,7 @@ pub(crate) mod tests {
     #[test]
     fn a_rotation_past_its_promotion_may_always_be_cut_over() {
         let dir = rotating("promoted-possible");
-        begin_rotation(&dir, Duration::from_secs(1), A_WEEK_OUT, NOW).expect("a rotation");
+        begin_rotation(&dir, Duration::from_secs(1), KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
         assert!(cut_over_is_possible(&dir).is_err(), "not promoted yet, and out of room");
 
         // Promote by hand: what an interrupted cutover leaves behind.
@@ -3674,7 +3907,7 @@ pub(crate) mod tests {
     #[test]
     fn a_rotation_whose_incoming_key_is_gone_is_stuck_rather_than_under_way() {
         let dir = rotating("key-gone");
-        begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("a rotation");
+        begin_rotation(&dir, A_DECADE, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
         assert!(
             cut_over_is_possible(&dir).is_ok(),
             "an untouched rotation reads as stuck"
@@ -3697,10 +3930,11 @@ pub(crate) mod tests {
     fn what_may_begin_a_rotation_and_what_begins_one_agree() {
         let dir = rotating("may-begin");
         rotation_may_begin(&dir, Installs::NextKey).expect("nothing in the way");
-        begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("a rotation");
+        begin_rotation(&dir, A_DECADE, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
 
         let refused = rotation_may_begin(&dir, Installs::NextKey).expect_err("one is already open");
-        let attempted = begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect_err("one is already open");
+        let attempted =
+            begin_rotation(&dir, A_DECADE, KeyType::default(), A_WEEK_OUT, NOW).expect_err("one is already open");
         assert_eq!(refused, attempted, "the preflight and the act give different reasons");
         assert!(matches!(refused, Refused::Conflict(_)), "a conflict read as a failure");
     }
@@ -3710,7 +3944,7 @@ pub(crate) mod tests {
     #[test]
     fn a_preflight_tells_an_unreadable_file_from_a_state_that_conflicts() {
         let dir = rotating("refusal-kinds");
-        begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("a rotation");
+        begin_rotation(&dir, A_DECADE, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
         assert!(
             matches!(rotation_may_begin(&dir, Installs::NextKey), Err(Refused::Conflict(_))),
             "an open rotation is a conflict"
@@ -3967,7 +4201,7 @@ pub(crate) mod tests {
     #[test]
     fn a_key_rotation_is_parked_while_an_upload_under_its_root_is_in_force() {
         let dir = rotating("parked");
-        let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
+        let state = begin_rotation(&dir, A_YEAR, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
         let own_set = (
             served_cert(&dir).unwrap(),
             served_key(&dir).unwrap(),
@@ -4212,7 +4446,7 @@ pub(crate) mod tests {
     #[test]
     fn a_rotation_written_before_switches_existed_promotes_the_next_key() {
         let dir = rotating("old-intent");
-        let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
+        let state = begin_rotation(&dir, A_YEAR, KeyType::default(), A_WEEK_OUT, NOW).expect("a rotation");
         let json = std::fs::read_to_string(dir.join(ROTATION)).unwrap();
         assert!(json.contains("\"installs\": \"nextKey\""), "{json}");
         let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -4296,7 +4530,7 @@ mod certificate_fuzz {
 
         /// A certificate under this authority, freshly issued.
         fn issue(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-            let (chain, key) = issue(&self.dir, names(), A_YEAR).expect("their authority");
+            let (chain, key) = issue(&self.dir, names(), A_YEAR, KeyType::default()).expect("their authority");
             let (served, ca) = split_root(chain.as_bytes(), b"").unwrap().expect("a root");
             (served, key.into_bytes(), ca.into_bytes())
         }
@@ -4440,7 +4674,7 @@ mod certificate_fuzz {
                 }
             }
             "rotate-own" => {
-                let begun = begin_rotation(dir, A_YEAR, A_WEEK_OUT, NOW);
+                let begun = begin_rotation(dir, A_YEAR, KeyType::default(), A_WEEK_OUT, NOW);
                 if open.is_some() || supplied {
                     begun
                         .err()
@@ -4621,7 +4855,7 @@ mod certificate_fuzz {
             }
             "renew-own" => {
                 // As the renewal pass does: a new version, served where the leader serves its own.
-                let (chain, key) = issue(dir, names(), A_YEAR)?;
+                let (chain, key) = issue(dir, names(), A_YEAR, KeyType::default())?;
                 let version = (list_of(dir)?.add_certificate_version(OWN_ENTRY, &chain, &key, None))
                     .map_err(|e| e.to_string())?;
                 let (_, ca) = split_root(chain.as_bytes(), b"")?.ok_or("a renewal without its root")?;

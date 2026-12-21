@@ -40,6 +40,8 @@
     type CertificateSource,
     type CertificatesDto,
     type DescribedCertificate,
+    type KeyType,
+    DEFAULT_KEY_TYPE,
     type RotationDto,
     shownFingerprint,
   } from './api';
@@ -51,7 +53,7 @@
   import Collapsible from './Collapsible.svelte';
   import Segmented from './Segmented.svelte';
   import Advanced from './Advanced.svelte';
-  import KeyTypeField, { type KeyType } from './KeyTypeField.svelte';
+  import KeyTypeField from './KeyTypeField.svelte';
   import PasswordField from './PasswordField.svelte';
   import LeaderSecretField from './LeaderSecretField.svelte';
   import TokenListInput from './TokenListInput.svelte';
@@ -143,8 +145,11 @@
   );
   /** What an order needs, as the leader will ask for it. */
   const orderable = $derived(directory !== '' && nameList.length > 0);
+  let authorityKeyType = $state<KeyType>(DEFAULT_KEY_TYPE);
+  let acmeKeyType = $state<KeyType>(DEFAULT_KEY_TYPE);
   const advancedChanged = $derived(
     challenge !== 'tls-alpn-01' ||
+      acmeKeyType !== DEFAULT_KEY_TYPE ||
       acmeAuthority.trim() !== '' ||
       eabKeyId.trim() !== '' ||
       eabHmac !== '' ||
@@ -173,6 +178,7 @@
     eabKeyId = stored.eabKeyId;
     eabHmac = '';
     dnsProvider = stored.dnsProvider;
+    acmeKeyType = stored.keyType;
     cloudflareToken = '';
     replacingToken = false;
   }
@@ -191,12 +197,11 @@
       // what removes both.
       eabHmac: eabHmac !== '' ? eabHmac : keyId === '' && acme?.eabHmacSet ? '' : null,
       dnsProvider,
+      keyType: acmeKeyType,
       cloudflareToken: cloudflareToken !== '' ? cloudflareToken : null,
     };
   }
 
-  let authorityKeyType = $state<KeyType>('p384');
-  let acmeKeyType = $state<KeyType>('p384');
   let waitHours = $state(24);
   // Rotation is the one intentional authority mint. Default to the platform
   // policy, while making any shorter-lived authority a deliberate choice.
@@ -837,7 +842,7 @@
                       : ''}
                   onclick={() =>
                     rotationAct(
-                      () => beginRotation(waitHours, authorityValidityDays),
+                      () => beginRotation(waitHours, authorityValidityDays, authorityKeyType),
                       'a new authority is being published to the fleet',
                     )}
                 >
@@ -1198,7 +1203,6 @@
     gap: 0.85rem;
     align-items: start;
   }
-
 
   .buttons {
     display: flex;

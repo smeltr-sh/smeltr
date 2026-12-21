@@ -7395,6 +7395,7 @@ mod tests {
         let issued = crate::leader::store::Kept::Issued(crate::leader::store::Issued {
             names: vec!["receiver.example.com".to_string()],
             validity_days: 365,
+            key_type: crate::leader::tls::KeyType::default(),
         });
         let kept = [
             ("receiver-tls".to_string(), issued),

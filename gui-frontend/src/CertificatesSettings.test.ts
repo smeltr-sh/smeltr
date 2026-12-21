@@ -67,6 +67,7 @@ const ACME = {
   eabKeyId: '',
   eabHmacSet: false,
   dnsProvider: 'cloudflare',
+  keyType: 'p384',
   cloudflareTokenSet: false,
   httpPort: 80,
   notAfterMillis: null,
@@ -87,6 +88,7 @@ const LISTED = [
     served: false,
     forServers: true,
     forClients: true,
+    forKafka: true,
   },
 ];
 
@@ -485,13 +487,19 @@ describe('ACME', () => {
   });
 
   it('sends a typed token, and keeps a stored one when none is typed', async () => {
-    await show(IN_FORCE, 'Save', { ...ORDERED, challenge: 'dns-01', cloudflareTokenSet: true });
+    await show(IN_FORCE, 'Save', {
+      ...ORDERED,
+      challenge: 'dns-01',
+      cloudflareTokenSet: true,
+      keyType: 'rsa3072',
+    });
     expect(target.textContent).toContain('Stored');
     button('Save')!.click();
     await vi.waitFor(() => expect(puts).toHaveLength(1));
     expect(puts[0]).toMatchObject({
       challenge: 'dns-01',
       dnsProvider: 'cloudflare',
+      keyType: 'rsa3072',
       cloudflareToken: null,
     });
     await vi.waitFor(() => expect(target.textContent).toContain('settings saved'));

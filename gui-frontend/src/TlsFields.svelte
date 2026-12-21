@@ -29,9 +29,12 @@
     /** `source` or `destination` -- what the far end is, in the words the page already uses. `sender` is a
      * receiver's far end: it connects in, so the certificate is what the receiver serves rather than presents. */
     farEnd,
+    /** Set for a Kafka connector, whose TLS cannot sign with an ML-DSA key. */
+    kafka = false,
   }: {
     value: TlsDto;
     farEnd: 'source' | 'destination' | 'sender';
+    kafka?: boolean;
   } = $props();
 
   const serves = $derived(farEnd === 'sender');
@@ -72,7 +75,7 @@
   <CertificatePicker
     bind:value={value.certificate}
     label={serves ? 'server certificate' : 'client certificate'}
-    usableAs={serves ? 'server' : 'client'}
+    usableAs={serves ? 'server' : kafka ? 'kafka' : 'client'}
     field="certificate"
     optional
     warning={serves && value.certificate === undefined

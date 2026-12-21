@@ -4,7 +4,7 @@
   takes only some of them.
 -->
 <script module lang="ts">
-  export type KeyType = 'p384' | 'p256' | 'rsa3072' | 'mldsa87';
+  import type { KeyType } from './api';
   export const KEY_TYPES: { value: KeyType; label: string }[] = [
     { value: 'p384', label: 'ECDSA P-384' },
     { value: 'p256', label: 'ECDSA P-256' },
@@ -17,10 +17,10 @@
   import Field from './Field.svelte';
 
   let {
-    value = $bindable('p384'),
+    value = $bindable(),
     offered = KEY_TYPES.map((k) => k.value),
     help,
-  }: { value?: KeyType; offered?: KeyType[]; help?: string } = $props();
+  }: { value: KeyType; offered?: KeyType[]; help?: string } = $props();
 </script>
 
 <Field label="Key type" {help}>

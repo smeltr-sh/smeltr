@@ -8,7 +8,7 @@
 -->
 <script lang="ts">
   import Advanced from './Advanced.svelte';
-  import KeyTypeField, { type KeyType } from './KeyTypeField.svelte';
+  import KeyTypeField from './KeyTypeField.svelte';
   import { Busy } from './busy.svelte';
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import { untrack } from 'svelte';
@@ -33,6 +33,8 @@
     currentVersion,
     shownFingerprint,
     type CertificateDto,
+    type KeyType,
+    DEFAULT_KEY_TYPE,
   } from './api';
   import { ago, expiringSoon, expiry } from './time';
 
@@ -70,7 +72,7 @@
   ];
   let issuedNames = $state('');
   let validityDays = $state(365);
-  let keyType = $state<KeyType>('p384');
+  let keyType = $state<KeyType>(DEFAULT_KEY_TYPE);
   const namesAsked = $derived(
     issuedNames
       .split(/[\s,]+/)
@@ -87,7 +89,7 @@
     origin = 'upload';
     issuedNames = '';
     validityDays = 365;
-    keyType = 'p384';
+    keyType = DEFAULT_KEY_TYPE;
   }
 
   const nameProblem = (name: string): string | null =>
@@ -113,7 +115,13 @@
     const replacing = editing.name;
     await saving.run(async () => {
       const res = issuing
-        ? await issueCertificate(newName.trim(), newDescription.trim(), namesAsked, validityDays)
+        ? await issueCertificate(
+            newName.trim(),
+            newDescription.trim(),
+            namesAsked,
+            validityDays,
+            keyType,
+          )
         : replacing === null
           ? await createCertificate(newName.trim(), newDescription.trim(), pem, privateKey)
           : await replaceCertificate(replacing, pem, privateKey);
@@ -228,10 +236,10 @@
             {/each}
           </select>
         </Field>
-        <Advanced>
+        <Advanced modified={keyType !== DEFAULT_KEY_TYPE}>
           <KeyTypeField
             bind:value={keyType}
-            help="Kafka sources and destinations do not list an ML-DSA-87 certificate."
+            help="Kafka sources and destinations cannot use an ML-DSA-87 certificate."
           />
         </Advanced>
       {:else}
