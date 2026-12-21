@@ -36,6 +36,7 @@ use smeltr::io::settings::{
     AccessKey, AwsSignIn, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, S3Access, SecretRef,
     TableChanges,
 };
+use smeltr::io::table::Maintenance;
 use smeltr::io::{Destination, OwnedRecord};
 use smeltr::ops::civil::{MICROS_PER_DAY, civil_from_days, days_from_civil};
 use tokio_util::bytes::Bytes;
@@ -223,6 +224,8 @@ struct Case {
     /// which is refused.
     changes: TableChanges,
     writers: Vec<Vec<Batch>>,
+    /// Whether the table keeps 2 snapshots and lets any older go, so maintenance expires snapshots.
+    expire: bool,
 }
 
 impl Case {
@@ -233,7 +236,7 @@ impl Case {
             .collect();
         format!(
             "columns {:?}, partitionBy {:?}, namespace {:?}, table {:?}, earlier {:?}, {:?}, inFlight {}, \
-             maxObjectBytes {}, batches {writers:?}",
+             maxObjectBytes {}, batches {writers:?}, maintain {}, expire {}",
             self.columns,
             self.partition_by,
             self.namespace,
@@ -241,7 +244,9 @@ impl Case {
             self.earlier.as_ref().map(|(c, _)| c),
             self.compression,
             self.in_flight,
-            self.max_object_bytes
+            self.max_object_bytes,
+            self.changes.maintain_table,
+            self.expire
         )
     }
 }
@@ -397,6 +402,7 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
     } else {
         Duration::from_secs(60)
     };
+    let expire = changes.maintain_table && rng.chance(2);
     Case {
         columns,
         partition_by,
@@ -409,6 +415,7 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
         file_interval,
         changes,
         writers,
+        expire,
     }
 }
 
@@ -419,6 +426,10 @@ struct Seen {
     /// A partition too long for a key, its files under its digest.
     shortened: bool,
     null_partition: bool,
+    /// Maintenance replaced files with a compacted one.
+    compacted: bool,
+    /// Maintenance expired snapshots.
+    expired: bool,
 }
 
 #[test]
@@ -428,6 +439,9 @@ fn live_generated_tables_hold_every_row_once() {
         return;
     };
     let Some(s3) = live::seaweedfs(name) else {
+        return;
+    };
+    let Some(trino) = live::trino(name) else {
         return;
     };
     // The fixture does not make its warehouse bucket.
@@ -464,6 +478,9 @@ fn live_generated_tables_hold_every_row_once() {
             "writers 2",
             "batches several",
             "file interval short",
+            "table maintained",
+            "files compacted",
+            "snapshots expired",
         ]
         .map(String::from),
     );
@@ -471,14 +488,13 @@ fn live_generated_tables_hold_every_row_once() {
     fuzz::run(SEEDS, |seed| {
         let mut rng = Rng::seeded(seed);
         let case = case(&mut rng, &mut coverage);
-        let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&catalog, &s3, seed, &case))).map_err(
-            |panic| {
-                let why = (panic.downcast_ref::<String>().cloned())
-                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
-                    .unwrap_or_default();
-                format!("{why}\n  case: {}", case.summary())
-            },
-        )?;
+        let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&catalog, &s3, &trino, seed, &case)))
+            .map_err(|panic| {
+            let why = (panic.downcast_ref::<String>().cloned())
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            format!("{why}\n  case: {}", case.summary())
+        })?;
         if seen.rolled {
             coverage.reach("file rolled");
         }
@@ -487,6 +503,15 @@ fn live_generated_tables_hold_every_row_once() {
         }
         if seen.null_partition {
             coverage.reach("partition null");
+        }
+        if case.changes.maintain_table {
+            coverage.reach("table maintained");
+        }
+        if seen.compacted {
+            coverage.reach("files compacted");
+        }
+        if seen.expired {
+            coverage.reach("snapshots expired");
         }
         Ok(())
     });
@@ -506,7 +531,7 @@ fn namespace_path(levels: &[String]) -> String {
 }
 
 /// Writes `case` to a new table and checks what the catalog and the bucket then hold.
-fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
+fn run(catalog: &str, s3: &str, trino: &str, seed: u64, case: &Case) -> Seen {
     // A namespace no earlier run used, its levels made one by one.
     let mut namespace = vec![format!(
         "fuzz{seed}_{}",
@@ -594,16 +619,118 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
         drive(d.as_mut(), &plan, has_tags(columns), std::slice::from_ref(batch));
         sent.extend(batch.rows.iter().map(|r| (id_of(r), r.clone())));
     }
+    let mut writers: Vec<_> = case.writers.iter().map(|_| build(&config, &case.columns)).collect();
+    let written = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
-        for batches in &case.writers {
-            let (mut d, plan) = build(&config, &case.columns);
-            scope.spawn(move || drive(d.as_mut(), &plan, has_tags(&case.columns), batches));
+        let driving: Vec<_> = (writers.iter_mut().zip(&case.writers))
+            .map(|((d, plan), batches)| scope.spawn(move || drive(d.as_mut(), plan, has_tags(&case.columns), batches)))
+            .collect();
+        // Maintenance runs on a thread of its own, as the worker's does, beside the writers' commits.
+        let maintaining = scope.spawn(|| {
+            let mut retention_set = !case.expire;
+            for run in 0.. {
+                if written.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                retention_set = retention_set || keep_two_snapshots(catalog, &namespace, &case.table);
+                live::maintain(if run % 2 == 0 {
+                    Maintenance::Hourly
+                } else {
+                    Maintenance::Daily
+                });
+                std::thread::sleep(live::MAINTAIN_EVERY);
+            }
+            retention_set || keep_two_snapshots(catalog, &namespace, &case.table)
+        });
+        for d in driving {
+            d.join().expect("the writer delivered");
         }
+        written.store(true, std::sync::atomic::Ordering::Release);
+        assert!(maintaining.join().expect("maintained"), "the table's retention was set");
     });
     for batch in case.writers.iter().flatten() {
         sent.extend(batch.rows.iter().map(|r| (id_of(r), r.clone())));
     }
-    verify(catalog, s3, &namespace, case, &sent)
+    // With the writers still open, so the table is listed: every file is days younger than orphan removal's margin, so
+    // nothing in the bucket may go, the table's or not.
+    let root = table_root(catalog, &namespace, &case.table);
+    let planted = [
+        format!("{root}2/data/x.parquet"),
+        format!("{root}/data2/x.parquet"),
+        format!("{root}/x.txt"),
+        format!("{root}/data/young.parquet"),
+        format!("{root}/metadata/00099-young.metadata.json"),
+    ];
+    for key in &planted {
+        put(s3, key, b"0");
+    }
+    let before = keys(s3, &root);
+    live::maintain(Maintenance::Hourly);
+    live::maintain(Maintenance::Daily);
+    let after = keys(s3, &root);
+    let gone: Vec<_> = before.difference(&after).collect();
+    assert!(
+        gone.is_empty(),
+        "maintenance deleted {gone:?}, each younger than the orphan margin"
+    );
+    drop(writers);
+    for key in &planted {
+        delete(s3, key);
+    }
+    let seen = verify(catalog, s3, &namespace, case, &sent);
+    // Trino 484 refuses LZ4_RAW pages: "Codec not supported in Parquet: LZ4_RAW".
+    if !matches!(case.compression, Compression::Lz4(_)) {
+        read_by_trino(trino, &namespace, &case.table, &sent);
+    }
+    seen
+}
+
+/// Sets the table to keep 2 snapshots and let any older one go, as another engine would. False while the table is not
+/// made yet, or when another commit took the catalog's version first.
+fn keep_two_snapshots(catalog: &str, namespace: &[String], table: &str) -> bool {
+    let updates = json!({"requirements": [], "updates": [{"action": "set-properties", "updates": {
+        "history.expire.max-snapshot-age-ms": "1",
+        "history.expire.min-snapshots-to-keep": "2",
+    }}]});
+    ureq::post(table_url(catalog, namespace, table))
+        .send_json(updates)
+        .is_ok()
+}
+
+fn table_url(catalog: &str, namespace: &[String], table: &str) -> String {
+    format!(
+        "{catalog}/v1/namespaces/{}/tables/{}",
+        namespace_path(namespace),
+        escaped(table, b"")
+    )
+}
+
+/// The key of the table's location in the bucket.
+fn table_root(catalog: &str, namespace: &[String], table: &str) -> String {
+    let answer: Value = (ureq::get(table_url(catalog, namespace, table)).call())
+        .expect("table loaded")
+        .body_mut()
+        .read_json()
+        .unwrap();
+    let location = answer["metadata"]["location"].as_str().expect("the table's location");
+    (location.trim_end_matches('/').strip_prefix(&format!("s3://{BUCKET}/")))
+        .unwrap_or_else(|| panic!("{location} is outside the bucket"))
+        .to_string()
+}
+
+/// Trino reads the table through the catalog, and finds each row sent once.
+fn read_by_trino(trino: &str, namespace: &[String], table: &str, sent: &BTreeMap<i64, BTreeMap<String, Val>>) {
+    let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+    let sql = format!(
+        "SELECT id FROM iceberg.{}.{}",
+        quoted(&namespace.join(".")),
+        quoted(table)
+    );
+    let rows = live::trino_query(trino, &sql).unwrap_or_else(|e| panic!("Trino reads the table: {e}"));
+    let mut ids: Vec<i64> = rows.iter().map(|r| r[0].as_i64().expect("an id")).collect();
+    ids.sort();
+    let want: Vec<i64> = sent.keys().copied().collect();
+    assert_eq!(ids, want, "the rows Trino reads");
 }
 
 fn has_tags(columns: &[(&str, &str)]) -> bool {
@@ -750,9 +877,10 @@ fn verify(
             .unwrap_or_else(|| panic!("{uri} is outside the bucket"))
             .to_string()
     };
-    let objects =
-        (keys(s3, &format!("{}/", key_of(&location))).into_iter()).map(|key| (format!("{prefix}{key}"), get(s3, &key)));
-    let read = iceberg_read_back::read(&answer["metadata"], objects).expect("the table read back");
+    let objects: Vec<(String, Vec<u8>)> = (keys(s3, &format!("{}/", key_of(&location))).into_iter())
+        .map(|key| (format!("{prefix}{key}"), get(s3, &key)))
+        .collect();
+    let read = iceberg_read_back::read(&answer["metadata"], objects.iter().cloned()).expect("the table read back");
     let schema = read.metadata.current_schema();
     let leaves = leaves(&case.columns);
     for (leaf, _) in &leaves {
@@ -840,7 +968,40 @@ fn verify(
     let missing: Vec<_> = sent.keys().filter(|id| !found.contains_key(id)).collect();
     assert!(missing.is_empty(), "rows sent and in no live file: {missing:?}");
     let data = keys(s3, &format!("{}/data/", key_of(&location)));
-    assert_eq!(data, live, "the bucket's data files and the table's live files differ");
+    if case.changes.maintain_table {
+        // Files compaction replaced stay until orphan removal finds them old enough.
+        let lost: Vec<_> = live.difference(&data).collect();
+        assert!(lost.is_empty(), "live files not in the bucket: {lost:?}");
+    } else {
+        assert_eq!(data, live, "the bucket's data files and the table's live files differ");
+    }
+    // Every snapshot the table keeps reads back, each of its files in the bucket.
+    for snapshot in answer["metadata"]["snapshots"].as_array().expect("snapshots") {
+        let id = snapshot["snapshot-id"].clone();
+        let mut metadata = answer["metadata"].clone();
+        metadata["current-snapshot-id"] = id.clone();
+        metadata["refs"] = json!({"main": {"snapshot-id": id, "type": "branch"}});
+        let read = iceberg_read_back::read(&metadata, objects.iter().cloned())
+            .unwrap_or_else(|e| panic!("snapshot {id} does not read back: {e}"));
+        for entry in &read.files {
+            assert!(
+                objects.iter().any(|(uri, _)| *uri == entry.path),
+                "{} of snapshot {id} is not in the bucket",
+                entry.path
+            );
+        }
+    }
+    let snapshots = answer["metadata"]["snapshots"].as_array().map_or(0, Vec::len);
+    let sequence = answer["metadata"]["last-sequence-number"].as_u64().unwrap_or(0);
+    seen.expired = (snapshots as u64) < sequence;
+    seen.compacted = (answer["metadata"]["snapshots"].as_array().into_iter().flatten())
+        .any(|s| s["summary"]["operation"] == "replace");
+    if !case.changes.maintain_table {
+        assert!(
+            !seen.expired && !seen.compacted,
+            "the table was maintained with maintenance off"
+        );
+    }
     seen
 }
 
@@ -872,6 +1033,18 @@ fn get(s3: &str, key: &str) -> Vec<u8> {
         .limit(256 << 20)
         .read_to_vec()
         .unwrap()
+}
+
+fn put(s3: &str, key: &str, body: &[u8]) {
+    ureq::put(object_url(s3, key))
+        .send(body)
+        .unwrap_or_else(|e| panic!("{key}: {e}"));
+}
+
+fn delete(s3: &str, key: &str) {
+    ureq::delete(object_url(s3, key))
+        .call()
+        .unwrap_or_else(|e| panic!("{key}: {e}"));
 }
 
 /// The keys under `prefix` in the bucket, every page of them.

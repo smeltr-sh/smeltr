@@ -1185,11 +1185,14 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
     Ok(())
 }
 
-/// Orphan-file removal on a table whose files are aged as the seed draws, beside files that are not the table's: one
-/// under a sibling of its data path, one in a table of a longer name, and one at its root. Its files may be compacted,
-/// and its snapshots expired, first. After the day's maintenance, every snapshot the table keeps reads back whole, as
-/// its own, every file outside the table's data and metadata paths is still there, and of the files nothing reaches,
-/// each old one is gone and each young one kept.
+/// Ages the table's files as the seed draws, plants files that are not the table's (under a sibling of its data path,
+/// in a table whose name starts with this one's, and at its root), then runs the day's maintenance. The table's files
+/// may be compacted, and the table's snapshots expired, first. Afterwards:
+/// - every snapshot the table keeps reads back: each of its files is in the bucket and holds the rows its manifest
+///   counts;
+/// - the planted files are still there;
+/// - each unreferenced file under the table's data and metadata paths is deleted once it is older than orphan
+///   removal's margin, and kept while it is younger.
 fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
     let (fake, aged) = (
         Arc::new(Mutex::new(Fake::default())),
@@ -1248,7 +1251,7 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
         format!("{root}2/data/x.parquet"),
         format!("{root}/x.txt"),
     ];
-    // Files nothing reaches, under the table's data and metadata paths: an old one goes, a young one stays.
+    // Unreferenced files under the table's data and metadata paths: an old one goes, a young one stays.
     let unreached = [
         (fit.data.key("orphan.parquet"), 4),
         (fit.meta.key("00009-orphan.metadata.json"), 30),
@@ -1310,7 +1313,7 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
             _ => (),
         }
     }
-    // Every snapshot the table keeps reads back, each of its files whole.
+    // Every snapshot the table keeps reads back, each of its files holding the rows its manifest counts.
     let table = fake.lock().table.clone().ok_or("no table was made")?;
     let location = Location::parse(fake.lock().location())?;
     let objects = objects_in(store, w.runtime, &location.at(""))?;

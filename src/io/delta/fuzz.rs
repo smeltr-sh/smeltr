@@ -1691,10 +1691,13 @@ impl Run {
         Ok(())
     }
 
-    /// The day's maintenance on a table whose files are aged as the seed draws, beside files that are not the table's:
-    /// one in a table of a longer name, and ones under a name that starts with `_` or `.`. Afterwards every file a commit
-    /// added or removed is still there, as are those not the table's. Of the files nothing names, the holder deleted
-    /// each one older than the table's retention of 7 days and kept each younger one; any other worker deleted none.
+    /// Ages the table's files as the seed draws, plants files that are not the table's (in a table whose name starts
+    /// with this one's, and under names starting with `_` or `.`), then runs the day's maintenance. Afterwards:
+    /// - every file a commit added or removed is still there;
+    /// - the planted files are still there;
+    /// - the assigned worker deleted each unreferenced file older than the table's
+    ///   `delta.deletedFileRetentionDuration`, and kept each younger one;
+    /// - a worker not assigned to the table deleted none.
     fn orphans_removed(&mut self) -> Result<(), String> {
         use futures_util::TryStreamExt;
         use object_store::ObjectStoreExt;
@@ -1742,7 +1745,7 @@ impl Run {
             }
             unreached.iter().map(|(k, _)| *k).partition(|k| ages[*k] > 7)
         };
-        // Every file a commit named, added or removed, that is in the bucket.
+        // Every file a commit added or removed that is in the bucket.
         let named: BTreeSet<String> = (self.replay(self.latest())?.files.keys())
             .map(|key| checkpoint::object(&root, key.split('\0').next().unwrap_or_default()))
             .map(|key| key.map(|k| k.to_string()))
