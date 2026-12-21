@@ -10,7 +10,7 @@ use std::borrow::Cow;
 
 use smeltr::core::variant::{self, Value};
 use smeltr::format::json_scan::{self, Scratch, Sink};
-use smeltr::format::spread::{self, Step};
+use smeltr::format::spread::{self, Arrives, Step};
 use smeltr::format::tag::{Bytes, Tag};
 use smeltr::format::{cef_scan, csv_scan, kv_scan, xml_scan};
 use smeltr::ops::convert;
@@ -27,12 +27,12 @@ struct CountingSink {
 }
 
 impl<'d> Sink<'d> for CountingSink {
-    fn enter(&mut self, _key: Cow<'d, str>, object: bool) -> Step {
+    fn enter(&mut self, _key: Cow<'d, str>, arrives: Arrives) -> Step {
         self.keys += 1;
-        match (self.keys % 2, object) {
+        match (self.keys % 2, arrives) {
             (0, _) => Step::Copy,
-            (_, true) => Step::Into,
-            (_, false) => Step::Whole,
+            (_, Arrives::Object) => Step::Into,
+            (_, _) => Step::Whole,
         }
     }
     type Leaf<'a> = Bytes<&'a mut Vec<u8>>;

@@ -18,10 +18,10 @@ use crate::format::bytes_text::BytesForm;
 use crate::format::tag::{self, Bytes, Emit, Tag};
 use crate::ops::convert::{parse_bool, parse_f64, parse_i64, read_time, round_i64, timeparse_duration};
 use crate::ops::timeparse::parse_epoch_digits;
+use crate::plan::config::TimeSource;
 
 /// The key an object type keeps text under, when text arrives in the object's place.
 pub(crate) const TEXT: &str = "#text";
-use crate::plan::config::TimeSource;
 
 /// One value on its way into a column: a text parser's field, a tag another parser typed already, or a value's
 /// encoded bytes (`core::variant`).

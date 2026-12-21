@@ -31,6 +31,15 @@ use crate::format::typed::{self, Cell, Slot, TypedBuilder};
 use crate::plan::compile::{Output, ParseObject};
 use crate::plan::tree;
 
+/// What the value at a key a source enters is, as far as the walk tells kinds apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arrives {
+    Object,
+    Text,
+    /// Any other value: a number, a bool, an array.
+    Other,
+}
+
 /// What a source does with the value of the key it entered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -367,9 +376,10 @@ impl<'d> Spread<'d> {
         self.reset();
     }
 
-    /// Enter `key` of the object the walk is at. `object` says the value is an object, which the walk can go into.
-    /// Each `enter` is followed by the value the step asks for and then `leave`.
-    pub(crate) fn enter(&mut self, key: Cow<'d, str>, object: bool) -> Step {
+    /// Enter `key` of the object the walk is at, whose value `arrives`: an object the walk can go into, text, or
+    /// another value. Each `enter` is followed by the value the step asks for and then `leave`. Text at a declared
+    /// object is entered at its `#text`, as the table converts it (`typed::TEXT`).
+    pub(crate) fn enter(&mut self, key: Cow<'d, str>, arrives: Arrives) -> Step {
         let mut n = 1;
         if self.split_dots && key.contains('.') {
             n = 0;
@@ -386,8 +396,22 @@ impl<'d> Spread<'d> {
         } else {
             self.push(key);
         }
+        if arrives == Arrives::Text && self.takes_text() {
+            self.push(Cow::Borrowed(typed::TEXT));
+            n += 1;
+        }
         self.groups.push(n);
-        self.decide(object)
+        self.decide(arrives == Arrives::Object)
+    }
+
+    /// Whether the walk's key is a declared object that takes text as its `#text`: one that names `#text`, or an
+    /// open one. A closed object that does not name it refuses the text.
+    fn takes_text(&self) -> bool {
+        let Some(n) = self.frames.last().and_then(|f| f.node) else {
+            return false;
+        };
+        let node = &self.nodes[n];
+        node.object.is_some_and(|o| !self.objects[o].closed) || node.children.find(typed::TEXT).is_some()
     }
 
     /// Leave the key `enter` entered last.
@@ -636,16 +660,21 @@ impl<'d> Spread<'d> {
         pool: &mut BufferPool,
     ) {
         for (k, v) in entries {
-            let object = variant::is_object(v);
-            match self.enter(key(k), object) {
+            let value = variant::read(v);
+            let arrives = match value {
+                Value::Object(_) => Arrives::Object,
+                Value::Str(_) => Arrives::Text,
+                _ => Arrives::Other,
+            };
+            match self.enter(key(k), arrives) {
                 Step::Into => {
-                    if let Value::Object(inner) = variant::read(v) {
+                    if let Value::Object(inner) = value {
                         self.walk(inner, key, pool);
                     }
                 }
                 Step::Whole => tag::emit(v, &mut self.whole(pool)),
-                Step::Copy if object && self.split_dots => {
-                    if let Value::Object(inner) = variant::read(v) {
+                Step::Copy if arrives == Arrives::Object && self.split_dots => {
+                    if let Value::Object(inner) = value {
                         self.walk(inner, key, pool);
                     }
                 }
