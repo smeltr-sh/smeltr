@@ -154,7 +154,11 @@ it.each<[string, DestinationDto]>([
 });
 
 it.each([
-  ['sourcetype', undefined, "A document's own sourcetype wins."],
+  [
+    'sourcetype',
+    undefined,
+    "Every record gets this sourcetype by default. A record's own sourcetype overwrites it. Leave it blank to send none.",
+  ],
   [
     'sourcetype',
     'raw',

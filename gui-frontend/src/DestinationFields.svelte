@@ -512,7 +512,8 @@
     {#each ['index', 'sourcetype', 'source', 'host'] as const as key (key)}
       {#snippet keyHelp()}
         {#if toEvent}
-          A document's own <code>{key}</code> wins.
+          Every record gets this <code>{key}</code> by default. A record's own <code>{key}</code> overwrites
+          it. Leave it blank to send none.
         {:else}
           Every record gets this <code>{key}</code>. Leave it blank to omit it from the request.
         {/if}
