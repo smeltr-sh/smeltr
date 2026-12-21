@@ -414,7 +414,7 @@ fn to_array(ctx: &mut Ctx, col: &Column, elem: &DataType) -> (Column, Option<Vec
 }
 
 /// A column of scalars as the scalar type `to`, each value read as a declared field reads it (`format::typed`). `None`
-/// where `col` holds arrays or objects, or one constant value.
+/// where `col` holds arrays or objects, or is constant.
 fn to_scalar(ctx: &mut Ctx, col: &Column, to: &DataType) -> Option<(Column, Option<Vec<u64>>)> {
     let len = col.len();
     let scalars = Scalars::of(col)?;
@@ -451,8 +451,8 @@ fn to_scalar(ctx: &mut Ctx, col: &Column, to: &DataType) -> Option<(Column, Opti
     Some((out, Some(refused)))
 }
 
-/// `col` as `to`, a row at a time, by the table a parser's declared field is read by (`format::tag::decode_column`),
-/// so a type means the same wherever it converts a value.
+/// `col` as `to`, a row at a time, by the declared-type table (`format::tag::decode_column`), which reads a parser's
+/// declared field, so a type means the same wherever it converts a value.
 fn by_table(ctx: &mut Ctx, col: &Column, to: &DataType, time: Option<&TimeSource>) -> (Column, Option<Vec<u64>>) {
     let (out, failed) = crate::format::tag::decode_column(col, to, time, ctx.now.as_micros(), ctx.pool);
     let refused = (!failed.is_empty()).then(|| {
@@ -683,6 +683,145 @@ mod tests {
         );
         out.reclaim(&mut pool);
         col.reclaim(&mut pool);
+    }
+
+    use crate::core::buffer::BufferPool;
+    use crate::core::error::ErrorSink;
+    use crate::format::tag::{self, Tag};
+    use crate::format::typed;
+    use crate::fuzz::{self, Rng};
+    use std::borrow::Cow;
+
+    /// A type nested up to `depth` deep. `held` is true for the type of the values converted, and gives each open
+    /// object a field no target has. The two types then always differ, so the values are converted rather than copied.
+    fn any_type(r: &mut Rng, depth: usize, held: bool) -> DataType {
+        match r.below(if depth == 0 { 7 } else { 12 }) {
+            0 => DataType::Bool,
+            1 => DataType::I64,
+            2 => DataType::F64,
+            3 => DataType::Str,
+            4 => DataType::DateTime,
+            5 => DataType::Duration,
+            6 => DataType::Bytes,
+            7 => DataType::Variant,
+            8 | 9 => DataType::Array(Box::new(any_type(r, depth - 1, held))),
+            _ => {
+                let open = r.chance(2);
+                let mut fields = vec![("a".to_string(), any_type(r, depth - 1, held))];
+                for name in ["b", TEXT] {
+                    if r.chance(2) {
+                        fields.push((name.to_string(), any_type(r, depth - 1, held)));
+                    }
+                }
+                if held && open {
+                    fields.push(("held".to_string(), DataType::I64));
+                }
+                DataType::Struct(fields, open)
+            }
+        }
+    }
+
+    /// A value of `ty`, or a null. No float is infinite or NaN. An object whose only values were such floats would
+    /// convert to text two ways: to null by column, and to `{}` by the declared-type table.
+    fn any_value(r: &mut Rng, ty: &DataType) -> Option<Tag<'static>> {
+        let texts = [
+            "",
+            " ",
+            "7",
+            " 42 ",
+            "2.5",
+            "true",
+            "abc",
+            "2026-10-11T13:00:00Z",
+            "1700000000",
+            "AAEC",
+            "1h",
+        ];
+        if r.chance(6) {
+            return None;
+        }
+        Some(match ty {
+            DataType::Bool => Tag::Bool(r.chance(2)),
+            DataType::I64 => Tag::I64(*r.pick(&[0, 1, -7, 1_700_000_000, i64::MAX, i64::MIN])),
+            DataType::F64 => Tag::F64(*r.pick(&[0.0, -0.0, 2.5, -2.5, 1.7e9, 9.3e18, 1e300])),
+            DataType::Str => Tag::Str(Cow::Borrowed(*r.pick(&texts))),
+            DataType::DateTime => Tag::DateTime(*r.pick(&[0, 1_700_000_000_123_456, -5])),
+            DataType::Duration => Tag::Duration(*r.pick(&[0, 5_000, -1])),
+            DataType::Bytes => Tag::Bytes(Cow::Borrowed(*r.pick(&[&b""[..], b"\xff\x00", b"abc"]))),
+            DataType::Array(elem) => Tag::Array((0..r.below(4)).map(|_| any_value(r, elem)).collect()),
+            DataType::Struct(fields, open) => {
+                let mut object: Vec<(Cow<str>, Tag)> = Vec::new();
+                for (name, ty) in fields {
+                    object.extend(any_value(r, ty).map(|v| (Cow::Owned(name.clone()), v)));
+                }
+                if *open && r.chance(2) {
+                    object.push(("extra".into(), Tag::Str("9".into())));
+                }
+                Tag::Object(object)
+            }
+            _ => match r.below(3) {
+                0 => Tag::I64(4),
+                1 => Tag::Str("8".into()),
+                _ => Tag::Array(vec![Some(Tag::I64(1)), None]),
+            },
+        })
+    }
+
+    /// A typed column converts a column at a time, and a parser's declared field a row at a time: both must give every
+    /// row the same value, and refuse the same rows.
+    #[test]
+    fn a_typed_column_converts_as_the_table_does() {
+        const ROWS: usize = 12;
+        let scalars = ["bool", "i64", "f64", "str", "datetime", "duration", "bytes"];
+        let targets = scalars.into_iter().chain(["array", "object"]);
+        let mut reached = fuzz::Coverage::new(
+            targets
+                .flat_map(|to| [format!("{to} fits"), format!("{to} refused")])
+                .filter(|name| name != "str refused"),
+        );
+        fuzz::run(0..20_000, |seed| {
+            let mut r = Rng::seeded(seed);
+            let (from, to) = (any_type(&mut r, 2, true), any_type(&mut r, 2, false));
+            if from == DataType::Variant || !crate::plan::resolve::coercible(&from, &to) {
+                return Ok(());
+            }
+            let values: Vec<_> = (0..ROWS).map(|_| any_value(&mut r, &from)).collect();
+            let mut pool = BufferPool::new();
+            let mut errors = ErrorSink::new();
+            let cells = values.iter().map(|v| v.as_ref().map(Cell::Tag));
+            let (col, _) = typed::build(cells, ROWS, &from, None, 0, &mut pool);
+            let mut ctx = Ctx::new(&mut pool, &mut errors);
+            let (out, refused) = coerce_with_refusals(&mut ctx, &col, &to, None);
+            let (want, failed) = tag::decode_column(&col, &to, None, ctx.now.as_micros(), ctx.pool);
+            let mut differs = None;
+            for row in 0..ROWS {
+                let refused = refused.as_ref().is_some_and(|r| bits::get_row(r, row));
+                let got = (tag::row_tag(&out, row), refused);
+                let want = (tag::row_tag(&want, row), failed.iter().any(|(r, _)| *r == row));
+                if got != want {
+                    let value = tag::row_tag(&col, row);
+                    let (from, to) = (from.spell(), to.spell());
+                    differs = Some(format!(
+                        "{from} as {to}: {value:?} gave {got:?}, and the table {want:?}"
+                    ));
+                }
+                let name = match &to {
+                    DataType::Array(_) => "array".to_string(),
+                    DataType::Struct(..) => "object".to_string(),
+                    to => to.spell().to_string(),
+                };
+                if refused {
+                    reached.reach(format!("{name} refused"));
+                } else if got.0.is_some() {
+                    reached.reach(format!("{name} fits"));
+                }
+            }
+            for column in [col, out, want] {
+                column.reclaim(&mut pool);
+            }
+            differs.map_or(Ok(()), Err)
+        });
+        reached.assert_complete();
     }
 
     /// A blank text is clean only where blank is what failed to read: `encode("", "bogus")` names no charset.

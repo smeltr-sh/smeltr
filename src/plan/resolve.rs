@@ -9,7 +9,6 @@
 //! They cannot be cleanly separated because each depends on the last: a field's type comes from its slot, and an
 //! operator's type comes from its operands'.
 
-use crate::format::typed;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
@@ -19,6 +18,7 @@ use crate::expr::ast::{Expr, ExprKind, PatternSrc, Site, Span, Value};
 use crate::expr::inline::PRELUDE_FUNCTIONS;
 use crate::expr::ir::{Ir, IrKind, Layer};
 use crate::expr::parse::{STATEMENT_CALLS, index_of};
+use crate::format::typed;
 use crate::ops::objectops::ObjectOp;
 use crate::ops::stdfuncs::{Arg, Param, Ret, StdFunc};
 use crate::ops::{BinOp, UnOp, table};
@@ -1275,12 +1275,14 @@ pub(crate) fn coercible(from: &DataType, to: &DataType) -> bool {
         Bytes => matches!(from, Str | Bytes),
         // Every value is one; nothing is refused.
         Variant => true,
+        // A value that is no array is the array's one element.
         Array(t) => match from {
             Array(f) => coercible(f, t),
             one => coercible(one, t),
         },
         // The unclaimed fields coerce value by value, each as a variant's would, so they never refuse the pair.
         Struct(fields, open) => match from {
+            // Text is the object's `#text`.
             Str if typed::takes_text(*open, fields.iter().map(|(n, _)| n.as_str())) => {
                 fields.iter().all(|(name, t)| name != typed::TEXT || coercible(from, t))
             }

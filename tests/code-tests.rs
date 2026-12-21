@@ -2044,7 +2044,8 @@ fn an_empty_array_meets_nothing_but_an_array() {
         ),
         (
             "let xs: array<i64> = []; for (let e of items) { xs = e; } out = xs;",
-            "`e` is i64, not array<i64>; to change the type of `xs`, write `xs: i64 = e`",
+            "`e` is i64, not array<i64>; to convert the value, write `e as array<i64>`; to change the type of `xs`, \
+             write `xs: i64 = e`",
         ),
     ] {
         let e = err(vec![code(0, &json("items: array<i64>;")), code(1, body)]);

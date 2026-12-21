@@ -264,7 +264,7 @@ pub fn decode(v: Encoded<'_>) -> Option<Tag<'_>> {
 }
 
 /// A column converted to `ty` by the declared-type table (`typed::TypedBuilder`): each row that does not fit is
-/// null and returned. Its datetimes read as `time` says, and one read with no year takes its year from `now`.
+/// null, and its row number is returned. Its datetimes read as `time` says, and one read with no year takes its year from `now`.
 pub(crate) fn decode_column(
     col: &Column,
     ty: &DataType,
@@ -308,7 +308,7 @@ pub fn to_variant(col: &Column, pool: &mut BufferPool) -> Column {
     encode_column(&values, pool)
 }
 
-/// A column of scalars, its type matched once, each row read as a tag. A null row reads as whatever its place holds.
+/// A column of scalars, its type matched once, each row read as a tag. The value read from a null row is unspecified.
 pub(crate) enum Scalars<'a> {
     Bool(&'a [u64]),
     I64(&'a [i64]),
@@ -320,7 +320,7 @@ pub(crate) enum Scalars<'a> {
 }
 
 impl<'a> Scalars<'a> {
-    /// `None` for a column of any other type, or one constant.
+    /// `None` for a column of any other type or a constant column.
     pub(crate) fn of(col: &'a Column) -> Option<Self> {
         Some(match col.data_type() {
             DataType::Bool => Scalars::Bool(col.bool().ok()?.values),

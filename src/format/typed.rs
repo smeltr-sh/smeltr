@@ -775,7 +775,8 @@ pub(crate) fn time_of(cell: Cell<'_, '_>, format: Option<&str>, hint: &mut usize
     }
 }
 
-/// A number is a count of microseconds.
+/// A number is a count of microseconds. `None` for text that is no duration, a number outside `i64`, and a value of any
+/// other type.
 #[inline(always)]
 pub(crate) fn duration_of(cell: Cell<'_, '_>) -> Option<i64> {
     match cell {
