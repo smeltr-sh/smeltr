@@ -4766,7 +4766,7 @@ test('A10: a PostgreSQL destination is added from its form and saved as the lead
   await admin.setViewportSize({ width: 1920, height: 1080 });
   await admin.screenshot({ path: test.info().outputPath('postgres-destination-form.png') });
   await dialog.getByRole('button', { name: 'About table', exact: true }).click();
-  await expect(admin.getByText(/Create it first/)).toBeVisible();
+  await expect(admin.getByText(/Create the table first/)).toBeVisible();
   await admin.screenshot({ path: test.info().outputPath('postgres-destination-table-help.png') });
   await dialog.getByRole('button', { name: 'About table', exact: true }).click();
   await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
