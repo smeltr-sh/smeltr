@@ -3,6 +3,15 @@
 //! `SMELTR_LIVE_TESTS=required` (set by `just check-live`) turns a missing
 //! service into a failure.
 
+/// How long maintenance waits between runs while a fuzzer's writers commit.
+pub const MAINTAIN_EVERY: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Runs `maintenance` on every table a writer here has open, as the worker the leader gives them to does.
+pub fn maintain(maintenance: smeltr::io::table::Maintenance) {
+    smeltr::io::table::hold(smeltr::io::table::listed());
+    smeltr::io::table::maintain_now(maintenance);
+}
+
 /// The address of a live Kafka broker, or `None` to skip this test.
 pub fn kafka(test_name: &str) -> Option<String> {
     service(test_name, "KAFKA_TEST_BROKERS", "a Kafka broker (`just live-up`)")
@@ -60,6 +69,42 @@ pub fn iceberg(test_name: &str) -> Option<String> {
         "ICEBERG_TEST_CATALOG",
         "an Iceberg REST catalog (`just live-up`)",
     )
+}
+
+/// The base URL of a live Trino, which reads the Iceberg fixture's tables and Delta tables in SeaweedFS, or `None` to
+/// skip this test.
+pub fn trino(test_name: &str) -> Option<String> {
+    service(test_name, "TRINO_TEST_URL", "Trino (`just live-up`)")
+}
+
+/// The rows Trino at `url` answers `sql` with, each a JSON array of its columns. Err with Trino's message when the
+/// query fails.
+pub fn trino_query(url: &str, sql: &str) -> Result<Vec<Vec<serde_json::Value>>, String> {
+    let mut answer: serde_json::Value = ureq::post(format!("{url}/v1/statement"))
+        .header("X-Trino-User", "smeltr-live")
+        .send(sql)
+        .map_err(|e| e.to_string())?
+        .body_mut()
+        .read_json()
+        .map_err(|e| e.to_string())?;
+    let mut rows = Vec::new();
+    loop {
+        if let Some(error) = answer.get("error") {
+            return Err(format!("{sql}: {}", error["message"]));
+        }
+        if let Some(data) = answer["data"].as_array() {
+            rows.extend(data.iter().map(|row| row.as_array().cloned().unwrap_or_default()));
+        }
+        let Some(next) = answer["nextUri"].as_str() else {
+            return Ok(rows);
+        };
+        answer = ureq::get(next)
+            .call()
+            .map_err(|e| e.to_string())?
+            .body_mut()
+            .read_json()
+            .map_err(|e| e.to_string())?;
+    }
 }
 
 /// A live git host with Git LFS: its base URL, and `user:password` for its API. `None` to skip.

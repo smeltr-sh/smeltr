@@ -373,6 +373,56 @@ fn mapped_type(arrow: &Arrow, table: &Type, nested: Option<&Map<String, Value>>,
     }
 }
 
+/// `field` as a data file of the table holds it, at any depth: under its physical name, with its column id, of the type
+/// Parquet's own type reads as (`table::for_each_batch`). Err for a type this writer does not know.
+pub(crate) fn file_field(field: &StructField) -> Result<Field, String> {
+    let nested = field.metadata.get(NESTED_IDS).and_then(Value::as_object);
+    let data_type = file_type(&field.data_type, nested, field.physical_name())?;
+    let field_in_file = Field::new(field.physical_name(), data_type, field.nullable);
+    Ok(with_id(field_in_file, field.column_id()))
+}
+
+/// `ty` as a data file holds it, a list's or a map's parts carrying their ids from `nested`, the ids of the nearest
+/// struct field's arrays, under `key` and the part's name.
+fn file_type(ty: &Type, nested: Option<&Map<String, Value>>, key: &str) -> Result<Arrow, String> {
+    let part = |name: &str, ty: &Type, nullable: bool| {
+        let key = format!("{key}.{name}");
+        let id = nested.and_then(|ids| ids.get(&key)).and_then(Value::as_i64);
+        Ok::<_, String>(with_id(Field::new(name, file_type(ty, nested, &key)?, nullable), id))
+    };
+    Ok(match ty {
+        Type::Struct(s) => Arrow::Struct(s.fields.iter().map(file_field).collect::<Result<Fields, String>>()?),
+        Type::Array { element, contains_null } => Arrow::List(Arc::new(part("element", element, *contains_null)?)),
+        Type::Map {
+            key: k,
+            value,
+            value_contains_null,
+        } => {
+            let entries = Fields::from(vec![
+                part("key", k, false)?,
+                part("value", value, *value_contains_null)?,
+            ]);
+            Arrow::Map(Arc::new(Field::new("key_value", Arrow::Struct(entries), false)), false)
+        }
+        Type::Primitive(p) if p == VARIANT => variant_group(),
+        Type::Primitive(p) => match (kind(p), decimal(p)) {
+            (Some(kind), _) => default::arrow(&kind),
+            (None, Some((precision, scale))) => Arrow::Decimal128(precision, scale),
+            (None, None) => {
+                return Err(format!(
+                    "the table holds a column of type {p}, which this writer does not read"
+                ));
+            }
+        },
+    })
+}
+
+/// The precision and scale of the primitive the log names `t`, when it is a decimal.
+fn decimal(t: &str) -> Option<(u8, i8)> {
+    let (p, s) = t.strip_prefix("decimal(")?.strip_suffix(')')?.split_once(',')?;
+    Some((p.trim().parse().ok()?, s.trim().parse().ok()?))
+}
+
 fn with_id(field: Field, id: Option<i64>) -> Field {
     let Some(id) = id else { return field };
     let mut metadata = field.metadata().clone();
@@ -613,10 +663,6 @@ pub(crate) fn not_iceberg(schema: &StructType) -> Option<String> {
 fn iceberg_widens(from: &str, to: &str) -> bool {
     let integers = ["byte", "short", "integer", "long"];
     let rank = |t: &str| integers.iter().position(|i| *i == t);
-    let decimal = |t: &str| {
-        let (p, s) = t.strip_prefix("decimal(")?.strip_suffix(')')?.split_once(',')?;
-        Some((p.trim().parse::<u32>().ok()?, s.trim().parse::<u32>().ok()?))
-    };
     rank(from).zip(rank(to)).is_some_and(|(from, to)| from < to)
         || (from, to) == ("float", "double")
         || decimal(from)
@@ -1992,6 +2038,45 @@ mod tests {
         ] {
             assert_eq!(iceberg_widens(from, to), widens, "{from} to {to}");
         }
+    }
+
+    #[test]
+    fn a_tables_column_is_read_from_its_files_under_its_physical_name_and_ids() {
+        let schema = StructType::parse(
+            &json!({"type": "struct", "fields": [
+                {"name": "a", "type": "decimal(12,2)", "nullable": true, "metadata": {
+                    "delta.columnMapping.id": 1, "delta.columnMapping.physicalName": "col-a"}},
+                {"name": "m", "nullable": true, "type": {"type": "map", "keyType": "string", "valueContainsNull": true,
+                    "valueType": {"type": "struct", "fields": [{"name": "x", "type": "integer", "nullable": true,
+                        "metadata": {"delta.columnMapping.id": 3, "delta.columnMapping.physicalName": "col-x"}}]}},
+                    "metadata": {"delta.columnMapping.id": 2, "delta.columnMapping.physicalName": "col-m",
+                        "delta.columnMapping.nested.ids": {"col-m.key": 4, "col-m.value": 5}}},
+                {"name": "t", "type": "timestamp_ntz", "nullable": false, "metadata": {}},
+                {"name": "g", "type": "geometry", "nullable": true, "metadata": {}}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let id = |field: Field, id: i64| {
+            let id = std::collections::HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())]);
+            field.with_metadata(id)
+        };
+        let x = id(Field::new("col-x", Arrow::Int32, true), 3);
+        let entries = vec![
+            id(Field::new("key", Arrow::Utf8, false), 4),
+            id(Field::new("value", Arrow::Struct(vec![x].into()), true), 5),
+        ];
+        let map = Arrow::Map(
+            Arc::new(Field::new("key_value", Arrow::Struct(entries.into()), false)),
+            false,
+        );
+        let files: Vec<Result<Field, String>> = schema.fields.iter().map(file_field).collect();
+
+        assert_eq!(files[0], Ok(id(Field::new("col-a", Arrow::Decimal128(12, 2), true), 1)));
+        assert_eq!(files[1], Ok(id(Field::new("col-m", map, true), 2)));
+        let ntz = Arrow::Timestamp(arrow_schema::TimeUnit::Microsecond, None);
+        assert_eq!(files[2], Ok(Field::new("t", ntz, false)));
+        assert!(files[3].is_err());
     }
 
     #[test]
