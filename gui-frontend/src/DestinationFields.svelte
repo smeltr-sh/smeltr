@@ -274,7 +274,7 @@
       <ConnectorAccess store="eventHubs" value={destination} show="advanced" />
       <Field field="compression" label="compression">
         {#snippet help()}
-          Compresses each batch sent to Event Hubs, when the namespace takes gzip.
+          How each batch is compressed. gzip is recommended if your Event Hubs tier supports it.
         {/snippet}
         <select
           value={destination.compression ?? 'none'}

@@ -1864,6 +1864,19 @@ impl CompressionDto {
         *self == CompressionDto::Zstd
     }
 
+    /// The default of a destination that POSTs requests.
+    pub(crate) fn of_requests<const GZIP_BY_DEFAULT: bool>() -> Self {
+        if GZIP_BY_DEFAULT {
+            CompressionDto::Gzip
+        } else {
+            CompressionDto::None
+        }
+    }
+
+    pub(crate) fn is_of_requests<const GZIP_BY_DEFAULT: bool>(&self) -> bool {
+        *self == Self::of_requests::<GZIP_BY_DEFAULT>()
+    }
+
     /// The levels this codec takes where `by` compresses, lowest first, and the one it is given when none is set;
     /// `None` for a codec that takes none there.
     pub(crate) fn levels(self, by: Compressor) -> Option<(std::ops::RangeInclusive<u8>, u8)> {
@@ -1904,12 +1917,18 @@ impl CompressionDto {
     }
 }
 
-/// How a destination that POSTs requests compresses each body: `compression`, none (the default) or gzip, and gzip's
-/// `compressionLevel`. Checked and read by the loader (`load::shared`).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) type GzipByDefaultDto = RequestCompressionDto<true>;
+pub(crate) type PlainByDefaultDto = RequestCompressionDto<false>;
+
+/// How a destination that POSTs requests compresses each body: `compression`, none or gzip, and gzip's
+/// `compressionLevel`. The loader (`load::shared`) checks and reads them, and each kind sets its own default.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct RequestCompressionDto {
-    #[serde(default, skip_serializing_if = "CompressionDto::is_default")]
+pub(crate) struct RequestCompressionDto<const GZIP_BY_DEFAULT: bool> {
+    #[serde(
+        default = "CompressionDto::of_requests::<GZIP_BY_DEFAULT>",
+        skip_serializing_if = "CompressionDto::is_of_requests::<GZIP_BY_DEFAULT>"
+    )]
     pub(crate) compression: CompressionDto,
     /// When absent, gzip's default level (`CompressionDto::levels`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

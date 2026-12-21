@@ -5488,8 +5488,8 @@
           {
             "name": "compression",
             "type": "string",
-            "default": "none",
-            "examples": ["gzip"],
+            "default": "gzip",
+            "examples": ["none"],
             "what": "How it compresses each request body.",
             "values": [
               {
@@ -5735,8 +5735,8 @@
           {
             "name": "compression",
             "type": "string",
-            "default": "none",
-            "examples": ["gzip"],
+            "default": "gzip",
+            "examples": ["none"],
             "what": "How it compresses each request body.",
             "values": [
               {
@@ -6400,8 +6400,8 @@
           {
             "name": "compression",
             "type": "string",
-            "default": "none",
-            "examples": ["gzip"],
+            "default": "gzip",
+            "examples": ["none"],
             "what": "How it compresses each request body.",
             "values": [
               {

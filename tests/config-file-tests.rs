@@ -2297,10 +2297,9 @@ fn a_minimal_splunk_hec_destination_loads_with_the_defaults() {
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
 }
 
-/// Elasticsearch and Splunk HEC take the HTTP destination's compression: none unless set, gzip at a level, no other
-/// codec.
+/// Elasticsearch, Splunk HEC and OTLP compress with gzip unless told not to, at a level, and take no other codec.
 #[test]
-fn elasticsearch_and_splunk_hec_compress_with_gzip_alone() {
+fn elasticsearch_splunk_hec_and_otlp_compress_with_gzip_alone() {
     use smeltr::io::settings::{DestinationKind, IgzipLevel};
 
     let es = |extra: &str| {
@@ -2310,19 +2309,27 @@ fn elasticsearch_and_splunk_hec_compress_with_gzip_alone() {
             r#"{"id":"r","source":"s","pipeline":"p","deliver":[{"to":["out"]}]}"#,
         )
     };
+    let otlp = |extra: &str| {
+        cfg(
+            &format!(r#"{{"id":"out","type":"otlp","url":"https://collector:4318"{extra}}}"#),
+            EMPTY_PIPELINE,
+            r#"{"id":"r","source":"s","pipeline":"p","deliver":[{"to":["out"]}]}"#,
+        )
+    };
     let gzip = |json: &str| match &load_str(json).expect("must load").topology.destinations[0].kind {
         DestinationKind::Elasticsearch(e) => e.gzip,
         DestinationKind::SplunkHec(h) => h.gzip,
-        other => panic!("expected Elasticsearch or Splunk HEC, got {other:?}"),
+        DestinationKind::Otlp(o) => o.http.gzip,
+        other => panic!("expected Elasticsearch, Splunk HEC or OTLP, got {other:?}"),
     };
-    let configs: [&dyn Fn(&str) -> String; 2] = [&es, &hec_config];
+    let configs: [&dyn Fn(&str) -> String; 3] = [&es, &hec_config, &otlp];
     for config in configs {
-        // At the current version, which no upgrade step brings a level into range for.
-        let config = |extra: &str| {
-            let current = format!(r#""version":{}"#, smeltr::config_file::CURRENT_VERSION);
-            config(extra).replacen(r#""version":1"#, &current, 1)
-        };
-        assert_eq!(gzip(&config("")), None);
+        assert_eq!(gzip(&config("")), None, "a file saved while the default was none");
+        // At the current version, which no upgrade step names a codec or brings a level into range for.
+        let config = |extra: &str| current(&config(extra));
+        assert_eq!(gzip(&config("")), IgzipLevel::new(1));
+        assert_eq!(gzip(&config(r#","compression":"none""#)), None);
+        assert_eq!(gzip(&config(r#","compressionLevel":3"#)), IgzipLevel::new(3));
         assert_eq!(gzip(&config(r#","compression":"gzip""#)), IgzipLevel::new(1));
         assert_eq!(
             gzip(&config(r#","compression":"gzip","compressionLevel":3"#)),
@@ -2331,7 +2338,7 @@ fn elasticsearch_and_splunk_hec_compress_with_gzip_alone() {
         for (extra, says) in [
             (r#","compression":"zstd""#, "none or gzip"),
             (r#","compression":"gzip","compressionLevel":4"#, "gzip takes levels"),
-            (r#","compressionLevel":3"#, "does not take"),
+            (r#","compression":"none","compressionLevel":3"#, "does not take"),
         ] {
             let e = refusal(&config(extra));
             assert!(e.contains(says), "{extra}: {e}");

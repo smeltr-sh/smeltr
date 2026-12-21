@@ -280,12 +280,13 @@ fn smeltr_gzips_at_most_3(destination: &mut Value) {
     }
 }
 
-/// Version 7: a saved destination that names no codec keeps its former one, gzip for files and none for Kafka. A new
-/// destination defaults to zstd.
+/// Version 7: a saved destination that names no codec keeps its former one, gzip for files and none for the rest. A new
+/// destination defaults to zstd for files and Kafka, to gzip for Elasticsearch, Splunk and OTLP, and to none for the
+/// rest.
 fn names_the_codec_it_defaulted_to(destination: &mut Value) {
     let codec = match destination.get("type").and_then(Value::as_str) {
         Some("s3" | "gcs" | "azureBlob" | "sftp") => "gzip",
-        Some("kafka") => "none",
+        Some("kafka" | "elasticsearch" | "splunkHec" | "otlp") => "none",
         _ => return,
     };
     if destination.get("compression").is_none() {
@@ -402,6 +403,7 @@ mod tests {
         };
         let mut v6 = json!({"version": 6, "destinations": [
             unnamed("s3"), unnamed("gcs"), unnamed("azureBlob"), unnamed("sftp"), unnamed("kafka"),
+            unnamed("elasticsearch"), unnamed("splunkHec"), unnamed("otlp"),
             leveled(None), named("s3", "snappy"), named("kafka", "zstd"),
             unnamed("eventHubs"), unnamed("http"), unnamed("delta"), unnamed("iceberg")]});
         file(&mut v6);
@@ -409,7 +411,8 @@ mod tests {
             v6,
             json!({"version": CURRENT_VERSION, "destinations": [
                 named("s3", "gzip"), named("gcs", "gzip"), named("azureBlob", "gzip"), named("sftp", "gzip"),
-                named("kafka", "none"), leveled(Some("gzip")), named("s3", "snappy"), named("kafka", "zstd"),
+                named("kafka", "none"),
+                named("elasticsearch", "none"), named("splunkHec", "none"), named("otlp", "none"), leveled(Some("gzip")), named("s3", "snappy"), named("kafka", "zstd"),
                 unnamed("eventHubs"), unnamed("http"), unnamed("delta"), unnamed("iceberg")]})
         );
     }
@@ -503,7 +506,8 @@ mod tests {
                     {"id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"},
                     {"id": "h", "type": "eventHubs", "namespace": "n", "eventHub": "e"}],
                 "destinations": [
-                    {"id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i"},
+                    {"id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i",
+                     "compression": "none"},
                     {"id": "lake", "type": "s3", "bucket": "b", "format": "parquet", "compression": "gzip"}]})
         );
     }

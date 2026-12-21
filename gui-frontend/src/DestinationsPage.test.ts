@@ -80,6 +80,17 @@ describe('the HTTP Advanced marker', () => {
     expect(httpModified({ ...http(), stallAfterSecs: 5 })).toBe(true);
   });
 
+  it('is on for the codec that is not the kind’s default: none over HTTP, gzip to OTLP', () => {
+    const otlp: Extract<DestinationDto, { type: 'otlp' }> = {
+      id: 'o',
+      type: 'otlp',
+      url: 'https://x',
+    };
+    expect(httpModified(otlp)).toBe(false);
+    expect(httpModified({ ...otlp, compression: 'gzip' })).toBe(false);
+    expect(httpModified({ ...otlp, compression: 'none' })).toBe(true);
+  });
+
   it('is on for a zone URL, on each kind that shows one', () => {
     const zoneUrls = { 'us-east-1a': 'https://a' };
     expect(httpModified({ ...http(), zoneUrls })).toBe(true);

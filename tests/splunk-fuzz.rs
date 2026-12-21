@@ -36,7 +36,7 @@ use crate::harness::fuzz::Rng;
 use crate::harness::http::gunzip;
 use crate::live;
 
-const SEEDS: u64 = 300;
+const SEEDS: u64 = 400;
 const LIVE_SEEDS: u64 = 24;
 
 const KIB: u64 = 1024;
@@ -269,7 +269,7 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target) -> Draw {
         }
     }
 
-    destination::draw_request_compression(rng, cov, &mut d);
+    destination::draw_request_compression(rng, cov, &mut d, "gzip");
 
     for key in ["index", "sourcetype", "source", "host"] {
         // Splunk parses a raw line by its sourcetype, and `_json` is one line one event whatever the line holds.
@@ -506,7 +506,9 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Broken {
             set("format", json!(rng.pick(&["ndjson", "JSON", "raw"])));
             Broken::Unread
         }
-        "compression" | "compressionLevel" => Broken::Field(Some(destination::break_request_compression(rng, d, what))),
+        "compression" | "compressionLevel" => {
+            Broken::Field(Some(destination::break_request_compression(rng, d, what, "gzip")))
+        }
         other => unreachable!("{other}"),
     }
 }
@@ -673,7 +675,7 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     );
     expect(
         "compression",
-        format!("{:?}", destination::drawn_request_compression(d)),
+        format!("{:?}", destination::drawn_request_compression(d, "gzip")),
         format!("{:?}", c.gzip),
     );
     expect(

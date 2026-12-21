@@ -651,7 +651,7 @@ export type DestinationSettings =
       action?: BulkAction;
       /** The row field each document's id is read from. Absent is `__destination.id`. */
       idField?: string;
-      /** Absent is `none`. */
+      /** Absent is `gzip`. */
       compression?: HttpCompression;
       compressionLevel?: number;
       inFlight?: number;
@@ -682,7 +682,7 @@ export type DestinationSettings =
        * `bytes`. */
       field?: string;
       acknowledgement?: SplunkAcknowledgement;
-      /** Absent is `none`. */
+      /** Absent is `gzip`. */
       compression?: HttpCompression;
       compressionLevel?: number;
       inFlight?: number;
@@ -721,7 +721,7 @@ export type DestinationSettings =
       url: string;
       /** The signal it sends. Absent is `logs`. */
       signal?: OtlpSignal;
-      /** Absent is `none`. */
+      /** Absent is `gzip`. */
       compression?: HttpCompression;
       compressionLevel?: number;
     })
