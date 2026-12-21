@@ -28,7 +28,7 @@
           },
           {
             "text": "Scripts that save an S3, GCS, Azure Blob, SFTP or Kafka destination without `compression`: after the upgrade, these destinations compress with zstd. To keep the previous compression, set `compression` to `gzip` for S3, GCS, Azure Blob and SFTP, and to `none` for Kafka. Destinations saved before the upgrade keep their compression.",
-            "prs": []
+            "prs": [1672]
           }
         ]
       },
