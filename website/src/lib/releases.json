@@ -66,6 +66,10 @@
           {
             "text": "To parse Common Event Format (CEF) logs, choose CEF in a Parser step. Declare fields manually or select Suggest fields. When you start a pipeline from a CEF capture, Smeltr now adds a Parser step instead of a Code step.",
             "prs": [1651]
+          },
+          {
+            "text": "Use `htmlDecode()` to decode HTML character references without removing tags. It decodes plain text too: `A &amp; B` becomes `A & B`.",
+            "prs": [1653]
           }
         ]
       },

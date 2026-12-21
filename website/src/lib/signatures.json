@@ -151,6 +151,12 @@
       "result": "i64"
     }
   ],
+  "htmlDecode": [
+    {
+      "params": "(str)",
+      "result": "str"
+    }
+  ],
   "htmlStrip": [
     {
       "params": "(str)",
