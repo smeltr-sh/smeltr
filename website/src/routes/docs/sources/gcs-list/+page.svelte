@@ -93,7 +93,7 @@
       for discovery.
     </li>
     <li>
-      Find the line at the destination. Check the worker column on Sources for the assigned worker.
+      Find the line at the destination. Check the worker column on Routes for the assigned worker.
     </li>
     <li>
       Check the object after delivery. With <code>keep</code>, it stays in place and the worker

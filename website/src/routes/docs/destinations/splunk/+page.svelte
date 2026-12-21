@@ -90,18 +90,23 @@
             <code>_time</code>, <code>host</code>, <code>source</code> and
             <code>sourcetype</code> file the event; the destination's settings fill in any it lacks.
             <code>_time</code>
-            is Unix seconds or a datetime. <code>__destination.index</code> picks the index.</td
+            is Unix seconds or a datetime.</td
           ></tr
         >
         <tr
           ><th scope="row">raw</th><td
-            >Each record is sent as one line of text. Every line gets the destination's index, host,
-            source and sourcetype.</td
+            >Each record is sent as one line of text. Every line gets the destination's host, source
+            and sourcetype.</td
           ></tr
         >
       </tbody>
     </table>
   </div>
+  <p>
+    Both endpoints use the index you set on the destination. If you leave it blank, Splunk uses the
+    HEC token’s default index. To send an individual record to a different index, set
+    <code>__destination.index</code> in your pipeline. Make sure the token can write to that index.
+  </p>
   <h3 id="acknowledgement">Acknowledgement</h3>
   <div class="table-scroll">
     <table>

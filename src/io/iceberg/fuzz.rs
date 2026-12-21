@@ -148,6 +148,9 @@ const COVERED: &[&str] = &[
     "table gc off",
     "snapshots expired",
     "files compacted",
+    "compacted after a deletion vector",
+    "compacted after a position delete file",
+    "compacted after an equality delete",
     "table maintenance off",
     "table not assigned",
     "table bloom filter ndv",
@@ -1069,6 +1072,112 @@ fn spec_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
         return Err(format!("no batch was written again by the new spec: {ids:?}"));
     }
     reached.push("spec changed by another writer".into());
+    Ok(())
+}
+
+/// Another writer deletes rows from an unpartitioned table by a deletion vector, a position delete file or an equality
+/// delete, as the seed picks. Once compaction rewrites the table's files, the table holds every row that was not
+/// deleted, once.
+fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
+    use super::compact::tests::{commit_deletes, deletion_vector, equality_delete, position_delete};
+    use crate::io::iceberg::manifest::FileContent;
+    let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
+    let config = IcebergDestinationConfig {
+        catalog: serve(fake.clone()),
+        file_interval: SHORT_INTERVAL,
+        changes: TableChanges::ALL,
+        partition_by: Vec::new(),
+        ..w.config.clone()
+    };
+    // The other writer opens the table first, which creates the table. It can then be set to format version 3 before
+    // any row is written.
+    let mut other = committer(&config, w.d, w.secrets, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
+    let how = rng.below(3);
+    // A deletion vector needs format version 3.
+    if how == 0 {
+        let mut fake = fake.lock();
+        let table = fake.table.as_mut().ok_or("no table was made")?;
+        table.format_version = 3;
+        table.next_row_id = Some(0);
+    }
+    let mut dest = writer(&config, w.d, w.secrets, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
+    let mut taken = Vec::new();
+    // A file for each batch, so compaction has small files to rewrite.
+    for batch in 1..=3u64 {
+        let rows: Vec<_> = (0..1 + rng.below(8))
+            .map(|i| {
+                let id = batch as i64 * 100 + i as i64;
+                let mut row = BTreeMap::from([("id".to_string(), Val::Long(id))]);
+                for (leaf, kind) in w.leaves.iter().skip(1) {
+                    row.insert(leaf.clone(), value(rng, kind));
+                }
+                taken.push(id);
+                Some(row)
+            })
+            .collect();
+        let (refused, _) = drive_one(&mut dest, w.record, w.leaves, batch, &rows)?;
+        if !refused.is_empty() {
+            return Err(format!("batch {batch}: rows {refused:?} were refused"));
+        }
+    }
+    drop(dest);
+    other.reload()?;
+    // The ids of each live data file's rows, by position.
+    let data_ids = |other: &IcebergCommitter| -> Result<Vec<(String, Vec<i64>)>, String> {
+        let live = super::tests::live_files(other);
+        let mut files = Vec::new();
+        for entry in live.iter().filter(|e| e.content == FileContent::Data) {
+            let key = other.location.key_of(&entry.file_path)?;
+            let bytes = (w.runtime)
+                .block_on(async { store.get(&key).await?.bytes().await })
+                .map_err(|e| format!("{}: {e}", entry.file_path))?;
+            let ids = (file_rows(bytes.to_vec(), w.leaves)?.iter())
+                .map(|row| match row.get("id") {
+                    Some(Val::Long(id)) => Ok(*id),
+                    _ => Err(format!("a row of {} has no id", entry.file_path)),
+                })
+                .collect::<Result<Vec<i64>, String>>()?;
+            files.push((entry.file_path.clone(), ids));
+        }
+        Ok(files)
+    };
+    let files = data_ids(&other)?;
+    let (path, ids) = rng.pick(&files);
+    let mut positions: Vec<usize> = (0..ids.len()).filter(|_| rng.chance(2)).collect();
+    if positions.is_empty() {
+        positions.push(rng.below(ids.len()));
+    }
+    let deleted: Vec<i64> = positions.iter().map(|&p| ids[p]).collect();
+    let (how, delete) = match how {
+        0 => {
+            let positions: Vec<u64> = positions.iter().map(|&p| p as u64).collect();
+            (
+                "a deletion vector",
+                deletion_vector(&other, Vec::new(), path, &positions),
+            )
+        }
+        1 => {
+            let named: Vec<(&str, i64)> = positions.iter().map(|&p| (path.as_str(), p as i64)).collect();
+            ("a position delete file", position_delete(&other, Vec::new(), &named))
+        }
+        _ => ("an equality delete", equality_delete(&other, Vec::new(), &deleted)),
+    };
+    commit_deletes(&mut other, &store, vec![delete]);
+
+    let rewritten = other.compact(Maintenance::Daily, Instant::now() + Duration::from_secs(60))?;
+    if rewritten == 0 {
+        return Err(format!("no files were compacted after {how}"));
+    }
+    let mut kept: Vec<i64> = data_ids(&other)?.into_iter().flat_map(|(_, ids)| ids).collect();
+    kept.sort();
+    let mut expected: Vec<i64> = taken.into_iter().filter(|id| !deleted.contains(id)).collect();
+    expected.sort();
+    if kept != expected {
+        return Err(format!(
+            "after {how} of rows {deleted:?} and compaction, the table holds rows {kept:?}"
+        ));
+    }
+    reached.push(format!("compacted after {how}"));
     Ok(())
 }
 
@@ -2671,6 +2780,9 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     };
     if rng.chance(4) {
         spec_changes(&mut rng, &w, reached)?;
+    }
+    if rng.chance(4) {
+        deletes_compacted(&mut rng, &w, reached)?;
     }
     if rng.chance(4) {
         tables_named(&mut rng, &w, reached)?;
