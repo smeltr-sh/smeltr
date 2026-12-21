@@ -226,8 +226,9 @@ fn raw_is_the_event_and_every_other_member_an_indexed_field() {
     assert_eq!(lines[3], r#"{"index":"main","sourcetype":"smeltr:json","event":{}}"#);
 }
 
-/// The raw endpoint takes each document as a line, filed under the destination's own index, host, source and
-/// sourcetype for the whole request, and asks every request for a channel.
+/// The raw endpoint takes each document as a line, filed under the destination's own host, source and sourcetype for
+/// the whole request, and asks every request for a channel. The index is the request's: a row naming another goes in a
+/// request for that index, beside the rest.
 #[test]
 fn the_raw_endpoint_sends_lines_under_the_destination_s_fields() {
     let c = SplunkHecDestinationConfig {
@@ -237,22 +238,31 @@ fn the_raw_endpoint_sends_lines_under_the_destination_s_fields() {
         ..config("http://unused", Acknowledgement::Receipt)
     };
     let path = "/services/collector/raw?index=main&sourcetype=smeltr%3Ajson&source=smeltr%20fw";
+    let audit = "/services/collector/raw?index=audit&sourcetype=smeltr%3Ajson&source=smeltr%20fw";
     let sent = Arc::new(Mutex::new(Vec::new()));
     let t = ScriptedTransport {
-        answers: vec![(path, vec![answer(200, SUCCESS)].into())],
+        answers: vec![
+            (path, vec![answer(200, SUCCESS)].into()),
+            (audit, vec![answer(200, SUCCESS)].into()),
+        ],
         sent: Arc::clone(&sent),
     };
     let mut d = HttpDestinationBuilder::new(Hec::new(&c)).with_senders(vec![t], 1);
-    // A row naming the destination's own index goes as any other; one naming another is refused alone, since the
-    // request's index is the destination's.
     let mut r = line(br#"{"_time":1,"a":1}"#);
     r.placement = Some("main".to_string());
     let mut elsewhere = line(b"elsewhere");
     elsewhere.placement = Some("audit".to_string());
     let refused = deliver(&mut d, vec![r, elsewhere, line(b"[12:00] ERROR")]).unwrap();
-    assert_eq!(refused.len(), 1, "{refused:?}");
-    assert!(refused[0].reason.contains("\"audit\""), "{refused:?}");
-    assert_eq!(sent.lock()[0].body, "{\"_time\":1,\"a\":1}\n[12:00] ERROR\n");
+    assert!(refused.is_empty(), "{refused:?}");
+    let mut requests: Vec<(String, String)> = sent.lock().iter().map(|s| (s.path.clone(), s.body.clone())).collect();
+    requests.sort();
+    assert_eq!(
+        requests,
+        [
+            (audit.to_string(), "elsewhere\n".to_string()),
+            (path.to_string(), "{\"_time\":1,\"a\":1}\n[12:00] ERROR\n".to_string()),
+        ]
+    );
 
     // Receipt asks `/ack` first too, since this channel would collect acknowledgements; acknowledgement off is the
     // answer it wants.

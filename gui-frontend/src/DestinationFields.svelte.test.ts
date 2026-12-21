@@ -152,3 +152,48 @@ it.each<[string, DestinationDto]>([
   );
   expect(name?.querySelector('.pop')?.textContent).toContain('__destination.table');
 });
+
+it.each([
+  [
+    'sourcetype',
+    undefined,
+    "Every record gets this sourcetype by default. A record's own sourcetype overwrites it. Leave it blank to send none.",
+  ],
+  [
+    'sourcetype',
+    'raw',
+    'Every record gets this sourcetype. Leave it blank to omit it from the request.',
+  ],
+  [
+    'index',
+    'raw',
+    'A pipeline that sets __destination.index on a row overrides this setting for that row.',
+  ],
+] as const)(
+  'explains a Splunk HEC destination’s %s on the %s endpoint',
+  (key, endpoint, explained) => {
+    const destination = $state<DestinationDto>({
+      id: 'out',
+      type: 'splunkHec',
+      url: 'https://s:8088',
+      token: 't',
+      endpoint,
+    });
+    const target = document.body.appendChild(document.createElement('div'));
+    shown = mount(DestinationFields, {
+      target,
+      props: { destination, kafka: NO_KAFKA_FACTS },
+    });
+    flushSync();
+    const help = (label: string) =>
+      [...target.querySelectorAll('.name')]
+        .find((n) => n.querySelector('span')?.textContent === label)
+        ?.querySelector('.pop')
+        ?.textContent?.replace(/\s+/g, ' ')
+        .trim();
+    expect(help(key)).toBe(`Optional. ${explained}`);
+    // A `?` on every one of the four, whatever the endpoint.
+    for (const other of ['index', 'sourcetype', 'source', 'host'])
+      expect(help(other)).toBeDefined();
+  },
+);

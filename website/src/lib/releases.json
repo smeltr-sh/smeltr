@@ -127,6 +127,10 @@
           {
             "text": "Smeltr can now write to required Iceberg columns and non-nullable Delta columns. Previously, these columns could prevent the destination from starting. If an individual record supplies a null value for one of these columns, Smeltr refuses that record. Other valid records can still be written. Delta also treats empty partition values as null, so Smeltr refuses empty values in non-nullable Delta partition columns.",
             "prs": [1644]
+          },
+          {
+            "text": "You can now use `__destination.index` to set the Splunk HEC index for each record on both the raw and event endpoints. Previously, Smeltr rejected records that overrode the destination’s index on the raw endpoint.",
+            "prs": [1645]
           }
         ]
       },
