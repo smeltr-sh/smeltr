@@ -84,7 +84,8 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String
     let (mut touched, mut held, mut at) = (HashMap::new(), log.grant(), 0);
     each_since(log, snapshot, |f, ours| {
         if !ours && touched.insert(f.key.clone(), at).is_none() {
-            held.add(f.key.len() + size_of::<(String, usize)>())?;
+            log.objects()
+                .grow(&mut held, f.key.len() + size_of::<(String, usize)>())?;
         }
         at += 1;
         Ok(())
@@ -188,7 +189,7 @@ pub(crate) fn sweep(log: &Log, root: &Location, snapshot: &Snapshot) -> Result<u
         for key in [Some(object(root, &names.path)?), dv].into_iter().flatten() {
             let len = key.as_ref().len();
             if reachable.insert(key) {
-                held.add(len)?;
+                log.objects().grow(&mut held, len)?;
             }
         }
         Ok(())
@@ -916,7 +917,7 @@ fn covered(name: &str) -> Option<i64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::sync::Mutex;
     use std::collections::BTreeMap;
     use std::fmt;
@@ -944,9 +945,9 @@ mod tests {
 
     /// An in-memory store that lists each object in `aged` that many days older than it is, as no test can wait for.
     #[derive(Debug, Default)]
-    struct Aged {
-        inner: InMemory,
-        aged: Mutex<HashMap<String, u64>>,
+    pub(crate) struct Aged {
+        pub(crate) inner: InMemory,
+        pub(crate) aged: Mutex<HashMap<String, u64>>,
     }
 
     impl fmt::Display for Aged {
@@ -1028,6 +1029,7 @@ mod tests {
                 runtime,
                 stall_after: Duration::from_secs(5),
                 memory,
+                room: None,
             },
             "t",
         )
@@ -1910,7 +1912,8 @@ mod tests {
                 let snapshot = load(log);
                 let checkpoint = write(log, &snapshot).unwrap();
                 if clean_log {
-                    clean(log, &snapshot.metadata, &checkpoint, now_millis()).unwrap();
+                    // Cleaned as of the time it was written, so it is not yet past the retention itself.
+                    clean(log, &snapshot.metadata, &checkpoint, checkpoint.files[0].modified).unwrap();
                 }
                 checkpoints.push(checkpoint);
             }

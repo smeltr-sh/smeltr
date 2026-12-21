@@ -20,7 +20,6 @@ use crate::io::files::Upload;
 use crate::io::objects::Objects;
 use crate::io::parquet::FileWriter;
 use crate::io::table::{self, Chore, ROW_GROUP_BYTES};
-use crate::memory_bank::{Claim, Refused};
 
 /// The data files to rewrite together, each group into one file of about `target` bytes, from `files`: each one's
 /// partition, size in bytes and name. A file under three quarters of the target is small, as in Iceberg's own
@@ -142,24 +141,8 @@ pub(crate) struct Output {
     pub(crate) upload: Upload,
 }
 
-/// Why a rewrite failed.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Failed {
-    /// The destination's memory had no room now for the rewrite to hold `need` bytes: it gave back what it held, and
-    /// may wait with a claim for `need` before it starts again.
-    NoRoom { need: usize },
-    /// A file could not be read or written, or a column's type differs from the table's.
-    Other(String),
-}
-
-impl From<String> for Failed {
-    fn from(why: String) -> Failed {
-        Failed::Other(why)
-    }
-}
-
 /// Writes the rows of `inputs` that are not deleted, and that `kept` keeps, to `output`, as rows of `schema`, their
-/// columns matched `by`. What it holds it takes from `claim`'s room first.
+/// columns matched `by`.
 pub(crate) fn rewrite(
     objects: &Objects,
     inputs: &[Input],
@@ -167,8 +150,7 @@ pub(crate) fn rewrite(
     by: By,
     kept: impl Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>,
     output: Output,
-    mut claim: Option<&mut Claim>,
-) -> Result<Rewritten, Failed> {
+) -> Result<Rewritten, String> {
     let Output { mut writer, mut upload } = output;
     let table = Arrow::Struct(schema.fields().clone());
     let differ = |array: &ArrayRef, to: &Arrow| -> Result<ArrayRef, String> {
@@ -178,11 +160,10 @@ pub(crate) fn rewrite(
         ))
     };
     let mut held = objects.memory.grant();
-    let mut refused = None;
     let mut size = 0;
     for input in inputs {
         let mut position = 0u64;
-        let read = table::for_each_batch(objects, &input.path, input.size, None, |batch| {
+        table::for_each_batch(objects, &input.path, input.size, None, |batch| {
             let rows = batch.num_rows() as u64;
             let from = position;
             position += rows;
@@ -209,23 +190,8 @@ pub(crate) fn rewrite(
                 upload.write(group)?;
             }
             let holds = writer.in_progress_bytes() + writer.codec_bytes() + upload.pending();
-            match holds.checked_sub(held.bytes()) {
-                None => drop(held.split(held.bytes() - holds)),
-                Some(more) => match held.try_grow_from(claim.as_deref_mut(), more) {
-                    Ok(()) => {}
-                    Err(Refused::NoRoom { need }) => {
-                        refused = Some(need);
-                        return Err(format!("no memory free for {need} bytes now"));
-                    }
-                    Err(Refused::TooLarge(e)) => return Err(e.to_string()),
-                },
-            }
-            Ok(())
-        });
-        if let Some(need) = refused {
-            return Err(Failed::NoRoom { need });
-        }
-        read?;
+            objects.resize(&mut held, holds)
+        })?;
     }
     let rows = writer.rows();
     let (tail, metadata) = writer.finish();
@@ -290,6 +256,7 @@ mod tests {
             runtime: crate::io::objects::runtime().unwrap(),
             stall_after: std::time::Duration::from_secs(10),
             memory: crate::memory_bank::ample(),
+            room: None,
         }
     }
 
@@ -379,16 +346,7 @@ mod tests {
             Ok(Some(v.iter().map(|v| Some(v != Some(5))).collect()))
         };
         let inputs = [older, newer];
-        let written = rewrite(
-            &objects,
-            &inputs,
-            &schema,
-            By::Name,
-            kept,
-            Output { writer, upload },
-            None,
-        )
-        .unwrap();
+        let written = rewrite(&objects, &inputs, &schema, By::Name, kept, Output { writer, upload }).unwrap();
         assert_eq!(written.rows, 4);
         let bytes = objects
             .runtime
@@ -439,11 +397,10 @@ mod tests {
             By::Name,
             |_| Ok(None),
             Output { writer, upload },
-            None,
         );
         assert_eq!(
             failed.err().unwrap(),
-            Failed::Other("a column is Int32 in a file and Int64 in the table".into())
+            "a column is Int32 in a file and Int64 in the table"
         );
     }
 }

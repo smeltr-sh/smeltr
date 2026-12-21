@@ -64,6 +64,14 @@ impl Log {
         }
     }
 
+    /// This log for a maintenance run, which waits in line for its memory (`Objects::maintaining`).
+    pub(crate) fn maintaining(&self) -> Log {
+        Log {
+            objects: self.objects.maintaining(),
+            ..self.clone()
+        }
+    }
+
     /// Name the destination as its author did in the log's lines.
     pub(crate) fn named(mut self, subject: &str) -> Log {
         self.subject = subject.to_string();
@@ -97,7 +105,7 @@ impl Log {
     /// JSON object of the log may be, or the destination has no memory for it now.
     pub(crate) fn get(&self, name: &str) -> Result<Option<(Bytes, MemoryGrant)>, String> {
         let path = self.path(name)?;
-        let store = self.objects.store.clone();
+        let (store, objects) = (self.objects.store.clone(), &self.objects);
         let mut held = self.grant();
         let got = wait(&self.objects.runtime, self.objects.stall_after, async {
             let got = match store.get(&path).await {
@@ -112,7 +120,7 @@ impl Log {
                 ))));
             }
             // `size as usize` is exact: it is at most MAX_JSON_BYTES.
-            if let Err(why) = held.resize(got.meta.size as usize) {
+            if let Err(why) = objects.resize(&mut held, got.meta.size as usize) {
                 return Ok(Some(Err(format!("reading _delta_log/{name}: {why}"))));
             }
             got.bytes().await.map(|b| Some(Ok(b)))
@@ -172,7 +180,9 @@ impl Log {
             too_long(&line)?;
             // Counted after the chunk is read, not before: its size is known only once it has arrived, so a chunk is
             // held a moment before it is counted.
-            held.resize(line.capacity() + chunk.len()).map_err(reading)?;
+            self.objects
+                .resize(&mut held, line.capacity() + chunk.len())
+                .map_err(reading)?;
         }
         take(&mut line)?;
         Ok(true)
@@ -1082,6 +1092,7 @@ mod tests {
                 runtime,
                 stall_after: Duration::from_secs(5),
                 memory,
+                room: None,
             },
             "t",
         )

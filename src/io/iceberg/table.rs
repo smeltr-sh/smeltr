@@ -174,6 +174,7 @@ fn target(
             runtime: runtime.clone(),
             stall_after: d.stall_after,
             memory: account.clone(),
+            room: None,
         },
     )
     .map_err(refused)?;
@@ -949,16 +950,17 @@ impl Committer for IcebergCommitter {
 
 impl Maintain for IcebergCommitter {
     fn maintain(&mut self, chore: Chore, _until: Instant) {
-        if let Err(why) = self.reload() {
+        let objects = self.objects.clone();
+        if let Err(why) = objects.waiting(|| self.reload()) {
             tracing::warn!(name: "table_not_maintained", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table could not be read for its upkeep: the next hour's upkeep tries again");
             return;
         }
-        if let Err(why) = self.expire() {
+        if let Err(why) = objects.waiting(|| self.expire()) {
             tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's snapshots could not all be expired: the next hour's upkeep tries again");
         }
         if chore == Chore::Daily
             && gc_enabled(&self.metadata)
-            && let Err(why) = self.sweep(SystemTime::now() - ORPHAN_AGE)
+            && let Err(why) = objects.waiting(|| self.sweep(SystemTime::now() - ORPHAN_AGE))
         {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's orphan files could not all be removed: the next day's upkeep tries again");
         }
@@ -1018,7 +1020,7 @@ impl IcebergCommitter {
         let mut reach = |uri: &str, held: &mut MemoryGrant| {
             let new = reachable.insert(self.location.key_of(uri)?);
             if new {
-                held.add(uri.len())?;
+                self.objects.grow(held, uri.len())?;
             }
             Ok::<_, String>(new)
         };
@@ -1131,7 +1133,7 @@ impl IcebergCommitter {
             namespace: self.namespace.clone(),
             table: self.table.clone(),
             uuid: self.uuid.clone(),
-            objects: self.objects.clone(),
+            objects: self.objects.maintaining(),
             location: self.location.clone(),
             data: self.data.clone(),
             meta: self.meta.clone(),
@@ -1301,7 +1303,7 @@ impl IcebergCommitter {
     fn carried(&self, parent: &Snapshot, snapshot_id: i64) -> Result<Vec<ManifestFile>, String> {
         let mut held = self.objects.memory.grant();
         let mut list = manifest::read_manifest_list(&self.get(&parent.manifest_list, &mut held)?)?;
-        held.add(size_of_val(list.as_slice()))?;
+        self.objects.grow(&mut held, size_of_val(list.as_slice()))?;
         // A list written before format version 2 may lack counts a version 2 list must carry: they are counted from
         // the manifest itself.
         for m in &mut list {
@@ -1356,7 +1358,7 @@ impl IcebergCommitter {
             let read = manifest::read_manifest(&self.get(&list[i].manifest_path, &mut held)?, &list[i])?;
             // The entries' own size. The manifest's bytes, still counted after they are let go, stand in for the
             // strings the entries copied from them.
-            held.add(size_of_val(read.as_slice()))?;
+            self.objects.grow(&mut held, size_of_val(read.as_slice()))?;
             entries.extend(read);
         }
         self.put_manifest(spec, snapshot_id, &manifest::merge(entries, snapshot_id))
@@ -1387,7 +1389,7 @@ impl IcebergCommitter {
                 return Ok::<_, object_store::Error>(Err(too_large));
             }
             // `size as usize` is exact: it is at most MAX_METADATA_BYTES.
-            if let Err(why) = held.add(got.meta.size as usize) {
+            if let Err(why) = self.objects.grow(held, got.meta.size as usize) {
                 return Ok(Err(why));
             }
             got.bytes().await.map(Ok)
@@ -1851,6 +1853,7 @@ mod tests {
                 runtime: objects::runtime().unwrap(),
                 stall_after: Duration::from_secs(10),
                 memory: crate::memory_bank::ample(),
+                room: None,
             },
         )
         .unwrap();
@@ -1930,6 +1933,7 @@ mod tests {
                     runtime: objects::runtime().unwrap(),
                     stall_after: Duration::from_secs(10),
                     memory: crate::memory_bank::ample(),
+                    room: None,
                 },
             )
         };
@@ -2511,6 +2515,32 @@ mod tests {
         crate::io::table::hold(crate::io::table::listed());
         crate::io::table::maintain_held();
         assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 1);
+    }
+
+    #[test]
+    fn the_daily_chore_removes_orphan_files_unless_the_table_turns_gc_off() {
+        for gc_off in [false, true] {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let url = serve(fake.clone());
+            let record = st(&[("host", DataType::Str)]);
+            let mut committer = committer(&url, &config(&url, &[]), &record, &Arc::new(InMemory::new()));
+            // Every file the commit writes goes to a store that can say a file is old.
+            let aged = Arc::new(crate::io::delta::Aged::default());
+            committer.objects.store = aged.clone();
+            committer.commit(&[file(&committer, &[], 3)]).unwrap();
+            let orphan = committer.data.key("orphan.parquet");
+            committer.put(&orphan, vec![0]).unwrap();
+            aged.aged.lock().insert(orphan.clone(), 4);
+            if gc_off {
+                let mut fake = fake.lock();
+                let table = fake.table.as_mut().unwrap();
+                table.properties.insert("gc.enabled".into(), "false".into());
+            }
+            committer.maintain(Chore::Daily, Instant::now());
+            let runtime = committer.objects.runtime.clone();
+            let left = runtime.block_on(aged.inner.head(&Path::from(orphan.as_str()))).is_ok();
+            assert_eq!(left, gc_off, "gc off: {gc_off}");
+        }
     }
 
     #[test]

@@ -183,6 +183,7 @@ fn target(
         runtime: runtime.clone(),
         stall_after: d.stall_after,
         memory: account.clone(),
+        room: None,
     };
     let log = Log::new(objects, &root.key).named(&d.name);
     let committer = DeltaCommitter::open(
@@ -610,7 +611,7 @@ impl DeltaCommitter {
         }
         let snapshot = Snapshot::load(&self.log, &uuid())?.ok_or("the table is gone")?;
         let copy = DeltaCommitter {
-            log: self.log.clone(),
+            log: self.log.maintaining(),
             root: self.root.clone(),
             identities: self.identities.clone(),
             sequences: self.sequences.clone(),
@@ -775,8 +776,8 @@ impl DeltaCommitter {
 
 impl Maintain for DeltaCommitter {
     fn maintain(&mut self, chore: Chore, until: Instant) {
-        let subject = self.log.subject().to_string();
-        if let Err(why) = self.advance().and_then(|()| self.snapshot.rebase(&self.log)) {
+        let (subject, objects) = (self.log.subject().to_string(), self.log.objects().clone());
+        if let Err(why) = objects.waiting(|| self.advance().and_then(|()| self.snapshot.rebase(&self.log))) {
             tracing::warn!(name: "table_not_maintained", target: "destinations", destination = subject, error = %why, "the table could not be read for its upkeep: the next hour's upkeep tries again");
             return;
         }
@@ -786,11 +787,11 @@ impl Maintain for DeltaCommitter {
             tracing::warn!(name: "log_not_cleaned", target: "destinations", destination = subject, error = %why, "a Delta table's expired log entries could not be deleted, so the log keeps them until a cleanup lands");
         }
         if chore == Chore::Daily
-            && let Err(why) = checkpoint::sweep(&self.log, &self.root, &self.snapshot)
+            && let Err(why) = objects.waiting(|| checkpoint::sweep(&self.log, &self.root, &self.snapshot))
         {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = subject, error = %why, "the table's orphan files could not all be removed: the next day's upkeep tries again");
         }
-        if let Err(why) = self.compact(chore, until) {
+        if let Err(why) = objects.waiting(|| self.compact(chore, until)) {
             tracing::warn!(name: "files_not_compacted", target: "destinations", destination = subject, error = %why, "the table's small files could not all be rewritten: the next hour's upkeep tries again");
         }
     }
@@ -1643,6 +1644,7 @@ mod tests {
                     runtime,
                     stall_after: Duration::from_secs(10),
                     memory,
+                    room: None,
                 },
                 "tbl",
             )

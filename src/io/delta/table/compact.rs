@@ -17,14 +17,13 @@ use serde_json::{Value, json};
 
 use super::{DeltaCommitter, high_water_mark, size_bytes};
 use crate::core::time::now_millis;
-use crate::io::compact::{self, By, Failed, Inherited, Input};
+use crate::io::compact::{self, By, Inherited, Input};
 use crate::io::delta::checkpoint::{self, to_json};
 use crate::io::delta::log::{Action, DeletionVector, DomainMetadata, FileAction, commit_name, each_since, line};
 use crate::io::files::{DataFile, MAX_CONFLICT_RETRIES, Partition, Upload};
 use crate::io::objects;
 use crate::io::parquet::{FileWriter, WriteOptions};
 use crate::io::table::{self, Chore};
-use crate::memory_bank::Claim;
 
 /// What the destination writes the table's files with, which its rewrites take too.
 #[derive(Clone)]
@@ -92,24 +91,13 @@ impl DeltaCommitter {
             })?;
         }
         let groups = compact::rewrites(small, target, chore);
-        let (mut rewritten, mut claim) = (0, None);
+        let mut rewritten = 0;
         for group in groups {
             if Instant::now() >= until {
                 break;
             }
-            // Refused room, the rewrite starts again once its claim holds what it needed (`memory_bank`, rule 5).
-            loop {
-                match self.rewrite(&group, &options, claim.as_mut()) {
-                    Ok(landed) => {
-                        rewritten += usize::from(landed);
-                        break;
-                    }
-                    Err(Failed::NoRoom { need }) => {
-                        let account = self.log.objects().memory.clone();
-                        account.wait_blocking(&mut claim, need).map_err(|e| e.to_string())?;
-                    }
-                    Err(Failed::Other(why)) => return Err(why),
-                }
+            if self.rewrite(&group, &options)? {
+                rewritten += 1;
             }
         }
         Ok(rewritten)
@@ -117,12 +105,7 @@ impl DeltaCommitter {
 
     /// Rewrites `group`, each file with its add action, into one file, and commits it in their place. Gives whether
     /// the commit landed: false when another writer changed one of the files first.
-    fn rewrite(
-        &mut self,
-        group: &[(Live, Value)],
-        options: &WriteOptions,
-        claim: Option<&mut Claim>,
-    ) -> Result<bool, Failed> {
+    fn rewrite(&mut self, group: &[(Live, Value)], options: &WriteOptions) -> Result<bool, String> {
         let objects = self.log.objects().clone();
         let (row_id, row_version) = self.materialized();
         let mut inputs = Vec::new();
@@ -204,7 +187,7 @@ impl DeltaCommitter {
         )?;
         let writer = FileWriter::of_table(schema.clone(), options, &[]);
         let output = compact::Output { writer, upload };
-        let written = compact::rewrite(&objects, &inputs, &schema, By::Name, |_| Ok(None), output, claim)?;
+        let written = compact::rewrite(&objects, &inputs, &schema, By::Name, |_| Ok(None), output)?;
         let values = &group[0].0.partition_values;
         let file = DataFile {
             path: key,

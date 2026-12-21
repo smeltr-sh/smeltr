@@ -355,7 +355,7 @@ pub(crate) fn for_each_batch(
         let mut batch_held = objects.memory.grant();
         for batch in reader {
             let batch = batch.map_err(|e| format!("reading {path}: {e}"))?;
-            batch_held.resize(batch.get_array_memory_size())?;
+            objects.resize(&mut batch_held, batch.get_array_memory_size())?;
             each(batch)?;
         }
     }
@@ -383,7 +383,7 @@ pub(crate) fn footer(
         };
         match ParquetMetaDataReader::new().parse_and_finish(&fetched) {
             Ok(metadata) => {
-                held.resize(metadata.memory_size())?;
+                objects.resize(held, metadata.memory_size())?;
                 return Ok(metadata);
             }
             Err(ParquetError::NeedMoreData(needed)) if (needed as u64) > tail && (needed as u64) <= size => {
@@ -840,6 +840,7 @@ mod tests {
             runtime: crate::io::objects::runtime().unwrap(),
             stall_after: Duration::from_secs(10),
             memory: crate::memory_bank::ample(),
+            room: None,
         };
         let keys = [
             "t/data/kept",

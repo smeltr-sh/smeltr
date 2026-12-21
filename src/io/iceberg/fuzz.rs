@@ -937,6 +937,7 @@ fn committer(
             runtime: runtime.clone(),
             stall_after: d.stall_after,
             memory: account.clone(),
+            room: None,
         },
     )
     .map_err(refused)
