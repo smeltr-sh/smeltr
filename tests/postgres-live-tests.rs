@@ -1087,6 +1087,40 @@ fn a_table_destination_writes_each_row_and_refuses_alone_those_the_table_cannot_
     );
 }
 
+/// A row that breaks a deferred constraint is refused alone, like one that breaks any other.
+#[test]
+fn a_row_that_breaks_a_deferred_constraint_is_refused_alone() {
+    let Some((host, port)) = live::postgres("a_row_that_breaks_a_deferred_constraint_is_refused_alone") else {
+        return;
+    };
+    let owner = Owner::connect(&host, port);
+    let table = unique("deferred");
+    owner.run(&format!(
+        "CREATE TABLE {table} (id bigint, code text UNIQUE DEFERRABLE INITIALLY DEFERRED, _raw text, smeltr jsonb, \
+         rest jsonb); GRANT INSERT ON {table} TO {READER};"
+    ));
+    let plan = harness::compile_ok(vec![harness::code(
+        0,
+        "id: i64; code: str; Object.assign($, json(_raw));",
+    )]);
+    let d = table_destination(&host, port, READER, &table, &plan);
+    let texts = [
+        r#"{"id": 1, "code": "x"}"#,
+        r#"{"id": 2, "code": "x"}"#,
+        r#"{"id": 3, "code": "y"}"#,
+    ];
+    let refused = deliver(d.as_ref(), &rows(&plan, &texts));
+    assert_eq!(
+        refused.iter().map(|(doc, _)| *doc).collect::<Vec<_>>(),
+        [1],
+        "{refused:?}"
+    );
+    assert_eq!(
+        owner.one(&format!("SELECT string_agg(id::text, ',' ORDER BY id) FROM {table}")),
+        "1,3"
+    );
+}
+
 #[test]
 fn a_table_that_lacks_a_column_for_a_field_refuses_every_row_with_what_it_lacks_until_it_is_fixed() {
     let Some((host, port)) = live::postgres(

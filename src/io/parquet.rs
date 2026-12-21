@@ -971,7 +971,7 @@ fn sourced(mut own: Node, batch: &Node, other_keys: &OtherKeys) -> Node {
         match (&mut own.kind, &batch.kind) {
             (Kind::Struct(own), Kind::Struct(batch)) => {
                 for ((name, child), source) in own.fields.iter_mut().zip(&mut own.sources) {
-                    let kept = matches!(other_keys, OtherKeys::Column(c) if **c == **name);
+                    let kept = batch.open && matches!(other_keys, OtherKeys::Column(c) if **c == **name);
                     let read = if kept { OTHER_KEYS } else { name.as_str() };
                     *source = batch.arrow.iter().position(|f| f.name() == read);
                     if let Some((_, from)) = source.and_then(|c| batch.fields.get(c)) {
@@ -3424,6 +3424,27 @@ pub(crate) mod tests {
         }
         let written = Arc::new(ArrowSchema::new(required(schema.named().fields())));
         assert_eq!(schema.with_written(written).unfit(&row), None);
+    }
+
+    /// A closed struct's own field named as the other keys' column is checked as the field it is.
+    #[test]
+    fn a_closed_struct_s_field_named_for_the_other_keys_column_is_checked() {
+        let route = Schema::route(&st(&[("rest", DataType::I64)], false)).unwrap();
+        let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![None::<i64>]))];
+        let row = Columns {
+            chunk: Arc::new(Chunk::new(
+                RecordBatch::try_new(route.arrow().clone(), columns).unwrap(),
+                None,
+                Vec::new(),
+            )),
+            row: 0,
+        };
+        let schema = route.with_other_keys(&OtherKeys::Column("rest".into())).unwrap();
+        let written = Arc::new(ArrowSchema::new(vec![Field::new("rest", Arrow::Int64, false)]));
+        assert_eq!(
+            schema.with_written(written).unfit(&row).as_deref(),
+            Some("rest is null, which the table's column cannot hold")
+        );
     }
 
     /// Under `each`, a row that lacks a key, or whose key holds null, is unfit when the key's column holds no null and
