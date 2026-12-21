@@ -168,6 +168,7 @@ fn target(
         d,
         config,
         loaded.metadata,
+        loaded.metadata_location,
         schema,
         Objects {
             store: store.clone(),
@@ -589,7 +590,8 @@ fn evolve(
         match catalog.commit(&config.namespace, &config.table, &requirements, &updates) {
             Ok(committed) => {
                 tracing::info!(name: "schema_evolved", target: "destinations", destination = subject, table = %config.table, schema_id = committed.metadata.current_schema_id, "an Iceberg table's schema changed to take the route's record");
-                loaded.metadata = committed.metadata
+                loaded.metadata = committed.metadata;
+                loaded.metadata_location = Some(committed.metadata_location);
             }
             // Another writer changed the table, or the change's answer was lost: the table as it is now says which.
             Err(CommitFailure::Conflict | CommitFailure::Unknown(_)) => {
@@ -822,6 +824,8 @@ struct IcebergCommitter {
     meta: Location,
     /// The table as last loaded or committed.
     metadata: TableMetadata,
+    /// Where the catalog keeps `metadata`; `None` for a table staged and not yet committed.
+    metadata_location: Option<String>,
     /// The schema files are written with.
     schema: Schema,
     /// The spec files are partitioned by.
@@ -978,12 +982,12 @@ impl IcebergCommitter {
             Err(CommitFailure::Unknown(why) | CommitFailure::Failed(why)) => return Err(why),
         };
         self.metadata = committed.metadata;
+        self.metadata_location = Some(committed.metadata_location);
         Ok(())
     }
 
     /// Deletes the files under the table's data and metadata locations that were last written before `before` and that
-    /// its metadata does not reach, and returns how many it deleted. The metadata file of the commit just made is not
-    /// reached yet, so `before` must precede the last commit.
+    /// its metadata does not reach, and returns how many it deleted.
     fn sweep(&self, before: SystemTime) -> Result<usize, String> {
         let mut held = self.objects.memory.grant();
         let reachable = self.reachable(&mut held)?;
@@ -991,11 +995,15 @@ impl IcebergCommitter {
             self.location.key_of(&self.data.uri(""))?,
             self.location.key_of(&self.meta.uri(""))?,
         ];
-        sweep(&self.objects, &places, |p| reachable.contains(p), before)
+        // A `*.metadata.json` file is never deleted, even when the table's metadata does not reach it: the catalog may
+        // still read it, and deleting it loses the table.
+        let kept = |p: &Path| reachable.contains(p) || p.filename().is_some_and(|n| n.ends_with(".metadata.json"));
+        sweep(&self.objects, &places, kept, before)
     }
 
-    /// The keys of the files the table's metadata reaches, whose memory `held` counts: its metadata log, statistics,
-    /// snapshots' manifest lists, their manifests, and the files those list as not deleted.
+    /// The keys of the files the table's metadata reaches, whose memory `held` counts: its own metadata file, its
+    /// metadata log, statistics, snapshots' manifest lists, their manifests, and the files those list as not deleted.
+    /// Err when the catalog did not say where the table's metadata is.
     fn reachable(&self, held: &mut MemoryGrant) -> Result<HashSet<Path>, String> {
         let mut reachable = HashSet::new();
         // Whether `uri` was newly reached. A file the table names in another store ends the sweep with an error: the
@@ -1014,6 +1022,9 @@ impl IcebergCommitter {
                 .flatten()
                 .filter_map(move |e| e.get(field)?.as_str())
         };
+        // Reaching the current metadata file keeps the sweep from deleting the file the catalog reads the table from.
+        let unknown = "the catalog did not say where the table's metadata is, so no orphan file was removed";
+        reach(self.metadata_location.as_deref().ok_or(unknown)?, held)?;
         for uri in other("metadata-log", "metadata-file")
             .chain(other("statistics", "statistics-path"))
             .chain(other("partition-statistics", "statistics-path"))
@@ -1045,6 +1056,7 @@ impl IcebergCommitter {
         d: &DestinationConfig,
         config: &IcebergDestinationConfig,
         metadata: TableMetadata,
+        metadata_location: Option<String>,
         schema: Schema,
         objects: Objects,
     ) -> Result<IcebergCommitter, String> {
@@ -1089,6 +1101,7 @@ impl IcebergCommitter {
             data,
             meta,
             metadata,
+            metadata_location,
             schema,
             spec,
             partition_types,
@@ -1122,6 +1135,7 @@ impl IcebergCommitter {
             data: self.data.clone(),
             meta: self.meta.clone(),
             metadata: self.metadata.clone(),
+            metadata_location: self.metadata_location.clone(),
             schema: self.schema.clone(),
             spec: self.spec.clone(),
             partition_types: self.partition_types.clone(),
@@ -1157,6 +1171,7 @@ impl IcebergCommitter {
             evolve(&mut self.catalog, &self.subject, config, widened, loaded).map_err(|e| e.to_string())?;
         self.partition_types = partition_types(&self.spec, &table, &loaded.metadata.schemas)?;
         self.metadata = loaded.metadata;
+        self.metadata_location = loaded.metadata_location;
         self.metrics = Metrics::of(&self.metadata.properties, &table, &self.table);
         self.schema = table;
         self.file_schema(schema)
@@ -1186,6 +1201,7 @@ impl IcebergCommitter {
         ];
         let committed = (self.catalog).commit(&self.namespace, &self.table, &requirements, &updates)?;
         self.metadata = committed.metadata;
+        self.metadata_location = Some(committed.metadata_location);
         Ok(())
     }
 
@@ -1205,6 +1221,7 @@ impl IcebergCommitter {
             return Err("the table was replaced by another of its name; the destination restarts on it".into());
         }
         self.metadata = loaded.metadata;
+        self.metadata_location = loaded.metadata_location;
         Ok(())
     }
 
@@ -1881,6 +1898,7 @@ mod tests {
             &destination(config),
             config,
             loaded.metadata,
+            loaded.metadata_location,
             schema,
             Objects {
                 store: store.clone(),
@@ -1961,6 +1979,7 @@ mod tests {
                 &destination(&config),
                 &config,
                 metadata,
+                loaded.metadata_location.clone(),
                 schema.clone(),
                 Objects {
                     store,
@@ -2614,8 +2633,9 @@ mod tests {
             committer.put(&f.path, vec![0]).unwrap();
             committer.commit(&[f]).unwrap();
         }
-        // A metadata file the log names and a statistics file are reached; one the log no longer names, a data file no
-        // manifest lists, and a metadata or data file left by a failed write are not. A file outside the table's places is never looked at.
+        // A metadata file the log names and a statistics file are reached; one the log no longer names and a data file
+        // no manifest lists are not. A metadata file is kept either way. A file outside the table's places is never
+        // looked at.
         let [logged, statistics, unlogged, unlisted, outside] = [
             committer.meta.key("00001-a.metadata.json"),
             committer.meta.key("1.stats"),
@@ -2655,12 +2675,57 @@ mod tests {
             Ok(0),
             "every file is younger than the margin"
         );
-        assert_eq!(committer.sweep(SystemTime::now() + Duration::from_secs(1)), Ok(2));
+        assert_eq!(committer.sweep(SystemTime::now() + Duration::from_secs(1)), Ok(1));
         let after = keys();
         let gone: Vec<&String> = before.iter().filter(|k| !after.contains(k)).collect();
-        assert_eq!(gone, [&unlisted, &unlogged], "listed in key order");
+        assert_eq!(gone, [&unlisted]);
         committer.commit(&[file(&committer, &[], 5)]).unwrap();
         assert_eq!(live_files(&committer).len(), 3);
+    }
+
+    #[test]
+    fn orphan_file_removal_keeps_the_metadata_file_the_catalog_points_to_however_old() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let record = st(&[("host", DataType::Str)]);
+        let mut committer = committer(&url, &config(&url, &[]), &record, &store);
+        committer.commit(&[file(&committer, &[], 3)]).unwrap();
+        // The fake catalog answers that the table's metadata is in `metadata/v.json`.
+        let current = committer.meta.key("v.json");
+        committer.put(&current, vec![0]).unwrap();
+        committer.reload().unwrap();
+
+        committer.sweep(SystemTime::now() + Duration::from_secs(1)).unwrap();
+
+        let mut kept = false;
+        let every = |m: ObjectMeta| {
+            kept |= m.location.to_string() == current;
+            true
+        };
+        committer.objects.list(&Path::from(""), None, every).unwrap();
+        assert!(kept, "the current metadata file {current} was deleted");
+    }
+
+    #[test]
+    fn orphan_file_removal_deletes_nothing_when_the_catalog_does_not_say_where_the_metadata_is() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let mut committer = committer(&url, &config(&url, &[]), &st(&[("host", DataType::Str)]), &store);
+        let orphan = committer.meta.key("old.json");
+        committer.put(&orphan, vec![0]).unwrap();
+        committer.metadata_location = None;
+
+        assert!(committer.sweep(SystemTime::now() + Duration::from_secs(1)).is_err());
+
+        let mut kept = false;
+        let every = |m: ObjectMeta| {
+            kept |= m.location.to_string() == orphan;
+            true
+        };
+        committer.objects.list(&Path::from(""), None, every).unwrap();
+        assert!(kept, "{orphan} was deleted");
     }
 
     #[test]

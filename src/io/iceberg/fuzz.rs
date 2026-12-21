@@ -938,6 +938,7 @@ fn committer(
         d,
         config,
         loaded.metadata,
+        loaded.metadata_location,
         schema,
         Objects {
             store: store.clone(),
