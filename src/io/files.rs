@@ -396,6 +396,9 @@ pub struct ParquetFormat {
     codec_bytes: AtomicUsize,
 }
 
+/// Why a row whose columns are not its part's is refused.
+const NOT_ITS_SCHEMA: &str = "the row's columns are not its part's schema";
+
 /// Builds the schema of a record type, by its index, widened to the record given.
 type Widen = Box<dyn Fn(usize, &DataType) -> Result<Schema, Refused> + Send + Sync>;
 
@@ -467,7 +470,11 @@ impl FileFormat for ParquetFormat {
         let (part, schema) = match &self.widen {
             None => (record, self.parts.schema(record)?),
             Some((widen, routes)) => {
-                let route = (routes.get(record).and_then(Option::as_ref)).filter(|r| r.matches(columns));
+                // A part's columns are its route's (`Schema::with_keys`), so this check stands for the part's below.
+                let route = routes.get(record).and_then(Option::as_ref);
+                if route.is_some_and(|r| !r.matches(columns)) {
+                    return Err(NOT_ITS_SCHEMA.to_string().into());
+                }
                 let keys = route.map_or_else(Vec::new, |r| super::parquet::keys_of_row(r, columns));
                 self.parts.place(record, &keys, |widened| {
                     widen(record, widened).inspect(|s| {
@@ -476,8 +483,8 @@ impl FileFormat for ParquetFormat {
                 })?
             }
         };
-        if !schema.matches(columns) {
-            return Err("the row's record is not its part's schema".to_string().into());
+        if self.widen.is_none() && !schema.matches(columns) {
+            return Err(NOT_ITS_SCHEMA.to_string().into());
         }
         if schema.writes_nothing() {
             return Err(super::other_keys::NOTHING.to_string().into());
@@ -2016,6 +2023,34 @@ mod tests {
         };
         let names: Vec<&str> = o.iter().map(|f| f.name().as_str()).collect();
         assert_eq!(names, [super::super::parquet::OTHER_KEYS, "j"]);
+    }
+
+    /// Under `each`, a row cut to a record other than its part's is refused, by its route's check alone.
+    #[test]
+    fn under_each_a_row_of_another_record_is_refused() {
+        use crate::io::parquet::tests::{
+            record_with_a_field_named_other_keys, record_with_other_keys, row_with_other_keys,
+        };
+        let record = record_with_a_field_named_other_keys(&[]);
+        let route = record.clone();
+        let widen = move |_: usize, widened: &DataType| Ok(Schema::route(&route)?.with_keys(widened)?);
+        let format = ParquetFormat::widening(&[&record], Box::new(widen), Compression::None.into());
+        let other = Schema::route(&record_with_other_keys()).unwrap();
+        let row = OwnedRecord {
+            columns: Some(row_with_other_keys(&other, 2, r#"{"j":3}"#)),
+            ..Default::default()
+        };
+        let mut partition = Partition {
+            table: None,
+            part: 0,
+            path: Vec::new(),
+            values: Vec::new(),
+        };
+        let Err(Refused::Row(why)) = format.admit(&row, &mut partition) else {
+            panic!("a row of another record is refused")
+        };
+        assert_eq!(why, NOT_ITS_SCHEMA);
+        assert_eq!(partition.part, 0, "the row's keys widen nothing");
     }
 
     /// `wait` gives a store call's answer, its refusal as text, or an error naming the bound when the call does not
