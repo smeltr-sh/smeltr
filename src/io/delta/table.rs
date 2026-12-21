@@ -22,6 +22,7 @@
 use crate::core::time::now_millis;
 use crate::sync::Mutex;
 use std::sync::Arc;
+use std::time::Instant;
 
 use ::parquet::file::metadata::ParquetMetaData;
 use arrow_schema::{Field, Schema as ArrowSchema};
@@ -33,6 +34,7 @@ use super::log::{Action, DomainMetadata, Format, Log, Metadata, Protocol, Snapsh
 use super::schema::{self, Defaulted, Mapping, StructField, StructType, Type, Variants};
 use super::unity::UnityCatalog;
 use crate::core::column::DataType;
+use crate::heartbeat::TableKey;
 use crate::io::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, Lost, MAX_CONFLICT_RETRIES,
     ParquetFormat, Partition, Partitioner, Refused, Reopen, Tables, Target, Writes,
@@ -41,13 +43,14 @@ use crate::io::objects::Location;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DeltaDestinationConfig, DestinationConfig, Records, TableChanges, UnityCatalogTable};
 use crate::io::table::{
-    Kind, Literal, NOT_CREATED, ROW_GROUP_BYTES, column_at, column_stats, in_chunk, iso_date, not_evolved, read,
-    sweep_due, url_encode,
+    Kind, Listed, Literal, Maintain, Maintenance, NOT_CREATED, ROW_GROUP_BYTES, column_at, column_stats, in_chunk,
+    iso_date, not_evolved, read, url_encode,
 };
 use crate::io::vended::vended;
 use crate::io::{IoError, OwnedRecord, objects, parquet};
 use crate::ops::civil::MICROS_PER_DAY;
 use crate::plan::config::OtherKeys;
+use compact::Rewrites;
 
 /// The writer features of a table this writer can write. A table needing any other is refused.
 const WRITER_FEATURES: [&str; 19] = [
@@ -83,6 +86,8 @@ const WRITER_FEATURES: [&str; 19] = [
 ];
 
 /// The domain that holds a row-tracking table's highest row id.
+mod compact;
+
 const ROW_TRACKING: &str = "delta.rowTracking";
 
 /// A string bound in a file's statistics is cut to this many characters, as Delta's own writer cuts it.
@@ -178,6 +183,7 @@ fn target(
         runtime: runtime.clone(),
         stall_after: d.stall_after,
         memory: account.clone(),
+        room: None,
     };
     let log = Log::new(objects, &root.key).named(&d.name);
     let committer = DeltaCommitter::open(
@@ -193,6 +199,12 @@ fn target(
     let file_bytes = (committer.snapshot.metadata.property("delta.targetFileSize"))
         .and_then(size_bytes)
         .unwrap_or(config.max_object_bytes);
+    let mut committer = committer;
+    committer.rewrites = Some(Rewrites {
+        options: config.compression.into(),
+        file_bytes: config.max_object_bytes,
+    });
+    committer.list().map_err(refused)?;
     let committer = Arc::new(Mutex::new(committer));
     let reopen: Reopen = Box::new({
         let (table, record, config) = (committer.clone(), record.clone(), config.clone());
@@ -329,6 +341,11 @@ struct DeltaCommitter {
     /// Why the files this destination writes do not fit the table as last read: every commit is refused as `Unfit`
     /// until the table is reopened.
     unfit: Option<String>,
+    /// The table as this worker may maintain it (`TableChanges::maintain_table`), listed for this worker's maintenance.
+    /// None when this worker does not maintain the table.
+    maintained: Option<Listed>,
+    /// How the table's small files are rewritten, once the destination says how it writes files.
+    rewrites: Option<Rewrites>,
 }
 
 impl Committer for DeltaCommitter {
@@ -380,7 +397,8 @@ impl Committer for DeltaCommitter {
             lines.push(line("metaData", &raised.metadata));
         }
         for file in files {
-            let mut add = self.add(file, now).map_err(CommitError::Transient)?;
+            let mut add =
+                add_action(&self.root, &self.snapshot, &self.schema, file, now).map_err(CommitError::Transient)?;
             if let Some(high) = &mut high_water_mark {
                 add["baseRowId"] = json!(*high + 1);
                 add["defaultRowCommitVersion"] = json!(version);
@@ -409,7 +427,7 @@ impl Committer for DeltaCommitter {
                 }
                 self.lost.clear();
                 // After the commit is made, so the time a checkpoint takes counts against no retry of the commit. A
-                // checkpoint is upkeep: the log reads without it, so a checkpoint that fails fails no commit. It stays
+                // checkpoint is maintenance: the log reads without it, so a checkpoint that fails fails no commit. It stays
                 // due, so each commit after tries again until one lands.
                 if checkpoint::due(&self.snapshot)
                     && let Err(why) = self.checkpoint()
@@ -570,6 +588,8 @@ impl DeltaCommitter {
             txn_version: 0,
             lost: Lost::none(),
             unfit: None,
+            maintained: None,
+            rewrites: None,
         })
     }
 
@@ -577,8 +597,28 @@ impl DeltaCommitter {
     /// `partition_by`, when it is missing. Err when this writer cannot write it.
     fn reopen(&mut self, partition_by: &[String]) -> Result<(), String> {
         let (log, root) = (self.log.clone(), self.root.clone());
+        let rewrites = self.rewrites.take();
         *self = DeltaCommitter::open(log, root, partition_by, &self.record, &self.other_keys, self.changes)
             .map_err(|e| e.to_string())?;
+        self.rewrites = rewrites;
+        self.list()
+    }
+
+    /// Lists the table for this worker to maintain, when the destination maintains it.
+    fn list(&mut self) -> Result<(), String> {
+        if !self.changes.maintain_table {
+            return Ok(());
+        }
+        let maintainer = DeltaMaintainer {
+            log: self.log.maintaining(),
+            root: self.root.clone(),
+            rewrites: self.rewrites.clone(),
+        };
+        let key = TableKey {
+            destination: self.log.subject().to_string(),
+            place: self.root.uri(""),
+        };
+        self.maintained = Some(Listed::new(key, Box::new(maintainer)));
         Ok(())
     }
 
@@ -670,14 +710,7 @@ impl DeltaCommitter {
         if !self.snapshot.rebase(&self.log)? || !checkpoint::due(&self.snapshot) {
             return Ok(());
         }
-        let written = checkpoint::write(&self.log, &self.snapshot, self.changes.maintain_table)?;
-        // The checkpoint holds every file the table keeps, so orphan-file removal reads it, once a day.
-        if self.changes.maintain_table
-            && sweep_due(&self.root.uri(""))
-            && let Err(why) = checkpoint::sweep(&self.log, &self.root, &written, &self.snapshot.metadata)
-        {
-            tracing::warn!(name: "orphan_files_left", target: "destinations", destination = self.log.subject(), error = %why, "the table's orphan files could not all be removed: the next checkpoint after a day has passed tries again");
-        }
+        let written = checkpoint::write(&self.log, &self.snapshot)?;
         self.snapshot.checkpointed(written);
         Ok(())
     }
@@ -687,39 +720,107 @@ impl DeltaCommitter {
         let ours = self.snapshot.our_version();
         self.lost.landed(|version| ours == Some(*version))
     }
+}
 
-    /// `file`'s add action.
-    fn add(&self, file: &DataFile, now: i64) -> Result<Value, String> {
-        let partition_values: Map<String, Value> = (file.partition.values.iter())
-            .map(|(physical, text)| {
-                let value = if text.is_empty() { Value::Null } else { json!(text) };
-                (physical.clone(), value)
-            })
-            .collect();
-        let relative = file
-            .path
-            .strip_prefix(&self.root.key(""))
-            .ok_or_else(|| format!("{} is not under the table's root", file.path))?
-            .trim_start_matches('/');
-        let mut add = json!({
-            "path": uri_path(relative),
-            "partitionValues": partition_values,
-            "size": file.size_bytes,
-            "modificationTime": now,
-            "dataChange": true,
-        });
-        if let Some(metadata) = file.metadata.as_deref() {
-            let clustering = clustering_columns(&self.snapshot)?;
-            let stats = stats(
-                metadata,
-                &self.schema,
-                &self.snapshot.metadata,
-                &clustering,
-                file.record_count,
-            );
-            add["stats"] = json!(stats.to_string());
+/// `file`'s add action, for the table `snapshot` shows, whose schema is `schema`, at `root`.
+fn add_action(
+    root: &Location,
+    snapshot: &Snapshot,
+    schema: &StructType,
+    file: &DataFile,
+    now: i64,
+) -> Result<Value, String> {
+    let partition_values: Map<String, Value> = (file.partition.values.iter())
+        .map(|(physical, text)| {
+            let value = if text.is_empty() { Value::Null } else { json!(text) };
+            (physical.clone(), value)
+        })
+        .collect();
+    let relative = file
+        .path
+        .strip_prefix(&root.key(""))
+        .ok_or_else(|| format!("{} is not under the table's root", file.path))?
+        .trim_start_matches('/');
+    let mut add = json!({
+        "path": uri_path(relative),
+        "partitionValues": partition_values,
+        "size": file.size_bytes,
+        "modificationTime": now,
+        "dataChange": true,
+    });
+    if let Some(metadata) = file.metadata.as_deref() {
+        let clustering = clustering_columns(snapshot)?;
+        let stats = stats(metadata, schema, &snapshot.metadata, &clustering, file.record_count);
+        add["stats"] = json!(stats.to_string());
+    }
+    Ok(add)
+}
+
+/// The table as this worker maintains it (`TableChanges::maintain_table`). It keeps nothing the destination's writes
+/// read: each run reads the table as it is then.
+struct DeltaMaintainer {
+    log: Log,
+    root: Location,
+    rewrites: Option<Rewrites>,
+}
+
+/// The table as a run of maintenance read it, which this writer supports (`fits`). Each step that deletes or rewrites
+/// files takes one, so none runs on a table this writer does not support.
+pub(crate) struct Fit {
+    snapshot: Snapshot,
+    schema: StructType,
+}
+
+impl Fit {
+    /// Returns the table `snapshot` shows as a `Fit`. Err names what this writer does not support of it.
+    pub(crate) fn of(snapshot: Snapshot) -> Result<Fit, String> {
+        fits(&snapshot)?;
+        let schema = StructType::parse(&snapshot.metadata.schema_string)?;
+        Ok(Fit { snapshot, schema })
+    }
+
+    pub(crate) fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    /// Reads the commits since the last read. Err when the table no longer fits, and the run then changes nothing more.
+    fn advance(&mut self, log: &Log) -> Result<(), String> {
+        if self.snapshot.advance(log)? > 0 {
+            fits(&self.snapshot)?;
+            self.schema = StructType::parse(&self.snapshot.metadata.schema_string)?;
         }
-        Ok(add)
+        Ok(())
+    }
+}
+
+impl DeltaMaintainer {
+    /// The table as it is now. Err when it is gone or this writer does not support it.
+    fn read(&self) -> Result<Fit, String> {
+        Fit::of(Snapshot::load(&self.log, &uuid())?.ok_or("the table is gone")?)
+    }
+}
+
+impl Maintain for DeltaMaintainer {
+    fn maintain(&mut self, maintenance: Maintenance, until: Instant) {
+        let (subject, objects) = (self.log.subject().to_string(), self.log.objects().clone());
+        let mut fit = match objects.waiting(|| self.read()) {
+            Ok(fit) => fit,
+            Err(why) => {
+                tracing::warn!(name: "table_not_maintained", target: "destinations", destination = subject, error = %why, "the table could not be read for its maintenance: the worker tries again in an hour");
+                return;
+            }
+        };
+        if let Err(why) = checkpoint::clean(&self.log, &fit, now_millis()) {
+            tracing::warn!(name: "log_not_cleaned", target: "destinations", destination = subject, error = %why, "the table's expired log entries could not be deleted: the worker tries again in an hour");
+        }
+        if maintenance == Maintenance::Daily
+            && let Err(why) = objects.waiting(|| checkpoint::sweep(&self.log, &self.root, &fit))
+        {
+            tracing::warn!(name: "orphan_files_left", target: "destinations", destination = subject, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
+        }
+        if let Err(why) = objects.waiting(|| self.compact(&mut fit, maintenance, until)) {
+            tracing::warn!(name: "files_not_compacted", target: "destinations", destination = subject, error = %why, "the table's small files could not all be rewritten: the worker tries again in an hour");
+        }
     }
 }
 
@@ -1423,7 +1524,6 @@ mod tests {
     use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema, TimeUnit};
     use futures_util::StreamExt;
     use futures_util::stream::BoxStream;
-    use object_store::memory::InMemory;
     use object_store::path::Path;
     use object_store::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
@@ -1456,7 +1556,7 @@ mod tests {
     /// An in-memory bucket whose creates fail as armed.
     #[derive(Debug, Default)]
     pub(super) struct Faulty {
-        pub(super) inner: InMemory,
+        pub(super) inner: crate::io::delta::Aged,
         faults: Mutex<VecDeque<Fault>>,
         pub(super) late: Mutex<Option<(Path, PutPayload)>>,
         taken: Mutex<Option<PutPayload>>,
@@ -1582,6 +1682,7 @@ mod tests {
                     runtime,
                     stall_after: Duration::from_secs(10),
                     memory,
+                    room: None,
                 },
                 "tbl",
             )
@@ -1612,7 +1713,14 @@ mod tests {
         ) -> Result<DeltaCommitter, IoError> {
             let root = Location::parse("s3://b/tbl").unwrap();
             let partition_by: Vec<String> = partition_by.iter().map(|p| p.to_string()).collect();
-            DeltaCommitter::open(self.log(), root, &partition_by, record, other_keys, changes)
+            let mut committer = DeltaCommitter::open(self.log(), root, &partition_by, record, other_keys, changes)?;
+            // As `target` has it.
+            committer.rewrites = Some(Rewrites {
+                options: crate::io::settings::Compression::Snappy.into(),
+                file_bytes: 1 << 20,
+            });
+            committer.list().map_err(IoError::rejected)?;
+            Ok(committer)
         }
 
         fn refused(&self, record: &DataType, partition_by: &[&str]) -> String {
@@ -3065,13 +3173,38 @@ mod tests {
     }
 
     #[test]
-    fn a_maintained_checkpoint_removes_orphan_files_once_a_day_and_an_unmaintained_one_none() {
+    fn maintenance_deletes_nothing_in_a_table_that_needs_a_writer_feature_this_writer_lacks() {
+        let table = Table::new();
         let record = st(&[("a", DataType::Str)]);
-        let orphans = |maintain_table: bool| {
+        let mut meta = table.open(&record, &[]).unwrap().snapshot.metadata.clone();
+        // No retention, so a file put before the sweep is old enough to go.
+        (meta.configuration).insert("delta.deletedFileRetentionDuration".into(), "interval 0 seconds".into());
+        table.put(1, &[json!({"metaData": meta})]);
+        let mut committer = table.open(&record, &[]).unwrap();
+        committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+        let protocol = json!({"minReaderVersion": 1, "minWriterVersion": 7, "writerFeatures": ["notYetMade"]});
+        table.put(committer.snapshot.version + 1, &[json!({ "protocol": protocol })]);
+        let orphan = Path::from("tbl/orphan.parquet");
+        table
+            .runtime
+            .block_on(table.store.inner.put(&orphan, vec![0].into()))
+            .unwrap();
+
+        maintainer(&committer).maintain(Maintenance::Daily, an_hour());
+
+        assert!(
+            table.runtime.block_on(table.store.inner.head(&orphan)).is_ok(),
+            "the orphan file was deleted"
+        );
+    }
+
+    #[test]
+    fn the_holder_s_maintenance_removes_orphan_files_once_a_day_and_any_other_none() {
+        let record = st(&[("a", DataType::Str)]);
+        let orphans = |maintain_table: bool, held: bool| {
             let table = Table::new();
             let mut meta = table.open(&record, &[]).unwrap().snapshot.metadata.clone();
-            meta.configuration.insert("delta.checkpointInterval".into(), "2".into());
-            // No retention, so a file put before the checkpoint is old enough to go.
+            // No retention, so a file put before the sweep is old enough to go.
             (meta.configuration).insert("delta.deletedFileRetentionDuration".into(), "interval 0 seconds".into());
             table.put(1, &[json!({"metaData": meta})]);
             let changes = TableChanges {
@@ -3081,6 +3214,8 @@ mod tests {
             let mut committer = table
                 .open_changing(&record, &[], &OtherKeys::default(), changes)
                 .unwrap();
+            // As the leader would, once the worker lists the table.
+            crate::io::table::hold(if held { crate::io::table::listed() } else { Vec::new() });
             let put = |key: &str| {
                 let path = Path::from(key);
                 table
@@ -3091,24 +3226,615 @@ mod tests {
             let left = |key: &str| table.runtime.block_on(table.store.inner.head(&Path::from(key))).is_ok();
             put("tbl/first.parquet");
             committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+            crate::io::table::maintain_held();
             put("tbl/second.parquet");
-            committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
-            committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
-            let checkpoints = [
-                "00000000000000000002.checkpoint.parquet",
-                "00000000000000000004.checkpoint.parquet",
-            ];
-            assert!(checkpoints.iter().all(|c| table.names().contains(&c.to_string())));
+            crate::io::table::maintain_held();
             (left("tbl/first.parquet"), left("tbl/second.parquet"))
         };
 
-        // The unmaintained table goes first: the maintained one's sweep marks the location swept for the day.
-        assert_eq!(orphans(false), (true, true));
+        // The held table goes last: its sweep marks the location swept for the day.
+        assert_eq!(orphans(false, true), (true, true));
+        assert_eq!(orphans(true, false), (true, true));
         assert_eq!(
-            orphans(true),
+            orphans(true, true),
             (false, true),
-            "the second checkpoint comes within the day"
+            "the second sweep comes within the day"
         );
+    }
+
+    /// The table's small files rewritten as a run of `committer`'s maintenance rewrites them, on the table as it is
+    /// now.
+    fn compact(committer: &DeltaCommitter, maintenance: Maintenance, until: Instant) -> Result<usize, String> {
+        let maintainer = maintainer(committer);
+        maintainer.compact(&mut maintainer.read()?, maintenance, until)
+    }
+
+    /// The maintainer `committer` lists.
+    fn maintainer(committer: &DeltaCommitter) -> DeltaMaintainer {
+        DeltaMaintainer {
+            log: committer.log.maintaining(),
+            root: committer.root.clone(),
+            rewrites: committer.rewrites.clone(),
+        }
+    }
+
+    /// `file`'s add action, as `committer` commits it.
+    fn add(committer: &DeltaCommitter, file: &DataFile, now: i64) -> Result<Value, String> {
+        add_action(&committer.root, &committer.snapshot, &committer.schema, file, now)
+    }
+
+    /// A deadline an hour from now, which no test reaches.
+    fn an_hour() -> Instant {
+        Instant::now() + Duration::from_secs(60 * 60)
+    }
+
+    /// A data file of `values` in column `a` under the table's root, as `committer` commits it.
+    fn written(table: &Table, committer: &DeltaCommitter, values: &[&str]) -> DataFile {
+        written_in(table, committer, None, values)
+    }
+
+    /// A data file of `values` in column `a`, in partition `p` when it is given, as `committer` commits it.
+    fn written_in(table: &Table, committer: &DeltaCommitter, p: Option<&str>, values: &[&str]) -> DataFile {
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![Field::new("a", Arrow::Utf8, true)])),
+            vec![Arc::new(StringArray::from(values.to_vec()))],
+        )
+        .unwrap();
+        written_batch(table, committer, p, &batch)
+    }
+
+    /// A data file of `batch`, in partition `p` when it is given, as `committer` commits it.
+    fn written_batch(table: &Table, committer: &DeltaCommitter, p: Option<&str>, batch: &RecordBatch) -> DataFile {
+        let values = batch.num_rows();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+        writer.write(batch).unwrap();
+        let metadata = writer.close().unwrap();
+        let file = DataFile {
+            size_bytes: bytes.len() as u64,
+            record_count: values as u64,
+            metadata: Some(Arc::new(metadata)),
+            ..match p {
+                Some(p) => file(committer, &[&format!("p={p}")], &[("p", p)], None),
+                None => file(committer, &[], &[], None),
+            }
+        };
+        let path = Path::from(file.path.as_str());
+        table
+            .runtime
+            .block_on(table.store.inner.put(&path, bytes.into()))
+            .unwrap();
+        file
+    }
+
+    #[test]
+    fn compaction_rewrites_small_files_without_their_deleted_rows_in_one_commit_of_no_data_change() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str)]);
+        let mut committer = table.open(&record, &[]).unwrap();
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 1 << 20,
+        });
+        let first = written(&table, &committer, &["x", "y"]);
+        let rows: Vec<String> = (0..30).map(|i| format!("r{i}")).collect();
+        let second = written(&table, &committer, &rows.iter().map(String::as_str).collect::<Vec<_>>());
+        let third = written(&table, &committer, &["z"]);
+        for file in [&first, &second, &third] {
+            committer.commit(std::slice::from_ref(file)).unwrap();
+        }
+        // Another writer deletes rows 3, 4, 7, 11, 18 and 29 of the second file, in a deletion vector file: a version,
+        // then the vector's size, its magic number and bitmap, and a checksum.
+        let deleted = [3, 4, 7, 11, 18, 29];
+        let mut vector = 1681511377u32.to_le_bytes().to_vec();
+        deleted
+            .iter()
+            .map(|&i| i as u64)
+            .collect::<roaring::RoaringTreemap>()
+            .serialize_into(&mut vector)
+            .unwrap();
+        let mut dv_file = vec![1];
+        dv_file.extend((vector.len() as u32).to_be_bytes());
+        dv_file.extend(&vector);
+        dv_file.extend([0; 4]);
+        let dv_path = Path::from("tbl/dv.bin");
+        table
+            .runtime
+            .block_on(table.store.inner.put(&dv_path, dv_file.into()))
+            .unwrap();
+        let version = committer.snapshot.version;
+        let mut add = add(&committer, &second, 0).unwrap();
+        let mut remove = json!({"path": add["path"], "dataChange": true, "deletionTimestamp": 1});
+        remove["size"] = add["size"].clone();
+        add["deletionVector"] = json!({"storageType": "p", "pathOrInlineDv": "s3://b/tbl/dv.bin", "offset": 1, "sizeInBytes": vector.len(), "cardinality": 6});
+        table.put(version + 1, &[json!({"remove": remove}), json!({"add": add})]);
+        committer.advance().unwrap();
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+
+        assert_eq!(
+            compact(&committer, Maintenance::Hourly, an_hour()),
+            Ok(0),
+            "three small files short of the target"
+        );
+        assert_eq!(
+            compact(&committer, Maintenance::Daily, Instant::now()),
+            Ok(0),
+            "past its deadline"
+        );
+        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        let actions = table.commit(version + 2).unwrap();
+        let removed: Vec<&Value> = actions.iter().filter_map(|a| a.get("remove")).collect();
+        assert_eq!(removed.len(), 3);
+        assert!(removed.iter().all(|r| r["dataChange"] == json!(false)));
+        assert!(removed.iter().any(|r| r.get("deletionVector").is_some()));
+        let added = adds(&actions);
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0]["dataChange"], json!(false));
+        let path = Path::from(format!("tbl/{}", added[0]["path"].as_str().unwrap()));
+        let bytes = table
+            .runtime
+            .block_on(async { table.store.inner.get(&path).await.unwrap().bytes().await })
+            .unwrap();
+        let read: Vec<String> = ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .build()
+            .unwrap()
+            .flat_map(|b| {
+                let b = b.unwrap();
+                (arrow_array::cast::AsArray::as_string::<i32>(b.column(0)).iter())
+                    .map(|v| v.unwrap().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut expected: Vec<String> = ["x", "y", "z"].map(String::from).to_vec();
+        expected.extend((0..30).filter(|i| !deleted.contains(i)).map(|i| format!("r{i}")));
+        let mut read = read;
+        read.sort();
+        expected.sort();
+        assert_eq!(read, expected);
+    }
+
+    #[test]
+    fn compaction_removes_a_group_whose_rows_are_all_deleted_and_adds_no_file() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str)]);
+        let mut committer = table.open(&record, &[]).unwrap();
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 1 << 20,
+        });
+        let files = [written(&table, &committer, &["x"]), written(&table, &committer, &["y"])];
+        committer.commit(&files).unwrap();
+        // Another writer deletes the one row of each file, in a deletion vector file of its own: a version, then the
+        // vector's size, its magic number and bitmap, and a checksum.
+        for (at, file) in files.iter().enumerate() {
+            let mut vector = 1681511377u32.to_le_bytes().to_vec();
+            roaring::RoaringTreemap::from_iter([0u64])
+                .serialize_into(&mut vector)
+                .unwrap();
+            let mut dv_file = vec![1];
+            dv_file.extend((vector.len() as u32).to_be_bytes());
+            dv_file.extend(&vector);
+            dv_file.extend([0; 4]);
+            let dv_path = Path::from(format!("tbl/dv{at}.bin"));
+            table
+                .runtime
+                .block_on(table.store.inner.put(&dv_path, dv_file.into()))
+                .unwrap();
+            let mut add = add(&committer, file, 0).unwrap();
+            let remove = json!({"path": add["path"], "dataChange": true, "deletionTimestamp": 1, "size": add["size"]});
+            add["deletionVector"] = json!({"storageType": "p", "pathOrInlineDv": format!("s3://b/tbl/dv{at}.bin"),
+                "offset": 1, "sizeInBytes": vector.len(), "cardinality": 1});
+            table.put(
+                committer.snapshot.version + 1,
+                &[json!({"remove": remove}), json!({"add": add})],
+            );
+            committer.advance().unwrap();
+        }
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+
+        let version = committer.snapshot.version;
+        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        let actions = table.commit(version + 1).unwrap();
+        assert_eq!(actions.iter().filter(|a| a.get("remove").is_some()).count(), 2);
+        assert!(adds(&actions).is_empty(), "{actions:?}");
+    }
+
+    #[test]
+    fn the_live_files_compaction_reads_stay_charged_while_they_are_held() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str)]);
+        let mut committer = table.open(&record, &[]).unwrap();
+        for values in [&["x"][..], &["y", "z"]] {
+            let file = written(&table, &committer, values);
+            committer.commit(std::slice::from_ref(&file)).unwrap();
+        }
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+
+        let maintainer = maintainer(&committer);
+        let fit = maintainer.read().unwrap();
+        let live = maintainer
+            .live_files(&fit, fit.snapshot.checkpoint.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(live.files.len(), 2);
+        assert!(live.held.bytes() > 2 * size_of::<Value>(), "{}", live.held.bytes());
+    }
+
+    #[test]
+    fn compaction_keeps_a_widened_columns_type_when_a_newer_file_holds_the_narrower_one() {
+        let table = Table::new();
+        let record = st(&[("n", DataType::I64)]);
+        let mut committer = table.open(&record, &[]).unwrap();
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 1 << 20,
+        });
+        let batch = |column: ArrayRef| {
+            RecordBatch::try_new(
+                Arc::new(ArrowSchema::new(vec![Field::new(
+                    "n",
+                    column.data_type().clone(),
+                    true,
+                )])),
+                vec![column],
+            )
+            .unwrap()
+        };
+        // A writer that opened the table before the column was widened still adds files of 32-bit integers. The newer
+        // file holds the narrower type. It has more rows, so it is larger and comes first in its group.
+        let wider = written_batch(
+            &table,
+            &committer,
+            None,
+            &batch(Arc::new(arrow_array::Int64Array::from(vec![1 << 40]))),
+        );
+        let narrower = written_batch(
+            &table,
+            &committer,
+            None,
+            &batch(Arc::new(arrow_array::Int32Array::from_iter_values(0..30))),
+        );
+        for file in [&wider, &narrower] {
+            let add = add(&committer, file, 0).unwrap();
+            table.put(committer.snapshot.version + 1, &[json!({ "add": add })]);
+            committer.advance().unwrap();
+        }
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+
+        let version = committer.snapshot.version;
+        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        let actions = table.commit(version + 1).unwrap();
+        let path = Path::from(format!("tbl/{}", adds(&actions)[0]["path"].as_str().unwrap()));
+        let bytes = table
+            .runtime
+            .block_on(async { table.store.inner.get(&path).await.unwrap().bytes().await })
+            .unwrap();
+        let mut read: Vec<i64> = ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .build()
+            .unwrap()
+            .flat_map(|b| {
+                let b = b.unwrap();
+                assert_eq!(b.column(0).data_type(), &Arrow::Int64);
+                arrow_array::cast::AsArray::as_primitive::<arrow_array::types::Int64Type>(b.column(0))
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        read.sort();
+        let mut expected: Vec<i64> = (0..30).collect();
+        expected.push(1 << 40);
+        assert_eq!(read, expected);
+    }
+
+    #[test]
+    fn compaction_keeps_a_column_another_writer_added_while_widening_one_the_record_writes() {
+        let record = st(&[("n", DataType::I64)]);
+        let narrow = |a: &mut Value| {
+            if let Some(p) = a.get_mut("protocol") {
+                *p = json!({"minReaderVersion": 3, "minWriterVersion": 7, "readerFeatures": ["typeWidening"],
+                            "writerFeatures": ["typeWidening"]});
+            }
+            if let Some(m) = a.get_mut("metaData") {
+                let schema = json!({"type": "struct", "fields": [
+                    {"name": "n", "type": "integer", "nullable": true, "metadata": {}}]});
+                m["schemaString"] = json!(schema.to_string());
+                m["configuration"] = json!({"delta.enableTypeWidening": "false"});
+            }
+        };
+        let table = table_with(&record, &[], narrow);
+        let mut committer = table.open(&record, &[]).unwrap();
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 1 << 20,
+        });
+        let batch = |columns: Vec<(&str, ArrayRef)>| {
+            let fields: Vec<Field> = (columns.iter())
+                .map(|(name, c)| Field::new(*name, c.data_type().clone(), true))
+                .collect();
+            RecordBatch::try_new(
+                Arc::new(ArrowSchema::new(fields)),
+                columns.into_iter().map(|(_, c)| c).collect(),
+            )
+            .unwrap()
+        };
+        let narrower = batch(vec![("n", Arc::new(arrow_array::Int32Array::from(vec![1])))]);
+        committer
+            .commit(&[written_batch(&table, &committer, None, &narrower)])
+            .unwrap();
+        // Another writer widens `n` and adds column `b` in one commit, then adds a file that holds `b`.
+        let mut meta = action(&table.commit(0).unwrap(), "metaData").clone();
+        let changed = json!({"type": "struct", "fields": [
+            {"name": "n", "type": "long", "nullable": true,
+             "metadata": {"delta.typeChanges": [{"fromType": "integer", "toType": "long"}]}},
+            {"name": "b", "type": "string", "nullable": true, "metadata": {}}]});
+        meta["schemaString"] = json!(changed.to_string());
+        table.put(committer.snapshot.version + 1, &[json!({"metaData": meta})]);
+        let both = batch(vec![
+            ("n", Arc::new(arrow_array::Int64Array::from(vec![2]))),
+            ("b", Arc::new(StringArray::from(vec!["kept"]))),
+        ]);
+        let add = add(&committer, &written_batch(&table, &committer, None, &both), 0).unwrap();
+        table.put(committer.snapshot.version + 2, &[json!({ "add": add })]);
+        committer.advance().unwrap();
+        assert_eq!(committer.unfit, None);
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+
+        let version = committer.snapshot.version;
+        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        let actions = table.commit(version + 1).unwrap();
+        let path = Path::from(format!("tbl/{}", adds(&actions)[0]["path"].as_str().unwrap()));
+        let bytes = table
+            .runtime
+            .block_on(async { table.store.inner.get(&path).await.unwrap().bytes().await })
+            .unwrap();
+        let b: Vec<Option<String>> = ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .build()
+            .unwrap()
+            .flat_map(|batch| {
+                let batch = batch.unwrap();
+                let column = batch
+                    .column_by_name("b")
+                    .expect("the rewritten file has column b")
+                    .clone();
+                (arrow_array::cast::AsArray::as_string::<i32>(&column).iter())
+                    .map(|v| v.map(String::from))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(b.contains(&Some("kept".to_string())), "{b:?}");
+    }
+
+    #[test]
+    fn compaction_leaves_a_group_with_an_int96_timestamp_as_it_is() {
+        use ::parquet::data_type::{Int96, Int96Type};
+        let table = Table::new();
+        let record = st(&[("ts", DataType::DateTime)]);
+        let mut committer = table.open(&record, &[]).unwrap();
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 1 << 20,
+        });
+        // Another writer adds files that store the timestamp as INT96, as the protocol allows.
+        for at in 0..2 {
+            let schema = ::parquet::schema::parser::parse_message_type("message m { optional int96 ts; }").unwrap();
+            let mut bytes = Vec::new();
+            let mut writer =
+                ::parquet::file::writer::SerializedFileWriter::new(&mut bytes, Arc::new(schema), Default::default())
+                    .unwrap();
+            let mut group = writer.next_row_group().unwrap();
+            let mut column = group.next_column().unwrap().unwrap();
+            let mut value = Int96::new();
+            value.set_data(0, 0, 2_440_588);
+            (column.typed::<Int96Type>())
+                .write_batch(&[value], Some(&[1]), None)
+                .unwrap();
+            column.close().unwrap();
+            group.close().unwrap();
+            writer.close().unwrap();
+            let path = format!("tbl/int96-{at}.parquet");
+            let size = bytes.len();
+            table
+                .runtime
+                .block_on(table.store.inner.put(&Path::from(path.as_str()), bytes.into()))
+                .unwrap();
+            let add = json!({"path": format!("int96-{at}.parquet"), "size": size, "partitionValues": {},
+                             "modificationTime": 1, "dataChange": true, "stats": "{\"numRecords\":1}"});
+            table.put(committer.snapshot.version + 1, &[json!({ "add": add })]);
+            committer.advance().unwrap();
+        }
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+
+        let version = committer.snapshot.version;
+        let failed = compact(&committer, Maintenance::Daily, an_hour()).unwrap_err();
+        assert!(failed.contains("Timestamp(ns)"), "{failed}");
+        assert!(table.commit(version + 1).is_none());
+    }
+
+    #[test]
+    fn compaction_writes_a_materialized_partition_column_an_input_file_lacks() {
+        let record = st(&[("a", DataType::Str), ("p", DataType::Str)]);
+        let table = table_with(&record, &["p"], |a| {
+            if let Some(p) = a.get_mut("protocol") {
+                *p = json!({"minReaderVersion": 1, "minWriterVersion": 7,
+                            "writerFeatures": ["materializePartitionColumns"]});
+            }
+        });
+        let mut committer = table.open(&record, &["p"]).unwrap();
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 1 << 20,
+        });
+        // Another writer adds files in partition `x` that hold only column `a`.
+        for values in [&["y"][..], &["z"]] {
+            let add = add(&committer, &written_in(&table, &committer, Some("x"), values), 0).unwrap();
+            table.put(committer.snapshot.version + 1, &[json!({ "add": add })]);
+            committer.advance().unwrap();
+        }
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+
+        let version = committer.snapshot.version;
+        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        let actions = table.commit(version + 1).unwrap();
+        let path = Path::from(format!("tbl/{}", adds(&actions)[0]["path"].as_str().unwrap()));
+        let bytes = table
+            .runtime
+            .block_on(async { table.store.inner.get(&path).await.unwrap().bytes().await })
+            .unwrap();
+        let p: Vec<Option<String>> = ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .build()
+            .unwrap()
+            .flat_map(|batch| {
+                let batch = batch.unwrap();
+                let column = batch
+                    .column_by_name("p")
+                    .expect("the rewritten file has column p")
+                    .clone();
+                (arrow_array::cast::AsArray::as_string::<i32>(&column).iter())
+                    .map(|v| v.map(String::from))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(p, [Some("x".to_string()), Some("x".to_string())]);
+    }
+
+    #[test]
+    fn compaction_keeps_each_rows_id_and_commit_version_in_the_materialized_columns() {
+        let record = st(&[("a", DataType::Str)]);
+        let table = row_tracking_table(
+            &record,
+            json!({"delta.enableRowTracking": "true",
+                   "delta.rowTracking.materializedRowIdColumnName": "_row_id",
+                   "delta.rowTracking.materializedRowCommitVersionColumnName": "_row_version"}),
+        );
+        let mut committer = table.open(&record, &[]).unwrap();
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 1 << 20,
+        });
+        let files = [
+            written(&table, &committer, &["x", "y"]),
+            written(&table, &committer, &["z"]),
+        ];
+        for file in &files {
+            committer.commit(std::slice::from_ref(file)).unwrap();
+        }
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        let version = committer.snapshot.version;
+        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        let actions = table.commit(version + 1).unwrap();
+        // The first commit took ids 10 and 11 at version 1, the second 12 at version 2; the rewrite takes fresh ones.
+        assert_eq!(adds(&actions)[0]["baseRowId"], json!(13));
+        let path = Path::from(format!("tbl/{}", adds(&actions)[0]["path"].as_str().unwrap()));
+        let bytes = table
+            .runtime
+            .block_on(async { table.store.inner.get(&path).await.unwrap().bytes().await })
+            .unwrap();
+        let mut rows: Vec<(String, i64, i64)> = Vec::new();
+        for batch in ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .build()
+            .unwrap()
+        {
+            let batch = batch.unwrap();
+            let column = |name: &str| batch.column(batch.schema().index_of(name).unwrap()).clone();
+            let (a, id, version) = (column("a"), column("_row_id"), column("_row_version"));
+            for row in 0..batch.num_rows() {
+                rows.push((
+                    arrow_array::cast::AsArray::as_string::<i32>(&a).value(row).to_string(),
+                    arrow_array::cast::AsArray::as_primitive::<arrow_array::types::Int64Type>(&id).value(row),
+                    arrow_array::cast::AsArray::as_primitive::<arrow_array::types::Int64Type>(&version).value(row),
+                ));
+            }
+        }
+        rows.sort();
+        assert_eq!(rows, [("x".into(), 10, 1), ("y".into(), 11, 1), ("z".into(), 12, 2)]);
+    }
+
+    #[test]
+    fn a_group_that_cannot_be_rewritten_leaves_the_other_partitions_to_be() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str), ("p", DataType::Str)]);
+        let mut committer = table.open(&record, &["p"]).unwrap();
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 1 << 20,
+        });
+        let files = [("a", "x"), ("a", "y"), ("b", "z"), ("b", "w")]
+            .map(|(p, v)| written_in(&table, &committer, Some(p), &[v]));
+        for file in &files {
+            committer.commit(std::slice::from_ref(file)).unwrap();
+        }
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        // Gone from the store, as when another tool deleted it.
+        let gone = Path::from(files[0].path.as_str());
+        table.runtime.block_on(table.store.inner.delete(&gone)).unwrap();
+        let version = committer.snapshot.version;
+
+        let failed = compact(&committer, Maintenance::Daily, an_hour()).unwrap_err();
+
+        assert!(failed.contains(gone.as_ref()), "{failed}");
+        let actions = table
+            .commit(version + 1)
+            .expect("partition b's files are rewritten all the same");
+        let mut removed: Vec<&str> = (actions.iter().filter_map(|a| a.get("remove")))
+            .map(|r| r["path"].as_str().unwrap())
+            .collect();
+        removed.sort();
+        let mut expected: Vec<&str> = files[2..]
+            .iter()
+            .map(|f| f.path.strip_prefix("tbl/").unwrap())
+            .collect();
+        expected.sort();
+        assert_eq!(removed, expected);
+        assert_eq!(table.commit(version + 2), None, "partition a's files stay");
+    }
+
+    #[test]
+    fn compaction_leaves_a_group_another_writer_changed_meanwhile() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str)]);
+        let mut committer = table.open(&record, &[]).unwrap();
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 1 << 20,
+        });
+        let files = [written(&table, &committer, &["x"]), written(&table, &committer, &["y"])];
+        for file in &files {
+            committer.commit(std::slice::from_ref(file)).unwrap();
+        }
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        // Another writer removes the first file after the checkpoint.
+        let version = committer.snapshot.version;
+        let add = add(&committer, &files[0], 0).unwrap();
+        table.put(
+            version + 1,
+            &[json!({"remove": {"path": add["path"], "dataChange": true, "deletionTimestamp": 1}})],
+        );
+        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(0));
+        assert_eq!(table.commit(version + 2), None);
     }
 
     #[test]

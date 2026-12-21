@@ -197,6 +197,35 @@ impl Status {
     }
 }
 
+/// What a file listed in a manifest holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileContent {
+    Data,
+    /// Positions of rows deleted from data files: a Parquet file of them, or a deletion vector in a Puffin file.
+    PositionDeletes,
+    /// Values of the columns `equality_ids` names, a row holding them all deleted.
+    EqualityDeletes,
+}
+
+impl FileContent {
+    fn code(self) -> i32 {
+        match self {
+            FileContent::Data => 0,
+            FileContent::PositionDeletes => 1,
+            FileContent::EqualityDeletes => 2,
+        }
+    }
+
+    fn from_code(code: i32) -> Result<FileContent, String> {
+        match code {
+            0 => Ok(FileContent::Data),
+            1 => Ok(FileContent::PositionDeletes),
+            2 => Ok(FileContent::EqualityDeletes),
+            other => Err(format!("unknown data file content {other}")),
+        }
+    }
+}
+
 /// Column statistics, each keyed by field id. Bounds are single-value serialized (the spec's appendix D).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Stats {
@@ -213,7 +242,8 @@ pub(crate) struct Stats {
 pub struct DataFileEntry {
     pub status: Status,
     pub snapshot_id: Option<i64>,
-    sequence_number: Option<i64>,
+    /// The data sequence number: which deletes apply to the file, and the one its rows inherit.
+    pub(crate) sequence_number: Option<i64>,
     file_sequence_number: Option<i64>,
     pub file_path: String,
     file_format: String,
@@ -225,19 +255,21 @@ pub struct DataFileEntry {
     /// The row id of the file's first row; `None` for a file this snapshot adds, which inherits it from its
     /// manifest's. A file read from a manifest has it made explicit.
     pub first_row_id: Option<i64>,
+    pub(crate) content: FileContent,
+    /// For deletes: the one data file they all apply to, if one.
+    pub(crate) referenced_data_file: Option<String>,
+    /// For a deletion vector: where in its Puffin file the vector is, and how many bytes it takes.
+    pub(crate) content_offset: Option<i64>,
+    pub(crate) content_size_in_bytes: Option<i64>,
+    /// For equality deletes: the field ids of the columns whose values they hold.
+    pub(crate) equality_ids: Vec<i32>,
     /// The data file's fields this writer does not make and another writer set, by name, their union's branch taken:
     /// a merge writes them back unchanged. Each is one of [`CARRIED`].
     carried: Vec<(String, Value)>,
 }
 
 /// The data file's optional fields this writer never fills, which a merge carries from the manifest it read.
-const CARRIED: [&str; 5] = [
-    "nan_value_counts",
-    "key_metadata",
-    "split_offsets",
-    "equality_ids",
-    "sort_order_id",
-];
+const CARRIED: [&str; 4] = ["nan_value_counts", "key_metadata", "split_offsets", "sort_order_id"];
 
 impl DataFileEntry {
     /// A Parquet file the snapshot `snapshot_id` adds. Its sequence numbers are the snapshot's, assigned at commit.
@@ -261,6 +293,11 @@ impl DataFileEntry {
             file_size_in_bytes,
             stats,
             first_row_id: None,
+            content: FileContent::Data,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+            equality_ids: Vec::new(),
             carried: Vec::new(),
         }
     }
@@ -459,7 +496,14 @@ pub(crate) fn write_manifest(
         ),
         ("partition-spec-id", spec.spec_id.to_string()),
         ("format-version", format_version.to_string()),
-        ("content", "data".to_string()),
+        (
+            "content",
+            match entries.iter().all(|e| e.content == FileContent::Data) {
+                true => "data",
+                false => "deletes",
+            }
+            .to_string(),
+        ),
     ];
     write_container(&manifest_schema(partition_fields, format_version), &metadata, records)
 }
@@ -478,7 +522,10 @@ pub(crate) fn summarize(
         manifest_path: path,
         manifest_length: length as i64,
         partition_spec_id: spec.spec_id,
-        content: Content::Data,
+        content: match entries.iter().all(|e| e.content == FileContent::Data) {
+            true => Content::Data,
+            false => Content::Deletes,
+        },
         sequence_number: None,
         min_sequence_number: entries
             .iter()
@@ -707,7 +754,8 @@ pub fn read_manifest(bytes: &[u8], manifest: &ManifestFile) -> Result<Vec<DataFi
             let status = Status::from_code(int(field(r, "status"), "status")?)?;
             let inherited = |own: Option<i64>| match status {
                 Status::Added => own.or(manifest.sequence_number),
-                _ => own,
+                // An entry of a version 1 manifest has none, and the spec reads it as 0.
+                _ => own.or(Some(0)),
             };
             let optional_long = |name: &str| field(r, name).map(|v| long(Some(v), name)).transpose();
             let file = record(field(r, "data_file"), "data_file")?;
@@ -747,6 +795,26 @@ pub fn read_manifest(bytes: &[u8], manifest: &ManifestFile) -> Result<Vec<DataFi
                     upper_bounds: int_map(field(file, "upper_bounds"), |v| bytes_of(Some(v), "upper_bounds"))?,
                 },
                 first_row_id,
+                content: match field(file, "content") {
+                    Some(v) => FileContent::from_code(int(Some(v), "content")?)?,
+                    None => FileContent::Data,
+                },
+                referenced_data_file: (field(file, "referenced_data_file"))
+                    .map(|v| string(Some(v), "referenced_data_file"))
+                    .transpose()?,
+                content_offset: (field(file, "content_offset"))
+                    .map(|v| long(Some(v), "content_offset"))
+                    .transpose()?,
+                content_size_in_bytes: (field(file, "content_size_in_bytes"))
+                    .map(|v| long(Some(v), "content_size_in_bytes"))
+                    .transpose()?,
+                equality_ids: match field(file, "equality_ids") {
+                    Some(Value::Array(ids)) => ids
+                        .iter()
+                        .map(|v| int(Some(v), "equality_ids"))
+                        .collect::<Result<_, _>>()?,
+                    _ => Vec::new(),
+                },
                 carried: CARRIED
                     .iter()
                     .filter_map(|&name| Some((name.to_string(), field(file, name)?.clone())))
@@ -903,8 +971,11 @@ fn manifest_schema(partition_fields: Vec<Json>, format_version: u8) -> Json {
         optional("equality_ids", 135, list_type(136, json!("int"))),
         optional("sort_order_id", 140, json!("int")),
     ];
+    fields.push(optional("referenced_data_file", 143, json!("string")));
     if format_version >= ROW_LINEAGE_VERSION {
         fields.push(optional("first_row_id", 142, json!("long")));
+        fields.push(optional("content_offset", 144, json!("long")));
+        fields.push(optional("content_size_in_bytes", 145, json!("long")));
     }
     let data_file = json!({"type": "record", "name": "r2", "fields": fields});
     json!({
@@ -1004,7 +1075,7 @@ fn entry_value(
     let long = |v: &i64| Value::Long(*v);
     let bytes = |v: &Vec<u8>| Value::Bytes(v.clone());
     let mut data_file = vec![
-        ("content".into(), Value::Int(0)),
+        ("content".into(), Value::Int(entry.content.code())),
         ("file_path".into(), Value::String(entry.file_path.clone())),
         ("file_format".into(), Value::String(entry.file_format.clone())),
         ("partition".into(), Value::Record(partition)),
@@ -1021,11 +1092,28 @@ fn entry_value(
         ("upper_bounds".into(), int_map_value(&stats.upper_bounds, bytes)),
         ("key_metadata".into(), carried(entry, "key_metadata")),
         ("split_offsets".into(), carried(entry, "split_offsets")),
-        ("equality_ids".into(), carried(entry, "equality_ids")),
+        (
+            "equality_ids".into(),
+            match entry.equality_ids.is_empty() {
+                true => null(),
+                false => some(Value::Array(
+                    entry.equality_ids.iter().map(|&id| Value::Int(id)).collect(),
+                )),
+            },
+        ),
         ("sort_order_id".into(), carried(entry, "sort_order_id")),
     ];
+    data_file.push((
+        "referenced_data_file".into(),
+        nullable(entry.referenced_data_file.clone().map(Value::String)),
+    ));
     if format_version >= ROW_LINEAGE_VERSION {
         data_file.push(("first_row_id".into(), nullable(entry.first_row_id.map(Value::Long))));
+        data_file.push(("content_offset".into(), nullable(entry.content_offset.map(Value::Long))));
+        data_file.push((
+            "content_size_in_bytes".into(),
+            nullable(entry.content_size_in_bytes.map(Value::Long)),
+        ));
     }
     let data_file = Value::Record(data_file);
     Ok(Value::Record(vec![
@@ -1566,6 +1654,7 @@ mod tests {
             file_size_in_bytes: 512,
             stats: Stats::default(),
             carried: Vec::new(),
+            ..added_entry()
         }
     }
 
@@ -1664,6 +1753,31 @@ mod tests {
         assert_eq!(
             ["snapshot-id", "parent-snapshot-id", "sequence-number", "format-version"].map(text),
             ["9", "5", "7", "2"].map(String::from)
+        );
+    }
+
+    #[test]
+    fn an_existing_entry_of_a_version_1_manifest_reads_with_sequence_number_0() {
+        let (schema, spec) = (table_schema(), spec());
+        let v1 = DataFileEntry {
+            sequence_number: None,
+            file_sequence_number: None,
+            ..existing_entry()
+        };
+        let manifest = write_manifest(1, &schema, &spec, &types(), std::slice::from_ref(&v1)).unwrap();
+        let summary = summarize(
+            "s3://b/t/metadata/m0.avro".into(),
+            manifest.len() as u64,
+            &schema,
+            &spec,
+            9,
+            &[v1],
+        );
+
+        let read = read_manifest(&manifest, &summary).unwrap();
+        assert_eq!(
+            (read[0].sequence_number, read[0].file_sequence_number),
+            (Some(0), Some(0))
         );
     }
 

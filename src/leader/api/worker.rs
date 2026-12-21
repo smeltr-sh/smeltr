@@ -66,7 +66,7 @@ pub(crate) async fn heartbeat(
     record(&state, &mut req, threads, now_ms).await?;
     // Before the worker is forgotten below, so a stopping ephemeral worker's last progress lands, and settling its
     // holds does not bring back a worker already forgotten.
-    let holds = settle_holds(&state, &mut req).await?;
+    let crate::leader::holds::Answered { holds, tables } = settle_holds(&state, &mut req).await?;
     let (pointer, entitled, sender_fields) = entitled_now(&state, &group_id).await;
     // The one moment a replaced authority can reach a worker: it asks, over a connection its own token
     // authenticates and its current authority verified.
@@ -91,6 +91,7 @@ pub(crate) async fn heartbeat(
     );
     Ok(Json(HeartbeatResponse {
         holds,
+        tables,
         deployed: pointer,
         authority,
         directive,
@@ -171,7 +172,7 @@ pub(crate) async fn ledger(
         let Some(group) = registry.holds.held_in(&worker_id, &lookup) else {
             return Ok(None);
         };
-        let holder = store.source_hold(&group, &lookup)?.map(|hold| hold.holder);
+        let holder = store.hold(&group, &(&lookup).into())?.map(|hold| hold.holder);
         Ok((holder.as_deref() == Some(worker_id.as_str())).then_some(group))
     })
     .await;

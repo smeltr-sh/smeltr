@@ -1,0 +1,785 @@
+//! Compaction, as every table format does it: which of a table's small data files to rewrite together, and the rewrite
+//! itself. A rewrite reads each file a row group at a time, leaves out its deleted rows, fills in the row lineage its
+//! rows inherit, conforms its columns to the table's, and writes the rows through the destination's own Parquet writer.
+//! Each format finds the files, reads their deletes and commits the files that replace them.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int64Type;
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Int64Array, ListArray, MapArray, RecordBatch, RecordBatchOptions, StructArray,
+    UInt32Array, new_null_array,
+};
+use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema};
+use object_store::path::Path;
+use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use parquet::file::metadata::ParquetMetaData;
+use roaring::RoaringTreemap;
+use tokio_util::bytes::Bytes;
+
+use crate::io::files::Upload;
+use crate::io::objects::{self, Objects};
+use crate::io::parquet::FileWriter;
+use crate::io::table::{self, Maintenance, ROW_GROUP_BYTES};
+use crate::memory_bank::MemoryGrant;
+
+/// The data files to rewrite together, each group into one file filled up to `target` bytes, from `files`: each one's
+/// partition, size in bytes and name. A file under three quarters of the target is small, as in Iceberg's own
+/// compaction (https://iceberg.apache.org/docs/latest/maintenance/#compact-data-files). A partition's small files are
+/// rewritten once they add up to the target or, on the daily run, once there are two.
+pub(crate) fn rewrites<P: Ord, F>(
+    files: impl IntoIterator<Item = (P, u64, F)>,
+    target: u64,
+    maintenance: Maintenance,
+) -> Vec<Vec<F>> {
+    let mut small: BTreeMap<P, Vec<(u64, F)>> = BTreeMap::new();
+    for (partition, bytes, file) in files {
+        if bytes < target / 4 * 3 {
+            small.entry(partition).or_default().push((bytes, file));
+        }
+    }
+    let mut groups = Vec::new();
+    for mut files in small.into_values() {
+        let due = match maintenance {
+            Maintenance::Daily => files.len() >= 2,
+            Maintenance::Hourly => files.iter().map(|(bytes, _)| bytes).sum::<u64>() >= target,
+        };
+        if !due {
+            continue;
+        }
+        files.sort_by_key(|(bytes, _)| *bytes);
+        let mut group: Vec<F> = Vec::new();
+        let mut filled = 0;
+        for (bytes, file) in files {
+            if filled + bytes > target && group.len() >= 2 {
+                groups.push(std::mem::take(&mut group));
+                filled = 0;
+            }
+            filled += bytes;
+            group.push(file);
+        }
+        // A file alone is left as it is.
+        if group.len() >= 2 {
+            groups.push(group);
+        }
+    }
+    groups
+}
+
+/// How a file's column is found among the table's, and what a column the file lacks reads as: the value `initial`
+/// holds as one row under its key, or null when it holds none. Delta finds a column by its physical name, and a
+/// lacking column reads as null, but a materialized partition column as its partition value. Iceberg finds it by its
+/// field id, and a lacking column reads as its initial default.
+#[derive(Debug)]
+pub(crate) enum By {
+    Name { initial: HashMap<String, ArrayRef> },
+    FieldId { initial: HashMap<String, ArrayRef> },
+}
+
+impl By {
+    fn key<'a>(&self, field: &'a Field) -> Option<&'a str> {
+        match self {
+            By::Name { .. } => Some(field.name()),
+            By::FieldId { .. } => field.metadata().get(PARQUET_FIELD_ID_META_KEY).map(String::as_str),
+        }
+    }
+
+    /// Returns the column `field`, filled for `rows` rows, for a file that lacks it, as `By` says.
+    fn lacking(&self, field: &Field, rows: usize) -> Result<ArrayRef, String> {
+        let (By::Name { initial } | By::FieldId { initial }) = self;
+        let Some(one) = self.key(field).and_then(|key| initial.get(key)) else {
+            return Ok(new_null_array(field.data_type(), rows));
+        };
+        let repeated =
+            arrow_select::take::take(one, &UInt32Array::from(vec![0; rows]), None).map_err(|e| e.to_string())?;
+        // A struct's initial default is `{}`, whose fields each take their own initial default
+        // (`iceberg::schema::initial_defaults`).
+        self.conform(&repeated, field.data_type())
+    }
+
+    /// Returns `array` as a column of type `to`, as the table's format reads a file's column (`conform`, widening as
+    /// `widen` says).
+    pub(crate) fn conform(&self, array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
+        conform(array, to, self, &|a, to| self.widen(a, to))
+    }
+
+    /// Returns `array`, a column of a file written before the table widened its type, as the table's type `to`. Delta's
+    /// type widening (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#type-widening) and Iceberg's type
+    /// promotions (https://iceberg.apache.org/spec/#schema-evolution) say which widenings are read this way. A narrower
+    /// integer is read as a wider one in both. Err for any other pair, or a value that does not fit `to`.
+    fn widen(&self, array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
+        use Arrow::{Date32, Decimal128, Float32, Float64, Int8, Int16, Int32, Int64, Null, Timestamp};
+        use arrow_schema::TimeUnit::{Microsecond, Nanosecond};
+        let from = array.data_type();
+        let delta = matches!(self, By::Name { .. });
+        let widens = match (from, to) {
+            (Int8, Int16 | Int32 | Int64) | (Int16, Int32 | Int64) | (Int32, Int64) | (Float32, Float64) => true,
+            // Delta's `Decimal(p + k1, s + k2)` where `k1 >= k2 >= 0`, and Iceberg's wider precision of one scale.
+            (Decimal128(p, s), Decimal128(q, t)) if delta => {
+                t >= s && i16::from(*q) - i16::from(*p) >= i16::from(*t) - i16::from(*s)
+            }
+            (Decimal128(p, s), Decimal128(q, t)) => q > p && s == t,
+            (Int8 | Int16 | Int32, Float64) | (Date32, Timestamp(Microsecond, None)) => delta,
+            // Delta's `Decimal(10 + k1, k2)` and `Decimal(20 + k1, k2)` where `k1 >= k2 >= 0`.
+            (Int8 | Int16 | Int32, Decimal128(p, s)) => delta && i16::from(*p) - i16::from(*s) >= 10,
+            (Int64, Decimal128(p, s)) => delta && i16::from(*p) - i16::from(*s) >= 20,
+            (Date32, Timestamp(Nanosecond, None)) | (Null, _) => !delta,
+            _ => false,
+        };
+        if !widens {
+            return Err(format!(
+                "a column is {from} in a file and {to} in the table, which does not widen it so"
+            ));
+        }
+        let fails = arrow_cast::CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        arrow_cast::cast_with_options(array, to, &fails)
+            .map_err(|e| format!("a column is {from} in a file and {to} in the table: {e}"))
+    }
+}
+
+/// Returns the key and value fields of `entries`, a map's entry struct, renamed to `to`'s names and given `to`'s
+/// metadata. They are matched by place, key first and value second, because a file may name them anything.
+pub(crate) fn named_as(entries: &Field, to: &Field) -> Fields {
+    let (Arrow::Struct(parts), Arrow::Struct(names)) = (entries.data_type(), to.data_type()) else {
+        unreachable!("a map's entries are a struct");
+    };
+    (parts.iter().zip(names))
+        .map(|(part, name)| {
+            part.as_ref()
+                .clone()
+                .with_name(name.name())
+                .with_metadata(name.metadata().clone())
+        })
+        .collect()
+}
+
+/// Returns `array` as a column of type `to`. Fields are matched `by`. A struct field `array` lacks takes what `by`
+/// gives it, and one `to` lacks is dropped. Any other difference of type is `differ`'s to settle, and Err is `differ`'s.
+/// Err too when a struct field of `array` has no key to be matched by.
+pub(crate) fn conform(
+    array: &ArrayRef,
+    to: &Arrow,
+    by: &By,
+    differ: &impl Fn(&ArrayRef, &Arrow) -> Result<ArrayRef, String>,
+) -> Result<ArrayRef, String> {
+    if array.data_type() == to {
+        return Ok(array.clone());
+    }
+    match (array.data_type(), to) {
+        (Arrow::Struct(from), Arrow::Struct(fields)) => {
+            let s = array.as_struct();
+            // Its values would be lost: no field of `to` matches it.
+            if let Some(unkeyed) = from.iter().find(|c| by.key(c).is_none()) {
+                return Err(format!("a file's field {} carries no field id", unkeyed.name()));
+            }
+            let children = (fields.iter())
+                .map(
+                    |f| match from.iter().position(|c| by.key(c).is_some() && by.key(c) == by.key(f)) {
+                        Some(at) => conform(s.column(at), f.data_type(), by, differ),
+                        None => by.lacking(f, s.len()),
+                    },
+                )
+                .collect::<Result<Vec<_>, String>>()?;
+            let conformed = StructArray::try_new_with_length(fields.clone(), children, s.nulls().cloned(), s.len())
+                .map_err(|e| format!("a column of type {}: {e}", array.data_type()))?;
+            Ok(Arc::new(conformed))
+        }
+        // A list's or a map's struct fields are matched as a struct column's are. A cast would match them by place,
+        // which could put an old field's values in a new one.
+        (Arrow::List(_), Arrow::List(element)) => {
+            let list = array.as_list::<i32>();
+            let values = conform(list.values(), element.data_type(), by, differ)?;
+            let conformed = ListArray::try_new(element.clone(), list.offsets().clone(), values, list.nulls().cloned())
+                .map_err(|e| format!("a column of type {}: {e}", array.data_type()))?;
+            Ok(Arc::new(conformed))
+        }
+        (Arrow::Map(from, _), Arrow::Map(entries, sorted)) => {
+            let map = array.as_map();
+            let parts = named_as(from, entries);
+            let from = StructArray::new(parts, map.entries().columns().to_vec(), map.entries().nulls().cloned());
+            let from = Arc::new(from) as ArrayRef;
+            let conformed = conform(&from, entries.data_type(), by, differ)?.as_struct().clone();
+            let conformed = MapArray::try_new(
+                entries.clone(),
+                map.offsets().clone(),
+                conformed,
+                map.nulls().cloned(),
+                *sorted,
+            )
+            .map_err(|e| format!("a column of type {}: {e}", array.data_type()))?;
+            Ok(Arc::new(conformed))
+        }
+        _ => differ(array, to),
+    }
+}
+
+/// A column a table fills in for each row that holds null: Iceberg's row lineage, or Delta's row tracking.
+#[derive(Clone, Debug)]
+pub(crate) struct Inherited {
+    /// The column's place in the table's schema.
+    pub(crate) column: usize,
+    /// What a null takes: `base` plus the row's position in its file, or `base` alone.
+    pub(crate) base: i64,
+    pub(crate) by_position: bool,
+}
+
+/// The number a serialized deletion vector starts with, little-endian. Iceberg's deletion vectors take Delta's format
+/// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deletion-vector-format).
+const DV_MAGIC: u32 = 1681511377;
+
+/// Returns the positions a serialized deletion vector names. The vector is the magic, then a 64-bit Roaring bitmap in
+/// its portable format. None when `serialized` is no deletion vector.
+pub(crate) fn deleted_positions(serialized: &[u8]) -> Option<RoaringTreemap> {
+    let bitmap = serialized.strip_prefix(&DV_MAGIC.to_le_bytes()[..])?;
+    RoaringTreemap::deserialize_from(bitmap).ok()
+}
+
+/// Returns the `size` bytes of the deletion vector stored at `start` of the object at `path`, which follow a 4-byte
+/// big-endian size. None when that size is not `size`.
+pub(crate) fn stored_vector(
+    objects: &Objects,
+    path: &Path,
+    start: u64,
+    size: u32,
+    held: &mut MemoryGrant,
+) -> Result<Option<Bytes>, String> {
+    let range = start..start + 4 + u64::from(size);
+    let bytes = objects
+        .ranges(path, std::slice::from_ref(&range), held)?
+        .pop()
+        .unwrap_or_default();
+    Ok((bytes.get(..4) == Some(&size.to_be_bytes()[..])).then(|| bytes.slice(4..)))
+}
+
+/// One data file a rewrite reads.
+pub(crate) struct Input {
+    pub(crate) path: Path,
+    pub(crate) size: u64,
+    /// The positions of the file's deleted rows.
+    pub(crate) deleted: RoaringTreemap,
+    /// The columns whose nulls the file's rows inherit a value for.
+    pub(crate) inherited: Vec<Inherited>,
+}
+
+/// A file a rewrite wrote: its key, size, rows and Parquet metadata.
+pub(crate) struct Rewritten {
+    pub(crate) key: String,
+    pub(crate) size: u64,
+    pub(crate) rows: u64,
+    pub(crate) metadata: ParquetMetaData,
+}
+
+/// Writes the rows of `inputs` through `writer` to a new file beside the first input, as rows of `schema` matched by
+/// `by`. Skips each deleted row, and each row `kept` drops; `kept` is given each input's place. Returns the file
+/// written. A file of no rows is deleted again, because no commit adds it, and is returned with 0 rows. Err when an
+/// input cannot be read or conformed, or the file cannot be written or deleted.
+pub(crate) fn rewrite(
+    objects: &Objects,
+    inputs: &[Input],
+    schema: &Arc<ArrowSchema>,
+    by: &By,
+    kept: impl Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>,
+    mut writer: FileWriter,
+    subject: &str,
+) -> Result<Rewritten, String> {
+    let key = match inputs[0].path.as_ref().rsplit_once('/') {
+        Some((folder, _)) => format!("{folder}/{}.parquet", objects::object_id()),
+        None => format!("{}.parquet", objects::object_id()),
+    };
+    let (store, runtime) = (objects.store.clone(), objects.runtime.clone());
+    let mut upload = Upload::new(
+        store,
+        runtime,
+        objects.stall_after,
+        1,
+        Default::default(),
+        subject,
+        &key,
+    )?;
+    let table = Arrow::Struct(schema.fields().clone());
+    let mut held = objects.memory.grant();
+    let mut size = 0;
+    for (at, input) in inputs.iter().enumerate() {
+        let mut position = 0u64;
+        table::for_each_batch(objects, &input.path, input.size, None, |batch| {
+            let rows = batch.num_rows() as u64;
+            let from = position;
+            position += rows;
+            let batch = by.conform(&(Arc::new(StructArray::from(batch)) as ArrayRef), &table)?;
+            let mut columns = batch.as_struct().columns().to_vec();
+            for inherited in &input.inherited {
+                columns[inherited.column] = filled(&columns[inherited.column], inherited, from);
+            }
+            let options = RecordBatchOptions::new().with_row_count(Some(batch.len()));
+            let batch =
+                RecordBatch::try_new_with_options(schema.clone(), columns, &options).map_err(|e| e.to_string())?;
+            let kept = kept(at, &batch)?;
+            let live: BooleanArray = (0..batch.num_rows())
+                .map(|row| {
+                    let deleted = input.deleted.contains(from + row as u64);
+                    Some(!deleted && kept.as_ref().is_none_or(|k| k.value(row)))
+                })
+                .collect();
+            let batch = arrow_select::filter::filter_record_batch(&batch, &live).map_err(|e| e.to_string())?;
+            writer.write_batch(&batch);
+            if writer.in_progress_bytes() >= ROW_GROUP_BYTES {
+                let group = writer.take_row_group();
+                size += group.len();
+                upload.write(group)?;
+            }
+            let holds = writer.in_progress_bytes() + writer.codec_bytes() + upload.pending();
+            objects.resize(&mut held, holds)
+        })?;
+    }
+    let rows = writer.rows();
+    let (tail, metadata) = writer.finish();
+    size += tail.len();
+    upload.write(tail)?;
+    upload.finish()?;
+    if rows == 0 {
+        objects.delete(&Path::from(key.as_str()))?;
+    }
+    Ok(Rewritten {
+        key,
+        size: size as u64,
+        rows,
+        metadata,
+    })
+}
+
+/// Returns `column`, a 64-bit integer column, with its nulls filled as `inherited` says, for rows from position `from`
+/// of their file on.
+fn filled(column: &ArrayRef, inherited: &Inherited, from: u64) -> ArrayRef {
+    let longs = column.as_primitive::<Int64Type>();
+    let values: Int64Array = (0..longs.len())
+        .map(|row| match longs.is_valid(row) {
+            true => Some(longs.value(row)),
+            false if inherited.by_position => Some(inherited.base + (from + row as u64) as i64),
+            false => Some(inherited.base),
+        })
+        .collect();
+    Arc::new(values)
+}
+
+#[cfg(test)]
+mod tests {
+    use object_store::ObjectStoreExt;
+
+    use super::*;
+
+    #[test]
+    fn small_files_are_rewritten_by_partition_hourly_once_they_fill_the_target_and_daily_once_there_are_two() {
+        let files = [
+            // Small, filling the target of 100 between them, packed smallest first.
+            ("a", 40, "a1"),
+            ("a", 30, "a2"),
+            ("a", 20, "a3"),
+            ("a", 10, "a4"),
+            // Not small.
+            ("a", 75, "a5"),
+            // Two small files short of the target.
+            ("b", 10, "b1"),
+            ("b", 20, "b2"),
+            // A small file alone.
+            ("c", 10, "c1"),
+        ];
+        assert_eq!(
+            rewrites(files, 100, Maintenance::Hourly),
+            [vec!["a4", "a3", "a2", "a1"]]
+        );
+        assert_eq!(
+            rewrites(files, 100, Maintenance::Daily),
+            [vec!["a4", "a3", "a2", "a1"], vec!["b1", "b2"]]
+        );
+        // A group closes before the file that would take it past the target, and a file left alone stays.
+        let files = [("a", 60, "a1"), ("a", 60, "a2"), ("a", 60, "a3")];
+        assert_eq!(rewrites(files, 100, Maintenance::Hourly), [vec!["a1", "a2"]]);
+    }
+
+    fn objects() -> Objects {
+        Objects {
+            store: Arc::new(object_store::memory::InMemory::new()),
+            runtime: crate::io::objects::runtime().unwrap(),
+            stall_after: std::time::Duration::from_secs(10),
+            memory: crate::memory_bank::ample(),
+            room: None,
+        }
+    }
+
+    fn put(objects: &Objects, name: &str, batch: &RecordBatch) -> Input {
+        let mut bytes = Vec::new();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+        writer.write(batch).unwrap();
+        writer.close().unwrap();
+        let size = bytes.len() as u64;
+        let path = Path::from(name);
+        objects
+            .runtime
+            .block_on(objects.store.put(&path, bytes.into()))
+            .unwrap();
+        Input {
+            path,
+            size,
+            deleted: RoaringTreemap::new(),
+            inherited: Vec::new(),
+        }
+    }
+
+    fn longs(name: &str) -> Field {
+        Field::new(name, Arrow::Int64, true)
+    }
+
+    #[test]
+    fn a_maps_key_and_value_are_matched_by_place_whatever_a_file_names_them() {
+        let entries = |key: &str, value: &str| {
+            let parts = vec![
+                Field::new(key, Arrow::Utf8, false),
+                Field::new(value, Arrow::Int64, true),
+            ];
+            Arc::new(Field::new("entries", Arrow::Struct(parts.into()), false))
+        };
+        let (file, table) = (entries("keys", "values"), entries("key", "value"));
+        let Arrow::Struct(parts) = file.data_type() else {
+            unreachable!("entries are a struct");
+        };
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(arrow_array::StringArray::from(vec!["k"])),
+            Arc::new(Int64Array::from(vec![7])),
+        ];
+        let entries_array = StructArray::new(parts.clone(), columns, None);
+        let offsets = arrow_buffer::OffsetBuffer::from_lengths([1]);
+        let map = MapArray::try_new(file, offsets, entries_array, None, false).unwrap();
+        for by in [
+            By::Name {
+                initial: HashMap::new(),
+            },
+            By::FieldId {
+                initial: HashMap::new(),
+            },
+        ] {
+            let to = Arrow::Map(table.clone(), false);
+            let conformed = by.conform(&(Arc::new(map.clone()) as ArrayRef), &to).unwrap();
+            let entries = conformed.as_map().entries();
+            assert_eq!(entries.column(0).as_string::<i32>().value(0), "k", "{by:?}");
+            assert_eq!(
+                entries.column(1).as_primitive::<Int64Type>().values().to_vec(),
+                [7],
+                "{by:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_struct_in_a_list_or_a_map_has_its_fields_matched_by_name_or_field_id() {
+        let with_id = |name: &str, id: &str| {
+            let field = Field::new(name, Arrow::Utf8, true);
+            field.with_metadata(HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())]))
+        };
+        let strings = |values: &[&str]| Arc::new(arrow_array::StringArray::from(values.to_vec())) as ArrayRef;
+        // A file's struct `{a, b}`. The table dropped `b` and added `c`. Matched by field id, the table also renamed
+        // `a` to `x`.
+        let file = [with_id("a", "1"), with_id("b", "2")];
+        let row = |fields: &[Field]| arrow_schema::Fields::from(fields.to_vec());
+        let structs = StructArray::new(row(&file), vec![strings(&["a0", "a1"]), strings(&["b0", "b1"])], None);
+        let list_of = |fields: &[Field]| Field::new_list_field(Arrow::Struct(row(fields)), true);
+        let list = ListArray::try_new(
+            Arc::new(list_of(&file)),
+            arrow_buffer::OffsetBuffer::from_lengths([2]),
+            Arc::new(structs.clone()),
+            None,
+        )
+        .unwrap();
+        let entries_of = |fields: &[Field]| {
+            let id = |field: Field, id: &str| {
+                field.with_metadata(HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())]))
+            };
+            let value = id(Field::new("value", Arrow::Struct(row(fields)), true), "11");
+            Arc::new(Field::new(
+                "entries",
+                Arrow::Struct(vec![id(Field::new("key", Arrow::Utf8, false), "10"), value].into()),
+                false,
+            ))
+        };
+        let entries = StructArray::new(
+            match entries_of(&file).data_type() {
+                Arrow::Struct(fields) => fields.clone(),
+                _ => unreachable!("entries are a struct"),
+            },
+            vec![strings(&["k0", "k1"]), Arc::new(structs)],
+            None,
+        );
+        let map = MapArray::try_new(
+            entries_of(&file),
+            arrow_buffer::OffsetBuffer::from_lengths([2]),
+            entries,
+            None,
+            false,
+        )
+        .unwrap();
+        for (by, table) in [
+            (
+                By::Name {
+                    initial: HashMap::new(),
+                },
+                [with_id("a", "1"), with_id("c", "3")],
+            ),
+            (
+                By::FieldId {
+                    initial: HashMap::new(),
+                },
+                [with_id("x", "1"), with_id("c", "3")],
+            ),
+        ] {
+            let lists = by
+                .conform(
+                    &(Arc::new(list.clone()) as ArrayRef),
+                    &Arrow::List(Arc::new(list_of(&table))),
+                )
+                .unwrap();
+            let maps = by
+                .conform(
+                    &(Arc::new(map.clone()) as ArrayRef),
+                    &Arrow::Map(entries_of(&table), false),
+                )
+                .unwrap();
+            for values in [
+                lists.as_list::<i32>().values().clone(),
+                maps.as_map().entries().column(1).clone(),
+            ] {
+                let values = values.as_struct();
+                let kept: Vec<_> = values.column(0).as_string::<i32>().iter().collect();
+                assert_eq!(kept, [Some("a0"), Some("a1")], "{by:?}");
+                assert_eq!(values.column(1).null_count(), 2, "`c` is not `b`: {by:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rewrite_keeps_live_rows_in_the_tables_columns_with_their_inherited_values() {
+        let objects = objects();
+        let schema = Arc::new(ArrowSchema::new(vec![longs("v"), longs("row_id"), longs("added")]));
+        let older = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![longs("v")])),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+        )
+        .unwrap();
+        let newer = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![4, 5, 6])),
+                Arc::new(Int64Array::from(vec![Some(40), None, None])),
+                Arc::new(Int64Array::from(vec![Some(7), Some(7), None])),
+            ],
+        )
+        .unwrap();
+        // The older file lacks the lineage columns, so every row inherits; its second row is deleted.
+        let mut older = put(&objects, "t/a.parquet", &older);
+        older.deleted.insert(1);
+        older.inherited = vec![
+            Inherited {
+                column: 1,
+                base: 100,
+                by_position: true,
+            },
+            Inherited {
+                column: 2,
+                base: 3,
+                by_position: false,
+            },
+        ];
+        let mut newer = put(&objects, "t/b.parquet", &newer);
+        newer.inherited = vec![
+            Inherited {
+                column: 1,
+                base: 200,
+                by_position: true,
+            },
+            Inherited {
+                column: 2,
+                base: 8,
+                by_position: false,
+            },
+        ];
+        let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
+        // An equality delete drops v = 5.
+        let kept = |_: usize, batch: &RecordBatch| {
+            let v = batch.column(0).as_primitive::<Int64Type>();
+            Ok(Some(v.iter().map(|v| Some(v != Some(5))).collect()))
+        };
+        let inputs = [older, newer];
+        let written = rewrite(
+            &objects,
+            &inputs,
+            &schema,
+            &By::Name {
+                initial: HashMap::new(),
+            },
+            kept,
+            writer,
+            "lake",
+        )
+        .unwrap();
+        assert_eq!(written.rows, 4);
+        let bytes = objects
+            .runtime
+            .block_on(async {
+                objects
+                    .store
+                    .get(&Path::from(written.key.as_str()))
+                    .await?
+                    .bytes()
+                    .await
+            })
+            .unwrap();
+        assert_eq!(written.size, bytes.len() as u64);
+        let read: Vec<RecordBatch> = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .build()
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let column = |i: usize| -> Vec<i64> {
+            read.iter()
+                .flat_map(|b| b.column(i).as_primitive::<Int64Type>().values().to_vec())
+                .collect()
+        };
+        assert_eq!(column(0), [1, 3, 4, 6]);
+        assert_eq!(column(1), [100, 102, 40, 202]);
+        assert_eq!(column(2), [3, 3, 7, 8]);
+    }
+
+    #[test]
+    fn a_column_written_before_the_table_widened_it_is_cast_to_the_tables_type() {
+        let objects = objects();
+        let file = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![Field::new("v", Arrow::Int32, true)])),
+            vec![Arc::new(arrow_array::Int32Array::from(vec![1]))],
+        )
+        .unwrap();
+        let inputs = [put(&objects, "t/a.parquet", &file)];
+        let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
+        let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
+        let written = rewrite(
+            &objects,
+            &inputs,
+            &schema,
+            &By::Name {
+                initial: HashMap::new(),
+            },
+            |_, _| Ok(None),
+            writer,
+            "lake",
+        )
+        .unwrap();
+        let bytes = (objects.runtime)
+            .block_on(async {
+                objects
+                    .store
+                    .get(&Path::from(written.key.as_str()))
+                    .await?
+                    .bytes()
+                    .await
+            })
+            .unwrap();
+        let read = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.column(0).as_primitive::<Int64Type>().values().to_vec(), [1]);
+    }
+
+    #[test]
+    fn a_column_widens_only_as_its_tables_format_reads_it() {
+        use arrow_schema::TimeUnit::{Microsecond, Nanosecond};
+        let (delta, iceberg) = (
+            By::Name {
+                initial: HashMap::new(),
+            },
+            By::FieldId {
+                initial: HashMap::new(),
+            },
+        );
+        let widens = |by: &By, from: ArrayRef, to: Arrow| by.widen(&from, &to).is_ok();
+        let ints = || Arc::new(arrow_array::Int32Array::from(vec![7])) as ArrayRef;
+        let dates = || Arc::new(arrow_array::Date32Array::from(vec![7])) as ArrayRef;
+        let decimals = || {
+            Arc::new(
+                arrow_array::Decimal128Array::from(vec![7])
+                    .with_precision_and_scale(5, 1)
+                    .unwrap(),
+            ) as ArrayRef
+        };
+        for (to, in_delta, in_iceberg) in [
+            (Arrow::Int64, true, true),
+            (Arrow::Float64, true, false),
+            (Arrow::Decimal128(10, 0), true, false),
+            (Arrow::Decimal128(9, 0), false, false),
+            (Arrow::Utf8, false, false),
+        ] {
+            assert_eq!(widens(&delta, ints(), to.clone()), in_delta, "Delta, int to {to}");
+            assert_eq!(widens(&iceberg, ints(), to.clone()), in_iceberg, "Iceberg, int to {to}");
+        }
+        for (to, in_delta, in_iceberg) in [
+            (Arrow::Decimal128(7, 1), true, true),
+            (Arrow::Decimal128(7, 2), true, false),
+            (Arrow::Decimal128(6, 2), true, false),
+            (Arrow::Decimal128(6, 3), false, false),
+        ] {
+            assert_eq!(
+                widens(&delta, decimals(), to.clone()),
+                in_delta,
+                "Delta, decimal(5, 1) to {to}"
+            );
+            assert_eq!(
+                widens(&iceberg, decimals(), to.clone()),
+                in_iceberg,
+                "Iceberg, decimal(5, 1) to {to}"
+            );
+        }
+        assert!(widens(&delta, dates(), Arrow::Timestamp(Microsecond, None)));
+        assert!(!widens(&delta, dates(), Arrow::Timestamp(Nanosecond, None)));
+        assert!(widens(&iceberg, dates(), Arrow::Timestamp(Nanosecond, None)));
+        // An INT96 timestamp reads as nanoseconds, which neither format narrows to microseconds.
+        let int96 = Arc::new(arrow_array::TimestampNanosecondArray::from(vec![7])) as ArrayRef;
+        assert!(!widens(&delta, int96.clone(), Arrow::Timestamp(Microsecond, None)));
+        assert!(!widens(&iceberg, int96, Arrow::Timestamp(Microsecond, None)));
+    }
+
+    #[test]
+    fn a_column_of_a_type_that_does_not_widen_to_the_tables_fails_the_rewrite() {
+        let objects = objects();
+        let file = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![Field::new("v", Arrow::Utf8, true)])),
+            vec![Arc::new(arrow_array::StringArray::from(vec!["x"]))],
+        )
+        .unwrap();
+        let inputs = [put(&objects, "t/a.parquet", &file)];
+        let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
+        let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
+        let Err(refused) = rewrite(
+            &objects,
+            &inputs,
+            &schema,
+            &By::Name {
+                initial: HashMap::new(),
+            },
+            |_, _| Ok(None),
+            writer,
+            "lake",
+        ) else {
+            panic!("a string was written as a 64-bit integer");
+        };
+        assert!(
+            refused.contains("a column is Utf8 in a file and Int64 in the table"),
+            "{refused}"
+        );
+    }
+}

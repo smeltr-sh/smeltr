@@ -88,7 +88,6 @@ checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "version_check",
@@ -337,11 +336,32 @@ dependencies = [
  "arrow-array 58.4.2",
  "arrow-buffer 58.4.2",
  "arrow-data 58.4.2",
- "arrow-ord",
+ "arrow-ord 58.4.2",
  "arrow-schema 58.4.2",
  "arrow-select 58.4.2",
- "atoi",
+ "atoi 2.0.0",
  "base64 0.22.1",
+ "chrono",
+ "half",
+ "lexical-core",
+ "num-traits",
+ "ryu",
+]
+
+[[package]]
+name = "arrow-cast"
+version = "60.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fcad6713dda348c245cd6ef36a578b4362c143c3a9dd829aa19e89f407c3e48b"
+dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-buffer 60.2.0",
+ "arrow-data 60.2.0",
+ "arrow-ord 60.2.0",
+ "arrow-schema 60.2.0",
+ "arrow-select 60.2.0",
+ "atoi 3.1.1",
+ "base64 0.23.1",
  "chrono",
  "half",
  "lexical-core",
@@ -425,6 +445,20 @@ dependencies = [
  "arrow-data 58.4.2",
  "arrow-schema 58.4.2",
  "arrow-select 58.4.2",
+]
+
+[[package]]
+name = "arrow-ord"
+version = "60.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3935eb956aeb858ab67685e167e230facd7bf4b294cf003a72d85a80edac1d2"
+dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-buffer 60.2.0",
+ "arrow-cmp",
+ "arrow-data 60.2.0",
+ "arrow-schema 60.2.0",
+ "arrow-select 60.2.0",
 ]
 
 [[package]]
@@ -573,6 +607,15 @@ name = "atoi"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f28d99ec8bfea296261ca1af174f24225171fea9664ba9003cbebee704810528"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "atoi"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d12c37257553c19e9aee6cba77814fdc9e07844abfc8b3a2c377cd920ee5a993"
 dependencies = [
  "num-traits",
 ]
@@ -2581,7 +2624,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7518b930f6aeb75e871d32ce873c2ae46e35cef19b5a0b039d4337f651d897cd"
 dependencies = [
  "bstr",
- "hashbrown 0.16.1",
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -3512,8 +3555,8 @@ dependencies = [
  "arrow-arith",
  "arrow-array 58.4.2",
  "arrow-buffer 58.4.2",
- "arrow-cast",
- "arrow-ord",
+ "arrow-cast 58.4.2",
+ "arrow-ord 58.4.2",
  "arrow-schema 58.4.2",
  "arrow-select 58.4.2",
  "arrow-string",
@@ -6517,6 +6560,7 @@ dependencies = [
  "argon2",
  "arrow-array 60.2.0",
  "arrow-buffer 60.2.0",
+ "arrow-cast 60.2.0",
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
  "async-trait",
@@ -6566,6 +6610,7 @@ dependencies = [
  "regex",
  "regex-syntax",
  "reqwest 0.13.5",
+ "roaring",
  "rpds",
  "rusqlite",
  "russh",

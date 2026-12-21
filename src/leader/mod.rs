@@ -79,7 +79,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::heartbeat::{CaptureInvitation, HeartbeatRequest, Hold, SecretDelivery, SenderFields, ThreadHeartbeat};
+use crate::heartbeat::{CaptureInvitation, HeartbeatRequest, SecretDelivery, SenderFields, ThreadHeartbeat};
 use envelope::{Envelope, Refusal};
 use registry::{Registry, WorkerFacts};
 use store::{Store, StoreError};
@@ -368,12 +368,13 @@ async fn record(
     Ok(())
 }
 
-/// Settles which single-worker sources this worker holds, and lands its progress on them. Refused when the progress
-/// may not have landed, so the worker sends it again rather than count it as recorded.
-async fn settle_holds(state: &AppState, req: &mut HeartbeatRequest) -> Result<Vec<Hold>, Refused> {
+/// Settles which single-worker sources and tables this worker holds, and saves its progress for the sources. Refused
+/// when the progress may not have been saved, so the worker sends it again rather than count it as recorded.
+async fn settle_holds(state: &AppState, req: &mut HeartbeatRequest) -> Result<holds::Answered, Refused> {
     let registry = state.registry.clone();
     let (worker, group, stopping) = (req.worker_id.clone(), req.group_id.clone(), req.stopping);
     let runs = std::mem::take(&mut req.single_worker);
+    let tables = std::mem::take(&mut req.tables);
     let progress = std::mem::take(&mut req.progress);
     let clock = holds::Clock::at(state.registry.up_for());
     let settled = run_store(state.store.clone(), move |store| {
@@ -381,6 +382,7 @@ async fn settle_holds(state: &AppState, req: &mut HeartbeatRequest) -> Result<Ve
             worker: &worker,
             group: &group,
             runs,
+            tables,
             progress,
             stopping,
         };
@@ -390,7 +392,7 @@ async fn settle_holds(state: &AppState, req: &mut HeartbeatRequest) -> Result<Ve
     settled.map_err(|e| {
         (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            format!("could not record which single-worker sources this worker holds: {e}"),
+            format!("could not record which single-worker sources and tables this worker holds: {e}"),
         )
     })
 }
@@ -622,15 +624,15 @@ async fn prune_source_progress(state: &AppState) {
         .await
         .map(|held| {
             held.into_iter()
-                .map(|h| format!("{} {} at {}", h.group, h.key.source, h.key.place))
+                .map(|(group, key)| format!("{group} {} {} at {}", key.kind.as_str(), key.name, key.place))
                 .collect::<Vec<_>>()
         });
     match forgotten {
         Ok(forgotten) if forgotten.is_empty() => {}
         Ok(forgotten) => tracing::info!(
             name: "progress_forgotten", target: "heartbeats",
-            sources = %forgotten.join(", "),
-            "the progress of sources no deployed bundle reads was forgotten"
+            holds = %forgotten.join(", "),
+            "the holds of sources no deployed bundle reads, and of tables no worker writes, were forgotten"
         ),
         Err(e) => tracing::warn!(
             name: "progress_not_pruned", target: "heartbeats",
@@ -1175,6 +1177,7 @@ mod secrets_delivery_tests {
     pub(super) fn beat(group: &str, held: Vec<(String, i64)>) -> HeartbeatRequest {
         HeartbeatRequest {
             single_worker: Vec::new(),
+            tables: Vec::new(),
             progress: Vec::new(),
             streams: None,
             streams_window: None,

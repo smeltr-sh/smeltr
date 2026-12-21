@@ -1278,8 +1278,8 @@ pub(crate) struct FileWriter {
     sink: Sink,
     rows: u64,
     /// The schema the rows were cut to, which each batch is relabelled from (`relabel`) when the batch's schema
-    /// differs from `written`.
-    schema: Schema,
+    /// differs from `written`. `None` for a table's own rows, which are already in the file's schema.
+    schema: Option<Schema>,
     /// The file's schema: the written one, then the computed columns.
     file: Arc<ArrowSchema>,
     /// The record's columns this file holds null: those of a partition value that is empty.
@@ -1481,6 +1481,34 @@ impl FileWriter {
     /// annotated as Parquet's variant (`annotate`).
     pub(crate) fn open(schema: &Schema, options: &WriteOptions) -> FileWriter {
         let file = file_schema(schema);
+        FileWriter::annotated(
+            Some(schema.clone()),
+            file,
+            options,
+            &schema.annotations,
+            schema.native_variants,
+        )
+    }
+
+    /// A writer of a table's own files, of `schema`, each column whose field id `annotations` names taking its logical
+    /// type, for rows already in that schema (`write_batch`).
+    pub(crate) fn of_table(
+        schema: Arc<ArrowSchema>,
+        options: &WriteOptions,
+        annotations: &[(i32, LogicalType)],
+    ) -> FileWriter {
+        FileWriter::annotated(None, schema, options, annotations, false)
+    }
+
+    /// A writer of a file of `file`, for rows cut to `cut`, each column whose field id `annotations` names taking its
+    /// logical type, and with `variants` each variant group annotated as Parquet's variant (`annotate`).
+    fn annotated(
+        cut: Option<Schema>,
+        file: Arc<ArrowSchema>,
+        options: &WriteOptions,
+        annotations: &[(i32, LogicalType)],
+        variants: bool,
+    ) -> FileWriter {
         let props = options.properties();
         let sink = Sink::default();
         let mut writer_options = ArrowWriterOptions::new();
@@ -1488,12 +1516,8 @@ impl FileWriter {
             .convert(&file)
             .expect("a writable schema");
         let codec_bytes = columns_codec_bytes(converted.num_columns(), &props);
-        if !schema.annotations.is_empty() || schema.native_variants {
-            let root = annotate(
-                &converted.root_schema_ptr(),
-                &schema.annotations,
-                schema.native_variants,
-            );
+        if !annotations.is_empty() || variants {
+            let root = annotate(&converted.root_schema_ptr(), annotations, variants);
             writer_options = writer_options.with_parquet_schema(SchemaDescriptor::new(root));
         }
         // Writing to memory fails only on a schema Parquet cannot hold, and `Schema::new` refuses those.
@@ -1504,7 +1528,7 @@ impl FileWriter {
             writer,
             sink,
             rows: 0,
-            schema: schema.clone(),
+            schema: cut,
             file,
             nulled: Vec::new(),
             codec_bytes,
@@ -1543,9 +1567,18 @@ impl FileWriter {
         }
         let batches: Vec<&RecordBatch> = chunks.iter().map(|c| &c.batch).collect();
         let mut batch = arrow_select::interleave::interleave_record_batch(&batches, &at).expect("chunks of one schema");
-        let schema = &self.schema;
-        let computed: Vec<ArrayRef> = schema.computed.iter().map(|c| c.fill(&batch)).collect();
-        if let Some(written) = &schema.written {
+        let computed: Vec<ArrayRef> = self
+            .schema
+            .iter()
+            .flat_map(|s| &s.computed)
+            .map(|c| c.fill(&batch))
+            .collect();
+        if let Some(
+            schema @ Schema {
+                written: Some(written), ..
+            },
+        ) = &self.schema
+        {
             let variants: Option<Vec<&RecordBatch>> = chunks.iter().map(|c| c.variants.as_ref()).collect();
             let variants = variants
                 .map(|v| arrow_select::interleave::interleave_record_batch(&v, &at).expect("chunks of one schema"));
@@ -1565,6 +1598,12 @@ impl FileWriter {
         }
         self.writer.write(&batch).expect("a batch of the writer's own schema");
         self.rows += at.len() as u64;
+    }
+
+    /// Appends `batch`, of the writer's own schema, to the row group in progress.
+    pub(crate) fn write_batch(&mut self, batch: &RecordBatch) {
+        self.writer.write(batch).expect("a batch of the writer's own schema");
+        self.rows += batch.num_rows() as u64;
     }
 
     /// Bytes of the row group in progress, uncompressed, as Arrow holds them.

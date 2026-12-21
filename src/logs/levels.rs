@@ -221,6 +221,7 @@ mod tests {
             "batch_wait",
             "chunk",
             "columns",
+            "compact",
             "csv",
             "forms",
             "gzip",

@@ -44,7 +44,7 @@ use crate::core::time::now_millis;
 use crate::format::bytes_text::BytesForm;
 use crate::format::record::RecordView;
 use crate::fuzz::{self, Coverage, Rng};
-use crate::io::delta::log::{FileAction, Name, file_key};
+use crate::io::delta::log::{DeletionVector, FileAction, Name, file_key};
 use crate::io::parquet::{Chunk, Columns};
 use crate::plan::config::OtherKeys;
 
@@ -239,7 +239,14 @@ const COVERED: &[&str] = &[
     "restart",
     "checkpoint checked",
     "log cleaned",
+    "files compacted",
+    "other deletion vector",
+    "compacted after a deletion vector",
+    "orphans removed",
+    "old file the table names kept",
+    "orphans kept, the table not maintained here",
     "table maintenance off",
+    "table not held",
 ];
 
 thread_local! {
@@ -1447,15 +1454,17 @@ fn array(rng: &mut Rng, t: &Arrow, nullable: bool, rows: usize) -> ArrayRef {
     }
 }
 
-/// The footer of a Parquet file of `rows` random rows of `schema`.
-fn footer(rng: &mut Rng, schema: &Arc<ArrowSchema>, rows: usize) -> Arc<ParquetMetaData> {
+/// A Parquet file of `rows` random rows of `schema`, and its footer.
+fn parquet_file(rng: &mut Rng, schema: &Arc<ArrowSchema>, rows: usize) -> (Vec<u8>, Arc<ParquetMetaData>) {
     let columns = (schema.fields().iter())
         .map(|f| array(rng, f.data_type(), f.is_nullable(), rows))
         .collect();
     let batch = RecordBatch::try_new(schema.clone(), columns).expect("the arrays are of the schema's types");
-    let mut writer = ArrowWriter::try_new(Vec::new(), schema.clone(), None).unwrap();
+    let mut bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut bytes, schema.clone(), None).unwrap();
     writer.write(&batch).unwrap();
-    Arc::new(writer.close().unwrap())
+    let footer = Arc::new(writer.close().unwrap());
+    (bytes, footer)
 }
 
 /// A column of `rows` random values of `t`, or None for a type no row is built of here.
@@ -1570,6 +1579,8 @@ struct Run {
     ours: BTreeMap<String, Expected>,
     /// Another writer's files in the table, and its last transaction.
     other_files: Vec<String>,
+    /// Each of another writer's files, by path: how many rows it holds, and its size.
+    other_records: BTreeMap<String, (i64, usize)>,
     other_txn: i64,
     /// A column another writer dropped, to add again.
     dropped: Option<schema::StructField>,
@@ -1581,6 +1592,8 @@ struct Run {
     default: Option<Defaulting>,
     /// Whether another writer changed that default since the writer last opened.
     default_changed: bool,
+    /// Whether the leader gives this worker the table, so this worker maintains it.
+    held: bool,
 }
 
 /// Runs seed `seed`. Err names the property it breaks.
@@ -1621,12 +1634,15 @@ fn run(seed: u64) -> Result<(), String> {
         acked: BTreeSet::new(),
         ours: BTreeMap::new(),
         other_files: Vec::new(),
+        other_records: BTreeMap::new(),
         other_txn: 0,
         dropped: None,
         clustering: Vec::new(),
         other_identity: BTreeMap::new(),
         default: None,
         default_changed: false,
+        // Drawn from a seed of its own, so it varies independently of the other options.
+        held: !Rng::seeded(seed.rotate_left(29)).chance(5),
     };
     let must_refuse = run.existing()?;
     run.harvest()?;
@@ -1643,6 +1659,7 @@ fn run(seed: u64) -> Result<(), String> {
             9 | 10 => run.land(),
             11..=15 => run.other_commit()?,
             16 => run.other_checkpoint()?,
+            17 => run.maintain()?,
             _ => {
                 reach("restart");
                 run.open(None)?;
@@ -1651,10 +1668,131 @@ fn run(seed: u64) -> Result<(), String> {
         run.harvest()?;
     }
     run.key_arrives()?;
+    if run.apart.chance(3) {
+        run.orphans_removed()?;
+    }
     run.finish()
 }
 
 impl Run {
+    /// Runs maintenance on the table once, as the worker holding it does every hour and every day.
+    fn maintain(&mut self) -> Result<(), String> {
+        let before = self.latest();
+        let maintenance = if self.rng.chance(2) {
+            Maintenance::Daily
+        } else {
+            Maintenance::Hourly
+        };
+        crate::io::table::maintain_now(maintenance);
+        self.harvest()?;
+        if self.latest() > before {
+            reach("files compacted");
+        }
+        Ok(())
+    }
+
+    /// Ages the table's files as the seed draws, plants files that are not the table's (in a table whose name starts
+    /// with this one's, and under names starting with `_` or `.`), then runs the day's maintenance. Afterwards:
+    /// - every file a commit added or removed is still there;
+    /// - the planted files are still there;
+    /// - the assigned worker deleted each unreferenced file older than the table's
+    ///   `delta.deletedFileRetentionDuration`, and kept each younger one;
+    /// - a worker not assigned to the table deleted none.
+    fn orphans_removed(&mut self) -> Result<(), String> {
+        use futures_util::TryStreamExt;
+        use object_store::ObjectStoreExt;
+        let Some(root) = self.committer.as_ref().map(|c| c.root.clone()) else {
+            return Ok(());
+        };
+        let faulty = self.table.store.clone();
+        let store = &faulty.inner;
+        let runtime = self.table.runtime.clone();
+        let keys = || -> Result<BTreeSet<String>, String> {
+            let listed = runtime.block_on(store.inner.list(None).try_collect::<Vec<_>>());
+            Ok(listed
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|m| m.location.to_string())
+                .collect())
+        };
+        let others = [
+            "tbl2/x.parquet",
+            "tbl/_other/x.parquet",
+            "tbl/.hidden/x.parquet",
+            "tbl/p=1/.x.crc",
+        ];
+        let unreached = [
+            ("tbl/orphan.parquet", 8),
+            ("tbl/p=1/q=2/orphan.parquet", 30),
+            ("tbl/young.parquet", 6),
+            ("tbl/p=1/young.parquet", 0),
+        ];
+        for key in others.iter().chain(unreached.iter().map(|(k, _)| k)) {
+            (runtime.block_on(store.inner.put(&Path::from(*key), vec![0u8].into())))
+                .map_err(|e| format!("{key}: {e}"))?;
+        }
+        let before = keys()?;
+        let (old, young): (Vec<&str>, Vec<&str>) = {
+            let mut ages = store.aged.lock();
+            for key in &before {
+                ages.insert(key.clone(), self.apart.below(15) as u64);
+            }
+            for key in others {
+                ages.insert(key.to_string(), 30);
+            }
+            for (key, days) in unreached {
+                ages.insert(key.to_string(), days);
+            }
+            unreached.iter().map(|(k, _)| *k).partition(|k| ages[*k] > 7)
+        };
+        // The files in the bucket that a commit added or removed.
+        let named: BTreeSet<String> = (self.replay(self.latest())?.files.keys())
+            .map(|key| checkpoint::object(&root, key.split('\0').next().unwrap_or_default()))
+            .map(|key| key.map(|k| k.to_string()))
+            .collect::<Result<_, _>>()?;
+        let named_old = (named.iter()).any(|k| before.contains(k) && store.aged.lock().get(k).is_some_and(|d| *d > 7));
+
+        crate::io::table::maintain_now(Maintenance::Daily);
+        self.harvest()?;
+
+        let after = keys()?;
+        let maintains = self.changes.maintain_table && self.held;
+        for key in named
+            .iter()
+            .filter(|k| before.contains(*k))
+            .chain(others.iter().map(|k| k.to_string()).collect::<Vec<_>>().iter())
+        {
+            if !after.contains(key) {
+                return Err(format!(
+                    "orphan removal deleted {key}, which the table names or is not the table's"
+                ));
+            }
+        }
+        for key in young {
+            if !after.contains(key) {
+                return Err(format!(
+                    "orphan removal deleted {key}, younger than the table's retention"
+                ));
+            }
+        }
+        for key in old {
+            match (after.contains(key), maintains) {
+                (true, true) => return Err(format!("{key}, old and named by no commit, was kept")),
+                (false, false) => return Err(format!("{key} was deleted, and this worker may not maintain the table")),
+                _ => {}
+            }
+        }
+        if maintains {
+            reach("orphans removed");
+            if named_old {
+                reach("old file the table names kept");
+            }
+        } else {
+            reach("orphans kept, the table not maintained here");
+        }
+        Ok(())
+    }
+
     /// Under `each`, a row brings a key no column holds: the writer adds its column, or with `evolve schema` off refuses
     /// the row and commits nothing.
     fn key_arrives(&mut self) -> Result<(), String> {
@@ -1909,6 +2047,12 @@ impl Run {
                 .open_changing(&self.record, &by, &self.other_keys, self.changes)
                 .map_err(|e| e.to_string()),
         };
+        // As the leader answers once the worker lists the table.
+        crate::io::table::hold(if self.held {
+            crate::io::table::listed()
+        } else {
+            Vec::new()
+        });
         self.harvest()?;
         match opened {
             // A table it may not change keeps its log, and one it may not create is refused for that.
@@ -2234,9 +2378,15 @@ impl Run {
                     identity.push((c.field().name().clone(), values));
                 }
             }
+            // The file is put, for compaction to read; its footer is given to the commit or not, by the draw.
+            let (bytes, footer) = parquet_file(&mut self.rng, &committer.written, record_count as usize);
+            let size_bytes = bytes.len() as u64;
+            let object = Path::parse(&path).map_err(|e| e.to_string())?;
+            let put = (self.table.store.inner).put_opts(&object, PutPayload::from(bytes), PutMode::Create.into());
+            self.table.runtime.block_on(put).map_err(|e| e.to_string())?;
             let metadata = (!self.rng.chance(4)).then(|| {
                 reach("footer");
-                footer(&mut self.rng, &committer.written, record_count as usize)
+                footer
             });
             let partition_values: Map<String, Value> = (partition.values.iter())
                 .map(|(physical, text)| {
@@ -2249,7 +2399,7 @@ impl Run {
             let file = DataFile {
                 path,
                 partition,
-                size_bytes: 1 + self.rng.below(1000) as u64,
+                size_bytes,
                 record_count,
                 metadata,
             };
@@ -2308,7 +2458,40 @@ impl Run {
                 .iter()
                 .position(|f| f.name == d.name && f.data_type == d.data_type())
         });
+        let vectors = (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == "deletionVectors");
+        // A file whose rows took identity values is left out, since adding it again would give those values a second
+        // time.
+        let deletable: Vec<usize> = (0..self.other_files.len())
+            .filter(|&i| !self.other_identity.contains_key(&file_key(&self.other_files[i], None)))
+            .collect();
         match rng.below(12) {
+            // Drawn from a seed of its own, so the seeds reach what they reached before this move existed.
+            _ if vectors && !deletable.is_empty() && self.apart.chance(3) => {
+                reach("other deletion vector");
+                // Deletes rows of a file by a deletion vector in a file of its own: a version, then the vector's
+                // size, its magic number and bitmap, and a checksum.
+                let path = self.other_files.remove(deletable[self.apart.below(deletable.len())]);
+                let (records, size) = self.other_records[&path];
+                let mut deleted: roaring::RoaringTreemap =
+                    (0..records as u64).filter(|_| self.apart.chance(2)).collect();
+                deleted.insert(self.apart.below(records as usize) as u64);
+                let mut vector = 1681511377u32.to_le_bytes().to_vec();
+                deleted.serialize_into(&mut vector).unwrap();
+                let mut bytes = vec![1];
+                bytes.extend((vector.len() as u32).to_be_bytes());
+                bytes.extend(&vector);
+                bytes.extend([0; 4]);
+                let name = format!("dv-{}.bin", crate::io::objects::object_id());
+                let key = Path::from(format!("tbl/{name}"));
+                let put = (self.table.store.inner).put_opts(&key, PutPayload::from(bytes), PutMode::Create.into());
+                self.table.runtime.block_on(put).map_err(|e| e.to_string())?;
+                let add = json!({"path": path, "partitionValues": {}, "size": size, "modificationTime": 0,
+                                 "dataChange": true, "stats": json!({"numRecords": records}).to_string(),
+                                 "deletionVector": {"storageType": "p", "pathOrInlineDv": format!("s3://b/tbl/{name}"),
+                                                    "offset": 1, "sizeInBytes": vector.len(), "cardinality": deleted.len()}});
+                lines.push(json!({"remove": {"path": path, "deletionTimestamp": now_millis(), "dataChange": true}}));
+                lines.push(json!({"add": add}));
+            }
             _ if defaulted.is_some() && rng.chance(8) => {
                 reach("other default change");
                 let field = &mut schema.fields[defaulted.expect("checked above")];
@@ -2339,7 +2522,18 @@ impl Run {
                 let path = format!("other-{}.parquet", self.other_txn);
                 lines.push(json!({"txn": {"appId": OTHER, "version": self.other_txn}}));
                 let records = 1 + rng.below(5) as i64;
-                let mut add = json!({"path": path, "partitionValues": {}, "size": 1, "modificationTime": 0,
+                // A file whose only column is one the table lacks, for compaction to read.
+                let other = Arc::new(ArrowSchema::new(vec![Field::new("zz_other", Arrow::Int64, true)]));
+                let batch = RecordBatch::try_new(other.clone(), vec![new_null_array(&Arrow::Int64, records as usize)])
+                    .expect("a column of the schema's type");
+                let mut writer = ArrowWriter::try_new(Vec::new(), other, None).unwrap();
+                writer.write(&batch).unwrap();
+                let bytes = writer.into_inner().unwrap();
+                let size = bytes.len();
+                let key = Path::from(format!("tbl/{path}"));
+                let put = (self.table.store.inner).put_opts(&key, PutPayload::from(bytes), PutMode::Create.into());
+                self.table.runtime.block_on(put).map_err(|e| e.to_string())?;
+                let mut add = json!({"path": path, "partitionValues": {}, "size": size, "modificationTime": 0,
                                      "dataChange": true, "stats": json!({"numRecords": records}).to_string()});
                 let high = (snapshot.domains.values()).find_map(|d| high_water_mark(&serde_json::to_value(d).unwrap()));
                 let protocol = serde_json::to_value(&snapshot.protocol).unwrap();
@@ -2376,6 +2570,7 @@ impl Run {
                     self.other_identity.insert(file_key(&path, None), given);
                 }
                 lines.push(json!({"add": add}));
+                self.other_records.insert(path.clone(), (records, size));
                 self.other_files.push(path);
             }
             5 if !self.other_files.is_empty() => {
@@ -2488,7 +2683,7 @@ impl Run {
         // That checkpoint cleans no log, so a log cleaned is this writer's doing, and `finish` can tell whether it may
         // have been.
         reach("other checkpoint");
-        let _ = checkpoint::write(&self.log, &snapshot, false);
+        let _ = checkpoint::write(&self.log, &snapshot);
         Ok(())
     }
 
@@ -2565,11 +2760,11 @@ impl Run {
                 let Some(actions) = batch.column_by_name(column) else {
                     continue;
                 };
-                let actions = actions.as_struct();
-                let paths = actions.column_by_name("path").ok_or("a file action has no path")?;
-                let paths = paths.as_string::<i32>();
                 for row in (0..batch.num_rows()).filter(|&row| actions.is_valid(row)) {
-                    replay.files.insert(file_key(paths.value(row), None), add);
+                    let action = checkpoint::to_json(actions, row)?;
+                    let path = action["path"].as_str().ok_or("a file action has no path")?;
+                    let dv: Option<DeletionVector> = serde_json::from_value(action["deletionVector"].clone()).ok();
+                    replay.files.insert(file_key(path, dv.as_ref()), add);
                 }
             }
         }
@@ -2874,9 +3069,10 @@ impl Run {
             held += matches!(Name::of(&e.name), Name::Commit(_)) as i64;
             true
         })?;
-        match (held <= latest, self.changes.maintain_table) {
-            (true, false) => return Err("the log was cleaned, and the destination may not maintain the table".into()),
+        match (held <= latest, self.changes.maintain_table && self.held) {
+            (true, false) => return Err("the log was cleaned, and this worker may not maintain the table".into()),
             (true, true) => reach("log cleaned"),
+            (false, false) if !self.held => reach("table not held"),
             (false, false) => reach("table maintenance off"),
             (false, true) => {}
         }
@@ -2952,9 +3148,65 @@ impl Run {
                 return Err(format!("{key} is added {times} times"));
             }
         }
+        // A file compaction rewrote is removed as data the table still has.
+        let mut compacted = BTreeSet::new();
+        for bytes in self.history.values() {
+            for line in std::str::from_utf8(bytes).unwrap().lines() {
+                if let Action::File(f) = Action::parse(line)?
+                    && !f.add
+                    && serde_json::from_str::<Value>(f.json.get()).is_ok_and(|v| v["dataChange"] == json!(false))
+                {
+                    compacted.insert(f.key);
+                }
+            }
+        }
+        self.check_compacted_rows()?;
         for key in &self.acked {
-            if added.get(key) != Some(&1) || replayed.files.get(key) != Some(&true) {
+            let live = replayed.files.get(key) == Some(&true) || compacted.contains(key);
+            if added.get(key) != Some(&1) || !live {
                 return Err(format!("{key} was acknowledged and is not in the table once"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Run {
+    /// Each file that compaction writes holds the rows of the files it replaces, except the rows their deletion vectors
+    /// delete.
+    fn check_compacted_rows(&self) -> Result<(), String> {
+        let records = |file: &Value| -> Option<i64> {
+            serde_json::from_str::<Value>(file["stats"].as_str()?).ok()?["numRecords"].as_i64()
+        };
+        let mut held: BTreeMap<String, i64> = BTreeMap::new();
+        for (version, bytes) in &self.history {
+            let lines: Vec<Value> = (std::str::from_utf8(bytes).unwrap().lines())
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            let compaction = lines.iter().find(|l| l["add"]["dataChange"] == json!(false));
+            if let Some(written) = compaction {
+                let mut kept = 0;
+                for remove in lines.iter().filter_map(|l| l.get("remove")) {
+                    let path = remove["path"].as_str().unwrap_or_default();
+                    let rows = held
+                        .get(path)
+                        .ok_or(format!("commit {version} compacts {path}, which held no rows"))?;
+                    let deleted = remove["deletionVector"]["cardinality"].as_i64().unwrap_or(0);
+                    if deleted > 0 {
+                        reach("compacted after a deletion vector");
+                    }
+                    kept += rows - deleted;
+                }
+                if records(&written["add"]) != Some(kept) {
+                    return Err(format!("commit {version} compacts {kept} rows into {}", written["add"]));
+                }
+            }
+            for add in lines.iter().filter_map(|l| l.get("add")) {
+                let path = add["path"].as_str().unwrap_or_default();
+                let ours = self.ours.get(path).map(|e| e.records as i64);
+                if let Some(rows) = ours.or(records(add)) {
+                    held.insert(path.to_string(), rows);
+                }
             }
         }
         Ok(())
