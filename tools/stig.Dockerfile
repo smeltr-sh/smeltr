@@ -12,9 +12,9 @@ FROM ubuntu:24.04 AS scan
 RUN apt-get update \
     && apt-get install -y --no-install-recommends openscap-scanner openscap-utils \
     && rm -rf /var/lib/apt/lists/*
-# chainguard-dev/stigs v3.2.17: the GPOS SRG V3R2 profile.
-ADD --checksum=sha256:6f7711b7759c3f9fd1aac4b8ea275075fd9d8810b7fccdeeffe5825a4ceef41e \
-    https://raw.githubusercontent.com/chainguard-dev/stigs/5653bbf056a9074d1280ada4995e4dbff974cc75/gpos/xml/scap/ssg/content/ssg-chainguard-gpos-ds.xml /gpos-ds.xml
+# chainguard-dev/stigs v3.2.18: the GPOS SRG V3R2 profile.
+ADD --checksum=sha256:7be3b1fd8ce2e4dce3aa4c934754e3a076283d8c4808b078d5ea8247d5b6a584 \
+    https://raw.githubusercontent.com/chainguard-dev/stigs/ea80e653e7576afeb37b33dfeb6dc3c40ba2dc6b/gpos/xml/scap/ssg/content/ssg-chainguard-gpos-ds.xml /gpos-ds.xml
 COPY --from=target / /target
 # The profile walks /usr/lib on local filesystems only, and counts the overlay a build stage runs on as remote, so it
 # would find no files there and fail the library-ownership rules.
