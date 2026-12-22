@@ -81,10 +81,23 @@
       ],
     },
     {
+      title: 'API',
+      links: [
+        { href: '/docs/api', title: 'Get started' },
+        { href: '/docs/api/access', title: 'Authentication and errors' },
+        { href: '/docs/api/configuration', title: 'Areas and pipelines' },
+        { href: '/docs/api/preview', title: 'Captures and previews' },
+        { href: '/docs/api/deployment', title: 'Review and deployment' },
+        { href: '/docs/api/monitoring', title: 'Workers, logs and metrics' },
+        { href: '/docs/api/admin', title: 'Keys, secrets and enrollment' },
+        { href: '/docs/api/docs', title: 'Documentation and agents' },
+        { href: '/docs/api/routes', title: 'Route index' },
+      ],
+    },
+    {
       title: 'Operations',
       links: [
         { href: '/docs/operations', title: 'Operate the fleet' },
-        { href: '/docs/api', title: 'Operator API' },
         { href: '/docs/upgrade', title: 'Upgrade' },
         { href: '/docs/release-extras', title: 'Release extras' },
         { href: '/docs/logs-metrics', title: 'Logs & metrics' },

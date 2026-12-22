@@ -1,0 +1,77 @@
+<script lang="ts">
+  import GuideLayout from '#lib/components/GuideLayout.svelte';
+  const sections = [
+    { id: 'health', title: 'Distinguish a silent worker from a missing one' },
+    { id: 'logs', title: 'Page through log entries' },
+    { id: 'series', title: 'Query a chart' },
+  ];
+</script>
+
+<GuideLayout
+  title="Workers, logs and metrics"
+  description="Check heartbeats, page through logs and query time series with Viewer access."
+  {sections}
+  ><h1>Workers, logs and metrics</h1>
+  <p>
+    Check heartbeats, page through logs and query time series with Viewer access. <a
+      href="/docs/api#key">Set up the curl helper</a
+    > before running the examples.
+  </p>
+  <h2 id="health">Distinguish a silent worker from a missing one</h2>
+  <p>
+    <code>GET /api/health</code> reports heartbeating <code>threads</code> and the silence threshold
+    <code>silentAfterMs</code>
+    in milliseconds. <code>GET /api/workers</code> includes enrolled workers that have stopped reporting.
+    Compare the two before treating an empty result as an outage.
+  </p>
+  <pre><code
+      >{'smeltr "$leader/api/workers" | jq \'.workers[] | {workerId,status,revoked,kind}\'\nsmeltr "$leader/api/warnings?info=true" | jq \'.warnings\' '}</code
+    ></pre>
+  <p>
+    A worker that has never reported a group is visible only to administrators. An ephemeral worker
+    can disappear from the roster after its retention period. A worker’s optional <code
+      >accepts</code
+    >
+    lists actions it can take now. <code>asked</code> describes a pending action.
+  </p>
+  <p>
+    <code>GET /api/warnings</code> omits informational entries by default. Set
+    <code>info=true</code>
+    to include them. For a Prometheus scrape, use <code>GET /api/metrics</code> with a key scoped to the
+    desired groups. The success body is text.
+  </p>
+  <h2 id="logs">Page through log entries</h2>
+  <p>
+    <code>GET /api/logs</code> returns <code>rows</code>. Pass a comma-separated <code>level</code>
+    because levels do not include one another. Narrow by <code>worker</code>, <code>group</code>,
+    <code>source</code>, <code>destination</code> or <code>pipelineId</code>. The <code>q</code>
+    parameter matches message text. The optional <code>sinceMillis</code> and
+    <code>untilMillis</code> use milliseconds.
+  </p>
+  <pre><code
+      >{'logs="$leader/api/logs?level=warn,error&limit=50"\nsmeltr "$logs" > logs.json\njq \'.rows\' logs.json\nif cursor=$(jq -er \'.nextBefore\' logs.json); then\n  smeltr "$logs&before=$cursor"\nfi'}</code
+    ></pre>
+  <p>
+    The default limit is 200, bounded to 1–1000. Keep the filters fixed. Use <code>nextBefore</code>
+    as <code>before</code> for older rows or <code>nextAfter</code> as <code>after</code> for newer rows.
+    Stop when the corresponding cursor has no value, even if the last page was full.
+  </p>
+  <h2 id="series">Query a chart</h2>
+  <p>
+    Discover available metric names and label values with <code>GET /api/series/metrics</code>.
+    Choose a metric from the first response before running the second command.
+  </p>
+  <pre><code
+      >{'smeltr "$leader/api/series/metrics" | jq \'.metrics[] | {name,counter,labels}\'\nmetric=REPLACE_WITH_METRIC_NAME\nsmeltr -G "$leader/api/series" --data-urlencode "metric=$metric" --data-urlencode "windowMinutes=60"'}</code
+    ></pre>
+  <p>
+    <code>metric</code> is required. The default window is 60 minutes. Move the end of the window
+    back with <code>agoMinutes</code>. Supply comma-separated <code>label:value</code> pairs in
+    <code>filter</code>
+    to require every pair. Use <code>by</code> with comma-separated label names to split the result.
+    Without it, matching subjects are added together. Read <code>series</code> using
+    <code>fromMillis</code>
+    as the start and <code>pointMillis</code> as the interval.
+  </p>
+  <p><a href="/docs/api/routes#monitoring">Related methods and paths</a></p></GuideLayout
+>

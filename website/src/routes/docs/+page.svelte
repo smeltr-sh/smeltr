@@ -5,6 +5,7 @@
     { id: 'what-is-smeltr', title: 'What is Smeltr?' },
     { id: 'start', title: 'Get started' },
     { id: 'workflow', title: 'Build and deploy pipelines' },
+    { id: 'api', title: 'API' },
     { id: 'manual', title: 'Operate Smeltr' },
     { id: 'reference', title: 'Reference' },
   ];
@@ -73,6 +74,23 @@
     </p>
   </section>
 
+  <section id="api">
+    <h2>API</h2>
+    <ul class="topics">
+      <li>
+        <a href="/docs/api">Make your first request</a>
+        <p>Connect a script to your leader and check its access.</p>
+      </li>
+      <li>
+        <a href="/docs/api/configuration">Edit a pipeline</a>
+        <p>Work on a branch, preview the result and open a review.</p>
+      </li>
+      <li>
+        <a href="/docs/api/routes">Browse API routes</a>
+        <p>Find a method and path by resource.</p>
+      </li>
+    </ul>
+  </section>
   <section id="manual">
     <h2>Operate Smeltr</h2>
     <ul class="topics">
@@ -82,10 +100,7 @@
           Start with a symptom such as missing output, an offline worker, or a certificate error.
         </p>
       </li>
-      <li>
-        <a href="/docs/api">Call the operator API</a>
-        <p>Check deployed revisions and submit pipeline edits from a script.</p>
-      </li>
+
       <li>
         <a href="/docs/operations">Monitor workers and manage rollbacks</a>
         <p>Read fleet status, set up alerts, and verify a rollback.</p>
