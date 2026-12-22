@@ -1548,7 +1548,7 @@ requirements of the license of GCC.
 
 ## Rust crates
 
-- Apache License 2.0 (404)
+- Apache License 2.0 (411)
 - MIT License (95)
 - Unicode License v3 (21)
 - BSD 3-Clause "New" or "Revised" License (15)
@@ -2701,6 +2701,7 @@ Software.
 
 Used by:
 
+- [arrow-arith 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-array 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-buffer 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-cast 60.2.0](https://github.com/apache/arrow-rs)
@@ -2708,8 +2709,14 @@ Used by:
 - [arrow-data 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-ipc 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-ord 60.2.0](https://github.com/apache/arrow-rs)
+- [arrow-row 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-schema 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-select 60.2.0](https://github.com/apache/arrow-rs)
+- [arrow-string 60.2.0](https://github.com/apache/arrow-rs)
+- [arrow 60.2.0](https://github.com/apache/arrow-rs)
+- [parquet-variant-compute 60.2.0](https://github.com/apache/arrow-rs)
+- [parquet-variant-json 60.2.0](https://github.com/apache/arrow-rs)
+- [parquet-variant 60.2.0](https://github.com/apache/arrow-rs)
 - [parquet 60.2.0](https://github.com/apache/arrow-rs)
 
 ```

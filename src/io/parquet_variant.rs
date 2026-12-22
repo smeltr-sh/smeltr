@@ -6,6 +6,11 @@
 //! microseconds, bytes are binary, and a span, which the encoding has no type for, is its count of microseconds.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow_array::{ArrayRef, StructArray};
+use arrow_schema::{ArrowError, DataType as Arrow, Fields};
+use parquet_variant_compute::{VariantArray, unshred_variant};
 
 use crate::core::variant::{self, Encoded, Value};
 
@@ -43,6 +48,19 @@ pub(crate) fn encode(b: Encoded) -> (Vec<u8>, Vec<u8>) {
     let mut value = Vec::with_capacity(b.bytes().len());
     put_value(b, &keys, &mut value);
     (metadata, value)
+}
+
+/// The variants of `group`, a file's variant group, whole, as a group of `fields` (`parquet::variant_group`). A file may
+/// hold them shredded, a part of each value in typed columns
+/// (<https://github.com/apache/parquet-format/blob/master/VariantShredding.md>).
+pub(crate) fn whole(group: &ArrayRef, fields: &Fields) -> Result<ArrayRef, ArrowError> {
+    let variants = unshred_variant(&VariantArray::try_new(group)?)?;
+    let parts = [variants.metadata_column(), variants.value_column()]
+        .into_iter()
+        .map(|part| arrow_cast::cast(part, &Arrow::Binary))
+        .collect::<Result<Vec<_>, _>>()?;
+    let nulls = variants.nulls().cloned();
+    Ok(Arc::new(StructArray::try_new(fields.clone(), parts, nulls)?))
 }
 
 fn collect_keys<'a>(b: Encoded<'a>, keys: &mut BTreeMap<&'a str, u32>) {

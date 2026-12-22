@@ -33,7 +33,8 @@ use std::time::Instant;
 use ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Date32Type, Float32Type, Float64Type, Int32Type, Int64Type, TimestampMicrosecondType};
-use arrow_array::{Array, StructArray};
+use arrow_array::{Array, RecordBatch, StructArray};
+use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
 use futures_util::TryStreamExt;
 use iceberg::spec::PrimitiveLiteral;
 use object_store::memory::InMemory;
@@ -159,6 +160,9 @@ const COVERED: &[&str] = &[
     "table manifests past its target size",
     "table data and metadata paths",
     "table object storage off",
+    "compacted variants shredded as a scalar",
+    "compacted variants shredded as an array",
+    "compacted variants shredded as an object",
     "table object storage with partitions",
     "table object storage without partitions",
     "table snapshots kept at its count",
@@ -1201,6 +1205,161 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
     }
     reached.push(format!("compacted after {how}"));
     Ok(())
+}
+
+/// Another engine shreds the variants of a file smeltr wrote, as one of the file's own values is shaped, and adds the
+/// file to the table. Once compaction rewrites the table's files, the table holds each variant as it was.
+fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
+    use parquet_variant_compute::{VariantArray, shred_variant};
+    let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
+    let config = IcebergDestinationConfig {
+        catalog: serve(fake.clone()),
+        file_interval: SHORT_INTERVAL,
+        other_keys: OtherKeys::default(),
+        changes: TableChanges::ALL,
+        partition_by: Vec::new(),
+        ..w.config.clone()
+    };
+    let columns = [("doc", "variant")];
+    let (record, leaves) = (record_of(&columns, false), leaves(&columns));
+    let open = || committer(&config, w.d, w.secrets, &record, &store, w.runtime).map_err(|e| format!("{e:?}"));
+    open()?;
+    {
+        let mut fake = fake.lock();
+        let table = fake.table.as_mut().ok_or("no table was made")?;
+        table.format_version = 3;
+        table.next_row_id = Some(0);
+        let doc = table.schemas[0].fields.iter_mut().find(|f| f.name == "doc");
+        doc.ok_or("the table has no doc")?.field_type = Type::Primitive(Primitive::Other("variant".into()));
+    }
+    let mut dest = writer(&config, w.d, w.secrets, &record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
+    let rows: Vec<_> = (1..=1 + rng.below(12) as i64)
+        .map(|id| {
+            let doc = if rng.chance(6) {
+                Val::Null
+            } else {
+                value(rng, "variant")
+            };
+            Some(BTreeMap::from([
+                ("id".to_string(), Val::Long(id)),
+                ("doc".to_string(), doc),
+            ]))
+        })
+        .collect();
+    let (refused, _) = drive_one(&mut dest, &record, &leaves, 1, &rows)?;
+    if !refused.is_empty() {
+        return Err(format!("rows {refused:?} were refused"));
+    }
+    drop(dest);
+
+    let mut other = open()?;
+    let held = |other: &IcebergCommitter| -> Result<Vec<(String, Vec<u8>)>, String> {
+        (super::tests::live_files(other).into_iter())
+            .map(|entry| {
+                let key = other.fit.location.key_of(&entry.file_path)?;
+                let bytes = (w.runtime)
+                    .block_on(async { store.get(&key).await?.bytes().await })
+                    .map_err(|e| format!("{}: {e}", entry.file_path))?;
+                Ok((entry.file_path, bytes.to_vec()))
+            })
+            .collect()
+    };
+    let (_, whole) = held(&other)?.pop().ok_or("the table has no file")?;
+    let mut expected = file_rows(whole.clone(), &leaves)?;
+    expected.extend(expected.clone());
+    let batch = ParquetRecordBatchReaderBuilder::try_new(tokio_util::bytes::Bytes::from(whole))
+        .and_then(|reader| reader.build())
+        .map_err(|e| e.to_string())?
+        .next()
+        .ok_or("the file has no row")?
+        .map_err(|e| e.to_string())?;
+    let at = batch.schema().index_of("doc").map_err(|e| e.to_string())?;
+    let variants = VariantArray::try_new(batch.column(at)).map_err(|e| e.to_string())?;
+    let present: Vec<usize> = (0..variants.len()).filter(|&row| variants.is_valid(row)).collect();
+    let shape = match present.is_empty() {
+        true => Arrow::Int64,
+        false => shape_of(&variants.value(*rng.pick(&present))),
+    };
+    let shredded = shred_variant(&variants, &shape).map_err(|e| format!("shredding as {shape}: {e}"))?;
+    let mut fields = batch.schema().fields().to_vec();
+    fields[at] = Arc::new((*fields[at]).clone().with_data_type(shredded.data_type().clone()));
+    let mut arrays = batch.columns().to_vec();
+    arrays[at] = Arc::new(shredded.into_inner());
+    let schema = Arc::new(ArrowSchema::new(fields));
+    let batch = RecordBatch::try_new(schema.clone(), arrays).map_err(|e| e.to_string())?;
+    let mut file = parquet::FileWriter::of_table(
+        schema,
+        &w.config.compression.into(),
+        &parquet_annotations(&other.fit.schema),
+    );
+    file.write_batch(&batch);
+    let (bytes, _) = file.finish();
+    let partition = Partition {
+        table: None,
+        part: 0,
+        path: Vec::new(),
+        values: Vec::new(),
+    };
+    let path = other.file_path(&partition, &objects::object_id());
+    let added = DataFile {
+        path: path.clone(),
+        partition,
+        size_bytes: bytes.len() as u64,
+        record_count: batch.num_rows() as u64,
+        metadata: None,
+    };
+    super::compact::tests::put(&store, &path, bytes);
+    other.commit(&[added]).map_err(|e| format!("{e:?}"))?;
+
+    let rewritten = super::tests::compaction(&mut other, Maintenance::Daily, Instant::now() + Duration::from_secs(60))?;
+    if rewritten != 1 {
+        return Err(format!(
+            "{rewritten} groups were compacted, of a file shredded as {shape}"
+        ));
+    }
+    let mut kept = Vec::new();
+    for (_, bytes) in held(&other)? {
+        kept.extend(file_rows(bytes, &leaves)?);
+    }
+    let by_text = |row: &BTreeMap<String, Val>| format!("{row:?}");
+    kept.sort_by_key(by_text);
+    expected.sort_by_key(by_text);
+    if kept != expected {
+        return Err(format!(
+            "after compaction of a file shredded as {shape}, the table holds {kept:?}, not {expected:?}"
+        ));
+    }
+    reached.push(format!(
+        "compacted variants shredded as {}",
+        match shape {
+            Arrow::Struct(_) => "an object",
+            Arrow::List(_) => "an array",
+            _ => "a scalar",
+        }
+    ));
+    Ok(())
+}
+
+/// The type whose columns hold all of `v`, for shredding variants like it.
+fn shape_of(v: &parquet_variant::Variant) -> Arrow {
+    use parquet_variant::Variant;
+    match v {
+        Variant::BooleanTrue | Variant::BooleanFalse => Arrow::Boolean,
+        Variant::Double(_) => Arrow::Float64,
+        Variant::TimestampMicros(_) => Arrow::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("UTC".into())),
+        Variant::Binary(_) => Arrow::Binary,
+        Variant::String(_) | Variant::ShortString(_) => Arrow::Utf8,
+        Variant::List(items) if !items.is_empty() => {
+            Arrow::List(Arc::new(Field::new("element", shape_of(&items.get(0).unwrap()), true)))
+        }
+        Variant::Object(fields) if !fields.is_empty() => Arrow::Struct(
+            fields
+                .iter()
+                .map(|(key, v)| Field::new(key, shape_of(&v), true))
+                .collect(),
+        ),
+        _ => Arrow::Int64,
+    }
 }
 
 /// Ages the table's files as the seed draws, plants files that are not the table's (under a sibling of its data path,
@@ -3360,6 +3519,9 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     }
     if rng.chance(4) {
         deletes_compacted(&mut rng, &w, reached)?;
+    }
+    if seed.is_multiple_of(4) {
+        shredded_compacted(&mut apart, &w, reached)?;
     }
     if rng.chance(4) {
         tables_named(&mut rng, &w, reached)?;
