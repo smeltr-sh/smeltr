@@ -54,9 +54,9 @@
       right.
     </li>
     <li>
-      <strong>Source cards</strong> show the records read each second, and one more reading: a failure,
-      the records that no route takes, the lag or the assigned worker. The card shows records each second
-      as rows/s.
+      <strong>Source cards</strong> show the records read each second. The card shows this as rows/s.
+      It also shows one more reading: a failure, the records that no route takes, the lag or the assigned
+      worker.
     </li>
     <li>
       <strong>Destination cards</strong> show the records received each second. The bar shows how full
