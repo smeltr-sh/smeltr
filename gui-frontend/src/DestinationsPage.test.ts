@@ -41,6 +41,9 @@ describe('the object Advanced marker', () => {
     expect(objectModified({ ...s3(), kmsKeyId: 'k' })).toBe(true);
     expect(objectModified({ ...azure(), storageClass: 'Cool' })).toBe(true);
     expect(objectModified({ ...s3(), compression: 'zstd' })).toBe(true);
+    expect(objectModified({ ...s3(), format: 'parquet' })).toBe(false);
+    expect(objectModified({ ...s3(), format: 'parquet', compression: 'zstd' })).toBe(false);
+    expect(objectModified({ ...s3(), format: 'parquet', compression: 'gzip' })).toBe(true);
     expect(objectModified({ ...s3(), maxObjectBytes: '32 MiB' })).toBe(true);
     expect(objectModified({ ...s3(), fileIntervalSecs: 600 })).toBe(true);
     expect(objectModified({ ...s3(), fileIntervalSecs: 300 })).toBe(false);
@@ -78,6 +81,17 @@ describe('the HTTP Advanced marker', () => {
     expect(httpModified({ ...http(), maxRequestBytes: '1 MiB' })).toBe(true);
     expect(httpModified({ ...http(), maxRequestBytes: '4 MiB' })).toBe(false);
     expect(httpModified({ ...http(), stallAfterSecs: 5 })).toBe(true);
+  });
+
+  it('is on for the codec that is not the kind’s default: none over HTTP, gzip to OTLP', () => {
+    const otlp: Extract<DestinationDto, { type: 'otlp' }> = {
+      id: 'o',
+      type: 'otlp',
+      url: 'https://x',
+    };
+    expect(httpModified(otlp)).toBe(false);
+    expect(httpModified({ ...otlp, compression: 'gzip' })).toBe(false);
+    expect(httpModified({ ...otlp, compression: 'none' })).toBe(true);
   });
 
   it('is on for a zone URL, on each kind that shows one', () => {

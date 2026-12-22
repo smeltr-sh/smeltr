@@ -12,7 +12,7 @@ use crate::core::error::{ExceptionKind, Read};
 use crate::core::id::{FunctionId, SlotId, Slots};
 use crate::expr::ast::Region;
 use crate::expr::eval::{eval, eval_for_slot};
-use crate::format::{csv_parse, grok_parse, json_parse, kv_parse, spread};
+use crate::format::{csv_parse, grok_parse, json_parse, kv_parse, spread, xml_scan};
 use crate::lookup;
 use crate::metrics::MetricsHandle;
 use crate::ops::convert;
@@ -145,6 +145,10 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
                     }
                     ParserKind::Cef { split_dots } => {
                         spread::parse_batch(kv_parse::Cef(*split_dots), input, outputs, objects, &taken, batch, ctx)
+                    }
+                    ParserKind::Xml { split_dots } => {
+                        let xml = xml_scan::Xml(*split_dots);
+                        spread::parse_batch(xml, input, outputs, objects, &taken, batch, ctx)
                     }
                     ParserKind::Variant => {
                         spread::parse_batch(spread::Variant, input, outputs, objects, &taken, batch, ctx)

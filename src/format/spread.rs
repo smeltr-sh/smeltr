@@ -150,20 +150,47 @@ impl Discovered {
         self.seen.at_mut(i).expect("a found key is held").1.saw(tag);
     }
 
-    /// Each leaf of the encoded value `b`, at `name` and the names under it.
-    fn saw_all(&mut self, name: String, v: Encoded) {
+    /// Each leaf of the encoded value `v`, at `name` and the names under it. When `sniff` is set, its text is a guess at
+    /// what it holds, as a key-value pair's is.
+    fn saw_all(&mut self, name: String, v: Encoded, sniff: bool) {
         match variant::read(v) {
             Value::Object(entries) => {
                 for (k, v) in entries {
-                    self.saw_all(tree::child(&name, k), v);
+                    self.saw_all(tree::child(&name, k), v, sniff);
                 }
             }
-            _ => {
-                if let Some(tag) = tag::decode(v) {
-                    self.saw(name, &tag);
-                }
-            }
+            _ => match tag::decode(v) {
+                Some(tag) if sniff => self.saw(name, &sniffed(&tag)),
+                Some(tag) => self.saw(name, &tag),
+                None => {}
+            },
         }
+    }
+
+    /// A name seen as text in some records and as an object holding `#text` in others. XML writes an element with
+    /// attributes as an object and one without as text. Its text counts as that `#text`, so the suggestion is the
+    /// object, which holds both.
+    fn fold_text(&mut self) {
+        for i in (0..self.seen.len()).rev() {
+            let Some((name, s)) = self.seen.at(i) else { continue };
+            let text = tree::child(name, typed::TEXT);
+            let counts = s.counts();
+            if counts.objects + counts.arrays > 0 || self.seen.find(&text).is_none() {
+                continue;
+            }
+            let (_, s) = self.seen.take(i).expect("a held entry");
+            let at = self.seen.find(&text).expect("found above");
+            self.seen.at_mut(at).expect("a found key is held").1.absorb(&s);
+        }
+    }
+}
+
+/// `tag` with each text in it read as `sniff_scalar` reads it.
+fn sniffed<'t>(tag: &'t Tag<'_>) -> Tag<'t> {
+    match tag {
+        Tag::Str(s) => sniff_scalar(s.as_bytes()),
+        Tag::Array(elements) => Tag::Array(elements.iter().map(|e| e.as_ref().map(sniffed)).collect()),
+        tag => tag.clone(),
     }
 }
 
@@ -199,6 +226,8 @@ pub(crate) struct Spread<'d> {
     /// Whether a value its field's type does not take is a refused conversion, as a variant's is, rather than a
     /// parse's exception.
     converts: bool,
+    /// Whether the parse's values are text. A preview reads them as `sniff_scalar` does, to suggest a type.
+    sniffs: bool,
     /// What the row just scanned lost, which `parse_batch` marks.
     pub(crate) lost: Lost,
     /// The keys a produced schema types: a value laid at one of them is converted to its type.
@@ -249,6 +278,7 @@ impl<'d> Spread<'d> {
             contradictions: Vec::new(),
             discovered: ctx.fields.is_some().then(Discovered::default),
             converts: false,
+            sniffs: false,
             lost: Lost::default(),
             schema: objects
                 .iter()
@@ -547,7 +577,7 @@ impl<'d> Spread<'d> {
             let name = spelled(&self.keys);
             match &guess {
                 Some(g) => discovered.saw(name, g),
-                None => discovered.saw_all(name, Encoded::check(&self.arena[range.clone()])),
+                None => discovered.saw_all(name, Encoded::check(&self.arena[range.clone()]), self.sniffs),
             }
         }
         if f.tally_only {
@@ -621,27 +651,45 @@ impl<'d> Spread<'d> {
         self.type_at(n)
     }
 
-    /// Walk `entries`, a variant object's, as the row's keys.
-    fn walk(&mut self, entries: variant::Entries<'d>, pool: &mut BufferPool) {
+    /// Walk `entries`, a variant object's, as the row's keys, each made a key of the walk by `key`. Under split dots
+    /// an object is walked rather than copied, so each key in it splits.
+    pub(crate) fn walk<'v>(
+        &mut self,
+        entries: variant::Entries<'v>,
+        key: impl Fn(&'v str) -> Cow<'d, str> + Copy,
+        pool: &mut BufferPool,
+    ) {
         for (k, v) in entries {
-            self.walk_key(Cow::Borrowed(k), v, pool);
+            self.walk_key(key(k), v, key, pool);
         }
     }
 
-    /// Walk `v` at `key` of the object the walk is at.
-    fn walk_key(&mut self, key: Cow<'d, str>, v: Encoded<'d>, pool: &mut BufferPool) {
-        let arrives = match variant::read(v) {
+    /// Walk `v` at `k` of the object the walk is at, each key under it made a key of the walk by `key`.
+    fn walk_key<'v>(
+        &mut self,
+        k: Cow<'d, str>,
+        v: Encoded<'v>,
+        key: impl Fn(&'v str) -> Cow<'d, str> + Copy,
+        pool: &mut BufferPool,
+    ) {
+        let value = variant::read(v);
+        let arrives = match value {
             Value::Object(_) => Arrives::Object,
             Value::Str(_) => Arrives::Text,
             _ => Arrives::Other,
         };
-        match self.enter(key, arrives) {
+        match self.enter(k, arrives) {
             Step::Into => {
-                if let Value::Object(inner) = variant::read(v) {
-                    self.walk(inner, pool);
+                if let Value::Object(inner) = value {
+                    self.walk(inner, key, pool);
                 }
             }
             Step::Whole => tag::emit(v, &mut self.whole(pool)),
+            Step::Copy if arrives == Arrives::Object && self.split_dots => {
+                if let Value::Object(inner) = value {
+                    self.walk(inner, key, pool);
+                }
+            }
             Step::Copy => {
                 self.copy().0.extend_from_slice(v.bytes());
                 self.copied();
@@ -794,7 +842,11 @@ impl<'d> Spread<'d> {
             }
             out.push((slot, col));
         }
-        if let (Some(discovered), Some(tally)) = (self.discovered, ctx.fields.as_deref_mut()) {
+        if let (Some(mut discovered), Some(tally)) = (self.discovered, ctx.fields.as_deref_mut()) {
+            // Only XML writes one element as text or as an object holding `#text`.
+            if self.sniffs {
+                discovered.fold_text();
+            }
             for (name, s) in discovered.seen {
                 tally.saw(FieldSeen {
                     name,
@@ -837,6 +889,8 @@ pub(crate) trait Scanner {
     /// Whether a value its field's type does not take is a refused conversion, as a variant's is, rather than a
     /// parse's exception.
     const CONVERTS: bool = false;
+    /// Whether the scanner's values are text, each a guess at what it holds, as a key-value pair's is.
+    const SNIFFS: bool = false;
 
     /// Whether a key splits at its dots into a path.
     fn split_dots(&self) -> bool {
@@ -872,6 +926,7 @@ pub(crate) fn parse_batch<S: Scanner>(
     let collapsed = {
         let mut spread = Spread::new(rows, outputs, objects, scanner.split_dots(), batch, ctx);
         spread.converts = S::CONVERTS;
+        spread.sniffs = S::SNIFFS;
         spread.read = taken.iter().filter(|&&l| l).count();
         let input = batch.peek(input_slot);
         let mut scratch = S::Scratch::default();
@@ -926,13 +981,13 @@ impl Scanner for Variant {
         match v.validity.is_valid(row).then(|| variant::read(v.get(row)))? {
             Value::Object(entries) => {
                 spread.row(row, pool);
-                spread.walk(entries, pool);
+                spread.walk(entries, Cow::Borrowed, pool);
                 Some(true)
             }
             // Text where the declared object takes it is that object's `#text` (`typed::takes_text`).
             Value::Str(_) if spread.takes_text() => {
                 spread.row(row, pool);
-                spread.walk_key(Cow::Borrowed(typed::TEXT), v.get(row), pool);
+                spread.walk_key(Cow::Borrowed(typed::TEXT), v.get(row), Cow::Borrowed, pool);
                 Some(true)
             }
             Value::Null => None,

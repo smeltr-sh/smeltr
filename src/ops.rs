@@ -19,7 +19,7 @@ pub mod stdfuncs;
 pub mod strops;
 pub mod table;
 pub mod timeparse;
-mod useragent;
+pub(crate) mod useragent;
 pub(crate) mod webops;
 
 use crate::core::column::Column;
@@ -480,6 +480,24 @@ pub(crate) mod helpers {
     ) -> Column {
         let mut out = alloc_with_merged_validity(ctx, &DataType::F64, len, inputs);
         fill(out.f64_mut().expect("an f64 column"), len, f);
+        out
+    }
+
+    /// `map_i64` for a `Bool` column.
+    pub(crate) fn map_bool(
+        ctx: &mut Ctx,
+        len: usize,
+        inputs: &[Option<&Validity>],
+        mut f: impl FnMut(usize) -> Option<bool>,
+    ) -> Column {
+        let mut out = alloc_with_merged_validity(ctx, &DataType::Bool, len, inputs);
+        let o = out.bool_mut().expect("a bool column");
+        for i in 0..len {
+            let value = o.validity.is_valid(i).then(|| f(i)).flatten();
+            bits::set_row(o.values, i, value.unwrap_or(false));
+            o.validity.set_valid(i, value.is_some());
+        }
+        o.validity.recount();
         out
     }
 

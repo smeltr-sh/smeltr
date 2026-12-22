@@ -7,6 +7,14 @@
         "title": "Before you upgrade",
         "items": [
           {
+            "text": "Before you upgrade, check that everything that reads your Kafka topics accepts zstd. Check the same for everything that reads your Parquet files in S3, GCS, Azure Blob and SFTP. Check also that your Elasticsearch, Splunk HEC and OTLP services accept gzip. Saved destinations that set no `compression` use a new default after the upgrade. Kafka uses zstd. S3, GCS, Azure Blob and SFTP use zstd for Parquet files, and still use gzip for every other format. Elasticsearch, Splunk HEC and OTLP use gzip. If a destination that writes Parquet files to S3, GCS, Azure Blob or SFTP sets only `compressionLevel`, that level now applies to zstd. To go back to the old default, wait until after the upgrade, because 1.5.0 does not save a value that equals its default. Then set `compression` to `gzip` for Parquet files in S3, GCS, Azure Blob and SFTP, or to `none` for Kafka, Elasticsearch, Splunk HEC and OTLP, and deploy.",
+            "prs": [1672]
+          },
+          {
+            "text": "Destinations that compress with zstd and set no `compressionLevel`: after the upgrade, they use level 1 instead of 3. This includes Delta and Iceberg destinations that set no `compression`, because zstd is their default. To keep level 3, set `compressionLevel` to `3` after the upgrade.",
+            "prs": [1672]
+          },
+          {
             "text": "Clients of a certificate the leader makes: before you upgrade, check that every client that uses or trusts one accepts ECDSA P-384, the new default key type. The leader's own certificate, its ACME certificate and each certificate it issued take an ECDSA P-384 key when each one next renews. The authority takes an ECDSA P-384 key at its next rotation, unless you choose another key type.",
             "prs": [1670]
           },
@@ -60,6 +68,10 @@
         "title": "Build pipelines",
         "items": [
           {
+            "text": "Choose XML in a Parser step or use `xml()` in a Code step. Smeltr turns XML elements into fields. Declare types when you need consistent output, such as a numeric event ID or an array even for a single item.",
+            "prs": [1652]
+          },
+          {
             "text": "The Routes page now lists its routes as the Sources and Destinations pages list theirs, with a search, columns that sort and a chip for each type of source. Each row is a source, and names each of its pipelines with the destinations that pipeline sends to. A row opens on that source's routes. A route's Exceptions show there only when the route sets an answer of its own. Otherwise, open them from its pipeline's ⋯ menu. Before, each source's routes were a card of their own with no search, and every route showed its Exceptions.",
             "prs": [1568]
           },
@@ -106,6 +118,10 @@
           {
             "text": "A field declared as an object can now accept plain text and store it under `#text`. If the object keeps only declared fields, add `#text` to the declaration. Otherwise, text input still produces a null field and an exception.",
             "prs": [1663]
+          },
+          {
+            "text": "In a Code step, `as` can now make one value a one-item array, and put text in an object's `#text`. `7 as array<i64>` gives `[7]`, and `\"42\" as {\"#text\": i64}` gives `{\"#text\": 42}`. Before, neither compiled.",
+            "prs": [1671]
           }
         ]
       },
@@ -237,6 +253,14 @@
           {
             "text": "The \"Field no longer arriving\" issue no longer appears briefly when records resume after a quiet spell.",
             "prs": [1676]
+          },
+          {
+            "text": "A `while` loop that calls `parseUserAgent` no longer stops early with `LoopBudgetExceeded` on the first records after a worker starts.",
+            "prs": [1681]
+          },
+          {
+            "text": "`parseUserAgent` now uses less memory on workers. It also finds a browser or crawler named late in a long header. For some long headers, `device.name` is now `Spider`, the name for a crawler. Before, it was `Other`. Once a pipeline calls `parseUserAgent`, the leader uses 70 MB more memory.",
+            "prs": [1681]
           }
         ]
       },

@@ -9,7 +9,7 @@ use std::borrow::{BorrowMut, Cow};
 
 use crate::core::bits;
 use crate::core::buffer::BufferPool;
-use crate::core::column::{Column, DataType, StrBuilder, VarType};
+use crate::core::column::{Column, DataType, StrBuilder, StrRows, VarLen, VarType};
 use crate::core::keys::Keys;
 use crate::core::tally::TagCounts;
 use crate::core::variant::{self, Encoded, EncodedBuf, Value};
@@ -263,8 +263,9 @@ pub fn decode(v: Encoded<'_>) -> Option<Tag<'_>> {
     })
 }
 
-/// A variant column decoded to `ty` by the declared-type table (`typed::TypedBuilder`): each row that does not fit is
-/// null and returned. Its datetimes read as `time` says, and one read with no year takes its year from `now`.
+/// A column converted to `ty` by the declared-type table (`typed::TypedBuilder`): each row that does not fit is null,
+/// and its row number is returned. Its datetimes read as `time` says, and one read with no year takes its year from
+/// `now`.
 pub(crate) fn decode_column(
     col: &Column,
     ty: &DataType,
@@ -280,12 +281,20 @@ pub(crate) fn decode_column(
         _ => None,
     };
     let each = col.variant().ok();
-    let values = (0..rows).map(|row| match (one, &each) {
-        (Some(value), _) => Some(Cell::Variant(value)),
-        (None, Some(v)) if v.validity.is_valid(row) => Some(Cell::Variant(v.get(row))),
-        _ => None,
-    });
-    crate::format::typed::build(values, rows, ty, time, now, pool)
+    let mut out = crate::format::typed::TypedBuilder::new(ty, time, now, rows, pool);
+    for row in 0..rows {
+        match (one, &each) {
+            (Some(value), _) => out.set(row, Cell::Variant(value), pool),
+            (None, Some(v)) if v.validity.is_valid(row) => out.set(row, Cell::Variant(v.get(row)), pool),
+            (None, Some(_)) => {}
+            (None, None) => {
+                if let Some(value) = row_tag(col, row) {
+                    out.set(row, Cell::Tag(&value), pool);
+                }
+            }
+        }
+    }
+    out.finish(rows, pool)
 }
 
 /// Any column as a variant column: each row's value, of its own type. A struct's null field is no key.
@@ -298,6 +307,46 @@ pub fn to_variant(col: &Column, pool: &mut BufferPool) -> Column {
     }
     let values: Vec<Option<Tag<'_>>> = (0..col.len()).map(|row| row_tag(col, row)).collect();
     encode_column(&values, pool)
+}
+
+/// A column of scalars, its type matched once, each row read as a tag. The value read from a null row is unspecified.
+pub(crate) enum Scalars<'a> {
+    Bool(&'a [u64]),
+    I64(&'a [i64]),
+    F64(&'a [f64]),
+    DateTime(&'a [i64]),
+    Duration(&'a [i64]),
+    Str(StrRows<'a>),
+    Bytes(VarLen<'a>),
+}
+
+impl<'a> Scalars<'a> {
+    /// `None` for a column of any other type or a constant column.
+    pub(crate) fn of(col: &'a Column) -> Option<Self> {
+        Some(match col.data_type() {
+            DataType::Bool => Scalars::Bool(col.bool().ok()?.values),
+            DataType::I64 => Scalars::I64(col.i64().ok()?.values),
+            DataType::F64 => Scalars::F64(col.f64().ok()?.values),
+            DataType::DateTime => Scalars::DateTime(col.datetime().ok()?.values),
+            DataType::Duration => Scalars::Duration(col.duration().ok()?.values),
+            DataType::Str => Scalars::Str(col.str().ok()?),
+            DataType::Bytes => Scalars::Bytes(col.var().ok()?),
+            _ => return None,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn at(&self, row: usize) -> Tag<'a> {
+        match self {
+            Scalars::Bool(v) => Tag::Bool(bits::get_row(v, row)),
+            Scalars::I64(v) => Tag::I64(v[row]),
+            Scalars::F64(v) => Tag::F64(v[row]),
+            Scalars::DateTime(v) => Tag::DateTime(v[row]),
+            Scalars::Duration(v) => Tag::Duration(v[row]),
+            Scalars::Str(v) => Tag::Str(Cow::Borrowed(v.get(row))),
+            Scalars::Bytes(v) => Tag::Bytes(Cow::Borrowed(v.get(row))),
+        }
+    }
 }
 
 /// Row `row` of `col` as a tag. `None` for a null.
@@ -478,6 +527,11 @@ impl Suggestion {
 
     pub(crate) fn counts(&self) -> TagCounts {
         self.counts
+    }
+
+    /// Count what `other` saw beside what this saw.
+    pub(crate) fn absorb(&mut self, other: &Suggestion) {
+        self.counts.add(&other.counts);
     }
 
     pub(crate) fn suggest(&self) -> DataType {

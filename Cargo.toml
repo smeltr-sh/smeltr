@@ -43,6 +43,8 @@ base64 = "0.23"
 memchr = "2"
 # Checks that text is UTF-8, faster than the standard library. Already in the build, as encoding_rs uses it.
 simdutf8 = "0.1"
+# The `xml` parse, and the XML a cloud service answers. Already in the build under object_store.
+quick-xml = { version = "0.41", default-features = false }
 
 # ECS's `ecs_flat.yml`, read as a schema (`schema::ecs`). yaml-rust2 because it is pure Rust and maintained;
 # serde_yaml is archived.
@@ -383,6 +385,10 @@ debug = false
 opt-level = 3
 
 [profile.dev.package.blake2]
+opt-level = 3
+
+# Unoptimized, a thread's first match of `parseUserAgent`'s rules can take longer than a `while` may run.
+[profile.dev.package.regex-automata]
 opt-level = 3
 
 # Unoptimized, AWS-LC's FIPS module keeps absolute relocations against its own symbols, which lld refuses to link
