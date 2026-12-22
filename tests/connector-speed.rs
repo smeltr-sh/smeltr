@@ -3260,7 +3260,9 @@ mod sql {
                  at timestamp GENERATED ALWAYS AS (timestamp '2026-10-01 00:00:00' + id * interval '1 millisecond') \
                  STORED, line text NOT NULL); GRANT SELECT ON {table} TO smeltr_reader"
             ),
-            &format!("COPY {table} (id, line) FROM STDIN"),
+            // PostgreSQL plans from the row count of the last ANALYZE. Without one after each load, it can take a grown
+            // table for a small one and sort all of it for every poll.
+            &format!("COPY {table} (id, line) FROM STDIN; ANALYZE {table}"),
             &rows,
         );
         Some(decl("postgres", host, port, &table, rows.end))
