@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded, EncodedBuf};
+use crate::format::bytes_text::BytesForm;
 use crate::format::json_scan::Reader;
+use crate::io::RecordChunk;
+use crate::plan::tree;
 
 /// One value read from outside smeltr, in smeltr's terms. Times and durations are microseconds, times since the Unix epoch.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -318,6 +321,97 @@ fn build(
     let now = crate::core::time::DateTime::now().as_micros();
     let (column, failed) = typed::build(cells, values.len(), ty, None, now, pool);
     (column, failed.into_iter().map(|(row, _)| row).collect())
+}
+
+/// `columns` as a chunk, each the values of one of the record's `fields`: a field declared as an object is its leaves
+/// (`SourceMeta::declaring`), each read from inside the field's value. A value that cannot be its field's type is null
+/// and counted failed, and so is a leaf under a value that is no object.
+pub(crate) fn chunk(fields: &[(String, DataType)], columns: Vec<Vec<Value>>) -> RecordChunk {
+    let mut pool = crate::core::buffer::BufferPool::new();
+    let mut failed = Vec::new();
+    let mut out = Vec::with_capacity(fields.len());
+    for ((name, ty), mut held) in fields.iter().zip(columns) {
+        let mut leaves = Vec::new();
+        crate::plan::fields::leaves(name, ty, &mut leaves).expect("the record declared these fields");
+        // Each leaf by its keys below the column's value, and whether it is the unclaimed fields of the object there.
+        let depth = tree::object_keys(name).count();
+        let below: Vec<(Vec<String>, bool)> = (leaves.iter())
+            .map(|(leaf, _)| (leaf.keys().split_off(depth), leaf.field().is_none()))
+            .collect();
+        for ((keys, unclaimed), (_, ty)) in below.iter().zip(&leaves) {
+            let f = out.len();
+            let claimed = |key: &str| {
+                let under = |k: &&(Vec<String>, bool)| k.0.len() > keys.len() && k.0.starts_with(keys);
+                below.iter().filter(under).any(|k| k.0[keys.len()] == key)
+            };
+            let values: Vec<Value> = if keys.is_empty() && !unclaimed {
+                // The field is its own one leaf.
+                std::mem::take(&mut held)
+            } else {
+                (held.iter().enumerate())
+                    .map(|(row, value)| {
+                        let leaf = match (at(value, keys), unclaimed) {
+                            (Ok(object), true) => rest(&object, claimed).map_err(spell),
+                            (leaf, _) => leaf.map_err(spell),
+                        };
+                        leaf.unwrap_or_else(|unfit| {
+                            failed.push((row as u32, f, unfit));
+                            Value::Null
+                        })
+                    })
+                    .collect()
+            };
+            let (column, refused) =
+                column(&mut pool, ty, &values).expect("match_fields refuses a type no column is built as");
+            failed.extend(refused.into_iter().map(|row| (row as u32, f, spell(&values[row]))));
+            out.push(column);
+        }
+    }
+    RecordChunk::new(out, failed)
+}
+
+/// An object of `members`, each a key and its value: one whose value is null is no entry.
+pub(crate) fn object<'v>(members: impl Iterator<Item = (&'v str, &'v Value)>) -> Value {
+    let mut out = Vec::new();
+    let open = variant::begin_object(&mut out);
+    for (key, value) in members.filter(|(_, value)| **value != Value::Null) {
+        variant::put_key(&mut out, key);
+        put_variant(&mut out, value);
+    }
+    let count = variant::dedupe(&mut out, open);
+    variant::end(&mut out, open, count);
+    // SAFETY: each key is a `&str` and each value's text a `String` or `Encoded`, so all of it is UTF-8.
+    Value::Json(unsafe { EncodedBuf::unchecked(out) })
+}
+
+/// `v`, a map's key, as the key of the object the map reads as: a string itself, and any other value the text its JSON
+/// holds, such as a time's ISO-8601 text.
+pub(crate) fn object_key(v: &Value) -> String {
+    if let Value::Str(s) = v {
+        return s.clone();
+    }
+    let (mut encoded, mut json) = (Vec::new(), Vec::new());
+    put_variant(&mut encoded, v);
+    // SAFETY: each value's text is a `String` or `Encoded`, so all of it is UTF-8.
+    let encoded = unsafe { EncodedBuf::unchecked(encoded) };
+    match crate::format::json::write_variant(encoded.get(), &mut json) {
+        true => crate::format::json::as_string(&json).into_owned(),
+        // JSON has no text for NaN or an infinity.
+        false => spell(v),
+    }
+}
+
+/// A uuid's text.
+pub(crate) fn uuid_text(raw: [u8; 16]) -> String {
+    let hex = BytesForm::Hex.text(&raw);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
 }
 
 /// The members of `object`, an object in `core::variant`'s encoding, whose key `claimed` does not take, as an object

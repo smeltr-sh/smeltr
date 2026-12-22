@@ -201,12 +201,16 @@ impl Objects {
         held: &mut MemoryGrant,
     ) -> Result<Vec<Bytes>, String> {
         let bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
-        let reading = |e: String| format!("reading {path}: {e}");
         // What does not fit `usize` is more than any account holds.
         self.resize(held, usize::try_from(bytes).unwrap_or(usize::MAX))
-            .map_err(reading)?;
+            .map_err(|e| format!("reading {path}: {e}"))?;
+        self.fetch(path, ranges)
+    }
+
+    /// Byte ranges of the object at `path`, fetched together. The caller counts what they hold.
+    pub(crate) fn fetch(&self, path: &Path, ranges: &[std::ops::Range<u64>]) -> Result<Vec<Bytes>, String> {
         super::files::wait(&self.runtime, self.stall_after, self.store.get_ranges(path, ranges))
-            .map_err(|e| reading(e.to_string()))
+            .map_err(|e| format!("reading {path}: {e}"))
     }
 
     /// Deletes the object at `path`; an object already gone is not an error.

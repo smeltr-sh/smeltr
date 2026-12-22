@@ -367,25 +367,31 @@ impl Fit {
         for delete in files {
             let path = self.location.key_of(&delete.entry.file_path)?;
             let size = delete.entry.file_size_in_bytes as u64;
-            table::for_each_batch(&self.objects, &path, size, None, |batch| {
-                let (paths, positions) = (
-                    read_column(&batch, DELETED_FILE_PATH, &path)?,
-                    read_column(&batch, DELETED_POS, &path)?,
-                );
-                let (Some(paths), Some(positions)) =
-                    (paths.as_string_opt::<i32>(), positions.as_primitive_opt::<Int64Type>())
-                else {
-                    return Err(format!(
-                        "the position delete file {path} holds no string paths and long positions"
-                    ));
-                };
-                for row in 0..batch.num_rows() {
-                    if paths.value(row) == file.file_path {
-                        deleted.insert(u64::try_from(positions.value(row)).map_err(|e| e.to_string())?);
+            table::for_each_batch(
+                &self.objects,
+                &path,
+                size,
+                |_| true,
+                |batch| {
+                    let (paths, positions) = (
+                        read_column(&batch, DELETED_FILE_PATH, &path)?,
+                        read_column(&batch, DELETED_POS, &path)?,
+                    );
+                    let (Some(paths), Some(positions)) =
+                        (paths.as_string_opt::<i32>(), positions.as_primitive_opt::<Int64Type>())
+                    else {
+                        return Err(format!(
+                            "the position delete file {path} holds no string paths and long positions"
+                        ));
+                    };
+                    for row in 0..batch.num_rows() {
+                        if paths.value(row) == file.file_path {
+                            deleted.insert(u64::try_from(positions.value(row)).map_err(|e| e.to_string())?);
+                        }
                     }
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                },
+            )?;
         }
         Ok(deleted)
     }
@@ -417,22 +423,28 @@ impl Fit {
     ) -> Result<Deleted, String> {
         let path = self.location.key_of(&delete.file_path)?;
         let mut deleted = Deleted::new();
-        table::for_each_batch(&self.objects, &path, delete.file_size_in_bytes as u64, None, |batch| {
-            let columns = (delete.equality_ids.iter().zip(types))
-                .map(|(&id, to)| by.conform(&read_column(&batch, id, &path)?, to))
-                .collect::<Result<Vec<ArrayRef>, String>>()?;
-            for row in 0..batch.num_rows() {
-                let key = columns
-                    .iter()
-                    .map(|c| value(c, row))
-                    .collect::<Result<Vec<_>, String>>()?;
-                let bytes = key.iter().flatten().map(Vec::len).sum::<usize>();
-                if deleted.insert(key) {
-                    self.objects.grow(held, bytes + size_of::<Vec<Option<Vec<u8>>>>())?;
+        table::for_each_batch(
+            &self.objects,
+            &path,
+            delete.file_size_in_bytes as u64,
+            |_| true,
+            |batch| {
+                let columns = (delete.equality_ids.iter().zip(types))
+                    .map(|(&id, to)| by.conform(&read_column(&batch, id, &path)?, to))
+                    .collect::<Result<Vec<ArrayRef>, String>>()?;
+                for row in 0..batch.num_rows() {
+                    let key = columns
+                        .iter()
+                        .map(|c| value(c, row))
+                        .collect::<Result<Vec<_>, String>>()?;
+                    let bytes = key.iter().flatten().map(Vec::len).sum::<usize>();
+                    if deleted.insert(key) {
+                        self.objects.grow(held, bytes + size_of::<Vec<Option<Vec<u8>>>>())?;
+                    }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         Ok(deleted)
     }
 }

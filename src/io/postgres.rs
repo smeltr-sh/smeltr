@@ -34,7 +34,7 @@ use super::IoError;
 use super::sql::{Dialect, Statement};
 use super::sql_connection::{CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Encrypted, Failure, STATEMENT_MARGIN, Shell};
 use super::sql_source::{AsText, Described, Driver, DriverGrant, Rows, Verdict, cast_unreadable, text_at};
-use super::values::Value;
+use super::values::{Value, uuid_text};
 use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded};
 use crate::format::bytes_text::BytesForm;
@@ -905,18 +905,6 @@ fn numeric_bytes(text: &str) -> Result<Vec<u8>, String> {
         out.extend_from_slice(&g.to_be_bytes());
     }
     Ok(out)
-}
-
-fn uuid_text(raw: [u8; 16]) -> String {
-    let hex = BytesForm::Hex.text(&raw);
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
 }
 
 fn uuid_bytes(text: &str) -> Option<[u8; 16]> {
