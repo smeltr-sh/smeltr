@@ -338,10 +338,10 @@ pub(crate) fn for_each_batch(
     )
 }
 
-/// Calls `each` with the rows of the Parquet file at `path`, `size` bytes long, up to `rows_per_batch`
-/// at a time, with the root columns `wanted` picks. A batch of none of them still has its rows. Only the footer and those
-/// columns are fetched, a row group at a time. `hold` is told how many bytes the read holds in all: before it fetches
-/// them, and once a batch is decoded.
+/// Calls `each` with the rows of the Parquet file at `path`, `size` bytes long, up to `rows_per_batch` at
+/// a time, with the root columns `wanted` picks. A batch of none of them still has its rows. Only the footer and those
+/// columns are fetched, a row group at a time. `hold` is told how many bytes the read holds in all: before the read
+/// fetches them, and once a batch is decoded.
 pub(crate) fn batches<E: From<String>>(
     objects: &Objects,
     path: &Path,

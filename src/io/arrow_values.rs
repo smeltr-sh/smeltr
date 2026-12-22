@@ -26,9 +26,9 @@ use super::table::uuid_text;
 use super::values::{Value, object, object_key};
 use crate::ops::civil::MICROS_PER_DAY;
 
-/// Each row of `array`, the column `field`, as a value. `field` has `array`'s type, and names it and the fields within
-/// it, whatever `array` names them. Err names a type no value is read from, or says why a variant
-/// does not read.
+/// Each row of `array`, the column `field`, as a value. `field` has `array`'s type and names the column
+/// and the fields in it, whatever names `array` gives them. Err names a type no value is read from, or says why a
+/// variant does not read.
 pub(crate) fn values(field: &Field, array: &ArrayRef) -> Result<Vec<Value>, String> {
     let rows = |value: &dyn Fn(usize) -> Value| -> Vec<Value> {
         (0..array.len())

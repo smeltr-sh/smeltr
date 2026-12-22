@@ -1645,8 +1645,8 @@ fn read_assumed(xml: &str) -> Result<(AwsCredential, SystemTime), String> {
     ))
 }
 
-/// The bytes that fetching `ranges` of one object together holds: those between two ranges close enough for the store to
-/// fetch as one, too, since each range's bytes keep the whole answer they came in.
+/// The bytes that fetching `ranges` of one object together holds. The store fetches two close ranges as one, and each
+/// range keeps the whole response in memory, so the bytes between them count too.
 pub(crate) fn fetched_bytes(ranges: &[std::ops::Range<u64>]) -> usize {
     let mut ranges = ranges.to_vec();
     ranges.sort_unstable_by_key(|r| r.start);

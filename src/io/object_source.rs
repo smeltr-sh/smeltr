@@ -421,8 +421,8 @@ pub struct TableFile {
 type Kept = Box<dyn Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>>;
 
 /// Answers how its table reads each data file a queue announces. Called on the file's fetch, so it may read the store.
-/// Asked again when a read refused room starts over, and must then give the same rows, since those already sent are
-/// skipped by count.
+/// Asked again when a read that was refused room starts over, and must then give the same rows, since those already
+/// sent are skipped by count.
 pub type TableFiles = Arc<dyn Fn(&ObjectRef) -> Result<TableFile, String> + Send + Sync>;
 
 /// The objects a [`Queue`] announces, as records.
@@ -1167,8 +1167,8 @@ fn fetch(
         shared.release();
         match cut {
             // The object is read again from its start once there is room, and the records already sent are skipped by
-            // count. The read is pinned to the object's version or ETag. A table's file is
-            // not, since a table never changes a data file. A store that gives neither cannot pin the read,
+            // count. The read is pinned to the object's version or ETag. A table's file is not, since a
+            // table never changes a data file. A store that gives neither cannot pin the read,
             // so an object that changed between the reads loses or repeats records.
             Err(Stop::NoRoom { need }) => match shared.wait_for_room(need, &runtime) {
                 Ok(()) => records_sent.restart(),

@@ -324,8 +324,8 @@ fn build(
 
 /// `columns` as a chunk, each the values of one of the record's `fields`: a field declared as an object is its leaves
 /// (`SourceMeta::declaring`), each read from inside the field's value. A value that cannot be its field's type is null
-/// and counted failed, and so is a leaf under a value that is no object. Each field's type is one a column is built as
-/// (`unbuilt`).
+/// and counted failed, and so is a leaf under a value that is no object. Each field has a type a column is
+/// built as (see `unbuilt`).
 pub(crate) fn chunk(fields: &[(String, DataType)], columns: Vec<Vec<Value>>) -> RecordChunk {
     let mut pool = crate::core::buffer::BufferPool::new();
     let mut failed = Vec::new();
