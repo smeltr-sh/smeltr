@@ -205,10 +205,6 @@
     old log entries and orphan files, and stops compacting small files.
   </p>
   <p>
-    Give each table its own storage location. If two tables share a location, orphan removal for one
-    table can delete the other table's files.
-  </p>
-  <p>
     Smeltr writes a checkpoint every 10 commits by default. Set
     <code>delta.checkpointInterval</code> on the table to change this interval. Smeltr writes
     checkpoints even when <code>maintainTable</code> is off.
@@ -230,11 +226,11 @@
   </p>
   <h3>Orphan files</h3>
   <p>
-    The assigned worker deletes orphan files under the table's location. A file is an orphan file
-    when both conditions are met:
+    Give each table its own storage location. Store no other files there. Once a day, the assigned
+    worker deletes any file there that meets both conditions:
   </p>
   <ul>
-    <li>The table no longer uses the file.</li>
+    <li>The table does not reference the file.</li>
     <li>
       The file was last modified longer ago than <code>delta.deletedFileRetentionDuration</code>.
       The default retention period is seven days.
