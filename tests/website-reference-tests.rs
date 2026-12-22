@@ -705,7 +705,7 @@ fn every_entry_carries_the_prose_the_page_renders() {
 /// the page shows.
 #[derive(serde::Deserialize)]
 struct Examples {
-    /// Drawn with the input record beside the output.
+    /// Drawn with the input record beside the output, or as the code alone.
     blocks: std::collections::BTreeMap<String, Block>,
     /// Lists of code that does not compile, by page section.
     errors: std::collections::BTreeMap<String, Vec<Refused>>,
@@ -723,7 +723,7 @@ struct Refused {
 #[derive(serde::Deserialize)]
 struct Block {
     code: String,
-    /// The JSON parser's declared fields, name to type, as the text above the block tells the reader to declare.
+    /// The JSON parser's declared fields, name to type: the types the record's fields have when the code runs.
     #[serde(default)]
     declared: std::collections::BTreeMap<String, String>,
     /// One record, or an array of records when the code changes how many there are.

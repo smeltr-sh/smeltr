@@ -2551,6 +2551,7 @@ export interface OnboardProposal {
   steps?: unknown[];
   format?:
     | 'json'
+    | 'xml'
     | 'cef'
     | 'keyValue'
     | 'csv'
