@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import type { DestinationDto } from './api';
-import { compressionModified, setCompression, type Compressed } from './compression';
-import { blankDestination, DESTINATION_TYPES, setFormat, type Formatted } from './destinations';
+import {
+  blankDestination,
+  compressionModified,
+  DESTINATION_TYPES,
+  setCompression,
+  setFormat,
+  type Compressed,
+  type Formatted,
+} from './destinations';
 
 const ZSTD = { compression: 'zstd', compressionLevel: 1 };
 const GZIP = { compression: 'gzip' };

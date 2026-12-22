@@ -5,7 +5,7 @@
 -->
 <script lang="ts" module>
   import { byteCount } from './bytes';
-  import { compressionModified, setCompression } from './compression';
+  import { compressionModified, setCompression } from './destinations';
   import { LIMITS, type Compression } from './api';
   import type { ByteCount } from './bytes';
 

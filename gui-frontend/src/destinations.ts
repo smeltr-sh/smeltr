@@ -12,11 +12,16 @@ import {
 import { byteCount } from './bytes';
 import { accessModified } from './ConnectorAccess.svelte';
 import { requestDeliveryModified } from './RequestDelivery.svelte';
-import { compressionModified, newCompression, setCompression } from './compression';
 import { tlsSet, type HeaderedDestination } from './http';
 import type { CatalogType } from './TypeCatalog.svelte';
 import { SYSTEM_GLYPHS, SYSTEM_LABELS } from './systemGlyphs';
 import { suggestId } from './ids';
+
+/** The settings a destination compresses by. */
+export type Compressed = { compression?: Compression; compressionLevel?: number };
+
+/** zstd at the level a new destination gets. The leader reads an absent level as a different one. */
+const ZSTD = { compression: 'zstd', compressionLevel: 1 } as const;
 
 /** What the shared format select edits: a destination's `format`, the `field` only `text` and `bytes` write,
  * the `newlines` only `text` and `bytes` read, the `variant` only `parquet` reads, the other keys only `parquet`,
@@ -240,37 +245,51 @@ export const DESTINATION_TYPES: CatalogType<DestinationDto['type']>[] = (
 
 /** A new destination of `type`, named after it and clear of every id in `taken`. */
 export function blankDestination(type: DestinationDto['type'], taken: string[]): DestinationDto {
-  return { ...blankOf(type, suggestId(type, taken)), ...newCompression(type) } as DestinationDto;
-}
-
-function blankOf(type: DestinationDto['type'], id: string): DestinationDto {
+  const id = suggestId(type, taken);
   switch (type) {
     case 'kafka':
-      return { id, type, brokers: '', defaultTopic: '' };
+      return { id, type, brokers: '', defaultTopic: '', ...ZSTD };
     case 'eventHubs':
       return { id, type, namespace: '', defaultEventHub: '', connectionString: '' };
     case 'elasticsearch':
-      return { id, type, url: '', defaultIndex: '' };
+      return { id, type, url: '', defaultIndex: '', compression: 'gzip' };
     case 'splunkHec':
-      return { id, type, url: '', token: '' };
+      return { id, type, url: '', token: '', compression: 'gzip' };
     case 'http':
     case 'prometheus':
-    case 'otlp':
       return { id, type, url: '' };
+    case 'otlp':
+      return { id, type, url: '', compression: 'gzip' };
     case 'logAnalytics':
       return { id, type, endpoint: '', ruleId: '', stream: '' };
     case 's3':
     case 'gcs':
-      return { id, type, bucket: '' };
+      return { id, type, bucket: '', ...ZSTD };
     case 'azureBlob':
-      return { id, type, account: '', container: '' };
+      return { id, type, account: '', container: '', ...ZSTD };
     case 'sftp':
-      return { id, type, host: '', username: '', password: '', hostKey: '' };
+      return { id, type, host: '', username: '', password: '', hostKey: '', ...ZSTD };
     case 'iceberg':
-      return { id, type, catalog: '', namespace: '', table: '' };
+      return { id, type, catalog: '', namespace: '', table: '', ...ZSTD };
     case 'delta':
-      return { id, type, location: '' };
+      return { id, type, location: '', ...ZSTD };
     case 'postgres':
       return { id, type, host: '', database: '', user: '', table: '' };
   }
+}
+
+/** Compresses `d` with `codec`, at the level a destination is given with it. */
+export function setCompression(d: Compressed, codec: Compression) {
+  d.compression = codec;
+  if (codec === 'zstd') d.compressionLevel = ZSTD.compressionLevel;
+  else delete d.compressionLevel;
+}
+
+/** Whether `d` compresses differently from a new destination of its type, for the Advanced header's marker. */
+export function compressionModified(d: Compressed & { type: DestinationDto['type'] }): boolean {
+  const { compression = 'none', compressionLevel } = blankDestination(d.type, []) as Compressed;
+  // The leader reads an absent codec as zstd for a table. For a file destination it reads gzip, but `none` works here
+  // too, because a new file destination has zstd, which differs from both gzip and `none`.
+  const absent = d.type === 'iceberg' || d.type === 'delta' ? 'zstd' : 'none';
+  return (d.compression ?? absent) !== compression || d.compressionLevel !== compressionLevel;
 }

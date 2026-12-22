@@ -12,7 +12,7 @@
 <script lang="ts">
   import CompressionLevel from './CompressionLevel.svelte';
   import Field from './Field.svelte';
-  import { setCompression } from './compression';
+  import { setCompression } from './destinations';
 
   let { value }: { value: RequestCompression } = $props();
 </script>

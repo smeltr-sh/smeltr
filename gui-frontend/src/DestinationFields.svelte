@@ -19,7 +19,6 @@
   import ZoneUrls from './ZoneUrls.svelte';
   import RequestDelivery, { requestDeliveryModified } from './RequestDelivery.svelte';
   import RequestCompression from './RequestCompression.svelte';
-  import { compressionModified, setCompression } from './compression';
   import Toggle from './Toggle.svelte';
   import {
     batchedFormat,
@@ -54,6 +53,8 @@
   import LimitedInput from './LimitedInput.svelte';
   import { exactBytes } from './bytes';
   import {
+    compressionModified,
+    setCompression,
     httpModified,
     isCloud,
     logAnalyticsModified,
