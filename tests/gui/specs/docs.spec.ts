@@ -64,6 +64,13 @@ test('a search opens the section it matched, and the contents any page', async (
   await panel(admin).getByText('Operations', { exact: true }).click();
   await panel(admin).getByRole('link', { name: 'Troubleshooting' }).click();
   await expect(title(admin, 'Troubleshooting')).toBeVisible();
+
+  await search.fill('Operate Smeltr');
+  await panel(admin)
+    .getByRole('link', { name: /Operate Smeltr/ })
+    .first()
+    .click();
+  await expect(admin.locator('#docs-manual')).toBeInViewport();
 });
 
 test("a new source's docs open beside its dialog, which keeps its draft", async ({
