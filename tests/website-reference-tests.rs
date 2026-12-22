@@ -723,7 +723,7 @@ struct Refused {
 #[derive(serde::Deserialize)]
 struct Block {
     code: String,
-    /// The JSON parser's declared fields, name to type, as the text above the block tells the reader to declare.
+    /// The JSON parser's declared fields, name to type: the types the record's fields have when the code runs.
     #[serde(default)]
     declared: std::collections::BTreeMap<String, String>,
     /// One record, or an array of records when the code changes how many there are.

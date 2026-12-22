@@ -79,6 +79,40 @@
         "sum": 15
       }
     },
+    "namedValues": {
+      "code": "labels = fromEntries(\n  tags.map(p => ({key: p.name, value: p.value}))\n);",
+      "declared": {
+        "tags": "array<{name: str, value: str}>"
+      },
+      "input": {
+        "tags": [
+          {
+            "name": "team",
+            "value": "payments"
+          },
+          {
+            "name": "region",
+            "value": "east"
+          }
+        ]
+      },
+      "output": {
+        "tags": [
+          {
+            "name": "team",
+            "value": "payments"
+          },
+          {
+            "name": "region",
+            "value": "east"
+          }
+        ],
+        "labels": {
+          "team": "payments",
+          "region": "east"
+        }
+      }
+    },
     "whileLoop": {
       "code": "let count = 0;\nwhile (count < 3) {\n  count = count + 1;\n}\nattempts = count;",
       "input": {

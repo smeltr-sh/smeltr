@@ -128,6 +128,16 @@
   </p>
   {@render example('loop')}
 
+  <h3 id="named-values">Turn names and values into fields</h3>
+  <p>
+    When a field holds an array of names and values,
+    <a href="/docs/code-reference#fromEntries"><code>fromEntries</code></a> turns each item into a
+    field that later steps can read by name, such as <code>labels.team</code>.
+    <code>fromEntries</code> reads each item's <code>key</code> and <code>value</code>. Use
+    <code>map</code> to set them first. If a name repeats, the last value is kept.
+  </p>
+  {@render example('namedValues')}
+
   <h3 id="split">Split a record</h3>
   <p>
     <a href="/docs/code-reference#statements"><code>unroll</code></a> replaces a record with one

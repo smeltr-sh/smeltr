@@ -188,6 +188,12 @@
       A name the document itself defines, such as <code>&amp;company;</code>, stays as written.
     </li>
   </ul>
+  <p>
+    To read a <code>Data</code> element by its name, such as <code>data.User</code>,
+    <a href="/docs/steps/code#named-values">turn the <code>Data</code> array into fields</a> in a
+    Code step. In <code>map</code>, use
+    <code>{'p => ({key: p["@Name"], value: p["#text"]})'}</code>.
+  </p>
 
   <h3 id="cef-events">CEF events</h3>
   <p>
