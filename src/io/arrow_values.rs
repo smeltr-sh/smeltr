@@ -72,7 +72,7 @@ pub(crate) fn values(field: &Field, array: &ArrayRef) -> Result<Vec<Value>, Stri
                     true => Ok(Value::Null),
                     false => Variant::try_new(metadata.value(row), value.value(row))
                         .map(|v| variant(&v))
-                        .map_err(|e| format!("the column {} holds a variant that does not read: {e}", field.name())),
+                        .map_err(|e| format!("Smeltr couldn't decode a variant value in column {}: {e}", field.name())),
                 })
                 .collect::<Result<_, String>>()?
         }
@@ -94,7 +94,12 @@ pub(crate) fn values(field: &Field, array: &ArrayRef) -> Result<Vec<Value>, Stri
                 object((keys[entries.clone()].iter().map(String::as_str)).zip(&members[entries]))
             })
         }
-        other => return Err(format!("the column {} is {other}, which no source reads", field.name())),
+        other => {
+            return Err(format!(
+                "Smeltr doesn't support the data type {other} in column {}",
+                field.name()
+            ));
+        }
     })
 }
 
@@ -313,6 +318,13 @@ mod tests {
     fn a_variant_that_does_not_read_names_its_column() {
         let array: ArrayRef = Arc::new(variants(&[(vec![1, 0, 0], vec![0xff])]));
         let why = values(&Field::new("body", variant_group(), true), &array).unwrap_err();
-        assert!(why.contains("the column body holds a variant"), "{why}");
+        assert!(why.contains("a variant value in column body"), "{why}");
+    }
+
+    #[test]
+    fn a_type_no_value_is_read_from_is_named_with_its_column() {
+        let array: ArrayRef = Arc::new(arrow_array::UInt8Array::from(vec![1]));
+        let why = values(&Field::new("n", Arrow::UInt8, true), &array).unwrap_err();
+        assert_eq!(why, "Smeltr doesn't support the data type UInt8 in column n");
     }
 }
