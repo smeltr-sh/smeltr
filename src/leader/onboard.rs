@@ -74,8 +74,8 @@ struct Sniffed {
 
 /// The format of `texts`, one record's text each. Every format is tried on every record, and the one that reads the
 /// most wins where it reads [`READ_TO_PROPOSE`] percent of them. A tie goes to the stricter format, in the order JSON,
-/// XML, CEF, [`LINES`], CSV, Key/value, since each later one reads some records an earlier one would also read: CEF reads
-/// past a syslog header.
+/// XML, CEF, [`LINES`], CSV, Key/value, since each later one reads some records an earlier one would also read: CEF
+/// reads past a syslog header.
 fn sniff<'a>(texts: impl IntoIterator<Item = &'a str>) -> Sniffed {
     let texts: Vec<&str> = texts.into_iter().filter(|t| !t.trim().is_empty()).collect();
     let of = texts.len();
@@ -263,12 +263,11 @@ pub struct Proposal {
 }
 
 /// The first steps of a pipeline for `records`, a captured sample, and the condition a route would take them under.
-/// A JSON, Key/value or CSV record gets a Parser step; CSV's columns are the header row's names where the first record
-/// is one, and "column_1" onward where it is not, each typed from its values. A source sends a file's header row as a
-/// record of its own, which the CSV parser would read as data, so a Drop step ahead of the parser takes it out. CEF
-/// has no Parser kind, so it gets a Code step that spreads `cef()` into the record. A syslog, Cisco ASA or access-log
-/// line gets a Grok Parser on the built-in pattern for the whole line, written out (`grok_pattern::unfold`) so each
-/// field it fills shows in the step.
+/// A JSON, XML, CEF, Key/value or CSV record gets a Parser step; CSV's columns are the header row's names where the
+/// first record is one, and "column_1" onward where it is not, each typed from its values. A source sends a file's
+/// header row as a record of its own, which the CSV parser would read as data, so a Drop step ahead of the parser takes
+/// it out. A syslog, Cisco ASA or access-log line gets a Grok Parser on the built-in pattern for the whole line,
+/// written out (`grok_pattern::unfold`) so each field it fills shows in the step.
 ///
 /// The format is read from the first [`PROPOSED_FROM`] records, which is plenty to tell one; the condition holds of
 /// every record `filed` says where it was filed (each one's `__source`), and of `records` where it is `None`.
