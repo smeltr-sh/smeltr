@@ -26,12 +26,16 @@ export async function visitDocs(
   const panel = page.getByRole('complementary', { name: 'Docs' });
   const made: DocsMove[] = [];
   const left = [...DOCS_MOVES];
+  // An earlier step may have left the docs open with the focus outside them, where Escape does not reach them.
+  if ((await panel.count()) > 0)
+    await panel.getByRole('button', { name: 'Close the docs' }).click();
   while (left.length > 0 && problems.length === 0) {
     const [move] = left.splice(rng.below(left.length), 1);
     if ((await panel.count()) === 0) {
-      const i = rng.index((await usable(OPENERS)).length);
+      const openers = await usable(OPENERS);
+      const i = rng.index(openers.length);
       if (i === undefined) return made;
-      const opener = page.locator(OPENERS).nth((await usable(OPENERS))[i]);
+      const opener = page.locator(OPENERS).nth(openers[i]);
       const href = await opener.getAttribute('href');
       await opener.click();
       if (href) await shows(page, panel, href, problems);
