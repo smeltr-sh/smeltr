@@ -505,8 +505,8 @@ pub trait Source: Send {
         false
     }
 
-    /// Messages the source has finished with since the last call, for a source that [counts
-    /// messages](Source::counts_messages): what it drains its lag at. The default is none.
+    /// How much of its lag the source finished since the last call, in messages or a table's commits. The default is
+    /// none.
     fn take_finished(&mut self) -> u64 {
         0
     }

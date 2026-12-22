@@ -155,6 +155,12 @@ pub trait Queue: Send + Sync {
     fn depth(&self) -> Option<Result<PartitionLag, Unread>> {
         None
     }
+
+    /// How much of what [`Queue::depth`] counts was finished since the last call. None for a queue whose depth
+    /// is in messages, as the source counts the finished ones itself.
+    fn take_finished(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Why a queue's depth went unread.
@@ -1060,7 +1066,8 @@ impl Source for ObjectSource {
     }
 
     fn take_finished(&mut self) -> u64 {
-        std::mem::take(&mut self.messages_finished)
+        let messages = std::mem::take(&mut self.messages_finished);
+        self.queue.take_finished().unwrap_or(messages)
     }
 
     fn take_progress(&mut self) -> Option<Progress> {
@@ -2102,8 +2109,8 @@ mod tests {
         }
     }
 
-    /// Rows `0..rows` of a table: `id`, the row, `body`, that number as text, padded to `width`, and `ids`, a list of it
-    /// alone.
+    /// Rows `0..rows` of a table: `id`, the row, `body`, that number as text, padded to `width`, and `ids`, a list of
+    /// it alone.
     fn table_rows(rows: i64, width: usize) -> RecordBatch {
         use arrow_array::types::Int64Type;
         let lists = (0..rows).map(|id| Some([Some(id)]));
@@ -2141,8 +2148,8 @@ mod tests {
         arrow_array::ListArray::new(element, offsets, values, nulls)
     }
 
-    /// A store that holds `files`, each its key and its rows, the runtime it is read on, and how a table reads them: the
-    /// rows whose `id` is 1 are deleted, and those whose `id` is 2 are not kept.
+    /// A store that holds `files`, each its key and its rows, the runtime it is read on, and how a table reads them:
+    /// the rows whose `id` is 1 are deleted, and those whose `id` is 2 are not kept.
     fn table(files: &[(&str, RecordBatch)]) -> (Arc<dyn ObjectStore>, Arc<tokio::runtime::Runtime>, TableFiles) {
         use object_store::ObjectStoreExt;
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());

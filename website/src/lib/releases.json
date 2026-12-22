@@ -272,6 +272,10 @@
             "prs": [1687]
           },
           {
+            "text": "On the Map, the lag of an S3 via SQS or Azure Blob via Storage queue source is now shown in messages. Before, the Map called it Kafka lag and counted it in records. These sources and Azure Event Hubs sources now also have a Backlog tab, which charts their lag.",
+            "prs": [1698]
+          },
+          {
             "text": "A live capture of a source that reads files now shows the records of every file. Before, it could leave out a record when another file had a record at the same position.",
             "prs": [1698]
           }

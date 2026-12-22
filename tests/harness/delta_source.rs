@@ -1,4 +1,5 @@
-//! The Delta source over a table in an S3 emulator, configured as an administrator's file has it, and the rows it reads.
+//! The Delta source over a table in an S3 emulator, configured as an administrator's file has it, and the rows it
+//! reads.
 
 use std::time::{Duration, Instant};
 
@@ -45,7 +46,8 @@ pub fn open(s3: &str, table: Value, fields: &[(&str, &str)], start: &str) -> Box
 }
 
 /// The next rows `source` hands over, each committed: at least `rows` of them, and every one that comes soon after.
-/// A row's values are in the order of `fields`, a `variant`'s left out as null. Panics when they have not come `within`.
+/// A row's values are in the order of `fields`, a `variant`'s left out as null. Panics when they have not come
+/// `within`.
 pub fn read(source: &mut dyn Source, fields: &[(&str, &str)], rows: usize, within: Duration) -> Vec<Vec<Value>> {
     let (deadline, mut quiet) = (Instant::now() + within, None);
     let mut read = Vec::new();

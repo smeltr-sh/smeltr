@@ -406,8 +406,8 @@ pub(crate) fn batches<E: From<String>>(
     Ok(())
 }
 
-/// Returns `field`, a file's column, with each INT96 timestamp in microseconds: in nanoseconds, as it reads otherwise, a
-/// date after 2262 wraps around to another. `leaves` are the columns of values in `field`, in order.
+/// Returns `field`, a file's column, with each INT96 timestamp in microseconds: in nanoseconds, as it reads otherwise,
+/// a date after 2262 wraps around to another. `leaves` are the columns of values in `field`, in order.
 fn int96_as_micros<'a>(field: &FieldRef, leaves: &mut impl Iterator<Item = &'a ColumnDescPtr>) -> FieldRef {
     let ty = match field.data_type() {
         Arrow::Struct(fields) => Arrow::Struct(fields.iter().map(|f| int96_as_micros(f, leaves)).collect()),

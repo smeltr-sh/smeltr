@@ -540,9 +540,9 @@ fn live_rows_naming_unity_catalog_tables_are_each_written_to_their_own() {
     );
 }
 
-/// Another writer's changes, as a source that reads the table meanwhile sends them. Without row tracking, an update that
-/// rewrites a file sends its other rows again, or with `skip` nothing; one that marks rows deleted sends the new rows
-/// only. A delete and a compaction send nothing.
+/// Another writer's changes, as a source that reads the table meanwhile sends them. Without row tracking, an update
+/// that rewrites a file sends its other rows again, or with `skip` nothing; one that marks rows deleted sends the new
+/// rows only. A delete and a compaction send nothing.
 #[test]
 fn live_a_source_sends_what_trino_changes_in_a_table() {
     use crate::harness::delta_source;

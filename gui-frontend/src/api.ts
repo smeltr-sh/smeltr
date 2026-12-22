@@ -4783,7 +4783,7 @@ export type NodeReadingDto = {
    * reading. */
   lastSeenMillis?: number;
   queue?: QueueSummaryDto;
-  /** A source's lag, in what its system counts (`LAG_UNITS`), summed over the partitions reporting now. */
+  /** A source's lag, in what its system counts (`LAG_COUNTS`), summed over the partitions reporting now. */
   lag?: number;
   /** The worker a single-worker source is assigned to, which alone reads it. Absent when it is assigned to none. */
   assignedWorker?: string;

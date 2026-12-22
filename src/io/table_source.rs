@@ -119,6 +119,8 @@ struct State<F> {
     read: Unkept,
     /// When the log was last found to have no next commit.
     ended: Option<Instant>,
+    /// The reads finished since the last [`Queue::take_finished`].
+    finished: u64,
     stopping: bool,
 }
 
@@ -163,6 +165,7 @@ impl<F> State<F> {
             && !oldest.get().more
         {
             finished = Some(oldest.remove().read.version());
+            self.finished += 1;
         }
         let Some(version) = finished else { return };
         self.begin(Read::Commit(version + 1));
@@ -192,6 +195,7 @@ impl<L: TableLog> TableQueue<L> {
                 in_flight: HashMap::new(),
                 read: Unkept::default(),
                 ended: None,
+                finished: 0,
                 stopping: false,
             }),
             ledger: Mutex::new(Ledger::new(ledgers, sources)),
@@ -454,6 +458,10 @@ impl<L: TableLog> Queue for TableQueue<L> {
         Some(behind.map(lag).map_err(Unread::Failed))
     }
 
+    fn take_finished(&self) -> Option<u64> {
+        Some(std::mem::take(&mut self.state().finished))
+    }
+
     fn stop(&self) {
         self.state().stopping = true;
         self.changed.notify_all();
@@ -650,8 +658,10 @@ mod tests {
         assert_eq!(receive(&queue, 10, HOUR), ["1/part/0"]);
         queue.record("1/part/0");
         assert_eq!(lag(), 3, "the table is not read yet");
+        assert_eq!(queue.take_finished(), Some(0));
         queue.record("0/part/0");
         assert_eq!(lag(), 1);
+        assert_eq!(queue.take_finished(), Some(2), "what the lag fell by");
         assert_eq!(receive(&queue, 10, HOUR), ["2/part/0"]);
         queue.record("2/part/0");
         assert_eq!(lag(), 0);

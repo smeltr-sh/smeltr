@@ -209,8 +209,8 @@ impl Ledger {
         })
     }
 
-    /// Keeps each of `entries`, a key and its entry, stamped with the generation `stamped` gives its key, all or none. A
-    /// key given twice keeps its last entry.
+    /// Keeps each of `entries`, a key and its entry, stamped with the generation `stamped` gives its key, all or none.
+    /// A key given twice keeps its last entry.
     pub(crate) fn keep<'e>(
         &mut self,
         entries: impl Iterator<Item = (&'e str, &'e str)>,
@@ -317,8 +317,8 @@ fn gone(db: &Connection, generation: Generation) -> rusqlite::Result<Vec<String>
     .collect()
 }
 
-/// What a queue has read and its ledger or the leader has not been given yet. The queue holds it in its state, apart from
-/// the ledger, so a commit never waits on the ledger's file.
+/// What a queue has read and its ledger or the leader has not been given yet. The queue holds it in its state, apart
+/// from the ledger, so a commit never waits on the ledger's file.
 #[derive(Default)]
 pub(crate) struct Unkept {
     /// The keys committed and not yet in the ledger, with their entries.
@@ -358,8 +358,8 @@ impl Unkept {
         });
     }
 
-    /// Takes a batch of the keys last stamped before `generation` out of `ledger`, to hand to the leader as removed. Err
-    /// says why the ledger could not be read, and changes nothing.
+    /// Takes a batch of the keys last stamped before `generation` out of `ledger`, to hand to the leader as removed.
+    /// Err says why the ledger could not be read, and changes nothing.
     pub(crate) fn take_gone(&mut self, ledger: &mut Ledger, generation: Generation) -> Result<(), String> {
         let gone = ledger.gone(generation)?;
         self.draining = (gone.len() == GONE_AT_ONCE).then_some(generation);

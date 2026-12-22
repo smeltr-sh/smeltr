@@ -29,6 +29,11 @@ export function rows(n: number): string {
   return Math.round(n).toLocaleString();
 }
 
+/** `n` of what `unit` names, as "1 commit" or "1,200 messages". */
+export function counted(n: number, unit: string): string {
+  return `${rows(n)} ${unit}${n === 1 ? '' : 's'}`;
+}
+
 /** A rate per second: whole from ten up, one decimal below, so a quiet source does not read as
  * stopped. */
 export function perSecond(n: number): string {

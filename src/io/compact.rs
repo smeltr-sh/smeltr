@@ -750,8 +750,8 @@ mod tests {
         (batches, most)
     }
 
-    /// Spark stores a timestamp as INT96 unless told otherwise, and Trino in milliseconds with no zone. A date past 2262
-    /// has no count of nanoseconds in 64 bits.
+    /// Spark stores a timestamp as INT96 unless told otherwise, and Trino in milliseconds with no zone. A date past
+    /// 2262 has no count of nanoseconds in 64 bits.
     #[test]
     fn a_timestamp_of_any_unit_is_read_as_the_tables_and_a_rewrite_refuses_another_type() {
         use parquet::data_type::{Int64Type as Longs, Int96, Int96Type};

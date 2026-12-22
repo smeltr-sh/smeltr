@@ -192,8 +192,8 @@ type ReadOnce<S> = fn(&S) -> Option<Result<(), String>>;
 
 /// Poll `source` into `cold`'s session until the session closes or a deployment starts reading the source. A session
 /// that reads its source itself (`CaptureInvitation::reads_source_itself`) reads on whatever is deployed. An SQL Run
-/// or a table's Read columns passes `run`, and ends once `run` answers, as it does when all it reads is read; its Err, or
-/// a connection error, is then the reason it ends. `writers` are the schemas an Avro source's payloads name.
+/// or a table's Read columns passes `run`, and ends once `run` answers, as it does when all it reads is read; its Err,
+/// or a connection error, is then the reason it ends. `writers` are the schemas an Avro source's payloads name.
 fn drive<S: crate::io::Source + ?Sized>(
     cold: &Cold,
     source: &mut S,
@@ -914,8 +914,8 @@ mod tests {
         captures.reports("w1").remove(0)
     }
 
-    /// The columns come from the table and the rows from its files, so a file that does not read costs only its rows, and
-    /// says why they are missing.
+    /// The columns come from the table and the rows from its files, so a file that does not read costs only its rows,
+    /// and says why they are missing.
     #[test]
     fn read_columns_says_which_file_it_could_not_read() {
         let lake = lake(&["a.parquet", "gone.parquet"]);

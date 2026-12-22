@@ -133,7 +133,8 @@ fn range(offsets: &[i32], row: usize) -> std::ops::Range<usize> {
     offsets[row] as usize..offsets[row + 1] as usize
 }
 
-/// A variant's decimal, `integer` over ten to the `scale`, with every digit of its scale, as a decimal column's text has.
+/// A variant's decimal, `integer` over ten to the `scale`, with every digit of its scale, as a decimal column's text
+/// has.
 fn decimal(integer: i128, scale: u8) -> Value {
     let scale = i8::try_from(scale).expect("a variant's scale is at most 38");
     Value::Str(Decimal128Type::format_decimal(
