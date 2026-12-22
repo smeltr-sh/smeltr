@@ -376,7 +376,7 @@ impl Sweep {
                         let named = name(s, n, round);
                         let mut tries = 0;
                         let result = loop {
-                            // A rerun is a run of its own, with its own topic, table or bucket and its own group:
+                            // A rerun is a run of its own, with its own topic or bucket and its own group:
                             // the last run's engine was stopped without leaving its group, and Kafka refuses a commit
                             // to a group that still has members.
                             let run = match tries {

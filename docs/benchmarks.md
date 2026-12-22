@@ -44,7 +44,8 @@ flowchart LR
   its last round at this thread count, over that round's warm-up, one more 5-second window and the clock.
   - With no such round, the rate is that of the subject's last round at any thread count, not scaled to this row's.
   - A subject's first row holds 100,000 records.
-  - A row whose input runs out before its clock stops reruns, at most twice, at the rate of its median window.
+  - A row whose input runs out before its clock stops reruns, at most twice, at the rate of its median window,
+    or of the whole run if that is faster.
     - The first rerun sizes for a 20-second warm-up. If that is no larger than the input that ran out, it sizes for 120
       seconds.
     - The second sizes for 120 seconds. A row that runs out on both is invalid.
