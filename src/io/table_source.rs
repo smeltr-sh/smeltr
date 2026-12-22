@@ -74,8 +74,9 @@ pub(crate) trait TableLog: Send + Sync {
     /// How the table reads `file`.
     fn open(&self, file: &Self::File) -> Result<TableFile, String>;
 
-    /// Whether the table's store no longer holds what `file` is read from.
-    fn gone(&self, file: &Self::File) -> Result<bool, String>;
+    /// The first file the table's store no longer holds, of those `file` is read from. `None` when it holds
+    /// them all.
+    fn gone(&self, file: &Self::File) -> Result<Option<String>, String>;
 
     /// How many commits of version `from` or later the log holds.
     fn commits_from(&self, from: i64) -> Result<usize, String>;
@@ -219,23 +220,27 @@ impl<L: TableLog> TableQueue<L> {
     /// answer, or no longer holds the file: its rows may be in a file that replaced it, whose commit sends none of
     /// them, so the source goes no further.
     fn offer(&self, max: usize, visibility: Duration) -> Result<Vec<Message>, String> {
-        let now = Instant::now();
+        let asked_at = Instant::now();
         let lapsed: Vec<(String, L::File)> = (self.state().in_flight.iter())
-            .filter(|(_, f)| f.until <= now)
+            .filter(|(_, f)| f.until <= asked_at)
             .take(max)
             .map(|(name, f)| (name.clone(), f.file.clone()))
             .collect();
-        let mut offered = Vec::new();
-        for (name, file) in lapsed {
-            let (version, path) = file_of(&name);
-            if self.log.gone(&file)? {
+        for (name, file) in &lapsed {
+            if let Some(deleted) = self.log.gone(file)? {
+                let (version, _) = file_of(name);
                 return Err(format!(
-                    "the data file {path} of version {version} was deleted before this source read it"
+                    "the file {deleted} of version {version} was deleted before this source read it"
                 ));
             }
-            let mut state = self.state();
-            // Committed meanwhile.
-            let Some(f) = state.in_flight.get_mut(&name) else {
+        }
+        // The store is asked for every file before any lapse is counted, so an error costs no file a try.
+        let now = Instant::now();
+        let mut offered = Vec::new();
+        let mut state = self.state();
+        for (name, _) in lapsed {
+            // A file committed or extended meanwhile has not lapsed.
+            let Some(f) = (state.in_flight.get_mut(&name)).filter(|f| f.until <= asked_at) else {
                 continue;
             };
             f.lapses += 1;
@@ -244,16 +249,16 @@ impl<L: TableLog> TableQueue<L> {
                 offered.push(self.message(&name));
                 continue;
             }
-            drop(state);
+            let (version, path) = file_of(&name);
             tracing::warn!(
                 name: "table_file_unreadable", target: "sources",
                 table = %self.name,
                 version,
                 "could not read the data file {path} in {MAX_LAPSES} tries; skipping its rows"
             );
-            self.record(&name);
+            state.in_flight.remove(&name);
+            state.commit(&name);
         }
-        let mut state = self.state();
         while offered.len() < max
             && let Some((name, file)) = state.found.pop_front()
         {
@@ -433,7 +438,12 @@ impl<L: TableLog> Queue for TableQueue<L> {
     /// How many commits the source has not finished. A table being read whole counts as one.
     fn depth(&self) -> Option<Result<PartitionLag, Unread>> {
         let state = self.state();
-        let oldest = (state.open.values().next()).map_or(state.next, |open| Some(open.read));
+        let oldest = match state.open.values().next() {
+            Some(open) => Some(open.read),
+            // The log held nothing new when it was last looked at, so it is not listed again before the next look.
+            None if state.ended.is_some() => None,
+            None => state.next,
+        };
         drop(state);
         let behind = match oldest {
             None => Ok(0),
@@ -453,7 +463,7 @@ impl<L: TableLog> Queue for TableQueue<L> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::heartbeat::LedgerEntry;
@@ -465,8 +475,8 @@ mod tests {
     struct Listed {
         whole: usize,
         commits: Arc<Mutex<Vec<usize>>>,
-        /// The store does not answer.
-        down: Arc<AtomicBool>,
+        /// How many more times the store answers whether it holds a file.
+        answers: AtomicUsize,
     }
 
     impl TableLog for Listed {
@@ -492,11 +502,12 @@ mod tests {
             Err("no test opens a file".to_string())
         }
 
-        fn gone(&self, _: &()) -> Result<bool, String> {
-            match self.down.load(Ordering::Relaxed) {
-                true => Err("the store is down".to_string()),
-                false => Ok(false),
-            }
+        fn gone(&self, _: &()) -> Result<Option<String>, String> {
+            (self
+                .answers
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)))
+            .map(|_| None)
+            .map_err(|_| "the store is down".to_string())
         }
 
         fn commits_from(&self, from: i64) -> Result<usize, String> {
@@ -508,7 +519,7 @@ mod tests {
         let log = Listed {
             whole,
             commits: commits.clone(),
-            down: Arc::default(),
+            answers: AtomicUsize::new(usize::MAX),
         };
         let ledgers = crate::io::ledger::tests::folder("table-source");
         TableQueue::new("t", log, Duration::ZERO, &MemoryBank::new(1 << 30), &ledgers)
@@ -603,20 +614,25 @@ mod tests {
         assert_eq!(cursor.as_deref(), Some(r#"{"commit":1}"#));
     }
 
+    /// The store answers for none of the lapsed files, or for the first of them only.
     #[test]
-    fn a_store_that_does_not_answer_uses_up_none_of_a_files_tries() {
-        let queue = queue(1, &commits(&[]));
-        assert_eq!(receive(&queue, 10, Duration::ZERO), ["0/part/0"]);
-        queue.log.down.store(true, Ordering::Relaxed);
-        for _ in 0..2 * MAX_LAPSES {
-            let refused = queue.receive(10, Duration::ZERO, Duration::ZERO).unwrap_err();
-            assert!(refused.message.contains("the store is down"), "{}", refused.message);
+    fn a_store_that_does_not_answer_for_every_file_uses_up_no_tries() {
+        let both = ["0/part/0", "0/part/1"].map(String::from);
+        for answered in [0, 1] {
+            let queue = queue(2, &commits(&[]));
+            let received = || BTreeSet::from_iter(receive(&queue, 10, Duration::ZERO));
+            assert_eq!(received(), both.clone().into());
+            for _ in 0..2 * MAX_LAPSES {
+                queue.log.answers.store(answered, Ordering::Relaxed);
+                let refused = queue.receive(10, Duration::ZERO, Duration::ZERO).unwrap_err();
+                assert!(refused.message.contains("the store is down"), "{}", refused.message);
+            }
+            queue.log.answers.store(usize::MAX, Ordering::Relaxed);
+            for _ in 1..MAX_LAPSES {
+                assert_eq!(received(), both.clone().into());
+            }
+            assert!(received().is_empty());
         }
-        queue.log.down.store(false, Ordering::Relaxed);
-        for _ in 1..MAX_LAPSES {
-            assert_eq!(receive(&queue, 10, Duration::ZERO), ["0/part/0"]);
-        }
-        assert!(receive(&queue, 10, Duration::ZERO).is_empty());
     }
 
     #[test]

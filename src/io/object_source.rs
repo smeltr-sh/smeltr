@@ -150,8 +150,8 @@ pub trait Queue: Send + Sync {
     fn stop(&self) {}
 
     /// This queue's lag (E6): every message it holds, those hidden while held among them, as one partition named for
-    /// the queue. None for a queue that cannot count them, [`Unread`] for one that did not this time. A call to the
-    /// queue's service, so it is made off the reader's thread.
+    /// the queue. A table's queue counts the commits not finished instead. None for a queue that cannot count them,
+    /// [`Unread`] for one that did not this time. A call to the queue's service, so it is made off the reader's thread.
     fn depth(&self) -> Option<Result<PartitionLag, Unread>> {
         None
     }

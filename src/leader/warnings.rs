@@ -2232,7 +2232,8 @@ fn lag_climbing(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
     // not learned and a row that is corrupt.
     let (mut unreadable_key, mut incomplete_key) = (None, None);
     // Lag is drained at the rate of what it counts: a queue's messages, which it counts as finished, else records,
-    // which are rows read.
+    // which are rows read. A table's lag counts commits, but the source finishes files, so the time
+    // behind can read too short.
     let read = per_source(store, super::ROWS_IN_METRIC, since);
     let finished = per_source(store, MESSAGES_FINISHED, since);
     // Rows read are counted per source, lag per partition, so a partition's share of the reading is taken as even.

@@ -141,7 +141,7 @@
       happening again, raise <code>delta.logRetentionDuration</code> on the table.
     </dd>
     <dt>
-      <strong>the data file … of version … was deleted before this source read it</strong>
+      <strong>the file … of version … was deleted before this source read it</strong>
     </dt>
     <dd>
       Add a new source and remove this one. By default, the new source sends every row in the table

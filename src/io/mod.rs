@@ -242,7 +242,8 @@ impl Progress {
 
 /// One partition's lag, as a source last sampled it: what the source has yet to finish there (E6 -- lag as an operator
 /// would confirm it, not the in-flight read position). For Kafka, the broker's high-watermark minus the committed
-/// offset; for a queue, every message it holds, as one partition named for the queue.
+/// offset; for a queue, every message it holds, as one partition named for the queue; for a table, every commit not
+/// finished.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartitionLag {
     pub partition: TopicPartition,

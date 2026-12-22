@@ -440,7 +440,7 @@ impl TableLog for DeltaLog {
         })
     }
 
-    fn gone(&self, file: &File) -> Result<bool, String> {
+    fn gone(&self, file: &File) -> Result<Option<String>, String> {
         let data = checkpoint::object(&self.root, &file.live.path)?;
         let vector = (file.live.deletion_vector.as_ref())
             .map(|dv| checkpoint::dv_file(&self.root, dv))
@@ -451,11 +451,11 @@ impl TableLog for DeltaLog {
             for path in std::iter::once(&data).chain(&vector) {
                 match objects.store.head(path).await {
                     Ok(_) => {}
-                    Err(object_store::Error::NotFound { .. }) => return Ok(true),
+                    Err(object_store::Error::NotFound { .. }) => return Ok(Some(path.to_string())),
                     Err(e) => return Err(e),
                 }
             }
-            Ok(false)
+            Ok(None)
         })
     }
 
@@ -933,7 +933,7 @@ pub(crate) mod tests {
         assert!(replaced.contains("another table replaced it"), "{replaced}");
         lake.delete("2.parquet");
         let gone = stopped(log(&lake), at_commit(2));
-        assert!(gone.contains("2.parquet of version 2 was deleted"), "{gone}");
+        assert!(gone.contains("the file t/2.parquet of version 2 was deleted"), "{gone}");
         checkpoint_and_clean(&lake, 3);
         let expired = stopped(log(&lake), at_commit(2));
         assert!(expired.contains("no longer keeps version 2"), "{expired}");
@@ -952,7 +952,7 @@ pub(crate) mod tests {
         lake.commit(&[lake.deleting(&add, "a.bin", &[0])]);
         lake.delete("a.bin");
         let gone = stopped(lake.log(config(StartPosition::Earliest)), at_commit(1));
-        assert!(gone.contains("a.parquet of version 1 was deleted"), "{gone}");
+        assert!(gone.contains("the file t/a.bin of version 1 was deleted"), "{gone}");
     }
 
     #[test]
