@@ -222,6 +222,15 @@ const FILE_INTERVALS: Pool = &[
     ("3601", true),
 ];
 
+const FORMAT_VERSIONS: Pool = &[
+    ("2", false),
+    ("3", false),
+    ("0", true),
+    ("1", true),
+    ("4", true),
+    ("255", true),
+];
+
 /// One generated destination, and what the loader must make of it.
 struct Case {
     dest: Value,
@@ -468,6 +477,7 @@ fn known(rng: &mut Rng) -> Case {
     }
 
     for (key, pool) in [
+        ("formatVersion", FORMAT_VERSIONS),
         ("compression", COMPRESSIONS),
         ("inFlight", IN_FLIGHTS),
         ("maxObjectBytes", OBJECT_BYTES),
@@ -578,6 +588,7 @@ fn garbage(rng: &mut Rng) -> Case {
     .into_iter()
     .chain(ROLES_ANYWHERE)
     .chain([
+        ("formatVersion", FORMAT_VERSIONS),
         ("compression", COMPRESSIONS),
         ("inFlight", IN_FLIGHTS),
         ("maxObjectBytes", OBJECT_BYTES),
@@ -662,6 +673,10 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     if c.partition_by != terms {
         return Err(format!("built partitionBy {:?}", c.partition_by));
     }
+    let version = case.dest.get("formatVersion").map_or(Some(2), Value::as_u64);
+    if Some(u64::from(c.format_version)) != version {
+        return Err(format!("built format version {}", c.format_version));
+    }
     let sign_in_ok = match &c.sign_in {
         CatalogSignIn::SigV4 { signing_name } => {
             Some(signing_name.clone()) == text(case, "signingName")
@@ -724,12 +739,13 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
 }
 
 /// Every option of an Iceberg destination, by its name in the file.
-const OPTIONS: [&str; 30] = [
+const OPTIONS: [&str; 31] = [
     "catalog",
     "warehouse",
     "namespace",
     "table",
     "partitionBy",
+    "formatVersion",
     "token",
     "clientId",
     "clientSecret",

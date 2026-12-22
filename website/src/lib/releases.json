@@ -161,6 +161,10 @@
             "prs": [1701]
           },
           {
+            "text": "An Iceberg destination can now create tables in format version 3. Check first that every tool that reads the table supports it. Then set `format version` to `3` under Advanced. The default is still 2. Existing tables keep their own version. In a version 3 table, a new column for a variant has Iceberg's `variant` type. Smeltr now also records value and null counts for variant columns in the metadata of a version 3 table.",
+            "prs": []
+          },
+          {
             "text": "Smeltr now checks every hour for old Iceberg snapshots to expire. It follows the table's `history.expire.*` settings. By default, it keeps five days of snapshot history, and always the newest snapshot. Before, snapshots stayed until another engine expired them.",
             "prs": [1618]
           },

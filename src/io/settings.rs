@@ -678,6 +678,8 @@ pub struct IcebergDestinationConfig {
     /// The partition spec a created table takes, each a transform of a column: `day(ts)`, `bucket(16, id)`,
     /// `host`. An existing table's own spec is followed.
     pub partition_by: Vec<String>,
+    /// The format version a created table takes. An existing table keeps its own.
+    pub format_version: u8,
     /// Storage credentials of its own. `None` uses what the catalog vends.
     pub storage: Option<S3Access>,
     pub compression: Compression,

@@ -211,6 +211,7 @@ struct Batch {
 struct Case {
     columns: Vec<(&'static str, &'static str)>,
     partition_by: Vec<String>,
+    format_version: u8,
     namespace: Vec<String>,
     table: String,
     /// The columns of an earlier record that made the table, and the batch it wrote.
@@ -237,10 +238,11 @@ impl Case {
             .map(|w| w.iter().map(|b| format!("{}x{}", b.id, b.rows.len())).collect())
             .collect();
         format!(
-            "columns {:?}, partitionBy {:?}, namespace {:?}, table {:?}, earlier {:?}, {:?}, namesKeys {}, inFlight {}, \
+            "columns {:?}, partitionBy {:?}, formatVersion {}, namespace {:?}, table {:?}, earlier {:?}, {:?}, namesKeys {}, inFlight {}, \
              maxObjectBytes {}, batches {writers:?}, maintain {}, expire {}",
             self.columns,
             self.partition_by,
+            self.format_version,
             self.namespace,
             self.table,
             self.earlier.as_ref().map(|(c, _)| c),
@@ -320,6 +322,8 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
         }
         partition_by.push(term);
     }
+    let format_version = if rng.chance(3) { 3 } else { 2 };
+    coverage.reach(format!("format version {format_version}"));
     let namespace: Vec<String> = (0..1 + rng.below(2)).map(|_| rng.pick(&NAMES).to_string()).collect();
     if namespace.len() > 1 {
         coverage.reach("namespace nested");
@@ -415,6 +419,7 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
     Case {
         columns,
         partition_by,
+        format_version,
         namespace,
         table,
         earlier,
@@ -469,6 +474,8 @@ fn live_generated_tables_hold_every_row_once() {
             "partition nested",
             "partition null",
             "partition path shortened",
+            "format version 2",
+            "format version 3",
             "new table",
             "existing table",
             "existing table evolved",
@@ -559,6 +566,7 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
         namespace: namespace.clone(),
         table: case.table.clone(),
         partition_by: case.partition_by.clone(),
+        format_version: case.format_version,
         storage: case.names_keys.then(|| S3Access {
             region: Some("us-east-1".to_string()),
             endpoint: Some(s3.to_string()),

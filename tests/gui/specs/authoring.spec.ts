@@ -5034,6 +5034,9 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
     'catalog',
   );
   await dialog.getByRole('textbox', { name: /^storage region/ }).fill('eu-west-1');
+  const version = dialog.getByRole('combobox', { name: /^format version/ });
+  await expect(version).toHaveValue('2');
+  await version.selectOption('3');
   await dialog.screenshot({ path: test.info().outputPath('iceberg-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
@@ -5055,6 +5058,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
       tokenUrl: 'https://auth.example.com/oauth2/token',
       scope: 'PRINCIPAL_ROLE:ALL',
       region: 'eu-west-1',
+      formatVersion: 3,
     },
   ]);
 });

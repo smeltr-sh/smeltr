@@ -787,6 +787,8 @@ export type DestinationSettings =
         table: string;
         /** The partition spec a created table takes: `host`, `day(ts)`, `bucket(16, id)`, `truncate(4, name)`. */
         partitionBy?: string[];
+        /** The format version a created table takes. Absent is 2. */
+        formatVersion?: 2 | 3;
         /** A bearer token for the catalog. Not with `clientId` or `signingName`. */
         token?: SecretRef;
         /** OAuth client credentials: `clientId` and `clientSecret` together. */

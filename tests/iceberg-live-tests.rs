@@ -33,6 +33,7 @@ fn open(
     namespace: &str,
     table: &str,
     partition_by: &[&str],
+    format_version: u8,
     plan: &Plan,
 ) -> Box<dyn Destination> {
     let (client_id, secret) = principal;
@@ -53,6 +54,7 @@ fn open(
         namespace: vec![namespace.to_string()],
         table: table.to_string(),
         partition_by: partition_by.iter().map(|t| t.to_string()).collect(),
+        format_version,
         storage: None,
         compression: Compression::Zstd(3),
         in_flight: 2,
@@ -163,7 +165,7 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
         "host: str; n: i64; Object.assign($, json(_raw));",
     )]);
     let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-    let mut d = open(&polaris, writer, &namespace, "access", &["host"], &plan);
+    let mut d = open(&polaris, writer, &namespace, "access", &["host"], 2, &plan);
     deliver(
         d.as_mut(),
         1,
@@ -231,6 +233,39 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
     assert_eq!(named, keys);
 }
 
+/// A table created at format version 3 holds a variant as Iceberg's, which Trino reads, and its rows have row ids.
+#[test]
+fn live_a_table_it_creates_at_format_version_3_holds_a_variant_that_trino_reads() {
+    let name = "live_a_table_it_creates_at_format_version_3_holds_a_variant_that_trino_reads";
+    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+        return;
+    };
+    let namespace = harness::unique("smeltr");
+    polaris.make_namespace(std::slice::from_ref(&namespace));
+    let plan = harness::compile_ok(vec![harness::code(
+        0,
+        "n: i64; doc: variant; Object.assign($, json(_raw));",
+    )]);
+    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
+    let mut d = open(&polaris, writer, &namespace, "v3", &[], 3, &plan);
+    let texts = [
+        r#"{"n":1,"doc":{"user":"ada","tries":2}}"#,
+        r#"{"n":2,"doc":{"user":"bob"}}"#,
+    ];
+    deliver(d.as_mut(), 1, rows(&plan, &texts));
+
+    let table = polaris.table(std::slice::from_ref(&namespace), "v3");
+    assert_eq!(table["metadata"]["format-version"], 3);
+    assert_eq!(table["metadata"]["next-row-id"], 2);
+    let sql = format!("SELECT n, CAST(doc['user'] AS varchar) FROM iceberg.\"{namespace}\".v3 ORDER BY n");
+    let read = live::trino_query(&trino, &sql).unwrap_or_else(|e| panic!("Trino reads the table: {e}"));
+    let want = [
+        [serde_json::json!(1), serde_json::json!("ada")],
+        [serde_json::json!(2), serde_json::json!("bob")],
+    ];
+    assert_eq!(read, want, "the rows Trino reads");
+}
+
 /// A table another engine made with columns narrower than the record types them takes the record's rows, each value
 /// written as its column's type, and refuses a row whose value its column cannot hold.
 #[test]
@@ -270,7 +305,7 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
         "n: i64; ratio: f64; day: datetime; at: datetime; Object.assign($, json(_raw));",
     )]);
     let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-    let d = open(&polaris, writer, &namespace, "narrow", &[], &plan);
+    let d = open(&polaris, writer, &namespace, "narrow", &[], 2, &plan);
 
     let texts = [
         r#"{"n":7,"ratio":0.1,"day":"2026-10-30T23:59:59Z","at":"2026-10-30T01:02:03.000004Z"}"#,
@@ -373,7 +408,7 @@ fn live_a_table_it_may_not_create_is_written_once_it_may() {
     let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
     let [create, others @ ..] = live::POLARIS_WRITER;
     let writer = polaris.principal(&namespace, &others);
-    let d = open(&polaris, writer, &namespace, "t", &[], &plan);
+    let d = open(&polaris, writer, &namespace, "t", &[], 2, &plan);
 
     let rows = rows(&plan, &[r#"{"n":1}"#]);
     d.prepare(&rows).expect("answered");

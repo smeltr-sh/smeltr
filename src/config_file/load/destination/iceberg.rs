@@ -1,6 +1,7 @@
 use super::super::clouds::AccessDto;
 use super::super::shared::*;
 use super::DestinationSpec;
+use crate::io::iceberg::metadata::{FORMAT_VERSION, FORMAT_VERSIONS};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -17,6 +18,9 @@ pub struct IcebergDestinationDto {
     /// The partition spec a created table takes: `host`, `day(ts)`, `bucket(16, id)`, `truncate(4, name)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     partition_by: Vec<String>,
+    /// The format version a created table takes, 2 or 3. Absent is 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    format_version: Option<u8>,
     /// A bearer token for the catalog. At most one of `token` and `clientId`; neither signs in as no one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     token: Option<SecretRefDto>,
@@ -80,6 +84,7 @@ impl DestinationSpec for IcebergDestinationDto {
             namespace,
             table,
             partition_by,
+            format_version,
             token,
             client_id,
             client_secret,
@@ -205,6 +210,15 @@ impl DestinationSpec for IcebergDestinationDto {
                 }
             }
         }
+        if let Some(version) = format_version
+            && !FORMAT_VERSIONS.contains(version)
+        {
+            errors.at("formatVersion").push(format!(
+                "{what}: set `format version` to {} or {}, not {version}",
+                FORMAT_VERSIONS.start(),
+                FORMAT_VERSIONS.end()
+            ));
+        }
         if !access.is_empty() {
             access.check(&what, errors);
         }
@@ -220,6 +234,7 @@ impl DestinationSpec for IcebergDestinationDto {
             namespace,
             table,
             partition_by,
+            format_version,
             token,
             client_id,
             client_secret,
@@ -263,6 +278,7 @@ impl DestinationSpec for IcebergDestinationDto {
                 .collect(),
             table: table.trim().to_string(),
             partition_by: partition_by.clone(),
+            format_version: format_version.unwrap_or(FORMAT_VERSION),
             storage: (!access.is_empty()).then(|| to_s3_access(access)),
             compression: compression.to_plan(*compression_level, Compressor::Parquet),
             in_flight: in_flight.0,
