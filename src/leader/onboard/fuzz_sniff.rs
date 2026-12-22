@@ -49,10 +49,15 @@ fn value(rng: &mut Rng, cov: &mut Coverage) -> serde_json::Value {
     }
 }
 
+/// `text` as XML text and attribute values hold it.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;")
+}
+
 /// A sample in one format, and the format the detector must name.
 fn sample(rng: &mut Rng, cov: &mut Coverage) -> (Vec<String>, Format) {
     let rows = 2 + rng.below(12);
-    match rng.below(5) {
+    match rng.below(6) {
         0 => {
             cov.reach("json");
             let records = (0..rows)
@@ -69,6 +74,34 @@ fn sample(rng: &mut Rng, cov: &mut Coverage) -> (Vec<String>, Format) {
                 })
                 .collect();
             (records, Format::Json)
+        }
+        5 => {
+            cov.reach("xml");
+            let records = (0..rows)
+                .map(|_| {
+                    let mut body = String::new();
+                    for k in 0..1 + rng.below(4) {
+                        let text = escape(&value(rng, cov).to_string());
+                        if rng.chance(3) {
+                            cov.reach("xml attribute");
+                            body += &format!(r#"<f{k} a="{text}">{text}</f{k}>"#);
+                        } else {
+                            body += &format!("<f{k}>{text}</f{k}>");
+                        }
+                    }
+                    if rng.chance(3) {
+                        cov.reach("xml repeated element");
+                        body += "<r>1</r><r>2</r>";
+                    }
+                    if rng.chance(3) {
+                        cov.reach("xml declaration");
+                        format!(r#"<?xml version="1.0"?><Event>{body}</Event>"#)
+                    } else {
+                        format!("<Event>{body}</Event>")
+                    }
+                })
+                .collect();
+            (records, Format::Xml)
         }
         1 => {
             cov.reach("cef");
@@ -356,6 +389,10 @@ fn fuzz_sniff_names_the_format_it_was_given() {
     let mut cov = Coverage::new([
         "json",
         "json nested",
+        "xml",
+        "xml attribute",
+        "xml repeated element",
+        "xml declaration",
         "cef",
         "cef after a syslog header",
         "key value",
@@ -411,6 +448,13 @@ fn fuzz_sniff_names_the_format_it_was_given() {
                 Format::KeyValue,
                 Some(StepDto::Parser {
                     kind: ParserKindDto::KeyValue { .. },
+                    ..
+                }),
+            ) => true,
+            (
+                Format::Xml,
+                Some(StepDto::Parser {
+                    kind: ParserKindDto::Xml { .. },
                     ..
                 }),
             ) => true,
