@@ -215,7 +215,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "iceberg destination",
-        services: &["iceberg-rest", "seaweedfs"],
+        services: &["polaris", "seaweedfs"],
         leg: Leg::Destination(s3::iceberg),
     },
     Case {
@@ -1625,6 +1625,7 @@ pub const SECRETS: &[(&str, &str)] = &[
         "SM_GCS_KEY",
         r#"{"private_key":"","private_key_id":"","client_email":"","disable_oauth":true}"#,
     ),
+    ("SM_POLARIS_SECRET", live::POLARIS_ROOT.1),
     ("SM_AZ_KEY", azure::KEY),
     ("SM_SFTP_PW", "smeltr-live-1"),
     ("SM_SQL_PW", "smeltr-live-1"),
@@ -2502,10 +2503,10 @@ fn remove(services: &[&str], run: &str) {
                     remove_bucket(&at, run);
                 }
             }
-            "iceberg-rest" => {
-                if let Some(catalog) = live::iceberg(&name) {
-                    let url = format!("{catalog}/v1/namespaces/connector_speed/tables/{table}?purgeRequested=true");
-                    call("DELETE", &url, &[], "");
+            "polaris" => {
+                if let Some(polaris) = live::polaris(&name) {
+                    let path = live::table_path(&[ICEBERG_NAMESPACE.to_string()], &table);
+                    polaris.call("DELETE", &format!("{path}?purgeRequested=true"), Value::Null);
                 }
             }
             "fake-gcs-bulk" => {
@@ -2596,6 +2597,9 @@ fn remove(services: &[&str], run: &str) {
         }
     }
 }
+
+/// The namespace that holds the Iceberg destination's tables, one for each run.
+const ICEBERG_NAMESPACE: &str = "connector_speed";
 
 /// The test's own name for a skip message.
 fn named(run: &str) -> String {
@@ -2817,21 +2821,13 @@ mod s3 {
     }
 
     pub fn iceberg(run: &str) -> Option<Value> {
-        let catalog = live::iceberg(&named(run))?;
-        let at = live::seaweedfs(&named(run))?;
-        // The catalog's warehouse, as tests/live/compose.live.yaml gives it.
-        live::bucket(&at, "iceberg-live");
-        let (status, text) = call(
-            "POST",
-            &format!("{catalog}/v1/namespaces"),
-            &[("content-type", "application/json")],
-            json!({"namespace": ["connector_speed"]}).to_string(),
-        );
-        assert!(status < 300 || status == 409, "namespace: {status} {text}");
+        let polaris = live::polaris(&named(run))?;
+        polaris.make_namespace(&[ICEBERG_NAMESPACE.to_string()]);
         Some(with_keys(
-            json!({"id": "out", "type": "iceberg", "catalog": catalog, "namespace": "connector_speed",
-                   "table": underscored(run), "fileIntervalSecs": FILE_SECS}),
-            &at,
+            json!({"id": "out", "type": "iceberg", "catalog": polaris.catalog(), "warehouse": live::POLARIS_CATALOG,
+                   "clientId": live::POLARIS_ROOT.0, "clientSecret": "SM_POLARIS_SECRET", "scope": live::POLARIS_SCOPE,
+                   "namespace": ICEBERG_NAMESPACE, "table": underscored(run), "fileIntervalSecs": FILE_SECS}),
+            &polaris.s3,
         ))
     }
 

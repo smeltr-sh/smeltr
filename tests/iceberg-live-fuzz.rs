@@ -1,9 +1,9 @@
-//! Generated cases against the Iceberg destination, through Apache Iceberg's own REST fixture keeping its tables in
-//! SeaweedFS's S3, as `just live-up` runs SeaweedFS.
+//! Generated cases against the Iceberg destination, through Apache Polaris keeping its tables in SeaweedFS's S3, as
+//! `just live-up` runs them.
 //!
-//! Each seed draws a record, a partitioning, a namespace and table name, the file settings and the batches, and maybe
-//! a table an earlier record made. One or two destinations write the batches at once, so their commits race at the
-//! catalog. The table is then read back from the catalog and the bucket, and must hold:
+//! Each seed draws a record, a partitioning, a namespace and table name, what signs for storage, the file settings and
+//! the batches, and maybe a table an earlier record made. One or two destinations write the batches at once, so their
+//! commits race at the catalog. The table is then read back from the catalog and the bucket, and must hold:
 //!
 //! - every column of the record, and the partitioning drawn, or the earlier table's own;
 //! - each delivered row in exactly one live data file, with the values it was delivered with;
@@ -11,7 +11,7 @@
 //! - every live data file in the bucket, and every data file in the bucket live;
 //! - a current snapshot whose summary counts every row.
 //!
-//! Point it at `ICEBERG_TEST_CATALOG` and `SEAWEEDFS_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a missing one
+//! Point it at `POLARIS_TEST_URL` and `SEAWEEDFS_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a missing one
 //! fails rather than skips.
 
 use crate::harness;
@@ -41,10 +41,9 @@ use smeltr::io::{Destination, OwnedRecord};
 use smeltr::ops::civil::{MICROS_PER_DAY, civil_from_days, days_from_civil};
 use tokio_util::bytes::Bytes;
 
-/// The bucket the fixture's warehouse is in (`tests/live/compose.live.yaml`).
-const BUCKET: &str = "iceberg-live";
+use live::{POLARIS_BUCKET as BUCKET, Polaris};
 
-/// Each seed makes a table and writes a few commits to it; this many run in under a minute against the fixture.
+/// Each seed makes a table and writes a few commits to it; this many run in under two minutes against Polaris.
 const SEEDS: std::ops::Range<u64> = 0..64;
 
 /// A column a record may write: its name and its type, as the code step declares it.
@@ -66,8 +65,9 @@ const COMPRESSIONS: [(Compression, &str); 5] = [
     (Compression::Zstd(3), "zstd"),
 ];
 
-/// Table and namespace names that a path or a URL escapes.
-const NAMES: [&str; 5] = ["web", "Web Logs", "ünï", "a%b", "x+y"];
+/// Table and namespace names that a path or a URL escapes. Polaris refuses a name that holds any of `"#*+/:<>?|`, a
+/// backtick or a backslash.
+const NAMES: [&str; 5] = ["web", "Web Logs", "ünï", "a%b", "x&y"];
 
 /// The leaves a row holds values in, by dotted path, and their kinds. A list's are never read back.
 fn leaves(columns: &[(&str, &str)]) -> Vec<(String, &'static str)> {
@@ -216,6 +216,8 @@ struct Case {
     /// The columns of an earlier record that made the table, and the batch it wrote.
     earlier: Option<(Vec<(&'static str, &'static str)>, Batch)>,
     compression: Compression,
+    /// Whether the destination names its storage keys, rather than writing with the credentials Polaris vends.
+    names_keys: bool,
     in_flight: usize,
     max_object_bytes: usize,
     /// Short, so a writer commits while its batches are still coming.
@@ -235,7 +237,7 @@ impl Case {
             .map(|w| w.iter().map(|b| format!("{}x{}", b.id, b.rows.len())).collect())
             .collect();
         format!(
-            "columns {:?}, partitionBy {:?}, namespace {:?}, table {:?}, earlier {:?}, {:?}, inFlight {}, \
+            "columns {:?}, partitionBy {:?}, namespace {:?}, table {:?}, earlier {:?}, {:?}, namesKeys {}, inFlight {}, \
              maxObjectBytes {}, batches {writers:?}, maintain {}, expire {}",
             self.columns,
             self.partition_by,
@@ -243,6 +245,7 @@ impl Case {
             self.table,
             self.earlier.as_ref().map(|(c, _)| c),
             self.compression,
+            self.names_keys,
             self.in_flight,
             self.max_object_bytes,
             self.changes.maintain_table,
@@ -338,6 +341,12 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
         }
         _ => compression,
     };
+    let names_keys = rng.chance(4);
+    coverage.reach(if names_keys {
+        "storage keys named"
+    } else {
+        "storage keys vended"
+    });
     let in_flight = 1 + rng.below(4);
     coverage.reach(if in_flight == 1 {
         "inFlight 1"
@@ -410,6 +419,7 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
         table,
         earlier,
         compression,
+        names_keys,
         in_flight,
         max_object_bytes,
         file_interval,
@@ -435,17 +445,14 @@ struct Seen {
 #[test]
 fn live_generated_tables_hold_every_row_once() {
     let name = "live_generated_tables_hold_every_row_once";
-    let Some(catalog) = live::iceberg(name) else {
-        return;
-    };
-    let Some(s3) = live::seaweedfs(name) else {
+    let Some(polaris) = live::polaris(name) else {
         return;
     };
     let Some(trino) = live::trino(name) else {
         return;
     };
-    // The fixture does not make its warehouse bucket.
-    live::bucket(&s3, BUCKET);
+    // Every seed's tables are written as one principal, which may do no more than a writer needs to.
+    let principal = polaris.principal(&harness::unique("fuzz"), &live::POLARIS_WRITER);
     let mut expected: Vec<String> = COLUMNS.iter().map(|(n, _)| format!("column {n}")).collect();
     expected.extend(NAMES.iter().map(|n| format!("table {n}")));
     expected.extend(COMPRESSIONS.iter().map(|(_, c)| format!("compression {c}")));
@@ -470,6 +477,8 @@ fn live_generated_tables_hold_every_row_once() {
             "evolve schema off",
             "table maintenance off",
             "namespace nested",
+            "storage keys named",
+            "storage keys vended",
             "inFlight 1",
             "inFlight several",
             "rows wide",
@@ -488,8 +497,10 @@ fn live_generated_tables_hold_every_row_once() {
     fuzz::run(SEEDS, |seed| {
         let mut rng = Rng::seeded(seed);
         let case = case(&mut rng, &mut coverage);
-        let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&catalog, &s3, &trino, seed, &case)))
-            .map_err(|panic| {
+        let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(&polaris, &principal, &trino, seed, &case)
+        }))
+        .map_err(|panic| {
             let why = (panic.downcast_ref::<String>().cloned())
                 .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
                 .unwrap_or_default();
@@ -525,38 +536,30 @@ fn stored(name: &str) -> SecretRef {
     }
 }
 
-/// `levels` as the REST protocol puts a namespace in a path: joined by the unit separator, and escaped.
-fn namespace_path(levels: &[String]) -> String {
-    escaped(&levels.join("\u{1f}"), b"")
-}
-
 /// Writes `case` to a new table and checks what the catalog and the bucket then hold.
-fn run(catalog: &str, s3: &str, trino: &str, seed: u64, case: &Case) -> Seen {
+fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, case: &Case) -> Seen {
+    let s3 = polaris.s3.as_str();
     // A namespace no earlier run used, its levels made one by one.
-    let mut namespace = vec![format!(
-        "fuzz{seed}_{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    )];
+    let mut namespace = vec![harness::unique(&format!("fuzz{seed}"))];
     namespace.extend(case.namespace.iter().cloned());
     for depth in 1..=namespace.len() {
-        ureq::post(format!("{catalog}/v1/namespaces"))
-            .send_json(json!({ "namespace": namespace[..depth] }))
-            .expect("namespace made");
+        polaris.make_namespace(&namespace[..depth]);
     }
 
     let config = IcebergDestinationConfig {
         other_keys: Default::default(),
-        catalog: catalog.to_string(),
-        warehouse: None,
-        sign_in: CatalogSignIn::None,
+        catalog: polaris.catalog(),
+        warehouse: Some(live::POLARIS_CATALOG.to_string()),
+        sign_in: CatalogSignIn::ClientCredentials {
+            token_url: None,
+            client_id: principal.0.clone(),
+            client_secret: stored("client-secret"),
+            scope: Some(live::POLARIS_SCOPE.to_string()),
+        },
         namespace: namespace.clone(),
         table: case.table.clone(),
         partition_by: case.partition_by.clone(),
-        // The fixture gives clients SeaweedFS's address as seen from the fixture's own network.
-        storage: Some(S3Access {
+        storage: case.names_keys.then(|| S3Access {
             region: Some("us-east-1".to_string()),
             endpoint: Some(s3.to_string()),
             auth_endpoint: None,
@@ -575,6 +578,7 @@ fn run(catalog: &str, s3: &str, trino: &str, seed: u64, case: &Case) -> Seen {
     secrets.set_stored([
         ("key-id".to_string(), 1, "test".to_string()),
         ("key".to_string(), 1, "test".to_string()),
+        ("client-secret".to_string(), 1, principal.1.clone()),
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let build = |config: &IcebergDestinationConfig, columns: &[(&str, &str)]| {
@@ -632,7 +636,7 @@ fn run(catalog: &str, s3: &str, trino: &str, seed: u64, case: &Case) -> Seen {
                 if written.load(std::sync::atomic::Ordering::Acquire) {
                     break;
                 }
-                retention_set = retention_set || keep_two_snapshots(catalog, &namespace, &case.table);
+                retention_set = retention_set || keep_two_snapshots(polaris, &namespace, &case.table);
                 live::maintain(if run % 2 == 0 {
                     Maintenance::Hourly
                 } else {
@@ -640,12 +644,14 @@ fn run(catalog: &str, s3: &str, trino: &str, seed: u64, case: &Case) -> Seen {
                 });
                 std::thread::sleep(live::MAINTAIN_EVERY);
             }
-            retention_set || keep_two_snapshots(catalog, &namespace, &case.table)
+            retention_set || keep_two_snapshots(polaris, &namespace, &case.table)
         });
-        for d in driving {
-            d.join().expect("the writer delivered");
-        }
+        let drove: Vec<_> = driving.into_iter().map(|d| d.join()).collect();
+        // Set before a writer's failure is raised, since the scope waits for maintenance to end.
         written.store(true, std::sync::atomic::Ordering::Release);
+        for result in drove {
+            result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        }
         assert!(maintaining.join().expect("maintained"), "the table's retention was set");
     });
     for batch in case.writers.iter().flatten() {
@@ -653,7 +659,7 @@ fn run(catalog: &str, s3: &str, trino: &str, seed: u64, case: &Case) -> Seen {
     }
     // With the writers still open, so the table is listed: every file is days younger than orphan removal's margin, so
     // nothing in the bucket may go, the table's or not.
-    let root = table_root(catalog, &namespace, &case.table);
+    let root = table_root(polaris, &namespace, &case.table);
     let planted = [
         format!("{root}2/data/x.parquet"),
         format!("{root}/data2/x.parquet"),
@@ -677,7 +683,7 @@ fn run(catalog: &str, s3: &str, trino: &str, seed: u64, case: &Case) -> Seen {
     for key in &planted {
         delete(s3, key);
     }
-    let seen = verify(catalog, s3, &namespace, case, &sent);
+    let seen = verify(polaris, &namespace, case, &sent);
     // Trino 484 refuses LZ4_RAW pages: "Codec not supported in Parquet: LZ4_RAW".
     if !matches!(case.compression, Compression::Lz4(_)) {
         read_by_trino(trino, &namespace, &case.table, &sent);
@@ -687,31 +693,17 @@ fn run(catalog: &str, s3: &str, trino: &str, seed: u64, case: &Case) -> Seen {
 
 /// Sets the table to keep 2 snapshots and let any older one go, as another engine would. False while the table is not
 /// made yet, or when another commit took the catalog's version first.
-fn keep_two_snapshots(catalog: &str, namespace: &[String], table: &str) -> bool {
+fn keep_two_snapshots(polaris: &Polaris, namespace: &[String], table: &str) -> bool {
     let updates = json!({"requirements": [], "updates": [{"action": "set-properties", "updates": {
         "history.expire.max-snapshot-age-ms": "1",
         "history.expire.min-snapshots-to-keep": "2",
     }}]});
-    ureq::post(table_url(catalog, namespace, table))
-        .send_json(updates)
-        .is_ok()
-}
-
-fn table_url(catalog: &str, namespace: &[String], table: &str) -> String {
-    format!(
-        "{catalog}/v1/namespaces/{}/tables/{}",
-        namespace_path(namespace),
-        escaped(table, b"")
-    )
+    polaris.call("POST", &live::table_path(namespace, table), updates).0 == 200
 }
 
 /// The key of the table's location in the bucket.
-fn table_root(catalog: &str, namespace: &[String], table: &str) -> String {
-    let answer: Value = (ureq::get(table_url(catalog, namespace, table)).call())
-        .expect("table loaded")
-        .body_mut()
-        .read_json()
-        .unwrap();
+fn table_root(polaris: &Polaris, namespace: &[String], table: &str) -> String {
+    let answer = polaris.table(namespace, table);
     let location = answer["metadata"]["location"].as_str().expect("the table's location");
     (location.trim_end_matches('/').strip_prefix(&format!("s3://{BUCKET}/")))
         .unwrap_or_else(|| panic!("{location} is outside the bucket"))
@@ -851,24 +843,10 @@ fn read_cell(columns: &StructArray, path: &str, kind: &str, row: usize) -> Val {
 }
 
 /// The table read back from the catalog and the bucket, against the rows sent.
-fn verify(
-    catalog: &str,
-    s3: &str,
-    namespace: &[String],
-    case: &Case,
-    sent: &BTreeMap<i64, BTreeMap<String, Val>>,
-) -> Seen {
+fn verify(polaris: &Polaris, namespace: &[String], case: &Case, sent: &BTreeMap<i64, BTreeMap<String, Val>>) -> Seen {
     let mut seen = Seen::default();
-    let answer: Value = ureq::get(format!(
-        "{catalog}/v1/namespaces/{}/tables/{}",
-        namespace_path(namespace),
-        escaped(&case.table, b"")
-    ))
-    .call()
-    .expect("table loaded")
-    .body_mut()
-    .read_json()
-    .unwrap();
+    let s3 = polaris.s3.as_str();
+    let answer = polaris.table(namespace, &case.table);
     let location = answer["metadata"]["location"].as_str().expect("the table's location");
     let location = location.trim_end_matches('/').to_string();
     let prefix = format!("s3://{BUCKET}/");

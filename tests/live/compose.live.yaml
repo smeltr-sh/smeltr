@@ -187,15 +187,18 @@ services:
       retries: 30
 
   # A second S3, for `just connector-speed` and the Iceberg live tests: SeaweedFS's master, volume, filer and S3 in one
-  # process on every core, where LocalStack serves S3 from about one. With no identities configured it takes any
-  # request, signed or not.
+  # process on every core, where LocalStack serves S3 from about one. Its identities, in
+  # tests/live/seaweedfs/iam.json, take any request that is unsigned or signed with the key `test`. One signed with
+  # credentials Polaris vended is held to what they allow.
   # Each bucket starts with 7 volumes, which the bucket's writers share. A volume is at most 256 MB and takes disk only
   # as it is written. `-volume.max=0` lets SeaweedFS make as many volumes as the free disk holds, so buckets that
   # earlier runs left do not use them up.
   seaweedfs:
     image: chrislusf/seaweedfs:4.52
     command: server -s3 -dir=/data -ip.bind=0.0.0.0 -master.volumeSizeLimitMB=256 -volume.max=0
-      -s3.allowDeleteBucketNotEmpty
+      -s3.allowDeleteBucketNotEmpty -s3.config=/etc/seaweedfs/iam.json -s3.iam.config=/etc/seaweedfs/iam.json
+    volumes:
+      - ./seaweedfs/iam.json:/etc/seaweedfs/iam.json:ro
     ports:
       - "8333:8333"
     healthcheck:
@@ -239,31 +242,27 @@ services:
     ports:
       - "9090:9090"
 
-  # An Iceberg REST catalog: Apache Iceberg's own test fixture, keeping its tables in SeaweedFS's S3 under the bucket
-  # iceberg-live, which the test makes. Its catalog is a SQLite file in the container, so a new container starts
-  # empty. In memory, each connection the catalog reopens after a failed commit would see an empty database. Its
-  # journal is WAL, so writers committing at once are not refused as busy.
-  iceberg-rest:
-    image: apache/iceberg-rest-fixture:1.9.2
+  # Apache Polaris, the Iceberg catalog, keeping its tables in SeaweedFS's S3. It holds the catalog in memory, so a new
+  # container starts empty, and the tests make their catalog, roles and principals in it. It vends each table's
+  # credentials by assuming the role in tests/live/seaweedfs/iam.json.
+  polaris:
+    image: apache/polaris:1.9.1
     ports:
       - "8181:8181"
     environment:
-      CATALOG_URI: jdbc:sqlite:file:/tmp/iceberg-catalog.db?journal_mode=WAL
-      CATALOG_WAREHOUSE: s3://iceberg-live/
-      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
-      CATALOG_S3_ENDPOINT: http://seaweedfs:8333
-      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+      POLARIS_BOOTSTRAP_CREDENTIALS: POLARIS,root,smeltr-live-1
+      POLARIS_REALM_CONTEXT_REALMS: POLARIS
       AWS_ACCESS_KEY_ID: test
       AWS_SECRET_ACCESS_KEY: test
       AWS_REGION: us-east-1
     depends_on: [seaweedfs]
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:8181/v1/config || exit 1"]
+      test: ["CMD-SHELL", "curl -sf http://localhost:8182/q/health || exit 1"]
       interval: 2s
       timeout: 5s
       retries: 60
 
-  # Trino, reading back the Iceberg tables in the REST fixture and the Delta tables in SeaweedFS that the live tests
+  # Trino, reading back the Iceberg tables in Polaris and the Delta tables in SeaweedFS that the live tests
   # write, as a query engine reads them after the destination maintains them. Its catalogs are in tests/live/trino.
   trino:
     image: trinodb/trino:484
@@ -272,7 +271,7 @@ services:
     volumes:
       - ./trino/iceberg.properties:/etc/trino/catalog/iceberg.properties:ro
       - ./trino/delta.properties:/etc/trino/catalog/delta.properties:ro
-    depends_on: [iceberg-rest, seaweedfs]
+    depends_on: [polaris, seaweedfs]
     healthcheck:
       test: ["CMD", "/usr/lib/trino/bin/health-check"]
       interval: 2s
