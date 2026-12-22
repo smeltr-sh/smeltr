@@ -1694,6 +1694,54 @@ test('A2: a CEF parser proposes its header fields and extension keys, and saves 
   await admin.screenshot({ path: 'results/cef-parser.png', fullPage: true });
 });
 
+// A2, an XML sample: chosen as the Parser's format, its elements are suggested by their paths, an element that has
+// attributes in one record as an object.
+test('A2: an XML parser proposes its elements, and saves as XML', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await jsonPipeline(api, 'winlog', [], {
+    id: 'winlog-sample',
+    name: 'winlog',
+    records: [
+      '<Event><System><EventID>4624</EventID><Computer>dc1</Computer></System></Event>',
+      '<Event><System><EventID Qualifiers="0">4625</EventID><Computer>dc2</Computer></System></Event>',
+    ],
+  });
+
+  await goto(admin, leader, '#/build/pipelines/winlog/for/winlog-sample');
+  await expect(admin.getByRole('table').getByRole('row', { name: /^row 0 / })).toBeVisible();
+  await admin.getByRole('button', { name: /^Parser _raw as JSON/ }).click();
+  await admin.getByRole('combobox', { name: 'format' }).selectOption('XML');
+  await admin.getByRole('button', { name: 'Suggest fields' }).click();
+  const suggested = admin.getByRole('group', { name: 'Suggested fields' });
+  await expect(suggested).toContainText('Suggested from winlog, 2 rows');
+  await expect(
+    suggested.getByRole('group', { name: 'Event.System.EventID.#text' }).getByRole('combobox'),
+  ).toHaveValue('i64');
+  await expect(
+    suggested.getByRole('group', { name: 'Event.System.EventID.@Qualifiers' }),
+  ).toBeVisible();
+  await expect(
+    suggested.getByRole('group', { name: 'Event.System.Computer' }).getByRole('combobox'),
+  ).toHaveValue('str');
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await admin.screenshot({ path: 'results/xml-suggest-fields.png' });
+  await suggested.getByRole('button', { name: 'Add all' }).click();
+  await suggested.getByRole('button', { name: 'Done' }).click();
+
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Saved.')).toBeVisible();
+  const step = (await api.get(`/api/areas/shared/pipelines/winlog${ON}`)).pipeline.steps[0];
+  expect(step.kind).toEqual({ type: 'xml' });
+  expect(step.declared.map((f: { name: string }) => f.name).sort()).toEqual([
+    'Event.System.Computer',
+    'Event.System.EventID.#text',
+    'Event.System.EventID.@Qualifiers',
+  ]);
+});
+
 // A2, where the parsed fields go: under one object the analyst names, declared and suggested by their own names.
 test('A2: a parser writes into the object it names, and its fields are suggested and declared under it', async ({
   admin,

@@ -101,8 +101,8 @@
   {@render example('parseGrok')}
   <p>
     The <a href="/docs/code-reference#parse">parse functions</a> are <code>json</code>,
-    <code>kv</code>, <code>cef</code>, <code>csv</code> and <code>grok</code>, each with its
-    options.
+    <code>kv</code>, <code>cef</code>, <code>xml</code>, <code>csv</code> and <code>grok</code>,
+    each with its options.
   </p>
 
   <h3 id="lookup">Look up a table</h3>

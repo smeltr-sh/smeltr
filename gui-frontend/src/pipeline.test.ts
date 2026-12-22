@@ -771,6 +771,7 @@ describe('a parser’s splitDots', () => {
   it('is absent from the wire at the format’s default', () => {
     for (const kind of [
       { type: 'json' as const, splitDots: false },
+      { type: 'xml' as const, splitDots: false },
       { type: 'cef' as const, splitDots: false },
       { type: 'keyValue' as const, pairSep: '&', kvSep: '=', quote: '', splitDots: true },
       { type: 'csv' as const, delimiter: ',', splitDots: true },
@@ -785,6 +786,9 @@ describe('a parser’s splitDots', () => {
     expect((stepToDto(step) as { kind: unknown }).kind).toEqual({ type: 'json', splitDots: true });
     const back = roundTrip(step);
     expect(back.type === 'parser' && back.kind).toEqual({ type: 'json', splitDots: true });
+
+    const xml = roundTrip(parser({ kind: { type: 'xml', splitDots: true } }));
+    expect(xml.type === 'parser' && xml.kind).toEqual({ type: 'xml', splitDots: true });
 
     const cef = parser({ kind: { type: 'cef', splitDots: true } });
     expect((stepToDto(cef) as { kind: unknown }).kind).toEqual({ type: 'cef', splitDots: true });

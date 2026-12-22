@@ -16,3 +16,4 @@ pub(crate) mod row_value;
 pub mod spread;
 pub mod tag;
 pub(crate) mod typed;
+pub mod xml_scan;

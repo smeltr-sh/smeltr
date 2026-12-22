@@ -20,6 +20,7 @@ use super::object_source::{Message, ObjectRef, Queue, Unread, queue_lag, receive
 use super::objects::{Azure, Signed, Until};
 use super::{IoError, PartitionLag};
 use crate::format::bytes_text::BytesForm;
+use crate::format::xml_scan::Document;
 use crate::io::settings::AzureAccess;
 use crate::ops::webops::percent_decode;
 
@@ -95,7 +96,7 @@ impl StorageQueue {
             .map_err(|why| Failed { status: None, why })?;
         let body = String::from_utf8_lossy(&answered.body).into_owned();
         if !answered.status.is_success() {
-            let code = tag(&body, "Code").unwrap_or_default();
+            let code = Document::of(&body).text(None, "Code").unwrap_or_default().to_string();
             return Err(Failed {
                 status: Some(answered.status),
                 why: format!("the queue answered {} to {method}: {code}", answered.status),
@@ -150,12 +151,14 @@ impl StorageQueue {
             .call(Method::GET, &url, String::new())
             .map_err(|f| IoError::transient(f.why))?;
         let mut messages = Vec::new();
-        for m in elements(&body, "QueueMessage") {
-            let (Some(id), Some(receipt)) = (tag(m, "MessageId"), tag(m, "PopReceipt")) else {
+        let answer = Document::of(&body);
+        for m in answer.all("QueueMessage") {
+            let tag = |name| answer.text(Some(m), name).map(str::to_string);
+            let (Some(id), Some(receipt)) = (tag("MessageId"), tag("PopReceipt")) else {
                 continue;
             };
-            let text = tag(m, "MessageText").unwrap_or_default();
-            let deliveries: u32 = tag(m, "DequeueCount").and_then(|c| c.parse().ok()).unwrap_or(1);
+            let text = tag("MessageText").unwrap_or_default();
+            let deliveries: u32 = tag("DequeueCount").and_then(|c| c.parse().ok()).unwrap_or(1);
             if deliveries > self.max_deliveries {
                 self.move_to_poison(&id, &receipt, &text, deliveries);
                 continue;
@@ -366,60 +369,6 @@ fn blob_of(url: &str, blobs: &[String]) -> Result<ObjectRef, String> {
     }
 }
 
-/// Each `<name>…</name>` element's content in `xml`, in order.
-fn elements<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
-    let (open, close) = (format!("<{name}>"), format!("</{name}>"));
-    let mut found = Vec::new();
-    let mut rest = xml;
-    while let Some(at) = rest.find(&open) {
-        let inner = &rest[at + open.len()..];
-        let Some(end) = inner.find(&close) else { break };
-        found.push(&inner[..end]);
-        rest = &inner[end + close.len()..];
-    }
-    found
-}
-
-/// The text of the first `<name>` element in `xml`, unescaped.
-fn tag(xml: &str, name: &str) -> Option<String> {
-    elements(xml, name).first().map(|t| unescape(t))
-}
-
-/// XML's five entities and its character references, as the Queue service escapes a message's text.
-fn unescape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        let entity = &rest[at..];
-        let Some(end) = entity.find(';') else {
-            out.push_str(entity);
-            return out;
-        };
-        let name = &entity[1..end];
-        let ch = match name {
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "amp" => Some('&'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            _ => name
-                .strip_prefix("#x")
-                .map(|h| u32::from_str_radix(h, 16))
-                .or_else(|| name.strip_prefix('#').map(str::parse))
-                .and_then(Result::ok)
-                .and_then(char::from_u32),
-        };
-        match ch {
-            Some(c) => out.push(c),
-            None => out.push_str(&entity[..=end]),
-        }
-        rest = &entity[end + 1..];
-    }
-    out.push_str(rest);
-    out
-}
-
 /// `text` as XML element content.
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
@@ -527,13 +476,17 @@ mod tests {
             <MessageText>{&quot;a&quot;:&quot;&lt;b&gt; &amp; &#233;&#x4e2d;&quot;}</MessageText></QueueMessage>\
             <QueueMessage><MessageId>m2</MessageId><PopReceipt>r2</PopReceipt><MessageText></MessageText>\
             </QueueMessage></QueueMessagesList>";
-        let messages = elements(answer, "QueueMessage");
+        let answer = Document::of(answer);
+        let messages = answer.all("QueueMessage");
         assert_eq!(messages.len(), 2);
-        assert_eq!(tag(messages[0], "PopReceipt").as_deref(), Some("AgAA+/=="));
-        assert_eq!(tag(messages[0], "DequeueCount").as_deref(), Some("2"));
-        assert_eq!(tag(messages[0], "MessageText").as_deref(), Some(r#"{"a":"<b> & é中"}"#));
-        assert_eq!(tag(messages[1], "MessageText").as_deref(), Some(""));
-        assert_eq!(unescape("a &bogus; &amp"), "a &bogus; &amp");
+        assert_eq!(answer.text(Some(messages[0]), "PopReceipt"), Some("AgAA+/=="));
+        assert_eq!(answer.text(Some(messages[0]), "DequeueCount"), Some("2"));
+        assert_eq!(
+            answer.text(Some(messages[0]), "MessageText"),
+            Some(r#"{"a":"<b> & é中"}"#)
+        );
+        assert_eq!(answer.text(Some(messages[1]), "MessageText"), Some(""));
+        assert_eq!(answer.text(Some(messages[1]), "DequeueCount"), None);
         assert_eq!(escape("<a & b>"), "&lt;a &amp; b&gt;");
     }
 
