@@ -147,9 +147,9 @@
 
   <h2 id="how-it-works">Polling, pagination and retries</h2>
   <p>
-    One worker of the group holds the source, and the leader keeps how far it got. Each poll sends a
-    GET, or a POST of <code>body</code>, to <code>url</code> with the committed headers and the
-    credential headers. With
+    One worker of the group is assigned the source, and the leader keeps how far it got. Each poll
+    sends a GET, or a POST of <code>body</code>, to <code>url</code> with the committed headers and
+    the credential headers. With
     <code>followLinks</code>, the source follows each answer's next link within the same poll, but
     only to the same scheme, host and port, because the credentials go with every request. A page
     that holds no records, or a link back to a page the poll already asked, ends the poll.

@@ -3,12 +3,14 @@
 //! `SMELTR_LIVE_TESTS=required` (set by `just check-live`) turns a missing
 //! service into a failure.
 
+use smeltr::io::http::percent_encode;
+
 /// How long maintenance waits between runs while a fuzzer's writers commit.
 pub const MAINTAIN_EVERY: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Runs `maintenance` on every table a writer here has open, as the worker the leader gives them to does.
 pub fn maintain(maintenance: smeltr::io::table::Maintenance) {
-    smeltr::io::table::hold(smeltr::io::table::listed());
+    smeltr::io::table::assign(smeltr::io::table::listed());
     smeltr::io::table::maintain_now(maintenance);
 }
 
@@ -62,16 +64,176 @@ pub fn bucket(s3: &str, bucket: &str) {
     }
 }
 
-/// The base URL of a live Iceberg REST catalog keeping its tables in SeaweedFS, or `None` to skip this test.
-pub fn iceberg(test_name: &str) -> Option<String> {
-    service(
-        test_name,
-        "ICEBERG_TEST_CATALOG",
-        "an Iceberg REST catalog (`just live-up`)",
+/// The catalog in Polaris that the tests write to, which a destination names as its `warehouse`, and Trino as its own
+/// (`tests/live/trino/iceberg.properties`).
+pub const POLARIS_CATALOG: &str = "smeltr";
+
+/// The bucket in SeaweedFS that holds [`POLARIS_CATALOG`]'s tables.
+pub const POLARIS_BUCKET: &str = "iceberg-live";
+
+/// The client id and secret of Polaris's root principal, which may do anything to [`POLARIS_CATALOG`].
+pub const POLARIS_ROOT: (&str, &str) = ("root", "smeltr-live-1");
+
+/// The scope that signs a principal in with every role it has.
+pub const POLARIS_SCOPE: &str = "PRINCIPAL_ROLE:ALL";
+
+/// What a principal needs to create tables and write to them.
+pub const POLARIS_WRITER: [&str; 3] = ["TABLE_CREATE", "TABLE_READ_DATA", "TABLE_WRITE_DATA"];
+
+/// A live Polaris, signed in to as its root principal.
+pub struct Polaris {
+    address: String,
+    token: String,
+    /// SeaweedFS's S3 endpoint, where the tables are.
+    pub s3: String,
+}
+
+/// A live Polaris holding [`POLARIS_CATALOG`], or `None` to skip this test.
+pub fn polaris(test_name: &str) -> Option<Polaris> {
+    let address = service(test_name, "POLARIS_TEST_URL", "Apache Polaris (`just live-up`)")?;
+    let s3 = seaweedfs(test_name)?;
+    let (id, secret) = POLARIS_ROOT;
+    let answer: serde_json::Value = ureq::post(format!("{address}/api/catalog/v1/oauth/tokens"))
+        .send_form([
+            ("grant_type", "client_credentials"),
+            ("client_id", id),
+            ("client_secret", secret),
+            ("scope", POLARIS_SCOPE),
+        ])
+        .expect("signed in to Polaris")
+        .body_mut()
+        .read_json()
+        .unwrap();
+    let token = answer["access_token"].as_str().expect("a token").to_string();
+    let polaris = Polaris { address, token, s3 };
+    bucket(&polaris.s3, POLARIS_BUCKET);
+    let location = format!("s3://{POLARIS_BUCKET}/");
+    polaris.manage(
+        "POST",
+        "catalogs",
+        serde_json::json!({"catalog": {
+            "name": POLARIS_CATALOG,
+            "type": "INTERNAL",
+            "properties": {"default-base-location": location, "polaris.config.drop-with-purge.enabled": "true"},
+            "storageConfigInfo": {
+                "storageType": "S3",
+                "allowedLocations": [location],
+                "roleArn": "arn:aws:iam::000000000000:role/polaris",
+                "region": "us-east-1",
+                "endpoint": polaris.s3,
+                "endpointInternal": "http://seaweedfs:8333",
+                "pathStyleAccess": true,
+            },
+        }}),
+    );
+    // Root may manage the catalog, but not read or write its tables until it is granted that.
+    polaris.grant("catalog_admin", "CATALOG_MANAGE_CONTENT");
+    Some(polaris)
+}
+
+impl Polaris {
+    /// The catalog's address, as a destination names it.
+    pub fn catalog(&self) -> String {
+        format!("{}/api/catalog", self.address)
+    }
+
+    /// Polaris's status and JSON answer to `body` sent to `path`.
+    pub fn call(&self, method: &str, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+        let request = ureq::http::Request::builder()
+            .method(method)
+            .uri(format!("{}/{path}", self.address))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .header("Content-Type", "application/json")
+            .body(if body.is_null() {
+                String::new()
+            } else {
+                body.to_string()
+            })
+            .unwrap();
+        let agent = ureq::Agent::from(ureq::Agent::config_builder().http_status_as_error(false).build());
+        let mut answer = agent
+            .run(request)
+            .unwrap_or_else(|e| panic!("{method} {path} at Polaris: {e}"));
+        let text = answer.body_mut().read_to_string().unwrap();
+        // Some answers have no body.
+        (
+            answer.status().as_u16(),
+            serde_json::from_str(&text).unwrap_or_default(),
+        )
+    }
+
+    /// Calls the management API. What `body` makes may exist already, since the tests share the catalog.
+    fn manage(&self, method: &str, path: &str, body: serde_json::Value) -> serde_json::Value {
+        let (status, answer) = self.call(method, &format!("api/management/v1/{path}"), body);
+        assert!(
+            status < 300 || status == 409,
+            "{method} {path} at Polaris: {status} {answer}"
+        );
+        answer
+    }
+
+    /// Lets the catalog role `role` do what `privilege` names to every table.
+    pub fn grant(&self, role: &str, privilege: &str) {
+        self.manage(
+            "PUT",
+            &format!("catalogs/{POLARIS_CATALOG}/catalog-roles/{role}/grants"),
+            serde_json::json!({"grant": {"type": "catalog", "privilege": privilege}}),
+        );
+    }
+
+    /// Makes a principal `name`, which no earlier run made, with a catalog role of the same name that holds
+    /// `privileges`. Returns its client id and secret.
+    pub fn principal(&self, name: &str, privileges: &[&str]) -> (String, String) {
+        let made = self.manage("POST", "principals", serde_json::json!({"principal": {"name": name}}));
+        let principal_role = serde_json::json!({"principalRole": {"name": name}});
+        let catalog_role = serde_json::json!({"catalogRole": {"name": name}});
+        self.manage("POST", "principal-roles", principal_role.clone());
+        self.manage("PUT", &format!("principals/{name}/principal-roles"), principal_role);
+        self.manage(
+            "POST",
+            &format!("catalogs/{POLARIS_CATALOG}/catalog-roles"),
+            catalog_role.clone(),
+        );
+        self.manage(
+            "PUT",
+            &format!("principal-roles/{name}/catalog-roles/{POLARIS_CATALOG}"),
+            catalog_role,
+        );
+        for privilege in privileges {
+            self.grant(name, privilege);
+        }
+        let credential = |key: &str| made["credentials"][key].as_str().expect("a credential").to_string();
+        (credential("clientId"), credential("clientSecret"))
+    }
+
+    /// Makes the namespace `levels`, whose parents exist. One that exists already is left as it is.
+    pub fn make_namespace(&self, levels: &[String]) {
+        let path = format!("api/catalog/v1/{POLARIS_CATALOG}/namespaces");
+        let (status, answer) = self.call("POST", &path, serde_json::json!({ "namespace": levels }));
+        assert!(
+            status == 200 || status == 409,
+            "making the namespace {levels:?}: {status} {answer}"
+        );
+    }
+
+    /// The table as the catalog answers it.
+    pub fn table(&self, namespace: &[String], table: &str) -> serde_json::Value {
+        let (status, answer) = self.call("GET", &table_path(namespace, table), serde_json::Value::Null);
+        assert_eq!(status, 200, "loading the table {table}: {answer}");
+        answer
+    }
+}
+
+/// The path at Polaris of `table` in [`POLARIS_CATALOG`], for [`Polaris::call`].
+pub fn table_path(namespace: &[String], table: &str) -> String {
+    format!(
+        "api/catalog/v1/{POLARIS_CATALOG}/namespaces/{}/tables/{}",
+        percent_encode(&namespace.join("\u{1f}")),
+        percent_encode(table)
     )
 }
 
-/// The base URL of a live Trino, which reads the Iceberg fixture's tables and Delta tables in SeaweedFS, or `None` to
+/// The base URL of a live Trino, which reads Polaris's Iceberg tables and Delta tables in SeaweedFS, or `None` to
 /// skip this test.
 pub fn trino(test_name: &str) -> Option<String> {
     service(test_name, "TRINO_TEST_URL", "Trino (`just live-up`)")

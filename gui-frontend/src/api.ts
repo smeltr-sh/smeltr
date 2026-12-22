@@ -4767,12 +4767,12 @@ export type NodeReadingDto = {
   queue?: QueueSummaryDto;
   /** A source's Kafka lag in records, over its partitions reporting now. */
   lag?: number;
-  /** The worker holding a listing source, which alone reads it. Absent when no worker holds it. */
-  holder?: string;
-  /** When the leader last heard from `holder`. Absent with `holder` present: not heard since the leader
-   * started. */
-  holderHeardMillis?: number;
-  /** How many entries the held listing source's ledger has. Absent when no worker holds it. */
+  /** The worker a single-worker source is assigned to, which alone reads it. Absent when it is assigned to none. */
+  assignedWorker?: string;
+  /** When the leader last heard from `assignedWorker`. Absent with `assignedWorker` present: not heard since the
+   * leader started. */
+  assignedWorkerHeardMillis?: number;
+  /** How many entries the assigned source's ledger has. Absent when it is assigned to no worker. */
   ledgerEntries?: number;
   /** A source's rows per second that no route claimed, over the same bucket as `rate`. Absent when
    * that bucket is not current. */

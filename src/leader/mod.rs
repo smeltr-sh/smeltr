@@ -24,6 +24,7 @@ pub mod acme_dns;
 pub mod agent;
 pub mod alerts;
 pub mod api;
+pub mod assignments;
 pub mod auth;
 pub mod capture;
 pub mod certificates;
@@ -35,7 +36,6 @@ pub mod enrollment_codes;
 pub mod envelope;
 mod forget;
 pub mod git;
-pub mod holds;
 pub mod housekeeping;
 pub(crate) mod ledgers;
 pub mod listen;
@@ -368,17 +368,17 @@ async fn record(
     Ok(())
 }
 
-/// Settles which single-worker sources and tables this worker holds, and saves its progress for the sources. Refused
-/// when the progress may not have been saved, so the worker sends it again rather than count it as recorded.
-async fn settle_holds(state: &AppState, req: &mut HeartbeatRequest) -> Result<holds::Answered, Refused> {
+/// Settles which single-worker sources and tables are assigned to this worker, and saves its progress for the sources.
+/// Refused when the progress may not have been saved, so the worker sends it again rather than count it as recorded.
+async fn settle_assignments(state: &AppState, req: &mut HeartbeatRequest) -> Result<assignments::Answered, Refused> {
     let registry = state.registry.clone();
     let (worker, group, stopping) = (req.worker_id.clone(), req.group_id.clone(), req.stopping);
     let runs = std::mem::take(&mut req.single_worker);
     let tables = std::mem::take(&mut req.tables);
     let progress = std::mem::take(&mut req.progress);
-    let clock = holds::Clock::at(state.registry.up_for());
+    let clock = assignments::Clock::at(state.registry.up_for());
     let settled = run_store(state.store.clone(), move |store| {
-        let beat = holds::Beat {
+        let beat = assignments::Beat {
             worker: &worker,
             group: &group,
             runs,
@@ -386,13 +386,13 @@ async fn settle_holds(state: &AppState, req: &mut HeartbeatRequest) -> Result<ho
             progress,
             stopping,
         };
-        registry.holds.beat(store, beat, clock)
+        registry.assignments.beat(store, beat, clock)
     })
     .await;
     settled.map_err(|e| {
         (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            format!("could not record which single-worker sources and tables this worker holds: {e}"),
+            format!("could not record which single-worker sources and tables are assigned to this worker: {e}"),
         )
     })
 }
@@ -438,10 +438,10 @@ async fn to_run(
     let (captures, registry, store) = (state.captures.clone(), state.registry.clone(), state.store.clone());
     let worker_id = worker_id.to_string();
     let held = std::mem::take(&mut req.secret_versions);
-    // On the blocking pool, because `holder` waits on any beat in progress, which holds the holds lock across its
+    // On the blocking pool, because `worker` waits on any beat in progress, which holds the assignments lock across its
     // store writes; an async thread parked on that would stall every handler.
     tokio::task::spawn_blocking(move || {
-        let captures_for = captures.invitations_for(&worker_id, &group_id, |source| registry.holds.holder(&group_id, source));
+        let captures_for = captures.invitations_for(&worker_id, &group_id, |source| registry.assignments.worker(&group_id, source));
         let secrets = store.secrets_for_delivery(&entitled, &held).unwrap_or_else(|e| {
             if let Some(error) = relog(&SECRETS_NOT_DELIVERED, e.to_string()) {
                 tracing::warn!(name: "not_delivered", target: "secrets", subject = %worker_id, group = %group_id, error, "the secrets a worker is entitled to could not be read, so this heartbeat delivers none");
@@ -584,10 +584,10 @@ async fn pack_repo(state: &AppState) {
 /// How often the leader looks for the progress of sources no bundle reads, and packs its repository.
 const PRUNE_PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// Forgets the stream shapes of every source, and the hold and progress of every single-worker source, that no
+/// Forgets the stream shapes of every source, and the assignment and progress of every single-worker source, that no
 /// bundle the fleet runs, or may run next, reads at that place ([`read_sources`]) and no live worker lists
-/// ([`holds::Holds::forget_unread`]), so `leader.db` keeps what is deployed rather than all that ever was. A source
-/// that comes back afterwards starts afresh. Nothing is forgotten when a running bundle cannot be read.
+/// ([`assignments::Assignments::forget_unread`]), so `leader.db` keeps what is deployed rather than all that ever was.
+/// A source that comes back afterwards starts afresh. Nothing is forgotten when a running bundle cannot be read.
 async fn prune_source_progress(state: &AppState) {
     let running = running_deployments(state).await;
     let data_dir = state.data_dir.clone();
@@ -619,11 +619,12 @@ async fn prune_source_progress(state: &AppState) {
     }
     let read = read.single;
     let (registry, store) = (state.registry.clone(), state.store.clone());
-    let clock = holds::Clock::at(registry.up_for());
-    let forgotten = blocking(move || registry.holds.forget_unread(store.as_ref(), &read, clock))
+    let clock = assignments::Clock::at(registry.up_for());
+    let forgotten = blocking(move || registry.assignments.forget_unread(store.as_ref(), &read, clock))
         .await
-        .map(|held| {
-            held.into_iter()
+        .map(|assigned| {
+            assigned
+                .into_iter()
                 .map(|(group, key)| format!("{group} {} {} at {}", key.kind.as_str(), key.name, key.place))
                 .collect::<Vec<_>>()
         });
@@ -631,8 +632,8 @@ async fn prune_source_progress(state: &AppState) {
         Ok(forgotten) if forgotten.is_empty() => {}
         Ok(forgotten) => tracing::info!(
             name: "progress_forgotten", target: "heartbeats",
-            holds = %forgotten.join(", "),
-            "the holds of sources no deployed bundle reads, and of tables no worker writes, were forgotten"
+            assignments = %forgotten.join(", "),
+            "the assignments of sources no deployed bundle reads, and of tables no worker writes, were forgotten"
         ),
         Err(e) => tracing::warn!(
             name: "progress_not_pruned", target: "heartbeats",
@@ -1735,9 +1736,9 @@ mod single_worker_tests {
         (status, kind, String::from_utf8(body.to_vec()).unwrap())
     }
 
-    /// The holder alone can fetch its source's ledger.
+    /// The assigned worker alone can fetch its source's ledger.
     #[tokio::test]
-    async fn the_holder_fetches_its_ledger_and_nobody_else_does() {
+    async fn the_assigned_worker_fetches_its_ledger_and_nobody_else_does() {
         let state = state("ledger-route");
         let entries: Vec<LedgerEntry> = (0..LEDGER_PAGE + 2)
             .map(|i| LedgerEntry {
@@ -1754,8 +1755,8 @@ mod single_worker_tests {
             },
         )
         .await;
-        assert_eq!(first.holds.len(), 1);
-        assert_eq!(first.holds[0].cursor, None);
+        assert_eq!(first.assignments.len(), 1);
+        assert_eq!(first.assignments[0].cursor, None);
 
         answer_as(
             &state,
@@ -1790,7 +1791,10 @@ mod single_worker_tests {
             },
         )
         .await;
-        assert!(other.holds.is_empty(), "the source stays with its live holder");
+        assert!(
+            other.assignments.is_empty(),
+            "the source stays with its live assigned worker"
+        );
         assert_eq!(fetch(&state, "w2").await.0, StatusCode::NOT_FOUND);
     }
 
@@ -1798,7 +1802,7 @@ mod single_worker_tests {
     #[tokio::test]
     async fn a_beat_the_store_cannot_settle_is_refused() {
         let state = AppState {
-            store: Arc::new(holds::store_without_holds("refused")),
+            store: Arc::new(assignments::store_without_assignments("refused")),
             ..state("holds-refused")
         };
         let refused = heartbeat(
@@ -1817,23 +1821,23 @@ mod single_worker_tests {
         );
     }
 
-    /// A revoked holder frees its sources at once: it will never report their progress again.
+    /// A revoked assigned worker frees its sources at once: it will never report their progress again.
     #[tokio::test]
-    async fn revoking_the_holder_frees_its_sources() {
+    async fn revoking_the_assigned_worker_frees_its_sources() {
         let state = state("ledger-revoked");
         state.store.store_worker_credential("w1", "hash-w1").unwrap();
         let runs = || HeartbeatRequest {
             single_worker: vec![key()],
             ..beat("g", vec![])
         };
-        assert_eq!(answer_as(&state, "w1", runs()).await.holds.len(), 1);
-        assert!(answer_as(&state, "w2", runs()).await.holds.is_empty());
+        assert_eq!(answer_as(&state, "w1", runs()).await.assignments.len(), 1);
+        assert!(answer_as(&state, "w2", runs()).await.assignments.is_empty());
         assert!(
             revoke_worker(State(state.clone()), None, Path("w1".to_string()))
                 .await
                 .succeeded()
         );
-        assert_eq!(answer_as(&state, "w2", runs()).await.holds.len(), 1);
+        assert_eq!(answer_as(&state, "w2", runs()).await.assignments.len(), 1);
         assert_eq!(fetch(&state, "w1").await.0, StatusCode::NOT_FOUND);
     }
 }

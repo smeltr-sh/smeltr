@@ -1,7 +1,8 @@
 //! Durable leader state: accounts, worker credentials, enrollment codes, the secret catalog, every group's color, and
-//! who holds each single-worker source with what it has delivered. A worker group's identity and configuration are
-//! not here at all -- it exists exactly when `main` holds a file under `groups/<id>/`, and that repository is what
-//! holds its name and configuration. Its color is the one thing about it kept here instead. Live heartbeat state is `registry`'s, in memory.
+//! which worker each single-worker source is assigned to, with what it has delivered. A worker group's identity and
+//! configuration are not here at all -- it exists exactly when `main` holds a file under `groups/<id>/`, and that
+//! repository is what holds its name and configuration. Its color is the one thing about it kept here instead. Live
+//! heartbeat state is `registry`'s, in memory.
 //!
 //! Password verifiers live here too, so this file is the reason `leader.db` needs the filesystem protection the
 //! secrets encryption key already has: a copy of it can be attacked offline.
@@ -790,21 +791,21 @@ pub(crate) enum Spend {
     WrongAuthority,
 }
 
-/// Who holds a single-worker source in one group, and where it resumes. Its ledger is read on its own
+/// Which worker a single-worker source is assigned to in one group, and where it resumes. Its ledger is read on its own
 /// ([`Store::ledger_page`]), since it can be far larger.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SourceHold {
-    pub(crate) holder: String,
+pub(crate) struct SourceAssignment {
+    pub(crate) worker: String,
     pub(crate) cursor: Option<String>,
 }
 
-/// One hold as the map reports it: who holds a source at one place in one group, and how many items its ledger
-/// keeps there.
+/// One assignment as the map reports it: which worker a source is assigned to at one place in one group, and how many
+/// items its ledger keeps there.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HeldSource {
+pub struct AssignedSource {
     pub group: String,
     pub key: SourceKey,
-    pub holder: String,
+    pub worker: String,
     pub(crate) ledger_entries: u64,
 }
 

@@ -1,7 +1,7 @@
 //! The SQL source's offline fuzzer. A table that changes between polls is read in every mode, from every start, by
 //! every shape of position and batch, through a database that fails, answers late and answers wrong, by a source that
 //! hands out, commits, blocks and is restarted from the progress it kept, in any order. However it goes, every row the
-//! mode promises arrives, and one holder sends none twice.
+//! mode promises arrives, and one assigned worker sends none twice.
 //!
 //! Its second half declares PostgreSQL, MySQL and MariaDB sources from any options a file can hold, sound or not: each loads or is
 //! refused, and none panics.
@@ -504,7 +504,8 @@ impl Run<'_> {
         }
     }
 
-    /// A new holder of the source, from what the leader kept. What was handed out and not committed is read again.
+    /// The source moves to a new assigned worker, which resumes from what the leader kept. What was handed out and not
+    /// committed is read again.
     fn restart(&mut self) {
         self.coverage.reach("restart");
         if let Some(delta) = self.source.take_progress() {
@@ -693,7 +694,7 @@ fn check(mut run: Run<'_>) -> Result<(), String> {
         let mut seen = HashSet::new();
         if let Some(twice) = run.delivered.iter().find(|v| !seen.insert(**v)) {
             return Err(format!(
-                "row {} version {} was sent twice by one holder",
+                "row {} version {} was sent twice by one assigned worker",
                 twice.0, twice.1
             ));
         }

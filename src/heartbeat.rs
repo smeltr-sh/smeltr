@@ -543,16 +543,16 @@ pub struct HeartbeatRequest {
     /// The last directive this worker took, by id. The leader repeats a directive until a beat names it here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub took: Option<String>,
-    /// Every single-worker source this worker's deployment runs, whether or not it holds it: the workers that may
-    /// be given its hold. Empty from a worker running none, and from one older than this field.
+    /// Every single-worker source this worker's deployment runs, whether or not it is assigned it: the sources it may
+    /// be assigned. Empty from a worker running none, and from one older than this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub single_worker: Vec<SourceKey>,
-    /// Every table this worker's deployment writes and may maintain, whether or not it holds it. The leader may give
-    /// this worker the hold of any of them. Empty from a worker writing none, and from one older than this field.
+    /// Every table this worker's deployment writes and may maintain, whether or not it is assigned it. The leader may
+    /// assign this worker any of them. Empty from a worker writing none, and from one older than this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tables: Vec<TableKey>,
-    /// What each source this worker holds has delivered since the leader last acknowledged any, oldest first, up to
-    /// `worker::report::PROGRESS_BYTES_PER_HEARTBEAT` bytes of JSON; the rest ride the next beat.
+    /// What each source assigned to this worker has delivered since the leader last acknowledged any, oldest first, up
+    /// to `worker::report::PROGRESS_BYTES_PER_HEARTBEAT` bytes of JSON; the rest ride the next beat.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub progress: Vec<SourceProgress>,
     /// What this worker saw of its data since the leader last acknowledged any ([`StreamReport`]). Absent from a
@@ -587,8 +587,8 @@ pub struct SourceKey {
     pub(crate) place: String,
 }
 
-/// One table a destination writes, as its maintenance hold names it: the destination and the table's location, so a
-/// destination pointed at another table has another hold.
+/// One table a destination writes, as its maintenance assignment names it: the destination and the table's location,
+/// so a destination pointed at another table has another assignment.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TableKey {
@@ -596,47 +596,47 @@ pub struct TableKey {
     pub(crate) place: String,
 }
 
-/// What a hold is of: a single-worker source to read, or a table to maintain. Kept in a hold's key (`leader.db`,
-/// `holds`), since a source and a destination may share an id.
+/// What an assignment is for: a single-worker source to read, or a table to maintain. Kept in an assignment's key
+/// (`leader.db`, `assignments`), since a source and a destination may share an id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum HoldKind {
+pub(crate) enum AssignmentKind {
     Source,
     Table,
 }
 
-impl HoldKind {
+impl AssignmentKind {
     /// The kind as `leader.db` stores it.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            HoldKind::Source => "source",
-            HoldKind::Table => "table",
+            AssignmentKind::Source => "source",
+            AssignmentKind::Table => "table",
         }
     }
 }
 
-/// One hold of either kind: what the leader gives one worker of a group at a time.
+/// One assignment of either kind: what the leader gives one worker of a group at a time.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct HoldKey {
-    pub(crate) kind: HoldKind,
+pub(crate) struct AssignmentKey {
+    pub(crate) kind: AssignmentKind,
     /// The source's id, or the destination's.
     pub(crate) name: String,
     pub(crate) place: String,
 }
 
-impl From<&SourceKey> for HoldKey {
-    fn from(key: &SourceKey) -> HoldKey {
-        HoldKey {
-            kind: HoldKind::Source,
+impl From<&SourceKey> for AssignmentKey {
+    fn from(key: &SourceKey) -> AssignmentKey {
+        AssignmentKey {
+            kind: AssignmentKind::Source,
             name: key.source.clone(),
             place: key.place.clone(),
         }
     }
 }
 
-impl From<&TableKey> for HoldKey {
-    fn from(key: &TableKey) -> HoldKey {
-        HoldKey {
-            kind: HoldKind::Table,
+impl From<&TableKey> for AssignmentKey {
+    fn from(key: &TableKey) -> AssignmentKey {
+        AssignmentKey {
+            kind: AssignmentKind::Table,
             name: key.destination.clone(),
             place: key.place.clone(),
         }
@@ -651,7 +651,7 @@ pub struct LedgerEntry {
     pub(crate) entry: String,
 }
 
-/// What one held source has delivered: every destination has acknowledged it.
+/// What one assigned source has delivered and every destination has acknowledged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceProgress {
@@ -661,11 +661,11 @@ pub struct SourceProgress {
     pub(crate) progress: crate::io::Progress,
 }
 
-/// A single-worker source the leader holds for this worker, and where it resumes. The ledger is fetched on its
+/// A single-worker source the leader assigns to this worker, and where it resumes. The ledger is fetched on its
 /// own (`/api/worker/ledger`), since it can be far larger than a heartbeat.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Hold {
+pub(crate) struct Assignment {
     #[serde(flatten)]
     pub(crate) key: SourceKey,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -951,12 +951,12 @@ pub struct HeartbeatResponse {
     /// What an operator asked this worker to do, repeated on every answer until the worker's beat says it took it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) directive: Option<Directive>,
-    /// Every single-worker source this worker holds, whole on every answer. A source this leaves out is one this
+    /// Every single-worker source assigned to this worker, whole on every answer. A source this leaves out is one this
     /// worker stops reading. An absent key is the empty list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) holds: Vec<Hold>,
-    /// Every table this worker maintains, whole on every answer. A table this leaves out is one this worker stops
-    /// maintaining. An absent key is the empty list.
+    pub(crate) assignments: Vec<Assignment>,
+    /// Every table assigned to this worker to maintain, whole on every answer. A table this leaves out is one this
+    /// worker stops maintaining. An absent key is the empty list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) tables: Vec<TableKey>,
     /// The commit the deployed pointer names, so a worker that has already fetched it need not fetch again to learn
@@ -1744,8 +1744,8 @@ mod client {
         capture_agent: ureq::Agent,
         /// Where the leader's lookup store is served, by oid.
         lookup_url: String,
-        /// Where the ledger of a source this worker holds is served. Fetched on the lookup budget: a ledger, like a
-        /// lookup file, can be far larger than a beat.
+        /// Where the ledger of a source assigned to this worker is served. Fetched on the lookup budget: a ledger, like
+        /// a lookup file, can be far larger than a beat.
         ledger_url: String,
         /// The same configuration again, on a budget sized to a lookup file.
         lookup_agent: ureq::Agent,
@@ -1905,8 +1905,8 @@ mod client {
                 .map_err(|e| HeartbeatError::other(e.to_string()))
         }
 
-        /// The ledger the leader keeps for a source it holds for this worker, as it arrives: one
-        /// [`super::LedgerEntry`] per line. The leader refuses it for a source this worker does not hold now.
+        /// The ledger the leader keeps for a source it assigns to this worker, as it arrives: one
+        /// [`super::LedgerEntry`] per line. The leader refuses it for a source not assigned to this worker now.
         pub(crate) fn fetch_ledger(
             &self,
             key: &super::SourceKey,
@@ -2665,7 +2665,7 @@ mod tests {
     fn a_heartbeat_response_serializes_to_the_wire_spelling() {
         let resp = HeartbeatResponse {
             sender_fields: Vec::new(),
-            holds: Vec::new(),
+            assignments: Vec::new(),
             tables: Vec::new(),
             deployed: None,
             authority: None,
@@ -2680,6 +2680,23 @@ mod tests {
         // Absent is the empty list: a worker lets go of every capture it holds still filling.
         let back: HeartbeatResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(back.captures.len(), 0);
+    }
+
+    /// The sources assigned to a worker travel under `assignments`, each as its key and cursor.
+    #[test]
+    fn an_answer_names_the_assigned_sources_under_assignments() {
+        let assignment = Assignment {
+            key: SourceKey {
+                source: "listing".to_string(),
+                place: "s3://logs/app/".to_string(),
+            },
+            cursor: Some("c1".to_string()),
+        };
+        let json =
+            serde_json::json!({"assignments": [{"source": "listing", "place": "s3://logs/app/", "cursor": "c1"}]});
+        let resp: HeartbeatResponse = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(resp.assignments, [assignment]);
+        assert_eq!(serde_json::to_value(&resp).unwrap(), json);
     }
 
     /// `Failed` carries the reason the worker found, as a bare string rather than an object, so an analyst reads what
@@ -2955,7 +2972,7 @@ mod tests {
         // Through a response, a vector, an Option -- every shape a caller might have in hand.
         let response = HeartbeatResponse {
             sender_fields: Vec::new(),
-            holds: Vec::new(),
+            assignments: Vec::new(),
             tables: Vec::new(),
             deployed: None,
             authority: None,

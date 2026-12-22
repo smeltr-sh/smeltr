@@ -1019,8 +1019,9 @@ mod tests {
         assert_eq!(receive(&whole).len(), 4);
     }
 
-    /// A start from new reads only what is modified after the source started, whatever it does after commit, and
-    /// keeps none of what it skipped. Its start goes to the leader as its cursor, so a later holder starts there too.
+    /// A start from new reads only what is modified after the source started, whatever it does after commit, and keeps
+    /// none of what it skipped. Its start goes to the leader as its cursor, so a later assigned worker starts there
+    /// too.
     #[test]
     fn a_start_from_new_reads_only_what_arrives_after_the_source_started() {
         let s = Setup::new();

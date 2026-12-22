@@ -299,7 +299,7 @@ fn a_source_starting_now_skips_the_rows_already_there() {
     assert_eq!(
         ids(&objects(&fields, &records(&mut moved))),
         [3, 4],
-        "where the first holder began"
+        "where the first assigned worker began"
     );
 
     let mut from = source(&host, port, config(&query, at(Start::From(Value::Int(2))), &fields));
@@ -707,7 +707,7 @@ fn a_bytea_column_arrives_as_bytes() {
 }
 
 /// A source as a bundle declares it: loaded, opened as a worker opens it, read as its declared record, and resumed
-/// from its progress by a second opening, as a worker the hold moves to would.
+/// from its progress by a second opening, as a worker the assignment moves to would.
 #[test]
 fn a_postgres_source_from_a_bundle_reads_its_record_and_resumes() {
     let Some((host, port)) = live::postgres("a_postgres_source_from_a_bundle_reads_its_record_and_resumes") else {
