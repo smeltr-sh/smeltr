@@ -186,7 +186,8 @@ name it had when the line was logged. Two pipelines, routes or accounts may
 share a name, so the line gives the ID too, in a field of its own: `pipeline`
 and `pipeline_id`, `actor` and `actor_id`. An API key, an enrollment code, a
 capture and a conversation have no name, so a line describes each one in place
-of a name, and gives its ID in a field of its own.
+of a name, and gives its ID in a field of its own. A line that knows only a
+capture's ID gives just the ID.
 
 A line names what it is about, so a line deep in a commit names its source and
 batch. A thing that recurs, such as a failure retried every round, is logged at

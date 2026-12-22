@@ -1089,6 +1089,26 @@ mod tests {
         );
     }
 
+    /// A pipeline's id is one nobody chose, so what a person reads names it, and what a program reads has both.
+    #[test]
+    fn an_alert_about_a_pipeline_names_it() {
+        let about = Warning {
+            subject_kind: SubjectKind::Pipeline,
+            subject_name: Some("Parse logins".into()),
+            ..warning(Condition::DeclaredFieldGone, "pipeline-2tj1hrww", Some("payments"))
+        };
+        let mut c = channel(None);
+        c.conditions = vec![Condition::DeclaredFieldGone];
+        let told = changes(&c, 5, &[about], &[]).raised;
+        let slack = webhook_body(Format::Slack, Status::Raised, &told[0], None);
+        let text = slack["text"].as_str().unwrap();
+        assert!(text.contains(": Parse logins in worker group payments"), "{text}");
+        assert!(!text.contains("pipeline-2tj1hrww"), "{text}");
+        let json = webhook_body(Format::GenericJson, Status::Raised, &told[0], None);
+        assert_eq!(json["subjectName"], "Parse logins");
+        assert_eq!(json["subjectId"], "pipeline-2tj1hrww");
+    }
+
     #[test]
     fn pagerduty_opens_an_incident_and_resolves_the_same_one() {
         let told = changes(

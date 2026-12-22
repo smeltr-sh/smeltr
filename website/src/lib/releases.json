@@ -207,7 +207,7 @@
             "prs": [1576]
           },
           {
-            "text": "Smeltr's own logs now give the names of pipelines, routes and accounts, with their IDs in separate fields.",
+            "text": "Smeltr's own logs now include names as well as IDs.",
             "prs": [1686]
           }
         ]

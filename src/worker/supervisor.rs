@@ -1130,7 +1130,7 @@ impl Supervisor {
                         Err(e) => {
                             tracing::warn!(
                                 name: "upload_not_started", target: "captures",
-                                subject = %report.session,
+                                session = %report.session,
                                 error = %e,
                                 "could not start an upload, so this capture is offered again"
                             );
@@ -1144,7 +1144,7 @@ impl Supervisor {
                         Ok(Err(e)) => {
                             tracing::warn!(
                                 name: "handback_failed", target: "captures",
-                                subject = %report.session,
+                                session = %report.session,
                                 error = %e,
                                 "could not hand a capture report back, so it is offered again"
                             );
