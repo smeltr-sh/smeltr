@@ -56,7 +56,7 @@
           },
           {
             "text": "PostgreSQL and MySQL sources that set no `batch`: after the upgrade, a poll reads up to 100,000 rows instead of 5,000. Queries take longer, and keep their transactions open longer. To keep reading 5,000 rows a poll, set `batch` to `5000` and deploy after the upgrade. Set it then, because 1.5.0 does not save a value that equals its default.",
-            "prs": []
+            "prs": [1708]
           }
         ]
       },
