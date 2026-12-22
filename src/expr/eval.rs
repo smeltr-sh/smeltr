@@ -234,7 +234,7 @@ fn eval_node<'a>(ir: &Ir, batch: &'a Batch, ctx: &mut Ctx) -> Val<'a> {
             // The compiler closes an object whose unclaimed fields it knows are empty. The object's expression still
             // evaluates them, and its column leaves them out.
             let open = matches!(ir.ty, DataType::Struct(_, true));
-            let unclaimed = (unclaimed.as_ref().map(|u| eval(u, batch, ctx))).filter(|u| open || !u.is_unbound());
+            let unclaimed = unclaimed.as_ref().filter(|_| open).map(|u| eval(u, batch, ctx));
             Val::Owned(Column::struct_with_unclaimed_fields(cols, unclaimed, rows))
         }
         IrKind::Unclaimed(value) => {
