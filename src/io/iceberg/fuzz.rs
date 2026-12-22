@@ -2297,7 +2297,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         warehouse,
         sign_in,
         namespace,
-        table: rng.pick(&["web", "t", "Web Logs", "ünï"]).to_string(),
+        table: rng.pick(&["web", "t", "Web Logs", "ünï", "x+y"]).to_string(),
         partition_by: partition_by.clone(),
         storage: None,
         compression,
