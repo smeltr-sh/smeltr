@@ -18,6 +18,41 @@
     "delay": 4000
   },
   {
+    "name": "04b-map-overview",
+    "site": "map-overview",
+    "hash": "#/map",
+    "themes": ["light", "dark"],
+    "height": 1160,
+    "clip": { "x": 0, "y": 95, "width": 1440, "height": 1050 },
+    "wait": ".node",
+    "steps": [{ "select": ["select[aria-label='filter by worker group']", "network"] }],
+    "delay": 3000
+  },
+  {
+    "name": "04c-map-path",
+    "site": "map-path",
+    "hash": "#/map?group=network&kind=source&id=panw-firewalls&range=10m",
+    "themes": ["light", "dark"],
+    "clip": { "x": 0, "y": 95, "width": 1440, "height": 730 },
+    "wait": ".node",
+    "steps": [{ "select": ["select[aria-label='filter by worker group']", "network"] }, { "blur": true }],
+    "delay": 3500
+  },
+  {
+    "name": "04d-agent-settings",
+    "site": "agent-settings",
+    "hash": "#/admin/system/agents",
+    "themes": ["light", "dark"],
+    "height": 1000,
+    "clip": { "x": 0, "y": 95, "width": 1440, "height": 870 },
+    "wait": "[role=switch]",
+    "steps": [
+      { "click": "[role=switch]" },
+      { "fill": ["input[type=password]", "example-key"] },
+      { "blur": true }
+    ]
+  },
+  {
     "name": "05-map-source-stats",
     "hash": "#/map?group=network&kind=source&id=panw-firewalls",
     "themes": ["light", "dark"],
