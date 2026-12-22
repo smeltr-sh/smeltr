@@ -46,7 +46,7 @@ impl Api for OktaLogs {
         let mut start = None;
         if self.start == ListStart::New {
             url.query_pairs_mut().append_pair("since", &stamp(now));
-            // Fixed now, so a holder taking over before this poll is delivered asks from here too.
+            // Fixed now, so an assigned worker taking over before this poll is delivered asks from here too.
             start = Some(url.to_string());
         }
         Ok(First {

@@ -12,8 +12,8 @@ import {
   attention,
   cardLine,
   groupSummary,
-  holding,
-  holdings,
+  assignment,
+  assignments,
   MAX_SUGGESTIONS,
   pressureOf,
   suggestions,
@@ -342,70 +342,82 @@ describe('cardLine', () => {
   });
 });
 
-describe('a held listing source', () => {
-  it('names its worker and its ledger, and nothing when no worker holds it', () => {
+describe('an assigned single-worker source', () => {
+  it('names its worker and its ledger, and nothing when it is assigned to no worker', () => {
     expect(
-      holding(
+      assignment(
         reading({
           kind: 'source',
-          holder: 'w-1',
-          holderHeardMillis: Date.now(),
+          assignedWorker: 'w-1',
+          assignedWorkerHeardMillis: Date.now(),
           ledgerEntries: 1204,
         }),
       ),
-    ).toBe('held by w-1 · 1,204 in ledger');
-    expect(holding(reading({ kind: 'source', holder: 'w-1', holderHeardMillis: Date.now() }))).toBe(
-      'held by w-1',
-    );
+    ).toBe('assigned to w-1 · 1,204 in ledger');
     expect(
-      holding(
-        reading({ kind: 'source', holder: 'w-1', holderHeardMillis: Date.now(), ledgerEntries: 0 }),
+      assignment(
+        reading({ kind: 'source', assignedWorker: 'w-1', assignedWorkerHeardMillis: Date.now() }),
       ),
-    ).toBe('held by w-1');
-    expect(holding(reading({ kind: 'source' }))).toBeNull();
-    expect(holding(undefined)).toBeNull();
+    ).toBe('assigned to w-1');
+    expect(
+      assignment(
+        reading({
+          kind: 'source',
+          assignedWorker: 'w-1',
+          assignedWorkerHeardMillis: Date.now(),
+          ledgerEntries: 0,
+        }),
+      ),
+    ).toBe('assigned to w-1');
+    expect(assignment(reading({ kind: 'source' }))).toBeNull();
+    expect(assignment(undefined)).toBeNull();
   });
 
-  it('says when its holder has gone quiet, or has not been heard since the leader started', () => {
+  it('says when its assigned worker has gone quiet, or has not been heard since the leader started', () => {
     const now = 1_000_000;
     const at = (heard?: number) =>
-      holding(reading({ kind: 'source', holder: 'w-1', holderHeardMillis: heard }), now);
-    expect(at(now - 9_000)).toBe('held by w-1');
-    expect(at(now - 40_000)).toBe('held by w-1, last heard 40s ago');
-    expect(at(undefined)).toBe('held by w-1, not heard since the leader started');
+      assignment(
+        reading({ kind: 'source', assignedWorker: 'w-1', assignedWorkerHeardMillis: heard }),
+        now,
+      );
+    expect(at(now - 9_000)).toBe('assigned to w-1');
+    expect(at(now - 40_000)).toBe('assigned to w-1, last heard 40s ago');
+    expect(at(undefined)).toBe('assigned to w-1, not heard since the leader started');
   });
 
-  it("names each group's holder in a scope every group runs, and only held groups", () => {
+  it("names each group's assigned worker in a scope every group runs, and only assigned groups", () => {
     const g1 = reading({
       kind: 'source',
       group: 'g1',
-      holder: 'w-1',
-      holderHeardMillis: Date.now(),
+      assignedWorker: 'w-1',
+      assignedWorkerHeardMillis: Date.now(),
       ledgerEntries: 2,
     });
     const g2 = reading({ kind: 'source', group: 'g2' });
     const g3 = reading({
       kind: 'source',
       group: 'g3',
-      holder: 'w-3',
-      holderHeardMillis: Date.now(),
+      assignedWorker: 'w-3',
+      assignedWorkerHeardMillis: Date.now(),
     });
-    expect(holdings([g1, g2, g3], true)).toBe('g1: held by w-1 · 2 in ledger; g3: held by w-3');
-    expect(holdings([g1], false)).toBe('held by w-1 · 2 in ledger');
-    expect(holdings([], true)).toBe('');
+    expect(assignments([g1, g2, g3], true)).toBe(
+      'g1: assigned to w-1 · 2 in ledger; g3: assigned to w-3',
+    );
+    expect(assignments([g1], false)).toBe('assigned to w-1 · 2 in ledger');
+    expect(assignments([], true)).toBe('');
   });
 
   it("is what its card says, where a Kafka source's says its lag", () => {
-    const held = reading({
+    const assigned = reading({
       kind: 'source',
       rate: 5,
-      holder: 'w-1',
-      holderHeardMillis: Date.now(),
+      assignedWorker: 'w-1',
+      assignedWorkerHeardMillis: Date.now(),
       ledgerEntries: 3,
     });
-    expect(cardLine(node('listed', 'source', 'g1', 's3'), held)).toEqual({
+    expect(cardLine(node('listed', 'source', 'g1', 's3'), assigned)).toEqual({
       rate: '5 rows/s',
-      note: 'held by w-1 · 3 in ledger',
+      note: 'assigned to w-1 · 3 in ledger',
       level: 'dim',
     });
   });

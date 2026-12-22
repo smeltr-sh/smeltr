@@ -222,7 +222,7 @@ pub struct Registry {
     /// When this registry began taking heartbeats: when this leader started.
     started: Instant,
     /// Who reads each single-worker source, settled on every beat.
-    pub holds: super::holds::Holds,
+    pub assignments: super::assignments::Assignments,
 }
 
 impl Default for Registry {
@@ -239,7 +239,7 @@ impl Default for Registry {
             next_issue_look_ms: Default::default(),
             observed_ms: Default::default(),
             started: Instant::now(),
-            holds: Default::default(),
+            assignments: Default::default(),
         }
     }
 }
@@ -330,7 +330,7 @@ impl Registry {
             next_issue_look_ms: Default::default(),
             observed_ms: Default::default(),
             started: Instant::now(),
-            holds: Default::default(),
+            assignments: Default::default(),
         })
     }
 

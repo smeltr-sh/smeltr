@@ -140,7 +140,7 @@
     <li>
       Once the source is deployed, add a row the query returns. It reaches the destination within
       <code>pollIntervalSecs</code>, plus <code>settleSecs</code> for a datetime position. On the
-      Routes page, the <strong>worker</strong> column names the worker that holds the source.
+      Routes page, the <strong>worker</strong> column names the worker the source is assigned to.
     </li>
   </ol>
 
@@ -230,7 +230,7 @@
 
   <h2 id="how-it-works">Polling and checkpoints</h2>
   <p>
-    One worker of the group holds the source. Each poll runs your query inside a statement of
+    One worker of the group is assigned the source. Each poll runs your query inside a statement of
     Smeltr's own, which adds the position test, the order and the batch limit. After the example's
     first row, each of its polls runs:
   </p>

@@ -135,7 +135,7 @@ fn messages() -> Vec<(&'static str, serde_json::Value)> {
                     }],
                     "secrets": [{"name": "kafka-cred", "version": 4, "value": "x"}],
                     "authority": "-----BEGIN CERTIFICATE-----",
-                    "holds": [{"source": "listing", "place": "s3://logs/app/", "cursor": "c1"}]
+                    "assignments": [{"source": "listing", "place": "s3://logs/app/", "cursor": "c1"}]
                 }))
                 .expect("the sample is a response this build reads"),
             )

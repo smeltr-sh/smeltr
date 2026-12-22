@@ -57,6 +57,12 @@ The five stages a batch passes through, as [runtime stages](architecture/runtime
 | egress | One per destination. Queues each delivery unit, paces it, hands it to the destination whole, retries it, and reports what was acknowledged. A destination whose client takes delivery units from many threads at once is handed each one by the transform thread that made it, and egress answers for it. Never touches a record. |
 | destination | Takes a delivery unit, frames its payloads into what its outside system takes, compresses where its setting asks, and sends. A file destination also encodes Parquet itself. Its own threads. Its work is per connection, so it scales by connections. |
 
+## Workers
+
+| name | what it is |
+|---|---|
+| assignment | The leader's choice of the one worker of a group that reads a single-worker source, or that maintains a table a destination writes. That worker is assigned the source or the table, and is its assigned worker ([control plane](architecture/control-plane.md#assignments)). |
+
 ## Parts of a batch
 
 | name | what it is |
@@ -101,6 +107,7 @@ Each of these has been used for something above. The name on the right is the on
 | serialize | encode |
 | encoding, for UTF-8 and the like | text encoding |
 | unit | delivery unit |
+| hold, holder, for which worker reads a single-worker source or maintains a table | assignment, assigned worker |
 | holdings, lend, queue pool, pool, for memory a stage shares | memory bank, or memory account for what one source or queue holds. |
 
 ## The processing model in these terms

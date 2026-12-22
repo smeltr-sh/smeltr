@@ -88,20 +88,20 @@ pub(crate) async fn get_map_measurements(
     .await;
     let answer = move || -> Result<Measurements, Refusal> {
         let commit = api::config::Reading::open(&branch, config_file::SHARED_DIR)?.commit;
-        let held = state.store.held_sources().unwrap_or_else(|e| {
+        let sources = state.store.assigned_sources().unwrap_or_else(|e| {
             tracing::warn!(
-                name: "holds_unreadable", target: "status",
+                name: "assignments_unreadable", target: "status",
                 error = %e,
-                "could not read who holds the single-worker sources, so the map names no holder"
+                "could not read which worker each single-worker source is assigned to, so the map names none"
             );
             Vec::new()
         });
-        let reading_now = crate::leader::measurements::reading_now(&held, |h| {
-            state.registry.holds.seen(
-                &h.holder,
+        let reading_now = crate::leader::measurements::reading_now(&sources, |h| {
+            state.registry.assignments.seen(
+                &h.worker,
                 &h.group,
                 &h.key,
-                crate::leader::holds::Clock::at(state.registry.up_for()),
+                crate::leader::assignments::Clock::at(state.registry.up_for()),
             )
         });
         let snapshot = state.registry.snapshot();
@@ -115,8 +115,8 @@ pub(crate) async fn get_map_measurements(
             ..crate::leader::measurements::build(
                 &warnings,
                 state.registry.series(),
-                crate::leader::measurements::Holding {
-                    held: &held,
+                crate::leader::measurements::Assigned {
+                    sources: &sources,
                     reading_now: &reading_now,
                 },
                 live,

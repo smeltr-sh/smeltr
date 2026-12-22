@@ -1107,7 +1107,7 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
             ),
             None => None,
         };
-        // Where an earlier holder began, before it sent a row.
+        // Where an earlier assigned worker began, before it sent a row.
         if let Some(begun) = self.cursor.as_mut().and_then(|c| c.remove(FROM)) {
             self.cursor = None;
             self.from = (begun != Value::Null).then_some(begun);

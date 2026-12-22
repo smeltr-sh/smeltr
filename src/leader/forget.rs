@@ -86,7 +86,7 @@ pub(crate) async fn forget(state: &AppState, worker_id: &str) {
         Ok(true) => {
             state.registry.forget_worker(worker_id);
             state.directives.forget(worker_id);
-            free_holds(state, worker_id).await;
+            free_assignments(state, worker_id).await;
             tracing::info!(
                 name: "forgotten", target: "enrollment",
                 subject = %worker_id,
@@ -103,16 +103,16 @@ pub(crate) async fn forget(state: &AppState, worker_id: &str) {
     }
 }
 
-/// Frees the single-worker sources `worker_id` held, off the async threads: a beat holds the assignment while it
-/// writes the store.
-pub(crate) async fn free_holds(state: &AppState, worker_id: &str) {
+/// Frees the single-worker sources assigned to `worker_id`, off the async threads: a beat holds the assignments lock
+/// while it writes the store.
+pub(crate) async fn free_assignments(state: &AppState, worker_id: &str) {
     let (registry, worker) = (state.registry.clone(), worker_id.to_string());
-    if let Err(e) = tokio::task::spawn_blocking(move || registry.holds.forget(&worker)).await {
+    if let Err(e) = tokio::task::spawn_blocking(move || registry.assignments.forget(&worker)).await {
         tracing::warn!(
-            name: "holds_not_freed", target: "heartbeats",
+            name: "assignments_not_freed", target: "heartbeats",
             subject = %worker_id,
             error = %e,
-            "a gone worker's single-worker sources wait out the hold time instead of moving at once"
+            "a gone worker's single-worker sources wait out the grace period instead of moving at once"
         );
     }
 }
@@ -159,7 +159,7 @@ pub(crate) async fn sweep(state: &AppState, now_ms: i64) {
             Ok(true) => {
                 state.registry.forget_worker(&worker_id);
                 state.directives.forget(&worker_id);
-                free_holds(state, &worker_id).await;
+                free_assignments(state, &worker_id).await;
                 forgotten.push(worker_id);
             }
             Ok(false) => {}
@@ -174,7 +174,7 @@ pub(crate) async fn sweep(state: &AppState, now_ms: i64) {
     for worker_id in unrostered {
         state.registry.forget_worker(&worker_id);
         state.directives.forget(&worker_id);
-        free_holds(state, &worker_id).await;
+        free_assignments(state, &worker_id).await;
         forgotten.push(worker_id);
     }
     if !forgotten.is_empty() {

@@ -1,23 +1,23 @@
-//! A single-worker source, read only while the leader holds it for this worker.
+//! A single-worker source, read only while the leader assigns it to this worker.
 //!
 //! Every worker of a group runs the same bundle, so every one of them deploys a single-worker source; the leader
-//! names one of them its holder (`HeartbeatResponse::holds`). Each such source is read through a [`HeldSource`] on
-//! the same reader thread and lane as any other source. What it wraps is opened only while held, and resumes from
-//! what the leader says an earlier holder delivered:
+//! assigns it to one of them (`HeartbeatResponse::assignments`). Each such source is read through a
+//! [`SingleWorkerSource`] on the same reader thread and lane as any other source. What it wraps is opened only while
+//! assigned, and resumes from what the leader says an earlier assigned worker delivered:
 //!
 //! ```text
-//!   supervisor                     runtime: frame thread              reader thread
-//!       |--- Holds: hold, ledger file -->| Held::apply                    |
-//!       |                                |   Slot::grant ---------------->| opens the source, resumes it
-//!       |                                |                                | polls, commits
-//!       |<-- Report: progress -----------|<-- outbox <--------------------| take_progress after each poll and commit
-//!       |--- Holds: without it --------->|   Slot::revoke --------------->| drops the source
+//!   supervisor                               runtime: frame thread              reader thread
+//!       |--- Assignments: one, ledger file ---->| Assigned::apply                    |
+//!       |                                       |   Slot::grant ---------------->| opens the source, resumes it
+//!       |                                       |                                | polls, commits
+//!       |<-- Report: progress ------------------|<-- outbox <--------------------| take_progress per poll and commit
+//!       |--- Assignments: without it ---------->|   Slot::revoke --------------->| drops the source
 //! ```
 //!
-//! A revoke drops the source at once, with batches still in flight. Their commits are ignored, so whoever holds
-//! it next reads them again: duplicates, never lost rows.
+//! A revoke drops the source at once, with batches still in flight. Their commits are ignored, so the worker it
+//! goes to next reads them again: duplicates, never lost rows.
 //!
-//! Progress the leader has not taken is bounded. Past [`BACKLOG_FULL`], here or in the supervisor, held sources
+//! Progress the leader has not taken is bounded. Past [`BACKLOG_FULL`], here or in the supervisor, assigned sources
 //! read nothing new until it is back under [`BACKLOG_EASED`]; what they already read still commits and reports.
 
 use crate::sync::{Condvar, Mutex};
@@ -26,20 +26,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::heartbeat::{Hold, LedgerEntry, MAX_CURSOR, MAX_LEDGER_ENTRY, MAX_LEDGER_ITEM, SourceKey, SourceProgress};
+use crate::heartbeat::{
+    Assignment, LedgerEntry, MAX_CURSOR, MAX_LEDGER_ENTRY, MAX_LEDGER_ITEM, SourceKey, SourceProgress,
+};
 use crate::io::{BatchId, IoError, PartitionLag, Progress, Source, SourceRecord};
 
-/// One hold as the supervisor hands it to its runtime: what the leader said, and where the supervisor wrote the
+/// One assignment as the supervisor hands it to its runtime: what the leader said, and where the supervisor wrote the
 /// ledger it fetched for it. With no file, the source is only kept reading where it already is, never granted:
 /// granted without its ledger, it would read everything again.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Holding {
-    pub(crate) hold: Hold,
+pub(crate) struct Granted {
+    pub(crate) assignment: Assignment,
     pub(crate) ledger_file: Option<std::path::PathBuf>,
 }
 
-impl Holding {
-    /// Remove this hold's ledger file, if it has one, for a hold that will not be granted from it.
+impl Granted {
+    /// Remove this assignment's ledger file, if it has one, for an assignment that will not be granted from it.
     pub(crate) fn discard_ledger(&self) {
         if let Some(file) = &self.ledger_file {
             let _ = std::fs::remove_file(file);
@@ -47,7 +49,7 @@ impl Holding {
     }
 }
 
-/// Whether one source is held now, shared between the frame thread that hears it and the reader thread that acts
+/// Whether one source is assigned now, shared between the frame thread that hears it and the reader thread that acts
 /// on it. Each grant and each revoke is a new generation, so a reader that missed both still sees the change.
 #[derive(Default)]
 struct Slot {
@@ -58,7 +60,7 @@ struct Slot {
 #[derive(Default)]
 struct Grant {
     generation: u64,
-    /// Where to resume from while held. `None` is not held.
+    /// Where to resume from while assigned. `None` is not assigned.
     from: Option<Progress>,
 }
 
@@ -77,7 +79,7 @@ impl Slot {
         self.changed.notify_all();
     }
 
-    fn is_held(&self) -> bool {
+    fn is_assigned(&self) -> bool {
         self.grant.lock().from.is_some()
     }
 
@@ -87,21 +89,22 @@ impl Slot {
 }
 
 /// Every single-worker source this runtime deploys, by key, and the progress their commits have yielded and the
-/// supervisor has not taken yet. One per runtime: the frame thread applies holds to it, and the report takes from it.
+/// supervisor has not taken yet. One per runtime: the frame thread applies assignments to it, and the report takes from
+/// it.
 #[derive(Default)]
-pub struct Held {
+pub struct Assigned {
     slots: Mutex<HashMap<SourceKey, Arc<Slot>>>,
     outbox: Arc<Outbox>,
-    /// The sequence number of the last holds frame applied, so the supervisor can tell a grant that failed from
+    /// The sequence number of the last assignments frame applied, so the supervisor can tell a grant that failed from
     /// one this runtime has not reached yet.
     applied: AtomicU64,
 }
 
-impl Held {
-    /// A source of this deployment read through a hold: `open` builds it each time it is granted.
-    pub(crate) fn source(&self, key: SourceKey, open: Opener) -> HeldSource {
+impl Assigned {
+    /// A source of this deployment read through an assignment: `open` builds it each time it is granted.
+    pub(crate) fn source(&self, key: SourceKey, open: Opener) -> SingleWorkerSource {
         let slot = self.slots.lock().entry(key.clone()).or_default().clone();
-        HeldSource {
+        SingleWorkerSource {
             key,
             slot,
             open,
@@ -114,67 +117,67 @@ impl Held {
         }
     }
 
-    /// Every single-worker source deployed here, for the leader to know which workers may hold it.
+    /// Every single-worker source deployed here, for the leader to know which workers it may assign it to.
     pub(crate) fn keys(&self) -> Vec<SourceKey> {
         let mut keys: Vec<SourceKey> = self.slots.lock().keys().cloned().collect();
         keys.sort();
         keys
     }
 
-    /// Every single-worker source this runtime holds now. A source the supervisor named and this leaves out is
-    /// one whose grant failed, once [`Held::applied`] has reached the frame that named it.
-    pub(crate) fn holding(&self) -> Vec<SourceKey> {
+    /// Every single-worker source assigned to this runtime now. A source the supervisor named and this leaves out is
+    /// one whose grant failed, once [`Assigned::applied`] has reached the frame that named it.
+    pub(crate) fn granted(&self) -> Vec<SourceKey> {
         let mut keys: Vec<SourceKey> = self
             .slots
             .lock()
             .iter()
-            .filter(|(_, slot)| slot.is_held())
+            .filter(|(_, slot)| slot.is_assigned())
             .map(|(key, _)| key.clone())
             .collect();
         keys.sort();
         keys
     }
 
-    /// The sequence number of the last holds frame applied.
+    /// The sequence number of the last assignments frame applied.
     pub(crate) fn applied(&self) -> u64 {
         self.applied.load(Ordering::Relaxed)
     }
 
-    /// Follow the supervisor's list, frame `seq`, which is whole: grant each source it names that is not held,
-    /// and revoke each held one it leaves out. A source already held is left reading, whatever the list says it
+    /// Follow the supervisor's list, frame `seq`, which is whole: grant each source it names that is not assigned,
+    /// and revoke each assigned one it leaves out. A source already assigned is left reading, whatever the list says it
     /// resumes from: the leader's copy of its progress trails what it has read.
     ///
     /// A ledger file is read and removed. A grant comes with its ledger file; one without it, or whose file cannot
-    /// be read, is not made: the source stays unheld rather than reading everything again.
-    /// The supervisor sees it missing from [`Held::holding`] and offers it again, with the ledger fetched afresh.
-    pub(crate) fn apply(&self, seq: u64, holdings: Vec<Holding>) {
+    /// be read, is not made: the source stays unassigned rather than reading everything again.
+    /// The supervisor sees it missing from [`Assigned::granted`] and offers it again, with the ledger fetched afresh.
+    pub(crate) fn apply(&self, seq: u64, granted: Vec<Granted>) {
         let slots = self.slots.lock();
-        let named: BTreeSet<&SourceKey> = holdings.iter().map(|h| &h.hold.key).collect();
+        let named: BTreeSet<&SourceKey> = granted.iter().map(|h| &h.assignment.key).collect();
         for (key, slot) in slots.iter() {
-            if slot.is_held() && !named.contains(key) {
+            if slot.is_assigned() && !named.contains(key) {
                 slot.revoke();
             }
         }
-        for holding in &holdings {
+        for granted in &granted {
             // A ledger file is this runtime's to remove, whatever comes of the grant: nothing else reads it.
-            let slot = match slots.get(&holding.hold.key) {
-                Some(slot) if !slot.is_held() => slot,
+            let slot = match slots.get(&granted.assignment.key) {
+                Some(slot) if !slot.is_assigned() => slot,
                 _ => {
-                    holding.discard_ledger();
+                    granted.discard_ledger();
                     continue;
                 }
             };
-            let Some(file) = &holding.ledger_file else {
+            let Some(file) = &granted.ledger_file else {
                 continue;
             };
-            match resume_point(&holding.hold, file) {
+            match resume_point(&granted.assignment, file) {
                 Ok(from) => slot.grant(from),
                 Err(e) => tracing::warn!(
                     name: "ledger_unreadable", target: "pipelines",
-                    source = %holding.hold.key.source,
+                    source = %granted.assignment.key.source,
                     error = %e,
-                    "the ledger of a source this worker now holds could not be read, so it is not read until the \
-                     supervisor fetches it again"
+                    "the ledger of a source now assigned to this worker could not be read, so the source is not read \
+                     until the supervisor fetches it again"
                 ),
             }
         }
@@ -203,14 +206,14 @@ impl Held {
         self.outbox.upstream.store(backlogged, Ordering::Relaxed);
     }
 
-    /// Whether held sources are reading nothing new for the backlog.
+    /// Whether assigned sources are reading nothing new for the backlog.
     #[cfg(test)]
     pub(crate) fn paused(&self) -> bool {
         self.outbox.paused()
     }
 }
 
-/// How much progress, as [`backlog`] weighs it, may wait for the leader before held sources stop reading: four
+/// How much progress, as [`backlog`] weighs it, may wait for the leader before assigned sources stop reading: four
 /// times the bytes a beat carries. A leader briefly away, or a burst past one beat, costs nothing, and a long outage
 /// holds the worker to this much memory of progress, here and in the supervisor each, rather than all it can read.
 pub(crate) const BACKLOG_FULL: usize = 4 * super::report::PROGRESS_BYTES_PER_HEARTBEAT;
@@ -253,7 +256,7 @@ pub(crate) fn backlogged(was: bool, weight: usize) -> bool {
     }
 }
 
-/// What commits have yielded and no report has carried yet, and whether held sources may read more.
+/// What commits have yielded and no report has carried yet, and whether assigned sources may read more.
 #[derive(Default)]
 struct Outbox {
     pending: Mutex<Vec<SourceProgress>>,
@@ -279,14 +282,14 @@ impl Outbox {
                 tracing::warn!(
                     name: "progress_backlogged", target: "pipelines",
                     weight,
-                    "more progress is waiting for the supervisor than this runtime keeps, so held sources read \
+                    "more progress is waiting for the supervisor than this runtime keeps, so assigned sources read \
                      nothing new until it drains"
                 );
             } else {
                 tracing::info!(
                     name: "progress_drained", target: "pipelines",
                     weight,
-                    "the progress waiting for the supervisor has drained, so held sources read again"
+                    "the progress waiting for the supervisor has drained, so assigned sources read again"
                 );
             }
         }
@@ -294,11 +297,11 @@ impl Outbox {
     }
 }
 
-/// The cursor a hold names and the ledger written beside it, as one resume point. The file is removed once read:
+/// The cursor an assignment names and the ledger written beside it, as one resume point. The file is removed once read:
 /// a later grant fetches the ledger afresh, since this worker's own reports will have moved it.
-fn resume_point(hold: &Hold, file: &std::path::Path) -> Result<Progress, String> {
+fn resume_point(assignment: &Assignment, file: &std::path::Path) -> Result<Progress, String> {
     let mut from = Progress {
-        cursor: hold.cursor.clone(),
+        cursor: assignment.cursor.clone(),
         ..Default::default()
     };
     let read = read_ledger(file, &mut from.added);
@@ -398,7 +401,7 @@ fn json_len(value: &impl serde::Serialize) -> usize {
 }
 
 /// `progress` without what is over the limits the leader keeps a ledger to, which it would refuse anyway. Dropped
-/// here so no report carries more than those limits allow: what is dropped is read again by the next holder,
+/// here so no report carries more than those limits allow: what is dropped is read again by the next assigned worker,
 /// duplicates and never lost rows.
 fn admitted(key: &SourceKey, mut progress: Progress) -> Progress {
     let (cursor_refused, refused) = progress.admit();
@@ -415,18 +418,18 @@ fn admitted(key: &SourceKey, mut progress: Progress) -> Progress {
             source = %key.source,
             refused,
             "ledger entries over {MAX_LEDGER_ITEM} bytes of item or {MAX_LEDGER_ENTRY} of entry were refused, so \
-             their items are read again by the next holder"
+             their items are read again by the next assigned worker"
         );
     }
     progress
 }
 
-/// Builds the source a hold reads, each time it is granted.
+/// Builds the source an assignment reads, each time it is granted.
 type Opener = Box<dyn FnMut() -> Result<Box<dyn Source>, IoError> + Send>;
 
-/// A single-worker source, read only while its [`Slot`] says it is held. Unheld, a poll waits out its timeout and
-/// returns nothing, and a commit is ignored.
-pub(crate) struct HeldSource {
+/// A single-worker source, read only while its [`Slot`] says it is assigned. Unassigned, a poll waits out its timeout
+/// and returns nothing, and a commit is ignored.
+pub(crate) struct SingleWorkerSource {
     key: SourceKey,
     slot: Arc<Slot>,
     open: Opener,
@@ -440,7 +443,7 @@ pub(crate) struct HeldSource {
     outbox: Arc<Outbox>,
 }
 
-impl HeldSource {
+impl SingleWorkerSource {
     /// Act on a grant or revoke the slot has had since the last call.
     fn follow(&mut self) {
         let grant = self.slot.grant.lock();
@@ -475,7 +478,7 @@ impl HeldSource {
     }
 }
 
-impl HeldSource {
+impl SingleWorkerSource {
     /// Moves what the open source has delivered since it was last asked into the outbox for the leader.
     fn hand_over_progress(&mut self) {
         let Some(progress) = self.inner.as_mut().and_then(|s| s.take_progress()) else {
@@ -489,7 +492,7 @@ impl HeldSource {
     }
 }
 
-impl Source for HeldSource {
+impl Source for SingleWorkerSource {
     fn poll_batch(
         &mut self,
         batch: BatchId,
@@ -499,8 +502,8 @@ impl Source for HeldSource {
     ) -> Result<Vec<SourceRecord>, IoError> {
         self.follow();
         self.open_granted()?;
-        // Unheld, or held with the backlog full: read nothing, waking for a grant or a revoke rather than sleeping
-        // through it. What was read already still commits.
+        // Unassigned, or assigned with the backlog full: read nothing, waking for a grant or a revoke rather than
+        // sleeping through it. What was read already still commits.
         let Some(inner) = self.inner.as_mut().filter(|_| !self.outbox.paused()) else {
             let grant = self.slot.grant.lock();
             let seen = self.seen;
@@ -518,7 +521,7 @@ impl Source for HeldSource {
     }
 
     fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
-        // Read from a source since dropped: whoever holds it now reads these again.
+        // Read from a source since dropped: whichever worker it is assigned to now reads these again.
         if self.slot.generation() != self.seen {
             return Ok(());
         }
@@ -556,7 +559,7 @@ impl Source for HeldSource {
         self.inner.as_ref().map_or(0, |s| s.waiting())
     }
 
-    /// None of it while this worker does not hold the source.
+    /// None of it while the source is not assigned to this worker.
     fn held_bytes(&self) -> Option<u64> {
         Some(self.inner.as_ref().and_then(|s| s.held_bytes()).unwrap_or(0))
     }
@@ -654,16 +657,16 @@ mod tests {
     }
 
     /// A grant from `cursor` with an empty ledger file of its own, which the grant removes once read.
-    fn hold(cursor: Option<&str>) -> Holding {
+    fn assignment(cursor: Option<&str>) -> Granted {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let file = std::env::temp_dir().join(format!(
-            "smeltr-held-empty-{}-{}.ndjson",
+            "smeltr-assigned-empty-{}-{}.ndjson",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::write(&file, "").unwrap();
-        Holding {
-            hold: Hold {
+        Granted {
+            assignment: Assignment {
                 key: key(),
                 cursor: cursor.map(str::to_string),
             },
@@ -671,10 +674,10 @@ mod tests {
         }
     }
 
-    /// A held source over `fake`, and how many times it has been opened.
-    fn held_over(held: &Held, fake: &Ledgered) -> (HeldSource, Arc<Mutex<usize>>) {
+    /// An assigned source over `fake`, and how many times it has been opened.
+    fn assigned_source(assigned: &Assigned, fake: &Ledgered) -> (SingleWorkerSource, Arc<Mutex<usize>>) {
         let opened = Arc::new(Mutex::new(0));
-        let source = held.source(key(), {
+        let source = assigned.source(key(), {
             let (fake, opened) = (fake.clone(), opened.clone());
             Box::new(move || {
                 *opened.lock() += 1;
@@ -687,11 +690,11 @@ mod tests {
     /// The batch id each poll in these tests is handed, so a test can commit what it polled.
     const BATCH: BatchId = 1;
 
-    fn poll(source: &mut HeldSource) -> Vec<i64> {
+    fn poll(source: &mut SingleWorkerSource) -> Vec<i64> {
         poll_as(source, BATCH)
     }
 
-    fn poll_as(source: &mut HeldSource, batch: BatchId) -> Vec<i64> {
+    fn poll_as(source: &mut SingleWorkerSource, batch: BatchId) -> Vec<i64> {
         source
             .poll_batch(batch, 10, 1 << 20, Duration::from_millis(5))
             .expect("a poll")
@@ -724,12 +727,12 @@ mod tests {
                 })
             }
         }
-        let held = Held::default();
-        let mut source = held.source(key(), Box::new(|| Ok(Box::new(Marks(true)) as Box<dyn Source>)));
-        held.apply(1, vec![hold(None)]);
+        let assigned = Assigned::default();
+        let mut source = assigned.source(key(), Box::new(|| Ok(Box::new(Marks(true)) as Box<dyn Source>)));
+        assigned.apply(1, vec![assignment(None)]);
 
         assert!(poll(&mut source).is_empty());
-        let sent = held.take_progress(usize::MAX);
+        let sent = assigned.take_progress(usize::MAX);
         assert_eq!(
             sent.iter().map(|p| p.progress.cursor.as_deref()).collect::<Vec<_>>(),
             [Some("listed")],
@@ -738,28 +741,28 @@ mod tests {
     }
 
     #[test]
-    fn a_source_not_held_reads_nothing_and_commits_nothing() {
-        let held = Held::default();
+    fn a_source_not_assigned_reads_nothing_and_commits_nothing() {
+        let assigned = Assigned::default();
         let fake = Ledgered {
             records: FakeSource::new([record(1)]),
             ..Default::default()
         };
-        let (mut source, opened) = held_over(&held, &fake);
+        let (mut source, opened) = assigned_source(&assigned, &fake);
 
-        assert!(poll(&mut source).is_empty(), "an unheld source was read");
+        assert!(poll(&mut source).is_empty(), "an unassigned source was read");
         source.commit(&[BATCH]).expect("an ignored commit");
-        assert_eq!(*opened.lock(), 0, "an unheld source was opened");
+        assert_eq!(*opened.lock(), 0, "an unassigned source was opened");
         assert!(fake.records.committed().is_empty());
         assert_eq!(
-            held.keys(),
+            assigned.keys(),
             vec![key()],
-            "a deployed source was not offered for holding"
+            "a deployed source was not offered for assignment"
         );
     }
 
     #[test]
     fn a_grant_opens_the_source_and_resumes_it_from_the_grant() {
-        let dir = std::env::temp_dir().join(format!("smeltr-held-grant-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("smeltr-assigned-grant-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("ledger.ndjson");
         std::fs::write(
@@ -768,15 +771,15 @@ mod tests {
         )
         .unwrap();
 
-        let held = Held::default();
+        let assigned = Assigned::default();
         let fake = Ledgered {
             records: FakeSource::new([record(1), record(2)]),
             ..Default::default()
         };
-        let (mut source, opened) = held_over(&held, &fake);
-        let mut grant = hold(Some("c7"));
+        let (mut source, opened) = assigned_source(&assigned, &fake);
+        let mut grant = assignment(Some("c7"));
         let _ = std::fs::remove_file(grant.ledger_file.replace(file.clone()).unwrap());
-        held.apply(1, vec![grant]);
+        assigned.apply(1, vec![grant]);
 
         assert_eq!(poll(&mut source), vec![1, 2]);
         assert_eq!(*opened.lock(), 1);
@@ -790,48 +793,51 @@ mod tests {
     }
 
     #[test]
-    fn a_held_source_reports_what_its_source_holds_once_open() {
-        let held = Held::default();
-        let (mut source, _) = held_over(&held, &Ledgered::default());
+    fn an_assigned_source_reports_what_its_source_holds_once_open() {
+        let assigned = Assigned::default();
+        let (mut source, _) = assigned_source(&assigned, &Ledgered::default());
         assert_eq!(source.held_bytes(), Some(0));
-        held.apply(1, vec![hold(None)]);
+        assigned.apply(1, vec![assignment(None)]);
         poll(&mut source);
         assert_eq!(source.held_bytes(), Some(3));
     }
 
     #[test]
     fn progress_a_commit_yields_reaches_the_outbox() {
-        let held = Held::default();
+        let assigned = Assigned::default();
         let fake = Ledgered {
             records: FakeSource::new([record(1)]),
             ..Default::default()
         };
-        let (mut source, _) = held_over(&held, &fake);
-        held.apply(1, vec![hold(None)]);
+        let (mut source, _) = assigned_source(&assigned, &fake);
+        assigned.apply(1, vec![assignment(None)]);
         assert_eq!(poll(&mut source), vec![1]);
 
         source.commit(&[BATCH]).expect("a commit");
-        let sent = held.take_progress(usize::MAX);
+        let sent = assigned.take_progress(usize::MAX);
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].key, key());
         assert_eq!(sent[0].progress.cursor.as_deref(), Some("1"));
-        assert!(held.take_progress(usize::MAX).is_empty(), "progress was offered twice");
+        assert!(
+            assigned.take_progress(usize::MAX).is_empty(),
+            "progress was offered twice"
+        );
     }
 
-    /// A revoke drops the source with a batch in flight. That batch never commits: whoever holds the source now reads
-    /// it again.
+    /// A revoke drops the source with a batch in flight. That batch never commits: whichever worker the source is
+    /// assigned to now reads it again.
     #[test]
     fn a_revoke_stops_the_read_and_ignores_what_was_in_flight() {
-        let held = Held::default();
+        let assigned = Assigned::default();
         let fake = Ledgered {
             records: FakeSource::new([record(1), record(2)]),
             ..Default::default()
         };
-        let (mut source, _) = held_over(&held, &fake);
-        held.apply(1, vec![hold(None)]);
+        let (mut source, _) = assigned_source(&assigned, &fake);
+        assigned.apply(1, vec![assignment(None)]);
         assert_eq!(poll(&mut source), vec![1, 2]);
 
-        held.apply(1, vec![]);
+        assigned.apply(1, vec![]);
         source.commit(&[BATCH]).expect("an ignored commit");
         assert!(
             fake.records.committed().is_empty(),
@@ -839,23 +845,23 @@ mod tests {
         );
         fake.records.requeue([record(3)]);
         assert!(poll(&mut source).is_empty(), "a revoked source was still read");
-        assert!(held.take_progress(usize::MAX).is_empty());
+        assert!(assigned.take_progress(usize::MAX).is_empty());
     }
 
     /// Held again, the source is opened afresh from the new grant.
     #[test]
     fn a_regrant_reopens_from_the_new_grant() {
-        let held = Held::default();
+        let assigned = Assigned::default();
         let fake = Ledgered {
             records: FakeSource::new([record(1)]),
             ..Default::default()
         };
-        let (mut source, opened) = held_over(&held, &fake);
-        held.apply(1, vec![hold(Some("first"))]);
+        let (mut source, opened) = assigned_source(&assigned, &fake);
+        assigned.apply(1, vec![assignment(Some("first"))]);
         assert_eq!(poll(&mut source), vec![1]);
 
-        held.apply(1, vec![]);
-        held.apply(1, vec![hold(Some("second"))]);
+        assigned.apply(1, vec![]);
+        assigned.apply(1, vec![assignment(Some("second"))]);
         fake.records.requeue([record(2)]);
         assert_eq!(poll_as(&mut source, 2), vec![2]);
         assert_eq!(*opened.lock(), 2);
@@ -863,22 +869,22 @@ mod tests {
         assert_eq!(cursors, [Some("first".to_string()), Some("second".to_string())]);
     }
 
-    /// A source already held keeps reading when the list names it again: the leader's copy of its progress trails
+    /// A source already assigned keeps reading when the list names it again: the leader's copy of its progress trails
     /// what it has read, and reopening there would read it again.
     #[test]
-    fn a_hold_named_again_is_left_reading() {
-        let held = Held::default();
+    fn an_assignment_named_again_is_left_reading() {
+        let assigned = Assigned::default();
         let fake = Ledgered {
             records: FakeSource::new([record(1)]),
             ..Default::default()
         };
-        let (mut source, opened) = held_over(&held, &fake);
-        held.apply(1, vec![hold(Some("first"))]);
+        let (mut source, opened) = assigned_source(&assigned, &fake);
+        assigned.apply(1, vec![assignment(Some("first"))]);
         assert_eq!(poll(&mut source), vec![1]);
-        held.apply(1, vec![hold(Some("later"))]);
+        assigned.apply(1, vec![assignment(Some("later"))]);
         fake.records.requeue([record(2)]);
         assert_eq!(poll(&mut source), vec![2]);
-        assert_eq!(*opened.lock(), 1, "a hold named again was reopened");
+        assert_eq!(*opened.lock(), 1, "an assignment named again was reopened");
     }
 
     fn progress(added: usize, removed: usize, cursor: Option<&str>) -> SourceProgress {
@@ -992,62 +998,62 @@ mod tests {
     }
 
     /// A grant is made only with its ledger. Without one, or with one that cannot be read, the source stays
-    /// unheld, and the runtime says so once it has applied the frame, for the supervisor to offer it again.
+    /// unassigned, and the runtime says so once it has applied the frame, for the supervisor to offer it again.
     #[test]
     fn a_grant_without_its_ledger_is_not_made() {
-        let held = Held::default();
+        let assigned = Assigned::default();
         let fake = Ledgered::default();
-        let (mut source, opened) = held_over(&held, &fake);
-        let with_ledger = |file: Option<std::path::PathBuf>| Holding {
-            hold: Hold {
+        let (mut source, opened) = assigned_source(&assigned, &fake);
+        let with_ledger = |file: Option<std::path::PathBuf>| Granted {
+            assignment: Assignment {
                 key: key(),
                 cursor: None,
             },
             ledger_file: file,
         };
 
-        held.apply(4, vec![with_ledger(None)]);
-        assert_eq!(held.applied(), 4);
+        assigned.apply(4, vec![with_ledger(None)]);
+        assert_eq!(assigned.applied(), 4);
         assert!(
-            held.holding().is_empty(),
+            assigned.granted().is_empty(),
             "a source whose ledger was not handed over was granted"
         );
 
-        held.apply(
+        assigned.apply(
             5,
             vec![with_ledger(Some(std::path::PathBuf::from(
                 "/nonexistent/ledger.ndjson",
             )))],
         );
-        assert_eq!(held.applied(), 5);
+        assert_eq!(assigned.applied(), 5);
         assert!(
-            held.holding().is_empty(),
+            assigned.granted().is_empty(),
             "a source whose ledger could not be read was granted"
         );
         assert!(poll(&mut source).is_empty());
         assert_eq!(*opened.lock(), 0);
 
-        held.apply(6, vec![hold(None)]);
-        assert_eq!(held.holding(), vec![key()]);
+        assigned.apply(6, vec![assignment(None)]);
+        assert_eq!(assigned.granted(), vec![key()]);
     }
 
     /// Every ledger file a frame hands over is removed, whether or not it grants anything: one for a source this
-    /// runtime does not deploy, and one for a source it already holds, included.
+    /// runtime does not deploy, and one for a source already assigned to it, included.
     #[test]
     fn a_ledger_file_is_removed_whatever_the_grant_comes_to() {
-        let held = Held::default();
+        let assigned = Assigned::default();
         let fake = Ledgered::default();
-        let (_source, _) = held_over(&held, &fake);
-        held.apply(1, vec![hold(None)]);
+        let (_source, _) = assigned_source(&assigned, &fake);
+        assigned.apply(1, vec![assignment(None)]);
 
-        let again = hold(Some("again"));
-        let mut elsewhere = hold(None);
-        elsewhere.hold.key.source = "not-deployed".to_string();
+        let again = assignment(Some("again"));
+        let mut elsewhere = assignment(None);
+        elsewhere.assignment.key.source = "not-deployed".to_string();
         let files: Vec<std::path::PathBuf> = [&again, &elsewhere]
             .iter()
             .filter_map(|h| h.ledger_file.clone())
             .collect();
-        held.apply(2, vec![again, elsewhere]);
+        assigned.apply(2, vec![again, elsewhere]);
         for file in files {
             assert!(!file.exists(), "{} was left behind", file.display());
         }
@@ -1056,7 +1062,7 @@ mod tests {
     /// A ledger is parsed a line at a time, blank lines skipped, and a line that is not an entry refuses the grant.
     #[test]
     fn a_ledger_is_read_line_by_line_and_refused_whole_on_a_bad_line() {
-        let dir = std::env::temp_dir().join(format!("smeltr-held-lines-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("smeltr-assigned-lines-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let good = dir.join("good.ndjson");
         let lines: String = (0..1000)
@@ -1068,54 +1074,54 @@ mod tests {
         assert_eq!(read.len(), 1000);
         assert_eq!(read[999].item, "i999");
 
-        let held = Held::default();
+        let assigned = Assigned::default();
         let fake = Ledgered::default();
-        let (_source, _) = held_over(&held, &fake);
+        let (_source, _) = assigned_source(&assigned, &fake);
         let bad = dir.join("bad.ndjson");
         std::fs::write(&bad, "{\"item\":\"a\",\"entry\":\"e\"}\nnot an entry\n").unwrap();
-        let mut holding = hold(None);
-        holding.ledger_file = Some(bad.clone());
-        held.apply(1, vec![holding]);
-        assert!(held.holding().is_empty(), "a ledger with a bad line was granted");
+        let mut granted = assignment(None);
+        granted.ledger_file = Some(bad.clone());
+        assigned.apply(1, vec![granted]);
+        assert!(assigned.granted().is_empty(), "a ledger with a bad line was granted");
         assert!(!bad.exists(), "a refused ledger was left behind");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Past the bound, held sources read nothing new while what they read still commits and reports; they read
+    /// Past the bound, assigned sources read nothing new while what they read still commits and reports; they read
     /// again only once the backlog has eased to the lower mark, and while the supervisor says its own is full.
     #[test]
     fn a_full_backlog_stops_the_read_until_it_eases() {
-        let held = Held::default();
+        let assigned = Assigned::default();
         let fake = Ledgered {
             records: FakeSource::new([record(1)]),
             ..Default::default()
         };
-        let (mut source, _) = held_over(&held, &fake);
-        held.apply(1, vec![hold(None)]);
+        let (mut source, _) = assigned_source(&assigned, &fake);
+        assigned.apply(1, vec![assignment(None)]);
         assert_eq!(poll(&mut source), vec![1]);
 
         // Two progresses, one entry each: the first below the lower mark, the rest above it.
         let first = progress_weighing("a", BACKLOG_FULL - BACKLOG_EASED - 10);
-        held.untake_progress(vec![first, progress_weighing("a", BACKLOG_EASED + 10)]);
+        assigned.untake_progress(vec![first, progress_weighing("a", BACKLOG_EASED + 10)]);
         fake.records.requeue([record(2)]);
         assert!(poll(&mut source).is_empty(), "a full backlog still read");
-        assert!(held.paused());
+        assert!(assigned.paused());
         source.commit(&[BATCH]).expect("a commit");
         assert_eq!(fake.records.committed().len(), 1, "a full backlog stopped a commit");
 
         // Taken down to between the marks: still paused, so a backlog at the bound does not flap.
-        assert_eq!(held.take_progress(1).len(), 1);
+        assert_eq!(assigned.take_progress(1).len(), 1);
         assert!(poll(&mut source).is_empty(), "the read resumed above the lower mark");
-        let _ = held.take_progress(usize::MAX);
+        let _ = assigned.take_progress(usize::MAX);
         assert_eq!(poll(&mut source), vec![2], "an eased backlog did not resume the read");
 
-        held.set_upstream_backlogged(true);
+        assigned.set_upstream_backlogged(true);
         fake.records.requeue([record(3)]);
         assert!(
             poll(&mut source).is_empty(),
             "the supervisor's full backlog did not stop the read"
         );
-        held.set_upstream_backlogged(false);
+        assigned.set_upstream_backlogged(false);
         assert_eq!(poll(&mut source), vec![3]);
     }
 
