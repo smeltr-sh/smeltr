@@ -39,6 +39,7 @@ fn open(
     let config = IcebergDestinationConfig {
         other_keys: Default::default(),
         changes: TableChanges::ALL,
+        count_distinct_values: true,
         catalog: polaris.catalog(),
         warehouse: Some(live::POLARIS_CATALOG.to_string()),
         sign_in: CatalogSignIn::ClientCredentials {

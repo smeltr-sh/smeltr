@@ -9,6 +9,7 @@
   import TableSettings, { tableModified } from './TableSettings.svelte';
   import TableDelivery, { tableDeliveryModified } from './TableDelivery.svelte';
   import Field from './Field.svelte';
+  import Toggle from './Toggle.svelte';
   import Nested from './Nested.svelte';
   import UrlField from './UrlField.svelte';
   import TlsFields from './TlsFields.svelte';
@@ -167,7 +168,10 @@
 {/if}
 <TlsFields value={d} farEnd="destination" />
 <Advanced
-  modified={tableModified(d) || storageModified(d) || tableDeliveryModified(d)}
+  modified={tableModified(d) ||
+    d.countDistinctValues === false ||
+    storageModified(d) ||
+    tableDeliveryModified(d)}
   errors={(partitionError !== undefined ? 1 : 0) + (regionRefusal(d) ? 1 : 0)}
 >
   <TableSettings value={d}>
@@ -191,6 +195,20 @@
       />
     </Field>
   </TableSettings>
+  <Field optional field="countDistinctValues" label="count distinct values">
+    {#snippet help()}
+      Turn this off if no query engine uses the table's distinct-value counts. A distinct-value
+      count estimates how many different values a column contains. Smeltr updates the counts as it
+      commits rows.
+    {/snippet}
+    <Toggle
+      bind:checked={
+        () => d.countDistinctValues !== false,
+        (on) => (d.countDistinctValues = on ? undefined : false)
+      }
+      ariaLabel="count distinct values"
+    />
+  </Field>
   <ConnectorAccess store="iceberg" value={d} show="credential" />
   <ConnectorAccess
     store="iceberg"

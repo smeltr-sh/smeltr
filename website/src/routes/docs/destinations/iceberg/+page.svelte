@@ -86,8 +86,8 @@
       route.
     </li>
     <li>
-      <code>maintainTable</code> expires snapshots, compacts small files, removes orphan files and counts
-      distinct values. Turn it off if another tool maintains the table.
+      <code>maintainTable</code> expires snapshots, compacts small files and removes orphan files. Turn
+      it off if another tool maintains the table.
     </li>
   </ul>
   <h2 id="sign-in">Grant access</h2>
@@ -210,8 +210,8 @@
   <p>All workers can continue writing to the table.</p>
   <p>
     Setting <code>gc.enabled</code> to <code>false</code> stops snapshot expiry and orphan removal.
-    Smeltr can still compact files and count distinct values. To stop all of this, turn off
-    <code>maintainTable</code>. Smeltr skips every task for
+    Smeltr can still compact files. To stop all three tasks, turn off <code>maintainTable</code>.
+    Smeltr skips every task for
     <a
       href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html"
       >Amazon S3 Tables, which manages its own maintenance</a
@@ -250,7 +250,7 @@
   <p>
     A distinct-value count estimates how many different values a column contains. For example, if
     <code>region</code> contains <code>east</code>, <code>west</code>, and <code>east</code>, it has
-    two distinct values. With <code>maintainTable</code> on, Smeltr updates these counts as it commits
+    two distinct values. With <code>countDistinctValues</code> on, Smeltr updates these counts as it commits
     rows. Query engines can use them to plan queries.
   </p>
   <p>

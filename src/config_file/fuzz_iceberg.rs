@@ -476,6 +476,7 @@ fn known(rng: &mut Rng) -> Case {
     ]
     .into_iter()
     .chain(TABLE_CHANGES)
+    .chain([("countDistinctValues", TABLE_CHANGES[0].1)])
     {
         if rng.chance(2) {
             let (v, bad) = take(rng, pool);
@@ -584,7 +585,8 @@ fn garbage(rng: &mut Rng) -> Case {
         ("stallAfterSecs", STALL_AFTERS),
         ("fileIntervalSecs", FILE_INTERVALS),
     ])
-    .chain(TABLE_CHANGES);
+    .chain(TABLE_CHANGES)
+    .chain([("countDistinctValues", TABLE_CHANGES[0].1)]);
     for (key, pool) in rows {
         // The fields every table names are there most of the time, so the rules past their absence are reached.
         let required = matches!(key, "catalog" | "namespace" | "table");
@@ -662,6 +664,10 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     if c.partition_by != terms {
         return Err(format!("built partitionBy {:?}", c.partition_by));
     }
+    let counts = case.dest.get("countDistinctValues").and_then(Value::as_bool);
+    if c.count_distinct_values != counts.unwrap_or(true) {
+        return Err(format!("built countDistinctValues {}", c.count_distinct_values));
+    }
     let sign_in_ok = match &c.sign_in {
         CatalogSignIn::SigV4 { signing_name } => {
             Some(signing_name.clone()) == text(case, "signingName")
@@ -724,7 +730,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
 }
 
 /// Every option of an Iceberg destination, by its name in the file.
-const OPTIONS: [&str; 30] = [
+const OPTIONS: [&str; 31] = [
     "catalog",
     "warehouse",
     "namespace",
@@ -755,6 +761,7 @@ const OPTIONS: [&str; 30] = [
     "autoCreate",
     "evolveSchema",
     "maintainTable",
+    "countDistinctValues",
 ];
 
 /// How the accepted or refused destination signs in to its catalog, by the fields it names.
@@ -798,7 +805,12 @@ fn run(seeds: std::ops::Range<u64>, generate: fn(&mut Rng) -> Case, expected: Ve
 fn known_iceberg_configs_get_the_verdict_their_check_gives() {
     // Every field the rules refuse at, which is every option but those every value of the right type is one of.
     let refusals = (OPTIONS.iter())
-        .filter(|o| !matches!(**o, "compression" | "autoCreate" | "evolveSchema" | "maintainTable"))
+        .filter(|o| {
+            !matches!(
+                **o,
+                "compression" | "autoCreate" | "evolveSchema" | "maintainTable" | "countDistinctValues"
+            )
+        })
         .map(|o| format!("refused at {o}"));
     let verdicts = ["none", "bearer", "client credentials", "aws"]
         .into_iter()

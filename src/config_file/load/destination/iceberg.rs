@@ -1,6 +1,7 @@
 use super::super::clouds::AccessDto;
 use super::super::shared::*;
 use super::DestinationSpec;
+use crate::config_file::dto;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -65,6 +66,9 @@ pub struct IcebergDestinationDto {
     other_keys_column: Option<String>,
     #[serde(flatten)]
     changes: TableChangesDto,
+    /// Whether each commit adds its rows to the table's distinct-value counts. Absent is on.
+    #[serde(default = "dto::on", skip_serializing_if = "dto::is_on")]
+    count_distinct_values: bool,
     #[serde(flatten, default)]
     unknown: NoUnknownKeys,
 }
@@ -97,6 +101,7 @@ impl DestinationSpec for IcebergDestinationDto {
             other_keys,
             other_keys_column,
             changes: _,
+            count_distinct_values: _,
         } = self;
         let id = d.id.as_str();
         check_compression_level(id, *compression, *compression_level, Compressor::Parquet, errors);
@@ -237,6 +242,7 @@ impl DestinationSpec for IcebergDestinationDto {
             other_keys,
             other_keys_column,
             changes,
+            count_distinct_values,
         } = self;
         DestinationKind::Iceberg(IcebergDestinationConfig {
             catalog: catalog.trim().to_string(),
@@ -270,6 +276,7 @@ impl DestinationSpec for IcebergDestinationDto {
             file_interval: std::time::Duration::from_secs(file_interval_secs.0),
             other_keys: to_other_keys(*other_keys, other_keys_column),
             changes: changes.to_plan(),
+            count_distinct_values: *count_distinct_values,
         })
     }
 

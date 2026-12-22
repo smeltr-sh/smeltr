@@ -690,6 +690,8 @@ pub struct IcebergDestinationConfig {
     /// What the table holds of an object's other keys.
     pub other_keys: OtherKeys,
     pub changes: TableChanges,
+    /// Whether each data commit adds its rows to the table's distinct-value counts.
+    pub count_distinct_values: bool,
 }
 
 /// What a table destination may change of its table. When the table needs a change the destination may not make, the

@@ -1055,9 +1055,9 @@ impl IcebergCommitter {
     }
 
     /// The field ids of the columns whose distinct values each data file sketches: the first [`SKETCHED_COLUMNS`]
-    /// top-level ones of a primitive type, and none with `maintainTable` off.
+    /// top-level ones of a primitive type, and none with `countDistinctValues` off.
     fn sketched(&self) -> Vec<i32> {
-        if !self.config.changes.maintain_table {
+        if !self.config.count_distinct_values {
             return Vec::new();
         }
         (self.fit.schema.fields.iter())
@@ -2005,6 +2005,7 @@ mod tests {
             in_flight: 2,
             max_object_bytes: 1 << 20,
             file_interval: Duration::from_secs(60),
+            count_distinct_values: true,
         }
     }
 
@@ -2787,7 +2788,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tables_files_sketch_its_first_columns_only_where_this_worker_maintains_it() {
+    fn a_tables_files_sketch_its_first_columns_only_with_count_distinct_values_on() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
         let fields: Vec<(String, DataType)> = (0..SKETCHED_COLUMNS + 5)
@@ -2804,7 +2805,7 @@ mod tests {
         let nested = maintained.fit.schema.fields[1].id;
         assert!(!ids.contains(&nested) && ids.contains(&maintained.fit.schema.fields[0].id));
 
-        config.changes.maintain_table = false;
+        config.count_distinct_values = false;
         assert_eq!(committer(&url, &config, &record, &store).sketched(), Vec::<i32>::new());
     }
 

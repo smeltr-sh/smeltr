@@ -2346,6 +2346,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             // snapshot.
             maintain_table: seed % 10 != 6,
         },
+        count_distinct_values: seed % 9 != 4,
     };
     let mut d = DestinationConfig {
         id: crate::core::id::DestId::new(0),

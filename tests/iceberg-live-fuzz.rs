@@ -573,6 +573,7 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
         max_object_bytes: case.max_object_bytes,
         file_interval: case.file_interval,
         changes: case.changes,
+        count_distinct_values: true,
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([
