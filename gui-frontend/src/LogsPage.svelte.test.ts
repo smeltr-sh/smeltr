@@ -88,7 +88,11 @@ describe('the Logs page', () => {
     box.value = 'ord';
     box.dispatchEvent(new Event('input', { bubbles: true }));
     flushSync();
-    expect(target.querySelector('[role="option"]')?.textContent).toContain('source:orders');
+    const offered = target.querySelector('[role="option"]')!;
+    expect(offered.textContent).toContain('source:orders');
+    // What a browser sends a row that lands under a still pointer.
+    offered.dispatchEvent(new MouseEvent('mouseenter'));
+    flushSync();
     press('Enter');
     expect(location.hash).toBe('#/status/logs?q=ord');
     press('ArrowDown');

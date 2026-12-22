@@ -174,7 +174,7 @@
               pick(item);
             }}
             onkeydown={(e) => e.key === 'Enter' && pick(item)}
-            onmouseenter={() => (active = index)}
+            onmousemove={() => (active = index)}
           >
             {@render option?.(item)}
           </li>
