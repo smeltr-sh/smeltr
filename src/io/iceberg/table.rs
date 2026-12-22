@@ -949,7 +949,12 @@ impl Committer for IcebergCommitter {
                     "the commit's answer was lost, and the table is looked at before committing again: {why}"
                 )))
             }
-            Err(CommitFailure::Failed(why)) => Err(CommitError::Transient(why)),
+            Err(CommitFailure::Failed(why)) => {
+                // The table may have changed since it was last read, as when it is upgraded to format version 3. The
+                // next attempt goes by the table as it is now.
+                self.reload().map_err(CommitError::Transient)?;
+                Err(CommitError::Transient(why))
+            }
         }
     }
 }
@@ -1751,7 +1756,16 @@ mod tests {
                         return (409, json!({"error": {"message": "requirement failed"}}));
                     }
                 }
-                for update in body["updates"].as_array().unwrap() {
+                let updates = body["updates"].as_array().unwrap();
+                // As Iceberg's `TableMetadata.addSnapshot` refuses one.
+                if table.format_version >= ROW_LINEAGE_VERSION
+                    && (updates.iter())
+                        .any(|u| u["action"] == "add-snapshot" && u["snapshot"]["first-row-id"].is_null())
+                {
+                    let message = "Cannot add a snapshot: first-row-id is null";
+                    return (400, json!({"error": {"message": message}}));
+                }
+                for update in updates {
                     apply(table, update, backdate_ms);
                 }
                 fake.commits += 1;
@@ -2462,6 +2476,28 @@ mod tests {
             .collect();
         ranges.sort();
         assert_eq!(ranges, [(100, 104), (104, 109), (109, 112), (112, 118)]);
+    }
+
+    #[test]
+    fn a_table_upgraded_to_version_3_while_it_is_open_takes_the_commit_after_the_one_it_refuses() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &[]);
+        let mut committer = committer(&url, &config, &st(&[("host", DataType::Str)]), &store);
+        committer.commit(&[file(&committer, &[], 3)]).unwrap();
+        fake.lock().table.as_mut().unwrap().format_version = 3;
+
+        let files = [file(&committer, &[], 4)];
+        let Err(CommitError::Transient(why)) = committer.commit(&files) else {
+            panic!("a snapshot without row ids must be refused");
+        };
+        assert!(why.contains("first-row-id is null"), "{why}");
+        committer.commit(&files).unwrap();
+
+        let table = fake.lock().table.clone().unwrap();
+        let rows: Vec<_> = table.snapshots.iter().map(|s| (s.first_row_id, s.added_rows)).collect();
+        assert_eq!(rows, [(None, None), (Some(0), Some(7))]);
     }
 
     #[test]
