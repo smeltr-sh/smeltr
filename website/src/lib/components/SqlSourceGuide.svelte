@@ -179,7 +179,13 @@
       <code>batch</code> below 100,000, raise it. Otherwise, choose another mode.
     </dd>
     <dt><strong>This poll's result is too large</strong></dt>
-    <dd>Lower <code>batch</code>, or read fewer or narrower fields.</dd>
+    <dd>
+      Read fewer or narrower fields, or filter out rows in the query. In Incrementing and Updated
+      at, many rows that share one position value can also cause this. Add a field to <code
+        >position</code
+      >
+      that tells those rows apart, such as an id.
+    </dd>
     <dt><strong>The position's first column is of a type smeltr reads only as text</strong></dt>
     <dd>
       Cast the column in the query to a type in the table under
@@ -252,17 +258,20 @@
   </p>
   <p>
     In Incrementing and Updated at, the source sends rows while the database is still returning
-    them. If the destination falls behind and the source has no room for more rows for 10 seconds,
-    the source stops the statement. A slow destination therefore cannot keep a transaction open for
-    long. Once it has room, the source continues after the last row it sent.
+    them. If the destination falls behind, the source waits for room, for at most 10 seconds in
+    total during one statement. After that, it stops the statement. A slow destination therefore
+    cannot keep a transaction open for long. Once it has room, the source continues after the last
+    row it sent.
   </p>
   <p>
     In Comparing and Every poll, the source reads a poll's whole result before it sends any of it.
-    The worker's memory limits how large that result can be. The source has the database stop a
-    statement after 290 seconds, or sooner if the database's own limit is shorter, and drops a
-    connection that has not answered in 300. After a failure, the source asks again after one
-    second, then waits twice as long each time, up to five minutes. It opens a new connection after
-    one breaks.
+    The worker's memory limits how large that result can be.
+  </p>
+  <p>
+    In every mode, the source has the database stop a statement after 290 seconds, or sooner if the
+    database's own limit is shorter, and drops a connection that has not answered in 300. After a
+    failure, the source asks again after one second, then waits twice as long each time, up to five
+    minutes. It opens a new connection after one breaks.
   </p>
 
   <h2 id="see-also">See also</h2>

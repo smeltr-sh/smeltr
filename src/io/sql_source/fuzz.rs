@@ -41,6 +41,7 @@ impl Row {
 #[derive(Clone, Copy, Debug)]
 enum Fault {
     Fails,
+    FailsPartway,
     TooLarge,
     Late,
     NullPosition,
@@ -49,8 +50,9 @@ enum Fault {
     TwoColumnsOneName,
 }
 
-const FAULTS: [Fault; 7] = [
+const FAULTS: [Fault; 8] = [
     Fault::Fails,
+    Fault::FailsPartway,
     Fault::TooLarge,
     Fault::Late,
     Fault::NullPosition,
@@ -66,6 +68,8 @@ struct Db {
     settle: Option<u32>,
     position: Vec<String>,
     fault: Option<Fault>,
+    /// A statement ended because its source kept it waiting.
+    stopped: bool,
 }
 
 impl Db {
@@ -182,8 +186,17 @@ impl Driver for Fake {
     }
 
     fn run(&mut self, statement: &Statement, values: &[Value], held: &DriverGrant) -> Result<Rows, String> {
+        let partway = matches!(self.db.lock().fault, Some(Fault::FailsPartway));
         let rows = self.rows(statement, values)?;
-        held_whole(held, rows)
+        let end = match partway {
+            true => Err("the server is shutting down".into()),
+            false => Ok(()),
+        };
+        let read = read_as_driver(held, rows, end);
+        if read.as_ref().is_err_and(|e| *e == Failed::Stopped.said()) {
+            self.db.lock().stopped = true;
+        }
+        read
     }
 
     fn describe(&mut self, _: &Statement) -> Result<Vec<Described>, String> {
@@ -243,8 +256,8 @@ struct Case {
     /// Whether the mode reads updates again.
     updates: bool,
     batch: u32,
-    /// The rows of a piece.
-    piece: usize,
+    /// When a piece ends, and how long a statement waits.
+    piece: PieceLimits,
     dialect: Dialect,
     last_filter: bool,
     x_type: DataType,
@@ -320,7 +333,11 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
         mode,
         updates,
         batch: *rng.pick(&[1, 2, 3, 5, 8, 20]),
-        piece: *rng.pick(&[1, 2, 5, PIECE.rows]),
+        piece: PieceLimits {
+            rows: *rng.pick(&[1, 2, 5, PIECE.rows]),
+            wait: *rng.pick(&[Duration::ZERO, Duration::from_micros(200), PIECE.wait]),
+            ..PIECE
+        },
         dialect,
         last_filter,
         x_type,
@@ -458,6 +475,9 @@ impl Run<'_> {
         if self.source.running.is_some() {
             self.coverage.reach("a statement outlasts the poll");
         }
+        if std::mem::take(&mut self.db.lock().stopped) {
+            self.coverage.reach("a statement its source stopped");
+        }
         if self.source.streamed > 0 {
             self.coverage.reach("a result in pieces");
         }
@@ -528,7 +548,7 @@ impl Run<'_> {
             &MemoryBank::new(0),
             &crate::io::ledger::tests::folder("sql-fuzz"),
         );
-        self.source.piece.rows = self.case.piece;
+        self.source.piece = self.case.piece;
         let known = self.source.from_known;
         self.source
             .resume(self.kept.clone())
@@ -577,6 +597,7 @@ fn engine_seed(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
         settle,
         position,
         fault: None,
+        stopped: false,
     }));
     let text = match case.last_filter {
         true => "SELECT id, t, name, ver, x FROM events WHERE :last.t IS NULL OR t >= :last.t",
@@ -630,7 +651,7 @@ fn engine_seed(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
         begun,
         case,
     };
-    run.source.piece.rows = run.case.piece;
+    run.source.piece = run.case.piece;
     for _ in 0..run.rng.below(30) {
         run.change();
     }
@@ -772,6 +793,7 @@ fn every_mode_reads_every_row_it_promises_whatever_the_database_does() {
             "a statement outlasts the poll",
             "a poll waits out its backoff",
             "a result in pieces",
+            "a statement its source stopped",
             "a wide read",
             "a failed poll",
             "a record over the bytes alone",

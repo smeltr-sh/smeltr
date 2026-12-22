@@ -58,7 +58,8 @@ struct PieceLimits {
     /// A piece may end once it holds this many rows, or this many bytes.
     rows: usize,
     bytes: usize,
-    /// How long a statement waits for its source to take a piece, or for room to read the next row.
+    /// How long a statement that hands over pieces waits for its source in total: for it to take them, and for room
+    /// to read the next row.
     wait: Duration,
 }
 
@@ -77,19 +78,29 @@ pub(crate) fn held(row: &[Value]) -> usize {
     std::mem::size_of::<Vec<Value>>() + row.iter().map(Value::held).sum::<usize>()
 }
 
-/// `rows` read as a driver reads them: a driver's answer for a test.
+/// The failure of a statement whose rows are not all read. The rest are still coming, and a new connection is quicker
+/// than reading them.
+fn unread(text: String) -> Failure {
+    Failure {
+        text,
+        broken: true,
+        found_closed: false,
+    }
+}
+
+/// `rows` read as a driver reads them, and then `end`: a driver's answer for a test.
 #[cfg(test)]
-pub(crate) fn held_whole(held: &DriverGrant, rows: Rows) -> Result<Rows, String> {
+fn read_as_driver(held: &DriverGrant, rows: Rows, end: Result<(), String>) -> Result<Rows, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
         .unwrap();
     runtime.block_on(async {
-        let mut attempt = held.attempt(rows.columns, rows.as_text)?;
+        let mut attempt = held.attempt(rows.columns, rows.as_text).map_err(|e| e.text)?;
         for row in rows.rows {
             attempt.push(row).await.map_err(|e| e.text)?;
         }
-        Ok(attempt.answered())
+        end.map(|()| attempt.answered())
     })
 }
 
@@ -155,10 +166,10 @@ impl DriverGrant {
 
     /// Takes the grant for one attempt at the statement, whose result has `columns`, those in `as_text` read as text.
     /// One attempt runs at a time. Err once an attempt has handed over a piece.
-    pub(crate) fn attempt(&self, columns: Vec<String>, as_text: Vec<String>) -> Result<Attempt, String> {
+    pub(crate) fn attempt(&self, columns: Vec<String>, as_text: Vec<String>) -> Result<Attempt, Failure> {
         let mut handed = self.0.borrow_mut();
         if handed.handed_over {
-            return Err("the connection closed while the result was being read".into());
+            return Err(unread("the connection closed while the result was being read".into()));
         }
         let grant = handed.grant.take().expect("one attempt at a time");
         handed.stopped = None;
@@ -167,6 +178,9 @@ impl DriverGrant {
         Ok(Attempt {
             from: self.share(),
             position: position.collect(),
+            // A statement that takes its result whole runs again from the start if it ends early, so only the call's
+            // own timeout limits its wait.
+            wait: (handed.pieces.as_ref()).map_or(Duration::MAX, |_| handed.limits.wait),
             pieces: handed.pieces.clone(),
             limits: handed.limits,
             base: grant.bytes(),
@@ -203,6 +217,8 @@ pub(crate) struct Attempt {
     from: DriverGrant,
     pieces: Option<Pieces>,
     limits: PieceLimits,
+    /// How much longer the attempt may wait for its source.
+    wait: Duration,
     /// The index of each column of the source's position.
     position: Vec<usize>,
     grant: MemoryGrant,
@@ -217,16 +233,18 @@ pub(crate) struct Attempt {
 
 impl Attempt {
     /// Takes a row the database sent, first handing the source the rows before it when they are a piece. Err once the
-    /// attempt must stop: the source has no room for the row, could never hold the result, or has not taken a piece for
-    /// [`PieceLimits::wait`]. Why is also kept for the source ([`Handed::stopped`]).
+    /// attempt must stop: the source has no room for the row, could never hold the result, or has kept it waiting for
+    /// [`PieceLimits::wait`] in total. Why is also kept for the source ([`Handed::stopped`]).
     pub(crate) async fn push(&mut self, row: Vec<Value>) -> Result<(), Failure> {
-        let wait = self.limits.wait;
+        let began = Instant::now();
+        let wait = self.wait;
         let taken = async {
             self.hand_over_before(&row).await?;
             Ok(self.grant.grow_from(self.claim.as_mut(), held(&row)).await?)
         };
         let stopped = match tokio::time::timeout(wait, taken).await {
             Ok(Ok(())) => {
+                self.wait = wait.saturating_sub(began.elapsed());
                 self.read.rows.push(row);
                 return Ok(());
             }
@@ -235,12 +253,7 @@ impl Attempt {
         };
         let text = stopped.said();
         self.from.0.borrow_mut().stopped = Some(stopped);
-        // The rest of the result is still coming; a new connection is quicker than reading it.
-        Err(Failure {
-            text,
-            broken: true,
-            found_closed: false,
-        })
+        Err(unread(text))
     }
 
     /// Hands the source the rows read, when they are a piece and `next` is not at the last one's position.
@@ -293,9 +306,7 @@ impl Drop for Attempt {
 
 /// Why a driver stops reading a result its source could never hold.
 pub(crate) fn too_large(e: &TooLarge) -> String {
-    format!(
-        "this poll's result is too large: {e}; make `batch` smaller so a poll reads fewer rows, or read fewer or narrower fields"
-    )
+    format!("this poll's result is too large: {e}; read fewer or narrower fields, or filter out rows in the query")
 }
 
 /// A result: its columns' names, and each row's values in that order.
@@ -365,7 +376,7 @@ pub trait Driver: Send {
     fn dialect(&self) -> Dialect;
 
     /// Runs `statement` in a read-only transaction, `values[n]` bound to placeholder `n + 1`, taking what its rows
-    /// hold of the grant `held`, row by row ([`Attempt::hold`]). A connection that broke is opened again here. Err is
+    /// hold of the grant `held`, row by row ([`Attempt::push`]). A connection that broke is opened again here. Err is
     /// the database's own message, or [`too_large`] for a result the source could never hold.
     fn run(&mut self, statement: &Statement, values: &[Value], held: &DriverGrant) -> Result<Rows, String>;
 
@@ -564,7 +575,7 @@ pub struct SqlSource<D: Driver> {
     /// The source's account of the sources' bank: its reserve, and what it borrows.
     account: Arc<MemoryAccount>,
     /// The grant of `account` that holds the pending rows. A poll holds its rows in a grant of its own, joined to this
-    /// one when it answers, so a poll can run while the last poll's rows are still being handed out.
+    /// one as it hands them over, so a poll can run while the last poll's rows are still being handed out.
     held: MemoryGrant,
     /// The claim that holds the source's place in line for room past its reserve, taken by a poll that got none. It is
     /// held until that poll's rows are read, and goes to the driver with the poll's grant.
@@ -746,8 +757,8 @@ impl<D: Driver + 'static> SqlSource<D> {
         names
     }
 
-    /// Runs the next poll on a thread of its own; the rows it reads are held in a grant of their own until it hands them
-    /// over.
+    /// Runs the next poll on a thread of its own; the rows it reads are held in a grant of their own until it hands
+    /// them over.
     fn start(&mut self) {
         let found = self.finding_statement();
         self.finding_from = found.is_some();
@@ -1260,7 +1271,7 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
     }
 
     fn held_bytes(&self) -> Option<u64> {
-        // The rows a running poll reads are not counted here until it answers.
+        // The rows a running poll reads are not counted here until it hands them over.
         Some(self.held.bytes() as u64)
     }
 
@@ -1415,6 +1426,8 @@ mod tests {
         panic_next: Arc<Mutex<bool>>,
         /// When set, each run answers only once a signal comes through it.
         gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+        /// When set, the next run fails with it once its rows are read.
+        fail_after_rows: Arc<Mutex<Option<String>>>,
         /// How many statements have ended.
         ended: Arc<Mutex<usize>>,
     }
@@ -1455,7 +1468,8 @@ mod tests {
                 gate.recv().unwrap();
             }
             let rows = self.answers.lock().pop_front().unwrap_or_else(|| Ok(Rows::default()))?;
-            let read = held_whole(held, rows);
+            let end = self.fail_after_rows.lock().take().map_or(Ok(()), Err);
+            let read = read_as_driver(held, rows, end);
             *self.ended.lock() += 1;
             read
         }
@@ -1777,7 +1791,57 @@ mod tests {
         assert_eq!(ids(&poll(&mut s, 10)), [4]);
     }
 
-    /// A row of one piece that fails the poll stops the pieces after it, which would otherwise move the position past it.
+    #[test]
+    fn a_statement_waits_for_its_source_only_so_long_in_all() {
+        let account = MemoryBank::new(0).open(PAYLOAD_RESERVE as usize);
+        let (to, pieces) = mpsc::channel();
+        let handing = Pieces {
+            position: vec!["id".into()],
+            room: Arc::new(Semaphore::new(1)),
+            to,
+        };
+        let wait = Duration::from_secs(3);
+        let limits = PieceLimits { rows: 1, wait, ..PIECE };
+        let handed = DriverGrant::new(account.grant(), None, limits, Some(handing));
+        // Each piece is taken well within the wait, but all of them together are not.
+        let taking = std::thread::spawn(move || {
+            let mut taken = 0;
+            while let Ok(piece) = pieces.recv() {
+                std::thread::sleep(wait / 4);
+                drop(piece);
+                taken += 1;
+            }
+            taken
+        });
+        let rows = Rows {
+            columns: vec!["id".into(), "name".into()],
+            rows: (0..100).map(|i| row(i, "a")).collect(),
+            as_text: Vec::new(),
+        };
+        assert!(read_as_driver(&handed, rows, Ok(())).is_err());
+        assert!(matches!(handed.give_back().2, Some(Failed::Stopped)));
+        assert!((2..=6).contains(&taking.join().unwrap()));
+    }
+
+    #[test]
+    fn a_statement_the_database_ends_early_goes_on_after_the_last_piece() {
+        let driver = Scripted::default();
+        driver.answer(COLUMNS, (1..=3).map(|i| row(i, "a")).collect());
+        *driver.fail_after_rows.lock() = Some("the server is shutting down".into());
+        driver.answer(COLUMNS, vec![row(3, "a")]);
+        let mut s = source(&driver, by_id(), 100);
+        s.piece.rows = 1;
+        assert_eq!(ids(&poll(&mut s, 10)), [1]);
+        assert_eq!(ids(&poll(&mut s, 10)), [2]);
+        assert!(poll(&mut s, 10).is_empty());
+        assert!(s.connection_error().unwrap().contains("shutting down"));
+        s.pacer.retry_now();
+        assert_eq!(ids(&poll(&mut s, 10)), [3]);
+        assert_eq!(driver.last_asked().1, [Value::Int(2)]);
+    }
+
+    /// A row of one piece that fails the poll stops the pieces after it, which would otherwise move the position past
+    /// it.
     #[test]
     fn no_piece_after_a_failed_one_goes_out() {
         let driver = Scripted::default();
@@ -2255,16 +2319,19 @@ mod tests {
         );
     }
 
-    /// A source reading every poll remembers no ledger, so a result it could never hold says to make `batch` smaller.
+    /// A source reading every poll remembers no ledger, so a result it could never hold says how to make it smaller.
     #[test]
-    fn a_result_too_large_for_every_poll_says_to_make_the_batch_smaller() {
+    fn a_result_too_large_for_every_poll_says_how_to_make_it_smaller() {
         let driver = Scripted::default();
         let rows = PAYLOAD_RESERVE as usize / held(&row(0, "")) + 1;
         driver.answer(COLUMNS, (0..rows as i64).map(|i| row(i, "")).collect());
         let mut s = source(&driver, Mode::EveryPoll, 100);
         assert!(poll(&mut s, 10).is_empty());
         let error = s.connection_error().unwrap();
-        assert!(error.contains("make `batch` smaller"), "{error}");
+        assert!(
+            error.contains("read fewer or narrower fields, or filter out rows"),
+            "{error}"
+        );
     }
 
     #[test]

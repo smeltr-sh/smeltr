@@ -26,7 +26,8 @@ pub enum Encrypted {
 /// The longest a driver waits for the server to accept its connection.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// The longest a [`Shell`] waits on one open, and on one call's work. A poll's statement is bounded by its batch, so
-/// work past this is a database that has stopped answering, and the connection is dropped rather than waited on.
+/// work past this is a database that has stopped answering, or a whole result its source has no room for. The
+/// connection is dropped rather than waited on.
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// How much sooner than [`CALL_TIMEOUT`] the server stops a statement.
 pub(crate) const STATEMENT_MARGIN: Duration = Duration::from_secs(10);
@@ -35,6 +36,7 @@ pub(crate) const STATEMENT_MARGIN: Duration = Duration::from_secs(10);
 type Work<'c, T> = Pin<Box<dyn Future<Output = Result<T, Failure>> + 'c>>;
 
 /// Why a call's work failed, and whether the connection went with it.
+#[derive(Debug)]
 pub(crate) struct Failure {
     pub(crate) text: String,
     /// The connection is gone, or in a state not worth finding out: the next call opens another.
