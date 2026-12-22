@@ -483,6 +483,24 @@ pub(crate) mod helpers {
         out
     }
 
+    /// `map_i64` for a `Bool` column.
+    pub(crate) fn map_bool(
+        ctx: &mut Ctx,
+        len: usize,
+        inputs: &[Option<&Validity>],
+        mut f: impl FnMut(usize) -> Option<bool>,
+    ) -> Column {
+        let mut out = alloc_with_merged_validity(ctx, &DataType::Bool, len, inputs);
+        let o = out.bool_mut().expect("a bool column");
+        for i in 0..len {
+            let value = o.validity.is_valid(i).then(|| f(i)).flatten();
+            bits::set_row(o.values, i, value.unwrap_or(false));
+            o.validity.set_valid(i, value.is_some());
+        }
+        o.validity.recount();
+        out
+    }
+
     /// Every row is written: a pooled buffer is not zeroed.
     fn fill<T: Copy + Default>(o: FixedMut<'_, T>, len: usize, mut f: impl FnMut(usize) -> Option<T>) {
         for i in 0..len {
