@@ -13,7 +13,7 @@ document's systems.
 |---|---|
 | Columnar core, compiler, `Code` blocks, inlined functions, tail recursion, `while`, `break`/`continue`, early `return` (Columnar data model, Compiler, Language) | built |
 | Trailing commas, shorthand object keys (Language) | built |
-| `delete`, `move`, `drop()`, `unroll()`, `try`/`catch`/`finally`, `switch`, braceless `if`, `$ = e`, `Object.assign`; `json`, `kv`, `csv`, `grok`, `lookup`, `rest` as functions (Language, Compiler) | built; every GUI step lowers to code (`plan::lower`) |
+| `delete`, `move`, `drop()`, `unroll()`, `try`/`catch`/`finally`, `switch`, braceless `if`, `$ = e`, `Object.assign`; `json`, `kv`, `xml`, `csv`, `grok`, `lookup`, `rest` as functions (Language, Compiler) | built; every GUI step lowers to code (`plan::lower`) |
 | Types: `i64`, `f64`, `variant`, exceptions, function parameter and return types (Language, Compiler) | built |
 | The name tree: leaves, objects, unclaimed fields, open and closed objects (Compiler, Language, Columnar data model) | built |
 | Stdlib: variadic `push`/`insert`/`concat`/`min`/`max`, `+` on arrays; address functions; Elastic's enrichments (`parseUrl`, `registeredDomain`, `parseUserAgent`, hashes, `communityId`, ...) (Language) | built |

@@ -147,6 +147,7 @@ pub(crate) fn parser(
     let parse = match kind {
         ParserKind::Json { .. } => call("json", vec![text]),
         ParserKind::Cef { .. } => call("cef", vec![text]),
+        ParserKind::Xml { .. } => call("xml", vec![text]),
         ParserKind::KeyValue(c) => {
             let quote = c
                 .quote

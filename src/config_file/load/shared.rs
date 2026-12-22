@@ -1868,8 +1868,8 @@ pub(super) fn check_objects(id: &str, o: &ObjectSettingsDto, url: &str, tls: &Tl
         ObjectFormatDto::Parquet | ObjectFormatDto::Avro | ObjectFormatDto::Csv
     );
     check_other_keys(id, writes_record, o.other_keys, &o.other_keys_column, errors);
-    check_compression_level(id, o.compression, o.compression_level, o.format.compressor(), errors);
-    if o.format == ObjectFormatDto::Avro && o.compression == CompressionDto::Lz4 {
+    check_compression_level(id, o.compression(), o.compression_level, o.format.compressor(), errors);
+    if o.format == ObjectFormatDto::Avro && o.compression == Some(CompressionDto::Lz4) {
         errors.at("compression").push(format!(
             "destination {id:?} writes Avro compressed with lz4, which Avro has no codec for; use \"gzip\", \"snappy\", \"zstd\" or \"none\""
         ));
@@ -2986,7 +2986,7 @@ pub(super) fn check_compression_level(
     }
 }
 
-impl RequestCompressionDto {
+impl<const GZIP_BY_DEFAULT: bool> RequestCompressionDto<GZIP_BY_DEFAULT> {
     /// Refuses a codec other than none or gzip, and a level gzip does not take.
     pub(super) fn check(&self, id: &str, errors: &mut ItemErrors<'_>) {
         let Self {
@@ -3046,7 +3046,7 @@ pub(super) fn to_objects(cloud: Cloud, o: &ObjectSettingsDto, settings: &CloudSe
                 newlines: to_newlines(o.newlines),
             },
         },
-        compression: o.compression.to_plan(o.compression_level, o.format.compressor()),
+        compression: o.compression().to_plan(o.compression_level, o.format.compressor()),
         storage_class: settings.storage_class.clone(),
         in_flight: o.in_flight.0,
         max_object_bytes: o.max_object_bytes.0,

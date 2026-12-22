@@ -2297,10 +2297,9 @@ fn a_minimal_splunk_hec_destination_loads_with_the_defaults() {
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
 }
 
-/// Elasticsearch and Splunk HEC take the HTTP destination's compression: none unless set, gzip at a level, no other
-/// codec.
+/// Elasticsearch, Splunk HEC and OTLP compress with gzip by default, accept a gzip level and refuse any other codec.
 #[test]
-fn elasticsearch_and_splunk_hec_compress_with_gzip_alone() {
+fn elasticsearch_splunk_hec_and_otlp_compress_with_gzip_alone() {
     use smeltr::io::settings::{DestinationKind, IgzipLevel};
 
     let es = |extra: &str| {
@@ -2310,19 +2309,29 @@ fn elasticsearch_and_splunk_hec_compress_with_gzip_alone() {
             r#"{"id":"r","source":"s","pipeline":"p","deliver":[{"to":["out"]}]}"#,
         )
     };
+    let otlp = |extra: &str| {
+        cfg(
+            &format!(r#"{{"id":"out","type":"otlp","url":"https://collector:4318"{extra}}}"#),
+            EMPTY_PIPELINE,
+            r#"{"id":"r","source":"s","pipeline":"p","deliver":[{"to":["out"]}]}"#,
+        )
+    };
     let gzip = |json: &str| match &load_str(json).expect("must load").topology.destinations[0].kind {
         DestinationKind::Elasticsearch(e) => e.gzip,
         DestinationKind::SplunkHec(h) => h.gzip,
-        other => panic!("expected Elasticsearch or Splunk HEC, got {other:?}"),
+        DestinationKind::Otlp(o) => o.http.gzip,
+        other => panic!("expected Elasticsearch, Splunk HEC or OTLP, got {other:?}"),
     };
-    let configs: [&dyn Fn(&str) -> String; 2] = [&es, &hec_config];
+    let configs: [&dyn Fn(&str) -> String; 3] = [&es, &hec_config, &otlp];
     for config in configs {
         // At the current version, which no upgrade step brings a level into range for.
         let config = |extra: &str| {
             let current = format!(r#""version":{}"#, smeltr::config_file::CURRENT_VERSION);
             config(extra).replacen(r#""version":1"#, &current, 1)
         };
-        assert_eq!(gzip(&config("")), None);
+        assert_eq!(gzip(&config("")), IgzipLevel::new(1));
+        assert_eq!(gzip(&config(r#","compression":"none""#)), None);
+        assert_eq!(gzip(&config(r#","compressionLevel":3"#)), IgzipLevel::new(3));
         assert_eq!(gzip(&config(r#","compression":"gzip""#)), IgzipLevel::new(1));
         assert_eq!(
             gzip(&config(r#","compression":"gzip","compressionLevel":3"#)),
@@ -2331,7 +2340,7 @@ fn elasticsearch_and_splunk_hec_compress_with_gzip_alone() {
         for (extra, says) in [
             (r#","compression":"zstd""#, "none or gzip"),
             (r#","compression":"gzip","compressionLevel":4"#, "gzip takes levels"),
-            (r#","compressionLevel":3"#, "does not take"),
+            (r#","compression":"none","compressionLevel":3"#, "does not take"),
         ] {
             let e = refusal(&config(extra));
             assert!(e.contains(says), "{extra}: {e}");
@@ -2625,7 +2634,7 @@ fn a_minimal_iceberg_destination_loads_with_the_defaults() {
     assert_eq!(c.table, "access");
     assert!(c.partition_by.is_empty() && c.storage.is_none());
     assert!(system.topology.destinations[0].tls.is_none());
-    assert_eq!(c.compression, Compression::Zstd(3));
+    assert_eq!(c.compression, Compression::Zstd(1));
     assert_eq!(c.in_flight, 4);
     assert_eq!(c.max_object_bytes, 512 * 1024 * 1024);
     assert_eq!(system.topology.destinations[0].stall_after, Duration::from_secs(30));
@@ -2901,6 +2910,46 @@ fn a_minimal_s3_destination_loads_with_the_defaults() {
     assert!(s3.access.access_key().is_none() && s3.access.role().is_none());
     assert!(system.topology.named_secrets.is_empty());
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
+}
+
+/// A file destination that names no codec compresses with its format's default, at any level that codec takes: zstd for
+/// Parquet, gzip for the rest.
+#[test]
+fn a_file_destination_naming_no_codec_takes_its_formats_default() {
+    use smeltr::io::settings::Compression;
+
+    let gzip = |level| Compression::Gzip(GzipLevel::Igzip(IgzipLevel::new(level).unwrap()));
+    for (extra, expected) in [
+        ("", gzip(1)),
+        (r#","compressionLevel":0"#, gzip(0)),
+        (r#","format":"json""#, gzip(1)),
+        (r#","format":"text""#, gzip(1)),
+        (r#","format":"bytes""#, gzip(1)),
+        (r#","format":"avro""#, gzip(1)),
+        (r#","format":"csv""#, gzip(1)),
+        (r#","format":"parquet""#, Compression::Zstd(1)),
+        (r#","format":"parquet","compressionLevel":9"#, Compression::Zstd(9)),
+        (
+            r#","format":"parquet","compression":"gzip""#,
+            Compression::Gzip(GzipLevel::Zlib(6)),
+        ),
+    ] {
+        let system = load_str(&s3_config(extra)).expect("must load");
+        assert_eq!(objects(&system).compression, expected, "{extra}");
+    }
+}
+
+/// A Kafka destination that names no codec compresses with zstd at level 1.
+#[test]
+fn a_kafka_destination_naming_no_codec_compresses_with_zstd() {
+    use smeltr::io::settings::{Compression, DestinationKind};
+
+    let json = store_config(r#""type":"kafka","brokers":"b:9092","defaultTopic":"t""#, "");
+    let system = load_str(&json).expect("must load");
+    let DestinationKind::Kafka(k) = &system.topology.destinations[0].kind else {
+        panic!("expected a Kafka destination")
+    };
+    assert_eq!(k.compression, Compression::Zstd(1));
 }
 
 /// An optional setting given but empty is refused, and named, in the S3 and Azure Blob destinations.

@@ -137,6 +137,8 @@ fn parseint_parsefloat_and_round_work_end_to_end() {
         bare_hex = parseHex("ff");
         bad_hex = parseHex("zz");
         good_float = parseFloat("3.5");
+        bad_float = parseFloat("garbage");
+        infinite_float = parseFloat("1e400");
         rounded = round(2.6);
         "#,
     )]);
@@ -151,6 +153,8 @@ fn parseint_parsefloat_and_round_work_end_to_end() {
     assert!(rows[0].get("bad_hex").is_none(), "not hex: null");
     assert!(rows[0].get("bad_int").is_none(), "null fields are omitted");
     assert_eq!(rows[0]["good_float"], 3.5);
+    assert!(rows[0].get("bad_float").is_none(), "not a number: null");
+    assert!(rows[0].get("infinite_float").is_none(), "outside f64: null");
     assert_eq!(rows[0]["rounded"], 3);
     b.reclaim(&mut env.pool);
 }

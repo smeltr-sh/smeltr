@@ -934,7 +934,7 @@
                 onchange={(e) => {
                   const t = (e.target as HTMLSelectElement).value;
                   ps.kind =
-                    t === 'json' || t === 'cef'
+                    t === 'json' || t === 'xml' || t === 'cef'
                       ? { type: t }
                       : t === 'csv'
                         ? { type: 'csv', delimiter: ',' }
@@ -1264,6 +1264,9 @@
                     {:else if parserKind.type === 'csv'}
                       On by default for CSV: the column <code>src.ip</code> becomes
                       <code>src: {'{'}ip: …{'}'}</code>. Off, <code>src.ip</code> is one key.
+                    {:else if parserKind.type === 'xml'}
+                      By default, XML keeps <code>user.name</code> as one field name. Turn this on
+                      to put <code>name</code> inside a <code>user</code> object.
                     {:else if parserKind.type === 'keyValue'}
                       On by default for Key/value: <code>a.b=1</code> becomes
                       <code>a: {'{'}b: "1"{'}'}</code>, its only way to nest. Off,

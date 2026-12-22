@@ -1,6 +1,7 @@
 // Destinations a test stands up in its own process, so rows can flow without Elasticsearch running.
 import http from 'node:http';
 import type net from 'node:net';
+import { gunzipSync } from 'node:zlib';
 
 /** How the fake answers a bulk request. `accept` indexes every document, `refuse` rejects every document for
  * good (a mapping conflict, as a real cluster reports one), `down` drops the connection unanswered, as a cluster that
@@ -29,7 +30,11 @@ export class FakeElasticsearch {
     const server = http.createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on('data', (c) => chunks.push(c));
-      req.on('end', () => sink.answer(req, Buffer.concat(chunks).toString(), res));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks);
+        const gzipped = req.headers['content-encoding'] === 'gzip';
+        sink.answer(req, (gzipped ? gunzipSync(body) : body).toString(), res);
+      });
     });
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
     const { port } = server.address() as net.AddressInfo;

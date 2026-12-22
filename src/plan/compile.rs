@@ -2933,7 +2933,7 @@ impl Compiler<'_> {
         let mut objects = objects;
         if matches!(
             kind,
-            ParserKind::Json { .. } | ParserKind::KeyValue(_) | ParserKind::Cef { .. }
+            ParserKind::Json { .. } | ParserKind::KeyValue(_) | ParserKind::Cef { .. } | ParserKind::Xml { .. }
         ) && let Some(o) = objects.iter_mut().find(|o| o.name.is_empty())
         {
             o.schema = self.schema_keys(target).map(std::sync::Arc::new);

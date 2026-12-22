@@ -1499,12 +1499,13 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
                 Give::Sink { url, to } => match to {
                     Out::Http => json!({"id": "out", "type": "http", "url": format!("{url}/"), "compression": "gzip"}),
                     Out::Elasticsearch => {
-                        json!({"id": "out", "type": "elasticsearch", "url": url, "defaultIndex": "bench"})
+                        json!({"id": "out", "type": "elasticsearch", "url": url, "defaultIndex": "bench",
+                               "compression": "none"})
                     }
                     Out::SplunkHec => json!({"id": "out", "type": "splunkHec", "url": url, "token": "SM_HEC_TOKEN",
-                            "index": "main"}),
+                            "index": "main", "compression": "none"}),
                     Out::Prometheus => json!({"id": "out", "type": "prometheus", "url": format!("{url}/api/v1/write")}),
-                    Out::Otlp => json!({"id": "out", "type": "otlp", "url": url}),
+                    Out::Otlp => json!({"id": "out", "type": "otlp", "url": url, "compression": "none"}),
                     Out::LogAnalytics => json!({"id": "out", "type": "logAnalytics", "endpoint": url,
                             "ruleId": entra::RULE, "stream": entra::STREAM, "tenantId": entra::TENANT,
                             "clientId": entra::CLIENT, "clientSecret": "SM_ENTRA_SECRET",

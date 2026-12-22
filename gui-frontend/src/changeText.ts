@@ -80,6 +80,8 @@ function describeTagged(value: Record<string, unknown>): string {
       return `mmdb ${String(value.path ?? '')}`.trim();
     case 'json':
       return 'json';
+    case 'xml':
+      return 'xml';
     case 'keyValue':
       return 'key/value';
     case 'grok':

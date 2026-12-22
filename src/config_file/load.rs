@@ -850,6 +850,9 @@ fn to_parser_kind(dto: &ParserKindDto, declared: &[FieldDto]) -> Result<(ParserK
         ParserKindDto::Json { split_dots } => ParserKind::Json {
             split_dots: split_dots.unwrap_or(split_dots_default("json")),
         },
+        ParserKindDto::Xml { split_dots } => ParserKind::Xml {
+            split_dots: split_dots.unwrap_or(split_dots_default("xml")),
+        },
         ParserKindDto::Cef { split_dots } => ParserKind::Cef {
             split_dots: split_dots.unwrap_or(split_dots_default("cef")),
         },
@@ -3558,7 +3561,7 @@ mod tests {
         assert!(c.partition_by.is_empty() && dest.tls.is_none());
         assert!(c.storage.region.is_none() && c.storage.endpoint.is_none());
         assert!(matches!(c.storage.sign_in, AwsSignIn::Host));
-        assert_eq!(c.compression, crate::io::settings::Compression::Zstd(3));
+        assert_eq!(c.compression, crate::io::settings::Compression::Zstd(1));
         assert_eq!(c.in_flight, InFlight::default().0);
         assert_eq!(c.max_object_bytes, ObjectBytes::default().0);
         assert_eq!(

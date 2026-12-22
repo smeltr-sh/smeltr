@@ -19,7 +19,7 @@
 
 <GuideLayout
   title="Parser step"
-  description="Turn text into fields with a Parser step: JSON, CEF, CSV, Key/value and Regex/Grok formats, declared fields and types, and unparsable records."
+  description="Turn text into fields with a Parser step: JSON, XML, CEF, CSV, Key/value and Regex/Grok formats, declared fields and types, and unparsable records."
   {sections}
 >
   <p class="eyebrow">Pipeline reference</p>
@@ -65,6 +65,12 @@
   <p>
     <code>{'{ "type": "json" }'}</code> reads one <a href="#json-objects">JSON object</a> with named fields.
     It has no settings of its own.
+  </p>
+
+  <h4 id="xml">XML</h4>
+  <p>
+    <code>{'{ "type": "xml" }'}</code> reads one <a href="#xml-elements">XML document</a>. It has no
+    settings of its own.
   </p>
 
   <h4 id="cef">CEF</h4>
@@ -125,6 +131,63 @@
     fields. A closed object keeps only the fields you list and drops its other fields; turn on
     <strong>open</strong> to keep them.
   </p>
+
+  <h3 id="xml-elements">XML elements</h3>
+  <p>
+    Choose <strong>XML</strong> in a Parser step when each input record contains an XML document.
+    The output includes the root element. For example,
+    <code>&lt;order&gt;&lt;id&gt;42&lt;/id&gt;&lt;/order&gt;</code>
+    becomes <code>{'{"order":{"id":"42"}}'}</code>.
+  </p>
+  <ul>
+    <li>An element that holds only text is that text.</li>
+    <li>
+      An element with attributes or child elements is an object. Its own text is the field
+      <code>#text</code>.
+    </li>
+    <li>
+      An attribute is a field whose name starts with <code>@</code>, such as <code>@Name</code>.
+    </li>
+    <li>Elements of one name side by side are an array.</li>
+    <li>
+      A namespace prefix is left out of the name: <code>&lt;s:Body&gt;</code> is <code>Body</code>.
+    </li>
+  </ul>
+  <p>
+    So one record can hold a field as text and the next as an object or an array. Here the second
+    event's <code>EventID</code> has an attribute and its <code>EventData</code> two
+    <code>Data</code> elements:
+  </p>
+  <StepExample example={examples.xml} />
+  <p>
+    Choose a type that works for every record. If an element can repeat, declare an array. If it can
+    have attributes, declare an object. For repeated elements with attributes, use an array of
+    objects.
+  </p>
+  <ul>
+    <li>
+      Declare an element as an object, such as <code>Event.System.EventID</code> here, if some
+      records give it attributes. Its text is the field <code>#text</code>, even where the element
+      holds only text.
+    </li>
+    <li>
+      A type such as <code>i64</code> or <code>str</code> takes the element's text. Where the element
+      has attributes, the field is null, with an exception.
+    </li>
+    <li>
+      Declare <code>Event.EventData.Data</code> as an array if you need every entry, even when some events
+      have only one. If you declare a single value and the element repeats, the field is null, with an
+      exception.
+    </li>
+  </ul>
+  <StepExample example={examples.xmlDeclared} />
+  <ul>
+    <li>Spaces and line breaks around text are trimmed.</li>
+    <li>Comments are left out.</li>
+    <li>
+      A name the document itself defines, such as <code>&amp;company;</code>, stays as written.
+    </li>
+  </ul>
 
   <h3 id="cef-events">CEF events</h3>
   <p>
@@ -320,7 +383,7 @@
     On, a dot in a field name nests the field: <code>geo.city</code> is the field <code>city</code>
     inside the object <code>geo</code>. Off, <code>geo.city</code> is one field name with a dot in
     it, which a later step reads as <code>$["geo.city"]</code>. Split keys at dots is off by default
-    for JSON and CEF. It's on by default for CSV, Key/value and Regex/Grok.
+    for JSON, XML and CEF. It's on by default for CSV, Key/value and Regex/Grok.
   </p>
   <p>Turned on for JSON, a dotted field name becomes a nested object:</p>
   <StepExample example={examples.splitDotsJson} />
