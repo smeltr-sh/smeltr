@@ -441,7 +441,7 @@ impl<L: TableLog> Queue for TableQueue<L> {
         let oldest = match state.open.values().next() {
             Some(open) => Some(open.read),
             // The log held nothing new when it was last looked at, so it is not listed again before the next look.
-            None if state.ended.is_some() => None,
+            None if state.ended.is_some_and(|at| at.elapsed() < self.poll_interval) => None,
             None => state.next,
         };
         drop(state);
@@ -463,7 +463,7 @@ impl<L: TableLog> Queue for TableQueue<L> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
     use crate::heartbeat::LedgerEntry;
@@ -477,6 +477,8 @@ mod tests {
         commits: Arc<Mutex<Vec<usize>>>,
         /// How many more times the store answers whether it holds a file.
         answers: AtomicUsize,
+        /// Every read of a commit fails.
+        refused: AtomicBool,
     }
 
     impl TableLog for Listed {
@@ -489,6 +491,7 @@ mod tests {
         fn files(&self, read: Read, each: &mut dyn FnMut(&str, ())) -> Result<bool, String> {
             let files = match read {
                 Read::Table(_) => self.whole,
+                Read::Commit(_) if self.refused.load(Ordering::Relaxed) => return Err("refused".to_string()),
                 Read::Commit(version) => match self.commits.lock().get(usize::try_from(version).unwrap() - 1) {
                     Some(&files) => files,
                     None => return Ok(false),
@@ -520,6 +523,7 @@ mod tests {
             whole,
             commits: commits.clone(),
             answers: AtomicUsize::new(usize::MAX),
+            refused: AtomicBool::new(false),
         };
         let ledgers = crate::io::ledger::tests::folder("table-source");
         TableQueue::new("t", log, Duration::ZERO, &MemoryBank::new(1 << 30), &ledgers)
@@ -651,6 +655,12 @@ mod tests {
         assert_eq!(receive(&queue, 10, HOUR), ["2/part/0"]);
         queue.record("2/part/0");
         assert_eq!(lag(), 0);
+        // The source has read all there is, and cannot read what comes next.
+        assert!(receive(&queue, 10, HOUR).is_empty());
+        queue.log.refused.store(true, Ordering::Relaxed);
+        commits.lock().extend([1, 1]);
+        assert!(queue.receive(10, Duration::ZERO, HOUR).is_err());
+        assert_eq!(lag(), 2);
     }
 
     /// The queue's offline fuzzer: commits of any number of files arrive while files are handed out, committed in any
