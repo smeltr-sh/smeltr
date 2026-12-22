@@ -98,6 +98,12 @@
       Click <strong>Read columns</strong>. A worker in the group reads the table and fills in its
       columns. Turn off any column you do not need.
     </li>
+    <li>Choose <strong>Add</strong> and save the page.</li>
+    <li>
+      Connect the source to a <a href="/docs/first-pipeline#route">route</a>, which sends its
+      records to a destination.
+    </li>
+    <li><a href="/docs/review">Review and deploy</a> the change.</li>
   </ol>
   <p>
     This example uses the worker’s AWS credentials to read three columns of <code
@@ -131,17 +137,17 @@
     </dt>
     <dd>
       The table deleted a commit before the source read it. Add a new source and remove this one. By
-      default, the new source sends every row in the table again. To prevent this, raise <code
-        >delta.logRetentionDuration</code
-      > on the table.
+      default, the new source sends every row in the table again. To reduce the chance of this
+      happening again, raise <code>delta.logRetentionDuration</code> on the table.
     </dd>
     <dt>
       <strong>the data file … of version … was deleted before this source read it</strong>
     </dt>
     <dd>
       Add a new source and remove this one. By default, the new source sends every row in the table
-      again. To prevent this, raise
-      <code>delta.deletedFileRetentionDuration</code> on the table.
+      again. To reduce the chance of this happening again, raise <code
+        >delta.deletedFileRetentionDuration</code
+      > on the table.
     </dd>
     <dt>
       <strong
