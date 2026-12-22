@@ -1968,6 +1968,7 @@ mod client {
                 let reason = "it is larger than the leader accepts, so it was not sent";
                 return Err(HeartbeatError(reason.to_string(), Failure::TooLarge));
             }
+            // A heartbeat is the same metric names and labels every time, which zstd takes to a fraction.
             let body = zstd::encode_all(&json[..], zstd::DEFAULT_COMPRESSION_LEVEL)
                 .map_err(|e| HeartbeatError::other(e.to_string()))?;
             match self.send_once(&body) {
@@ -2013,8 +2014,7 @@ mod client {
     }
 }
 
-/// `value` as JSON in zstd, as a worker sends every body to its leader. A heartbeat is the same metric names and
-/// labels beat after beat, which zstd takes to a fraction.
+/// `value` as JSON in zstd, as a worker sends a capture's report to its leader.
 fn zstd_json(value: &impl Serialize) -> std::io::Result<Vec<u8>> {
     let mut out = zstd::stream::write::Encoder::new(Vec::new(), zstd::DEFAULT_COMPRESSION_LEVEL)?;
     serde_json::to_writer(&mut out, value)?;
@@ -2170,9 +2170,9 @@ mod tests {
         assert_eq!(named, 30);
     }
 
-    /// The bound that keeps one verbose destination from wedging a worker. Without it, a refusal reason carrying a
-    /// response body makes a request the leader answers with a status code -- which `send` does not retry, so the
-    /// same oversized body is rebuilt every beat and that worker never heartbeats again.
+    /// The bound that keeps one verbose destination from costing a worker its metrics and logs. Without it, a
+    /// refusal reason carrying a response body could take a heartbeat past the limit, and the worker drops the window
+    /// of a heartbeat that large.
     #[test]
     fn what_rides_the_wire_is_bounded_however_much_a_call_site_said() {
         let event = crate::logs::Event {

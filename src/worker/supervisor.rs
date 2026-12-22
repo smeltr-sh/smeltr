@@ -906,10 +906,10 @@ impl Supervisor {
         }
     }
 
-    /// The leader refused `req` for its size, so the window it carried is dropped rather than kept: sent again it
-    /// would be refused again, on every beat, and this worker would never report again. Metrics and logs are where
-    /// this system trades durability for simplicity, and losing a window of them is that trade (design doc,
-    /// Observability). Progress is not part of that trade: it goes back to the runtime's report, ahead of what has
+    /// `req` was refused for its size, by this worker or by the leader, so the window it carried is dropped rather than
+    /// kept. Kept, it would be refused again on every heartbeat, and this worker would never report again. Metrics and
+    /// logs are where this system trades durability for simplicity, and losing a window of them is that trade (design
+    /// doc, Observability). Progress is not part of that trade: it goes back to the runtime's report, ahead of what has
     /// come since, and its cap keeps it inside the next window.
     fn drop_window(&self, req: &HeartbeatRequest) {
         let Some(window) = self.owed.lock().window.take() else {
