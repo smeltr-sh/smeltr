@@ -71,6 +71,13 @@ describe('a parser step’s split keys at dots', () => {
     expect(body).toContain('Off by default for JSON');
   });
 
+  it('says XML keeps a dotted name whole by default', () => {
+    const body = render_(parser({ type: 'xml', splitDots: true }));
+    expect(names(body, 'split keys at dots', 'on')).toBe(true);
+    expect(body).toContain('By default, XML keeps');
+    expect(body).not.toContain('On by default for grok');
+  });
+
   it('names CEF’s own default, which is off', () => {
     const body = render_(parser({ type: 'cef', splitDots: true }));
     expect(names(body, 'split keys at dots', 'on')).toBe(true);

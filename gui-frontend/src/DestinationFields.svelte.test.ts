@@ -256,3 +256,25 @@ it.each([
       expect(help(other)).toBeDefined();
   },
 );
+
+it.each<[DestinationDto, string]>([
+  [
+    { id: 'out', type: 's3', bucket: 'b', region: 'us-east-1', format: 'parquet' },
+    'zstd is strongly recommended',
+  ],
+  [{ id: 'out', type: 'delta', location: 's3://b/t' }, 'zstd is strongly recommended'],
+  [
+    { id: 'out', type: 'eventHubs', namespace: 'n', defaultEventHub: 'h', connectionString: 'c' },
+    'gzip is recommended on the Premium and Dedicated tiers',
+  ],
+])('recommends a codec in the compression help of %o', (initial, recommended) => {
+  const destination = $state(initial);
+  const target = document.body.appendChild(document.createElement('div'));
+  shown = mount(DestinationFields, { target, props: { destination, kafka: NO_KAFKA_FACTS } });
+  flushSync();
+  target.querySelectorAll<HTMLElement>('button[aria-expanded="false"]').forEach((b) => b.click());
+  flushSync();
+  const about = target.querySelector('[aria-label="About compression"]')!;
+  const help = document.getElementById(about.getAttribute('aria-controls')!)!;
+  expect(help.textContent).toMatch(recommended);
+});

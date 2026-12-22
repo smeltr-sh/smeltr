@@ -1694,6 +1694,93 @@ test('A2: a CEF parser proposes its header fields and extension keys, and saves 
   await admin.screenshot({ path: 'results/cef-parser.png', fullPage: true });
 });
 
+// A2, an XML sample: chosen as the Parser's format, its elements are suggested by their paths, an element that has
+// attributes in one record as an object.
+test('A2: an XML parser proposes its elements, and saves as XML', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await jsonPipeline(api, 'winlog', [], {
+    id: 'winlog-sample',
+    name: 'winlog',
+    records: [
+      '<Event><System><EventID>4624</EventID><Computer>dc1</Computer></System></Event>',
+      '<Event><System><EventID Qualifiers="0">4625</EventID><Computer>dc2</Computer></System></Event>',
+    ],
+  });
+
+  await goto(admin, leader, '#/build/pipelines/winlog/for/winlog-sample');
+  await expect(admin.getByRole('table').getByRole('row', { name: /^row 0 / })).toBeVisible();
+  await admin.getByRole('button', { name: /^Parser _raw as JSON/ }).click();
+  await admin.getByRole('combobox', { name: 'format' }).selectOption('XML');
+  await admin.getByRole('button', { name: 'Suggest fields' }).click();
+  const suggested = admin.getByRole('group', { name: 'Suggested fields' });
+  await expect(suggested).toContainText('Suggested from winlog, 2 rows');
+  await expect(
+    suggested.getByRole('group', { name: 'Event.System.EventID.#text' }).getByRole('combobox'),
+  ).toHaveValue('i64');
+  await expect(
+    suggested.getByRole('group', { name: 'Event.System.EventID.@Qualifiers' }),
+  ).toBeVisible();
+  await expect(
+    suggested.getByRole('group', { name: 'Event.System.Computer' }).getByRole('combobox'),
+  ).toHaveValue('str');
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await admin.screenshot({ path: 'results/xml-suggest-fields.png' });
+  await suggested.getByRole('button', { name: 'Add all' }).click();
+  await suggested.getByRole('button', { name: 'Done' }).click();
+
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Saved.')).toBeVisible();
+  const step = (await api.get(`/api/areas/shared/pipelines/winlog${ON}`)).pipeline.steps[0];
+  expect(step.kind).toEqual({ type: 'xml' });
+  expect(step.declared.map((f: { name: string }) => f.name).sort()).toEqual([
+    'Event.System.Computer',
+    'Event.System.EventID.#text',
+    'Event.System.EventID.@Qualifiers',
+  ]);
+});
+
+// A1, a new pipeline on XML records is proposed an XML parser.
+test('A1: a new pipeline on XML records is proposed an XML parser', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [
+      {
+        id: 'winlog',
+        type: 'socketReceiver',
+        framing: 'syslog',
+        port: 6514,
+        allowFrom: ['10.0.0.0/8'],
+      },
+    ],
+  });
+  await goto(admin, leader, '#/build/pipelines/new?source=winlog');
+  // The dialog grows when its targets arrive, which would move Cancel from under the click.
+  await expect(admin.getByRole('dialog').getByLabel('Capture target')).toBeVisible();
+  await admin.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
+  await admin.getByRole('button', { name: 'Choose a sample' }).click();
+  await admin.getByRole('button', { name: 'Add sample' }).click();
+  const form = admin.getByRole('dialog');
+  await form.getByRole('button', { name: 'Paste' }).click();
+  await form
+    .getByLabel(/^Records/)
+    .fill(
+      '<Event><System><EventID>4624</EventID><Computer>dc1</Computer></System></Event>\n' +
+        '<Event><System><EventID Qualifiers="0">4625</EventID><Computer>dc2</Computer></System></Event>\n',
+    );
+  await form.getByRole('button', { name: 'Use these records' }).click();
+  await expect(form).toHaveCount(0);
+  await expect(admin.getByText('2 of 2 records read as XML')).toBeVisible({ timeout: 30_000 });
+  await expect(admin.getByRole('button', { name: /^Parser _raw as XML/ })).toBeVisible();
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await admin.screenshot({ path: 'results/xml-proposed.png' });
+});
+
 // A2, where the parsed fields go: under one object the analyst names, declared and suggested by their own names.
 test('A2: a parser writes into the object it names, and its fields are suggested and declared under it', async ({
   admin,
@@ -4673,8 +4760,7 @@ test('A10: Elasticsearch and Splunk HEC send each request gzipped', async ({
   await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
   const esCompression = dialog.getByRole('combobox', { name: /^compression/ });
   await expect(esCompression.locator('option')).toHaveText(['none', 'gzip']);
-  await expect(dialog.getByRole('slider', { name: /^compression level/ })).toHaveCount(0);
-  await esCompression.selectOption('gzip');
+  await expect(esCompression).toHaveValue('gzip');
   await expect(dialog.getByRole('slider', { name: 'compression level: 1' })).toBeVisible();
   await dialog.getByRole('slider', { name: /^compression level/ }).fill('3');
   await expect(dialog.getByRole('slider', { name: 'compression level: 3' })).toBeVisible();
@@ -4689,7 +4775,7 @@ test('A10: Elasticsearch and Splunk HEC send each request gzipped', async ({
   await dialog.getByRole('textbox', { name: 'url' }).fill('https://splunk.example.com:8088');
   await pick(dialog.getByRole('combobox', { name: 'token source' }), 'hec-token');
   await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
-  await dialog.getByRole('combobox', { name: /^compression/ }).selectOption('gzip');
+  await expect(dialog.getByRole('combobox', { name: /^compression/ })).toHaveValue('gzip');
   await expect(dialog.getByRole('slider', { name: 'compression level: 1' })).toBeVisible();
   await dialog.screenshot({ path: test.info().outputPath('splunk-hec-compression.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
@@ -4704,7 +4790,6 @@ test('A10: Elasticsearch and Splunk HEC send each request gzipped', async ({
       type: 'elasticsearch',
       url: 'https://es.example.com:9200',
       defaultIndex: 'logs',
-      compression: 'gzip',
       compressionLevel: 3,
     },
     {
@@ -4712,7 +4797,6 @@ test('A10: Elasticsearch and Splunk HEC send each request gzipped', async ({
       type: 'splunkHec',
       url: 'https://splunk.example.com:8088',
       token: { secret: 'hec-token', version: 1 },
-      compression: 'gzip',
     },
   ]);
 });
@@ -5397,7 +5481,6 @@ test('A10: an OTLP destination is added from its form, sending spans gzipped, it
       type: 'otlp',
       url: 'https://otel-collector.example.com:4318',
       signal: 'traces',
-      compression: 'gzip',
       compressionLevel: 3,
       credentials: { Authorization: { secret: 'otlp-token', version: 1 } },
     },
@@ -5589,7 +5672,12 @@ for (const [kind, button, url, zoneA, zoneB] of [
 
     const saved = await api.get(`/api/areas/shared${ON}`);
     expect(saved.config.destinations).toEqual([
-      { id: 'metrics', type: kind, url, zoneUrls: { 'us-east-1a': zoneA, 'us-east-1b': zoneB } },
+      {
+        id: 'metrics',
+        type: kind,
+        url,
+        zoneUrls: { 'us-east-1a': zoneA, 'us-east-1b': zoneB },
+      },
     ]);
   });
 }
@@ -5746,12 +5834,16 @@ test("A10: a parquet file takes the parquet writer's gzip levels, and changing f
   await dialog.getByRole('textbox', { name: /^bucket/ }).fill('lake-zone');
   await dialog.getByRole('textbox', { name: /^id/ }).fill('lake');
   await dialog.getByRole('button', { name: /^Endpoint and delivery/ }).click();
+  const compression = dialog.getByRole('combobox', { name: /^compression/ });
+  await expect(compression).toHaveValue('gzip');
   const level = dialog.getByRole('slider', { name: /^compression level/ });
   await expect(dialog.getByRole('slider', { name: 'compression level: 1' })).toBeVisible();
   await expect(level).toHaveAttribute('max', '3');
   await level.fill('3');
   await dialog.screenshot({ path: test.info().outputPath('destination-gzip-level-lines.png') });
   await dialog.getByRole('combobox', { name: /^format/ }).selectOption('parquet');
+  await expect(compression).toHaveValue('zstd');
+  await compression.selectOption('gzip');
   await expect(dialog.getByRole('slider', { name: 'compression level: 6' })).toBeVisible();
   await expect(level).toHaveAttribute('max', '9');
   await dialog.screenshot({ path: test.info().outputPath('destination-gzip-level-parquet.png') });
@@ -5761,7 +5853,9 @@ test("A10: a parquet file takes the parquet writer's gzip levels, and changing f
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
   const saved = await api.get(`/api/areas/shared${ON}`);
-  expect(saved.config.destinations).toMatchObject([{ id: 'lake', type: 's3', format: 'parquet' }]);
+  expect(saved.config.destinations).toMatchObject([
+    { id: 'lake', type: 's3', format: 'parquet', compression: 'gzip' },
+  ]);
   expect(saved.config.destinations[0].compressionLevel).toBeUndefined();
 });
 

@@ -6612,6 +6612,7 @@ dependencies = [
  "parquet-variant",
  "prost",
  "psl",
+ "quick-xml",
  "rcgen",
  "rdkafka",
  "regex",

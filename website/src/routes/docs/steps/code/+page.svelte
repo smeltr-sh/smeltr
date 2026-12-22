@@ -101,8 +101,8 @@
   {@render example('parseGrok')}
   <p>
     The <a href="/docs/code-reference#parse">parse functions</a> are <code>json</code>,
-    <code>kv</code>, <code>cef</code>, <code>csv</code> and <code>grok</code>, each with its
-    options.
+    <code>kv</code>, <code>cef</code>, <code>xml</code>, <code>csv</code> and <code>grok</code>,
+    each with its options.
   </p>
 
   <h3 id="lookup">Look up a table</h3>
@@ -127,6 +127,16 @@
     <a href="/docs/code-reference#statements"><code>for...of</code></a> visits each item in an array.
   </p>
   {@render example('loop')}
+
+  <h3 id="named-values">Turn names and values into fields</h3>
+  <p>
+    When a field holds an array of names and values,
+    <a href="/docs/code-reference#fromEntries"><code>fromEntries</code></a> turns each item into a
+    field that later steps can read by name, such as <code>labels.team</code>.
+    <code>fromEntries</code> reads each item's <code>key</code> and <code>value</code>. Use
+    <code>map</code> to set them first. If a name repeats, the last value is kept.
+  </p>
+  {@render example('namedValues')}
 
   <h3 id="split">Split a record</h3>
   <p>

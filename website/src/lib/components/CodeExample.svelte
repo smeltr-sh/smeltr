@@ -45,8 +45,9 @@
     return v;
   }
 
-  /** `rec` as indented JSON, one entry per line, each leaf compared with the
-   * same path in `other`. `missing` is the state of a leaf `other` lacks. */
+  /** `rec` as indented JSON, one entry per line and one line per object of an
+   * array, each leaf compared with the same path in `other`. `missing` is the
+   * state of a leaf `other` lacks. */
   function lines(rec: Rec, other: Rec, missing: State): Line[] {
     const out: Line[] = [{ pad: '', html: '{', state: 'same' }];
     const walk = (obj: Rec, path: string[], depth: number) => {
@@ -69,8 +70,14 @@
             : stringify(theirs) === stringify(value)
               ? 'same'
               : 'changed';
-        const text = `${JSON.stringify(key)}: ${stringify(value)}${comma}`;
-        out.push({ pad, html: highlight(text), state });
+        const push = (pad: string, text: string) => out.push({ pad, html: highlight(text), state });
+        if (Array.isArray(value) && value.length > 1 && value.every(isObject)) {
+          push(pad, `${JSON.stringify(key)}: [`);
+          value.forEach((v, n) => push(`${pad}  `, flat(v) + (n < value.length - 1 ? ',' : '')));
+          push(pad, `]${comma}`);
+          return;
+        }
+        push(pad, `${JSON.stringify(key)}: ${stringify(value)}${comma}`);
       });
     };
     walk(rec, [], 1);

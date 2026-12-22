@@ -165,12 +165,18 @@ pub fn drawn_zones(d: &serde_json::Map<String, serde_json::Value>) -> std::colle
         .collect()
 }
 
-/// Draws the compression of a destination that POSTs requests onto `d`: none or gzip, either sometimes stated, and
-/// gzip sometimes at a level. Reaches `compression.none`, `compression.gzip` and `compressionLevel`.
-pub fn draw_request_compression(rng: &mut Rng, cov: &mut Reached, d: &mut serde_json::Map<String, serde_json::Value>) {
+/// Draws the compression of a destination that POSTs requests onto `d`: none or gzip, and gzip sometimes with a level.
+/// `absent` is the codec the kind uses when the destination names none, which the draw sometimes leaves out. Reaches
+/// `compression.none`, `compression.gzip` and `compressionLevel`.
+pub fn draw_request_compression(
+    rng: &mut Rng,
+    cov: &mut Reached,
+    d: &mut serde_json::Map<String, serde_json::Value>,
+    absent: &str,
+) {
     let compression = *rng.pick(&["none", "gzip"]);
     cov.reach(format!("compression.{compression}"));
-    if compression != "none" || rng.chance(2) {
+    if compression != absent || rng.chance(2) {
         d.insert("compression".into(), serde_json::json!(compression));
     }
     if compression == "gzip" && rng.chance(2) {
@@ -186,6 +192,7 @@ pub fn break_request_compression(
     rng: &mut Rng,
     d: &mut serde_json::Map<String, serde_json::Value>,
     what: &str,
+    absent: &str,
 ) -> &'static str {
     if what == "compression" {
         d.remove("compressionLevel");
@@ -195,18 +202,28 @@ pub fn break_request_compression(
         );
         return "compression";
     }
-    let gzip = d.get("compression").and_then(serde_json::Value::as_str) == Some("gzip");
+    let gzip = d
+        .get("compression")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(absent)
+        == "gzip";
     d.insert("compressionLevel".into(), serde_json::json!(if gzip { 4 } else { 1 }));
     "compressionLevel"
 }
 
-/// The gzip level drawn onto `d`, as a loaded destination holds it: `None` for no compression.
+/// The gzip level a loaded `d` holds, given what was drawn: `None` when it does not compress. `absent` is the kind's
+/// default codec.
 pub fn drawn_request_compression(
     d: &serde_json::Map<String, serde_json::Value>,
+    absent: &str,
 ) -> Option<smeltr::io::settings::IgzipLevel> {
     use smeltr::io::settings::IgzipLevel;
-    match d.get("compression").and_then(serde_json::Value::as_str) {
-        Some("gzip") => Some(d.get("compressionLevel").and_then(serde_json::Value::as_u64).map_or(
+    match d
+        .get("compression")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(absent)
+    {
+        "gzip" => Some(d.get("compressionLevel").and_then(serde_json::Value::as_u64).map_or(
             IgzipLevel::DEFAULT,
             |l| {
                 u8::try_from(l)

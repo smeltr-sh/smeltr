@@ -8,10 +8,11 @@
 
 use std::borrow::Cow;
 
+use smeltr::core::variant::{self, Value};
 use smeltr::format::json_scan::{self, Scratch, Sink};
 use smeltr::format::spread::{self, Arrives, Step};
 use smeltr::format::tag::{Bytes, Tag};
-use smeltr::format::{cef_scan, csv_scan, kv_scan};
+use smeltr::format::{cef_scan, csv_scan, kv_scan, xml_scan};
 use smeltr::ops::convert;
 
 use crate::harness::fuzz::{self, Rng};
@@ -335,6 +336,124 @@ fn fuzz_corpus_actually_reaches_the_scanner() {
         "only {leaves} leaves reached the sink -- documents are parsing but \
          are too trivial to exercise string/number/escape decoding"
     );
+}
+
+// -- the XML reader: a tree first, then the compact shape, so every corruption reaches both.
+
+/// The markup XML switches on, and what a reader is attacked with: entities, a DTD, CDATA, prefixes and non-UTF-8.
+const XML_PIECES: &[&[u8]] = &[
+    b"<a>",
+    b"</a>",
+    b"<b x=\"1\">",
+    b"</b>",
+    b"<c/>",
+    b"<p:d xmlns:p=\"urn:p\" p:y='2'>",
+    b"</p:d>",
+    b"<e.f>",
+    b"</e.f>",
+    b"text",
+    b" ",
+    b"\n",
+    b"&amp;",
+    b"&#x4e2d;",
+    b"&#0;",
+    b"&nope;",
+    b"&",
+    b"<![CDATA[<x>]]>",
+    b"<!-- c -->",
+    b"<?pi x?>",
+    b"<!DOCTYPE a [<!ENTITY x \"y\">]>",
+    b"<",
+    b">",
+    b"\"",
+    b"\xff",
+    b"\xc3\x28",
+];
+
+/// Elements nested at random, valid where the generator closes what it opened.
+fn random_xml(rng: &mut Rng) -> Vec<u8> {
+    let mut doc = Vec::new();
+    let mut open = Vec::new();
+    for _ in 0..rng.below(40) {
+        match rng.below(6) {
+            0 | 1 => {
+                let name = ["a", "b", "p:d", "e.f"][rng.below(4)];
+                doc.extend_from_slice(format!("<{name} k=\"{}\">", rng.below(9)).as_bytes());
+                open.push(name);
+            }
+            2 => {
+                if let Some(name) = open.pop() {
+                    doc.extend_from_slice(format!("</{name}>").as_bytes());
+                }
+            }
+            3 if !open.is_empty() => doc.extend_from_slice(b"v &lt;1&gt; <![CDATA[x]]>"),
+            _ if rng.chance(4) => doc.extend_from_slice(XML_PIECES[rng.below(XML_PIECES.len())]),
+            _ => {}
+        }
+    }
+    while let Some(name) = open.pop() {
+        doc.extend_from_slice(format!("</{name}>").as_bytes());
+    }
+    if rng.chance(3) {
+        let pos = rng.below(doc.len() + 1);
+        let piece = XML_PIECES[rng.below(XML_PIECES.len())];
+        doc.splice(pos..pos, piece.iter().copied());
+    }
+    doc
+}
+
+/// The texts in a variant, at any depth.
+fn texts(v: variant::Encoded) -> usize {
+    match variant::read(v) {
+        Value::Str(_) => 1,
+        Value::Array(items) => items.map(texts).sum(),
+        Value::Object(entries) => entries.map(|(_, v)| texts(v)).sum(),
+        _ => 0,
+    }
+}
+
+/// `parse_document` may reject anything; it may not unwind, and enough of what it is given must parse to reach the
+/// compact shape.
+#[test]
+fn xml_scan_never_panics_on_arbitrary_bytes() {
+    let (mut accepted, mut leaves) = (0usize, 0usize);
+    fuzz::run(1..20_000, |seed| {
+        let doc = random_xml(&mut Rng(seed));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut scratch = xml_scan::Scratch::default();
+            let (whole, compact) = xml_scan::parse_document(&doc, &mut scratch);
+            (whole, texts(compact))
+        }));
+        accepted += usize::from(result.as_ref().is_ok_and(|&(whole, _)| whole));
+        leaves += result.as_ref().map_or(0, |&(_, n)| n);
+        result
+            .map(drop)
+            .map_err(|_| format!("panicked on input {:?} ({:02x?})", String::from_utf8_lossy(&doc), doc))
+    });
+    if !fuzz::replaying() {
+        assert!(accepted > 2_000, "only {accepted}/19999 generated documents parsed");
+        assert!(leaves > 10_000, "only {leaves} values reached the sink");
+    }
+}
+
+/// Deep nesting is refused before it is walked.
+#[test]
+fn xml_scan_survives_pathological_nesting() {
+    for depth in [8usize, 63, 64, 512, 65_536] {
+        let doc = format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth));
+        let (whole, _) = xml_scan::parse_document(doc.as_bytes(), &mut xml_scan::Scratch::default());
+        assert_eq!(whole, depth < 64, "depth {depth}");
+    }
+}
+
+/// Every prefix of a valid document.
+#[test]
+fn xml_scan_survives_every_truncation_of_a_valid_document() {
+    let full = "<?xml version=\"1.0\"?><s:E xmlns:s=\"urn:s\"><S a=\"1\">x &amp; <![CDATA[y]]></S>\
+                <D N=\"u\">b\u{e9}</D><D N=\"i\"/></s:E>";
+    for cut in 0..=full.len() {
+        let _ = xml_scan::parse_document(&full.as_bytes()[..cut], &mut xml_scan::Scratch::default());
+    }
 }
 
 // -- the text scanners: no structural gate at byte one, so random bytes are

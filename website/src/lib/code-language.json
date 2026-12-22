@@ -168,6 +168,23 @@
       ]
     },
     {
+      "name": "xml",
+      "signature": "xml(text, {splitDots, formats})",
+      "summary": "An object of the XML document in `text`, each element under its name without its namespace prefix. An attribute is `@name` and an element's own text is `#text`. An element holding only text is that text, and elements of one name side by side are an array. Every record is read in this shape, and a declared type converts it: an array takes even a single element, and an object takes an element's text as `#text`. Element text and attribute values are strings by default. If some events include attributes, declare `Event.System.EventID` as `{\"#text\": i64, ...}`. Then `<EventID>4624</EventID>` becomes `{\"#text\": 4624}` and `<EventID Qualifiers=\"0\">4625</EventID>` becomes `{\"#text\": 4625, \"@Qualifiers\": \"0\"}`. Use `$.Event.System.EventID[\"#text\"]` for the numeric ID in both cases.",
+      "options": [
+        {
+          "name": "splitDots",
+          "holds": "Whether a name holding dots is split into a nested path: `a.b` becomes `{a: {b}}`.",
+          "default": "`false`"
+        },
+        {
+          "name": "formats",
+          "holds": "The text format of each `datetime` field, by name: `{when: \"%d/%m/%Y %H:%M\"}`. The specifiers are `parseTime`'s.",
+          "default": "any format the parser recognizes"
+        }
+      ]
+    },
+    {
       "name": "csv",
       "signature": "csv(text, [headers], {delimiter, quote, escape, squeeze, trim, splitDots, formats})",
       "summary": "An object of one CSV line's columns, named by `headers` in order. A `null` header skips its column. Every value is a `str`.",

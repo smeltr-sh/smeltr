@@ -217,3 +217,5 @@ mod unpack_tests;
 mod website_reference_tests;
 #[path = "worker-tests.rs"]
 mod worker_tests;
+#[path = "xml-parser-tests.rs"]
+mod xml_parser_tests;

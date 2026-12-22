@@ -2266,7 +2266,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         (Compression::Gzip(crate::io::settings::GzipLevel::Zlib(6)), "gzip"),
         (Compression::Snappy, "snappy"),
         (Compression::Lz4(0), "lz4"),
-        (Compression::Zstd(3), "zstd"),
+        (Compression::Zstd(1), "zstd"),
     ]);
     reached.push(format!("compression {codec}"));
     let compression = match compression.level() {

@@ -349,18 +349,18 @@ struct Parse {
     skip: bool,
     /// Whether the parse rebuilds its input without what it skips.
     rebuild: bool,
-    /// A JSON parse's new field holding datetimes, read in a format or automatically.
+    /// A JSON or XML parse's new field holding datetimes, read in a format or automatically.
     timed: Option<Timed>,
 }
 
-/// A field a JSON parse declares with a `datetime` in it, alone or inside an object or array.
+/// A field a JSON or XML parse declares with a `datetime` in it, alone or inside an object or array.
 #[derive(Clone)]
 struct Timed {
     field: usize,
     /// As a parser step's declaration carries it.
     time: Option<TimeSource>,
-    /// Its value, written as JSON.
-    json: String,
+    /// Its value and key, written in the parse's format.
+    text: String,
     /// What it covers.
     covers: String,
 }
@@ -368,28 +368,33 @@ struct Timed {
 /// The ways a `Timed` field holds its datetime.
 const SHAPES: [&str; 4] = ["", " in an object", " in an array", " in an array of objects"];
 
-/// A `Timed` field's type, time source and JSON, by its shape (`SHAPES`), its datetime read in a format or
-/// automatically.
-fn timed_shape(shape: usize, formatted: bool) -> (DataType, Option<TimeSource>, String) {
-    let (time, text) = match formatted {
-        true => (
-            Some(TimeSource::Format("%d/%m/%Y %H:%M".into())),
-            "\"15/03/2024 07:30\"",
-        ),
-        false => (None, "\"2024-03-15T07:30:00Z\""),
+/// A `Timed` field's type, time source, and its key `name` and value written as `kind` writes them, by its shape
+/// (`SHAPES`), its datetime read in a format or automatically. An XML array is its elements side by side, so the
+/// last shape holds one: a declared array takes a lone element.
+fn timed_shape(shape: usize, formatted: bool, kind: Parser, name: &str) -> (DataType, Option<TimeSource>, String) {
+    let (time, at) = match formatted {
+        true => (Some(TimeSource::Format("%d/%m/%Y %H:%M".into())), "15/03/2024 07:30"),
+        false => (None, "2024-03-15T07:30:00Z"),
+    };
+    let text = format!("\"{at}\"");
+    let written = match (kind, shape) {
+        (Parser::Xml, 0) => format!("<{name}>{at}</{name}>"),
+        (Parser::Xml, 1) => format!("<{name}><at>{at}</at></{name}>"),
+        (Parser::Xml, 2) => format!("<{name}>{at}</{name}><{name}>{at}</{name}>"),
+        (Parser::Xml, _) => format!("<{name}><at>{at}</at><n>1</n></{name}>"),
+        (_, 0) => format!(", \"{name}\": {text}"),
+        (_, 1) => format!(", \"{name}\": {{\"at\": {text}}}"),
+        (_, 2) => format!(", \"{name}\": [{text}, {text}]"),
+        _ => format!(", \"{name}\": [{{\"at\": {text}, \"n\": 1}}]"),
     };
     let at = |open| DataType::Struct(vec![("at".into(), DataType::DateTime)], open);
     let fields = |t: Option<TimeSource>| t.map(|t| TimeSource::Fields(vec![("at".into(), t)]));
     let each = |t: Option<TimeSource>| t.map(|t| TimeSource::Each(Box::new(t)));
     match shape {
-        0 => (DataType::DateTime, time.or(Some(TimeSource::Auto)), text.to_string()),
-        1 => (at(false), fields(time), format!("{{\"at\": {text}}}")),
-        2 => (arr(DataType::DateTime), each(time), format!("[{text}, {text}]")),
-        _ => (
-            arr(at(true)),
-            each(fields(time)),
-            format!("[{{\"at\": {text}, \"n\": 1}}]"),
-        ),
+        0 => (DataType::DateTime, time.or(Some(TimeSource::Auto)), written),
+        1 => (at(false), fields(time), written),
+        2 => (arr(DataType::DateTime), each(time), written),
+        _ => (arr(at(true)), each(fields(time)), written),
     }
 }
 
@@ -428,11 +433,19 @@ enum Parser {
     Kv,
     Csv,
     Cef,
+    Xml,
     Grok,
 }
 
 impl Parser {
-    const ALL: [Parser; 5] = [Parser::Json, Parser::Kv, Parser::Csv, Parser::Cef, Parser::Grok];
+    const ALL: [Parser; 6] = [
+        Parser::Json,
+        Parser::Kv,
+        Parser::Csv,
+        Parser::Cef,
+        Parser::Xml,
+        Parser::Grok,
+    ];
 
     fn name(self) -> &'static str {
         match self {
@@ -440,13 +453,14 @@ impl Parser {
             Parser::Kv => "kv",
             Parser::Csv => "csv",
             Parser::Cef => "cef",
+            Parser::Xml => "xml",
             Parser::Grok => "grok",
         }
     }
 
     /// Whether it lays keys nobody declared into the record, which a guard refuses.
     fn dynamic(self) -> bool {
-        matches!(self, Parser::Json | Parser::Kv | Parser::Cef)
+        matches!(self, Parser::Json | Parser::Kv | Parser::Cef | Parser::Xml)
     }
 }
 
@@ -1719,14 +1733,15 @@ impl Gen {
             return None;
         }
         // A new field of the record's, so that `plan::lower` converts the key the open record may hold.
-        let timed = (kind == Parser::Json && top && into.is_none()).then(|| {
+        let timed = (matches!(kind, Parser::Json | Parser::Xml) && top && into.is_none()).then(|| {
             let (shape, formatted) = (self.rng.below(SHAPES.len()), self.rng.chance(2));
-            let (ty, time, json) = timed_shape(shape, formatted);
+            let name = format!("t{}", self.bindings.len());
+            let (ty, time, text) = timed_shape(shape, formatted, kind, &name);
             let how = if formatted { "in a format" } else { "automatically" };
             Timed {
-                field: self.field(format!("t{}", self.bindings.len()), ty),
+                field: self.field(name, ty),
                 time,
-                json,
+                text,
                 covers: format!("datetime{} {how}", SHAPES[shape]),
             }
         });
@@ -1790,6 +1805,7 @@ impl Gen {
             match kind {
                 Parser::Json => before.push_str(&format!("\"{name}\": ")),
                 Parser::Kv | Parser::Cef => before.push_str(&format!("{name}=")),
+                Parser::Xml => before.push_str(&format!("<{name}>")),
                 Parser::Csv | Parser::Grok => {}
             }
             if quote {
@@ -1799,9 +1815,12 @@ impl Gen {
             if quote {
                 before.push('"');
             }
+            if kind == Parser::Xml {
+                before.push_str(&format!("</{name}>"));
+            }
         }
         if let Some(t) = timed {
-            before.push_str(&format!(", \"{}\": {}", self.bindings[t.field].name, t.json));
+            before.push_str(&t.text);
         }
         if kind == Parser::Json {
             before.push('}');
@@ -2072,7 +2091,7 @@ impl Writer<'_> {
                 }
                 let headers = headers.join(", ");
                 let call = match p.kind {
-                    Parser::Json | Parser::Cef => format!("{}({input}, {{{dots}}})", p.kind.name()),
+                    Parser::Json | Parser::Cef | Parser::Xml => format!("{}({input}, {{{dots}}})", p.kind.name()),
                     Parser::Kv => format!(
                         "kv({input}, {{pairSep: \" \", kvSep: \"=\", quote: \"\\\"\", escapes: false, nextKey: true, {}{dots}}})",
                         if p.skip { "skip: [\"sk\"], " } else { "" }
@@ -2201,6 +2220,7 @@ impl Writer<'_> {
                 let kind = match p.kind {
                     Parser::Json => ParserKind::Json { split_dots },
                     Parser::Cef => ParserKind::Cef { split_dots },
+                    Parser::Xml => ParserKind::Xml { split_dots },
                     Parser::Kv => ParserKind::KeyValue(KvConfig {
                         split_dots,
                         skip: p.skip.then(|| "sk".to_string()).into_iter().collect(),

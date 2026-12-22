@@ -278,7 +278,7 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, index: &str) -> Draw {
         sets_id = true;
     }
 
-    destination::draw_request_compression(rng, cov, &mut d);
+    destination::draw_request_compression(rng, cov, &mut d, "gzip");
     draw_sizes(rng, cov, &mut d);
     if rng.chance(2) {
         cov.reach("stallAfterSecs");
@@ -499,7 +499,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
                 Some("auth")
             }
         }
-        "compression" | "compressionLevel" => Some(destination::break_request_compression(rng, d, what)),
+        "compression" | "compressionLevel" => Some(destination::break_request_compression(rng, d, what, "gzip")),
         other => unreachable!("{other}"),
     }
 }
@@ -611,7 +611,7 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     );
     expect(
         "compression",
-        format!("{:?}", destination::drawn_request_compression(d)),
+        format!("{:?}", destination::drawn_request_compression(d, "gzip")),
         format!("{:?}", c.gzip),
     );
     expect(

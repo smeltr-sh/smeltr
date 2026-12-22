@@ -28,10 +28,10 @@ use crate::plan::config::{
 use crate::plan::tree;
 
 /// The parse functions, each a call `ParseCall::of` reads.
-pub(crate) const PARSE_FNS: [&str; 6] = ["json", "kv", "cef", "csv", "grok", "lookup"];
+pub(crate) const PARSE_FNS: [&str; 7] = ["json", "kv", "cef", "xml", "csv", "grok", "lookup"];
 
 /// The options each parse function's options literal may name.
-pub const OPTIONS: [(&str, &[&str]); 6] = [
+pub const OPTIONS: [(&str, &[&str]); 7] = [
     ("json", &["splitDots", "formats"]),
     (
         "kv",
@@ -47,6 +47,7 @@ pub const OPTIONS: [(&str, &[&str]); 6] = [
         ],
     ),
     ("cef", &["splitDots", "formats"]),
+    ("xml", &["splitDots", "formats"]),
     (
         "csv",
         &[
@@ -218,7 +219,7 @@ impl<'e> ParseCall<'e> {
             return Ok((ParserKind::Variant, None));
         }
         let required = match name {
-            "json" | "kv" | "cef" => 0,
+            "json" | "kv" | "cef" | "xml" => 0,
             "csv" | "grok" => 1,
             _ => unreachable!("`lookup` reads its arguments in `ParseCall::lookup`"),
         };
@@ -226,6 +227,7 @@ impl<'e> ParseCall<'e> {
             let shape = match name {
                 "json" => "json(text, {splitDots, formats})",
                 "cef" => "cef(text, {splitDots, formats})",
+                "xml" => "xml(text, {splitDots, formats})",
                 "kv" => "kv(text, {pairSep, kvSep, quote, escapes, nextKey, skip, splitDots, formats})",
                 "csv" => "csv(text, [headers], {delimiter, quote, escape, squeeze, trim, splitDots, formats})",
                 _ => "grok(text, [patterns], {patterns, splitDots, formats})",
@@ -257,6 +259,7 @@ impl<'e> ParseCall<'e> {
         Ok(match name {
             "json" => (ParserKind::Json { split_dots }, None),
             "cef" => (ParserKind::Cef { split_dots }, None),
+            "xml" => (ParserKind::Xml { split_dots }, None),
             "kv" => {
                 let d = KvConfig::default();
                 let config = KvConfig {
@@ -342,7 +345,7 @@ impl<'e> ParseCall<'e> {
             return Ok(fields.clone());
         }
         let literal = match self.name {
-            "lookup" | "json" | "kv" | "cef" => self.args.first(),
+            "lookup" | "json" | "kv" | "cef" | "xml" => self.args.first(),
             _ => self.args.get(1),
         };
         let entry = match literal.map(|e| &e.kind) {
@@ -393,7 +396,11 @@ pub(crate) fn matcher_keys(kind: &ParserKind, matcher: &Option<Arc<Matcher>>) ->
                 .map(|n| (tree::name_of(n, c.split_dots).into_owned(), m.holds(n)))
                 .collect()
         }),
-        ParserKind::Json { .. } | ParserKind::KeyValue(_) | ParserKind::Cef { .. } | ParserKind::Variant => None,
+        ParserKind::Json { .. }
+        | ParserKind::KeyValue(_)
+        | ParserKind::Cef { .. }
+        | ParserKind::Xml { .. }
+        | ParserKind::Variant => None,
     }
 }
 
