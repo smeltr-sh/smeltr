@@ -9,208 +9,363 @@
     { id: 'deployment', title: 'Review and deployment' },
     { id: 'preview', title: 'Samples and previews' },
   ];
+  import catalog from '#lib/operator-api.json';
+  import { afterNavigate } from '$app/navigation';
+  import { tick } from 'svelte';
+
+  type Operation = (typeof catalog)[number];
+  const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
+  const slug = (op: Operation) =>
+    op.method.toLowerCase() + op.path.slice(4).replace(/[:*]/g, '').replaceAll('/', '-');
+  const entries = catalog.map((op) => ({
+    ...op,
+    id: slug(op),
+    search: [op.method, op.path, op.summary, op.access, op.query, op.schema, op.note]
+      .join(' ')
+      .toLowerCase(),
+  }));
+  let method = $state('');
+  let query = $state('');
+  let ready = $state(false);
+  const words = $derived(query.toLowerCase().trim().split(/\s+/));
+  const matches = $derived(
+    entries.filter(
+      (op) => (!method || method === op.method) && words.every((word) => op.search.includes(word)),
+    ),
+  );
+  const groups = $derived(
+    sections
+      .map((section) => ({ ...section, rows: matches.filter((op) => op.group === section.id) }))
+      .filter((group) => group.rows.length),
+  );
+  function clear() {
+    query = '';
+    method = '';
+  }
+  async function reveal() {
+    const id = location.hash.slice(1);
+    if (!entries.some((op) => op.id === id)) return;
+    if (!matches.some((op) => op.id === id)) clear();
+    await tick();
+    await document.fonts.ready;
+    if (location.hash.slice(1) !== id) return;
+    const heading = document.getElementById(id);
+    const panel = heading?.closest('details');
+    if (panel) {
+      panel.open = true;
+      requestAnimationFrame(() => panel.scrollIntoView({ block: 'start' }));
+    }
+  }
+  afterNavigate(() => {
+    ready = true;
+    void reveal();
+  });
+  const ids: Record<string, string> = {
+    area: 'east',
+    section: 'pipelines',
+    id: 'OBJECT_ID',
+    name: 'NAME',
+    path: 'pipelines/parse.json',
+    session: 'SESSION',
+    worker_id: 'WORKER_ID',
+    key: 'KEY_ID',
+    version: '2',
+  };
+  function examplePath(op: Operation) {
+    return (
+      op.path.replace(/[:*](\w+)/g, (_, key: string) => ids[key]) + (op.query ? '?' + op.query : '')
+    );
+  }
+  function command(op: Operation) {
+    const args = ['curl --fail-with-body -sS'];
+    if (op.method !== 'GET') args.push('-X ' + op.method);
+    if (op.path.startsWith('/api/auth/')) {
+      if (op.path.endsWith('/login')) args.push('-c cookies.txt', '-H "Origin: $leader"');
+      else if (!op.path.includes('/oidc')) {
+        args.push('-b cookies.txt');
+        if (op.method !== 'GET') args.push('-H "Origin: $leader"', '-H "x-smeltr-csrf: $csrf"');
+      }
+    } else args.push('-H "Authorization: Bearer $SMELTR_KEY"');
+    if (op.save) args.push('-H "x-smeltr-base-commit: $base"');
+    if (op.file) args.push('-F "file=@' + op.file + '"');
+    if (op.body !== undefined) args.push('--json @request.json');
+    if (op.format === 'zip') args.push('-o export.zip');
+    args.push('"$leader' + examplePath(op) + '"');
+    return args.join(' \\\n  ');
+  }
+  function related(op: Operation) {
+    const peers = entries.filter(
+      (x) =>
+        x.group === op.group &&
+        x.path !== op.path &&
+        x.path.split('/')[2] === op.path.split('/')[2],
+    );
+    const siblings = entries.filter((x) => x.path === op.path && x.method !== op.method);
+    const parent = op.path.slice(0, op.path.lastIndexOf('/'));
+    return [
+      ...siblings,
+      ...peers.filter((x) => x.path === parent || x.path.startsWith(op.path + '/')),
+      ...peers.filter((x) => x.path.startsWith(parent + '/')),
+    ]
+      .filter((v, i, a) => a.indexOf(v) === i)
+      .slice(0, 2);
+  }
 </script>
 
+<svelte:window onhashchange={reveal} />
 <GuideLayout
   title="Route index"
-  description="Look up HTTP methods and paths by resource."
-  {sections}
-  ><h1>Route index</h1>
+  description="Search Smeltr operator API methods, permissions, parameters and examples."
+  sections={groups}
+>
+  <h1>Route index</h1>
   <p>
-    Paths below include the API prefix. Replace each segment starting with a colon with the
-    corresponding ID or name. Access varies by route. Account administration requires an
-    administrator, and deployment requires Deployer access in the affected areas. Browser sign-in
-    routes are included for reference.
+    Choose an operation to see its permissions and examples. <a href="/docs/api#key"
+      >Set up your leader and key</a
+    >
+    first. Replace sample IDs and uppercase placeholders, and URL-encode individual path segments. Keep
+    directory separators in <code>*path</code>.
   </p>
-  <h2 id="access">Accounts and sign-in</h2>
-  <p><a href="/docs/api/access">Authentication and errors</a></p>
-  <table>
-    <thead><tr><th>Method</th><th>Path</th></tr></thead><tbody>
-      <tr><td>GET, POST</td><td><code>/api/accounts</code></td></tr>
-      <tr><td>PATCH, DELETE</td><td><code>/api/accounts/:id</code></td></tr>
-      <tr><td>POST</td><td><code>/api/accounts/:id/keys</code></td></tr>
-      <tr><td>DELETE</td><td><code>/api/accounts/:id/keys/:key</code></td></tr>
-      <tr><td>POST</td><td><code>/api/accounts/:id/reset-password</code></td></tr>
-      <tr><td>POST</td><td><code>/api/accounts/:id/revoke-sessions</code></td></tr>
-      <tr><td>POST</td><td><code>/api/auth/login</code></td></tr>
-      <tr><td>GET</td><td><code>/api/auth/oidc</code></td></tr>
-      <tr><td>GET</td><td><code>/api/auth/oidc/callback</code></td></tr>
-      <tr><td>GET</td><td><code>/api/auth/oidc/start</code></td></tr>
-      <tr><td>PUT</td><td><code>/api/auth/password</code></td></tr>
-      <tr><td>GET, DELETE</td><td><code>/api/auth/session</code></td></tr>
-      <tr><td>POST</td><td><code>/api/auth/session/activity</code></td></tr>
-      <tr><td>GET, PUT</td><td><code>/api/me/agent-permissions</code></td></tr>
-      <tr><td>GET</td><td><code>/api/roles</code></td></tr>
-      <tr><td>PUT, DELETE</td><td><code>/api/roles/:name</code></td></tr>
-    </tbody>
-  </table>
-  <h2 id="admin">Administration</h2>
-  <p><a href="/docs/api/admin">Keys, secrets and enrollment</a></p>
-  <table>
-    <thead><tr><th>Method</th><th>Path</th></tr></thead><tbody>
-      <tr><td>GET, POST</td><td><code>/api/certificates</code></td></tr>
-      <tr><td>PUT</td><td><code>/api/certificates/:name</code></td></tr>
-      <tr><td>GET, POST</td><td><code>/api/secrets</code></td></tr>
-      <tr><td>DELETE</td><td><code>/api/secrets/:name</code></td></tr>
-      <tr><td>POST</td><td><code>/api/secrets/:name/references</code></td></tr>
-      <tr><td>POST</td><td><code>/api/secrets/:name/verify</code></td></tr>
-      <tr><td>POST</td><td><code>/api/secrets/:name/versions</code></td></tr>
-      <tr><td>DELETE</td><td><code>/api/secrets/:name/versions/:version</code></td></tr>
-      <tr><td>GET, PUT</td><td><code>/api/settings/agent</code></td></tr>
-      <tr><td>GET</td><td><code>/api/settings/alerts</code></td></tr>
-      <tr><td>PUT</td><td><code>/api/settings/alerts/channels</code></td></tr>
-      <tr><td>PUT</td><td><code>/api/settings/alerts/mail</code></td></tr>
-      <tr><td>POST</td><td><code>/api/settings/alerts/test</code></td></tr>
-      <tr><td>GET</td><td><code>/api/settings/encryption-key</code></td></tr>
-      <tr><td>POST</td><td><code>/api/settings/encryption-key/regenerate</code></td></tr>
-      <tr><td>GET, PUT</td><td><code>/api/settings/git-remote</code></td></tr>
-      <tr><td>POST</td><td><code>/api/settings/git-remote/sync</code></td></tr>
-      <tr><td>GET, PUT</td><td><code>/api/settings/log-levels</code></td></tr>
-      <tr><td>GET, PUT</td><td><code>/api/settings/oidc</code></td></tr>
-      <tr><td>GET, PUT</td><td><code>/api/settings/sessions</code></td></tr>
-      <tr><td>GET, PUT</td><td><code>/api/settings/tls</code></td></tr>
-      <tr><td>GET, PUT</td><td><code>/api/settings/tls/acme</code></td></tr>
-      <tr><td>POST</td><td><code>/api/settings/tls/acme/order</code></td></tr>
-      <tr><td>POST, DELETE</td><td><code>/api/settings/tls/rotation</code></td></tr>
-      <tr><td>POST</td><td><code>/api/settings/tls/rotation/cutover</code></td></tr>
-      <tr><td>PUT</td><td><code>/api/settings/tls/rotation/deadline</code></td></tr>
-      <tr><td>GET, PUT</td><td><code>/api/settings/updates</code></td></tr>
-      <tr><td>POST</td><td><code>/api/settings/updates/check</code></td></tr>
-      <tr><td>GET, PUT</td><td><code>/api/settings/workers</code></td></tr>
-    </tbody>
-  </table>
-  <h2 id="docs">Agent and documentation</h2>
-  <p><a href="/docs/api/docs">Documentation and agents</a></p>
-  <table>
-    <thead><tr><th>Method</th><th>Path</th></tr></thead><tbody>
-      <tr><td>GET, POST</td><td><code>/api/agent/conversations</code></td></tr>
-      <tr><td>GET, DELETE</td><td><code>/api/agent/conversations/:id</code></td></tr>
-      <tr><td>POST</td><td><code>/api/agent/conversations/:id/context</code></td></tr>
-      <tr><td>POST</td><td><code>/api/agent/conversations/:id/messages</code></td></tr>
-      <tr><td>POST</td><td><code>/api/agent/conversations/:id/stop</code></td></tr>
-      <tr><td>GET</td><td><code>/api/agent/models</code></td></tr>
-      <tr><td>GET</td><td><code>/api/docs</code></td></tr>
-      <tr><td>GET</td><td><code>/api/docs/page</code></td></tr>
-    </tbody>
-  </table>
-  <h2 id="configuration">Configuration and sources</h2>
-  <p><a href="/docs/api/configuration">Areas and pipelines</a></p>
-  <table>
-    <thead><tr><th>Method</th><th>Path</th></tr></thead><tbody>
-      <tr><td>GET</td><td><code>/api/areas/:area</code></td></tr><tr
-        ><td>GET, PUT, DELETE</td><td><code>/api/areas/:area/files/*path</code></td></tr
+  <p>
+    Save edited JSON examples as <code>request.json</code> in a private directory. In the body
+    fields, <code>?</code> marks an optional field. Responses show selected fields. Review writes
+    before running them against a live leader. See
+    <a href="/docs/api/access">authentication and HTTP errors</a>.
+  </p>
+  {#if ready}
+    <div class="filters" data-pagefind-ignore>
+      <label
+        >Search operations<input
+          type="search"
+          placeholder="Path, task or permission"
+          bind:value={query}
+        /></label
       >
-      <tr><td>GET</td><td><code>/api/areas/:area/:section/:id/connections</code></td></tr>
-      <tr><td>PUT</td><td><code>/api/areas/:area/destinations</code></td></tr>
-      <tr><td>PUT</td><td><code>/api/areas/:area/grok-patterns</code></td></tr>
-      <tr><td>POST</td><td><code>/api/areas/:area/imports</code></td></tr>
-      <tr><td>PUT</td><td><code>/api/areas/:area/lookups</code></td></tr>
-      <tr><td>GET</td><td><code>/api/areas/:area/lookups/columns</code></td></tr>
-      <tr><td>GET</td><td><code>/api/areas/:area/lookups/file</code></td></tr>
-      <tr><td>GET</td><td><code>/api/areas/:area/lookups/mmdb</code></td></tr>
-      <tr><td>POST</td><td><code>/api/areas/:area/lookups/upload</code></td></tr>
-      <tr><td>POST</td><td><code>/api/areas/:area/moves</code></td></tr>
-      <tr><td>GET</td><td><code>/api/areas/:area/pipeline-callers</code></td></tr>
-      <tr><td>GET</td><td><code>/api/areas/:area/pipelines</code></td></tr>
-      <tr><td>GET, PUT, DELETE</td><td><code>/api/areas/:area/pipelines/:id</code></td></tr>
-      <tr><td>GET</td><td><code>/api/areas/:area/pipelines/:id/export</code></td></tr>
-      <tr><td>GET</td><td><code>/api/areas/:area/pipelines/:id/export/contents</code></td></tr>
-      <tr><td>POST</td><td><code>/api/areas/:area/preview/imports</code></td></tr>
-      <tr><td>POST</td><td><code>/api/areas/:area/preview/moves</code></td></tr>
-      <tr><td>POST</td><td><code>/api/areas/:area/preview/pipeline</code></td></tr>
-      <tr><td>POST</td><td><code>/api/areas/:area/preview/routes</code></td></tr>
-      <tr><td>POST</td><td><code>/api/areas/:area/preview/schema-import</code></td></tr>
-      <tr><td>GET, POST</td><td><code>/api/areas/:area/samples</code></td></tr>
-      <tr><td>GET, PUT, DELETE</td><td><code>/api/areas/:area/samples/:id</code></td></tr>
-      <tr><td>PUT</td><td><code>/api/areas/:area/schemas</code></td></tr>
-      <tr><td>PUT</td><td><code>/api/areas/:area/sources-and-routes</code></td></tr>
-      <tr><td>GET</td><td><code>/api/areas/:area/sources/:id/chart</code></td></tr>
-      <tr><td>POST</td><td><code>/api/areas/:area/sources/:id/mark</code></td></tr>
-      <tr><td>GET</td><td><code>/api/areas/:area/sources/:id/past</code></td></tr>
-      <tr><td>PUT</td><td><code>/api/areas/:area/sources/:id/preset</code></td></tr>
-      <tr><td>POST</td><td><code>/api/areas/:area/sources/:id/reset-history</code></td></tr>
-      <tr><td>GET</td><td><code>/api/areas/:area/sources/:id/senders</code></td></tr>
-      <tr><td>GET</td><td><code>/api/areas/:area/sources/:id/senders/chart</code></td></tr>
-      <tr><td>PUT</td><td><code>/api/areas/:area/sources/:id/senders/fields</code></td></tr>
-      <tr><td>POST</td><td><code>/api/areas/:area/sources/:id/senders/mark</code></td></tr>
-      <tr><td>GET</td><td><code>/api/areas/:area/sources/:id/senders/past</code></td></tr>
-      <tr><td>GET</td><td><code>/api/areas/:area/stats</code></td></tr>
-      <tr><td>POST</td><td><code>/api/areas/:area/test-runs</code></td></tr>
-      <tr><td>GET</td><td><code>/api/areas/:area/tests</code></td></tr>
-      <tr><td>GET, PUT, DELETE</td><td><code>/api/areas/:area/tests/:id</code></td></tr>
-      <tr><td>POST</td><td><code>/api/areas/:area/undo</code></td></tr>
-      <tr><td>GET</td><td><code>/api/areas/:area/unreadable</code></td></tr>
-      <tr><td>GET, POST</td><td><code>/api/worker-groups</code></td></tr>
-      <tr><td>PUT, DELETE</td><td><code>/api/worker-groups/:id</code></td></tr>
-      <tr><td>PUT</td><td><code>/api/worker-groups/:id/hue</code></td></tr>
-    </tbody>
-  </table>
-  <h2 id="monitoring">Fleet and monitoring</h2>
-  <p><a href="/docs/api/monitoring">Workers, logs and metrics</a></p>
-  <table>
-    <thead><tr><th>Method</th><th>Path</th></tr></thead><tbody>
-      <tr><td>GET, POST</td><td><code>/api/enrollment-codes</code></td></tr>
-      <tr><td>DELETE</td><td><code>/api/enrollment-codes/:id</code></td></tr>
-      <tr><td>GET</td><td><code>/api/flow</code></td></tr>
-      <tr><td>GET</td><td><code>/api/health</code></td></tr>
-      <tr><td>GET</td><td><code>/api/logs</code></td></tr>
-      <tr><td>GET</td><td><code>/api/map</code></td></tr>
-      <tr><td>GET</td><td><code>/api/map/measurements</code></td></tr>
-      <tr><td>GET</td><td><code>/api/metrics</code></td></tr>
-      <tr><td>GET</td><td><code>/api/series</code></td></tr>
-      <tr><td>GET</td><td><code>/api/series/metrics</code></td></tr>
-      <tr><td>GET</td><td><code>/api/streams</code></td></tr>
-      <tr><td>GET</td><td><code>/api/system</code></td></tr>
-      <tr><td>GET</td><td><code>/api/warnings</code></td></tr>
-      <tr><td>GET</td><td><code>/api/workers</code></td></tr>
-      <tr><td>DELETE</td><td><code>/api/workers/:worker_id</code></td></tr>
-      <tr><td>POST</td><td><code>/api/workers/:worker_id/restart</code></td></tr>
-      <tr><td>POST</td><td><code>/api/workers/:worker_id/revoke</code></td></tr>
-      <tr><td>POST</td><td><code>/api/workers/:worker_id/shutdown</code></td></tr>
-    </tbody>
-  </table>
-  <h2 id="deployment">Review and deployment</h2>
-  <p><a href="/docs/api/deployment">Review and deployment</a></p>
-  <table>
-    <thead><tr><th>Method</th><th>Path</th></tr></thead><tbody>
-      <tr><td>GET, POST</td><td><code>/api/branches</code></td></tr>
-      <tr><td>DELETE, PATCH</td><td><code>/api/branches/:name</code></td></tr>
-      <tr><td>POST</td><td><code>/api/branches/:name/bring-current</code></td></tr>
-      <tr><td>POST</td><td><code>/api/branches/:name/close</code></td></tr>
-      <tr><td>POST</td><td><code>/api/branches/:name/comments</code></td></tr>
-      <tr><td>POST</td><td><code>/api/branches/:name/deploy</code></td></tr>
-      <tr><td>GET</td><td><code>/api/branches/:name/diff</code></td></tr>
-      <tr><td>POST</td><td><code>/api/branches/:name/open</code></td></tr>
-      <tr><td>POST</td><td><code>/api/branches/:name/overwrite</code></td></tr>
-      <tr><td>POST</td><td><code>/api/branches/:name/reviews</code></td></tr>
-      <tr><td>GET</td><td><code>/api/branches/:name/schema-findings</code></td></tr>
-      <tr><td>POST</td><td><code>/api/branches/:name/test-runs</code></td></tr>
-      <tr><td>GET</td><td><code>/api/branches/:name/tests</code></td></tr>
-      <tr><td>POST</td><td><code>/api/branches/:name/threads/:id</code></td></tr>
-      <tr><td>GET</td><td><code>/api/branches/:name/timeline</code></td></tr>
-      <tr><td>POST</td><td><code>/api/main/deploy</code></td></tr>
-      <tr><td>GET</td><td><code>/api/main/diff</code></td></tr>
-      <tr><td>GET</td><td><code>/api/main/history</code></td></tr>
-    </tbody>
-  </table>
-  <h2 id="preview">Samples and previews</h2>
-  <p><a href="/docs/api/preview">Captures and previews</a></p>
-  <table>
-    <thead><tr><th>Method</th><th>Path</th></tr></thead><tbody>
-      <tr><td>POST</td><td><code>/api/captures</code></td></tr>
-      <tr><td>GET, DELETE</td><td><code>/api/captures/:session</code></td></tr>
-      <tr><td>GET</td><td><code>/api/captures/:session/records</code></td></tr>
-      <tr><td>POST</td><td><code>/api/captures/:session/stop</code></td></tr>
-      <tr><td>GET</td><td><code>/api/captures/mine</code></td></tr>
-      <tr><td>POST</td><td><code>/api/captures/paste</code></td></tr>
-      <tr><td>POST</td><td><code>/api/preview/certificate</code></td></tr>
-      <tr><td>POST</td><td><code>/api/preview/format</code></td></tr>
-      <tr><td>POST</td><td><code>/api/preview/line-breaker</code></td></tr>
-      <tr><td>POST</td><td><code>/api/preview/onboard</code></td></tr>
-      <tr><td>POST</td><td><code>/api/preview/schema-export</code></td></tr>
-      <tr><td>POST</td><td><code>/api/preview/schema-read</code></td></tr>
-      <tr><td>GET</td><td><code>/api/preview/schema-standards</code></td></tr>
-      <tr><td>POST</td><td><code>/api/preview/sql</code></td></tr>
-    </tbody>
-  </table>
+      <label
+        >Method<select bind:value={method}
+          ><option value="">All methods</option>{#each methods as verb}<option value={verb}
+              >{verb}</option
+            >{/each}</select
+        ></label
+      >
+      <button onclick={clear} disabled={!method && !query}>Reset</button>
+    </div>
+    <p class="count" role="status">
+      {matches.length} of {entries.length} operations{matches.length
+        ? ''
+        : ' · Try another search or reset the filters.'}
+    </p>
+  {/if}
+  {#each groups as group (group.id)}
+    <h2 id={group.id}>{group.title}</h2>
+    {#each group.rows as op (op.id)}
+      <details>
+        <summary>
+          <h3 id={op.id}>
+            <span class="verb" data-method={op.method}>{op.method}</span> <code>{op.path}</code>
+          </h3>
+          <span class="description">{op.summary}</span>
+        </summary>
+        <div class="detail">
+          <p>
+            <strong>Access</strong> · {op.access} ·
+            <a href={'#' + op.id} aria-label={'Permanent link to ' + op.method + ' ' + op.path}
+              >Permalink</a
+            >
+          </p>
+          {#if op.path.match(/[:*]/)}
+            <p>
+              <strong>Path</strong> · {#each op.path.match(/[:*]\w+/g) ?? [] as key}<code
+                  >{key}</code
+                >
+                → <code>{ids[key.slice(1)]}</code>
+              {/each}
+            </p>
+          {/if}
+          {#if op.query}<p><strong>Query example</strong> · <code>{op.query}</code></p>{/if}
+          {#if op.save}<p>
+              Choose a work branch. Set <code>base</code> to its last read commit. On 409, compare your
+              edits with the new revision before retrying.
+            </p>{/if}
+          {#if op.note}<p>{op.note}</p>{/if}
+          {#if op.body !== undefined}
+            <p><strong>Body fields</strong> · <code>{op.schema}</code></p>
+            <p><strong>JSON request body</strong></p>
+            <pre><code>{JSON.stringify(op.body, null, 2)}</code></pre>
+          {:else if op.file}<p>Use multipart form data with a <code>file</code> part.</p>
+          {:else}<p>No request body.</p>{/if}
+          {#if op.format === 'redirect'}
+            <p><strong>Browser redirect</strong> · <code>{examplePath(op)}</code></p>
+          {:else}
+            <p><strong>Example request</strong></p>
+            <pre><code>{command(op)}</code></pre>
+            {#if op.format === 'zip'}<p>
+                Success returns an <code>application/zip</code> download. Check the HTTP status before
+                extracting it.
+              </p>
+            {:else if op.format === 'metrics'}<pre><code># TYPE smeltr_warning gauge</code></pre>
+            {:else}
+              <p><strong>Example success response</strong></p>
+              <pre><code>{JSON.stringify({ ok: true, errors: [], ...op.result }, null, 2)}</code
+                ></pre>
+            {/if}
+          {/if}
+          <p>
+            <strong>Errors</strong> · {op.path.startsWith('/api/auth/')
+              ? 'Check the browser session and Origin.'
+              : '401 for missing or unknown credentials. 403 for denied access.'}
+            {op.path.includes(':') ? 'Check resource identifiers on 404.' : ''}
+            {op.body !== undefined
+              ? 'Check the JSON content type on 415 and validation messages on 422.'
+              : ''} <a href="/docs/api/access#errors">Status reference</a>
+          </p>
+          <p>
+            <a href={'/docs/api/' + group.id}>Read the guide</a>{#each related(op) as link}
+              · <a href={'#' + link.id}>{link.method} {link.path}</a>{/each}
+          </p>
+        </div>
+      </details>
+    {/each}
+  {/each}
 </GuideLayout>
+
+<style>
+  .filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: 0.75rem;
+  }
+  label {
+    display: grid;
+    gap: 0.4rem;
+    font-size: 0.88rem;
+    font-weight: 600;
+  }
+  label:first-child {
+    flex: 1 1 14rem;
+    min-width: 0;
+  }
+  input,
+  select,
+  button {
+    min-width: 0;
+    max-width: 100%;
+    color: var(--ink);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    font: inherit;
+    font-weight: 400;
+    padding: 0.6rem;
+    height: 2.7rem;
+  }
+  button {
+    cursor: pointer;
+    background: var(--panel);
+  }
+  button:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+  .count {
+    color: var(--dim);
+    font-size: 0.9rem;
+  }
+  details {
+    border-top: 1px solid var(--border);
+    scroll-margin-top: calc(var(--site-header-height, 5rem) + 1rem);
+    overflow-wrap: anywhere;
+  }
+  details[open] {
+    background: var(--panel);
+  }
+  summary {
+    cursor: pointer;
+    padding: 1rem 0.65rem;
+    list-style: none;
+    position: relative;
+  }
+  summary::-webkit-details-marker {
+    display: none;
+  }
+  summary::after {
+    content: '+';
+    position: absolute;
+    right: 0.6rem;
+    top: 1rem;
+    font-size: 1.15rem;
+  }
+  details[open] summary::after {
+    content: '−';
+  }
+  summary:hover {
+    background: var(--panel);
+  }
+  summary h3 {
+    display: flex;
+    align-items: baseline;
+    gap: 0.7rem;
+    margin: 0;
+    padding-right: 1.2rem;
+    font-size: 1rem;
+    letter-spacing: normal;
+    scroll-margin-top: calc(var(--site-header-height, 5rem) + 2rem);
+  }
+  summary h3 code {
+    background: none;
+    padding: 0;
+    white-space: normal;
+    min-width: 0;
+  }
+  .verb {
+    flex: 0 0 4.2rem;
+    text-align: center;
+    font: 700 0.78rem/1.8 monospace;
+    border-radius: 0.25rem;
+    background: #d7ebff;
+    color: #174b83;
+  }
+  [data-method='POST'] {
+    background: #d4f5e1;
+    color: #115836;
+  }
+  [data-method='PUT'] {
+    background: #fff0c4;
+    color: #734500;
+  }
+  [data-method='PATCH'] {
+    background: #eadfff;
+    color: #532789;
+  }
+  [data-method='DELETE'] {
+    background: #ffe1dd;
+    color: #942920;
+  }
+  .description {
+    display: block;
+    margin: 0.35rem 1.25rem 0 4.9rem;
+    color: var(--dim);
+    line-height: 1.5;
+    font-size: 0.95rem;
+  }
+  .detail {
+    padding: 0.1rem 1rem 1rem;
+  }
+  .detail pre {
+    background: var(--bg);
+    max-width: 100%;
+    overflow: auto;
+  }
+  @media (max-width: 40rem) {
+    .description {
+      margin-left: 0;
+    }
+    summary h3 {
+      font-size: 0.9rem;
+    }
+    .detail {
+      padding-inline: 0.6rem;
+    }
+  }
+</style>
