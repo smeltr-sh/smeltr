@@ -67,8 +67,8 @@
     <li>
       <strong>Status → Logs</strong> shows the fleet's logs, newest first. Choose levels, a worker,
       a worker group, a class, a type, a service, or text in the message. A level is not a minimum:
-      choose <code>error</code> and <code>warn</code> to see both. Select a row's fields to open
-      them. The filters are in the page's address, so you can share a view as a link.
+      choose <code>error</code> and <code>warn</code> to see both. Select a row's fields to open them.
+      The filters are in the page's address, so you can share a view as a link.
     </li>
     <li>
       <strong>Status</strong> shows Rows in and out, Errors and Furthest from normal, from the metrics
