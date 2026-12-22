@@ -1,11 +1,12 @@
-//! The Iceberg destination against a real REST catalog: Apache Iceberg's own REST fixture, keeping its tables in
-//! SeaweedFS's S3, as `just live-up` runs SeaweedFS.
+//! The Iceberg destination against a real REST catalog: Apache Polaris, keeping its tables in SeaweedFS's S3, as
+//! `just live-up` runs them.
 //!
 //! `io::iceberg`'s unit tests cover the catalog protocol and the table's files against a fake catalog and an in-memory
-//! store. This file is the contract with the reference implementation: the destination creates the table, the catalog
-//! takes each commit as a snapshot, and the snapshot's files are in the bucket.
+//! store. This file is the contract with a real one: the destination signs in, creates the table, writes its files with
+//! the credentials Polaris vends for it, the catalog takes each commit as a snapshot, and the snapshot's files are in
+//! the bucket.
 //!
-//! Point it at `ICEBERG_TEST_CATALOG` and `SEAWEEDFS_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a missing one
+//! Point it at `POLARIS_TEST_URL` and `SEAWEEDFS_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a missing one
 //! fails rather than skips.
 
 use crate::harness;
@@ -17,13 +18,15 @@ use std::time::Duration;
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    AccessKey, AwsSignIn, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, S3Access, SecretRef,
-    TableChanges,
+    CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, SecretRef, TableChanges,
 };
 use smeltr::io::{Destination, OwnedRecord};
+use smeltr::plan::compile::Plan;
 
-/// The bucket the fixture's warehouse is in (`tests/live/compose.live.yaml`).
-const BUCKET: &str = "iceberg-live";
+use live::{POLARIS_BUCKET as BUCKET, Polaris};
+
+/// What a principal needs to create tables and write to them.
+const WRITER: [&str; 3] = ["TABLE_CREATE", "TABLE_READ_DATA", "TABLE_WRITE_DATA"];
 
 /// A name no earlier run used.
 fn unique(prefix: &str) -> String {
@@ -36,11 +39,68 @@ fn unique(prefix: &str) -> String {
     )
 }
 
-fn stored(name: &str) -> SecretRef {
-    SecretRef::LeaderStored {
-        name: name.to_string(),
-        version: 1,
-    }
+/// A destination writing `plan`'s record to `table` of `namespace`, signed in to Polaris as `principal`, a client id and
+/// secret. Its files are written with the credentials Polaris vends.
+fn open(
+    polaris: &Polaris,
+    principal: (String, String),
+    namespace: &str,
+    table: &str,
+    partition_by: &[&str],
+    plan: &Plan,
+) -> Box<dyn Destination> {
+    let (client_id, secret) = principal;
+    let config = IcebergDestinationConfig {
+        other_keys: Default::default(),
+        changes: TableChanges::ALL,
+        catalog: polaris.catalog(),
+        warehouse: Some(live::POLARIS_CATALOG.to_string()),
+        sign_in: CatalogSignIn::ClientCredentials {
+            token_url: None,
+            client_id,
+            client_secret: SecretRef::LeaderStored {
+                name: "secret".to_string(),
+                version: 1,
+            },
+            scope: Some(live::POLARIS_SCOPE.to_string()),
+        },
+        namespace: vec![namespace.to_string()],
+        table: table.to_string(),
+        partition_by: partition_by.iter().map(|t| t.to_string()).collect(),
+        storage: None,
+        compression: Compression::Zstd(3),
+        in_flight: 2,
+        max_object_bytes: 1024 * 1024,
+        file_interval: Duration::from_secs(60),
+    };
+    let mut secrets = HeldSecrets::default();
+    secrets.set_stored([("secret".to_string(), 1, secret)]);
+    let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
+    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), harness::record(plan))]);
+    smeltr::io::build_destination(
+        &crate::harness::destination(DestinationKind::Iceberg(config)),
+        &crate::harness::queue_account(),
+        metrics,
+        &secrets,
+        Some(&records),
+    )
+    .expect("built")
+}
+
+/// `texts` as egress hands them over, each of `plan`'s one record type.
+fn rows(plan: &Plan, texts: &[&str]) -> Vec<OwnedRecord> {
+    let chunk = harness::cut(plan, texts);
+    (0..texts.len() as u32)
+        .map(|row| OwnedRecord {
+            payload: smeltr::plan::config::Payload::Record,
+            columns: Some(Columns {
+                chunk: chunk.clone(),
+                row,
+            }),
+            record_of: Some(smeltr::io::RecordOf::Route(0)),
+            ..OwnedRecord::default()
+        })
+        .collect()
 }
 
 /// Opens the table `rows` write, hands them over as batch `batch`, commits, and waits until the commit lands.
@@ -57,16 +117,6 @@ fn deliver(d: &mut dyn Destination, batch: u64, rows: Vec<OwnedRecord>) {
     })
     .unwrap_or_else(|late| panic!("{late}"));
     assert!(done.rejections.is_empty(), "{:?}", done.rejections);
-}
-
-/// The table's metadata as the catalog answers it.
-fn load(catalog: &str, namespace: &str, table: &str) -> serde_json::Value {
-    ureq::get(format!("{catalog}/v1/namespaces/{namespace}/tables/{table}"))
-        .call()
-        .expect("table loaded")
-        .body_mut()
-        .read_json()
-        .unwrap()
 }
 
 /// The table's current snapshot.
@@ -115,88 +165,33 @@ fn summary(metadata: &serde_json::Value) -> serde_json::Value {
 /// files in the bucket.
 #[test]
 fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
-    let Some(catalog) = live::iceberg("live_rows_are_committed_as_snapshots_of_a_table_it_creates") else {
+    let Some(polaris) = live::polaris("live_rows_are_committed_as_snapshots_of_a_table_it_creates") else {
         return;
     };
-    let Some(s3) = live::seaweedfs("live_rows_are_committed_as_snapshots_of_a_table_it_creates") else {
-        return;
-    };
-    // The fixture does not make its warehouse bucket.
-    live::bucket(&s3, BUCKET);
+    let s3 = polaris.s3.as_str();
     let namespace = unique("smeltr");
-    ureq::post(format!("{catalog}/v1/namespaces"))
-        .send_json(serde_json::json!({ "namespace": [namespace] }))
-        .expect("namespace made");
+    polaris.make_namespace(std::slice::from_ref(&namespace));
 
     let plan = harness::compile_ok(vec![harness::code(
         0,
         "host: str; n: i64; Object.assign($, json(_raw));",
     )]);
-    let record = harness::record(&plan);
-    let config = IcebergDestinationConfig {
-        other_keys: Default::default(),
-        changes: TableChanges::ALL,
-        catalog: catalog.clone(),
-        warehouse: None,
-        sign_in: CatalogSignIn::None,
-        namespace: vec![namespace.clone()],
-        table: "access".to_string(),
-        partition_by: vec!["host".to_string()],
-        storage: Some(S3Access {
-            region: Some("us-east-1".to_string()),
-            endpoint: Some(s3.clone()),
-            auth_endpoint: None,
-            sign_in: AwsSignIn::Key(AccessKey {
-                id: stored("key-id"),
-                secret: stored("key"),
-            }),
-        }),
-        compression: Compression::Zstd(3),
-        in_flight: 2,
-        max_object_bytes: 1024 * 1024,
-        file_interval: Duration::from_secs(60),
-    };
-    let mut secrets = HeldSecrets::default();
-    secrets.set_stored([
-        ("key-id".to_string(), 1, "test".to_string()),
-        ("key".to_string(), 1, "test".to_string()),
-    ]);
-    let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
-    let mut d = smeltr::io::build_destination(
-        &crate::harness::destination(DestinationKind::Iceberg(config)),
-        &crate::harness::queue_account(),
-        metrics,
-        &secrets,
-        Some(&records),
-    )
-    .expect("built");
-
-    let rows = |texts: &[&str]| {
-        let chunk = harness::cut(&plan, texts);
-        (0..texts.len() as u32)
-            .map(|row| OwnedRecord {
-                payload: smeltr::plan::config::Payload::Record,
-                columns: Some(Columns {
-                    chunk: chunk.clone(),
-                    row,
-                }),
-                record_of: Some(smeltr::io::RecordOf::Route(0)),
-                ..OwnedRecord::default()
-            })
-            .collect::<Vec<_>>()
-    };
+    let writer = polaris.principal(&namespace, &WRITER);
+    let mut d = open(&polaris, writer, &namespace, "access", &["host"], &plan);
     deliver(
         d.as_mut(),
         1,
-        rows(&[
-            r#"{"host":"a","n":1}"#,
-            r#"{"host":"b","n":2}"#,
-            r#"{"host":"a","n":3}"#,
-        ]),
+        rows(
+            &plan,
+            &[
+                r#"{"host":"a","n":1}"#,
+                r#"{"host":"b","n":2}"#,
+                r#"{"host":"a","n":3}"#,
+            ],
+        ),
     );
 
-    let first = load(&catalog, &namespace, "access");
+    let first = polaris.table(std::slice::from_ref(&namespace), "access");
     let schema_id = &first["metadata"]["current-schema-id"];
     let columns: Vec<&str> = first["metadata"]["schemas"]
         .as_array()
@@ -220,9 +215,9 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
     assert_eq!(s["added-records"], "3", "{s}");
     assert_eq!(s["added-data-files"], "2", "one file per host: {s}");
 
-    deliver(d.as_mut(), 2, rows(&[r#"{"host":"c","n":4}"#]));
+    deliver(d.as_mut(), 2, rows(&plan, &[r#"{"host":"c","n":4}"#]));
 
-    let second = load(&catalog, &namespace, "access");
+    let second = polaris.table(std::slice::from_ref(&namespace), "access");
     assert_eq!(
         second["metadata"]["snapshots"].as_array().unwrap().len(),
         2,
@@ -233,7 +228,7 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
     assert_eq!(s["total-data-files"], "3", "{s}");
 
     // The files the snapshot's manifests name are the files in the bucket.
-    let mut named: Vec<String> = read_back(&s3, &second).files.into_iter().map(|f| f.path).collect();
+    let mut named: Vec<String> = read_back(s3, &second).files.into_iter().map(|f| f.path).collect();
     named.sort();
     let listing = ureq::get(format!("{s3}/{BUCKET}?list-type=2&prefix={namespace}/access/data/"))
         .call()
@@ -258,22 +253,19 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
     use arrow_array::types::{Date32Type, Float32Type, Int32Type, TimestampMicrosecondType};
     use arrow_schema::{DataType as Arrow, TimeUnit};
     let name = "live_a_table_made_with_narrower_columns_takes_rows_as_its_types";
-    let Some(catalog) = live::iceberg(name) else {
+    let Some(polaris) = live::polaris(name) else {
         return;
     };
-    let Some(s3) = live::seaweedfs(name) else {
-        return;
-    };
-    live::bucket(&s3, BUCKET);
+    let s3 = polaris.s3.as_str();
     let namespace = unique("smeltr");
-    ureq::post(format!("{catalog}/v1/namespaces"))
-        .send_json(serde_json::json!({ "namespace": [namespace] }))
-        .expect("namespace made");
+    polaris.make_namespace(std::slice::from_ref(&namespace));
     // As Spark makes it: an int, a float, a date and a timestamp without a zone, partitioned by the last two.
     let field =
         |id: i32, name: &str, ty: &str| serde_json::json!({"id": id, "name": name, "required": false, "type": ty});
-    ureq::post(format!("{catalog}/v1/namespaces/{namespace}/tables"))
-        .send_json(serde_json::json!({
+    let (status, answer) = polaris.call(
+        "POST",
+        &format!("api/catalog/v1/{}/namespaces/{namespace}/tables", live::POLARIS_CATALOG),
+        serde_json::json!({
             "name": "narrow",
             "schema": {"type": "struct", "schema-id": 0, "fields": [
                 field(1, "n", "int"), field(2, "ratio", "float"), field(3, "day", "date"), field(4, "at", "timestamp"),
@@ -283,69 +275,22 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
                 {"name": "ratio", "transform": "identity", "source-id": 2, "field-id": 1001},
             ]},
             "properties": {"format-version": "2"},
-        }))
-        .expect("table made");
+        }),
+    );
+    assert_eq!(status, 200, "table made: {answer}");
 
     let plan = harness::compile_ok(vec![harness::code(
         0,
         "n: i64; ratio: f64; day: datetime; at: datetime; Object.assign($, json(_raw));",
     )]);
-    let record = harness::record(&plan);
-    let config = IcebergDestinationConfig {
-        other_keys: Default::default(),
-        changes: TableChanges::ALL,
-        catalog: catalog.clone(),
-        warehouse: None,
-        sign_in: CatalogSignIn::None,
-        namespace: vec![namespace.clone()],
-        table: "narrow".to_string(),
-        partition_by: Vec::new(),
-        storage: Some(S3Access {
-            region: Some("us-east-1".to_string()),
-            endpoint: Some(s3.clone()),
-            auth_endpoint: None,
-            sign_in: AwsSignIn::Key(AccessKey {
-                id: stored("key-id"),
-                secret: stored("key"),
-            }),
-        }),
-        compression: Compression::Zstd(3),
-        in_flight: 2,
-        max_object_bytes: 1024 * 1024,
-        file_interval: Duration::from_secs(60),
-    };
-    let mut secrets = HeldSecrets::default();
-    secrets.set_stored([
-        ("key-id".to_string(), 1, "test".to_string()),
-        ("key".to_string(), 1, "test".to_string()),
-    ]);
-    let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
-    let d = smeltr::io::build_destination(
-        &crate::harness::destination(DestinationKind::Iceberg(config)),
-        &crate::harness::queue_account(),
-        metrics,
-        &secrets,
-        Some(&records),
-    )
-    .expect("built");
+    let writer = polaris.principal(&namespace, &WRITER);
+    let d = open(&polaris, writer, &namespace, "narrow", &[], &plan);
 
     let texts = [
         r#"{"n":7,"ratio":0.1,"day":"2026-10-30T23:59:59Z","at":"2026-10-30T01:02:03.000004Z"}"#,
         r#"{"n":4000000000,"ratio":1,"day":"2026-10-30T00:00:00Z","at":"2026-10-30T00:00:00Z"}"#,
     ];
-    let chunk = harness::cut(&plan, &texts);
-    let rows: Vec<OwnedRecord> = (0..texts.len() as u32)
-        .map(|row| OwnedRecord {
-            payload: smeltr::plan::config::Payload::Record,
-            columns: Some(Columns {
-                chunk: chunk.clone(),
-                row,
-            }),
-            record_of: Some(smeltr::io::RecordOf::Route(0)),
-            ..OwnedRecord::default()
-        })
-        .collect();
+    let rows = rows(&plan, &texts);
     d.prepare(&rows).expect("opened");
     let refused = d.send(1, &rows).expect("delivered");
     let refused: Vec<(usize, String)> = refused.into_iter().map(|r| (r.doc, r.reason)).collect();
@@ -361,7 +306,7 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
         d.poll_completions().expect("landed").iter().any(|c| c.batch == 1)
     });
 
-    let table = load(&catalog, &namespace, "narrow");
+    let table = polaris.table(std::slice::from_ref(&namespace), "narrow");
     let schema_id = &table["metadata"]["current-schema-id"];
     let fields = table["metadata"]["schemas"]
         .as_array()
@@ -391,7 +336,7 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
             .read_to_vec()
             .unwrap()
     };
-    let file = read_back(&s3, &table).files.remove(0);
+    let file = read_back(s3, &table).files.remove(0);
     use iceberg::spec::Literal;
     assert_eq!(
         file.partition,
@@ -428,4 +373,42 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
         column("at").as_primitive::<TimestampMicrosecondType>().value(0),
         1_793_322_123_000_004
     );
+}
+
+/// A destination whose principal may not create its table refuses the rows, naming what Polaris denied, and delivers
+/// them once the principal is granted it, without a restart.
+#[test]
+fn live_a_table_it_may_not_create_is_written_once_it_may() {
+    let Some(polaris) = live::polaris("live_a_table_it_may_not_create_is_written_once_it_may") else {
+        return;
+    };
+    let namespace = unique("smeltr");
+    polaris.make_namespace(std::slice::from_ref(&namespace));
+    let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
+    let [create, others @ ..] = WRITER;
+    let writer = polaris.principal(&namespace, &others);
+    let d = open(&polaris, writer, &namespace, "t", &[], &plan);
+
+    let rows = rows(&plan, &[r#"{"n":1}"#]);
+    d.prepare(&rows).expect("answered");
+    let refused = d.send(1, &rows).expect("answered");
+    assert!(
+        matches!(&refused[..], [r] if r.reason.contains("ForbiddenException") && r.reason.contains(&namespace)),
+        "{refused:?}"
+    );
+
+    polaris.grant(&namespace, create);
+    // The table is opened again at the destination's next commit, which `finish` asks for.
+    harness::wait_until("the table to open", Duration::from_secs(90), || {
+        d.finish();
+        d.poll_completions().expect("answered");
+        d.prepare(&rows).expect("answered");
+        d.send(2, &rows).expect("answered").is_empty()
+    });
+    d.finish();
+    harness::wait_until("the batch to finish", Duration::from_secs(90), || {
+        d.poll_completions().expect("landed").iter().any(|c| c.batch == 2)
+    });
+    let table = polaris.table(std::slice::from_ref(&namespace), "t");
+    assert_eq!(summary(&table)["total-records"], "1");
 }

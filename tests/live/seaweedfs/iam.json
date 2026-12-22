@@ -1,0 +1,36 @@
+{
+  "identities": [
+    { "name": "anonymous", "actions": ["Admin", "Read", "List", "Tagging", "Write"] },
+    {
+      "name": "test",
+      "credentials": [{ "accessKey": "test", "secretKey": "test" }],
+      "actions": ["Admin", "Read", "List", "Tagging", "Write"]
+    }
+  ],
+  "sts": {
+    "tokenDuration": "1h",
+    "maxSessionLength": "12h",
+    "issuer": "smeltr-live",
+    "signingKey": "c21lbHRyLWxpdmUtc21lbHRyLWxpdmUtc21lbHRyLWxpdmU="
+  },
+  "roles": [
+    {
+      "roleName": "polaris",
+      "roleArn": "arn:aws:iam::000000000000:role/polaris",
+      "trustPolicy": {
+        "Version": "2012-10-17",
+        "Statement": [{ "Effect": "Allow", "Principal": "*", "Action": ["sts:AssumeRole"] }]
+      },
+      "attachedPolicies": ["all"]
+    }
+  ],
+  "policies": [
+    {
+      "name": "all",
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [{ "Effect": "Allow", "Action": ["*"], "Resource": ["*"] }]
+      }
+    }
+  ]
+}
