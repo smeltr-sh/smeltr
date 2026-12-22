@@ -210,7 +210,7 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target) -> Draw {
     }
     let compression = *rng.pick(&["", "none", "gzip", "snappy", "lz4", "zstd"]);
     if compression.is_empty() {
-        cov.reach("compression.none");
+        cov.reach("compression.zstd");
     } else {
         cov.reach(format!("compression.{compression}"));
         d.insert("compression".into(), json!(compression));
@@ -523,7 +523,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
         "compressionLevel" => {
             let level = match d.get("compression").and_then(Value::as_str) {
                 Some("gzip") => 10,
-                Some("zstd" | "lz4") => 13,
+                Some("zstd" | "lz4") | None => 13,
                 _ => 1,
             };
             d.insert("compressionLevel".into(), json!(level));
@@ -629,7 +629,7 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig) -> Result<(), String> {
         _ => Payload::bytes(&field.unwrap_or_else(|| "__source.bytes".into())),
     };
     expect("format", format!("{payload:?}"), format!("{:?}", c.payload));
-    let compression = s("compression").unwrap_or_else(|| "none".into());
+    let compression = s("compression").unwrap_or_else(|| "zstd".into());
     expect("compression", compression, c.compression.as_property().to_string());
     let level = d.get("compressionLevel").and_then(Value::as_u64).map(|l| l as u8);
     let default = (smeltr::io::settings::Compression::ALL.into_iter())

@@ -79,12 +79,17 @@ export function isCloud(d: DestinationDto): d is CloudDestination {
   return d.type === 's3' || d.type === 'gcs' || d.type === 'azureBlob';
 }
 
+/** The codec a file destination compresses with: when none is set, zstd for Parquet and gzip for every other format. */
+export function fileCompression(d: Formatted): Compression {
+  return d.compression ?? (d.format === 'parquet' ? 'zstd' : 'gzip');
+}
+
 /** Drives the Advanced header's marker: the access fields and every shared setting it hides. */
 export function objectModified(d: ObjectDestination): boolean {
   return (
     accessModified(d.type, d) ||
     (d.type === 's3' && d.kmsKeyId !== undefined) ||
-    (d.compression ?? 'gzip') !== 'gzip' ||
+    fileCompression(d) !== fileCompression({ format: d.format }) ||
     d.compressionLevel !== undefined ||
     (isCloud(d) && d.storageClass !== undefined) ||
     (d.inFlight ?? LIMITS.inFlight.default) !== LIMITS.inFlight.default ||

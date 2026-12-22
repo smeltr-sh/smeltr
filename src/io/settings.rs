@@ -1638,7 +1638,7 @@ impl Compression {
         Compression::Gzip(GzipLevel::Zlib(6)),
         Compression::Snappy,
         Compression::Lz4(0),
-        Compression::Zstd(3),
+        Compression::Zstd(1),
     ];
 
     /// The codec's level, where it takes one.
