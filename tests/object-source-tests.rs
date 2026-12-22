@@ -11,7 +11,7 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use smeltr::io::framing::Framing;
 use smeltr::io::line_breaker::LineBreaker;
-use smeltr::io::object_source::{Message, ObjectRef, ObjectSource, Queue, Unread};
+use smeltr::io::object_source::{Contents, Message, ObjectRef, ObjectSource, Queue, Unread};
 use smeltr::io::{IoError, PartitionLag, Source, SourceRecord, TopicPartition};
 
 use crate::harness::fake::{self, Batches};
@@ -150,7 +150,7 @@ impl Setup {
             Arc::new(self.queue.clone()),
             Box::new(move |_: &str| Ok(store.clone())),
             self.runtime.clone(),
-            framing,
+            Contents::frames(framing),
             visibility,
             &smeltr::memory_bank::MemoryBank::new(0),
             reserved_record,
@@ -506,7 +506,7 @@ fn objects_are_fetched_ahead_of_the_one_read() {
         Arc::new(s.queue.clone()),
         Box::new(move |_: &str| Ok(store.clone())),
         s.runtime.clone(),
-        Framing::Lines,
+        Contents::frames(Framing::Lines),
         HOUR,
         &smeltr::memory_bank::MemoryBank::new(0),
         smeltr::io::PAYLOAD_RESERVE,
@@ -868,7 +868,7 @@ fn a_listed_object_is_read_and_its_progress_taken_once_committed() {
             Arc::new(listing(s)),
             Box::new(move |_: &str| Ok(store.clone())),
             s.runtime.clone(),
-            Framing::Lines,
+            Contents::frames(Framing::Lines),
             HOUR,
             &smeltr::memory_bank::MemoryBank::new(0),
             smeltr::io::PAYLOAD_RESERVE,

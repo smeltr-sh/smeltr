@@ -328,15 +328,12 @@ pub fn open(
         queue,
         stores,
         runtime,
-        config.framing.clone(),
+        Contents::of(config),
         config.visibility,
         sources,
         PAYLOAD_RESERVE,
     )?;
-    Ok(Box::new(match &config.avro {
-        Some(_) => source.reading_avro(),
-        None => source,
-    }))
+    Ok(Box::new(source))
 }
 
 /// The store a bucket is read from, built on its first object.
@@ -425,18 +422,46 @@ type Kept = Box<dyn Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>>;
 /// sent are skipped by count.
 pub type TableFiles = Arc<dyn Fn(&ObjectRef) -> Result<TableFile, String> + Send + Sync>;
 
+/// What an [`ObjectSource`] reads each object as.
+pub struct Contents(Kind);
+
+enum Kind {
+    /// Records, as this framing cuts them.
+    Frames(Framing),
+    /// An Avro container file, by the id the next object's schema is framed with. Each object's chunks carry its
+    /// schema, so the id need only tell apart the objects of one batch.
+    Avro(u32),
+    /// A table's data file, as this answers for it.
+    Table(TableFiles),
+}
+
+impl Contents {
+    /// What `config`'s source reads each object as.
+    pub fn of(config: &ObjectSourceConfig) -> Contents {
+        match &config.avro {
+            Some(_) => Contents(Kind::Avro(0)),
+            None => Contents::frames(config.framing.clone()),
+        }
+    }
+
+    /// Records, as `framing` cuts them.
+    pub fn frames(framing: Framing) -> Contents {
+        Contents(Kind::Frames(framing))
+    }
+
+    /// A table's data file, as `files` answers for it.
+    pub fn table(files: TableFiles) -> Contents {
+        Contents(Kind::Table(files))
+    }
+}
+
 /// The objects a [`Queue`] announces, as records.
 pub struct ObjectSource {
     queue: Arc<dyn Queue>,
     stores: Stores,
     built: HashMap<String, Arc<dyn ObjectStore>>,
     runtime: Arc<tokio::runtime::Runtime>,
-    framing: Framing,
-    /// Where each object is an Avro container file, read in place of `framing`: the id the next one's schema is framed
-    /// with. Each object's chunks carry its schema, so the id need only tell apart the objects of one batch.
-    avro: Option<u32>,
-    /// Where each object is a table's data file, read in place of `framing`: how its table reads it.
-    table: Option<TableFiles>,
+    contents: Contents,
     visibility: Duration,
     held: HeldMap,
     /// Stops the thread that extends `held` when dropped, and that thread.
@@ -489,7 +514,7 @@ impl ObjectSource {
         queue: Arc<dyn Queue>,
         stores: Stores,
         runtime: Arc<tokio::runtime::Runtime>,
-        framing: Framing,
+        contents: Contents,
         visibility: Duration,
         sources: &Arc<MemoryBank>,
         reserved_record: u64,
@@ -509,9 +534,7 @@ impl ObjectSource {
             stores,
             built: HashMap::new(),
             runtime,
-            framing,
-            avro: None,
-            table: None,
+            contents,
             visibility,
             held,
             keeper: Some((stop, thread)),
@@ -535,18 +558,6 @@ impl ObjectSource {
             receive_failing: Relog::default(),
             delete_failing: Relog::default(),
         })
-    }
-
-    /// This source reading each object as an Avro container file.
-    pub fn reading_avro(mut self) -> ObjectSource {
-        self.avro = Some(0);
-        self
-    }
-
-    /// This source reading each object as a table's data file, as `table` answers for it.
-    pub fn reading_table(mut self, table: TableFiles) -> ObjectSource {
-        self.table = Some(table);
-        self
     }
 
     /// Takes a receive that answered meanwhile, and deletes what is finished.
@@ -725,14 +736,14 @@ impl ObjectSource {
         };
         let path = Path::parse(&object.key).map_err(|e| format!("the key is no path the store can read: {e}"))?;
         let longest = longest_record(self.account.largest() as u64);
-        let cutting = match (&self.table, &mut self.avro) {
-            (Some(table), _) => Cutting::Table(table.clone()),
-            (None, Some(next)) => {
+        let cutting = match &mut self.contents.0 {
+            Kind::Frames(framing) => Cutting::Frames(framing.clone(), usize::try_from(longest).unwrap_or(usize::MAX)),
+            Kind::Avro(next) => {
                 let id = SchemaId::new(*next);
                 *next = next.wrapping_add(1);
                 Cutting::Avro(id, longest)
             }
-            (None, None) => Cutting::Frames(self.framing.clone(), usize::try_from(longest).unwrap_or(usize::MAX)),
+            Kind::Table(files) => Cutting::Table(files.clone()),
         };
         let (tx, blocks) = std::sync::mpsc::channel();
         let shared = Arc::new(Shared::new(self.room.clone(), self.account.clone()));
@@ -1167,9 +1178,9 @@ fn fetch(
         shared.release();
         match cut {
             // The object is read again from its start once there is room, and the records already sent are skipped by
-            // count. The read is pinned to the object's version or ETag. A table's file is not, since a
-            // table never changes a data file. A store that gives neither cannot pin the read,
-            // so an object that changed between the reads loses or repeats records.
+            // count. The read is pinned to the object's version or ETag. A store that gives neither cannot pin the
+            // read, so an object that changed between the reads loses or repeats records. A table's file is not
+            // pinned, since a table never changes a data file.
             Err(Stop::NoRoom { need }) => match shared.wait_for_room(need, &runtime) {
                 Ok(()) => records_sent.restart(),
                 Err(stop) => break Err(stop),
@@ -2166,13 +2177,13 @@ mod tests {
             queue.clone(),
             Box::new(move |_| Ok(store.clone())),
             runtime,
-            Framing::Lines,
+            Contents::table(table),
             Duration::from_secs(3600),
             &MemoryBank::new(0),
             1 << 20,
         )
         .unwrap();
-        (source.reading_table(table), queue)
+        (source, queue)
     }
 
     /// The `id` and `body` of `rows` records `source` hands over, committed as they come.
