@@ -130,7 +130,7 @@
           },
           {
             "text": "Smeltr can now read a Delta table. Add a Delta source, and it sends the rows in the table, then the rows each new commit adds. By default, it starts with every row already in the table. Start it at `latest` to skip them, or at an ingest timestamp to read only rows committed since then. The table can be in Amazon S3, Google Cloud Storage or Azure Blob Storage, or be a Unity Catalog external table.",
-            "prs": [0]
+            "prs": [1698]
           },
           {
             "text": "Smeltr can now write to an existing PostgreSQL table. It matches fields to columns by name. If a row violates a constraint, Smeltr refuses that record and writes the other valid rows in the batch.",
@@ -273,7 +273,7 @@
           },
           {
             "text": "A live capture of a source that reads files now shows the records of every file. Before, it could leave out a record when another file had a record at the same position.",
-            "prs": [0]
+            "prs": [1698]
           }
         ]
       },
