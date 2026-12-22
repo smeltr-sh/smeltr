@@ -34,6 +34,7 @@ use super::IoError;
 use super::sql::{Dialect, Statement};
 use super::sql_connection::{CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Encrypted, Failure, STATEMENT_MARGIN, Shell};
 use super::sql_source::{AsText, Described, Driver, DriverGrant, Rows, Verdict, cast_unreadable, text_at};
+use super::table::uuid_text;
 use super::values::Value;
 use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded};
@@ -641,7 +642,7 @@ fn decode(ty: &Type, raw: &[u8]) -> Result<Value, BoxError> {
     } else if text_like(ty) {
         Value::Str(utf8(raw)?)
     } else if *ty == Type::UUID {
-        Value::Str(uuid_text(fixed(raw)?))
+        Value::Str(uuid_text(&fixed::<16>(raw)?))
     } else if *ty == Type::INET || *ty == Type::CIDR {
         Value::Str(inet_text(raw)?)
     } else if *ty == Type::TIMESTAMP || *ty == Type::TIMESTAMPTZ {
@@ -905,18 +906,6 @@ fn numeric_bytes(text: &str) -> Result<Vec<u8>, String> {
         out.extend_from_slice(&g.to_be_bytes());
     }
     Ok(out)
-}
-
-fn uuid_text(raw: [u8; 16]) -> String {
-    let hex = BytesForm::Hex.text(&raw);
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
 }
 
 fn uuid_bytes(text: &str) -> Option<[u8; 16]> {
@@ -1431,7 +1420,7 @@ mod tests {
         );
         let id = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
         let bytes = encode(At::Placeholder(1), &Type::UUID, &Value::Str(id.into())).unwrap();
-        assert_eq!(uuid_text(bytes.try_into().unwrap()), id);
+        assert_eq!(uuid_text(&bytes), id);
         let signed = "+a0ebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
         assert!(encode(At::Placeholder(1), &Type::UUID, &Value::Str(signed.into())).is_err());
         assert!(encode(At::Placeholder(1), &Type::NUMERIC, &Value::Str("x".into())).is_err());
