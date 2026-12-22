@@ -88,8 +88,14 @@
     <li>Select a card. Its path stays bright, and everything else dims.</li>
     <li>
       Look for dashed lines, which appear only on a selected path. They show where records go when
-      they cannot take their normal route: amber for records that no route matched, and red for
-      records that could not be processed or that a destination refused.
+      they cannot take their normal route:
+      <ul>
+        <li><strong>Amber:</strong> records that no route matched.</li>
+        <li>
+          <strong>Red:</strong> records that had an exception, that no delivery condition took, that could
+          not be processed or that a destination refused.
+        </li>
+      </ul>
     </li>
     <li>Select <strong>Show this path</strong> in the panel to hide everything else.</li>
     <li>To clear the selection, press Escape or select an empty part of the Map.</li>
@@ -99,7 +105,7 @@
     height={1460}
     crop={{ x: 0, y: 60, width: 2880, height: 1400 }}
     alt="The Map with the source panw-firewalls selected. Its path runs through panos-traffic to es-network, with red dashed lines to kafka-dlq. Its panel is open beside the Map."
-    caption="The path of panw-firewalls, and its panel. Records that fail go to kafka-dlq."
+    caption="The path of panw-firewalls, and its panel. Records that es-network refuses go to kafka-dlq."
   />
   <p>The page's address holds your selection, so you can send somebody the link.</p>
   <h2 id="panel">Read an object's panel</h2>
