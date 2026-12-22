@@ -54,7 +54,9 @@ test('a search opens the section it matched, and the contents any page', async (
   await expect(search).toHaveValue('');
 
   await search.fill('qqqq');
-  await expect(panel(admin).getByText('No section matches.')).toBeVisible();
+  await expect(panel(admin).getByText('No results. Try a different word')).toBeVisible();
+  await search.fill('qqqq kafka');
+  await expect(panel(admin).getByText('No single section contains all')).toBeVisible();
   await search.press('Escape');
   await expect(search).toHaveValue('');
 

@@ -153,7 +153,11 @@
             >
           </a>
         {:else}
-          {#if hits}<p class="dim">No section matches.</p>{/if}
+          {#if hits}<p class="dim">
+              {words.length > 1
+                ? 'No single section contains all your search terms. Try fewer words or browse Contents.'
+                : 'No results. Try a different word or browse Contents.'}
+            </p>{/if}
         {/each}
       {:else if docs.contents}
         {@render entry({ href: '/docs', title: 'Overview' })}
