@@ -4,7 +4,7 @@
 
 import type { LogRowDto, MapNodeKind } from './api';
 import { quoted, queryWords } from './map';
-import { MAX_SUGGESTIONS } from './mapTerms';
+import { MAX_SUGGESTIONS, WORD_GAP } from './mapTerms';
 
 /** The levels a filter may name, most severe first. Mirrors
  * `logs::LEVEL_LABELS`. */
@@ -26,6 +26,8 @@ export type Filters = {
   // a map panel's Logs link sets one of them.
   source?: string;
   pipeline?: string;
+  /** Which pipeline of that name, by its id. A link sets it, and the search box does not show it. */
+  pipelineId?: string;
   destination?: string;
   q?: string;
   /** The pager's position: rows below/above this id
@@ -57,7 +59,7 @@ function params(f: Filters): URLSearchParams {
   // One comma-separated key, not a repeated one: the leader decodes its
   // query with `serde_urlencoded`, which refuses a repeated key outright.
   if (f.levels.length > 0) params.set('level', f.levels.join(','));
-  for (const name of [...TERMS, 'q'] as const) {
+  for (const name of [...TERMS, 'pipelineId', 'q'] as const) {
     const value = f[name];
     if (value) params.set(name, value);
   }
@@ -176,8 +178,8 @@ export type Offered = {
 /** What the box offers for `text` as typed: every term the word being typed is part of, or with
  * nothing being typed, every term, less those already in the text. */
 export function suggestions(text: string, offered: Offered): Suggestion[] {
-  const typing = text.endsWith(' ') ? '' : (text.split(/\s+/).pop() ?? '').toLowerCase();
-  const used = new Set(text.split(/\s+/));
+  const typing = (text.split(WORD_GAP).pop() ?? '').toLowerCase();
+  const used = new Set(text.split(WORD_GAP));
   const groupName = (id: string) => offered.groups.find((g) => g.id === id)?.name ?? id;
   const term = (
     section: string,

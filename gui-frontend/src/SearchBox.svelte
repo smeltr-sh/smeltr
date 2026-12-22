@@ -20,6 +20,7 @@
     placeholder,
     mono = false,
     picker = false,
+    enterSearches = false,
     disabled = false,
     invalid = false,
     pinned = () => false,
@@ -45,6 +46,8 @@
     mono?: boolean;
     /** The box picks one of its items rather than searching: it has no search mark and no clear button. */
     picker?: boolean;
+    /** Enter searches for the text as typed, and picks only an item reached with an arrow key or the pointer. */
+    enterSearches?: boolean;
     disabled?: boolean;
     /** Sets `aria-invalid` on the box. The caller draws the invalid style. */
     invalid?: boolean;
@@ -66,11 +69,12 @@
   let open = $state(false);
 
   let picks = $derived((items ?? []).filter(pickable));
-  let active = $derived(Math.max(0, picks.findIndex(chosen)));
+  let first = $derived(enterSearches ? -1 : 0);
+  let active = $derived(Math.max(first, picks.findIndex(chosen)));
   let shown = $derived(open && (items?.length ?? 0) > 0);
 
   function pick(item: T) {
-    active = 0;
+    active = first;
     if (onpick?.(item) === true) open = false;
     else input?.focus();
   }
@@ -82,7 +86,7 @@
       else active = (active + 1) % Math.max(1, picks.length);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      active = (active - 1 + picks.length) % Math.max(1, picks.length);
+      active = (Math.max(active, 0) - 1 + picks.length) % Math.max(1, picks.length);
     } else if (e.key === 'Enter' && shown && picks[active]) {
       e.preventDefault();
       pick(picks[active]);
@@ -124,7 +128,7 @@
       }}
       oninput={() => {
         open = true;
-        active = 0;
+        active = first;
       }}
       {onkeydown}
     />
@@ -170,7 +174,7 @@
               pick(item);
             }}
             onkeydown={(e) => e.key === 'Enter' && pick(item)}
-            onmouseenter={() => (active = index)}
+            onmousemove={() => (active = index)}
           >
             {@render option?.(item)}
           </li>

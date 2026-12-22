@@ -184,6 +184,10 @@ describe('applySuggestion', () => {
     expect(applySuggestion('orders kind:d', 'kind:destination')).toBe('orders kind:destination ');
     expect(applySuggestion('orders ', 'pressure:held')).toBe('orders pressure:held ');
     expect(applySuggestion('', 'shared')).toBe('shared ');
+    expect(applySuggestion('orders id:"a b', 'id:"a b c"')).toBe('orders id:"a b c" ');
+    expect(applySuggestion(String.raw`id:"a \" b" sh`, 'shared')).toBe(
+      String.raw`id:"a \" b" shared `,
+    );
   });
 });
 

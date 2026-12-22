@@ -84,6 +84,10 @@ test('the map draws the fleet from the service', async ({ page }) => {
   await expect(page.getByText('panw-firewalls').first()).toBeVisible({ timeout: 30_000 });
   await expect(page.getByText('nginx-access').first()).toBeVisible();
   await expect(page.getByText('lookup key column')).toHaveCount(0);
+
+  await page.goto(`${base}#/map?group=network&kind=pipeline&id=panos-traffic`);
+  await page.getByRole('link', { name: /^Logs of / }).click();
+  await expect(page).toHaveURL(/[?&]pipeline=[^&]+&pipelineId=[^&]+/);
 });
 
 test("the Tests page runs the scope's locked tests in the service", async ({ page }) => {
