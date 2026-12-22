@@ -174,7 +174,7 @@
           },
           {
             "text": "Sources that read files, such as Amazon S3 and Azure Blob sources, no longer lose records when a worker runs short of memory partway through a file. The worker waits for memory, then reads the file again and sends the records it had not sent. Before, it could skip some of those records.",
-            "prs": []
+            "prs": [1687]
           }
         ]
       },
