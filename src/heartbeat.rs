@@ -56,16 +56,20 @@ const MAX_LOG_FIELDS: usize = 32;
 /// [`LOGS_PER_HEARTBEAT`] bounds logs.
 ///
 /// Sized to make reaching it implausible rather than to fit an exact worst case: an operator running 10,000
-/// reader threads at 10 metrics apiece is still an order of magnitude under this. A request over the limit is
-/// refused with a status code, which [`HeartbeatClient::send`] does not retry -- so a worker that could build
-/// one would rebuild it every beat and never heartbeat again. [`HEARTBEAT_BODY_WARNING`] is the advance notice
-/// for a worker heading toward it.
+/// reader threads at 10 metrics apiece is still an order of magnitude under this. A worker does not send
+/// a request over the limit ([`HeartbeatClient::send`]). It drops the counts, logs and streams that request carried.
+/// [`HEARTBEAT_BODY_WARNING`] is the advance notice for a worker heading toward it.
 pub const HEARTBEAT_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
 /// The share of [`HEARTBEAT_BODY_LIMIT`] a heartbeat may reach before the worker that built it warns about it.
 /// Metrics have no cap of their own to fall back on, so this is what stands in for one: an operator sees which
 /// worker and how large well before a beat is ever refused.
-pub(crate) const HEARTBEAT_BODY_WARNING: f64 = 0.5;
+const HEARTBEAT_BODY_WARNING: f64 = 0.5;
+
+/// Whether a heartbeat body of `bytes` has crossed [`HEARTBEAT_BODY_WARNING`] of [`HEARTBEAT_BODY_LIMIT`].
+fn body_is_large(bytes: usize) -> bool {
+    bytes as f64 > HEARTBEAT_BODY_LIMIT as f64 * HEARTBEAT_BODY_WARNING
+}
 
 /// One log on the wire. The worker it came from is on the request, so it is not repeated per event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1692,6 +1696,8 @@ mod client {
         Status(u16),
         /// This worker's roots do not accept the leader's certificate.
         CertificateRefused,
+        /// The request is past [`super::HEARTBEAT_BODY_LIMIT`], so this worker did not send it.
+        TooLarge,
         Other,
     }
 
@@ -1706,10 +1712,10 @@ mod client {
             self.1 == Failure::Status(401)
         }
 
-        /// Whether the leader refused the request for its size: past [`super::HEARTBEAT_BODY_LIMIT`]. Sending it
-        /// again is refused again.
+        /// Whether the request was refused for its size: by this worker before it was sent, or by the leader or a
+        /// proxy in front of it. Sending it again is refused again.
         pub(crate) fn too_large(&self) -> bool {
-            self.1 == Failure::Status(413)
+            matches!(self.1, Failure::TooLarge | Failure::Status(413))
         }
 
         /// Whether the leader's certificate is one this worker's roots do not accept. Retrying changes nothing until
@@ -1944,28 +1950,45 @@ mod client {
         ///
         /// Safe because the leader records each window once (`HeartbeatRequest::streams_window`), so a request that
         /// arrives twice counts once. A status code is the leader's answer and is not retried.
+        ///
+        /// A request past [`super::HEARTBEAT_BODY_LIMIT`] is refused here, before it is sent. The leader closes
+        /// the connection while such a request is still being sent, so its 413 can be lost.
         pub fn send(&self, req: &HeartbeatRequest) -> Result<HeartbeatResponse, HeartbeatError> {
-            match self.send_once(req) {
+            let json = serde_json::to_vec(req).map_err(|e| HeartbeatError::other(e.to_string()))?;
+            // Each part of a window has its own share of the limit. The state of the running threads has none, so this
+            // warning, which weighs the whole heartbeat, is the only notice that this state is heading toward the limit.
+            if super::body_is_large(json.len()) {
+                tracing::warn!(
+                    name: "body_large", target: "heartbeats",
+                    bytes = json.len(),
+                    limit = super::HEARTBEAT_BODY_LIMIT,
+                    "a heartbeat has grown past half of what the leader will accept"
+                );
+            }
+            if json.len() > super::HEARTBEAT_BODY_LIMIT {
+                let reason = "it is larger than the leader accepts, so it was not sent";
+                return Err(HeartbeatError(reason.to_string(), Failure::TooLarge));
+            }
+            // A heartbeat is the same metric names and labels every time, which zstd takes to a fraction.
+            let body = zstd::encode_all(&json[..], zstd::DEFAULT_COMPRESSION_LEVEL)
+                .map_err(|e| HeartbeatError::other(e.to_string()))?;
+            match self.send_once(&body) {
                 Err(e) if e.retryable => {
                     tracing::debug!(name: "retried", target: "heartbeats", error = %e.error, "a heartbeat's connection failed, so it is sent once more");
-                    self.send_once(req).map_err(|e| e.error)
+                    self.send_once(&body).map_err(|e| e.error)
                 }
                 other => other.map_err(|e| e.error),
             }
         }
 
-        fn send_once(&self, req: &HeartbeatRequest) -> Result<HeartbeatResponse, SendFailure> {
-            let body = super::zstd_json(req).map_err(|e| SendFailure {
-                retryable: false,
-                error: HeartbeatError::other(e.to_string()),
-            })?;
+        fn send_once(&self, body: &[u8]) -> Result<HeartbeatResponse, SendFailure> {
             let mut response = self
                 .agent
                 .post(&self.heartbeat_url)
                 .header("Authorization", &format!("Bearer {}", self.token))
                 .header("Content-Type", "application/json")
                 .header("Content-Encoding", "zstd")
-                .send(&body[..])
+                .send(body)
                 .map_err(|e| SendFailure {
                     // The exchange did not complete, as opposed to the leader having answered.
                     retryable: matches!(
@@ -1992,8 +2015,7 @@ mod client {
     }
 }
 
-/// `value` as JSON in zstd, as a worker sends every body to its leader. A heartbeat is the same metric names and
-/// labels beat after beat, which zstd takes to a fraction.
+/// `value` as JSON in zstd, as a worker sends a capture's report to its leader.
 fn zstd_json(value: &impl Serialize) -> std::io::Result<Vec<u8>> {
     let mut out = zstd::stream::write::Encoder::new(Vec::new(), zstd::DEFAULT_COMPRESSION_LEVEL)?;
     serde_json::to_writer(&mut out, value)?;
@@ -2149,9 +2171,9 @@ mod tests {
         assert_eq!(named, 30);
     }
 
-    /// The bound that keeps one verbose destination from wedging a worker. Without it, a refusal reason carrying a
-    /// response body makes a request the leader answers with a status code -- which `send` does not retry, so the
-    /// same oversized body is rebuilt every beat and that worker never heartbeats again.
+    /// The bound that keeps one verbose destination from costing a worker its metrics and logs. Without it, a
+    /// refusal reason carrying a response body could take a heartbeat past the limit, and the worker drops the window
+    /// of a heartbeat that large.
     #[test]
     fn what_rides_the_wire_is_bounded_however_much_a_call_site_said() {
         let event = crate::logs::Event {
@@ -2198,6 +2220,21 @@ mod tests {
         assert!(
             worst + BESIDE_THE_LOGS < warns_at,
             "the bounded logs and BESIDE_THE_LOGS reach the heartbeat size warning"
+        );
+    }
+
+    /// The boundary the size warning acts on: nothing bounds what a beat says of the threads running, so this
+    /// share of the limit is the only thing standing between silence and an operator's notice.
+    #[test]
+    fn a_heartbeat_body_past_the_warning_share_is_flagged_and_the_share_itself_is_not() {
+        let warn_at = (HEARTBEAT_BODY_LIMIT as f64 * HEARTBEAT_BODY_WARNING) as usize;
+        assert!(
+            !body_is_large(warn_at),
+            "the share itself was already flagged, so the warning fires before its own threshold"
+        );
+        assert!(
+            body_is_large(warn_at + 1),
+            "one byte past the warning share was not flagged"
         );
     }
 
