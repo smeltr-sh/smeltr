@@ -735,13 +735,13 @@ impl Captures {
     /// A worker that has already answered is not invited again: the session is finished with it, and re-inviting
     /// would start a second capture on the same worker for the same session.
     ///
-    /// A single-worker source is captured by one worker: the one `holder` names as holding it in the group, whose
-    /// deployment reads it, or the first to ask where none does.
+    /// A single-worker source is captured by one worker: the one `assigned_worker` names as its assigned worker in the
+    /// group, whose deployment reads it, or the first to ask where none does.
     pub(crate) fn invitations_for(
         &self,
         worker_id: &str,
         group: &str,
-        holder: impl Fn(&str) -> Option<String>,
+        assigned_worker: impl Fn(&str) -> Option<String>,
     ) -> Vec<CaptureInvitation> {
         let mut sessions = self.sessions.lock();
         let mut out = Vec::new();
@@ -751,7 +751,7 @@ impl Captures {
             }
             if session.one_worker && !session.invited.contains(worker_id) {
                 let source = session.invitation.source.as_ref().map_or("", |s| s.id.as_str());
-                if !session.invited.is_empty() || holder(source).is_some_and(|h| h != worker_id) {
+                if !session.invited.is_empty() || assigned_worker(source).is_some_and(|h| h != worker_id) {
                     continue;
                 }
                 session.expected = HashSet::from([worker_id.to_string()]);
@@ -1288,7 +1288,7 @@ mod tests {
     /// A deployed single-worker source is read only by the worker that holds it, so that worker captures it, whoever
     /// asks first.
     #[test]
-    fn a_held_source_is_captured_by_its_holder() {
+    fn an_assigned_source_is_captured_by_its_assigned_worker() {
         let captures = Captures::default();
         let source: SourceDto = serde_json::from_value(serde_json::json!({
             "id": "pg", "type": "postgres", "host": "db", "database": "auth", "user": "r",

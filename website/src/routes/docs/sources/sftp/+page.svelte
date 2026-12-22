@@ -133,10 +133,7 @@
       <code>move</code> the source skips it with a warning.
     </dd>
     <dt><strong>The worker column is empty</strong></dt>
-    <dd>
-      No worker of the group holds the source: check that a worker of the group is running and
-      reaches the leader.
-    </dd>
+    <dd>Check that at least one worker in the group is running and can reach the leader.</dd>
   </dl>
 
   <h2 id="settings">Settings</h2>
@@ -170,11 +167,9 @@
   </p>
   <h3>One worker reads it</h3>
   <p>
-    Every worker of the group runs the source, and the leader <strong>holds</strong> it for one of them,
-    which reads it. The leader gives the hold to another worker after three heartbeat intervals without
-    hearing from the holder, and that worker resumes from the last progress the leader kept. That worker
-    delivers again what the previous holder delivered after that progress, so a takeover can cost duplicates,
-    never lost records.
+    Normally, only one worker in the group reads this source. If the leader misses three heartbeats
+    from that worker, the next worker in the group to report this source can take over. It resumes
+    from the last progress the leader saved, so you may receive duplicate records.
   </p>
   <h3>After commit</h3>
   <p>
@@ -203,8 +198,8 @@
     until it changes. With <code>keep</code> it goes into the ledger as read; with
     <code>delete</code>
     or
-    <code>move</code> it stays where it is. With <code>delete</code> or <code>move</code> only the holder
-    remembers it, so a restart or a new holder hands it out again.
+    <code>move</code> it stays where it is. With <code>delete</code> or <code>move</code> only the assigned
+    worker remembers it, so a restart or a newly assigned worker hands it out again.
   </p>
   <h3>Start</h3>
   <p>

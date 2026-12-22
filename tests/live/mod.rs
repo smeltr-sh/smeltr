@@ -8,7 +8,7 @@ pub const MAINTAIN_EVERY: std::time::Duration = std::time::Duration::from_millis
 
 /// Runs `maintenance` on every table a writer here has open, as the worker the leader gives them to does.
 pub fn maintain(maintenance: smeltr::io::table::Maintenance) {
-    smeltr::io::table::hold(smeltr::io::table::listed());
+    smeltr::io::table::assign(smeltr::io::table::listed());
     smeltr::io::table::maintain_now(maintenance);
 }
 

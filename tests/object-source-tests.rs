@@ -833,8 +833,8 @@ fn a_message_whose_delete_keeps_failing_holds_back_no_other() {
     );
 }
 
-/// A bucket's listing as the queue: each object is read once, and once committed is in the progress a later holder
-/// resumes from.
+/// A bucket's listing as the queue: each object is read once, and once committed is in the progress a later assigned
+/// worker resumes from.
 #[test]
 fn a_listed_object_is_read_and_its_progress_taken_once_committed() {
     use smeltr::io::listing::{Listing, Settings};

@@ -236,7 +236,8 @@ mod tests {
             text,
             r#"{"default":"info","overrides":[{"class":"sources","level":"trace"},{"service":"kafka","level":"debug"}]}"#
         );
-        let none: crate::heartbeat::HeartbeatResponse = serde_json::from_str(r#"{"captures":[],"holds":[]}"#).unwrap();
+        let none: crate::heartbeat::HeartbeatResponse =
+            serde_json::from_str(r#"{"captures":[],"assignments":[]}"#).unwrap();
         assert!(none.log_levels.is_empty());
     }
 
