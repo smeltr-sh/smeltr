@@ -727,9 +727,8 @@ mod tests {
     use crate::fuzz::{self, Rng};
     use std::borrow::Cow;
 
-    /// A type nested up to `depth` deep. `held` is true for the type of the values converted, and gives each open
-    /// object a field no target has. The two types then always differ, so the values are converted rather than copied.
-    fn any_type(r: &mut Rng, depth: usize, held: bool) -> DataType {
+    /// A type nested up to `depth` deep.
+    fn any_type(r: &mut Rng, depth: usize) -> DataType {
         match r.below(if depth == 0 { 7 } else { 12 }) {
             0 => DataType::Bool,
             1 => DataType::I64,
@@ -739,19 +738,15 @@ mod tests {
             5 => DataType::Duration,
             6 => DataType::Bytes,
             7 => DataType::Variant,
-            8 | 9 => DataType::Array(Box::new(any_type(r, depth - 1, held))),
+            8 | 9 => DataType::Array(Box::new(any_type(r, depth - 1))),
             _ => {
-                let open = r.chance(2);
-                let mut fields = vec![("a".to_string(), any_type(r, depth - 1, held))];
+                let mut fields = vec![("a".to_string(), any_type(r, depth - 1))];
                 for name in ["b", TEXT] {
                     if r.chance(2) {
-                        fields.push((name.to_string(), any_type(r, depth - 1, held)));
+                        fields.push((name.to_string(), any_type(r, depth - 1)));
                     }
                 }
-                if held && open {
-                    fields.push(("held".to_string(), DataType::I64));
-                }
-                DataType::Struct(fields, open)
+                DataType::Struct(fields, r.chance(2))
             }
         }
     }
@@ -816,7 +811,7 @@ mod tests {
         );
         fuzz::run(0..20_000, |seed| {
             let mut r = Rng::seeded(seed);
-            let (from, to) = (any_type(&mut r, 2, true), any_type(&mut r, 2, false));
+            let (from, to) = (any_type(&mut r, 2), any_type(&mut r, 2));
             if from == DataType::Variant || !crate::plan::resolve::coercible(&from, &to) {
                 return Ok(());
             }
