@@ -1742,6 +1742,45 @@ test('A2: an XML parser proposes its elements, and saves as XML', async ({
   ]);
 });
 
+// A1, a new pipeline on XML records is proposed an XML parser.
+test('A1: a new pipeline on XML records is proposed an XML parser', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [
+      {
+        id: 'winlog',
+        type: 'socketReceiver',
+        framing: 'syslog',
+        port: 6514,
+        allowFrom: ['10.0.0.0/8'],
+      },
+    ],
+  });
+  await goto(admin, leader, '#/build/pipelines/new?source=winlog');
+  // The dialog grows when its targets arrive, which would move Cancel from under the click.
+  await expect(admin.getByRole('dialog').getByLabel('Capture target')).toBeVisible();
+  await admin.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
+  await admin.getByRole('button', { name: 'Choose a sample' }).click();
+  await admin.getByRole('button', { name: 'Add sample' }).click();
+  const form = admin.getByRole('dialog');
+  await form.getByRole('button', { name: 'Paste' }).click();
+  await form
+    .getByLabel(/^Records/)
+    .fill(
+      '<Event><System><EventID>4624</EventID><Computer>dc1</Computer></System></Event>\n' +
+        '<Event><System><EventID Qualifiers="0">4625</EventID><Computer>dc2</Computer></System></Event>\n',
+    );
+  await form.getByRole('button', { name: 'Use these records' }).click();
+  await expect(form).toHaveCount(0);
+  await expect(admin.getByText('2 of 2 records read as XML')).toBeVisible({ timeout: 30_000 });
+  await expect(admin.getByRole('button', { name: /^Parser _raw as XML/ })).toBeVisible();
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await admin.screenshot({ path: 'results/xml-proposed.png' });
+});
+
 // A2, where the parsed fields go: under one object the analyst names, declared and suggested by their own names.
 test('A2: a parser writes into the object it names, and its fields are suggested and declared under it', async ({
   admin,

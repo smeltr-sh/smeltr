@@ -2,6 +2,8 @@
   import GuideLayout from '#lib/components/GuideLayout.svelte';
   import StepExample from '#lib/components/StepExample.svelte';
   import examplesText from '#lib/steps/parser.json?raw';
+  import codeExamplesText from '#lib/code-steps-examples.json?raw';
+  import { highlight } from '#lib/highlight/highlight.ts';
   import { stepExamples } from '#lib/step-pages.ts';
   import grokPatterns from '#lib/grok-patterns.json';
   import SettingsTable from '#lib/components/SettingsTable.svelte';
@@ -9,6 +11,7 @@
   import { kind } from '#lib/connector-reference.ts';
   // Each example is run against the engine by `tests/website-reference-tests.rs`.
   const examples = stepExamples('parser', examplesText);
+  const xmlNames: string = JSON.parse(codeExamplesText).blocks.xmlNames.code;
   const sections = [
     { id: 'example', title: 'Example' },
     { id: 'settings', title: 'Settings' },
@@ -188,6 +191,15 @@
       A name the document itself defines, such as <code>&amp;company;</code>, stays as written.
     </li>
   </ul>
+  <p>
+    After declaring <code>Event.EventData.Data</code> as an array of objects, add a Code step after
+    the Parser. To turn each <code>Name</code> attribute into a field, use:
+  </p>
+  <pre><code>{@html highlight(xmlNames)}</code></pre>
+  <p>
+    Later steps can read <code>data.User</code> directly. Its value is <code>"bob"</code> in the
+    first event and <code>"amy"</code> in the second.
+  </p>
 
   <h3 id="cef-events">CEF events</h3>
   <p>
