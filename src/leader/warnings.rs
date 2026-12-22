@@ -8,6 +8,7 @@
 //! each currently-true fact was first seen -- and it is not itself a warning: no severity, no sentence, nothing to
 //! acknowledge, and an entry is forgotten the instant its fact is.
 
+use crate::config_file::SHARED_DIR;
 use crate::core::time::millis;
 use crate::runtime::handoff::BlockCause;
 use std::borrow::Cow;
@@ -24,7 +25,7 @@ use crate::core::time::now_millis;
 use crate::heartbeat::{MetricSampleDto, MetricValueDto, ThreadKind};
 use crate::leader::access::{Access, Level};
 use crate::leader::alerts::{self, Channel};
-use crate::leader::deploy_checks::{FailingTest, Findings};
+use crate::leader::deploy_checks::{FailingTest, Findings, PipelineNames};
 use crate::leader::marks::{Mark, Marks, Was};
 use crate::leader::registry::{FactKey, ThreadHealth, WorkerStatus};
 use crate::leader::senders::Sender;
@@ -151,7 +152,8 @@ conditions! {
 }
 
 impl Condition {
-    /// The kind of map object every issue of this condition is about, when it is about one.
+    /// The kind of map object an issue of this condition is about, when it is about one. An end-to-end test's is about
+    /// its area instead ([`logged_issue`]).
     fn object(self) -> Option<SubjectKind> {
         match self {
             Condition::SourceBlocked
@@ -166,9 +168,10 @@ impl Condition {
             Condition::DestinationRefusing | Condition::DestinationUnreachable | Condition::DestinationMemoryBound => {
                 Some(SubjectKind::Destination)
             }
-            Condition::DeployBreaksSchemas | Condition::DeclaredFieldFailing | Condition::DeclaredFieldGone => {
-                Some(SubjectKind::Pipeline)
-            }
+            Condition::DeployFailsTests
+            | Condition::DeployBreaksSchemas
+            | Condition::DeclaredFieldFailing
+            | Condition::DeclaredFieldGone => Some(SubjectKind::Pipeline),
             _ => None,
         }
     }
@@ -235,6 +238,9 @@ pub struct Warning {
     /// is the
     /// exception, since credentials are issued fleet-wide.
     pub(crate) subject_id: String,
+    /// What a reader calls the subject, where that is not `subject_id`. Set only on a pipeline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) subject_name: Option<String>,
     /// Which group this is about. `None` when there is none to report: an enrolled worker that has never
     /// heartbeated has never said which group it belongs to.
     pub(crate) group: Option<String>,
@@ -289,6 +295,7 @@ impl Warning {
             condition,
             subject_kind,
             subject_id,
+            subject_name: None,
             group,
             severity,
             since_millis,
@@ -402,15 +409,16 @@ pub(crate) struct LoggedIssue<'a> {
     pub(crate) subject: &'a str,
     /// The commit a worker is not deploying, for that one issue.
     pub(crate) commit: Option<&'a str>,
-    /// The kind of map object `subject` is, when every issue of its condition is about one.
+    /// The kind of map object `subject` is, when it is one.
     kind: Option<SubjectKind>,
 }
 
 impl LoggedIssue<'_> {
     /// The span its began and cleared lines are said in, which lends them what names the issue. A subject that is a
     /// source, a destination or a pipeline goes under the field of its kind, the field every line about that object
-    /// carries, so the issue shows among that object's logs.
-    pub(crate) fn span(&self) -> tracing::Span {
+    /// carries, so the issue shows among that object's logs. A pipeline goes by its name in `pipelines`, and is left
+    /// out where `pipelines` has no name for it.
+    pub(crate) fn span(&self, pipelines: &PipelineNames) -> tracing::Span {
         let named = |kind| (self.kind == kind).then_some(self.subject);
         tracing::trace_span!(
             target: "status", "an issue",
@@ -419,7 +427,7 @@ impl LoggedIssue<'_> {
             commit = self.commit,
             source = named(Some(SubjectKind::Source)),
             destination = named(Some(SubjectKind::Destination)),
-            pipeline = named(Some(SubjectKind::Pipeline)),
+            pipeline = named(Some(SubjectKind::Pipeline)).and_then(|id| Some(pipelines.find(self.group, id)?.1)),
             subject = named(None),
         )
     }
@@ -483,7 +491,10 @@ pub(crate) fn logged_issue(condition: Condition, subject: &str) -> LoggedIssue<'
         group,
         subject,
         commit,
-        kind: condition.object(),
+        kind: match condition {
+            Condition::DeployFailsTests if subject == group.unwrap_or(SHARED_DIR) => None,
+            _ => condition.object(),
+        },
     }
 }
 
@@ -2640,7 +2651,6 @@ pub(crate) fn derive(
     out.extend(workers_memory_high(snapshot, heartbeat_interval));
     out.extend(workers_cpu_high(series_store, now_ms));
     out.extend(authority_expiring(snapshot, credentials, now_ms));
-    out.extend(declared_fields_drifted(series_store, now_ms));
     out.extend(streams_unrouted(series_store, now_ms, deployed));
     fold_logged_details(&mut out, &logged);
     out
@@ -2973,7 +2983,7 @@ fn deploy_does_not_load(checks: &Findings, starts: &HashMap<FactKey, i64>) -> Ve
 /// the drift window, and one that its step has read rows for a whole drift window without ([`DRIFT_WINDOW`]). A field
 /// is summed over every source and route of the group that ran its step, so it is gone only once none of them carries
 /// it.
-fn declared_fields_drifted(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
+fn declared_fields_drifted(store: Option<&RegistryStore>, pipelines: &PipelineNames, now_ms: i64) -> Vec<Warning> {
     let Some(store) = store else { return Vec::new() };
     let fields = match store.declared_fields(now_ms) {
         Ok(fields) => fields,
@@ -3003,15 +3013,16 @@ fn declared_fields_drifted(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Wa
         .map(|((gone, group, pipeline), (named, since))| {
             let many = named.len() > 1;
             let named = named.join(", ");
+            let name = pipelines.find(Some(group), pipeline).map_or(pipeline, |(_, name)| name);
             Warning::new(if gone {
                     Condition::DeclaredFieldGone
                 } else {
                     Condition::DeclaredFieldFailing
                 }, SubjectKind::Pipeline, pipeline.to_string(), Some(group.to_string()), Severity::Warning, Some(since), if gone {
-                    format!("pipeline {pipeline} in worker group {group:?}: no row has held {named} in the last hour.")
+                    format!("pipeline {name} in worker group {group:?}: no row has held {named} in the last hour.")
                 } else {
                     format!(
-                        "pipeline {pipeline} in worker group {group:?}: {named} {} failed to read as {} declared type in the \
+                        "pipeline {name} in worker group {group:?}: {named} {} failed to read as {} declared type in the \
                          last hour.",
                         if many { "have" } else { "has" },
                         if many { "their" } else { "its" },
@@ -3107,7 +3118,7 @@ fn deploy_fails_tests(checks: &Findings, starts: &HashMap<FactKey, i64>) -> Vec<
                 Condition::DeployFailsTests,
                 subject_kind,
                 subject_id,
-                (scope != crate::config_file::SHARED_DIR).then(|| scope.to_string()),
+                (scope != SHARED_DIR).then(|| scope.to_string()),
                 Severity::Warning,
                 tests
                     .iter()
@@ -3227,17 +3238,19 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
     let newer_release = state.updates.newer();
     let deploy_warnings = deploy_checked(&findings, &starts);
     let data_dir = state.data_dir.clone();
-    let (commit, groups) = (findings.commit.clone(), findings.groups.clone());
+    let deployed = findings.clone();
     let mut out = blocking(move || {
-        Ok::<_, StoreError>(derive(
+        let mut out = derive(
             &snapshot,
             &credentials,
             &starts,
             now_ms,
             heartbeat_interval,
             registry.series(),
-            &deployed_configs(&data_dir, &commit, &groups),
-        ))
+            &deployed_configs(&data_dir, &deployed.commit, &deployed.groups),
+        );
+        out.extend(declared_fields_drifted(registry.series(), &deployed.pipelines, now_ms));
+        Ok::<_, StoreError>(out)
     })
     .await?;
     out.extend(authority_aging(signing.as_ref(), &rotating, now_ms));
@@ -3264,10 +3277,10 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
     out.extend(super::certificates::issued_certificates_not_renewed(state, now_ms).await?);
     out.extend(serving.map(|s| leader_certificate(&s, now_ms)).unwrap_or_default());
     for w in out.iter_mut().filter(|w| w.subject_kind == SubjectKind::Pipeline) {
-        w.area = match findings.shared_pipelines.contains(&w.subject_id) {
-            true => Some(crate::config_file::SHARED_DIR.to_string()),
-            false => w.group.clone(),
-        };
+        if let Some((area, name)) = findings.pipelines.find(w.group.as_deref(), &w.subject_id) {
+            w.area = Some(area.to_string());
+            w.subject_name = Some(name.to_string());
+        }
     }
     // Every warnings read derives them, so the counts are made only when they will be said.
     if crate::log_enabled!(name: "derived", target: "status", tracing::Level::TRACE) {
@@ -3285,7 +3298,10 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
     out.sort_by(|a, b| order(a).cmp(&order(b)));
     let issues = issue_facts(&out, &active_facts);
     active_facts.extend(issues);
-    date_by_clock(&mut out, &state.registry.observe_facts(&active_facts, now_ms));
+    date_by_clock(
+        &mut out,
+        &state.registry.observe_facts(&active_facts, &findings.pipelines, now_ms),
+    );
     Ok(out)
 }
 
@@ -3630,14 +3646,19 @@ mod tests {
         use crate::leader::deploy_checks::Findings;
         let registry = crate::leader::registry::Registry::default();
         let key = fails_tests_key("east", "t");
-        registry.observe_facts(&HashSet::from([key.clone()]), 1_000);
+        registry.observe_facts(&HashSet::from([key.clone()]), &PipelineNames::default(), 1_000);
         let pending = Findings {
             commit: "b".to_string(),
             tests_at: "a".to_string(),
             ..Default::default()
         };
         let active: HashSet<FactKey> = deploy_facts(&pending, &registry).into_iter().collect();
-        assert_eq!(registry.observe_facts(&active, 9_000).get(&key), Some(&1_000));
+        assert_eq!(
+            registry
+                .observe_facts(&active, &PipelineNames::default(), 9_000)
+                .get(&key),
+            Some(&1_000)
+        );
         let settled = Findings {
             tests_at: "b".to_string(),
             ..pending
@@ -4943,7 +4964,7 @@ mod tests {
                 .record_streams("prod", &declared_window(source, 10, failed), true, None, at)
                 .unwrap();
         }
-        let warnings = declared_fields_drifted(Some(&store), 5_000 + HOUR);
+        let warnings = declared_fields_drifted(Some(&store), &PipelineNames::default(), 5_000 + HOUR);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         let w = &warnings[0];
         assert_eq!(
@@ -4968,7 +4989,7 @@ mod tests {
              hour."
         );
         assert!(
-            declared_fields_drifted(Some(&store), 5_001 + HOUR).is_empty(),
+            declared_fields_drifted(Some(&store), &PipelineNames::default(), 5_001 + HOUR).is_empty(),
             "a failure older than the window is past"
         );
     }
@@ -5101,7 +5122,7 @@ mod tests {
                 store
                     .record_streams("prod", &declared_window(source, present, 0), true, None, at)
                     .unwrap();
-                !declared_fields_drifted(Some(store), at).is_empty()
+                !declared_fields_drifted(Some(store), &PipelineNames::default(), at).is_empty()
             })
             .collect()
     }
@@ -5117,7 +5138,7 @@ mod tests {
         let gone = gone_after(&store, missing);
         assert_eq!(gone.iter().position(|&g| g), Some(23), "{gone:?}");
         let now = 2_001 + HOUR;
-        let warnings = declared_fields_drifted(Some(&store), now);
+        let warnings = declared_fields_drifted(Some(&store), &PipelineNames::default(), now);
         assert_eq!(
             warnings
                 .iter()
@@ -5130,7 +5151,7 @@ mod tests {
             "pipeline normalize in worker group \"prod\": no row has held ts in step parse in the last hour."
         );
         assert!(
-            declared_fields_drifted(Some(&store), now + HOUR + 1).is_empty(),
+            declared_fields_drifted(Some(&store), &PipelineNames::default(), now + HOUR + 1).is_empty(),
             "a step that stopped reading has nothing to say of its fields"
         );
         assert_eq!(gone_after(&store, [("b", 1, now + 1)]), [false], "a row held it again");
@@ -5498,6 +5519,7 @@ mod tests {
             condition,
             subject_kind,
             subject_id: subject_id.to_string(),
+            subject_name: None,
             class: None,
             r#type: None,
             group: Some(group.to_string()),
@@ -7073,6 +7095,7 @@ mod tests {
             class: None,
             r#type: None,
             subject_id: "7".to_string(),
+            subject_name: None,
             group: Some("g".to_string()),
             severity: Severity::Failed,
             since_millis: Some(1234),
@@ -7502,6 +7525,7 @@ mod tests {
             condition,
             subject_kind: SubjectKind::Source,
             subject_id: subject.into(),
+            subject_name: None,
             group: group.map(str::to_owned),
             severity: Severity::Warning,
             since_millis: None,

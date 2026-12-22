@@ -181,6 +181,11 @@ the method and path it came by, and logged at warn, so the handler that forgot
 is found. Every request and its answer are logged at trace, with who asked, the
 status and how long it took, and never a body.
 
+A log line names a pipeline, a route or an account as the GUI does, with the
+name it had when the line was logged. It never gives the generated id for these.
+An API key, an enrollment code and a capture have no name, so a line describes
+each one and gives its id beside the description.
+
 A line names what it is about, so a line deep in a commit names its source and
 batch. A thing that recurs, such as a failure retried every round, is logged at
 trace each time, and at debug when it starts and again while it goes on, often

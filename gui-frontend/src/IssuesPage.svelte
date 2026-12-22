@@ -214,7 +214,7 @@
                   {@const scope = warning.area}
                   <a
                     href={`#/build/pipelines/${encodeURIComponent(warning.subjectId)}`}
-                    onclick={() => setScope(scope)}>{warning.subjectId}</a
+                    onclick={() => setScope(scope)}>{warning.subjectName}</a
                   >
                 {:else}
                   <strong>{warning.subjectId}</strong>

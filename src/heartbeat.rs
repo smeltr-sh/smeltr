@@ -1185,6 +1185,18 @@ pub struct CaptureInvitation {
 }
 
 impl CaptureInvitation {
+    /// The span a capture's lines are logged in, which gives them the capture's id and, since a capture has no name,
+    /// what it reads.
+    pub(crate) fn span(&self) -> tracing::Span {
+        tracing::trace_span!(
+            target: "captures", "a capture",
+            session = self.session,
+            group = self.group,
+            source = self.source.as_ref().map(|s| s.id.as_str()),
+            destination = self.destination,
+        )
+    }
+
     /// Whether this capture reads its source itself on a worker whose deployment already reads it, rather than
     /// tapping what the deployment reads: an SQL Run, which reads its query as its author has it now, or a capture
     /// that starts somewhere other than the latest.

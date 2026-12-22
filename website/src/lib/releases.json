@@ -45,6 +45,10 @@
           {
             "text": "Back up `leader.db` and `ledgers.db` before upgrading if you may need to roll back to 1.5.0. The first time a 1.5.1 leader opens them, the leader upgrades them to a format that 1.5.0 cannot open. Before upgrading, stop the leader and copy `leader.db` and `ledgers.db` from its data directory to a safe place. To roll back, stop the leader. Restore your backups of both. Delete `leader.db-wal`, `leader.db-shm`, `ledgers.db-wal` and `ledgers.db-shm` from the same directory if they exist. Only then start the 1.5.0 leader. Otherwise, SQLite can corrupt the restored copies. Rolling back loses every change the leader recorded after the backup, including newly enrolled workers and account changes. Restoring the backups also rolls back source progress. Sources may deliver records again if they processed them after the backup.",
             "prs": [1640, 1648]
+          },
+          {
+            "text": "If you filter or alert on Smeltr's own logs, update any filter that matches a pipeline, route or account by its ID. Log lines now give the name you see in the GUI instead. The `pipeline`, `route`, `actor` and `subject` fields hold these names, and `route_name`, `actor_name` and `subject_name` are gone. The Logs page finds a pipeline's lines by its name. API keys, enrollment codes and captures have no name, so their lines describe them and keep the ID. Lines logged before the upgrade still hold IDs.",
+            "prs": []
           }
         ]
       },

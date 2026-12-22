@@ -309,7 +309,7 @@ function fromWarning(group: string, w: WarningDto, node?: MapNode): Attention {
   return {
     group,
     node,
-    subject: node?.name ?? w.subjectId,
+    subject: node?.name ?? w.subjectName ?? w.subjectId,
     text: conditionLabel(w.condition),
     rank: w.severity === 'failed' ? 0 : 1,
     message: w.message,

@@ -358,7 +358,7 @@ async fn admit(
     let mut response = next.run(req).await;
     let unrecorded = !is_safe(method) && response.status().is_success() && !actor.recorded.is_marked();
     if unrecorded && !policy::changes_nothing(method, path) {
-        tracing::warn!(name: "unrecorded", target: "api", actor = %actor.id, method = %method, path, "a change recorded nothing, so the gate recorded it");
+        tracing::warn!(name: "unrecorded", target: "api", actor = %actor.display_name, method = %method, path, "a change recorded nothing, so the gate recorded it");
         let what = format!("{method} {path}");
         accounts::record_async(auth.store.clone(), &actor, "unrecorded", &what, "ok").await;
     }
@@ -446,7 +446,7 @@ pub(crate) async fn traced(req: axum::extract::Request, next: axum::middleware::
     let (method, path, started) = (req.method().clone(), req.uri().path().to_string(), Instant::now());
     tracing::trace!(name: "request", target: "api", method = %method, path, "a request arrived");
     let response = next.run(req).await;
-    let actor = response.extensions().get::<Actor>().map(|a| a.id.as_str());
+    let actor = response.extensions().get::<Actor>().map(|a| a.display_name.as_str());
     let bytes = http_body::Body::size_hint(response.body()).exact();
     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     tracing::trace!(
@@ -1095,7 +1095,7 @@ mod tests {
             while rows.len() < 2 && std::time::Instant::now() < deadline {
                 let theirs = crate::leader::api::accounts::fuzz::recorded(&tap)
                     .into_iter()
-                    .filter(|(actor, ..)| *actor == person.id);
+                    .filter(|(actor, ..)| actor == "ada");
                 rows.extend(theirs.map(|(_, action, subject)| (action, subject)));
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }

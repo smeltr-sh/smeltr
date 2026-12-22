@@ -72,7 +72,7 @@ pub async fn start_capture(
         .map(config_file::SourceDto::dials)
         .unwrap_or_default();
     // A capture reads live records out of a group, so who opened one, and on what, is recorded.
-    let open = open_capture(state, request, actor.id.clone(), config);
+    let open = open_capture(state, request, actor.clone(), config);
     let event = move |(_, lent): &(StartedCapture, Vec<String>)| {
         let what = with_lent(what, lent, &dials);
         Some(accounts::event_for(&actor, "capture-start", &what, "ok"))
@@ -131,7 +131,7 @@ fn runs(data_dir: &std::path::Path, commit: &str, group: &str, source: &config_f
 async fn open_capture(
     state: AppState,
     request: CaptureRequest,
-    owner: String,
+    owner: Actor,
     config: Option<String>,
 ) -> Result<(StartedCapture, Vec<String>), Refusal> {
     if !takes_its_start(&request) {
@@ -236,7 +236,7 @@ async fn open_capture(
 fn start_destination_capture(
     state: &AppState,
     request: CaptureRequest,
-    owner: String,
+    owner: Actor,
     destination: &str,
     config: Option<String>,
 ) -> Result<StartedCapture, Refusal> {
@@ -374,14 +374,15 @@ pub async fn hold_paste(
     let session = format!("{:016x}", rand_session());
     let held = state.captures.hold(
         session.clone(),
-        actor.id.clone(),
-        request.group,
+        actor.clone(),
+        request.group.clone(),
         request.source,
         request.records,
     );
     match held {
         Ok(()) => {
-            accounts::record_async(state.store.clone(), &actor, "capture-paste", &session, "ok").await;
+            let what = format!("{}: pasted records ({session})", request.group);
+            accounts::record_async(state.store.clone(), &actor, "capture-paste", &what, "ok").await;
             status_of(&state.captures, &access, &session).into_response()
         }
         Err(e) => Envelope::<Followed>::refused(Refusal::invalid(e)).into_response(),
@@ -950,7 +951,7 @@ mod tests {
         captures
             .hold(
                 "p1".into(),
-                "alice".into(),
+                Actor::account("alice", "alice"),
                 "payments".into(),
                 Some("orders".into()),
                 vec![record("a"), record("b")],
@@ -972,12 +973,24 @@ mod tests {
         let too_many = vec![record("x"); config_file::MAX_SAMPLE_RECORDS + 1];
         assert!(
             captures
-                .hold("p2".into(), "alice".into(), "payments".into(), None, too_many)
+                .hold(
+                    "p2".into(),
+                    Actor::account("alice", "alice"),
+                    "payments".into(),
+                    None,
+                    too_many
+                )
                 .is_err()
         );
         assert!(
             captures
-                .hold("p3".into(), "alice".into(), "payments".into(), None, Vec::new())
+                .hold(
+                    "p3".into(),
+                    Actor::account("alice", "alice"),
+                    "payments".into(),
+                    None,
+                    Vec::new()
+                )
                 .is_err()
         );
         assert_eq!(
@@ -1003,7 +1016,7 @@ mod tests {
             Default::default(),
             Vec::new(),
             Opened {
-                owner: "alice".to_string(),
+                owner: Actor::account("alice", "alice"),
                 config: None,
             },
         );

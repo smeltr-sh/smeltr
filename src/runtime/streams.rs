@@ -171,7 +171,7 @@ impl Counting {
 impl Streams {
     /// Returns the id its author gave `plan`'s pipeline, or the plan's label (its position) when the deployment named
     /// none. The id outlives a redeploy; the position does not.
-    pub(crate) fn pipeline_id<'a>(&'a self, plan: &'a Plan) -> &'a str {
+    fn pipeline_id<'a>(&'a self, plan: &'a Plan) -> &'a str {
         self.pipelines.get(plan.id).unwrap_or(&plan.id_label)
     }
 

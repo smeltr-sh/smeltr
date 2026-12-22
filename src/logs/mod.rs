@@ -62,6 +62,9 @@ pub(crate) fn said(f: impl FnOnce()) -> Vec<Said> {
     struct Catch(std::sync::Arc<Mutex<Vec<Said>>>);
     struct Fields(Vec<(String, String)>);
     impl tracing::field::Visit for Fields {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.push((field.name().to_string(), value.to_string()));
+        }
         fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
             self.0.push((
                 field.name().to_string(),

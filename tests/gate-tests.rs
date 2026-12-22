@@ -2601,7 +2601,7 @@ fn an_administrators_key_changes_things_as_its_account() {
     assert_eq!(status, 200, "{body}");
     let events = leader.recorded(&op.session, |events| has(events, "role-put"));
     let put = events.iter().find(|e| e["action"] == "role-put").unwrap();
-    assert_eq!(put["actor"], id.as_str());
+    assert_eq!(put["actor"], "provisioner");
 }
 
 /// The three answers a worker's token has, and for the same reasons: never made, revoked, and a store that could
@@ -2914,10 +2914,11 @@ fn every_account_is_renamed_and_disabled_alike() {
             assert_eq!(status, 200, "{body}");
         }
     }
+    let subjects = ["dana: same", "exporter: same", "same"];
     let count = |events: &[Recorded], action: &str| {
         events
             .iter()
-            .filter(|e| e["action"] == action && (e["subject"] == local.as_str() || e["subject"] == key.as_str()))
+            .filter(|e| e["action"] == action && subjects.contains(&e["subject"].as_str()))
             .count()
     };
     leader.recorded(&op.session, |events| {

@@ -949,7 +949,6 @@ impl Supervisor {
         if took.as_deref() == Some(directive.id.as_str()) {
             tracing::trace!(
                 name: "directive_repeated", target: "deploy",
-                id = %directive.id,
                 "the leader repeated a directive this worker already took, so it is ignored"
             );
             return;
@@ -2219,10 +2218,10 @@ impl Supervisor {
                     if here {
                         continue;
                     }
+                    let _about = invitation.span().entered();
                     if let Err(e) = handle.capture(invitation) {
                         tracing::warn!(
                             name: "not_forwarded", target: "captures",
-                            subject = %session,
                             error = %e,
                             "could not hand a capture to the runtime, so it is not being served"
                         );
@@ -2703,12 +2702,12 @@ pub(crate) fn serve_capture(
         if captures.served(&admitted) {
             continue;
         }
-        let session = admitted.invitation.session.clone();
+        let _about = admitted.invitation.span().entered();
         let (captures, thread_captures, registry) = (captures.clone(), captures.clone(), registry.clone());
         // Its own copy: a capture opens a source of its own, and a secured broker answers it no differently than
         // it answers the deployment.
         let secrets = secrets.clone();
-        let name = format!("smeltr-capture-{session}");
+        let name = format!("smeltr-capture-{}", admitted.invitation.session);
         let driven = admitted.clone();
         if let Err(e) = std::thread::Builder::new()
             .name(name)
@@ -2716,7 +2715,6 @@ pub(crate) fn serve_capture(
         {
             tracing::warn!(
                 name: "thread_failed", target: "captures",
-                subject = %session,
                 error = %e,
                 "could not start a capture thread"
             );

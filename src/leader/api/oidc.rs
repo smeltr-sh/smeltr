@@ -808,7 +808,13 @@ async fn refreshed_one(
 /// End `d`'s session because of what its provider said, and say so in the audit.
 async fn end_session(auth: &Auth, d: &Due, why: &str) {
     if auth.sessions.end(&d.key) {
-        tracing::info!(name: "session_ended", target: "accounts", user = %d.user_id, reason = %bounded(why), "an OIDC session ended at its provider");
+        let (store, user_id) = (auth.store.clone(), d.user_id.clone());
+        let user = blocking(move || store.get_user(&user_id))
+            .await
+            .ok()
+            .flatten()
+            .map(|u| u.display_name);
+        tracing::info!(name: "session_ended", target: "accounts", user, reason = %bounded(why), "an OIDC session ended at its provider");
         accounts::record_async(auth.store.clone(), &Actor::system(), "logout", &d.user_id, "ok").await;
     }
 }

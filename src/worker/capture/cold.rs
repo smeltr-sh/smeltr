@@ -75,6 +75,7 @@ pub fn run_cold_capture(
     secrets: &crate::io::secrets::HeldSecrets,
 ) {
     let invitation = &admitted.invitation;
+    let _about = invitation.span().entered();
     let session = invitation.session.clone();
     let Some(source) = &invitation.source else {
         // Admitted finished: `Session::new` said why.
@@ -94,7 +95,6 @@ pub fn run_cold_capture(
         Err(e) => {
             tracing::warn!(
                 name: "source_kind_unknown", target: "captures",
-                subject = %session,
                 error = %e,
                 "a capture named a source this worker cannot build"
             );
@@ -172,7 +172,6 @@ pub fn run_cold_capture(
         Err(e) => {
             tracing::warn!(
                 name: "source_not_opened", target: "captures",
-                subject = %session,
                 error = %e,
                 "a capture could not open its source"
             );
@@ -195,7 +194,6 @@ fn drive<S: crate::io::Source + ?Sized>(
     metrics: &crate::metrics::MetricsHandle,
     run: Option<fn(&S) -> bool>,
 ) {
-    let session = &cold.admitted.invitation.session;
     // A sample holds everything its source set, read or not.
     source.keep_headers(true);
 
@@ -212,7 +210,6 @@ fn drive<S: crate::io::Source + ?Sized>(
             Err(e) => {
                 tracing::warn!(
                     name: "poll_failed", target: "captures",
-                    subject = %session,
                     error = %e,
                     "a capture could not poll its source, so it ends with what it has"
                 );
@@ -404,7 +401,6 @@ fn run_sql_capture_on<D: crate::io::sql_source::Driver + 'static>(
         Some(Err(why)) => {
             tracing::warn!(
                 name: "plan_failed", target: "captures",
-                subject = %invitation.session,
                 error = %why,
                 "a capture could not ask the database how it would run the poll, so the poll shows no verdict"
             );

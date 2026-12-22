@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use crate::heartbeat::{MetricValueDto, ThreadHeartbeat, ThreadKind};
 
+use super::deploy_checks::PipelineNames;
 use super::series::{HeartbeatRows, LatestRow, RegistryStore, SeriesPoint};
 use super::store::StoreError;
 use super::warnings::Fact;
@@ -624,12 +625,18 @@ impl Registry {
     /// for the first time is stamped `now_ms`; one no longer present is forgotten -- so a fact that stops is a fact
     /// this clock has no memory of, same as the warning it times (design doc, Control plane: "derived, never
     /// stored"). Returns
-    /// every active key's start time, for `warnings::derive` to attach to the warning it becomes.
+    /// every active key's start time, for `warnings::derive` to attach to the warning it becomes. The log names a
+    /// pipeline as `pipelines` does.
     ///
     /// Call this on every heartbeat, not only when a warning is read: a start time is only as accurate as how often
     /// this runs, and nothing else ticks this clock (design doc, Control plane: "recomputed ... on every
     /// heartbeat").
-    pub(crate) fn observe_facts(&self, active: &HashSet<FactKey>, now_ms: i64) -> HashMap<FactKey, i64> {
+    pub(crate) fn observe_facts(
+        &self,
+        active: &HashSet<FactKey>,
+        pipelines: &PipelineNames,
+        now_ms: i64,
+    ) -> HashMap<FactKey, i64> {
         let mut clock = self.fact_clock.lock();
         // Catalogs run side by side; one that lost the race to the lock is older than the clock, and applying it
         // would clear and begin again whatever the newer one saw.
@@ -656,11 +663,11 @@ impl Registry {
         // the Issues page no longer shows it. `issue` marks the line as an issue's own, which the catalog's
         // "worker logged warnings" entry leaves out (`warnings::recent_logs`): it would be the same issue twice.
         for it in inserted.iter().filter_map(FactKey::logged) {
-            it.span()
+            it.span(pipelines)
                 .in_scope(|| tracing::warn!(name: "began", target: "status", "an issue began"));
         }
         for (it, start) in removed.iter().filter_map(|(k, start)| Some((k.logged()?, start))) {
-            it.span().in_scope(|| {
+            it.span(pipelines).in_scope(|| {
                 tracing::info!(
                     name: "cleared", target: "status",
                     began_ms = *start,
@@ -1257,7 +1264,7 @@ mod tests {
         let r = Registry::default();
         let key = FactKey::new(warnings::Condition::SourceBlocked, "7");
         let active = HashSet::from([key.clone()]);
-        let starts = r.observe_facts(&active, 1_000);
+        let starts = r.observe_facts(&active, &PipelineNames::default(), 1_000);
         assert_eq!(starts[&key], 1_000);
     }
 
@@ -1266,8 +1273,8 @@ mod tests {
         let r = Registry::default();
         let key = FactKey::new(warnings::Condition::SourceBlocked, "7");
         let active = HashSet::from([key.clone()]);
-        r.observe_facts(&active, 1_000);
-        let starts = r.observe_facts(&active, 5_000);
+        r.observe_facts(&active, &PipelineNames::default(), 1_000);
+        let starts = r.observe_facts(&active, &PipelineNames::default(), 5_000);
         assert_eq!(
             starts[&key], 1_000,
             "the fact has been true the whole time, so its start does not move"
@@ -1278,9 +1285,9 @@ mod tests {
     fn a_fact_no_longer_active_is_forgotten_and_restarts_if_it_returns() {
         let r = Registry::default();
         let key = FactKey::new(warnings::Condition::SourceBlocked, "7");
-        r.observe_facts(&HashSet::from([key.clone()]), 1_000);
-        r.observe_facts(&HashSet::new(), 2_000);
-        let starts = r.observe_facts(&HashSet::from([key.clone()]), 9_000);
+        r.observe_facts(&HashSet::from([key.clone()]), &PipelineNames::default(), 1_000);
+        r.observe_facts(&HashSet::new(), &PipelineNames::default(), 2_000);
+        let starts = r.observe_facts(&HashSet::from([key.clone()]), &PipelineNames::default(), 9_000);
         assert_eq!(
             starts[&key], 9_000,
             "gone once, so this is a new occurrence, not the old one continuing"
@@ -1291,10 +1298,10 @@ mod tests {
     fn an_observation_older_than_the_clock_changes_nothing() {
         let r = Registry::default();
         let key = FactKey::new(warnings::Condition::SourceBlocked, "7");
-        r.observe_facts(&HashSet::from([key.clone()]), 2_000);
+        r.observe_facts(&HashSet::from([key.clone()]), &PipelineNames::default(), 2_000);
         // A catalog that read the fleet before the one above, and reached the clock after it.
-        r.observe_facts(&HashSet::new(), 1_000);
-        let starts = r.observe_facts(&HashSet::from([key.clone()]), 3_000);
+        r.observe_facts(&HashSet::new(), &PipelineNames::default(), 1_000);
+        let starts = r.observe_facts(&HashSet::from([key.clone()]), &PipelineNames::default(), 3_000);
         assert_eq!(
             starts[&key], 2_000,
             "the stale look neither cleared it nor began it again"
@@ -1320,9 +1327,9 @@ mod tests {
         let r = Registry::default();
         let key = FactKey::new(warnings::Condition::SourceBlocked, r#"["prod","syslog"]"#);
         let began = issue_lines(|| {
-            r.observe_facts(&HashSet::from([key.clone()]), 1_000);
+            r.observe_facts(&HashSet::from([key.clone()]), &PipelineNames::default(), 1_000);
             // Still active: nothing new to say.
-            r.observe_facts(&HashSet::from([key.clone()]), 2_000);
+            r.observe_facts(&HashSet::from([key.clone()]), &PipelineNames::default(), 2_000);
         });
         assert_eq!(began.len(), 1, "{began:?}");
         let (level, kind, fields) = &began[0];
@@ -1338,7 +1345,7 @@ mod tests {
         assert_eq!(field("subject"), None);
 
         let cleared = issue_lines(|| {
-            r.observe_facts(&HashSet::new(), 61_000);
+            r.observe_facts(&HashSet::new(), &PipelineNames::default(), 61_000);
         });
         assert_eq!(cleared.len(), 1, "{cleared:?}");
         let (level, kind, fields) = &cleared[0];
@@ -1354,10 +1361,55 @@ mod tests {
         let r = Registry::default();
         let key = FactKey::new(warnings::Condition::WorkerSilent, "w1");
         let began = issue_lines(|| {
-            r.observe_facts(&HashSet::from([key.clone()]), 1_000);
+            r.observe_facts(&HashSet::from([key.clone()]), &PipelineNames::default(), 1_000);
         });
         let fields = &began[0].2;
         assert_eq!((fields.get("subject"), fields.get("source")), (Some(&str("w1")), None));
+    }
+
+    /// A pipeline's id is a key nobody chose, so its issue's lines give its name, or no pipeline where none is known.
+    #[test]
+    fn an_issue_about_a_pipeline_gives_its_name_and_never_its_id() {
+        let str = |s: &str| crate::logs::Value::Str(s.into());
+        let names = |pairs: &[(&str, &str, &str)]| {
+            let mut names = PipelineNames::default();
+            for (area, id, name) in pairs {
+                let area = names.0.entry(area.to_string()).or_default();
+                area.insert(id.to_string(), name.to_string());
+            }
+            names
+        };
+        let known = names(&[
+            ("prod", "pipeline-2tj1hrww", "Parse logins"),
+            ("shared", "pipeline-ab", "Enrich"),
+        ]);
+        let said = |condition, subject: &str, names: &PipelineNames| {
+            let key = FactKey::new(condition, subject);
+            let lines = issue_lines(|| {
+                Registry::default().observe_facts(&HashSet::from([key]), names, 1_000);
+            });
+            let fields = &lines[0].2;
+            (fields.get("pipeline").cloned(), fields.get("subject").cloned())
+        };
+        use warnings::Condition::{DeclaredFieldGone, DeployFailsTests};
+        let own = r#"["prod","pipeline-2tj1hrww"]"#;
+        assert_eq!(said(DeclaredFieldGone, own, &known), (Some(str("Parse logins")), None));
+        assert_eq!(said(DeclaredFieldGone, own, &names(&[])), (None, None));
+        assert_eq!(
+            said(DeclaredFieldGone, r#"["prod","pipeline-ab"]"#, &known),
+            (Some(str("Enrich")), None),
+            "a shared pipeline a group runs"
+        );
+        assert_eq!(
+            said(DeployFailsTests, "pipeline-ab", &known),
+            (Some(str("Enrich")), None),
+            "a test of a shared pipeline"
+        );
+        assert_eq!(
+            said(DeployFailsTests, r#"["prod","prod"]"#, &known),
+            (None, Some(str("prod"))),
+            "an end-to-end test is about its group"
+        );
     }
 
     #[test]
@@ -1365,8 +1417,8 @@ mod tests {
         let r = Registry::default();
         let a = FactKey::new(warnings::Condition::SourceBlocked, "1");
         let b = FactKey::new(warnings::Condition::SourceBlocked, "2");
-        r.observe_facts(&HashSet::from([a.clone()]), 1_000);
-        let starts = r.observe_facts(&HashSet::from([a.clone(), b.clone()]), 2_000);
+        r.observe_facts(&HashSet::from([a.clone()]), &PipelineNames::default(), 1_000);
+        let starts = r.observe_facts(&HashSet::from([a.clone(), b.clone()]), &PipelineNames::default(), 2_000);
         assert_eq!(starts[&a], 1_000, "already active");
         assert_eq!(starts[&b], 2_000, "just appeared");
     }
@@ -1525,7 +1577,7 @@ mod tests {
                 started_at,
             )
             .unwrap();
-            r.observe_facts(&HashSet::from([key.clone()]), started_at);
+            r.observe_facts(&HashSet::from([key.clone()]), &PipelineNames::default(), started_at);
         }
 
         let r = Registry::open(&path).unwrap();
@@ -1538,7 +1590,11 @@ mod tests {
             snapshot[0].last_seen_millis_ago
         );
 
-        let starts = r.observe_facts(&HashSet::from([key.clone()]), started_at + 50_000);
+        let starts = r.observe_facts(
+            &HashSet::from([key.clone()]),
+            &PipelineNames::default(),
+            started_at + 50_000,
+        );
         assert_eq!(
             starts[&key], started_at,
             "the fact's start is when it was first observed, not when the registry reopened"
