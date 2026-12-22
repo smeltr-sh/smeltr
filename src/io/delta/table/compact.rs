@@ -22,7 +22,7 @@ use crate::io::delta::log::{
     Action, Checkpoint, DeletionVector, DomainMetadata, FileAction, Snapshot, commit_name, each_since, line,
 };
 use crate::io::delta::schema::file_field;
-use crate::io::files::{DataFile, MAX_CONFLICT_RETRIES, Partition};
+use crate::io::files::{CommitError, DataFile, Partition, Retry};
 use crate::io::parquet::{FileWriter, WriteOptions};
 use crate::io::table::Maintenance;
 use crate::memory_bank::MemoryGrant;
@@ -221,7 +221,8 @@ impl DeltaMaintainer {
             metadata: Some(Arc::new(written.metadata)),
         });
         let paths: Vec<&str> = group.iter().map(|(live, _)| live.path.as_str()).collect();
-        for _ in 0..=MAX_CONFLICT_RETRIES {
+        let mut retry = Retry::new(Instant::now(), self.log.stall_after());
+        loop {
             fit.advance(&self.log)?;
             let mut touched = false;
             each_since(&self.log, &fit.snapshot, |action, _| {
@@ -234,8 +235,11 @@ impl DeltaMaintainer {
             if self.commit_rewrite(fit, group, file.as_ref())? {
                 return Ok(true);
             }
+            let Some(wait) = retry.next(&CommitError::Conflict, Instant::now()) else {
+                return Ok(false);
+            };
+            std::thread::sleep(wait);
         }
-        Ok(false)
     }
 
     /// Commits `file`, or no file when it is None, in place of the files of `group`, at the version after the table's.

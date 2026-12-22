@@ -2465,6 +2465,17 @@ mod tests {
     }
 
     #[test]
+    fn destinations_opened_together_first_commit_at_different_times() {
+        let interval = Duration::from_secs(300);
+        let d = destination(&config("http://localhost", &[]));
+        let sooner: Vec<Duration> = (0..100).map(|_| FileConfig::new(&d, interval, 1).head_start).collect();
+        assert!(sooner.iter().all(|s| *s <= interval), "{sooner:?}");
+        // 100 draws leave a half of the interval empty once in 2^99.
+        assert!(sooner.iter().any(|s| *s < interval / 2), "{sooner:?}");
+        assert!(sooner.iter().any(|s| *s > interval / 2), "{sooner:?}");
+    }
+
+    #[test]
     fn each_commit_adds_a_snapshot_on_the_last_holding_every_file() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());

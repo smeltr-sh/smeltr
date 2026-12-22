@@ -120,15 +120,19 @@ pub(crate) fn zstd_bytes(level: i32, block: Option<usize>) -> usize {
     bytes
 }
 
-/// Commits retried at once after a `Conflict` before the destination fails.
+/// How many times creating a table or changing its schema is tried again, at once, after another writer changed the
+/// table first.
 pub(crate) const MAX_CONFLICT_RETRIES: usize = 8;
 
 /// Bytes of one multipart part. A file that ends within one goes up as a single put.
 const PART_BYTES: usize = 8 * 1024 * 1024;
 
-/// Bounds of the wait between retries of a `Transient` commit failure.
-pub const BACKOFF_MIN: Duration = Duration::from_millis(200);
+/// Bounds of the wait between retries of a failed commit.
+const BACKOFF_MIN: Duration = Duration::from_millis(200);
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+/// The longest wait after a `Conflict`. A longer wait could leave the table free with writers still to commit.
+const CONFLICT_WAIT_MAX: Duration = Duration::from_secs(2);
 
 /// What a commit leaves free of the egress budget: five batches, each counted as the queue's account counts it: its
 /// rows and `encoded`. Egress refuses a batch past the budget, so a writer that waited for the budget to fill would
@@ -204,9 +208,9 @@ pub struct DataFile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommitError {
     /// Another writer committed first; the committer has reloaded the table, and the same files may be committed
-    /// again at once.
+    /// again.
     Conflict,
-    /// Anything else, retried with backoff until the stall threshold.
+    /// Anything else that may pass.
     Transient(String),
     /// The commit may have landed: its answer was lost. Retried as `Transient`; the committer looks for it in the table
     /// before committing again. A destination that gives up after one keeps its files, which the table may name.
@@ -559,6 +563,8 @@ impl FileEncoder for ParquetEncoder {
 pub struct FileConfig {
     /// How often open files are closed and committed.
     pub commit_interval: Duration,
+    /// How much sooner than a whole `commit_interval` the first commit comes.
+    pub head_start: Duration,
     /// How long a commit may take, retries included, before the destination fails.
     pub stall_after: Duration,
     /// Set on every data file's upload: content type, storage class. Empty for a table.
@@ -577,6 +583,8 @@ impl FileConfig {
     pub(crate) fn new(d: &DestinationConfig, commit_interval: Duration, parts_in_flight: usize) -> FileConfig {
         FileConfig {
             commit_interval,
+            // Workers start a deployment together and write the same tables, and a table takes one commit at a time.
+            head_start: crate::crypto::random_up_to(commit_interval),
             stall_after: d.stall_after,
             attributes: Attributes::new(),
             encoders: crate::startup_config::worker_thread_limit(),
@@ -762,7 +770,7 @@ impl FileDestination {
                 cpu: (Instant::now(), crate::resources::own_cpu_time()),
                 core_free: false,
             };
-            writer.next_commit += writer.shared.config.commit_interval;
+            writer.next_commit += writer.shared.config.commit_interval - writer.shared.config.head_start;
             writer.run(inbox, reports);
         })
         .expect("a thread for the table writer");
@@ -1396,7 +1404,10 @@ impl Writer {
                 None => {
                     let why = match error {
                         CommitError::Conflict => {
-                            format!("commit lost to another writer {MAX_CONFLICT_RETRIES} times over")
+                            format!(
+                                "commit did not land within {:?}: other writers committed first",
+                                config.stall_after
+                            )
                         }
                         CommitError::Transient(why) | CommitError::Unknown(why) => {
                             format!("commit did not land within {:?}: {why}", config.stall_after)
@@ -1719,11 +1730,11 @@ fn seal(file: OpenFile) -> Result<(DataFile, Upload), String> {
     Ok((closed, upload))
 }
 
-/// When a failed commit is tried again. A `Conflict` is tried at once, up to `MAX_CONFLICT_RETRIES`; a `Transient`
-/// failure waits, doubling from `BACKOFF_MIN` to `BACKOFF_MAX`, until `stall_after` from the first attempt.
+/// When a failed commit is tried again: after a wait that doubles from `BACKOFF_MIN` to `BACKOFF_MAX`, until
+/// `stall_after` from the first attempt. After a `Conflict` the wait is a random part of that, up to
+/// `CONFLICT_WAIT_MAX`, so the writers that collided try again at different times.
 pub(crate) struct Retry {
     deadline: Instant,
-    conflicts: usize,
     backoff: Duration,
 }
 
@@ -1731,28 +1742,22 @@ impl Retry {
     pub(crate) fn new(first_attempt: Instant, stall_after: Duration) -> Retry {
         Retry {
             deadline: first_attempt + stall_after,
-            conflicts: 0,
             backoff: BACKOFF_MIN,
         }
     }
 
     /// How long to wait before the next attempt, or `None` to give up.
     pub(crate) fn next(&mut self, error: &CommitError, now: Instant) -> Option<Duration> {
+        if now >= self.deadline {
+            return None;
+        }
+        // No attempt is later than the deadline.
+        let wait = self.backoff.min(self.deadline - now);
+        self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
         match error {
-            CommitError::Conflict => {
-                self.conflicts += 1;
-                (self.conflicts <= MAX_CONFLICT_RETRIES).then_some(Duration::ZERO)
-            }
+            CommitError::Conflict => Some(crate::crypto::random_up_to(wait.min(CONFLICT_WAIT_MAX))),
+            CommitError::Transient(_) | CommitError::Unknown(_) => Some(wait),
             CommitError::Unfit(_) => None,
-            CommitError::Transient(_) | CommitError::Unknown(_) => {
-                if now >= self.deadline {
-                    return None;
-                }
-                // The last attempt is at the deadline, not past it.
-                let wait = self.backoff.min(self.deadline - now);
-                self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
-                Some(wait)
-            }
         }
     }
 }
@@ -2185,13 +2190,24 @@ mod tests {
     }
 
     #[test]
-    fn conflicts_retry_at_once_up_to_the_limit() {
+    fn writers_that_collide_wait_random_growing_times_until_the_deadline() {
         let start = Instant::now();
-        let mut retry = Retry::new(start, Duration::from_secs(60));
-        for _ in 0..MAX_CONFLICT_RETRIES {
-            assert_eq!(retry.next(&CommitError::Conflict, start), Some(Duration::ZERO));
+        let stall_after = Duration::from_secs(60);
+        // The waits of 100 writers after their first conflict, their second, and so on.
+        let mut writers: Vec<Retry> = (0..100).map(|_| Retry::new(start, stall_after)).collect();
+        for most in [200, 400, 800, 1600, 2000, 2000].map(Duration::from_millis) {
+            let waits: Vec<Duration> = (writers.iter_mut())
+                .map(|w| w.next(&CommitError::Conflict, start).expect("before the deadline"))
+                .collect();
+            let (least, longest) = (waits.iter().min().unwrap(), waits.iter().max().unwrap());
+            assert!(*longest <= most, "{longest:?} is over {most:?}");
+            // 100 draws leave a half of the range empty once in 2^99.
+            assert!(
+                *least < most / 2 && *longest > most / 2,
+                "{least:?} to {longest:?} of {most:?}"
+            );
         }
-        assert_eq!(retry.next(&CommitError::Conflict, start), None);
+        assert_eq!(writers[0].next(&CommitError::Conflict, start + stall_after), None);
     }
 
     #[test]
@@ -2212,15 +2228,5 @@ mod tests {
         );
         assert!(waits[6..].iter().all(|w| *w <= BACKOFF_MAX));
         assert_eq!(now, start + stall_after, "the last attempt is at the deadline");
-    }
-
-    #[test]
-    fn conflicts_do_not_count_against_the_deadline_and_vice_versa() {
-        let start = Instant::now();
-        let mut retry = Retry::new(start, Duration::from_secs(1));
-        let transient = CommitError::Transient("down".into());
-        assert_eq!(retry.next(&CommitError::Conflict, start), Some(Duration::ZERO));
-        assert_eq!(retry.next(&transient, start), Some(Duration::from_millis(200)));
-        assert_eq!(retry.next(&transient, start + Duration::from_secs(1)), None);
     }
 }
