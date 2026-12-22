@@ -3011,23 +3011,32 @@ fn declared_fields_drifted(store: Option<&RegistryStore>, pipelines: &PipelineNa
     drifted
         .into_iter()
         .map(|((gone, group, pipeline), (named, since))| {
-            let many = named.len() > 1;
             let named = named.join(", ");
             let name = pipelines.find(Some(group), pipeline).map_or(pipeline, |(_, name)| name);
-            Warning::new(if gone {
+            Warning::new(
+                if gone {
                     Condition::DeclaredFieldGone
                 } else {
                     Condition::DeclaredFieldFailing
-                }, SubjectKind::Pipeline, pipeline.to_string(), Some(group.to_string()), Severity::Warning, Some(since), if gone {
-                    format!("pipeline {name} in worker group {group:?}: no row has held {named} in the last hour.")
+                },
+                SubjectKind::Pipeline,
+                pipeline.to_string(),
+                Some(group.to_string()),
+                Severity::Warning,
+                Some(since),
+                if gone {
+                    format!(
+                        "pipeline {name} in worker group {group:?}: No records contained the following fields in the \
+                         last hour: {named}. Check whether the incoming field names have changed."
+                    )
                 } else {
                     format!(
-                        "pipeline {name} in worker group {group:?}: {named} {} failed to read as {} declared type in the \
-                         last hour.",
-                        if many { "have" } else { "has" },
-                        if many { "their" } else { "its" },
+                        "pipeline {name} in worker group {group:?}: In the last hour, Smeltr couldn't convert some \
+                         values to the declared types for these fields: {named}. Compare the incoming values with the \
+                         types declared in the step."
                     )
-                })
+                },
+            )
         })
         .collect()
 }
@@ -4985,8 +4994,9 @@ mod tests {
         );
         assert_eq!(
             w.message,
-            "pipeline normalize in worker group \"prod\": ts in step parse has failed to read as its declared type in the last \
-             hour."
+            "pipeline normalize in worker group \"prod\": In the last hour, Smeltr couldn't convert some values to the \
+             declared types for these fields: ts in step parse. Compare the incoming values with the types declared in \
+             the step."
         );
         assert!(
             declared_fields_drifted(Some(&store), &PipelineNames::default(), 5_001 + HOUR).is_empty(),
@@ -5148,7 +5158,8 @@ mod tests {
         );
         assert_eq!(
             warnings[0].message,
-            "pipeline normalize in worker group \"prod\": no row has held ts in step parse in the last hour."
+            "pipeline normalize in worker group \"prod\": No records contained the following fields in the last \
+             hour: ts in step parse. Check whether the incoming field names have changed."
         );
         assert!(
             declared_fields_drifted(Some(&store), &PipelineNames::default(), now + HOUR + 1).is_empty(),

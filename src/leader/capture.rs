@@ -507,7 +507,7 @@ fn make_room(
 ) -> MemoryGrant {
     for (_, dropped) in sessions.extract_if(|_, s| s.owner.id == owner.id) {
         let _about = dropped.invitation.span().entered();
-        tracing::info!(name: "dropped_for_next", target: "captures", owner = dropped.owner.display_name, "a capture was dropped for its owner's next one");
+        tracing::info!(name: "dropped_for_next", target: "captures", owner = dropped.owner.display_name, "Smeltr removed this capture because the same user started another one.");
     }
     sessions.values_mut().for_each(Session::settle);
     loop {
