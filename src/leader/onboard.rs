@@ -135,8 +135,7 @@ fn is_json(text: &str) -> bool {
 }
 
 fn is_xml(text: &str) -> bool {
-    let t = text.trim();
-    t.starts_with('<') && xml_scan::parse_document(t.as_bytes(), &mut xml_scan::Scratch::default()).0
+    xml_scan::parse_document(text.as_bytes(), &mut xml_scan::Scratch::default()).0
 }
 
 fn is_cef(text: &str) -> bool {
@@ -532,6 +531,8 @@ mod tests {
         assert_eq!((s.format, s.read, s.of), (Some(Format::Xml), 2, 2));
         assert!(!is_xml("<34>Oct 11 22:14:15 host app: <b>x</b>"), "a syslog line");
         assert!(!is_xml("<Event><EventID>1</Event>"), "unclosed");
+        assert!(is_xml("  <a>1</a>\n"), "whitespace around the element");
+        assert!(!is_xml("hello <a/>"), "text before the element");
     }
 
     #[test]
