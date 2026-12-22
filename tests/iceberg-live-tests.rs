@@ -457,3 +457,59 @@ fn live_each_commit_counts_its_distinct_values_where_trino_reads_and_adds_to_the
     deliver(d.as_mut(), 3, rows(&plan, &[r#"{"host":"z","n":100}"#]));
     assert_eq!(distinct(&trino, &table, &["host", "n"]), [Some(4.0), Some(6.0)]);
 }
+
+/// Trino recomputes the statistics of a table that held rows before its counts began, while the destination keeps
+/// committing. Whichever snapshot Trino sets its entry on, the destination's next commit unions that file in, so the
+/// counts hold the rows Trino counted and the rows committed meanwhile.
+#[test]
+fn live_statistics_trino_recomputes_while_the_destination_commits_join_the_counts() {
+    let name = "live_statistics_trino_recomputes_while_the_destination_commits_join_the_counts";
+    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+        return;
+    };
+    let namespace = harness::unique("smeltr");
+    polaris.make_namespace(std::slice::from_ref(&namespace));
+    let plan = harness::compile_ok(vec![harness::code(
+        0,
+        "host: str; n: i64; Object.assign($, json(_raw));",
+    )]);
+    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
+    let mut d = open(&polaris, writer, &namespace, "recomputed", &[], &plan);
+    let table = format!("iceberg.\"{namespace}\".recomputed");
+    let row = |n: u64| format!(r#"{{"host":"smeltr","n":{n}}}"#);
+    let mut batch = 0..;
+    let mut commit = |d: &mut dyn Destination, n: u64| {
+        deliver(d, batch.next().unwrap(), rows(&plan, &[row(n).as_str()]));
+    };
+
+    // Another engine's rows, 500,000 values of `n` from 1,000,000 up, and no statistics: the destination's counts
+    // begin low.
+    commit(d.as_mut(), 0);
+    let bulk = "SELECT 'bulk', 1000000 + a * 10000 + b FROM UNNEST(sequence(0, 49)) AS x(a) \
+                CROSS JOIN UNNEST(sequence(0, 9999)) AS y(b)";
+    live::trino_query(&trino, &format!("INSERT INTO {table} (host, n) {bulk}")).expect("inserted");
+    live::trino_query(&trino, &format!("ALTER TABLE {table} EXECUTE drop_extended_stats")).expect("dropped");
+    commit(d.as_mut(), 1);
+    assert_eq!(distinct(&trino, &table, &["n"]), [Some(1.0)]);
+
+    // The destination commits while Trino analyzes, and once more after.
+    let mut committed = 2;
+    std::thread::scope(|scope| {
+        let analyze = scope.spawn(|| live::trino_query(&trino, &format!("ANALYZE {table}")).expect("analyzed"));
+        while !analyze.is_finished() {
+            commit(d.as_mut(), committed);
+            committed += 1;
+        }
+    });
+    commit(d.as_mut(), committed);
+    committed += 1;
+
+    let [Some(counted)] = distinct(&trino, &table, &["n"])[..] else {
+        panic!("the table has no count of n");
+    };
+    let held = 500_000.0 + committed as f64;
+    assert!(
+        (counted - held).abs() < held * 0.05,
+        "the statistics count {counted} values of n, and the table holds {held}"
+    );
+}
