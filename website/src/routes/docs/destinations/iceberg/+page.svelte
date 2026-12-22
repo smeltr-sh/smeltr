@@ -12,6 +12,7 @@
     { id: 'example', title: 'Configure the destination' },
     { id: 'verify', title: 'Verify the first write' },
     { id: 'maintenance', title: 'Manage retention, cleanup and compaction' },
+    { id: 'distinct-value-counts', title: 'Distinct-value counts' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'settings', title: 'Settings' },
     { id: 'fields-it-reads', title: 'Choose the target table' },
@@ -72,8 +73,8 @@
   </ol>
   <h3>Decide what Smeltr can change</h3>
   <p>
-    All three options are on by default. If your team manages tables separately, turn off the
-    options that apply.
+    All four options are on by default. If your team manages tables separately, turn off the options
+    that apply.
   </p>
   <ul>
     <li>
@@ -88,6 +89,10 @@
     <li>
       <code>maintainTable</code> expires snapshots, compacts small files and removes orphan files. Turn
       it off if another tool maintains the table.
+    </li>
+    <li>
+      <code>countDistinctValues</code> adds the table's distinct-value counts to its statistics. Turn
+      it off if no query engine uses them.
     </li>
   </ul>
   <h2 id="sign-in">Grant access</h2>
@@ -246,29 +251,6 @@
     assigned worker leaves them for the next compaction. The replaced files stay in older snapshots.
     Orphan removal deletes them after those snapshots expire.
   </p>
-  <h3>Distinct-value counts</h3>
-  <p>
-    A distinct-value count estimates how many different values a column contains. For example, if
-    <code>region</code> contains <code>east</code>, <code>west</code>, and <code>east</code>, it has
-    two distinct values. With <code>countDistinctValues</code> on, Smeltr updates these counts as it commits
-    rows. Query engines can use them to plan queries.
-  </p>
-  <p>
-    If the table held rows before Smeltr began counting, recompute the table’s statistics once with
-    your query engine. In Trino, run
-    <a href="https://trino.io/docs/current/sql/analyze.html"><code>ANALYZE</code></a>. Smeltr logs a
-    warning when a table needs this.
-  </p>
-  <ul>
-    <li>Smeltr counts the first 100 top-level columns that are not structs, lists or maps.</li>
-    <li>Counts are estimates. Deleted rows stay counted until you recompute the statistics.</li>
-    <li>If another tool adds rows without updating the statistics, recompute the statistics.</li>
-    <li>
-      Each commit writes a new
-      <a href="https://iceberg.apache.org/spec/#table-statistics">statistics file</a>. Orphan
-      removal deletes a statistics file after its snapshot expires.
-    </li>
-  </ul>
   <h3>When files are deleted</h3>
   <ul>
     <li>
@@ -305,6 +287,32 @@
     > after one day. Smeltr uses multipart uploads for files larger than 8 MiB. A worker crash or a timeout
     during an abort can leave an upload unfinished.
   </p>
+  <h2 id="distinct-value-counts">Distinct-value counts</h2>
+  <p>
+    A distinct-value count estimates how many different values a column contains. For example, if
+    <code>region</code> contains <code>east</code>, <code>west</code>, and <code>east</code>, it has
+    two distinct values. With <code>countDistinctValues</code> on, Smeltr updates these counts as it commits
+    rows. Query engines can use them to plan queries.
+  </p>
+  <p>
+    If the table held rows before Smeltr began counting, recompute the table’s statistics once with
+    your query engine. In Trino, run
+    <a href="https://trino.io/docs/current/sql/analyze.html"><code>ANALYZE</code></a>. Smeltr logs a
+    warning when a table needs this.
+  </p>
+  <ul>
+    <li>
+      Smeltr stores the counts in the table’s
+      <a href="https://iceberg.apache.org/spec/#table-statistics">statistics</a>.
+    </li>
+    <li>Smeltr counts the first 100 top-level columns that are not structs, lists or maps.</li>
+    <li>Counts are estimates. Deleted rows stay counted until you recompute the statistics.</li>
+    <li>If another tool adds rows without updating the statistics, recompute the statistics.</li>
+    <li>
+      Each commit writes a new statistics file. If Smeltr maintains the table, orphan removal
+      deletes a statistics file after its snapshot expires.
+    </li>
+  </ul>
   <h2 id="troubleshooting">Troubleshooting</h2>
   <h3>Catalog and storage access</h3>
   <dl>
@@ -402,6 +410,19 @@
     </dd>
     <dt>
       <strong
+        >the table's maintenance ran for more than an hour, so its next run and the other tables'
+        runs on this worker started late</strong
+      >
+    </dt>
+    <dd>
+      You do not need to do anything. The run finished. The assigned worker maintains one table at a
+      time. The other tables it maintains waited for this run.
+    </dd>
+  </dl>
+  <h3>Distinct-value count warnings</h3>
+  <dl>
+    <dt>
+      <strong
         >the table held rows before its distinct-value counts began, so the counts are too low until
         the table's statistics are recomputed with a query engine: in Trino, run ANALYZE on the
         table</strong
@@ -420,16 +441,6 @@
     <dd>
       The rows are written. Check that the destination can read and write the table’s metadata path.
       Then recompute the table’s statistics, because the counts do not include that commit’s rows.
-    </dd>
-    <dt>
-      <strong
-        >the table's maintenance ran for more than an hour, so its next run and the other tables'
-        runs on this worker started late</strong
-      >
-    </dt>
-    <dd>
-      You do not need to do anything. The run finished. The assigned worker maintains one table at a
-      time. The other tables it maintains waited for this run.
     </dd>
   </dl>
   <h2 id="settings">Settings</h2>

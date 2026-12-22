@@ -66,7 +66,7 @@ pub struct IcebergDestinationDto {
     other_keys_column: Option<String>,
     #[serde(flatten)]
     changes: TableChangesDto,
-    /// Whether each commit adds its rows to the table's distinct-value counts. Absent is on.
+    /// Whether each data commit adds its rows to the table's distinct-value counts. Absent is on.
     #[serde(default = "dto::on", skip_serializing_if = "dto::is_on")]
     count_distinct_values: bool,
     #[serde(flatten, default)]
