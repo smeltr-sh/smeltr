@@ -9,9 +9,9 @@
 //! | the commit | the rows sent |
 //! |---|---|
 //! | only rearranges rows (its operation is `replace`), as compaction does | none |
-//! | adds data files and removes none | every row of the files that the commit does not itself delete |
+//! | adds data files and removes none | every row of the added files, except rows the same commit deletes |
 //! | adds delete files alone | none |
-//! | replaces data files in a table of format version 3 on, which tracks rows | the rows of the new files last updated by this commit |
+//! | replaces data files in a table of format version 3 or later, which tracks rows | the rows of the new files last updated by this commit |
 //! | replaces data files in any other table | every row of the new files, or none, as [`RewrittenFiles`] says |
 
 use std::collections::HashMap;
@@ -45,7 +45,7 @@ use crate::sync::Mutex;
 /// An Iceberg table's snapshots, read for the source `config` describes.
 pub(crate) struct IcebergLog {
     catalog: Mutex<Catalog>,
-    /// The table's uuid when it was opened. Another table of its name has another.
+    /// The table's uuid when it was opened. A different table of the same name has a different one.
     uuid: String,
     objects: Objects,
     location: Location,
@@ -348,7 +348,7 @@ impl TableLog for IcebergLog {
     fn files(&self, read: Read, each: &mut dyn FnMut(&str, File)) -> Result<bool, String> {
         let (Read::Table(version) | Read::Commit(version)) = read;
         let mut held = self.table.lock();
-        // A read that fails leaves none held, so the next asks the catalog what became of its snapshot.
+        // A failed read keeps no table, so the next read asks the catalog what became of its snapshot.
         let table = match held.take() {
             Some(table) if version <= table.version() => table,
             _ => self.read()?,

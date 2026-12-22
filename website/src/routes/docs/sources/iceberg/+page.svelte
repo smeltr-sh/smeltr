@@ -31,15 +31,13 @@
     Smeltr reads the rows of an Iceberg table, then the rows each new commit adds. Each row becomes
     a record. The source finds the table in an Iceberg REST catalog.
   </p>
-  <p>
-    One worker per group reads the table, on its main branch. The source never writes to the table.
-  </p>
+  <p>One worker per group reads the table's main branch. The source never writes to the table.</p>
 
   <h2 id="before-you-start">Check the table and its permissions</h2>
   <p>
     <strong>Keep the table's snapshots longer than the source could be stopped.</strong> The source cannot
-    continue if a snapshot or a data file that it has not read yet is gone. Check what expires the table's
-    snapshots:
+    continue if a snapshot or a data file is deleted before the source reads it. Check what expires the
+    table's snapshots:
   </p>
   <ul>
     <li>

@@ -1,4 +1,4 @@
-//! The sources that read a table, each a [`TableSourceDto`] over where its format's table is.
+//! The sources that read a table: each is a [`TableSourceDto`] around its format's table location.
 
 use super::super::clouds::AccessDto;
 use super::super::destination::{DeltaTableDto, IcebergTableDto};

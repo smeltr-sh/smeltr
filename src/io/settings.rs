@@ -697,7 +697,7 @@ pub struct IcebergTable {
 }
 
 impl IcebergTable {
-    /// The table's name after its namespace, joined by dots.
+    /// The table's namespace and name, joined by dots.
     pub(crate) fn full_name(&self) -> String {
         format!("{}.{}", self.namespace.join("."), self.name)
     }

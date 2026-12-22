@@ -402,7 +402,7 @@ fn live_a_table_it_may_not_create_is_written_once_it_may() {
 }
 
 /// Another writer's changes, as a source that reads the table meanwhile sends them. An update marks the rows it
-/// changes deleted, so the source sends their new ones only. A delete and a compaction send nothing.
+/// changes deleted, so the source sends only the new versions of those rows. A delete and a compaction send nothing.
 #[test]
 fn live_a_source_sends_what_trino_changes_in_a_table() {
     use crate::harness::table_source;
