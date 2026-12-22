@@ -67,8 +67,10 @@ enum Leg {
     /// Seeds `rows` records of the corpus where the source reads them, under a name unique to this run, and returns
     /// the source's declaration and the corpus record it reads first. `None` when its service is not configured.
     Source(fn(run: &str, rows: u64) -> Option<(Value, u64)>),
-    /// A `Source` of a table's rows, each with its line in a column of its own rather than in `_raw`.
-    TableSource(fn(run: &str, rows: u64) -> Option<Value>),
+    /// A `Source` of a table's rows, each with its line in a column of its own rather than in `_raw`. Loads the `rows`
+    /// that `table` lacks, and returns the declaration of a source that reads from the table's first row to the last of
+    /// `rows`.
+    TableSource(fn(table: &str, rows: std::ops::Range<u64>) -> Option<Value>),
     /// The destination's declaration, writing under a name unique to this run. `None` when its service is not
     /// configured.
     Destination(fn(run: &str) -> Option<Value>),
@@ -410,6 +412,8 @@ fn speed() {
     let used: Vec<&str> = cases.iter().flat_map(|c| c.services).copied().collect();
     let _pinned = Pinned::off(&cores, &used);
     let mut runs: Vec<Run> = Vec::new();
+    let tables = std::cell::RefCell::new(std::collections::BTreeMap::new());
+    let timings = sweep.threads.len() * sweep.rounds * passes.len();
     let hosts = results::hosts(&[]);
     // A connector row publishes no files.
     let write = |complete: bool, runs: &[Run]| {
@@ -434,16 +438,14 @@ fn speed() {
                 move || remove(services, &run)
             });
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                time_row(case, run, records, link, &cores.with(n))
+                time_row(case, run, records, link, &cores.with(n), &mut tables.borrow_mut())
             }));
             drop(removing);
-            if let Err(panic) = std::panic::catch_unwind(|| remove(case.services, run)) {
-                println!("{run}: could not remove what the row made: {}", panic_message(&panic));
-            }
+            try_remove(case.services, run);
             // A row whose service is not running has no speed.
             match ran.map_err(|panic| panic_message(&panic))? {
                 Some(Ran::Timed(m)) => Ok(Ran::Timed(Some(m))),
-                Some(Ran::RanOut { reached }) => Ok(Ran::RanOut { reached }),
+                Some(Ran::RanOut { sustained }) => Ok(Ran::RanOut { sustained }),
                 None => Ok(Ran::Timed(None)),
             }
         },
@@ -474,6 +476,10 @@ fn speed() {
                 ended,
             });
             write(false, &runs);
+            let timed = runs.iter().filter(|r| r.subject.ran.starts_with(case.name)).count();
+            if timed == timings {
+                tables.borrow_mut().remove(case.name);
+            }
         },
     );
     println!("\n{}", table::markdown(&runs));
@@ -1329,12 +1335,24 @@ fn wait_for(what: &str, want: u64, count: impl Fn() -> u64, mut each: impl FnMut
 }
 
 /// Times `case` as `run` on `cores`, a finite input holding `rows` records; none when its service is not running.
-fn time_row(case: &Case, run: &str, rows: u64, link: Link, cores: &Cores) -> Option<Ran<Measured>> {
+fn time_row(
+    case: &'static Case,
+    run: &str,
+    rows: u64,
+    link: Link,
+    cores: &Cores,
+    tables: &mut std::collections::BTreeMap<&str, Table>,
+) -> Option<Ran<Measured>> {
     match case.leg {
         Leg::Source(seed) => {
             seed(run, rows).map(|(decl, first)| time_source(run, decl, Some(first), rows, case, cores))
         }
-        Leg::TableSource(seed) => seed(run, rows).map(|decl| time_source(run, decl, None, rows, case, cores)),
+        Leg::TableSource(seed) => {
+            let table = tables.entry(case.name).or_insert_with(|| Table::of(case));
+            let decl = seed(&table.name, table.holds..rows)?;
+            table.holds = table.holds.max(rows);
+            Some(time_source(run, decl, None, rows, case, cores))
+        }
         Leg::Destination(declare) | Leg::LineDestination(declare) => declare(run).map(|decl| {
             let feed = (receivers::http as Receiver, &receivers::HTTP);
             let first = matches!(case.leg, Leg::Destination(_)).then_some(0);
@@ -1394,7 +1412,7 @@ fn timed(
     });
     if c.ran_out {
         return Ran::RanOut {
-            reached: ran_out_at(c.reached, (counts.records)() as f64, c.began.elapsed()),
+            sustained: ran_out_at(c.sustained, (counts.records)() as f64, c.began.elapsed()),
         };
     }
     if let Some(swung) = &c.swung {
@@ -2479,6 +2497,46 @@ fn syslog_line(i: u64) -> String {
     )
 }
 
+/// The table a SQL source's runs share, which grows to the most any of them reads, so records are loaded once rather
+/// than for each run. It is removed when dropped, or when a signal stops the harness.
+struct Table {
+    services: &'static [&'static str],
+    name: String,
+    /// The rows it holds, counted once all of them are in: a load that failed leaves rows past this count.
+    holds: u64,
+    _stopping: OnStop,
+}
+
+impl Table {
+    fn of(case: &Case) -> Table {
+        let services = case.services;
+        let name = format!("cs-{}-{}", case.name.replace(' ', "-"), std::process::id());
+        let _stopping = on_stop({
+            let name = name.clone();
+            move || remove(services, &name)
+        });
+        Table {
+            services,
+            name,
+            holds: 0,
+            _stopping,
+        }
+    }
+}
+
+impl Drop for Table {
+    fn drop(&mut self) {
+        try_remove(self.services, &self.name);
+    }
+}
+
+/// Calls [`remove`] and prints why it failed, so the rows after this one still run.
+fn try_remove(services: &[&str], run: &str) {
+    if let Err(panic) = std::panic::catch_unwind(|| remove(services, run)) {
+        println!("{run}: could not remove what it made: {}", panic_message(&panic));
+    }
+}
+
 /// Deletes what the row `run` left in `services`, however the row ended. Each service names what it makes for `run`.
 fn remove(services: &[&str], run: &str) {
     let name = named(run);
@@ -3139,16 +3197,19 @@ mod sftp {
 
 mod sql {
     use super::*;
+    use std::ops::Range;
 
     /// The columns every table has: `at` follows from `id`, a millisecond apart from the first of October.
     fn fields() -> Value {
         json!([{"name": "id", "type": "i64"}, {"name": "at", "type": "datetime"}, {"name": "line", "type": "str"}])
     }
 
-    /// Reads by the primary key, so each poll is an index lookup and the source, not the database, sets the row's speed.
-    fn decl(kind: &str, host: String, port: u16, table: &str) -> Value {
+    /// Reads the table's first `rows` rows by the primary key, so each poll is an index lookup and the source, not the
+    /// database, sets the row's speed.
+    fn decl(kind: &str, host: String, port: u16, table: &str, rows: u64) -> Value {
         json!({"id": "in", "type": kind, "host": host, "port": port, "database": "smeltr", "user": "smeltr_reader",
-               "password": "SM_SQL_PW", "tls": "disable", "query": format!("SELECT id, at, line FROM {table}"),
+               "password": "SM_SQL_PW", "tls": "disable",
+               "query": format!("SELECT id, at, line FROM {table} WHERE id < {rows}"),
                "mode": {"type": "incrementing", "position": ["id"], "start": "beginning"},
                "fields": fields(), "pollIntervalSecs": 1})
     }
@@ -3156,17 +3217,23 @@ mod sql {
     /// How many clients load a table. A host with fewer hardware threads than `LOADERS` runs fewer of them at once.
     const LOADERS: u64 = 8;
 
-    /// The rows client `p` of `LOADERS` loads, of `rows` in all.
-    fn part(p: u64, rows: u64) -> std::ops::Range<u64> {
-        let each = rows.div_ceil(LOADERS);
-        (p * each).min(rows)..((p + 1) * each).min(rows)
+    /// The part of `rows` that client `p` of `LOADERS` loads.
+    fn part(p: u64, rows: &Range<u64>) -> Range<u64> {
+        let each = rows.end.saturating_sub(rows.start).div_ceil(LOADERS);
+        let from = |p: u64| (rows.start + p * each).min(rows.end);
+        from(p)..from(p + 1)
     }
 
-    /// Creates the table in `service` by running `create` with `client`. Then `LOADERS` clients each run `load` and
-    /// write it an `id` and a `line` for each of their rows, `rows` in all. `client` is a command that runs the SQL
-    /// given after it.
-    fn seed(service: &str, client: &[&str], create: &str, load: &str, rows: u64) {
-        exec(service, &[client, &[create]].concat(), b"");
+    /// Creates `table` in `service` with `create`, unless it exists, and makes it hold every row below `rows.end`. It
+    /// must already hold every row below `rows.start`. `LOADERS` clients each run `load` and write it an `id` and a
+    /// `line` for each row of their part of `rows`. `client` is a command that runs the SQL given after it.
+    fn seed(service: &str, client: &[&str], table: &str, create: &str, load: &str, rows: &Range<u64>) {
+        if rows.is_empty() {
+            return;
+        }
+        // A load that failed left some of its rows, which this load brings again.
+        let create = format!("{create}; DELETE FROM {table} WHERE id >= {}", rows.start);
+        exec(service, &[client, &[&create]].concat(), b"");
         engines::every_file(0..LOADERS, |p| {
             exec_with(service, &[client, &[load]].concat(), |stdin| {
                 let mut out = std::io::BufWriter::new(stdin);
@@ -3181,9 +3248,9 @@ mod sql {
         });
     }
 
-    pub fn postgres(run: &str, rows: u64) -> Option<Value> {
-        let (host, port) = live::postgres(&named(run))?;
-        let table = underscored(run);
+    pub fn postgres(table: &str, rows: Range<u64>) -> Option<Value> {
+        let (host, port) = live::postgres(&named(table))?;
+        let table = underscored(table);
         seed(
             "postgres",
             &[
@@ -3197,22 +3264,23 @@ mod sql {
                 "smeltr",
                 "-c",
             ],
+            &table,
             // An unlogged table loads faster than smeltr reads it.
             &format!(
-                "CREATE UNLOGGED TABLE {table} (id bigint PRIMARY KEY, \
+                "CREATE UNLOGGED TABLE IF NOT EXISTS {table} (id bigint PRIMARY KEY, \
                  at timestamp GENERATED ALWAYS AS (timestamp '2026-10-01 00:00:00' + id * interval '1 millisecond') \
                  STORED, line text NOT NULL); GRANT SELECT ON {table} TO smeltr_reader"
             ),
             &format!("COPY {table} (id, line) FROM STDIN"),
-            rows,
+            &rows,
         );
-        Some(decl("postgres", host, port, &table))
+        Some(decl("postgres", host, port, &table, rows.end))
     }
 
     /// MySQL and MariaDB share their SQL. Neither needs a GRANT: `smeltr_reader` already has SELECT on the whole
     /// database.
-    fn mysql_like(service: &str, client: &str, host: String, port: u16, run: &str, rows: u64) -> Value {
-        let table = underscored(run);
+    fn mysql_like(service: &str, client: &str, host: String, port: u16, table: &str, rows: Range<u64>) -> Value {
+        let table = underscored(table);
         seed(
             service,
             &[
@@ -3223,33 +3291,34 @@ mod sql {
                 "smeltr",
                 "-e",
             ],
+            &table,
             &format!(
-                "CREATE TABLE {table} (id BIGINT PRIMARY KEY, \
+                "CREATE TABLE IF NOT EXISTS {table} (id BIGINT PRIMARY KEY, \
                  at DATETIME(6) GENERATED ALWAYS AS ('2026-10-01' + INTERVAL id * 1000 MICROSECOND) STORED, \
                  line TEXT NOT NULL)"
             ),
             &format!("LOAD DATA LOCAL INFILE '/dev/stdin' INTO TABLE {table} CHARACTER SET utf8mb4 (id, line)"),
-            rows,
+            &rows,
         );
-        decl("mysql", host, port, &table)
+        decl("mysql", host, port, &table, rows.end)
     }
 
-    pub fn mysql(run: &str, rows: u64) -> Option<Value> {
-        let (host, port) = live::mysql(&named(run))?;
-        Some(mysql_like("mysql", "mysql", host, port, run, rows))
+    pub fn mysql(table: &str, rows: Range<u64>) -> Option<Value> {
+        let (host, port) = live::mysql(&named(table))?;
+        Some(mysql_like("mysql", "mysql", host, port, table, rows))
     }
 
-    pub fn mariadb(run: &str, rows: u64) -> Option<Value> {
-        let (host, port) = live::mariadb(&named(run))?;
-        Some(mysql_like("mariadb", "mariadb", host, port, run, rows))
+    pub fn mariadb(table: &str, rows: Range<u64>) -> Option<Value> {
+        let (host, port) = live::mariadb(&named(table))?;
+        Some(mysql_like("mariadb", "mariadb", host, port, table, rows))
     }
 
-    /// The clients' parts, in order, hold every row once, however few the rows.
+    /// The clients' parts, in order, hold every row the table lacks once, however few, and none when it lacks none.
     #[test]
     fn the_loaders_parts_are_every_row_once() {
-        for rows in [0, 1, 7, 8, 9, 100_003] {
-            let loaded: Vec<u64> = (0..LOADERS).flat_map(|p| part(p, rows)).collect();
-            assert_eq!(loaded, (0..rows).collect::<Vec<_>>(), "of {rows} rows");
+        for rows in [0..0, 0..1, 0..7, 0..8, 5..14, 100_000..200_003] {
+            let loaded: Vec<u64> = (0..LOADERS).flat_map(|p| part(p, &rows)).collect();
+            assert_eq!(loaded, rows.clone().collect::<Vec<_>>(), "of rows {rows:?}");
         }
     }
 }
