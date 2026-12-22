@@ -155,7 +155,7 @@ pub(super) fn to_tls(dto: &TlsDto, of: &str, side: Side) -> Option<Tls> {
         of: of.to_string(),
         certificate: dto.certificate.as_deref().map(|c| c.trim().to_string()),
         authorities: dto.trusted_authorities.clone(),
-        trust_public: side == Side::Client && dto.trust_public != Some(false),
+        trust_public: side != Side::Server && dto.trust_public != Some(false),
         side,
         senders: Default::default(),
     })

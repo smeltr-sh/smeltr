@@ -6,7 +6,7 @@
 //! and the source reads nothing new, what reached the destination must hold:
 //!
 //! - every row's latest version the mode promises, each read past where the source began;
-//! - no row version twice from one holder;
+//! - no row version twice from one assigned worker;
 //! - for comparing values, a ledger that keeps exactly the table's keys;
 //! - for every poll, the table as it stands, or a refusal once it outgrows the batch.
 //!
@@ -633,7 +633,7 @@ fn check(run: &mut Run<'_>) -> Result<(), String> {
         let mut seen = HashSet::new();
         if let Some(twice) = run.delivered.iter().find(|v| !seen.insert(**v)) {
             return Err(format!(
-                "row {} version {} was sent twice by one holder",
+                "row {} version {} was sent twice by one assigned worker",
                 twice.0, twice.1
             ));
         }

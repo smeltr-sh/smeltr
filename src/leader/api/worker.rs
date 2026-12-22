@@ -7,7 +7,7 @@ use crate::leader::registry::authority_to_hand;
 use crate::leader::{AppState, BUILD_HEADER, LEDGER_PAGE, LEDGER_UNREADABLE, RELEASE_HEADER};
 use crate::leader::{Refused, record};
 use crate::leader::{auth, blocking, build_name, capture, entitled_now, forget, git};
-use crate::leader::{relog, run_store, settle_holds, store, streamed, tls, to_run, upload_pack};
+use crate::leader::{relog, run_store, settle_assignments, store, streamed, tls, to_run, upload_pack};
 use axum::Router;
 use axum::extract::{Extension, Json, Path, Query, State};
 use axum::http::{StatusCode, header};
@@ -65,8 +65,8 @@ pub(crate) async fn heartbeat(
     );
     record(&state, &mut req, threads, now_ms).await?;
     // Before the worker is forgotten below, so a stopping ephemeral worker's last progress lands, and settling its
-    // holds does not bring back a worker already forgotten.
-    let crate::leader::holds::Answered { holds, tables } = settle_holds(&state, &mut req).await?;
+    // assignments does not bring back a worker already forgotten.
+    let crate::leader::assignments::Answered { assignments, tables } = settle_assignments(&state, &mut req).await?;
     let (pointer, entitled, sender_fields) = entitled_now(&state, &group_id).await;
     // The one moment a replaced authority can reach a worker: it asks, over a connection its own token
     // authenticates and its current authority verified.
@@ -82,7 +82,7 @@ pub(crate) async fn heartbeat(
     tracing::trace!(
         name: "answered", target: "heartbeats",
         worker = %worker_id,
-        holds = holds.len(),
+        assignments = assignments.len(),
         deployed = pointer.as_deref(),
         directive = directive.as_ref().map(|d| format!("{:?} {}", d.action, d.id)),
         captures = captures_for.len(),
@@ -90,7 +90,7 @@ pub(crate) async fn heartbeat(
         "the leader answered a worker's heartbeat"
     );
     Ok(Json(HeartbeatResponse {
-        holds,
+        assignments,
         tables,
         deployed: pointer,
         authority,
@@ -155,9 +155,9 @@ async fn lookup_file(State(state): State<AppState>, Path(oid): Path<String>) -> 
     }
 }
 
-/// The ledger of a single-worker source this worker holds, as NDJSON: one [`crate::heartbeat::LedgerEntry`] per
-/// line, in item order. What a worker taking a hold reads before it opens the source. 404 unless the worker holds
-/// it now, in its own group.
+/// The ledger of a single-worker source assigned to this worker, as NDJSON: one [`crate::heartbeat::LedgerEntry`]
+/// per line, in item order. What a worker taking an assignment reads before it opens the source. 404 unless the
+/// source is assigned to the worker now, in its own group.
 ///
 /// Streamed a page at a time. A store error partway ends the body broken rather than short, so the worker sees a
 /// failed fetch and never a smaller ledger.
@@ -169,11 +169,13 @@ pub(crate) async fn ledger(
     let registry = state.registry.clone();
     let lookup = key.clone();
     let group = run_store(state.store.clone(), move |store| {
-        let Some(group) = registry.holds.held_in(&worker_id, &lookup) else {
+        let Some(group) = registry.assignments.assigned_in(&worker_id, &lookup) else {
             return Ok(None);
         };
-        let holder = store.hold(&group, &(&lookup).into())?.map(|hold| hold.holder);
-        Ok((holder.as_deref() == Some(worker_id.as_str())).then_some(group))
+        let assigned = store
+            .assignment(&group, &(&lookup).into())?
+            .map(|assignment| assignment.worker);
+        Ok((assigned.as_deref() == Some(worker_id.as_str())).then_some(group))
     })
     .await;
     let group = match group {

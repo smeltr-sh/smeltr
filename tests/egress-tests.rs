@@ -1294,11 +1294,14 @@ impl Link {
     fn answer(&mut self, dest: &AsyncDestination) -> usize {
         // Read after `outstanding`, so a batch is never taken as open before it was.
         let open = dest.outstanding();
+        // A busy link always has more on the way. Emptying it at once, as a slow machine's late look would, leaves the
+        // queue borrowing nothing for a moment, and another on its pool takes the whole pool as its share.
+        let most = open.len().saturating_sub(2).max(1);
         let now = std::time::Instant::now();
         let mut answered = 0;
         for b in open {
             let at = *self.0.entry(b).or_insert(now);
-            if now.duration_since(at) >= LINK_RTT {
+            if answered < most && now.duration_since(at) >= LINK_RTT {
                 self.0.remove(&b);
                 dest.complete(b);
                 answered += 1;

@@ -178,7 +178,7 @@ fn take(ctx: &mut Ctx, ins: &[&Column], takes: &[&[u64]], ty: &DataType, len: us
             }
             pieces::build(ctx.pool, ty, &pieces, len)
         }
-        DataType::Struct(..) => {
+        DataType::Struct(_, open) => {
             // An unbound struct has no fields to read, and the rows it wins are null.
             let (cols, takes): (Vec<&Column>, Vec<&[u64]>) = ins
                 .iter()
@@ -206,10 +206,13 @@ fn take(ctx: &mut Ctx, ins: &[&Column], takes: &[&[u64]], ty: &DataType, len: us
                     (name, field)
                 })
                 .collect();
-            let unclaimed_fields = cols.iter().any(|c| c.unclaimed_fields().is_some()).then(|| {
+            let unclaimed_fields = open.then(|| {
                 let missing = Column::empty(DataType::Variant, len);
                 let parts: Vec<&Column> = cols.iter().map(|c| c.unclaimed_fields().unwrap_or(&missing)).collect();
-                take(ctx, &parts, &takes, &DataType::Variant, len)
+                match parts.iter().any(|c| !c.is_unbound()) {
+                    true => take(ctx, &parts, &takes, &DataType::Variant, len),
+                    false => missing,
+                }
             });
             Column::struct_with_unclaimed_fields(out, unclaimed_fields, len)
         }
@@ -250,7 +253,8 @@ fn meet(ins: &[&Column]) -> DataType {
     let types: Vec<(bool, DataType)> = ins.iter().map(|c| (c.is_unbound(), c.data_type())).collect();
     let mut bound = types.iter().filter(|(unbound, _)| !unbound).map(|(_, t)| t);
     if bound.clone().next().is_some() && bound.all(|t| matches!(t, DataType::Struct(..))) {
-        return DataType::Struct(Vec::new(), false);
+        let open = types.iter().any(|(_, t)| matches!(t, DataType::Struct(_, true)));
+        return DataType::Struct(Vec::new(), open);
     }
     if types.iter().any(|(_, t)| *t == DataType::Variant) {
         return DataType::Variant;

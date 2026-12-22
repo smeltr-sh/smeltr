@@ -7,6 +7,8 @@
   upload and goes back to that chooser once the certificate is added.
 -->
 <script lang="ts">
+  import Advanced from './Advanced.svelte';
+  import KeyTypeField from './KeyTypeField.svelte';
   import { Busy } from './busy.svelte';
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import { untrack } from 'svelte';
@@ -31,6 +33,8 @@
     currentVersion,
     shownFingerprint,
     type CertificateDto,
+    type KeyType,
+    DEFAULT_KEY_TYPE,
   } from './api';
   import { ago, expiringSoon, expiry } from './time';
 
@@ -68,6 +72,7 @@
   ];
   let issuedNames = $state('');
   let validityDays = $state(365);
+  let keyType = $state<KeyType>(DEFAULT_KEY_TYPE);
   const namesAsked = $derived(
     issuedNames
       .split(/[\s,]+/)
@@ -84,6 +89,7 @@
     origin = 'upload';
     issuedNames = '';
     validityDays = 365;
+    keyType = DEFAULT_KEY_TYPE;
   }
 
   const nameProblem = (name: string): string | null =>
@@ -109,7 +115,13 @@
     const replacing = editing.name;
     await saving.run(async () => {
       const res = issuing
-        ? await issueCertificate(newName.trim(), newDescription.trim(), namesAsked, validityDays)
+        ? await issueCertificate(
+            newName.trim(),
+            newDescription.trim(),
+            namesAsked,
+            validityDays,
+            keyType,
+          )
         : replacing === null
           ? await createCertificate(newName.trim(), newDescription.trim(), pem, privateKey)
           : await replaceCertificate(replacing, pem, privateKey);
@@ -224,6 +236,22 @@
             {/each}
           </select>
         </Field>
+        <Advanced modified={keyType !== DEFAULT_KEY_TYPE}>
+          <KeyTypeField bind:value={keyType}>
+            {#snippet help()}
+              ECDSA P-384 is the default. Keep it unless a client of this certificate needs another
+              type:
+              <ul>
+                <li>ECDSA P-256: a client does not accept P-384.</li>
+                <li>RSA 3072: a client accepts only RSA.</li>
+                <li>
+                  ML-DSA-87: you need a post-quantum signature (FIPS 204). Every client must accept
+                  ML-DSA-87.
+                </li>
+              </ul>
+            {/snippet}
+          </KeyTypeField>
+        </Advanced>
       {:else}
         <Field
           required

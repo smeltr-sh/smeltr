@@ -40,7 +40,8 @@ impl Api for HttpApi {
                 None => match since.start {
                     ListStart::Everything => None,
                     ListStart::New => {
-                        // Fixed now, so a holder taking over before this poll is delivered asks from here too.
+                        // Fixed now, so an assigned worker taking over before this poll is delivered asks from here
+                        // too.
                         start = Some(stamp(now));
                         Some(now)
                     }

@@ -18,6 +18,7 @@ use crate::expr::ast::{Expr, ExprKind, PatternSrc, Site, Span, Value};
 use crate::expr::inline::PRELUDE_FUNCTIONS;
 use crate::expr::ir::{Ir, IrKind, Layer};
 use crate::expr::parse::{STATEMENT_CALLS, index_of};
+use crate::format::typed;
 use crate::ops::objectops::ObjectOp;
 use crate::ops::stdfuncs::{Arg, Param, Ret, StdFunc};
 use crate::ops::{BinOp, UnOp, table};
@@ -1029,6 +1030,9 @@ fn resolve_call(
     let Some(result_ty) = func.result_type(&arg_kinds) else {
         return Err(CompileError::new(None, call_type_error(func, name, &arg_kinds)));
     };
+    if func == StdFunc::ParseUserAgent {
+        crate::ops::useragent::rules();
+    }
     // An argument widens to the type the row gives it: the `f64` its parameter names, the type every argument met as
     // one, or the array the push builds.
     if let Some(row) = func.row_for(&arg_kinds) {
@@ -1274,9 +1278,17 @@ pub(crate) fn coercible(from: &DataType, to: &DataType) -> bool {
         Bytes => matches!(from, Str | Bytes),
         // Every value is one; nothing is refused.
         Variant => true,
-        Array(t) => matches!(from, Array(f) if coercible(f, t)),
+        // A value that is no array is the array's one element.
+        Array(t) => match from {
+            Array(f) => coercible(f, t),
+            one => coercible(one, t),
+        },
         // The unclaimed fields coerce value by value, each as a variant's would, so they never refuse the pair.
-        Struct(fields, _) => match from {
+        Struct(fields, open) => match from {
+            // Text is the object's `#text`.
+            Str if typed::takes_text(*open, fields.iter().map(|(n, _)| n.as_str())) => {
+                fields.iter().all(|(name, t)| name != typed::TEXT || coercible(from, t))
+            }
             Struct(have, _) => fields.iter().all(|(name, t)| {
                 have.iter()
                     .find(|(n, _)| n == name)

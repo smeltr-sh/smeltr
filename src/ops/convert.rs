@@ -5,30 +5,25 @@
 use std::io::Write as _;
 
 use super::datetime;
-use super::helpers::{Labels, Operand, map_f64, map_i64, short_circuit_empty, side};
+use super::helpers::{Labels, Operand, map_bool, map_f64, map_i64, short_circuit_empty, side};
 use super::timeparse;
 use crate::core::bits;
-use crate::core::column::{Column, DataType, Scalar, StrBuilder, VarLen, VarType};
+use crate::core::column::{Column, DataType, StrBuilder, Validity, VarLen, VarType};
 use crate::core::ctx::Ctx;
 use crate::core::error::ExceptionKind;
 use crate::format::bytes_text::BytesForm;
 use crate::format::encoding::{Charset, Encoding};
+use crate::format::tag::Scalars;
+use crate::format::typed::{Cell, TEXT, bool_of, duration_of, f64_of, i64_of, is_empty, takes_text, time_of};
 use crate::ops::OpKernel;
 use crate::plan::config::TimeSource;
-
-/// Whether `col` is already the text a `Str` blend wants. An unbound column counts: it has no values to render, and
-/// nothing reads one.
-fn is_text(col: &Column) -> bool {
-    col.is_unbound() || col.data_type() == DataType::Str
-}
 
 /// A column as the text the design doc's Language table sends a blend to.
 ///
 /// A scalar renders as `toString` does; a container renders as its JSON, as `tag::json_text` gives it on the same
-/// table. A caller holding text keeps its own column ([`is_text`]).
+/// table.
 fn stringify(ctx: &mut Ctx, col: &Column) -> Column {
     let ty = col.data_type();
-    debug_assert!(!is_text(col), "text is already text; the caller keeps its column");
     match ty {
         DataType::Array(_) | DataType::Struct(..) => {
             let len = col.len();
@@ -206,34 +201,6 @@ pub(crate) fn parse_hex(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     out
 }
 
-/// Str -> F64. A parse that overflows to infinity is null.
-pub fn parse_float(ctx: &mut Ctx, ins: &[&Column]) -> Column {
-    let len = ins[0].len();
-    if let Some(e) = short_circuit_empty(ins, &DataType::F64, len) {
-        return e;
-    }
-    let v = ins[0].var().unwrap();
-    map_f64(ctx, len, &[Some(v.validity)], |i| {
-        std::str::from_utf8(v.get(i)).ok().and_then(parse_f64)
-    })
-}
-
-/// The text a duration reads from: `datetime::parse_duration_text`, under the name this module's arms use.
-pub(crate) fn timeparse_duration(s: &str) -> Option<i64> {
-    datetime::parse_duration_text(s)
-}
-
-/// `parseDuration(value)`: the count of microseconds `toString` writes, read back. A miss is null.
-pub(crate) fn parse_duration(ctx: &mut Ctx, ins: &[&Column]) -> Column {
-    let len = ins[0].len();
-    let v = ins[0].var().unwrap();
-    map_i64(ctx, &DataType::Duration, len, &[Some(v.validity)], |i| {
-        std::str::from_utf8(v.get(i))
-            .ok()
-            .and_then(datetime::parse_duration_text)
-    })
-}
-
 /// `parseTime(value, format)` for one format known when the plan compiled: what the convert pass after a parse runs over a declared
 /// `datetime` field. The year a yearless format lacks comes from the batch's `now()`, as it does with no reference.
 pub(crate) fn parse_time_with_format(ctx: &mut Ctx, value: &Column, fmt: &str) -> Column {
@@ -296,11 +263,6 @@ pub fn parse_time(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 // The coercion table
 // ---------------------------------------------------------------------------
 
-/// Whether a column of `from` is already what `to` asks for, so the coercion is the column itself.
-pub(crate) fn coerce_is_identity(from: &DataType, to: &DataType) -> bool {
-    from == to
-}
-
 /// The coercion table (design doc, Language) applied at run time: every row of `col` becomes `to`, or
 /// null with a `CoercionRefused` exception. A blank text under a number, bool or time is null and clean. A refused
 /// element refuses the row's whole array; a refused leaf of a struct is null on its own.
@@ -328,84 +290,24 @@ pub(crate) fn coerce_with_refusals(
     if col.is_unbound() {
         return (Column::empty(to.clone(), len), None);
     }
-    if coerce_is_identity(&from, to) {
+    if from == *to {
         return (col.deep_copy(ctx.pool), None);
     }
     if *to == DataType::Variant {
         return (crate::format::tag::to_variant(col, ctx.pool), None);
     }
-    if from == DataType::Variant {
-        return from_variant(ctx, col, to, time);
-    }
-    // The table's rows, by type: `coercible` is the same table asked of types. Text arms read `var()`, which
-    // answers for bytes too, so only a `Str` column reaches one.
     use DataType as T;
     match (to, &from) {
-        (T::Bool, T::Str) => from_text(ctx, &col.var().unwrap(), to, len, |s| parse_bool(s).map(Scalar::Bool)),
-        (T::I64, T::F64) => {
-            let f = col.f64().unwrap();
-            from_fixed(ctx, len, f.validity, to, |i| round_i64(f.values[i]).map(Scalar::I64))
-        }
-        (T::I64, T::Str) => from_text(ctx, &col.var().unwrap(), to, len, |s| parse_i64(s).map(Scalar::I64)),
-        (T::F64, T::I64) => {
-            let f = col.i64().unwrap();
-            from_fixed(ctx, len, f.validity, to, |i| Some(Scalar::F64(f.values[i] as f64)))
-        }
-        (T::F64, T::Str) => from_text(ctx, &col.var().unwrap(), to, len, |s| parse_f64(s).map(Scalar::F64)),
+        (_, T::Variant) => by_table(ctx, col, to, time),
         // Bytes render as `toString` renders them, in base64.
         (T::Str, _) => (stringify(ctx, col), None),
-        (T::DateTime, T::I64) => {
-            let f = col.i64().unwrap();
-            from_fixed(ctx, len, f.validity, to, |i| {
-                timeparse::parse_epoch_digits(&f.values[i].to_string()).map(Scalar::DateTime)
-            })
-        }
-        (T::DateTime, T::F64) => {
-            let f = col.f64().unwrap();
-            from_fixed(ctx, len, f.validity, to, |i| {
-                timeparse::parse_epoch_digits(&format!("{}", f.values[i])).map(Scalar::DateTime)
-            })
-        }
-        (T::DateTime, T::Str) => {
-            let mut hint = usize::MAX;
-            let now = ctx.now.as_micros();
-            from_text(ctx, &col.var().unwrap(), to, len, |s| {
-                read_time(s, None, &mut hint, now).map(Scalar::DateTime)
-            })
-        }
-        (T::Duration, T::I64) => {
-            let f = col.i64().unwrap();
-            from_fixed(ctx, len, f.validity, to, |i| Some(Scalar::Duration(f.values[i])))
-        }
-        (T::Duration, T::F64) => {
-            let f = col.f64().unwrap();
-            from_fixed(ctx, len, f.validity, to, |i| {
-                let x = f.values[i].round();
-                in_i64_range(x).then_some(Scalar::Duration(x as i64))
-            })
-        }
-        (T::Duration, T::Str) => from_text(ctx, &col.var().unwrap(), to, len, |s| {
-            timeparse_duration(s).map(Scalar::Duration)
-        }),
-        (T::Array(elem), T::Array(_)) => {
-            let list = col.list().unwrap();
-            let (child, child_refused) = coerce_with_refusals(ctx, list.child, elem, None);
-            let mut refused: Option<Vec<u64>> = None;
-            let mut validity = list.validity.deep_copy(ctx.pool);
-            if let Some(child_refused) = child_refused {
-                let mut rows_refused = vec![0u64; bits::words_for(len)];
-                for r in 0..len {
-                    let (lo, hi) = (list.offsets[r] as usize, list.offsets[r + 1] as usize);
-                    if validity.is_valid(r) && (lo..hi).any(|i| bits::get_row(&child_refused, i)) {
-                        bits::set_row(&mut rows_refused, r, true);
-                        validity.set_valid(r, false);
-                    }
-                }
-                refused = Some(rows_refused);
-            }
-            let mut offsets = ctx.pool.take((len + 1) * 4);
-            offsets.as_mut_slice::<u32>()[..=len].copy_from_slice(&list.offsets[..=len]);
-            (Column::list_from_parts(offsets, child, validity, len), refused)
+        (T::Array(elem), _) => to_array(ctx, col, elem),
+        // Text is the object's `#text`, where the type takes it.
+        (T::Struct(fields, open), T::Str) if takes_text(*open, fields.iter().map(|(name, _)| name.as_str())) => {
+            let text = Column::struct_from_parts(vec![(TEXT.to_string(), col.deep_copy(ctx.pool))], len);
+            let out = coerce_with_refusals(ctx, &text, to, None);
+            text.reclaim(ctx.pool);
+            out
         }
         (T::Struct(fields, open), T::Struct(..)) => {
             let mut refused: Option<Vec<u64>> = None;
@@ -436,60 +338,95 @@ pub(crate) fn coerce_with_refusals(
             }
             // What the type does not name stays, as the struct's unclaimed fields, where the type is open. A
             // closed type drops each such key.
-            let unclaimed_fields = match open {
-                true => crate::format::tag::unclaimed_fields_beyond(col, fields, ctx.pool),
-                false => None,
-            };
+            let unclaimed_fields = open.then(|| crate::format::tag::unclaimed_fields_beyond(col, fields, ctx.pool));
             (
                 Column::struct_with_unclaimed_fields(out, unclaimed_fields, len),
                 refused,
             )
         }
-        // Text reads as `parseBytes` reads it, in base64.
-        (T::Bytes, T::Str) => {
-            let out = parse_bytes(ctx, &[col]);
-            let mut refused: Option<Vec<u64>> = None;
-            for r in (0..len).filter(|&r| col.is_valid(r) && !out.is_valid(r)) {
-                bits::set_row(refused.get_or_insert_with(|| vec![0u64; bits::words_for(len)]), r, true);
-            }
-            (out, refused)
-        }
-        // Every other pair is refused. `Null` is the engine's, never a declaration's, so nothing coerces to it.
-        _ => refuse_all(col, to),
+        _ => to_scalar(ctx, col, to).unwrap_or_else(|| by_table(ctx, col, to, None)),
     }
 }
 
-/// A variant column as `to`, decoded by the table a parser's declared field is (`format::tag::decode_column`), so
-/// a type declared downstream of a parser means what it means at the parser. A closed object keeps its fields and
-/// drops each other key.
-fn from_variant(ctx: &mut Ctx, col: &Column, to: &DataType, time: Option<&TimeSource>) -> (Column, Option<Vec<u64>>) {
+/// `col` as an array of `elem`: each array's elements converted, or any other value as its array's one element. An
+/// element that is refused refuses its row.
+fn to_array(ctx: &mut Ctx, col: &Column, elem: &DataType) -> (Column, Option<Vec<u64>>) {
     let len = col.len();
-    if *to == DataType::Null {
-        return refuse_all(col, to);
+    let mut validity = Validity::alloc_null(ctx.pool, len);
+    col.mark_present(validity.bits_mut());
+    validity.recount();
+    let list = col.list().ok();
+    let mut offsets = ctx.pool.take((len + 1) * 4);
+    let starts = offsets.as_mut_slice::<u32>();
+    match &list {
+        Some(list) => starts[..=len].copy_from_slice(&list.offsets[..=len]),
+        None => (0..=len).for_each(|r| starts[r] = r as u32),
     }
+    let (child, child_refused) = coerce_with_refusals(ctx, list.map_or(col, |l| l.child), elem, None);
+    let refused = child_refused.map(|child_refused| {
+        let mut refused = vec![0u64; bits::words_for(len)];
+        for r in 0..len {
+            let (lo, hi) = (starts[r] as usize, starts[r + 1] as usize);
+            if validity.is_valid(r) && (lo..hi).any(|i| bits::get_row(&child_refused, i)) {
+                bits::set_row(&mut refused, r, true);
+                validity.set_valid(r, false);
+            }
+        }
+        refused
+    });
+    (Column::list_from_parts(offsets, child, validity, len), refused)
+}
+
+/// A column of scalars as the scalar type `to`, each value read as a declared field reads it (`format::typed`). `None`
+/// where `col` holds arrays or objects, or is constant.
+fn to_scalar(ctx: &mut Ctx, col: &Column, to: &DataType) -> Option<(Column, Option<Vec<u64>>)> {
+    let len = col.len();
+    let scalars = Scalars::of(col)?;
+    let validity = col.validity()?;
+    let now = ctx.now.as_micros();
+    let mut hint = usize::MAX;
+    let out = match to {
+        DataType::Bool => map_bool(ctx, len, &[Some(validity)], |i| bool_of(Cell::Tag(&scalars.at(i)))),
+        DataType::I64 => map_i64(ctx, to, len, &[Some(validity)], |i| i64_of(Cell::Tag(&scalars.at(i)))),
+        DataType::F64 => map_f64(ctx, len, &[Some(validity)], |i| f64_of(Cell::Tag(&scalars.at(i)))),
+        DataType::DateTime => map_i64(ctx, to, len, &[Some(validity)], |i| {
+            time_of(Cell::Tag(&scalars.at(i)), None, &mut hint, now)
+        }),
+        DataType::Duration => map_i64(ctx, to, len, &[Some(validity)], |i| {
+            duration_of(Cell::Tag(&scalars.at(i)))
+        }),
+        // Text reads as `parseBytes` reads it, in base64.
+        DataType::Bytes if matches!(scalars, Scalars::Str(_)) => parse_bytes(ctx, &[col]),
+        _ => return None,
+    };
+    let read = out.validity().expect("a column of scalars has a bitmap");
+    if read.valid_count() == validity.valid_count() {
+        return Some((out, None));
+    }
+    let unread = validity.bits().iter().zip(read.bits()).map(|(held, read)| held & !read);
+    let mut refused: Vec<u64> = unread.collect();
+    if *to != DataType::Bytes {
+        for r in 0..len {
+            if bits::get_row(&refused, r) && is_empty(Cell::Tag(&scalars.at(r)), true) {
+                bits::set_row(&mut refused, r, false);
+            }
+        }
+    }
+    Some((out, Some(refused)))
+}
+
+/// `col` as `to`, a row at a time, by the declared-type table (`format::tag::decode_column`), which reads a parser's
+/// declared field, so a type means the same wherever it converts a value.
+fn by_table(ctx: &mut Ctx, col: &Column, to: &DataType, time: Option<&TimeSource>) -> (Column, Option<Vec<u64>>) {
     let (out, failed) = crate::format::tag::decode_column(col, to, time, ctx.now.as_micros(), ctx.pool);
     let refused = (!failed.is_empty()).then(|| {
-        let mut r = vec![0u64; bits::words_for(len)];
+        let mut r = vec![0u64; bits::words_for(col.len())];
         for (row, _) in failed {
             bits::set_row(&mut r, row, true);
         }
         r
     });
     (out, refused)
-}
-
-/// Every valid row refused: the column is null, and each valid row is a refusal.
-fn refuse_all(col: &Column, to: &DataType) -> (Column, Option<Vec<u64>>) {
-    let len = col.len();
-    let mut refused = vec![0u64; bits::words_for(len)];
-    for r in (0..len).filter(|&r| col.is_valid(r)) {
-        bits::set_row(&mut refused, r, true);
-    }
-    (Column::empty(to.clone(), len), Some(refused))
-}
-
-fn text_of(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
-    String::from_utf8_lossy(bytes)
 }
 
 // The text half of the table: what a text value means under a declared scalar type, wherever it is read. Padding is
@@ -538,137 +475,6 @@ pub(crate) fn read_time(s: &str, format: Option<&str>, hint: &mut usize, now: i6
 
 pub fn parse_f64(s: &str) -> Option<f64> {
     s.trim().parse::<f64>().ok().filter(|f| f.is_finite())
-}
-
-/// A text column coerced row by row: `parse` reads the trimmed text, a blank is null and clean, and anything
-/// `parse` refuses is a refusal.
-fn from_text(
-    ctx: &mut Ctx,
-    v: &crate::core::column::VarLen<'_>,
-    to: &DataType,
-    len: usize,
-    mut parse: impl FnMut(&str) -> Option<Scalar>,
-) -> (Column, Option<Vec<u64>>) {
-    let mut values: Vec<Option<Scalar>> = Vec::with_capacity(len);
-    let mut refused: Option<Vec<u64>> = None;
-    for i in 0..len {
-        if !v.validity.is_valid(i) {
-            values.push(None);
-            continue;
-        }
-        let text = text_of(v.get(i));
-        let s = text.trim();
-        if s.is_empty() {
-            values.push(None);
-            continue;
-        }
-        match parse(s) {
-            Some(x) => values.push(Some(x)),
-            None => {
-                bits::set_row(refused.get_or_insert_with(|| vec![0u64; bits::words_for(len)]), i, true);
-                values.push(None);
-            }
-        }
-    }
-    (build_scalars(ctx, to, &values), refused)
-}
-
-/// A fixed-width column coerced row by row: `convert(i)` gives row `i`'s value, or none to refuse it.
-fn from_fixed(
-    ctx: &mut Ctx,
-    len: usize,
-    validity: &crate::core::column::Validity,
-    to: &DataType,
-    mut convert: impl FnMut(usize) -> Option<Scalar>,
-) -> (Column, Option<Vec<u64>>) {
-    let mut values: Vec<Option<Scalar>> = Vec::with_capacity(len);
-    let mut refused: Option<Vec<u64>> = None;
-    for i in 0..len {
-        if !validity.is_valid(i) {
-            values.push(None);
-            continue;
-        }
-        match convert(i) {
-            Some(x) => values.push(Some(x)),
-            None => {
-                bits::set_row(refused.get_or_insert_with(|| vec![0u64; bits::words_for(len)]), i, true);
-                values.push(None);
-            }
-        }
-    }
-    (build_scalars(ctx, to, &values), refused)
-}
-
-/// A column of `to` from one scalar per row, null where there is none.
-fn build_scalars(ctx: &mut Ctx, to: &DataType, values: &[Option<Scalar>]) -> Column {
-    let len = values.len();
-    if values.iter().all(Option::is_none) {
-        return Column::empty(to.clone(), len);
-    }
-    match to {
-        DataType::Str => {
-            let mut b = StrBuilder::new(ctx.pool, VarType::Str, len);
-            for v in values {
-                match v {
-                    Some(Scalar::Str(s)) => b.push_grow(ctx.pool, s.as_bytes()),
-                    _ => b.push_null(),
-                }
-            }
-            b.finish()
-        }
-        DataType::Bool => {
-            let mut out = Column::alloc(ctx.pool, to, len);
-            let o = out.bool_mut().unwrap();
-            for (i, v) in values.iter().enumerate() {
-                let b = matches!(v, Some(Scalar::Bool(true)));
-                bits::set_row(o.values, i, b);
-                o.validity.set_valid(i, v.is_some());
-            }
-            o.validity.recount();
-            out
-        }
-        DataType::F64 => {
-            let mut out = Column::alloc(ctx.pool, to, len);
-            let o = out.f64_mut().unwrap();
-            for (i, v) in values.iter().enumerate() {
-                match v {
-                    Some(Scalar::F64(x)) => {
-                        o.values[i] = *x;
-                        o.validity.set_valid(i, true);
-                    }
-                    _ => {
-                        o.values[i] = 0.0;
-                        o.validity.set_valid(i, false);
-                    }
-                }
-            }
-            o.validity.recount();
-            out
-        }
-        DataType::I64 | DataType::DateTime | DataType::Duration => {
-            let mut out = Column::alloc(ctx.pool, to, len);
-            let o = match to {
-                DataType::I64 => out.i64_mut().unwrap(),
-                DataType::DateTime => out.datetime_mut().unwrap(),
-                _ => out.duration_mut().unwrap(),
-            };
-            for (i, v) in values.iter().enumerate() {
-                match v {
-                    Some(Scalar::I64(x) | Scalar::DateTime(x) | Scalar::Duration(x)) => {
-                        o.values[i] = *x;
-                        o.validity.set_valid(i, true);
-                    }
-                    _ => {
-                        o.values[i] = 0;
-                        o.validity.set_valid(i, false);
-                    }
-                }
-            }
-            o.validity.recount();
-            out
-        }
-        other => unreachable!("build_scalars builds scalars, not {other}"),
-    }
 }
 
 /// `decode(bytes, label)`: the bytes read as text in the encoding the label names, `"auto"` included, as a source's
@@ -812,6 +618,49 @@ mod tests {
         assert_eq!(parse_bool("yes"), None);
     }
 
+    /// Every way of making a column of an object type keeps the type's openness, though no value here has a field the
+    /// type does not name.
+    #[test]
+    fn a_column_is_open_or_closed_as_its_type_is() {
+        use crate::core::buffer::BufferPool;
+        use crate::core::error::ErrorSink;
+        use crate::ops::logic::coalesce_n;
+        use crate::ops::pieces::{Piece, build};
+
+        let mut pool = BufferPool::new();
+        let mut errors = ErrorSink::new();
+        let mut ctx = Ctx::new(&mut pool, &mut errors);
+        let object = |open| DataType::Struct(vec![("a".into(), DataType::I64)], open);
+        let nested = |outer, inner| DataType::Struct(vec![("x".into(), object(inner))], outer);
+        for (ty, other) in [
+            (object(true), object(false)),
+            (object(false), object(true)),
+            (nested(true, false), nested(false, true)),
+            (nested(false, true), nested(true, false)),
+        ] {
+            // The values are unset: the pool's buffers hold whatever they held before.
+            let from = Column::alloc(ctx.pool, &other, 2);
+            assert_eq!(from.data_type(), other);
+            let variant = crate::format::tag::to_variant(&from, ctx.pool);
+            let converted = coerce(&mut ctx, &from, &ty, None);
+            let made = [
+                coerce(&mut ctx, &variant, &ty, None),
+                converted.gather(ctx.pool, &[1]),
+                coalesce_n(&mut ctx, &[&converted, &converted]),
+                coalesce_n(&mut ctx, &[&Column::empty(ty.clone(), 2), &converted]),
+                build(ctx.pool, &ty, &[Piece::Null(1), Piece::Span(&converted, 0, 2)], 3),
+                build(ctx.pool, &ty, &[Piece::Null(2)], 2),
+                converted,
+            ];
+            for (i, column) in made.into_iter().enumerate() {
+                assert_eq!(column.data_type(), ty, "column {i}");
+                column.reclaim(ctx.pool);
+            }
+            variant.reclaim(ctx.pool);
+            from.reclaim(ctx.pool);
+        }
+    }
+
     #[test]
     fn f64_rounds_to_i64_half_away_from_zero_and_refuses_outside_the_range() {
         use crate::core::buffer::BufferPool;
@@ -841,6 +690,140 @@ mod tests {
         );
         out.reclaim(&mut pool);
         col.reclaim(&mut pool);
+    }
+
+    use crate::core::buffer::BufferPool;
+    use crate::core::error::ErrorSink;
+    use crate::format::tag::{self, Tag};
+    use crate::format::typed;
+    use crate::fuzz::{self, Rng};
+    use std::borrow::Cow;
+
+    /// A type nested up to `depth` deep.
+    fn any_type(r: &mut Rng, depth: usize) -> DataType {
+        match r.below(if depth == 0 { 7 } else { 12 }) {
+            0 => DataType::Bool,
+            1 => DataType::I64,
+            2 => DataType::F64,
+            3 => DataType::Str,
+            4 => DataType::DateTime,
+            5 => DataType::Duration,
+            6 => DataType::Bytes,
+            7 => DataType::Variant,
+            8 | 9 => DataType::Array(Box::new(any_type(r, depth - 1))),
+            _ => {
+                let mut fields = vec![("a".to_string(), any_type(r, depth - 1))];
+                for name in ["b", TEXT] {
+                    if r.chance(2) {
+                        fields.push((name.to_string(), any_type(r, depth - 1)));
+                    }
+                }
+                DataType::Struct(fields, r.chance(2))
+            }
+        }
+    }
+
+    /// A value of `ty`, or a null. No float is infinite or NaN. An object whose only values were such floats would
+    /// convert to text two ways: to null by column, and to `{}` by the declared-type table.
+    fn any_value(r: &mut Rng, ty: &DataType) -> Option<Tag<'static>> {
+        let texts = [
+            "",
+            " ",
+            "7",
+            " 42 ",
+            "2.5",
+            "true",
+            "abc",
+            "2026-10-11T13:00:00Z",
+            "1700000000",
+            "AAEC",
+            "1h",
+        ];
+        if r.chance(6) {
+            return None;
+        }
+        Some(match ty {
+            DataType::Bool => Tag::Bool(r.chance(2)),
+            DataType::I64 => Tag::I64(*r.pick(&[0, 1, -7, 1_700_000_000, i64::MAX, i64::MIN])),
+            DataType::F64 => Tag::F64(*r.pick(&[0.0, -0.0, 2.5, -2.5, 1.7e9, 9.3e18, 1e300])),
+            DataType::Str => Tag::Str(Cow::Borrowed(*r.pick(&texts))),
+            DataType::DateTime => Tag::DateTime(*r.pick(&[0, 1_700_000_000_123_456, -5])),
+            DataType::Duration => Tag::Duration(*r.pick(&[0, 5_000, -1])),
+            DataType::Bytes => Tag::Bytes(Cow::Borrowed(*r.pick(&[&b""[..], b"\xff\x00", b"abc"]))),
+            DataType::Array(elem) => Tag::Array((0..r.below(4)).map(|_| any_value(r, elem)).collect()),
+            DataType::Struct(fields, open) => {
+                let mut object: Vec<(Cow<str>, Tag)> = Vec::new();
+                for (name, ty) in fields {
+                    object.extend(any_value(r, ty).map(|v| (Cow::Owned(name.clone()), v)));
+                }
+                if *open && r.chance(2) {
+                    object.push(("extra".into(), Tag::Str("9".into())));
+                }
+                Tag::Object(object)
+            }
+            _ => match r.below(3) {
+                0 => Tag::I64(4),
+                1 => Tag::Str("8".into()),
+                _ => Tag::Array(vec![Some(Tag::I64(1)), None]),
+            },
+        })
+    }
+
+    /// A typed column converts a column at a time, and a parser's declared field a row at a time: both must give every
+    /// row the same value, and refuse the same rows.
+    #[test]
+    fn a_typed_column_converts_as_the_table_does() {
+        const ROWS: usize = 12;
+        let scalars = ["bool", "i64", "f64", "str", "datetime", "duration", "bytes"];
+        let targets = scalars.into_iter().chain(["array", "object"]);
+        let mut reached = fuzz::Coverage::new(
+            targets
+                .flat_map(|to| [format!("{to} fits"), format!("{to} refused")])
+                .filter(|name| name != "str refused"),
+        );
+        fuzz::run(0..20_000, |seed| {
+            let mut r = Rng::seeded(seed);
+            let (from, to) = (any_type(&mut r, 2), any_type(&mut r, 2));
+            if from == DataType::Variant || !crate::plan::resolve::coercible(&from, &to) {
+                return Ok(());
+            }
+            let values: Vec<_> = (0..ROWS).map(|_| any_value(&mut r, &from)).collect();
+            let mut pool = BufferPool::new();
+            let mut errors = ErrorSink::new();
+            let cells = values.iter().map(|v| v.as_ref().map(Cell::Tag));
+            let (col, _) = typed::build(cells, ROWS, &from, None, 0, &mut pool);
+            let mut ctx = Ctx::new(&mut pool, &mut errors);
+            let (out, refused) = coerce_with_refusals(&mut ctx, &col, &to, None);
+            let (want, failed) = tag::decode_column(&col, &to, None, ctx.now.as_micros(), ctx.pool);
+            let mut differs = None;
+            for row in 0..ROWS {
+                let refused = refused.as_ref().is_some_and(|r| bits::get_row(r, row));
+                let got = (tag::row_tag(&out, row), refused);
+                let want = (tag::row_tag(&want, row), failed.iter().any(|(r, _)| *r == row));
+                if got != want {
+                    let value = tag::row_tag(&col, row);
+                    let (from, to) = (from.spell(), to.spell());
+                    differs = Some(format!(
+                        "{from} as {to}: {value:?} gave {got:?}, and the table {want:?}"
+                    ));
+                }
+                let name = match &to {
+                    DataType::Array(_) => "array".to_string(),
+                    DataType::Struct(..) => "object".to_string(),
+                    to => to.spell().to_string(),
+                };
+                if refused {
+                    reached.reach(format!("{name} refused"));
+                } else if got.0.is_some() {
+                    reached.reach(format!("{name} fits"));
+                }
+            }
+            for column in [col, out, want] {
+                column.reclaim(&mut pool);
+            }
+            differs.map_or(Ok(()), Err)
+        });
+        reached.assert_complete();
     }
 
     /// A blank text is clean only where blank is what failed to read: `encode("", "bogus")` names no charset.

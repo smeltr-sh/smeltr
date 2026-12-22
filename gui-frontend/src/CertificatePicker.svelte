@@ -4,8 +4,9 @@
   reads the newest version's leaf beside the name: the one a worker presents.
 -->
 <script module lang="ts">
-  /** What a certificate is picked for: a server's, a client's, or signing for IAM Roles Anywhere. */
-  export type Use = 'server' | 'client' | 'signing';
+  /** What a certificate is picked for: a server's, a client's, a Kafka connector's, or signing for IAM Roles
+   * Anywhere. */
+  export type Use = 'server' | 'client' | 'kafka' | 'signing';
 
   /** Why a worker refuses a certificate for each use, shown when one is picked anyway. */
   const REFUSED: Record<Use, string> = {
@@ -13,6 +14,8 @@
       'This certificate cannot be used for a server: its Extended Key Usage or Key Usage does not permit server authentication.',
     client:
       "This certificate cannot be used as a client's: its Extended Key Usage or Key Usage does not permit client authentication.",
+    kafka:
+      'This certificate cannot be used by a Kafka connector: its key is ML-DSA, or its Extended Key Usage or Key Usage does not permit client authentication.',
     signing:
       'This certificate cannot sign: its Key Usage leaves out Digital Signature, which IAM Roles Anywhere requires.',
   };
@@ -59,7 +62,9 @@
   let certificates = $derived(catalog.listed());
 
   const usable = (c: CertificateDto) =>
-    ({ server: c.forServers, client: c.forClients, signing: c.forSigning })[usableAs];
+    ({ server: c.forServers, client: c.forClients, kafka: c.forKafka, signing: c.forSigning })[
+      usableAs
+    ];
   const entry = $derived(certificates?.find((c) => c.name === value));
   const chosen = $derived(entry?.chain[0]);
   const refused = $derived(entry && !usable(entry) ? REFUSED[usableAs] : null);

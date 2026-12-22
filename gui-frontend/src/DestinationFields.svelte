@@ -158,7 +158,7 @@
       <input type="text" bind:value={destination.defaultTopic} />
     </Field>
     {@render formatFields(destination, AVRO_STREAM_FORMATS, 'json', streamFormatHelp)}
-    <TlsFields value={destination} farEnd="destination" />
+    <TlsFields value={destination} farEnd="destination" kafka />
     <div class="section">
       <div class="section-head uppercase-label">security</div>
       <KafkaSecurity

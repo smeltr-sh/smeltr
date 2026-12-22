@@ -550,7 +550,7 @@ website: need-node
 # Every one names its file. `compose.yaml` is a deployment, and `down -v`
 # aimed at that would take an operator's volumes with it.
 
-# Start Kafka, Elasticsearch, Splunk, the S3, GCS, Azure and Event Hubs emulators, an Iceberg catalog, SFTP and PostgreSQL for the live tests.
+# Start Kafka, Elasticsearch, Splunk, the S3, GCS, Azure and Event Hubs emulators, Polaris, SFTP and PostgreSQL for the live tests.
 [private]
 live-up: need-docker
     # What the universal forwarder reads, made before compose mounts it.
@@ -593,7 +593,7 @@ check-live: check-all live-tests
 [env("SPLUNK_TEST_AUTH", "admin:smeltr-live-1")]
 [env("S3_TEST_ENDPOINT", "http://localhost:4566")]
 [env("SEAWEEDFS_TEST_ENDPOINT", "http://localhost:8333")]
-[env("ICEBERG_TEST_CATALOG", "http://localhost:8181")]
+[env("POLARIS_TEST_URL", "http://localhost:8181")]
 [env("TRINO_TEST_URL", "http://localhost:8095")]
 [env("SCHEMA_REGISTRY_TEST_URL", "http://localhost:8082/apis/ccompat/v7")]
 [env("GCS_TEST_ENDPOINT", "http://localhost:4443")]
@@ -777,7 +777,7 @@ bench-log:
 [env("SPLUNK_TEST_API", "http://localhost:8089")]
 [env("SPLUNK_TEST_AUTH", "admin:smeltr-live-1")]
 [env("SEAWEEDFS_TEST_ENDPOINT", "http://localhost:8333")]
-[env("ICEBERG_TEST_CATALOG", "http://localhost:8181")]
+[env("POLARIS_TEST_URL", "http://localhost:8181")]
 [env("TRINO_TEST_URL", "http://localhost:8095")]
 [env("GCS_TEST_ENDPOINT", "http://localhost:4444")]
 [env("AZURE_TEST_ENDPOINT", "http://127.0.0.1:10000/devstoreaccount1")]

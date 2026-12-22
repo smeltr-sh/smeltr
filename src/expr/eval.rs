@@ -212,7 +212,7 @@ fn eval_node<'a>(ir: &Ir, batch: &'a Batch, ctx: &mut Ctx) -> Val<'a> {
                 v.release(ctx);
                 return Val::Owned(Column::empty(to.clone(), rows));
             }
-            if convert::coerce_is_identity(&v.as_col().data_type(), to) {
+            if v.as_col().data_type() == *to {
                 return v;
             }
             let start = ctx.errors.len();
@@ -226,7 +226,17 @@ fn eval_node<'a>(ir: &Ir, batch: &'a Batch, ctx: &mut Ctx) -> Val<'a> {
         IrKind::ObjectOp { op, args } => Val::Owned(eval_object_op(*op, args, &ir.ty, batch, ctx)),
         IrKind::Index { base, index } => Val::Owned(eval_index(base, index, &ir.ty, batch, ctx, rows)),
         IrKind::Array(items) => Val::Owned(eval_array(items, &ir.ty, batch, ctx, rows)),
-        IrKind::Object { fields, unclaimed } => Val::Owned(eval_object(fields, unclaimed.as_deref(), batch, ctx, rows)),
+        IrKind::Object { fields, unclaimed } => {
+            let cols = fields
+                .iter()
+                .map(|(name, field)| (name.clone(), eval(field, batch, ctx)))
+                .collect();
+            // The compiler closes an object whose unclaimed fields it knows are empty. The object's expression still
+            // names them, and its column leaves them out.
+            let open = matches!(ir.ty, DataType::Struct(_, true));
+            let unclaimed = unclaimed.as_ref().filter(|_| open).map(|u| eval(u, batch, ctx));
+            Val::Owned(Column::struct_with_unclaimed_fields(cols, unclaimed, rows))
+        }
         IrKind::Unclaimed(value) => {
             let v = eval_val(value, batch, ctx);
             let out = unclaimed_of(v.as_col(), rows, ctx);
@@ -264,15 +274,6 @@ fn eval_array(items: &[Ir], ty: &DataType, batch: &Batch, ctx: &mut Ctx, rows: u
     }
     let validity = crate::core::column::Validity::alloc(ctx.pool, rows);
     Column::list_from_parts(offsets, child, validity, rows)
-}
-
-fn eval_object(fields: &[(String, Ir)], unclaimed: Option<&Ir>, batch: &Batch, ctx: &mut Ctx, rows: usize) -> Column {
-    let cols = fields
-        .iter()
-        .map(|(name, ir)| (name.clone(), eval(ir, batch, ctx)))
-        .collect();
-    let unclaimed = unclaimed.map(|u| eval(u, batch, ctx)).filter(|u| !u.is_unbound());
-    Column::struct_with_unclaimed_fields(cols, unclaimed, rows)
 }
 
 /// `IrKind::Unclaimed`: a struct's unclaimed fields, or a variant's value on each row where it is an object.
