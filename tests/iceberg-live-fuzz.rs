@@ -43,7 +43,7 @@ use tokio_util::bytes::Bytes;
 
 use live::{POLARIS_BUCKET as BUCKET, Polaris};
 
-/// Each seed makes a table and writes a few commits to it; this many run in under a minute against Polaris.
+/// Each seed makes a table and writes a few commits to it; this many run in under two minutes against Polaris.
 const SEEDS: std::ops::Range<u64> = 0..64;
 
 /// A column a record may write: its name and its type, as the code step declares it.
