@@ -209,7 +209,7 @@ export type Suggestion =
   | { section: string; kind: 'none'; label: string };
 
 /** What separates a search's words: whitespace outside double quotes. */
-export const WORD_GAP = /(?<=^(?:[^"]*"[^"]*")*[^"]*)\s+/;
+export const WORD_GAP = /(?<=^(?:[^"]|"(?:[^"\\]|\\.)*")*)\s+/;
 
 /** The most the box lists at once: past it a list is read as noise. */
 export const MAX_SUGGESTIONS = 14;
