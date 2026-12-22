@@ -50,11 +50,12 @@ use parquet::file::metadata::ParquetMetaData;
 use tokio_util::bytes::Bytes;
 
 use super::other_keys::Parts;
-use super::parquet::{Columns, FileWriter, Schema, WriteOptions};
+use super::parquet::{Columns, FileWriter, Schema};
 use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, Unsent};
 use crate::core::column::DataType;
 use crate::io::settings::Records;
 use crate::plan::config::Payload;
+use ::parquet::file::properties::WriterProperties;
 
 /// Files open per destination, across its encoders. An encoder that has files open and would open one more closes its
 /// least recently written first; one with none opens one whatever the others hold.
@@ -391,7 +392,7 @@ pub struct ParquetFormat {
     /// the route schema of each record type. A row is cut to its route schema, and its other keys are read by it
     /// (`keys_of_row`). A record type Parquet cannot write has no route schema, and its part refuses its rows.
     widen: Option<(Widen, Vec<Option<Schema>>)>,
-    options: WriteOptions,
+    options: WriterProperties,
     /// What a file of the part whose schema has the most columns holds in its columns' codecs.
     codec_bytes: AtomicUsize,
 }
@@ -404,7 +405,7 @@ type Widen = Box<dyn Fn(usize, &DataType) -> Result<Schema, Refused> + Send + Sy
 
 impl ParquetFormat {
     /// The format of `schemas`, one for each record type, which never widen.
-    pub fn new(schemas: Vec<Schema>, options: WriteOptions) -> ParquetFormat {
+    pub fn new(schemas: Vec<Schema>, options: WriterProperties) -> ParquetFormat {
         let codec_bytes = (schemas.iter())
             .map(|schema| super::parquet::codec_bytes(schema, &options))
             .max()
@@ -420,7 +421,7 @@ impl ParquetFormat {
     /// The format of `records`, each widened by the keys its rows bring (`OtherKeys::Each`): `widen` builds record
     /// type `i`'s schema for its record widened. A widening's columns raise the codecs the destination's buffer holds
     /// (`CodecBytes::buffer`).
-    pub fn widening(records: &[&DataType], widen: Widen, options: WriteOptions) -> ParquetFormat {
+    pub fn widening(records: &[&DataType], widen: Widen, options: WriterProperties) -> ParquetFormat {
         let codec_bytes = AtomicUsize::new(0);
         let mut at = 0;
         let parts = Parts::new(records, true, |record| {

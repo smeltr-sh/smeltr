@@ -45,7 +45,7 @@ use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::arrow::{ArrowSchemaConverter, ArrowWriter};
 use parquet::basic::{Compression as Codec, LogicalType};
 use parquet::file::metadata::ParquetMetaData;
-use parquet::file::properties::{DEFAULT_STATISTICS_TRUNCATE_LENGTH, WriterProperties};
+use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder};
 use parquet::schema::types::{ColumnPath, SchemaDescriptor, Type as ParquetType, TypePtr};
 
 use crate::core::bits;
@@ -1375,71 +1375,34 @@ impl Sink {
     }
 }
 
-/// A leaf column that carries a bloom filter.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct BloomFilter {
-    /// The column, by its names in the written file.
-    pub(crate) path: Vec<String>,
-    /// The filter's false-positive probability.
-    pub(crate) fpp: f64,
-    /// The most distinct values the filter is sized for, before the parquet crate folds it smaller to fit the values
-    /// written.
-    pub(crate) ndv: u64,
+/// The settings a file compressed with `codec` is written with, to which the caller adds what its table asks. It
+/// compresses at `level` where that is in the codec's range, else at the level `codec` holds.
+pub(crate) fn properties(codec: Compression, level: Option<i32>) -> WriterPropertiesBuilder {
+    use parquet::basic::{GzipLevel, ZstdLevel};
+    let compression = match codec {
+        Compression::None => Codec::UNCOMPRESSED,
+        Compression::Gzip(own) => Codec::GZIP(
+            (level.and_then(|l| u32::try_from(l).ok()))
+                .and_then(|l| GzipLevel::try_new(l).ok())
+                .unwrap_or(GzipLevel::try_new(own.get().into()).expect("a gzip level the loader checked")),
+        ),
+        Compression::Snappy => Codec::SNAPPY,
+        Compression::Lz4(_) => Codec::LZ4_RAW,
+        Compression::Zstd(own) => Codec::ZSTD(
+            (level.and_then(|l| ZstdLevel::try_new(l).ok()))
+                .unwrap_or(ZstdLevel::try_new(own.into()).expect("a zstd level the loader checked")),
+        ),
+    };
+    // Row groups end where `take_row_group` says, not where the writer's own limits fall.
+    WriterProperties::builder()
+        .set_compression(compression)
+        .set_max_row_group_row_count(None)
+        .set_max_row_group_bytes(None)
 }
 
-/// How a file's bytes are written: what a destination's config asks, or a table's own properties.
-#[derive(Clone, Debug, PartialEq)]
-pub struct WriteOptions {
-    pub(crate) codec: Compression,
-    /// The level the table asks of the codec, which wins over the codec's own; ignored when outside the codec's range.
-    pub(crate) level: Option<i32>,
-    pub(crate) bloom_filters: Vec<BloomFilter>,
-    /// The bytes a string or a binary min and max keep in a row group's statistics; `None` keeps them whole.
-    pub(crate) statistics_length: Option<usize>,
-}
-
-impl From<Compression> for WriteOptions {
-    fn from(codec: Compression) -> WriteOptions {
-        WriteOptions {
-            codec,
-            level: None,
-            bloom_filters: Vec::new(),
-            statistics_length: DEFAULT_STATISTICS_TRUNCATE_LENGTH,
-        }
-    }
-}
-
-impl WriteOptions {
-    fn properties(&self) -> WriterProperties {
-        use parquet::basic::{GzipLevel, ZstdLevel};
-        let compression = match self.codec {
-            Compression::None => Codec::UNCOMPRESSED,
-            Compression::Gzip(level) => Codec::GZIP(
-                (self.level.and_then(|l| u32::try_from(l).ok()))
-                    .and_then(|l| GzipLevel::try_new(l).ok())
-                    .unwrap_or(GzipLevel::try_new(level.get().into()).expect("a gzip level the loader checked")),
-            ),
-            Compression::Snappy => Codec::SNAPPY,
-            Compression::Lz4(_) => Codec::LZ4_RAW,
-            Compression::Zstd(level) => Codec::ZSTD(
-                (self.level.and_then(|l| ZstdLevel::try_new(l).ok()))
-                    .unwrap_or(ZstdLevel::try_new(level.into()).expect("a zstd level the loader checked")),
-            ),
-        };
-        // Row groups end where `take_row_group` says, not where the writer's own limits fall.
-        let mut props = WriterProperties::builder()
-            .set_compression(compression)
-            .set_max_row_group_row_count(None)
-            .set_max_row_group_bytes(None)
-            .set_statistics_truncate_length(self.statistics_length);
-        for filter in &self.bloom_filters {
-            let column = ColumnPath::new(filter.path.clone());
-            props = props
-                .set_column_bloom_filter_enabled(column.clone(), true)
-                .set_column_bloom_filter_fpp(column.clone(), filter.fpp)
-                .set_column_bloom_filter_max_ndv(column, filter.ndv);
-        }
-        props.build()
+impl From<Compression> for WriterProperties {
+    fn from(codec: Compression) -> WriterProperties {
+        properties(codec, None).build()
     }
 }
 
@@ -1456,12 +1419,11 @@ fn file_schema(schema: &Schema) -> Arc<ArrowSchema> {
 }
 
 /// What the columns' codecs of a file of `schema` hold while a row group is in progress.
-pub(crate) fn codec_bytes(schema: &Schema, options: &WriteOptions) -> usize {
-    let props = options.properties();
+pub(crate) fn codec_bytes(schema: &Schema, props: &WriterProperties) -> usize {
     let converted = (ArrowSchemaConverter::new().with_coerce_types(props.coerce_types()))
         .convert(&file_schema(schema))
         .expect("a writable schema");
-    columns_codec_bytes(converted.num_columns(), &props)
+    columns_codec_bytes(converted.num_columns(), props)
 }
 
 /// What the codecs of `columns`, written with `props`, hold while a row group is in progress. Each column compresses its pages
@@ -1476,15 +1438,15 @@ fn columns_codec_bytes(columns: usize, props: &WriterProperties) -> usize {
 }
 
 impl FileWriter {
-    /// Returns a writer for rows of chunks cut to `schema`, its bytes written as `options` say: each column whose
+    /// Returns a writer for rows of chunks cut to `schema`, its bytes written as `props` say: each column whose
     /// field id the schema's annotations name takes its logical type, and with native variants each variant group is
     /// annotated as Parquet's variant (`annotate`).
-    pub(crate) fn open(schema: &Schema, options: &WriteOptions) -> FileWriter {
+    pub(crate) fn open(schema: &Schema, props: &WriterProperties) -> FileWriter {
         let file = file_schema(schema);
         FileWriter::annotated(
             Some(schema.clone()),
             file,
-            options,
+            props,
             &schema.annotations,
             schema.native_variants,
         )
@@ -1494,10 +1456,10 @@ impl FileWriter {
     /// type, for rows already in that schema (`write_batch`).
     pub(crate) fn of_table(
         schema: Arc<ArrowSchema>,
-        options: &WriteOptions,
+        props: &WriterProperties,
         annotations: &[(i32, LogicalType)],
     ) -> FileWriter {
-        FileWriter::annotated(None, schema, options, annotations, false)
+        FileWriter::annotated(None, schema, props, annotations, false)
     }
 
     /// A writer of a file of `file`, for rows cut to `cut`, each column whose field id `annotations` names taking its
@@ -1505,25 +1467,27 @@ impl FileWriter {
     fn annotated(
         cut: Option<Schema>,
         file: Arc<ArrowSchema>,
-        options: &WriteOptions,
+        props: &WriterProperties,
         annotations: &[(i32, LogicalType)],
         variants: bool,
     ) -> FileWriter {
-        let props = options.properties();
         let sink = Sink::default();
         let mut writer_options = ArrowWriterOptions::new();
         let converted = (ArrowSchemaConverter::new().with_coerce_types(props.coerce_types()))
             .convert(&file)
             .expect("a writable schema");
-        let codec_bytes = columns_codec_bytes(converted.num_columns(), &props);
+        let codec_bytes = columns_codec_bytes(converted.num_columns(), props);
         if !annotations.is_empty() || variants {
             let root = annotate(&converted.root_schema_ptr(), annotations, variants);
             writer_options = writer_options.with_parquet_schema(SchemaDescriptor::new(root));
         }
         // Writing to memory fails only on a schema Parquet cannot hold, and `Schema::new` refuses those.
-        let writer =
-            ArrowWriter::try_new_with_options(sink.clone(), file.clone(), writer_options.with_properties(props))
-                .expect("a writable schema");
+        let writer = ArrowWriter::try_new_with_options(
+            sink.clone(),
+            file.clone(),
+            writer_options.with_properties(props.clone()),
+        )
+        .expect("a writable schema");
         FileWriter {
             writer,
             sink,
@@ -1536,14 +1500,14 @@ impl FileWriter {
     }
 
     /// A file of the partition whose values are `values`, by field name.
-    pub(crate) fn of_partition(schema: &Schema, options: &WriteOptions, values: &[(String, String)]) -> FileWriter {
+    pub(crate) fn of_partition(schema: &Schema, props: &WriterProperties, values: &[(String, String)]) -> FileWriter {
         let empty = |name: &String| values.iter().any(|(n, v)| n == name && v.is_empty());
         FileWriter {
             nulled: (schema.partition_columns.iter())
                 .filter(|(name, _)| empty(name))
                 .map(|(_, at)| *at)
                 .collect(),
-            ..FileWriter::open(schema, options)
+            ..FileWriter::open(schema, props)
         }
     }
 
@@ -2236,6 +2200,7 @@ fn nulls(valid: Vec<bool>) -> Option<NullBuffer> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use parquet::file::properties::DEFAULT_STATISTICS_TRUNCATE_LENGTH;
 
     fn st(fields: &[(&str, DataType)], open: bool) -> DataType {
         DataType::Struct(fields.iter().map(|(n, t)| (n.to_string(), t.clone())).collect(), open)
@@ -2360,18 +2325,11 @@ pub(crate) mod tests {
     #[test]
     fn a_file_carries_the_codec_and_the_bloom_filters_asked() {
         let schema = raw_schema();
-        let options = WriteOptions {
-            codec: Compression::Gzip(crate::io::settings::GzipLevel::Zlib(6)),
-            level: Some(9),
-            bloom_filters: ["_raw", "nowhere"]
-                .map(|name| BloomFilter {
-                    path: vec![name.into()],
-                    fpp: 0.05,
-                    ndv: 1000,
-                })
-                .into(),
-            statistics_length: DEFAULT_STATISTICS_TRUNCATE_LENGTH,
-        };
+        let gzip = Compression::Gzip(crate::io::settings::GzipLevel::Zlib(6));
+        let options = properties(gzip, Some(9))
+            .set_column_bloom_filter_enabled("_raw".into(), true)
+            .set_column_bloom_filter_enabled("nowhere".into(), true)
+            .build();
         let mut w = FileWriter::open(&schema, &options);
         w.write(&rows(&schema, &["a", "b"]));
         let (_, metadata) = w.finish();
@@ -2392,12 +2350,11 @@ pub(crate) mod tests {
         let texts: Vec<String> = (0..10_000).map(|n| n.to_string()).collect();
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
         let filter_bytes = |ndv| {
-            let mut options: WriteOptions = Compression::None.into();
-            options.bloom_filters = vec![BloomFilter {
-                path: vec!["_raw".into()],
-                fpp: 0.01,
-                ndv,
-            }];
+            let options = properties(Compression::None, None)
+                .set_column_bloom_filter_enabled("_raw".into(), true)
+                .set_column_bloom_filter_fpp("_raw".into(), 0.01)
+                .set_column_bloom_filter_max_ndv("_raw".into(), ndv)
+                .build();
             let mut w = FileWriter::open(&schema, &options);
             w.write(&rows(&schema, &texts));
             let (bytes, metadata) = w.finish();
@@ -2416,10 +2373,9 @@ pub(crate) mod tests {
         let schema = raw_schema();
         let long = "x".repeat(100);
         let min = |statistics_length| {
-            let options = WriteOptions {
-                statistics_length,
-                ..Compression::None.into()
-            };
+            let options = properties(Compression::None, None)
+                .set_statistics_truncate_length(statistics_length)
+                .build();
             let mut w = FileWriter::open(&schema, &options);
             w.write(&rows(&schema, &[&long]));
             let (_, metadata) = w.finish();

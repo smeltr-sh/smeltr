@@ -26,6 +26,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ::parquet::file::properties::{
+    DEFAULT_DATA_PAGE_ROW_COUNT_LIMIT, DEFAULT_PAGE_SIZE, DEFAULT_WRITE_BATCH_SIZE, EnabledStatistics,
+    WriterProperties, WriterVersion,
+};
+use ::parquet::schema::types::ColumnPath;
 use object_store::aws::AwsCredential;
 use object_store::azure::AzureCredential;
 use object_store::client::HttpRequestBody;
@@ -218,7 +223,7 @@ fn layout(
 ) -> Result<Layout, String> {
     let held = table.lock();
     let partitioner = TablePartitioner::new(&held.fit.spec, &held.fit.schema)?.reading(record, &config.other_keys);
-    let options = WriteSettings::of(&held.fit.metadata.properties, config).options;
+    let options = WriteSettings::of(&held.fit.metadata.properties, config).parquet;
     drop(held);
     let format = match config.other_keys {
         OtherKeys::Each => {
@@ -380,9 +385,8 @@ fn fits(table: &TableMetadata, config: &IcebergDestinationConfig) -> Result<(), 
 
 /// How the table asks its data files written, as its `write.*` properties say; what they leave unsaid is the
 /// destination's config, or Iceberg's own default where the config has no say.
-#[derive(Debug, PartialEq)]
 struct WriteSettings {
-    options: parquet::WriteOptions,
+    parquet: WriterProperties,
     row_group_bytes: usize,
     file_bytes: usize,
 }
@@ -395,14 +399,21 @@ const BLOOM_FILTER_FPP: f64 = 0.01;
 /// (https://iceberg.apache.org/docs/latest/configuration/#write-properties).
 const BLOOM_FILTER_MAX_BYTES: usize = 1 << 20;
 
+/// Iceberg's default for `write.parquet.dict-size-bytes`, used when a table sets none
+/// (https://iceberg.apache.org/docs/latest/configuration/#write-properties).
+const DICT_SIZE_BYTES: usize = 2 << 20;
+
 const CODEC: &str = "write.parquet.compression-codec";
 const BLOOM_FILTER: &str = "write.parquet.bloom-filter-enabled.column.";
+const DICTIONARY: &str = "write.parquet.dict-encoding-enabled.column.";
+const STATISTICS: &str = "write.parquet.stats-enabled.column.";
 const DELETE_AFTER_COMMIT: &str = "write.metadata.delete-after-commit.enabled";
 
 impl WriteSettings {
     fn of(properties: &BTreeMap<String, String>, config: &IcebergDestinationConfig) -> WriteSettings {
         let property = |key: &str| properties.get(key).map(String::as_str);
         let positive = |key: &str| property(key).and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0);
+        let path = |column: &str| ColumnPath::new(column.split('.').map(str::to_string).collect());
         let codec = match property(CODEC).map(str::to_ascii_lowercase).as_deref() {
             None => config.compression,
             Some(name) => codec(name, config.compression).unwrap_or_else(|| {
@@ -412,31 +423,44 @@ impl WriteSettings {
             }),
         };
         let max_bytes = positive("write.parquet.bloom-filter-max-bytes").unwrap_or(BLOOM_FILTER_MAX_BYTES);
-        let bloom_filters = (properties.iter())
-            .filter_map(|(key, value)| Some((key.strip_prefix(BLOOM_FILTER)?, value)))
-            .filter(|(_, enabled)| enabled.eq_ignore_ascii_case("true"))
-            .map(|(column, _)| {
+        let row_group_bytes = positive("write.parquet.row-group-size-bytes").unwrap_or(ROW_GROUP_BYTES);
+        let level = property("write.parquet.compression-level").and_then(|v| v.parse().ok());
+        let page_bytes = positive("write.parquet.page-size-bytes").unwrap_or(DEFAULT_PAGE_SIZE);
+        let page_rows = positive("write.parquet.page-row-limit").unwrap_or(DEFAULT_DATA_PAGE_ROW_COUNT_LIMIT);
+        let version = match property("write.parquet.page-version") {
+            Some(v) if v.eq_ignore_ascii_case("v2") => WriterVersion::PARQUET_2_0,
+            _ => WriterVersion::PARQUET_1_0,
+        };
+        let mut parquet = parquet::properties(codec, level)
+            .set_statistics_truncate_length(manifest::statistics_length(properties))
+            // A page is never larger than its row group, and zstd's memory is counted for a page of this size.
+            .set_data_page_size_limit(page_bytes.min(row_group_bytes))
+            .set_data_page_row_count_limit(page_rows)
+            // The writer ends a page only between the batches in which it writes a column.
+            .set_write_batch_size(page_rows.min(DEFAULT_WRITE_BATCH_SIZE))
+            .set_dictionary_page_size_limit(positive("write.parquet.dict-size-bytes").unwrap_or(DICT_SIZE_BYTES))
+            .set_writer_version(version);
+        for (key, value) in properties {
+            let on = value.eq_ignore_ascii_case("true");
+            if let Some(column) = key.strip_prefix(BLOOM_FILTER).filter(|_| on) {
                 let fpp = property(&format!("write.parquet.bloom-filter-fpp.column.{column}"))
                     .and_then(|v| v.parse::<f64>().ok())
                     .filter(|p| *p > 0.0 && *p < 1.0)
                     .unwrap_or(BLOOM_FILTER_FPP);
                 let ndv = positive(&format!("write.parquet.bloom-filter-ndv.column.{column}"));
-                let path = column.split('.').map(str::to_string).collect();
-                parquet::BloomFilter {
-                    path,
-                    fpp,
-                    ndv: bloom_ndv(ndv, fpp, max_bytes),
-                }
-            })
-            .collect();
+                parquet = parquet
+                    .set_column_bloom_filter_enabled(path(column), true)
+                    .set_column_bloom_filter_fpp(path(column), fpp)
+                    .set_column_bloom_filter_max_ndv(path(column), bloom_ndv(ndv, fpp, max_bytes));
+            } else if let Some(column) = key.strip_prefix(DICTIONARY) {
+                parquet = parquet.set_column_dictionary_enabled(path(column), on);
+            } else if let Some(column) = key.strip_prefix(STATISTICS).filter(|_| !on) {
+                parquet = parquet.set_column_statistics_enabled(path(column), EnabledStatistics::None);
+            }
+        }
         WriteSettings {
-            options: parquet::WriteOptions {
-                codec,
-                level: property("write.parquet.compression-level").and_then(|v| v.parse().ok()),
-                bloom_filters,
-                statistics_length: manifest::statistics_length(properties),
-            },
-            row_group_bytes: positive("write.parquet.row-group-size-bytes").unwrap_or(ROW_GROUP_BYTES),
+            parquet: parquet.build(),
+            row_group_bytes,
             file_bytes: positive("write.target-file-size-bytes").unwrap_or(config.max_object_bytes),
         }
     }
@@ -1843,56 +1867,91 @@ mod tests {
     #[test]
     fn a_table_says_how_its_files_are_written_and_the_config_says_the_rest() {
         let config = config("http://catalog", &[]);
-        let unsaid = WriteSettings::of(&BTreeMap::new(), &config);
+        let of = |properties: &[(&str, &str)]| {
+            WriteSettings::of(
+                &properties.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                &config,
+            )
+        };
+        let (host, id) = (
+            ColumnPath::from(vec!["http".into(), "host".into()]),
+            ColumnPath::from("id"),
+        );
+        let own = WriterProperties::from(config.compression);
+
+        let unsaid = of(&[]);
         assert_eq!(
-            unsaid,
-            WriteSettings {
-                options: config.compression.into(),
-                row_group_bytes: ROW_GROUP_BYTES,
-                file_bytes: config.max_object_bytes,
-            }
+            (unsaid.row_group_bytes, unsaid.file_bytes),
+            (ROW_GROUP_BYTES, config.max_object_bytes)
         );
-        let said = BTreeMap::from(
-            [
-                (CODEC, "SNAPPY"),
-                ("write.parquet.compression-level", "3"),
-                ("write.parquet.row-group-size-bytes", "8388608"),
-                ("write.target-file-size-bytes", "268435456"),
-                ("write.parquet.bloom-filter-enabled.column.http.host", "true"),
-                ("write.parquet.bloom-filter-fpp.column.http.host", "0.05"),
-                ("write.parquet.bloom-filter-ndv.column.http.host", "100"),
-                ("write.parquet.bloom-filter-max-bytes", "4096"),
-                ("write.parquet.bloom-filter-enabled.column.id", "true"),
-                ("write.parquet.bloom-filter-enabled.column.off", "false"),
-            ]
-            .map(|(k, v)| (k.to_string(), v.to_string())),
-        );
+        let unsaid = unsaid.parquet;
+        assert_eq!(unsaid.compression(&id), own.compression(&id));
+        assert_eq!(unsaid.data_page_size_limit(), 1 << 20);
+        assert_eq!(unsaid.data_page_row_count_limit(), 20_000);
+        assert_eq!(unsaid.dictionary_page_size_limit(), 2 << 20);
+        assert_eq!(unsaid.writer_version(), WriterVersion::PARQUET_1_0);
+        assert!(unsaid.dictionary_enabled(&id));
+        assert_eq!(unsaid.statistics_enabled(&id), EnabledStatistics::Page);
+        assert_eq!(unsaid.bloom_filter_properties(&id), None);
+
+        let said = of(&[
+            (CODEC, "ZSTD"),
+            ("write.parquet.compression-level", "7"),
+            ("write.parquet.row-group-size-bytes", "8388608"),
+            ("write.target-file-size-bytes", "268435456"),
+            ("write.parquet.page-size-bytes", "65536"),
+            ("write.parquet.page-row-limit", "500"),
+            ("write.parquet.page-version", "v2"),
+            ("write.parquet.dict-size-bytes", "4096"),
+            ("write.parquet.dict-encoding-enabled.column.http.host", "false"),
+            ("write.parquet.stats-enabled.column.http.host", "false"),
+            ("write.parquet.dict-encoding-enabled.column.id", "true"),
+            ("write.parquet.stats-enabled.column.id", "true"),
+            ("write.parquet.bloom-filter-enabled.column.http.host", "true"),
+            ("write.parquet.bloom-filter-fpp.column.http.host", "0.05"),
+            ("write.parquet.bloom-filter-ndv.column.http.host", "100"),
+            ("write.parquet.bloom-filter-max-bytes", "4096"),
+            ("write.parquet.bloom-filter-enabled.column.id", "true"),
+            ("write.parquet.bloom-filter-enabled.column.off", "false"),
+        ]);
+        assert_eq!((said.row_group_bytes, said.file_bytes), (8 << 20, 256 << 20));
+        let said = said.parquet;
+        let zstd = ::parquet::basic::ZstdLevel::try_new(7).unwrap();
+        assert_eq!(said.compression(&id), ::parquet::basic::Compression::ZSTD(zstd));
+        assert_eq!(said.data_page_size_limit(), 64 << 10);
+        assert_eq!(said.data_page_row_count_limit(), 500);
+        assert_eq!(said.write_batch_size(), 500);
+        assert_eq!(said.dictionary_page_size_limit(), 4096);
+        assert_eq!(said.writer_version(), WriterVersion::PARQUET_2_0);
+        assert_eq!(said.statistics_truncate_length(), Some(64));
         assert_eq!(
-            WriteSettings::of(&said, &config),
-            WriteSettings {
-                options: parquet::WriteOptions {
-                    codec: Compression::Snappy,
-                    level: Some(3),
-                    bloom_filters: vec![
-                        parquet::BloomFilter {
-                            path: vec!["http".into(), "host".into()],
-                            fpp: 0.05,
-                            ndv: 100
-                        },
-                        parquet::BloomFilter {
-                            path: vec!["id".into()],
-                            fpp: BLOOM_FILTER_FPP,
-                            ndv: bloom_ndv(None, BLOOM_FILTER_FPP, 4096),
-                        },
-                    ],
-                    statistics_length: Some(64),
-                },
-                row_group_bytes: 8 << 20,
-                file_bytes: 256 << 20,
-            }
+            (said.dictionary_enabled(&host), said.dictionary_enabled(&id)),
+            (false, true)
         );
-        let brotli = BTreeMap::from([(CODEC.to_string(), "brotli".to_string())]);
-        assert_eq!(WriteSettings::of(&brotli, &config).options.codec, config.compression);
+        assert_eq!(said.statistics_enabled(&host), EnabledStatistics::None);
+        assert_eq!(said.statistics_enabled(&id), EnabledStatistics::Page);
+        let bloom = |column| said.bloom_filter_properties(column).map(|b| (b.fpp(), b.ndv()));
+        assert_eq!(bloom(&host), Some((0.05, 100)));
+        let most = bloom_ndv(None, BLOOM_FILTER_FPP, 4096);
+        assert_eq!(bloom(&id), Some((BLOOM_FILTER_FPP, most)));
+        assert_eq!(bloom(&ColumnPath::from("off")), None);
+
+        // A page size past the row group's size is cut to the row group's size. A value that does not parse takes
+        // Iceberg's default.
+        let odd = of(&[
+            ("write.parquet.row-group-size-bytes", "4096"),
+            ("write.parquet.page-size-bytes", "1099511627776"),
+            ("write.parquet.page-row-limit", "0"),
+            ("write.parquet.page-version", "v9"),
+            ("write.parquet.dict-size-bytes", "-1"),
+            (CODEC, "brotli"),
+        ])
+        .parquet;
+        assert_eq!(odd.data_page_size_limit(), 4096);
+        assert_eq!(odd.data_page_row_count_limit(), 20_000);
+        assert_eq!(odd.dictionary_page_size_limit(), 2 << 20);
+        assert_eq!(odd.writer_version(), WriterVersion::PARQUET_1_0);
+        assert_eq!(odd.compression(&id), own.compression(&id));
     }
 
     pub(super) fn config(url: &str, partition_by: &[&str]) -> IcebergDestinationConfig {

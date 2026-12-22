@@ -23,14 +23,15 @@ use crate::io::delta::log::{
 };
 use crate::io::delta::schema::file_field;
 use crate::io::files::{DataFile, MAX_CONFLICT_RETRIES, Partition};
-use crate::io::parquet::{FileWriter, WriteOptions};
+use crate::io::parquet::FileWriter;
 use crate::io::table::Maintenance;
 use crate::memory_bank::MemoryGrant;
+use ::parquet::file::properties::WriterProperties;
 
 /// The options the destination writes the table's files with, which its rewrites use too.
 #[derive(Clone)]
 pub(super) struct Rewrites {
-    pub(super) options: WriteOptions,
+    pub(super) options: WriterProperties,
     /// The files' size when the table sets no `delta.targetFileSize`.
     pub(super) file_bytes: usize,
 }
@@ -125,7 +126,7 @@ impl DeltaMaintainer {
 
     /// Rewrites `group`, each file with its add action, into one file, and commits it in their place. Gives whether
     /// the commit succeeded: false when another writer changed one of the files first.
-    fn rewrite(&self, fit: &mut Fit, group: &[(Live, Value)], options: &WriteOptions) -> Result<bool, String> {
+    fn rewrite(&self, fit: &mut Fit, group: &[(Live, Value)], options: &WriterProperties) -> Result<bool, String> {
         let objects = self.log.objects().clone();
         let (row_id, row_version) = materialized(&fit.snapshot);
         let mut inputs = Vec::new();
