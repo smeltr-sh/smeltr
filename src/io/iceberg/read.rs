@@ -301,7 +301,7 @@ impl Files<'_> {
     fn vector(&self, dv: &DataFileEntry) -> Result<RoaringTreemap, String> {
         let path = self.location.key_of(&dv.file_path)?;
         let offset = dv.content_offset.unwrap_or_default();
-        let bad = || format!("the deletion vector at {offset} in {path} is not one this writer reads");
+        let bad = || format!("the deletion vector at {offset} in {path} is not one smeltr reads");
         let start = u64::try_from(offset).map_err(|_| bad())?;
         // The blob's size counts the vector's own size and its CRC, 4 bytes each.
         let size = (dv.content_size_in_bytes.and_then(|s| u32::try_from(s - 8).ok())).ok_or_else(bad)?;
@@ -359,7 +359,7 @@ fn value(array: &ArrayRef, row: usize) -> Result<Option<Vec<u8>>, String> {
         // A number, date, time or timestamp: the bytes of its value.
         other => {
             let width = other.primitive_width().ok_or_else(|| {
-                format!("an equality delete names a column of type {other}, which this writer cannot compare")
+                format!("an equality delete names a column of type {other}, which smeltr cannot compare")
             })?;
             let data = array.to_data();
             let at = (data.offset() + row) * width;

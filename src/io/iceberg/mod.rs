@@ -1,5 +1,7 @@
-//! Iceberg tables through a REST catalog: the file destination's Parquet files, recorded in the table by a committer
-//! that writes a manifest and a manifest list (Avro) and asks the catalog to make them the table's next snapshot.
+//! Iceberg tables through a REST catalog. The destination records the file destination's Parquet files in the table: a
+//! committer writes a manifest and a manifest list (Avro) and asks the catalog to make them the table's next snapshot.
+//! The source ([`source`]) sends the rows each snapshot of the main branch adds. Both read the table's files, without
+//! the rows its delete files delete, through `read`.
 //!
 //! ```mermaid
 //! flowchart LR

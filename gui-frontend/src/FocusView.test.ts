@@ -35,7 +35,7 @@ function panel(system: MapSystem): string {
 
 describe('the backlog tab', () => {
   it('is on each source that reports a lag, and on no other', () => {
-    for (const system of ['kafka', 'eventHubs', 's3Sqs', 'azureBlobQueue', 'delta'] as const) {
+    for (const system of ['kafka', 'eventHubs', 's3Sqs', 'azureBlobQueue', 'delta', 'iceberg'] as const) {
       expect(panel(system), system).toContain('Backlog');
     }
     for (const system of ['s3', 'gcsPubSub', 'postgres'] as const) {

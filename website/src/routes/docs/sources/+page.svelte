@@ -92,8 +92,8 @@
   <h2 id="fields">Common fields</h2>
   <p>
     Every record carries its text in <code>_raw</code>, unless its source's
-    <code>encoding</code> is <code>none</code>. An Avro, SQL or Delta source gives its declared
-    fields instead. Each kind of source adds fields of its own.
+    <code>encoding</code> is <code>none</code>. An Avro, SQL, Delta or Iceberg source gives its
+    declared fields instead. Each kind of source adds fields of its own.
   </p>
   <FieldsTable names={['_raw']} />
 

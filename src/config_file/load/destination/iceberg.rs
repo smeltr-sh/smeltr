@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct IcebergTableDto {
     /// The catalog's base address, before `/v1`.
-    pub(in super::super) catalog: String,
+    pub(crate) catalog: String,
     /// Absent is the catalog's default warehouse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     warehouse: Option<String>,
