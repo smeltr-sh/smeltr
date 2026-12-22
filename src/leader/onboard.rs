@@ -17,7 +17,7 @@ use crate::format::grok_pattern::unfold;
 use crate::format::grok_scan::Matcher;
 use crate::format::spread::sniff_scalar;
 use crate::format::tag::{Suggestion, Tag};
-use crate::format::{cef_scan, csv_scan, kv_scan};
+use crate::format::{cef_scan, csv_scan, kv_scan, xml_scan};
 use crate::heartbeat::STREAM_FIELDS_PER_PARSER;
 use crate::io::RecordObject;
 use crate::plan::config::{GrokConfig, KvConfig};
@@ -48,6 +48,7 @@ const READ_TO_PROPOSE: usize = 99;
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Format {
     Json,
+    Xml,
     Cef,
     KeyValue,
     /// One of [`LINES`], by its format's name.
@@ -73,12 +74,13 @@ struct Sniffed {
 
 /// The format of `texts`, one record's text each. Every format is tried on every record, and the one that reads the
 /// most wins where it reads [`READ_TO_PROPOSE`] percent of them. A tie goes to the stricter format, in the order JSON,
-/// CEF, [`LINES`], CSV, Key/value, since each later one reads some records an earlier one would also read: CEF reads
+/// XML, CEF, [`LINES`], CSV, Key/value, since each later one reads some records an earlier one would also read: CEF reads
 /// past a syslog header.
 fn sniff<'a>(texts: impl IntoIterator<Item = &'a str>) -> Sniffed {
     let texts: Vec<&str> = texts.into_iter().filter(|t| !t.trim().is_empty()).collect();
     let of = texts.len();
     let json = texts.iter().filter(|t| is_json(t)).count();
+    let xml = texts.iter().filter(|t| is_xml(t)).count();
     let cef = texts.iter().filter(|t| is_cef(t)).count();
     let kv = texts.iter().filter(|t| is_key_value(t)).count();
     let csv = sniff_csv(&texts);
@@ -90,10 +92,14 @@ fn sniff<'a>(texts: impl IntoIterator<Item = &'a str>) -> Sniffed {
     });
 
     let mut best: Option<(Format, usize)> = None;
-    let candidates = [(Some(Format::Json), json), (Some(Format::Cef), cef)]
-        .into_iter()
-        .chain(lines)
-        .chain([(csv.map(|(format, _)| format), csv_read), (Some(Format::KeyValue), kv)]);
+    let candidates = [
+        (Some(Format::Json), json),
+        (Some(Format::Xml), xml),
+        (Some(Format::Cef), cef),
+    ]
+    .into_iter()
+    .chain(lines)
+    .chain([(csv.map(|(format, _)| format), csv_read), (Some(Format::KeyValue), kv)]);
     for (format, read) in candidates {
         let Some(format) = format else { continue };
         if read > 0 && best.as_ref().is_none_or(|(_, b)| read > *b) {
@@ -126,6 +132,11 @@ fn line_config(pattern: &str) -> GrokConfig {
 fn is_json(text: &str) -> bool {
     let t = text.trim();
     t.starts_with('{') && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(t).is_ok()
+}
+
+fn is_xml(text: &str) -> bool {
+    let t = text.trim();
+    t.starts_with('<') && xml_scan::parse_document(t.as_bytes(), &mut xml_scan::Scratch::default()).0
 }
 
 fn is_cef(text: &str) -> bool {
@@ -239,7 +250,7 @@ pub struct Proposal {
     /// fields already, or where no format read any of it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     steps: Vec<StepDto>,
-    /// The format `steps` read, as the GUI names it: `json`, `cef`, `keyValue`, `csv`, or one of [`LINES`].
+    /// The format `steps` read, as the GUI names it: `json`, `xml`, `cef`, `keyValue`, `csv`, or one of [`LINES`].
     #[serde(skip_serializing_if = "Option::is_none")]
     format: Option<&'static str>,
     read: usize,
@@ -311,6 +322,10 @@ pub fn propose(records: &[RecordObject], filed: Option<&[serde_json::Value]>) ->
             };
             (vec![parser(kind, Vec::new())], Some(*format))
         }
+        Some(Format::Xml) => (
+            vec![parser(ParserKindDto::Xml { split_dots: None }, Vec::new())],
+            Some("xml"),
+        ),
         Some(Format::Cef) => (
             vec![parser(ParserKindDto::Cef { split_dots: None }, Vec::new())],
             Some("cef"),
@@ -507,6 +522,30 @@ mod tests {
             })
             .collect();
         assert_eq!(types, ["str", "i64"], "the header was typed as a row");
+    }
+
+    #[test]
+    fn xml_records_read_as_xml_and_a_syslog_priority_does_not() {
+        let s = sniff([
+            r#"<Event><EventID Qualifiers="0">4624</EventID></Event>"#,
+            "<Event><EventID>4625</EventID></Event>",
+        ]);
+        assert_eq!((s.format, s.read, s.of), (Some(Format::Xml), 2, 2));
+        assert!(!is_xml("<34>Oct 11 22:14:15 host app: <b>x</b>"), "a syslog line");
+        assert!(!is_xml("<Event><EventID>1</Event>"), "unclosed");
+    }
+
+    #[test]
+    fn xml_is_proposed_as_an_xml_parser() {
+        let p = propose(&raw(&["<Event><Computer>dc1</Computer></Event>"]), None);
+        assert_eq!(p.format, Some("xml"));
+        assert!(matches!(
+            p.steps.as_slice(),
+            [StepDto::Parser {
+                kind: ParserKindDto::Xml { split_dots: None },
+                ..
+            }]
+        ));
     }
 
     #[test]
