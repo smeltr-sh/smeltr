@@ -84,6 +84,7 @@
       title: 'Operations',
       links: [
         { href: '/docs/operations', title: 'Operate the fleet' },
+        { href: '/docs/api', title: 'Operator API' },
         { href: '/docs/upgrade', title: 'Upgrade' },
         { href: '/docs/release-extras', title: 'Release extras' },
         { href: '/docs/logs-metrics', title: 'Logs & metrics' },

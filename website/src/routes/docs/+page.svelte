@@ -83,6 +83,10 @@
         </p>
       </li>
       <li>
+        <a href="/docs/api">Call the operator API</a>
+        <p>Check deployed revisions and submit pipeline edits from a script.</p>
+      </li>
+      <li>
         <a href="/docs/operations">Monitor workers and manage rollbacks</a>
         <p>Read fleet status, set up alerts, and verify a rollback.</p>
       </li>
