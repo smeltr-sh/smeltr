@@ -1907,6 +1907,10 @@ mod tests {
             "remove-snapshots" => {
                 let ids: Vec<i64> = serde_json::from_value(update["snapshot-ids"].clone()).unwrap();
                 table.snapshots.retain(|s| !ids.contains(&s.snapshot_id));
+                // As Polaris 1.9.1 does: a removed snapshot's statistics entry goes with it.
+                if let Some(entries) = table.other.get_mut("statistics").and_then(Value::as_array_mut) {
+                    entries.retain(|e| !ids.iter().any(|id| e["snapshot-id"] == *id));
+                }
             }
             "remove-snapshot-ref" => {
                 table.refs.remove(update["ref-name"].as_str().unwrap());
@@ -2714,6 +2718,33 @@ mod tests {
         assert!(said.iter().any(|(_, _, name, _)| name == "statistics_not_written"), "{said:?}");
         assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 2);
         assert_eq!(counted(&fake, 1), None);
+    }
+
+    #[test]
+    fn orphan_file_removal_deletes_an_expired_snapshots_statistics_file_and_keeps_the_newest() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("host", DataType::Str)]);
+        let store = Arc::new(InMemory::new());
+        let mut committer = committer(&url, &config(&url, &[]), &record, &store);
+        let statistics_file = |committer: &IcebergCommitter| {
+            let table = &committer.fit.metadata;
+            let path = statistics::newest(table, table.current_snapshot().map(|s| s.snapshot_id)).unwrap();
+            committer.fit.location.key_of(path).unwrap()
+        };
+        let exists = |path: &Path| objects::runtime().unwrap().block_on(store.head(path)).is_ok();
+        committer.commit(&[sketched(file(&committer, &[], 3), 1, 0..3)]).unwrap();
+        let first = statistics_file(&committer);
+        committer.commit(&[sketched(file(&committer, &[], 4), 1, 3..7)]).unwrap();
+        let second = statistics_file(&committer);
+        fake.lock().table.as_mut().unwrap().snapshots[0].timestamp_ms -= 6 * 24 * 60 * 60 * 1000;
+
+        committer.maintainer().maintain(Maintenance::Hourly);
+        committer.reload().unwrap();
+        committer.fit.sweep(SystemTime::now() + Duration::from_secs(1)).unwrap();
+        assert!(!exists(&first), "the expired snapshot's statistics file");
+        assert!(exists(&second), "the current snapshot's statistics file");
+        assert_eq!(counted(&fake, 1).as_deref(), Some("7"));
     }
 
     #[test]

@@ -148,6 +148,7 @@ const COVERED: &[&str] = &[
     "table gc off",
     "snapshots expired",
     "files compacted",
+    "distinct values counted",
     "compacted after a deletion vector",
     "compacted after a position delete file",
     "compacted after an equality delete",
@@ -1942,6 +1943,34 @@ fn mapped<F: std::borrow::Borrow<iceberg::spec::MappedField>>(
     Ok(())
 }
 
+/// Checks that the table's newest statistics count `rows` distinct values in `id`, which every row written holds a
+/// value of its own in: each commit added its rows' sketch to the counts before it.
+fn counted_as_written(
+    table: &TableMetadata,
+    schema: &Schema,
+    get: &impl Fn(&str) -> Result<Vec<u8>, String>,
+    rows: usize,
+    reached: &mut Vec<String>,
+) -> Result<(), String> {
+    let current = table.current_snapshot().map(|s| s.snapshot_id);
+    let Some(path) = statistics::newest(table, current) else {
+        return Ok(());
+    };
+    let id = (schema.fields.iter()).find(|f| f.name == "id").ok_or("the table has no id column")?.id;
+    let blobs = puffin::read(&get(path)?).map_err(|e| format!("{path}: {e}"))?;
+    let Some(blob) = blobs.iter().find(|b| b.metadata.fields == [id]) else {
+        return Ok(());
+    };
+    let ndv: f64 = (blob.metadata.properties.get("ndv").and_then(|n| n.parse().ok()))
+        .ok_or(format!("{path}: the sketch of id has no ndv"))?;
+    // A sketch is exact up to its 4096 entries, and within a few percent past them.
+    if (ndv - rows as f64).abs() > rows as f64 * 0.05 {
+        return Err(format!("the table's statistics count {ndv} distinct ids, and {rows} rows were written"));
+    }
+    reached.push("distinct values counted".into());
+    Ok(())
+}
+
 fn check_table(
     fake: &Arc<Mutex<Fake>>,
     store: &Arc<InMemory>,
@@ -2000,6 +2029,7 @@ fn check_table(
             .map(|b| b.to_vec())
             .map_err(|e| format!("{uri}: {e}"))
     };
+    counted_as_written(&table, schema, &get, taken.len(), reached)?;
     let mut seen: BTreeMap<i64, usize> = BTreeMap::new();
     // Each live file's row ids, where the table tracks row lineage: [first, end).
     let mut row_ids: Vec<(i64, i64, String)> = Vec::new();

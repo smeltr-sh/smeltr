@@ -2376,6 +2376,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_file_sketches_the_distinct_values_of_the_columns_asked() {
+        let id = |n: &str| std::collections::HashMap::from([(parquet::arrow::PARQUET_FIELD_ID_META_KEY.to_string(), n.to_string())]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("host", Arrow::Utf8, true).with_metadata(id("1")),
+            Field::new("n", Arrow::Int64, true).with_metadata(id("2")),
+        ]));
+        let options = WriteOptions {
+            sketched: vec![1],
+            ..Compression::None.into()
+        };
+        let mut writer = FileWriter::of_table(schema.clone(), &options, &[]);
+        assert_eq!(writer.codec_bytes(), crate::io::sketch::SKETCH_BYTES);
+        for hosts in [["a", "b"], ["b", "c"]] {
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(arrow_array::StringArray::from(hosts.to_vec())),
+                Arc::new(arrow_array::Int64Array::from(vec![1, 2])),
+            ];
+            writer.write_batch(&RecordBatch::try_new(schema.clone(), columns).unwrap());
+        }
+        let (_, Written { sketches, .. }) = writer.finish();
+        let counted: Vec<(i32, f64)> = sketches.iter().map(|s| (s.field_id, s.theta.estimate())).collect();
+        assert_eq!(counted, vec![(1, 3.0)]);
+    }
+
+    #[test]
     fn a_file_carries_the_codec_and_the_bloom_filters_asked() {
         let schema = raw_schema();
         let options = WriteOptions {
