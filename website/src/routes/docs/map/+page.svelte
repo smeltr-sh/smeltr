@@ -1,5 +1,6 @@
 <script lang="ts">
   import GuideLayout from '#lib/components/GuideLayout.svelte';
+  import ProductScreenshot from '#lib/components/ProductScreenshot.svelte';
   const sections = [
     { id: 'attention', title: 'Start with what needs attention' },
     { id: 'read', title: 'Read the Map' },
@@ -10,7 +11,7 @@
   ];
   const terms = [
     ['orders', 'Objects whose name or id contains the word'],
-    ['id:orders', 'The object with exactly this id'],
+    ['id:orders', 'Objects with exactly this id'],
     ['kind:source', 'Sources'],
     ['kind:pipeline', 'Pipelines'],
     ['kind:destination', 'Destinations'],
@@ -20,7 +21,6 @@
     ['warning:', 'Objects with any warning'],
     ['pressure:held', 'Destinations with a full buffer'],
     ['pressure:near', 'Destinations with a buffer that is almost full, 90% or more'],
-
     ['unmatched:', 'Sources with records that no route takes'],
     ['stale:', 'Sources and destinations whose readings are out of date'],
     ['nodata:', 'Sources and destinations with no readings'],
@@ -43,6 +43,13 @@
     <strong>Needs attention</strong> lists every problem on the Map, with failures first. Select a row
     to open the problem. If the list is not there, close the open panel.
   </p>
+  <ProductScreenshot
+    source="map-overview"
+    height={2100}
+    crop={{ x: 0, y: 60, width: 2880, height: 2040 }}
+    alt="The Map of the Network security worker group: sources, pipelines and destinations in three columns, joined by lines. Needs attention lists cisco-asa and fortigate-traffic, whose cards are amber."
+    caption="Needs attention lists cisco-asa and fortigate-traffic, the two amber cards on this Map."
+  />
   <h2 id="read">Read the Map</h2>
   <p>
     Each worker group has a section of its own. Select the arrow beside its name to fold it. On a
@@ -55,12 +62,12 @@
     </li>
     <li>
       <strong>Source cards</strong> show the records read each second. The card shows this as rows/s.
-      It also shows one more reading: a failure, the records that no route takes, the lag or the assigned
-      worker.
+      It also shows one more reading, such as a failure, the records that no route takes, the lag or the
+      assigned worker.
     </li>
     <li>
-      <strong>Destination cards</strong> show the records received each second. The bar shows how full
-      the buffer is on the worker where it is fullest.
+      <strong>Destination cards</strong> show the records the destination accepted each second. The bar
+      shows how full the buffer is on the worker where it is fullest.
     </li>
     <li><strong>Colors:</strong> red marks a failure, and amber marks a warning.</li>
     <li>
@@ -87,6 +94,13 @@
     <li>Select <strong>Show this path</strong> in the panel to hide everything else.</li>
     <li>To clear the selection, press Escape or select an empty part of the Map.</li>
   </ol>
+  <ProductScreenshot
+    source="map-path"
+    height={1460}
+    crop={{ x: 0, y: 60, width: 2880, height: 1400 }}
+    alt="The Map with the source panw-firewalls selected. Its path runs through panos-traffic to es-network, with red dashed lines to kafka-dlq. Its panel is open beside the Map."
+    caption="The path of panw-firewalls, and its panel. Records that fail go to kafka-dlq."
+  />
   <p>The page's address holds your selection, so you can send somebody the link.</p>
   <h2 id="panel">Read an object's panel</h2>
   <p>
@@ -108,8 +122,8 @@
   <p>
     From the panel, you can also edit the object, open its logs or
     <a href="/docs/capture-sample">capture</a> records from a source or a destination. If a source
-    has records that no route takes, the panel lists them under <strong>Unrouted streams</strong>.
-    Select <strong>+ Add route</strong> to route them.
+    has records that no route takes, the panel lists their streams under
+    <strong>Unrouted streams</strong>. Select <strong>+ Add route</strong> to route them.
   </p>
   <h2 id="search">Search the Map</h2>
   <p>
@@ -129,8 +143,8 @@
   <p>To see one worker group, choose it in the list beside the search box.</p>
   <h2 id="stacks">Open a stack</h2>
   <p>
-    A stack is one card for three or more sources or destinations that have similar names, use the
-    same system and connect to the same pipelines. Select the stack to list its objects, then select
-    one to see that object's path. An object that needs attention has a card of its own.
+    A stack is one card for three or more sources or destinations whose names start alike, that use
+    the same system and that connect to the same pipelines. Select the stack to list its objects,
+    then select one to see that object's path. An object that needs attention has a card of its own.
   </p>
 </GuideLayout>

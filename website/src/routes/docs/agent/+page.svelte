@@ -1,5 +1,6 @@
 <script lang="ts">
   import GuideLayout from '#lib/components/GuideLayout.svelte';
+  import ProductScreenshot from '#lib/components/ProductScreenshot.svelte';
   const sections = [
     { id: 'turn-on', title: 'Turn on AI agents' },
     { id: 'permissions', title: 'Choose what your agent may do' },
@@ -31,8 +32,10 @@
       choose <strong>Other, OpenAI-compatible</strong>.
     </li>
     <li>
-      Check the <strong>Endpoint URL</strong>. It must start with <code>https://</code>, unless the
-      endpoint is on the leader's own host.
+      Check the <strong>Endpoint URL</strong>. For <strong>Other, OpenAI-compatible</strong>, enter
+      the base URL that the service documents, including its version, such as
+      <code>https://models.example.com/v1</code>. The URL must start with <code>https://</code>,
+      unless the endpoint is on the leader's own host.
     </li>
     <li>
       Enter the <strong>Model</strong>, by the name the provider gives it, and an
@@ -51,6 +54,13 @@
       settings if none comes.
     </li>
   </ol>
+  <ProductScreenshot
+    source="agent-settings"
+    height={1740}
+    crop={{ x: 440, y: 280, width: 1728, height: 1410 }}
+    alt="The AI agents settings: Enabled is on, the provider is Anthropic, and the endpoint, model, context window, API key and Kept for are filled in."
+    caption="The settings for Anthropic, ready to save."
+  />
   <p>
     The API key is stored encrypted and never shown again. If you change the provider or the
     endpoint, enter a key for the new one.
@@ -80,9 +90,15 @@
       Under <strong>By area</strong>, choose another level for the shared configuration or for a
       worker group.
     </li>
-
     <li>Select <strong>Save</strong>.</li>
   </ol>
+  <ProductScreenshot
+    source="agent-permissions"
+    height={1400}
+    crop={{ x: 20, y: 170, width: 1160, height: 720 }}
+    alt="The Agent permissions form: Administrator is not ticked, Every area is viewer, and the network area is editor."
+    caption="This agent can save changes on a branch in the network worker group, and only read elsewhere."
+  />
   <p>
     Your agent never holds more than you do. In each area, it gets the lower of your level and the
     level you give it. What it changes is recorded under your name, followed by
@@ -95,8 +111,8 @@
       Your agent knows which page that is, so you can ask about "this pipeline".
     </li>
     <li>
-      Type your message and press Enter. To choose another model, or how long the model thinks,
-      select the model's name first.
+      Type your message and press Enter. On the Agent page, select <strong>Send</strong> instead. To choose
+      another model, or how long the model thinks, select the model's name first.
     </li>
     <li>
       Read the requests your agent makes as it works. Select one to see what was sent and what came
@@ -107,6 +123,13 @@
       it.
     </li>
   </ol>
+  <ProductScreenshot
+    source="agent-panel"
+    height={1810}
+    crop={{ x: 0, y: 60, width: 2880, height: 1750 }}
+    alt="The agent panel open below the Map. The question is why this source needs attention. The agent made two requests, then answered that no route takes the stream that cisco-asa reads."
+    caption="The agent answers about the source selected on the Map."
+  />
   <p>
     Your agent cannot upload a file. When it needs one, it tells you where to upload it. It stops
     after 25 rounds of requests and tells you how far it got. Tell it to go on if the work is not
