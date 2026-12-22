@@ -499,8 +499,8 @@ pub trait Source: Send {
         None
     }
 
-    /// Whether [`Source::lag`] counts messages rather than records, drained as [`Source::take_finished`] reports them.
-    /// Asked once, when the source starts. The default is records.
+    /// Whether [`Source::lag`] goes down by what [`Source::take_finished`] reports, rather than by the records read.
+    /// Asked once, when the source starts. The default is no.
     fn counts_messages(&self) -> bool {
         false
     }

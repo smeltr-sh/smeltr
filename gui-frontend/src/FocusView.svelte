@@ -54,7 +54,7 @@
   } from './api';
   import { holds } from './access';
   import { Busy } from './busy.svelte';
-  import { dateTime, lasted } from './time';
+  import { count, dateTime, lasted } from './time';
   import { untrack, type Snippet } from 'svelte';
   import PencilIcon from './PencilIcon.svelte';
   import MapPanel from './MapPanel.svelte';
@@ -71,7 +71,6 @@
   import Figures from './Figures.svelte';
   import {
     QUEUE_ALARM,
-    counted,
     expectedSlots,
     micros,
     millis,
@@ -896,7 +895,7 @@
     help="{counts.help} {HELP.lag}"
     note={lagTrend()}
     tone={lagClimbing ? 'warn' : undefined}
-    >{reading?.lag === undefined ? '—' : counted(reading.lag, counts.unit)}</Figure
+    >{reading?.lag === undefined ? '—' : count(reading.lag, counts.unit)}</Figure
   >
   <Figure label="Intake" tone={held ? 'alarm' : undefined}>{intake()}</Figure>
 {/snippet}

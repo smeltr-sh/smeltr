@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { QueueFillDto } from './api';
 import {
-  counted,
   expectedSlots,
   millis,
   micros,
@@ -29,16 +28,6 @@ describe('rows', () => {
   it('separates thousands and never shows a decimal', () => {
     expect(rows(1240000)).toBe((1240000).toLocaleString());
     expect(rows(1.6)).toBe('2');
-  });
-});
-
-describe('counted', () => {
-  it('names one of the unit, or several', () => {
-    expect([0, 1, 1200].map((n) => counted(n, 'commit'))).toEqual([
-      '0 commits',
-      '1 commit',
-      '1,200 commits',
-    ]);
   });
 });
 
