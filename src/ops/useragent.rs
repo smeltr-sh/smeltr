@@ -1,14 +1,15 @@
 //! `parseUserAgent(text)`: the browser, operating system and device a User-Agent header names.
 //!
-//! The rules are uap-core's (`useragent/regexes.yaml`, Apache-2.0), compiled into the binary, so every worker built
-//! from one commit reads a header alike; `just uap-refresh` takes the current ones. Each of the three lists is tried in
-//! order and its first match wins, as uap-core specifies and Elastic's `user_agent` processor does. The object names
-//! its fields as that processor does: `name` and `device.name` are `Other` where no rule matches.
+//! The rules are uap-core's (`useragent/regexes.yaml`, Apache-2.0), with each repeat limit of 100 or more lifted,
+//! compiled into the binary, so every worker built from one commit reads a header alike; `just uap-refresh` takes the
+//! current ones. Each of the three lists is tried in order and its first match wins, as uap-core specifies and
+//! Elastic's `user_agent` processor does. The object names its fields as that processor does: `name` and `device.name`
+//! are `Other` where no rule matches.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
+use regex::Regex;
 
 use super::stdfuncs::Field;
 use super::webops::{ObjectBuilder, Value};
@@ -101,16 +102,16 @@ pub(crate) fn rules() -> &'static Rules {
 }
 
 pub(crate) struct Rules {
-    agents: RuleList,
-    systems: RuleList,
-    devices: RuleList,
+    agents: Vec<Rule>,
+    systems: Vec<Rule>,
+    devices: Vec<Rule>,
 }
 
 impl Rules {
     fn read(&self, text: &str) -> UserAgent {
-        let agent = self.agents.first(text);
-        let system = self.systems.first(text);
-        let device = self.devices.first(text);
+        let agent = first(&self.agents, text);
+        let system = first(&self.systems, text);
+        let device = first(&self.devices, text);
         UserAgent {
             name: agent
                 .as_ref()
@@ -157,8 +158,7 @@ impl Rules {
                 .unwrap_or_else(|| panic!("regexes.yaml: `{line}` before any rule"))
                 .insert(key, value);
         }
-        let mut take =
-            |name: &str, keys: [&'static str; 5]| RuleList::new(lists.remove(name).unwrap_or_default(), keys);
+        let mut take = |name: &str, keys: [&'static str; 5]| compile(lists.remove(name).unwrap_or_default(), keys);
         Rules {
             agents: take(
                 "user_agent_parsers",
@@ -183,15 +183,6 @@ impl Rules {
             devices: take("device_parsers", ["device_replacement", "", "", "", ""]),
         }
     }
-}
-
-/// uap-core's rules are long alternations; the regex crate's limits are sized for hand-written patterns.
-const SIZE: usize = 64 << 20;
-
-/// One list: its rules in order, and a set over them that names which match.
-struct RuleList {
-    set: RegexSet,
-    rules: Vec<Rule>,
 }
 
 struct Rule {
@@ -223,52 +214,43 @@ impl Match {
     }
 }
 
-impl RuleList {
-    fn new(entries: Vec<HashMap<&str, String>>, keys: [&'static str; 5]) -> RuleList {
-        let mut patterns = Vec::with_capacity(entries.len());
-        let mut rules = Vec::with_capacity(entries.len());
-        for mut e in entries {
-            let source = e.remove("regex").expect("regexes.yaml: a rule with no regex");
-            let pattern = match e.get("regex_flag").map(String::as_str) {
-                Some("i") => format!("(?i){source}"),
-                _ => source,
-            };
-            let replacements = keys.map(|k| (!k.is_empty()).then(|| e.get(k).cloned()).flatten());
-            let regex = RegexBuilder::new(&pattern)
-                .size_limit(SIZE)
-                .build()
-                .unwrap_or_else(|err| panic!("regexes.yaml: `{pattern}`: {err}"));
-            patterns.push(pattern);
-            rules.push(Rule { regex, replacements });
-        }
-        let set = RegexSetBuilder::new(&patterns)
-            .size_limit(SIZE)
-            .dfa_size_limit(SIZE)
-            .build()
-            .expect("regexes.yaml: the rules as one set");
-        RuleList { set, rules }
-    }
-
-    /// The first rule that matches `text`, read.
-    fn first(&self, text: &str) -> Option<Match> {
-        let i = self.set.matches(text).into_iter().next()?;
-        let rule = &self.rules[i];
-        let caps = rule.regex.captures(text)?;
-        let group = |n: usize| caps.get(n).map(|m| m.as_str()).filter(|s| !s.is_empty());
-        // A replacement names a group as `$1`; the place's own group fills in where it has none.
-        let fill = |place: usize| -> Option<String> {
-            let out = match &rule.replacements[place] {
-                Some(r) => substitute(r, &group),
-                None => group(place + 1)?.to_string(),
-            };
-            let out = out.trim();
-            (!out.is_empty()).then(|| out.to_string())
-        };
-        Some(Match {
-            name: fill(0),
-            parts: [fill(1), fill(2), fill(3), fill(4)],
+/// Compiles `entries` into one list of rules, in their order.
+fn compile(entries: Vec<HashMap<&str, String>>, keys: [&'static str; 5]) -> Vec<Rule> {
+    // A regex holds one copy of a repeated part for each time the part may repeat, so a limit in the hundreds makes a
+    // rule many times larger and slower. Lifting the limit also lets a rule find a name that lies further into a header
+    // than the limit.
+    let limit = Regex::new(r"\{([01]),\d{3}\}").expect("a valid pattern");
+    entries
+        .into_iter()
+        .map(|e| {
+            let source = limit.replace_all(&e["regex"], "{$1,}");
+            let flags = e.get("regex_flag").map_or(String::new(), |f| format!("(?{f})"));
+            Rule {
+                regex: Regex::new(&format!("{flags}{source}")).unwrap_or_else(|err| panic!("regexes.yaml: {err}")),
+                replacements: keys.map(|k| e.get(k).cloned()),
+            }
         })
-    }
+        .collect()
+}
+
+/// What the first of `rules` that matches `text` reads from it. `None` when no rule matches.
+fn first(rules: &[Rule], text: &str) -> Option<Match> {
+    let rule = rules.iter().find(|rule| rule.regex.is_match(text))?;
+    let caps = rule.regex.captures(text)?;
+    let group = |n: usize| caps.get(n).map(|m| m.as_str()).filter(|s| !s.is_empty());
+    // A replacement names a group as `$1`; the place's own group fills in where it has none.
+    let fill = |place: usize| -> Option<String> {
+        let out = match &rule.replacements[place] {
+            Some(r) => substitute(r, &group),
+            None => group(place + 1)?.to_string(),
+        };
+        let out = out.trim();
+        (!out.is_empty()).then(|| out.to_string())
+    };
+    Some(Match {
+        name: fill(0),
+        parts: [fill(1), fill(2), fill(3), fill(4)],
+    })
 }
 
 /// `template` with each `$1` to `$9` replaced by that group, or by nothing where it did not take part.
@@ -331,5 +313,16 @@ mod tests {
         };
         crate::plan::compile::compile(&pipeline, &crate::plan::fields::SourceMeta::NONE).unwrap();
         assert!(RULES.get().is_some());
+    }
+
+    /// uap-core stops looking for a crawler's name 100 characters in.
+    #[test]
+    fn a_name_far_into_a_header_is_found() {
+        let padding = " .NET CLR 3.0.04506.30;".repeat(12);
+        let ua = rules().read(&format!(
+            "Mozilla/5.0 (compatible;{padding} 80bot/0.71; http://www.80legs.com/spider.html;)"
+        ));
+        assert_eq!((ua.name.as_str(), ua.version.as_deref()), ("80bot", Some("0.71")));
+        assert_eq!(ua.device_name, "Spider");
     }
 }
