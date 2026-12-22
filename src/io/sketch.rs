@@ -17,7 +17,7 @@ use datasketches::theta::{CompactThetaSketch, ThetaSketch, ThetaSketchBuilder};
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
 /// The most one column's sketch holds while its file is written. A sketch keeps at most twice its 4096 entries (the
-/// library's default) before it drops the largest, each a `u64`.
+/// library's default) before it drops the largest. Each entry is a `u64`.
 pub(crate) const SKETCH_BYTES: usize = 2 * 4096 * size_of::<u64>();
 
 /// One column's distinct values in one file, or in a whole table once unioned.

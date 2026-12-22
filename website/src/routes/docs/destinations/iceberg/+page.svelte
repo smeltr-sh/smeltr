@@ -86,8 +86,8 @@
       route.
     </li>
     <li>
-      <code>maintainTable</code> expires snapshots, compacts small files and removes orphan files. Turn
-      it off if another tool maintains the table.
+      <code>maintainTable</code> expires snapshots, compacts small files, removes orphan files and counts
+      distinct values. Turn it off if another tool maintains the table.
     </li>
   </ul>
   <h2 id="sign-in">Grant access</h2>
@@ -210,7 +210,8 @@
   <p>All workers can continue writing to the table.</p>
   <p>
     Setting <code>gc.enabled</code> to <code>false</code> stops snapshot expiry and orphan removal.
-    Smeltr can still compact files. To stop all three tasks, turn off <code>maintainTable</code>.
+    Smeltr can still compact files and count distinct values. To stop all of this, turn off
+    <code>maintainTable</code>.
     Smeltr skips every task for
     <a
       href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html"
@@ -246,6 +247,28 @@
     assigned worker leaves them for the next compaction. The replaced files stay in older snapshots.
     Orphan removal deletes them after those snapshots expire.
   </p>
+  <h3>Distinct-value counts</h3>
+  <p>
+    With <code>maintainTable</code> on, every commit adds its rows to the table’s distinct-value
+    counts. Smeltr stores the counts in the table’s
+    <a href="https://iceberg.apache.org/spec/#table-statistics">statistics</a>, where a query engine
+    can read them to plan queries.
+  </p>
+  <p>
+    If the table held rows before Smeltr began counting, recompute the table’s statistics once with
+    your query engine. In Trino, run
+    <a href="https://trino.io/docs/current/sql/analyze.html"><code>ANALYZE</code></a>. Smeltr logs a
+    warning when a table needs this.
+  </p>
+  <ul>
+    <li>Smeltr counts the first 100 top-level columns that are not structs, lists or maps.</li>
+    <li>Counts are estimates. Deleted rows stay counted until you recompute the statistics.</li>
+    <li>If another tool adds rows without updating the statistics, recompute the statistics.</li>
+    <li>
+      Each commit writes a new statistics file. Orphan removal deletes a statistics file after its
+      snapshot expires.
+    </li>
+  </ul>
   <h3>When files are deleted</h3>
   <ul>
     <li>
@@ -354,7 +377,7 @@
     <dt><strong>another writer changed the table's partition spec</strong></dt>
     <dd>Smeltr reloads the partition scheme and rewrites the records automatically.</dd>
   </dl>
-  <h3>Cleanup warnings</h3>
+  <h3>Maintenance warnings</h3>
   <dl>
     <dt>
       <strong
@@ -376,6 +399,36 @@
     <dd>
       Set <code>write.metadata.delete-after-commit.enabled</code> to <code>true</code> on the table.
       If another tool manages cleanup, disable <code>maintainTable</code>.
+    </dd>
+    <dt>
+      <strong
+        >the table held rows before its distinct-value counts began, so the counts are too low until
+        the table's statistics are recomputed with a query engine: in Trino, run ANALYZE on the table</strong
+      >
+    </dt>
+    <dd>
+      Recompute the table’s statistics once with your query engine. Smeltr keeps the counts current
+      after that.
+    </dd>
+    <dt>
+      <strong
+        >the commit's distinct-value counts could not be added to the table's: the commit goes on
+        without them</strong
+      >
+    </dt>
+    <dd>
+      The rows are written. Check that the destination can read and write the table’s metadata path.
+      Then recompute the table’s statistics, because the counts do not include that commit’s rows.
+    </dd>
+    <dt>
+      <strong
+        >the table's maintenance ran for more than an hour, so its next run and the other tables' runs
+        on this worker started late</strong
+      >
+    </dt>
+    <dd>
+      You do not need to do anything. The run finished. The assigned worker maintains one table at a
+      time. The other tables it maintains waited for this run.
     </dd>
   </dl>
   <h2 id="settings">Settings</h2>

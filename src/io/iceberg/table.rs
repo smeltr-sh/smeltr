@@ -401,7 +401,8 @@ const BLOOM_FILTER_FPP: f64 = 0.01;
 const BLOOM_FILTER_MAX_BYTES: usize = 1 << 20;
 
 /// The most columns whose distinct values a data file sketches. Each costs the file's writer up to
-/// [`crate::io::sketch::SKETCH_BYTES`] of memory while the file is open, and the table's statistics a blob per commit.
+/// [`crate::io::sketch::SKETCH_BYTES`] of memory while the file is open, and adds a blob to the table's statistics at
+/// each commit.
 const SKETCHED_COLUMNS: usize = 100;
 
 const CODEC: &str = "write.parquet.compression-codec";
@@ -1054,9 +1055,9 @@ impl IcebergCommitter {
     }
 
     /// The field ids of the columns whose distinct values each data file sketches: the first [`SKETCHED_COLUMNS`]
-    /// top-level ones that hold a single value, and none unless this worker maintains the table.
+    /// top-level ones of a primitive type, and none in a table the destination does not maintain.
     fn sketched(&self) -> Vec<i32> {
-        if !self.config.changes.maintain_table {
+        if self.maintained.is_none() {
             return Vec::new();
         }
         (self.fit.schema.fields.iter())
@@ -3198,6 +3199,7 @@ mod tests {
             assert_eq!(told, usize::from(s3_tables));
             let committer = committer(&url, &config, &record, &store);
             assert_eq!(committer.maintained.is_some(), !s3_tables, "at {location:?}");
+            assert_eq!(committer.sketched().is_empty(), s3_tables, "at {location:?}");
         }
     }
 

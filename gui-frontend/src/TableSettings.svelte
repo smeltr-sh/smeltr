@@ -72,6 +72,7 @@
       <li>
         Iceberg: expires old snapshots every hour, according to the table's retention settings.
       </li>
+      <li>Iceberg: adds each commit's rows to the table's distinct-value counts.</li>
       <li>Delta: deletes old log entries every hour.</li>
       <li>
         Both: compacts small files every hour, and removes files the table no longer uses once a

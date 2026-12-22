@@ -1466,8 +1466,8 @@ fn file_schema(schema: &Schema) -> Arc<ArrowSchema> {
     Arc::new(ArrowSchema::new_with_metadata(fields, own.metadata().clone()))
 }
 
-/// What the columns' codecs of a file of `schema` hold while a row group is in progress, and its sketches while the
-/// file is open.
+/// The memory that the column codecs of a file of `schema` hold while a row group is in progress, and that its
+/// sketches hold while the file is open.
 pub(crate) fn codec_bytes(schema: &Schema, options: &WriteOptions) -> usize {
     let props = options.properties();
     let file = file_schema(schema);

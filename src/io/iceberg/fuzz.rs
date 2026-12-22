@@ -1941,8 +1941,8 @@ fn mapped<F: std::borrow::Borrow<iceberg::spec::MappedField>>(
     Ok(())
 }
 
-/// Checks that the table's newest statistics count `rows` distinct values in `id`, which every row written holds a
-/// value of its own in: each commit added its rows' sketch to the counts before it.
+/// Checks that the newest statistics count `rows` distinct values in `id`. Every row written has a different `id`, so
+/// each commit added its rows' sketch to the counts before it.
 fn counted_as_written(
     table: &TableMetadata,
     schema: &Schema,
