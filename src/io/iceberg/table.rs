@@ -223,7 +223,7 @@ fn layout(
 ) -> Result<Layout, String> {
     let held = table.lock();
     let partitioner = TablePartitioner::new(&held.fit.spec, &held.fit.schema)?.reading(record, &config.other_keys);
-    let options = WriteSettings::of(&held.fit.metadata.properties, config).parquet;
+    let options = WriteSettings::of(&held.fit.metadata.properties, config).options;
     drop(held);
     let format = match config.other_keys {
         OtherKeys::Each => {
@@ -386,7 +386,7 @@ fn fits(table: &TableMetadata, config: &IcebergDestinationConfig) -> Result<(), 
 /// How the table asks its data files written, as its `write.*` properties say; what they leave unsaid is the
 /// destination's config, or Iceberg's own default where the config has no say.
 struct WriteSettings {
-    parquet: WriterProperties,
+    options: WriterProperties,
     row_group_bytes: usize,
     file_bytes: usize,
 }
@@ -426,19 +426,21 @@ impl WriteSettings {
         let row_group_bytes = positive("write.parquet.row-group-size-bytes").unwrap_or(ROW_GROUP_BYTES);
         let level = property("write.parquet.compression-level").and_then(|v| v.parse().ok());
         let page_bytes = positive("write.parquet.page-size-bytes").unwrap_or(DEFAULT_PAGE_SIZE);
+        let dictionary_bytes = positive("write.parquet.dict-size-bytes").unwrap_or(DICT_SIZE_BYTES);
         let page_rows = positive("write.parquet.page-row-limit").unwrap_or(DEFAULT_DATA_PAGE_ROW_COUNT_LIMIT);
         let version = match property("write.parquet.page-version") {
             Some(v) if v.eq_ignore_ascii_case("v2") => WriterVersion::PARQUET_2_0,
             _ => WriterVersion::PARQUET_1_0,
         };
-        let mut parquet = parquet::properties(codec, level)
+        let mut options = parquet::properties(codec, level)
             .set_statistics_truncate_length(manifest::statistics_length(properties))
-            // A page is never larger than its row group, and zstd's memory is counted for a page of this size.
+            // Neither a page nor a dictionary is larger than its row group, and zstd's memory is counted for the larger of
+            // the two.
             .set_data_page_size_limit(page_bytes.min(row_group_bytes))
             .set_data_page_row_count_limit(page_rows)
             // The writer ends a page only between the batches in which it writes a column.
             .set_write_batch_size(page_rows.min(DEFAULT_WRITE_BATCH_SIZE))
-            .set_dictionary_page_size_limit(positive("write.parquet.dict-size-bytes").unwrap_or(DICT_SIZE_BYTES))
+            .set_dictionary_page_size_limit(dictionary_bytes.min(row_group_bytes))
             .set_writer_version(version);
         for (key, value) in properties {
             let on = value.eq_ignore_ascii_case("true");
@@ -448,18 +450,18 @@ impl WriteSettings {
                     .filter(|p| *p > 0.0 && *p < 1.0)
                     .unwrap_or(BLOOM_FILTER_FPP);
                 let ndv = positive(&format!("write.parquet.bloom-filter-ndv.column.{column}"));
-                parquet = parquet
+                options = options
                     .set_column_bloom_filter_enabled(path(column), true)
                     .set_column_bloom_filter_fpp(path(column), fpp)
                     .set_column_bloom_filter_max_ndv(path(column), bloom_ndv(ndv, fpp, max_bytes));
             } else if let Some(column) = key.strip_prefix(DICTIONARY) {
-                parquet = parquet.set_column_dictionary_enabled(path(column), on);
+                options = options.set_column_dictionary_enabled(path(column), on);
             } else if let Some(column) = key.strip_prefix(STATISTICS).filter(|_| !on) {
-                parquet = parquet.set_column_statistics_enabled(path(column), EnabledStatistics::None);
+                options = options.set_column_statistics_enabled(path(column), EnabledStatistics::None);
             }
         }
         WriteSettings {
-            parquet: parquet.build(),
+            options: options.build(),
             row_group_bytes,
             file_bytes: positive("write.target-file-size-bytes").unwrap_or(config.max_object_bytes),
         }
@@ -1884,7 +1886,7 @@ mod tests {
             (unsaid.row_group_bytes, unsaid.file_bytes),
             (ROW_GROUP_BYTES, config.max_object_bytes)
         );
-        let unsaid = unsaid.parquet;
+        let unsaid = unsaid.options;
         assert_eq!(unsaid.compression(&id), own.compression(&id));
         assert_eq!(unsaid.data_page_size_limit(), 1 << 20);
         assert_eq!(unsaid.data_page_row_count_limit(), 20_000);
@@ -1915,7 +1917,7 @@ mod tests {
             ("write.parquet.bloom-filter-enabled.column.off", "false"),
         ]);
         assert_eq!((said.row_group_bytes, said.file_bytes), (8 << 20, 256 << 20));
-        let said = said.parquet;
+        let said = said.options;
         let zstd = ::parquet::basic::ZstdLevel::try_new(7).unwrap();
         assert_eq!(said.compression(&id), ::parquet::basic::Compression::ZSTD(zstd));
         assert_eq!(said.data_page_size_limit(), 64 << 10);
@@ -1936,20 +1938,20 @@ mod tests {
         assert_eq!(bloom(&id), Some((BLOOM_FILTER_FPP, most)));
         assert_eq!(bloom(&ColumnPath::from("off")), None);
 
-        // A page size past the row group's size is cut to the row group's size. A value that does not parse takes
+        // A page or dictionary size past the row group's size is cut to the row group's size. A value that does not parse takes
         // Iceberg's default.
         let odd = of(&[
             ("write.parquet.row-group-size-bytes", "4096"),
             ("write.parquet.page-size-bytes", "1099511627776"),
             ("write.parquet.page-row-limit", "0"),
             ("write.parquet.page-version", "v9"),
-            ("write.parquet.dict-size-bytes", "-1"),
+            ("write.parquet.dict-size-bytes", "1099511627776"),
             (CODEC, "brotli"),
         ])
-        .parquet;
+        .options;
         assert_eq!(odd.data_page_size_limit(), 4096);
         assert_eq!(odd.data_page_row_count_limit(), 20_000);
-        assert_eq!(odd.dictionary_page_size_limit(), 2 << 20);
+        assert_eq!(odd.dictionary_page_size_limit(), 4096);
         assert_eq!(odd.writer_version(), WriterVersion::PARQUET_1_0);
         assert_eq!(odd.compression(&id), own.compression(&id));
     }

@@ -1426,12 +1426,13 @@ pub(crate) fn codec_bytes(schema: &Schema, props: &WriterProperties) -> usize {
     columns_codec_bytes(converted.num_columns(), props)
 }
 
-/// What the codecs of `columns`, written with `props`, hold while a row group is in progress. Each column compresses its pages
-/// with a codec of its own, and zstd's keeps its context between pages.
+/// What the codecs of `columns`, written with `props`, hold while a row group is in progress. Each column compresses its
+/// pages and its dictionary with a codec of its own, and a zstd codec keeps its context between pages.
 fn columns_codec_bytes(columns: usize, props: &WriterProperties) -> usize {
     match props.compression(&ColumnPath::new(Vec::new())) {
         Codec::ZSTD(level) => {
-            columns * crate::io::files::zstd_bytes(level.compression_level(), Some(props.data_page_size_limit()))
+            let page = props.data_page_size_limit().max(props.dictionary_page_size_limit());
+            columns * crate::io::files::zstd_bytes(level.compression_level(), Some(page))
         }
         _ => 0,
     }
@@ -2395,6 +2396,18 @@ pub(crate) mod tests {
         assert_eq!(w.codec_bytes(), 0, "no row group in progress");
         w.write(&rows(&schema, &["a", "b"]));
         let page = WriterProperties::default().data_page_size_limit();
+        let of = |page_bytes, dictionary_bytes| {
+            let props = properties(Compression::Zstd(19), None)
+                .set_data_page_size_limit(page_bytes)
+                .set_dictionary_page_size_limit(dictionary_bytes)
+                .build();
+            codec_bytes(&schema, &props)
+        };
+        assert!(
+            of(8192, 2 * page) > of(8192, 8192),
+            "a dictionary past the page size counts"
+        );
+        assert_eq!(of(8192, 2 * page), of(2 * page, 8192));
         let columns = ArrowSchemaConverter::new().convert(&w.file).unwrap().num_columns();
         assert_eq!(w.codec_bytes(), columns * crate::io::files::zstd_bytes(19, Some(page)));
         w.take_row_group();

@@ -47,6 +47,7 @@ use object_store::{
     UploadPart, WriteMultipart,
 };
 use parquet::file::metadata::ParquetMetaData;
+use parquet::file::properties::WriterProperties;
 use tokio_util::bytes::Bytes;
 
 use super::other_keys::Parts;
@@ -55,7 +56,6 @@ use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejecti
 use crate::core::column::DataType;
 use crate::io::settings::Records;
 use crate::plan::config::Payload;
-use ::parquet::file::properties::WriterProperties;
 
 /// Files open per destination, across its encoders. An encoder that has files open and would open one more closes its
 /// least recently written first; one with none opens one whatever the others hold.

@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use arrow_array::{Array, ArrayRef, StringArray};
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
+use parquet::file::properties::WriterProperties;
 use roaring::RoaringTreemap;
 use serde_json::{Value, json};
 
@@ -26,7 +27,6 @@ use crate::io::files::{DataFile, MAX_CONFLICT_RETRIES, Partition};
 use crate::io::parquet::FileWriter;
 use crate::io::table::Maintenance;
 use crate::memory_bank::MemoryGrant;
-use ::parquet::file::properties::WriterProperties;
 
 /// The options the destination writes the table's files with, which its rewrites use too.
 #[derive(Clone)]
