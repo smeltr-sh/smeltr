@@ -18,6 +18,7 @@
   /** How long after the last keystroke the leader is asked. */
   const SETTLE_MS = 150;
 
+  let panel = $state<HTMLElement>();
   let body = $state<HTMLElement>();
   let hits = $state.raw<DocsHitDto[] | null>(null);
 
@@ -64,6 +65,13 @@
     }
   });
 
+  // The panel takes the focus so that Escape goes to it. Otherwise Escape would close a dialog beneath and lose its
+  // draft.
+  $effect(() => {
+    if (docs.focus) panel?.focus();
+    docs.focus = false;
+  });
+
   /** A section's id here, apart from the GUI's own. */
   function idOf(section: string): string {
     return `docs-${section}`;
@@ -95,7 +103,13 @@
 {/snippet}
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-<aside class="docs-panel" aria-label="Docs" onkeydowncapture={onkeydown}>
+<aside
+  class="docs-panel"
+  aria-label="Docs"
+  tabindex="-1"
+  bind:this={panel}
+  onkeydowncapture={onkeydown}
+>
   <div class="bar">
     <button
       type="button"
@@ -130,7 +144,7 @@
   >
     {#if reading && page}
       <div class="where">
-        <button type="button" class="link" onclick={() => (docs.contents = true)}
+        <button type="button" class="link" onclick={() => (docs.contents = docs.focus = true)}
           >{group?.title ?? 'Docs'}</button
         >
         <a href="{SITE}{page.path}" target="_blank" rel="noopener">Open on smeltr.sh &nearr;</a>
@@ -174,7 +188,7 @@
         {@const headings = page.sections.filter((s) => s.level === 2 && s.id)}
         <h2>{page.title}</h2>
         {#if headings.length}
-          <details class="toc">
+          <details class="toc" bind:open={at!.toc}>
             <summary>On this page</summary>
             {#each headings as s (s.id)}
               {@render entry({ href: `${page.path}#${s.id}`, title: firstLineText(s.heading) })}
@@ -207,6 +221,7 @@
     background: var(--panel);
     border-left: 1px solid var(--border);
     font-size: var(--text-body);
+    outline: none;
   }
 
   @media (max-width: 64rem) {

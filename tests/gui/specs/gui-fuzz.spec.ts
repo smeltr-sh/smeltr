@@ -5,6 +5,7 @@
 // - no control is locked except on a viewer's page in the app;
 // - every control that looks usable is the topmost thing at its own center, so a click reaches it;
 // - a field clicked and typed into takes both the focus and the text;
+// - the docs panel shows the page and section a person asked for, and Escape closes it alone (`moves/docs.ts`);
 // - the page throws nothing, logs no error, and the leader answers nothing with a 5xx.
 //
 // A failure names its seed and the steps that led there. `SMELTR_FUZZ_SEED=n` replays one; `SMELTR_FUZZ_SEEDS=n`
@@ -34,6 +35,7 @@ import {
 } from '../gui-fuzz';
 import { CLIENT_ID, CLIENT_SECRET, Provider } from '../oidc';
 import { CLICKABLE, TYPEABLE, listen, onScreen, screen, topLayer } from '../onscreen';
+import { visitDocs } from '../moves/docs';
 import { recordReached } from '../run';
 
 /** Where a walk may start before it has seen a link: each tab, the authoring pages behind the scope chip, and what
@@ -90,6 +92,8 @@ type Walk = {
   problems: string[];
   links: Set<string>;
   signIns: number;
+  /** The options reached so far, for the coverage spec. */
+  reached: Set<string>;
 };
 
 /** Configures `leader` to sign people in through `provider`, with a group whose role gives `level` in `area`. */
@@ -298,6 +302,14 @@ async function step(walk: Walk, action: Action): Promise<string | Nothing> {
       await page.keyboard.press(key);
       return `tab ${presses}, ${key}`;
     }
+    case 'docs': {
+      // With the session lost, whatever is asked of the leader next brings the sign-in screen.
+      const signedIn = (await page.context().cookies()).length > 0;
+      if (!signedIn || (await screen(page)) !== 'app') return { nothing: 'docs: not in the app' };
+      const did = await visitDocs(page, rng, walk.problems, (selector) => controls(page, selector));
+      for (const move of did) walk.reached.add(`docs:${move}`);
+      return did.length > 0 ? `docs: ${did.join(', ')}` : { nothing: 'docs: nothing opens them' };
+    }
     case 'sign-in':
       await signIn(walk);
       return `sign in (${await screen(page)})`;
@@ -328,7 +340,7 @@ async function next(walk: Walk): Promise<Action> {
   // Few screens hold a choice, so one on screen is chosen from often, or a run of seeds might never choose.
   if ((await controls(walk.page, CHOICES)).length > 0 && walk.rng.chance(2)) return 'choose';
   const action = walk.rng.pick(ACTIONS);
-  if (action === 'lose-session' && !walk.rng.chance(3)) return 'click';
+  if (action === 'lose-session' && !walk.rng.chance(2)) return 'click';
   return action;
 }
 
@@ -371,6 +383,7 @@ async function walk(seed: number, browser: Browser, leader: Leader, api: Api | n
       problems: [],
       links: new Set(),
       signIns: 0,
+      reached,
     };
     listen(page, leader, state.problems);
     await page.goto(`${leader.url}/${start}`);

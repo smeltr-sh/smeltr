@@ -93,10 +93,26 @@ test("a new source's docs open beside its dialog, which keeps its draft", async 
   const docs = (await panel(admin).boundingBox())!;
   expect(form.x + form.width).toBeLessThanOrEqual(docs.x);
 
-  await panel(admin).getByRole('link', { name: 'Open on smeltr.sh' }).focus();
-  await admin.keyboard.press('Escape');
-  await expect(panel(admin)).toHaveCount(0);
-  await expect(id).toHaveValue('orders');
+  // Escape closes the docs and not the dialog, wherever in the docs the person was last.
+  const lastAt = [
+    async () => {},
+    () => panel(admin).locator('section p').first().click(),
+    async () => {
+      await panel(admin).getByRole('button', { name: 'Contents' }).click();
+      await panel(admin).getByRole('link', { name: 'Overview' }).first().click();
+      await expect(title(admin, 'Smeltr documentation')).toBeVisible();
+    },
+    () => panel(admin).getByRole('link', { name: 'Open on smeltr.sh' }).focus(),
+  ];
+  for (const go of lastAt) {
+    if (!(await panel(admin).isVisible()))
+      await dialog.getByRole('link', { name: 'Docs', exact: true }).click();
+    await expect(title(admin, 'Kafka')).toBeVisible();
+    await go();
+    await admin.keyboard.press('Escape');
+    await expect(panel(admin)).toHaveCount(0);
+    await expect(id).toHaveValue('orders');
+  }
 });
 
 test("a step's docs open from its header", async ({ admin, api, leader }) => {

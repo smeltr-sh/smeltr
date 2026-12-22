@@ -8,8 +8,9 @@ import type { Route } from './nav';
 /** Where the docs are published. A docs link holds its address there, so it also opens in a tab of its own. */
 export const SITE = 'https://smeltr.sh';
 
-/** A place in the docs: a page, and a section of it by id. Coming back to one returns to how far it was scrolled. */
-type Place = { path: string; section: string; scroll?: number };
+/** A place in the docs: a page, and a section of it by id. Coming back to one restores how far it was scrolled,
+ * and unfolds On this page (`toc`) if it was unfolded. */
+type Place = { path: string; section: string; scroll?: number; toc?: boolean };
 
 /** What the panel shows. It lives here rather than in the panel because the panel is drawn afresh when a dialog opens
  * over the page: everything outside an open dialog is inert, so the dialog draws the panel itself. */
@@ -22,6 +23,8 @@ class Docs {
   page = $state.raw<DocsPageDto | null>(null);
   query = $state('');
   contents = $state(false);
+  /** Whether the panel is to take the focus, as it does when a place opens, but not when a dialog draws it afresh. */
+  focus = $state(false);
   /** The open dialogs, the topmost last. */
   dialogs = $state.raw<string[]>([]);
 
@@ -55,6 +58,7 @@ class Docs {
     this.at = place;
     this.query = '';
     this.contents = false;
+    this.focus = place !== null;
   }
 }
 
