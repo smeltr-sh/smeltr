@@ -271,7 +271,14 @@
       <ConnectorAccess store="eventHubs" value={destination} show="advanced" />
       <Field field="compression" label="compression">
         {#snippet help()}
-          How each batch is compressed. gzip is recommended if your Event Hubs tier supports it.
+          How each batch is compressed. gzip is recommended on the Premium and Dedicated tiers.
+          Other tiers do not support it. See Microsoft's
+          <a
+            class="link"
+            href="https://learn.microsoft.com/azure/event-hubs/azure-event-hubs-apache-kafka-overview#compression"
+            target="_blank"
+            rel="noreferrer">Kafka compression for Event Hubs</a
+          >.
         {/snippet}
         <select
           value={destination.compression ?? 'none'}
