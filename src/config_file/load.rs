@@ -1462,7 +1462,7 @@ mod tests {
     }
 
     #[test]
-    fn a_delta_source_starts_afresh_on_another_table() {
+    fn a_table_source_starts_afresh_on_another_table() {
         let place = |table: serde_json::Value| {
             let mut source =
                 serde_json::json!({"id": "log", "type": "delta", "fields": [{"name": "id", "type": "i64"}]});
@@ -1483,6 +1483,17 @@ mod tests {
         let one = in_workspace("https://dbc-1.cloud.databricks.com");
         assert_eq!(one, in_workspace("https://dbc-1.cloud.databricks.com/"));
         assert_ne!(one, in_workspace("https://dbc-2.cloud.databricks.com"));
+        let iceberg = |field: &str, value: &str| {
+            let mut table = serde_json::json!({"type": "iceberg", "catalog": "https://catalog.example.com",
+                "warehouse": "lake", "namespace": "web", "table": "log"});
+            table[field] = value.into();
+            place(table)
+        };
+        let one = iceberg("table", "log");
+        assert_eq!(one, iceberg("catalog", "https://catalog.example.com/"));
+        for field in ["catalog", "warehouse", "namespace", "table"] {
+            assert_ne!(one, iceberg(field, "https://other.example.com"), "{field}");
+        }
     }
 
     /// A source on another port reads there, and one naming its kind's own port reads where one naming none does.

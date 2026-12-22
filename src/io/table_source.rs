@@ -635,6 +635,16 @@ pub(crate) mod tests {
         }
     }
 
+    /// The progress of a source of `log` whose files each lapse until it gives them up.
+    pub(crate) fn lapsing(log: impl TableLog) -> Progress {
+        let ledgers = crate::io::ledger::tests::folder("table-lapsing");
+        let queue = TableQueue::new("t", log, POLL, &MemoryBank::new(1 << 28), &ledgers);
+        for _ in 0..=MAX_LAPSES {
+            receive(&queue, 10, Duration::ZERO);
+        }
+        queue.take_progress().unwrap()
+    }
+
     /// The progress of a source that has read every commit before `version`.
     pub(crate) fn at_commit(version: i64) -> Progress {
         Progress {

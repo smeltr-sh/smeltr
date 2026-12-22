@@ -355,8 +355,10 @@ impl TableLog for IcebergLog {
         };
         let there = match read {
             Read::Table(version) => {
-                let snapshots = &table.metadata.snapshots;
-                match snapshots.iter().rfind(|s| s.sequence_number == version) {
+                // Every snapshot made before the table was upgraded from format version 1 has the version 0, so several
+                // can share a version. Main's newest of them is the one to find.
+                let mut snapshots = table.main.iter().chain(&table.metadata.snapshots);
+                match snapshots.find(|s| s.sequence_number == version) {
                     Some(snapshot) => self.whole(&table, snapshot, each)?,
                     // The table had no snapshot yet.
                     None if version == 0 && table.at(0)?.is_none() => {}
@@ -416,11 +418,13 @@ impl TableLog for IcebergLog {
     }
 
     fn gone(&self, file: &File) -> Result<Option<String>, String> {
-        let deletes = file.deletes.deletes.of(&file.data)?;
-        let paths = std::iter::once(file.data.as_ref())
+        // A file in another bucket, or whose deletes cannot be matched, is one the source cannot read, not one that is
+        // gone.
+        let deletes = file.deletes.deletes.of(&file.data).unwrap_or_default();
+        let paths: Vec<_> = std::iter::once(file.data.as_ref())
             .chain(deletes)
-            .map(|f| self.location.key_of(&f.entry.file_path))
-            .collect::<Result<Vec<_>, String>>()?;
+            .filter_map(|f| self.location.key_of(&f.entry.file_path).ok())
+            .collect();
         table_source::missing(&self.objects, &paths)
     }
 
@@ -481,7 +485,7 @@ mod tests {
     use super::*;
     use crate::fuzz::{Coverage, Rng};
     use crate::io::object_source::ObjectSource;
-    use crate::io::table_source::tests::{POLL, at_commit, keep, read, stopped};
+    use crate::io::table_source::tests::{POLL, at_commit, keep, lapsing, read, stopped};
     use crate::io::{Progress, Source};
 
     /// Reads `id` and `body` of `lake`'s table from the start position `start`.
@@ -745,6 +749,26 @@ mod tests {
         lake.change(|table| table.table_uuid = "another".to_string());
         let replaced = stopped(opened, at_commit(4));
         assert!(replaced.contains("another table replaced it"), "{replaced}");
+    }
+
+    #[test]
+    fn a_table_upgraded_from_version_1_is_read_on_its_main_branch() {
+        let mut lake = Lake::new(FORMAT_VERSION);
+        lake.append(&[1]);
+        lake.append(&[2]);
+        lake.roll_back(1);
+        lake.change(|table| table.snapshots.iter_mut().for_each(|s| s.sequence_number = 0));
+        assert_eq!(read(&mut earliest(&lake), 1), [1]);
+    }
+
+    #[test]
+    fn a_file_in_another_bucket_is_skipped_and_the_source_goes_on() {
+        let mut lake = Lake::new(FORMAT_VERSION);
+        let mut elsewhere = lake.rows(&[1]);
+        elsewhere.file_path = "s3://elsewhere/a.parquet".to_string();
+        lake.commit("append", vec![elsewhere], &[], &[]);
+        let given_up = lapsing(lake.log(config(&lake, StartPosition::Earliest)));
+        assert_eq!(given_up.cursor, at_commit(2).cursor);
     }
 
     #[test]

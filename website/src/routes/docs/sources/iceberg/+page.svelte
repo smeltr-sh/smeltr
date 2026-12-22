@@ -72,7 +72,9 @@
       It uses Iceberg <a href="https://iceberg.apache.org/spec/#format-versioning">format version</a
       > 2 or 3.
     </li>
-    <li>Its data files are Parquet.</li>
+    <li>
+      Its data files are Parquet with Iceberg field ids. The source skips a data file without them.
+    </li>
     <li>It is not encrypted.</li>
   </ul>
   <p>Grant the source read access to both services:</p>
@@ -285,9 +287,10 @@
     or a move to another worker loses none.
   </p>
   <p>
-    The source's progress belongs to its id and to its table. Give the source another id or another
-    table, and it starts again from <code>start</code>. Changing any other setting keeps its
-    progress.
+    The source's progress belongs to its id and to its table. Change the source's id, <code
+      >catalog</code
+    >, <code>warehouse</code>, <code>namespace</code> or <code>table</code>, and it starts again
+    from <code>start</code>. Changing any other setting keeps its progress.
   </p>
   <p>
     Once you remove the source and deploy, the leader forgets its progress. If you bring the source

@@ -137,8 +137,8 @@ impl Lake {
         objects::runtime().unwrap().block_on(self.store.delete(&key)).unwrap();
     }
 
-    /// Commits a snapshot of `operation` that adds `added` and `deletes`, and removes the files `removed`, and gives its
-    /// sequence number. A file's new deletion vector takes the place of the one it had.
+    /// Commits a snapshot of `operation` that adds `added` and `deletes`, and removes the files `removed`, and gives
+    /// its sequence number. A file's new deletion vector takes the place of the one it had.
     pub(crate) fn commit(
         &mut self,
         operation: &str,

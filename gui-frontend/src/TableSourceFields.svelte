@@ -1,6 +1,6 @@
 <!--
-  A Delta or Iceberg source's form: its table (`DeltaTable` or `IcebergTable`), where it starts, and the table's columns, which
-  Read columns has a worker in its group read. Under Advanced: what it sends of rewritten files, how
+  A Delta or Iceberg source's form: its table (`DeltaTable` or `IcebergTable`), where it starts, and the table's
+  columns, which Read columns has a worker in its group read. Under Advanced: what it sends of rewritten files, how
   often it looks for commits, and where the table's storage is reached.
 -->
 <script lang="ts">

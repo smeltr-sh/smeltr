@@ -9,8 +9,8 @@ import { tlsRefusal } from './http';
 
 export type IcebergDestination = Extract<DestinationDto, { type: 'iceberg' }>;
 
-/** How the source or destination signs in to its catalog: as no one, with a bearer token, with OAuth client credentials, or
- * with AWS signatures. One choice, so the form never names two at once. */
+/** How the source or destination signs in to its catalog: as no one, with a bearer token, with OAuth client
+ * credentials, or with AWS signatures. One choice, so the form never names two at once. */
 export type CatalogSignIn = 'none' | 'token' | 'client' | 'aws';
 
 export const SIGN_INS: Record<CatalogSignIn, string> = {
