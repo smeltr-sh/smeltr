@@ -102,7 +102,8 @@
         onsubmit?.();
       }}
     >
-      <h2 class="uppercase-label" id={titleId}>
+      <!-- Named by the title alone, without the button and the link beside it. -->
+      <h2 class="uppercase-label" id={titleId} aria-label={title}>
         {#if onback}
           <button type="button" class="icon back" aria-label="Back" onclick={onback}
             >&lsaquo;</button
