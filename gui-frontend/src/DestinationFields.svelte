@@ -834,7 +834,8 @@
         {#snippet help()}
           How each file is compressed. The file name's extension shows the compression. Parquet and
           Avro compress inside the file, so they keep their <code>.parquet</code> and
-          <code>.avro</code> extensions. zstd is strongly recommended for both compression ratio and speed.
+          <code>.avro</code> extensions. zstd is strongly recommended for its balance of compression ratio
+          and speed.
         {/snippet}
         <select
           value={o.compression ?? 'gzip'}

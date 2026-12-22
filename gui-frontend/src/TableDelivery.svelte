@@ -55,8 +55,8 @@
 
 <Field field="compression" label="compression">
   {#snippet help()}
-    How each Parquet file compresses its columns. zstd is strongly recommended for both compression
-    ratio and speed.
+    How each Parquet file compresses its columns. zstd is strongly recommended for its balance of
+    compression ratio and speed.
   {/snippet}
   <select
     value={d.compression ?? 'zstd'}
