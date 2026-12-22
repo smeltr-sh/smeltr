@@ -1,9 +1,20 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { docs, docsFor, docsOfType, groupOf, sectionText, snippetText } from './docs.svelte';
+import {
+  docs,
+  docsFor,
+  docsOfType,
+  groupOf,
+  partsOf,
+  sectionText,
+  settingId,
+  snippetText,
+} from './docs.svelte';
 import { DESTINATION_TYPES } from './destinations';
 import { parseRoute } from './nav';
 import { SOURCE_TYPES } from './sources';
 import { STEP_TYPES } from './pipeline';
+import connectors from '../../website/src/lib/connector-reference.json';
+import steps from '../../website/src/lib/step-reference.json';
 
 describe('docsOfType', () => {
   it('finds a page of its own for every source and destination type', () => {
@@ -80,4 +91,34 @@ it('snippetText leaves the words of a piece of Markdown', () => {
       '…tls.\n\n## Set it\n\n1\\. Use `host` in **[the form](/docs/x)**.\n\n| a | --- |…',
     ),
   ).toBe('…tls. 1. Use host in the form. a …');
+});
+
+it('partsOf gives each setting a part of its own', () => {
+  const text =
+    '## Settings\n\nSee below.\n\n`brokers`  string required\n\nThe brokers.\n\n`start`  position\n\n`earliest`\n\nThe oldest.';
+  const page = {
+    path: '/docs/sources/kafka',
+    title: 'Kafka',
+    sections: [{ id: 'settings', level: 2, heading: 'Settings', text }],
+  };
+  expect(partsOf(page).map((p) => p.id)).toEqual(['settings', 'setting:brokers', 'setting:start']);
+  expect(partsOf(page)[2].text).toContain('The oldest.');
+});
+
+it('every setting a form names has its entry in the docs', () => {
+  const documented = new Set(
+    [...JSON.stringify([connectors, steps]).matchAll(/"name":"([^"]+)"/g)].map((m) =>
+      settingId(m[1]),
+    ),
+  );
+  const forms = import.meta.glob<string>(
+    [
+      './{Source,SqlSource,Destination,Delta,SchemaRegistry,Tls}Fields.svelte',
+      './{KafkaSecurity,ConnectorAccess,RequestDelivery,RequestCompression,StepEditor}.svelte',
+    ],
+    { query: '?raw', import: 'default', eager: true },
+  );
+  const named = Object.values(forms).flatMap((form) => [...form.matchAll(/\bfield="([^"]+)"/g)]);
+  expect(named.length).toBeGreaterThan(100);
+  for (const [, field] of named) expect(documented, field).toContain(settingId(field));
 });

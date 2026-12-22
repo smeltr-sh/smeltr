@@ -516,6 +516,8 @@ with. They match its build, and reading them needs no internet access.
 
 - **Docs** in the top bar opens the docs of the page the person is on.
   **Docs** beside a source's, destination's or step's type opens that type's.
+- **Read more** under a `?`'s text opens the docs of the form or page the `?` is
+  on. A setting's `?` opens them at that setting.
 - The panel stays open as the person moves around the GUI. A dialog
   draws the panel beside itself, since nothing behind a dialog can be used.
 - Its contents are the website sidebar's, from one list both read
