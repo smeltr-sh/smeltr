@@ -1,7 +1,7 @@
 // The docs panel's state (`DocsPanel.svelte`), and which docs page each part of the GUI opens in it.
 
 import { destinations, sources } from '../../website/src/lib/docs-nav/connections';
-import { docsGroups, type Entry, type Group, type Link } from '../../website/src/lib/docs-nav/nav';
+import { docsGroups, pagesOf, type Group } from '../../website/src/lib/docs-nav/nav';
 import type { DocsPageDto, DocsSectionDto } from './api';
 import type { Route } from './nav';
 
@@ -68,14 +68,9 @@ export function follow(e: MouseEvent) {
   docs.open(link.slice(SITE.length));
 }
 
-/** The pages a sidebar entry holds. */
-export function pagesOf(entry: Entry): Link[] {
-  return 'href' in entry ? [entry] : entry.links;
-}
-
 /** The sidebar group that holds the page at `path`. */
 export function groupOf(path: string): Group | undefined {
-  return docsGroups.find((g) => g.links.some((e) => pagesOf(e).some((l) => l.href === path)));
+  return docsGroups.find((g) => pagesOf(g).some((l) => l.href === path));
 }
 
 /** A section's Markdown as the panel shows it: under a title of the panel's own, without the images, which only the

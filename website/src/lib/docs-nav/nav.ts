@@ -6,6 +6,11 @@ export type Entry = Link | { title: string; links: Link[] };
 /** A sidebar group. It starts folded, except on its own pages, and folds or opens on a click. */
 export type Group = { title: string; links: Entry[] };
 
+/** The pages a sidebar group or entry holds. */
+export function pagesOf(at: Group | Entry): Link[] {
+  return 'href' in at ? [at] : at.links.flatMap(pagesOf);
+}
+
 /** The Pipeline reference pages, one per step type, in order of title. */
 export const stepPages = [
   { href: '/docs/steps/call', title: 'Call' },

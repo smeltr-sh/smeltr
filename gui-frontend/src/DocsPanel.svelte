@@ -7,13 +7,13 @@
 <script lang="ts">
   import { docsPage, searchDocs, type DocsHitDto } from './api';
   import CrossButton from './CrossButton.svelte';
-  import { docs, follow, groupOf, pagesOf, sectionText, SITE, snippetText } from './docs.svelte';
+  import { docs, follow, groupOf, sectionText, SITE, snippetText } from './docs.svelte';
   import { reported } from './errors.svelte';
   import Markdown from './Markdown.svelte';
   import { firstLineText } from './markdown';
   import MenuIcon from './MenuIcon.svelte';
   import SearchBox from './SearchBox.svelte';
-  import { docsGroups, type Link } from '../../website/src/lib/docs-nav/nav';
+  import { docsGroups, pagesOf, type Link } from '../../website/src/lib/docs-nav/nav';
 
   /** How long after the last keystroke the leader is asked. */
   const SETTLE_MS = 150;
