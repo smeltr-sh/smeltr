@@ -53,6 +53,7 @@
   import LimitedInput from './LimitedInput.svelte';
   import { exactBytes } from './bytes';
   import {
+    fileCompression,
     httpModified,
     isCloud,
     logAnalyticsModified,
@@ -90,7 +91,7 @@
     if (d.type !== 'kafka') return false;
     return (
       hasProps(d) ||
-      (d.compression ?? 'none') !== 'none' ||
+      (d.compression ?? 'zstd') !== 'zstd' ||
       d.compressionLevel !== undefined ||
       (d.acks ?? 'all') !== 'all' ||
       d.idempotent === true ||
@@ -174,7 +175,7 @@
           worker.
         {/snippet}
         <select
-          value={destination.compression ?? 'none'}
+          value={destination.compression ?? 'zstd'}
           onchange={(e) => {
             if (destination.type === 'kafka') {
               destination.compression = e.currentTarget.value as Compression;
@@ -189,7 +190,7 @@
       </Field>
       <CompressionLevel
         value={destination}
-        codec={destination.compression ?? 'none'}
+        codec={destination.compression ?? 'zstd'}
         by="librdkafka"
       />
       <Field optional field="acks" label="acks">
@@ -274,7 +275,14 @@
       <ConnectorAccess store="eventHubs" value={destination} show="advanced" />
       <Field field="compression" label="compression">
         {#snippet help()}
-          Compresses each batch sent to Event Hubs, when the namespace takes gzip.
+          How each batch is compressed. gzip is recommended on the Premium and Dedicated tiers.
+          Other tiers do not support it. See Microsoft's
+          <a
+            class="link"
+            href="https://learn.microsoft.com/azure/event-hubs/azure-event-hubs-apache-kafka-overview#compression"
+            target="_blank"
+            rel="noreferrer">Kafka compression for Event Hubs</a
+          >.
         {/snippet}
         <select
           value={destination.compression ?? 'none'}
@@ -839,15 +847,15 @@
       {/if}
       <Field field="compression" label="compression">
         {#snippet help()}
-          How each object is compressed; the key's extension says which. Parquet and Avro compress
-          inside the file.
+          How each file is compressed. The file name's extension shows the compression. Parquet and
+          Avro compress inside the file, so they keep their <code>.parquet</code> and
+          <code>.avro</code> extensions. For Parquet, zstd is strongly recommended for its balance of
+          compression ratio and speed.
         {/snippet}
         <select
-          value={o.compression ?? 'gzip'}
+          value={fileCompression(o)}
           onchange={(e) => {
-            const v = e.currentTarget.value as Compression;
-            if (v === 'gzip') delete o.compression;
-            else o.compression = v;
+            o.compression = e.currentTarget.value as Compression;
             delete o.compressionLevel;
           }}
         >
@@ -860,7 +868,7 @@
       </Field>
       <CompressionLevel
         value={o}
-        codec={o.compression ?? 'gzip'}
+        codec={fileCompression(o)}
         by={o.format === 'parquet' ? 'parquet' : 'smeltr'}
       />
       {#if isCloud(o)}
