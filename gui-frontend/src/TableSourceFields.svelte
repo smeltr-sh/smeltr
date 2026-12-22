@@ -1,5 +1,5 @@
 <!--
-  A Delta source's form: its table (`DeltaTable`), where it starts, and the table's columns, which
+  A Delta or Iceberg source's form: its table (`DeltaTable` or `IcebergTable`), where it starts, and the table's columns, which
   Read columns has a worker in its group read. Under Advanced: what it sends of rewritten files, how
   often it looks for commits, and where the table's storage is reached.
 -->
@@ -8,6 +8,7 @@
   import Button, { BUSY } from './Button.svelte';
   import DeltaTable from './DeltaTable.svelte';
   import Field from './Field.svelte';
+  import IcebergTable from './IcebergTable.svelte';
   import InlineError from './InlineError.svelte';
   import LimitedInput from './LimitedInput.svelte';
   import SourceColumns, { shownColumns } from './SourceColumns.svelte';
@@ -15,19 +16,27 @@
   import TlsFields from './TlsFields.svelte';
   import { LIMITS, type SourceDto } from './api';
   import { ColumnRun, seconds } from './columnRun.svelte';
-  import { endpointRefusal, storageModified } from './delta';
+  import * as delta from './delta';
+  import * as iceberg from './iceberg';
+  import type { TableSource } from './sources';
   import { fieldsAfter } from './sql';
 
-  let { source }: { source: Extract<SourceDto, { type: 'delta' }> } = $props();
+  let { source }: { source: TableSource } = $props();
 
   const run = new ColumnRun('Read columns', (columns) => {
     source.fields = fieldsAfter(source.fields, columns);
     return columns;
   });
+  let storageModified = $derived(
+    source.type === 'delta' ? delta.storageModified(source) : iceberg.storageModified(source),
+  );
+  let advancedRefusal = $derived(
+    source.type === 'delta' ? delta.endpointRefusal(source) : iceberg.regionRefusal(source),
+  );
   let columns = $derived(shownColumns(run.columns, source.fields));
 </script>
 
-<DeltaTable value={source} show="table" />
+{@render table('table')}
 <TlsFields value={source} farEnd="source" />
 
 <StartAt
@@ -84,13 +93,18 @@
   label="Advanced"
   modified={source.rewrittenFiles !== undefined ||
     source.pollIntervalSecs !== undefined ||
-    storageModified(source)}
-  errors={endpointRefusal(source) ? 1 : 0}
+    storageModified}
+  errors={advancedRefusal ? 1 : 0}
 >
   <Field field="rewrittenFiles" label="rewritten files">
     {#snippet help()}
-      This setting applies only when row tracking is off for the table. When a commit rewrites a
-      file, the new file can mix rows that the commit changed or added with rows that it did not.
+      {#if source.type === 'delta'}
+        This setting applies only when row tracking is off for the table.
+      {:else}
+        This setting applies only when the table's format version is below 3.
+      {/if}
+      When a commit rewrites a file, the new file can mix rows that the commit changed or added with rows
+      that it did not.
       <ul>
         <li>
           <code>read</code>: sends every row of the new file. Rows that the commit did not change
@@ -101,7 +115,8 @@
           it are missed.
         </li>
       </ul>
-      When row tracking is on, the source sends only the rows that the commit changed or added.
+      {#if source.type === 'delta'}When row tracking is on{:else}From version 3{/if}, the source
+      sends only the rows that the commit changed or added.
     {/snippet}
     <select
       bind:value={
@@ -123,8 +138,16 @@
       onchange={(n) => (source.pollIntervalSecs = n)}
     />
   </Field>
-  <DeltaTable value={source} show="advanced" />
+  {@render table('advanced')}
 </Advanced>
+
+{#snippet table(show: 'table' | 'advanced')}
+  {#if source.type === 'delta'}
+    <DeltaTable value={source} {show} />
+  {:else}
+    <IcebergTable value={source} {show} />
+  {/if}
+{/snippet}
 
 <style>
   select {

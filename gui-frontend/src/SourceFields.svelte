@@ -5,6 +5,7 @@
 <script lang="ts">
   import Advanced from './Advanced.svelte';
   import Toggle from './Toggle.svelte';
+  import TableSourceFields from './TableSourceFields.svelte';
   import TlsFields from './TlsFields.svelte';
   import Field from './Field.svelte';
   import Nested from './Nested.svelte';
@@ -21,7 +22,6 @@
   import ReceiverTokens from './ReceiverTokens.svelte';
   import ReceiverSourcetypes from './ReceiverSourcetypes.svelte';
   import LineBreakerField from './LineBreakerField.svelte';
-  import DeltaSourceFields from './DeltaSourceFields.svelte';
   import SqlSourceFields from './SqlSourceFields.svelte';
   import AvroRead from './AvroRead.svelte';
   import LimitedInput from './LimitedInput.svelte';
@@ -59,6 +59,7 @@
     isObjectSource,
     isReceiver,
     isSql,
+    isTable,
     isStream,
     setFraming,
     type ApiSource,
@@ -1395,8 +1396,8 @@
     {@render httpApiFields(source)}
   {:else if source.type === 'oktaLogs'}
     {@render oktaFields(source)}
-  {:else if source.type === 'delta'}
-    <DeltaSourceFields {source} />
+  {:else if isTable(source)}
+    <TableSourceFields {source} />
   {:else if isSql(source)}
     <SqlSourceFields {source} {readAt} {onsaved} />
   {:else if isReceiver(source)}

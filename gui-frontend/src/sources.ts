@@ -150,6 +150,11 @@ export type SqlSource = Extract<SourceDto, { type: 'postgres' | 'mysql' }>;
 export function isSql(s: SourceDto): s is SqlSource {
   return s.type === 'postgres' || s.type === 'mysql';
 }
+/** A source that reads a table's files. */
+export type TableSource = Extract<SourceDto, { type: 'iceberg' | 'delta' }>;
+export function isTable(s: SourceDto): s is TableSource {
+  return s.type === 'iceberg' || s.type === 'delta';
+}
 /** A source read as a Kafka consumer: Kafka's own, or Event Hubs through its Kafka endpoint. */
 export type StreamSource = Extract<SourceDto, { type: 'kafka' | 'eventHubs' }>;
 export function isStream(s: SourceDto): s is StreamSource {
@@ -177,6 +182,7 @@ export function reads(s: SourceDto): string {
   if (s.type === 'metrics') return `every ${s.bucketSeconds}s`;
   if (s.type === 'httpApi') return s.url;
   if (s.type === 'oktaLogs') return 'System Log';
+  if (s.type === 'iceberg') return `${s.namespace}.${s.table}`;
   if (s.type === 'delta') return s.unityCatalog?.table ?? s.location ?? '';
   if (isSql(s)) return `${s.database}: ${s.mode.type}`;
   if (isReceiver(s)) return `:${s.port}${RECEIVER_PATHS[s.type](s)}`;
@@ -199,6 +205,7 @@ export const SOURCE_TYPES: CatalogType<SourceType, SourceKind>[] = (
     ['oktaLogs', 'Identity'],
     ['postgres', 'Databases'],
     ['mysql', 'Databases'],
+    ['iceberg', 'Tables'],
     ['delta', 'Tables'],
     ['httpReceiver', 'Web'],
     ['hecReceiver', 'Log analytics'],
@@ -233,6 +240,7 @@ export function blankSource(type: SourceType, taken: string[]): SourceDto {
   if (type === 'sftp') return { id, type, host: '', username: '', password: '', hostKey: '' };
   if (type === 'httpApi') return { id, type, url: '' };
   if (type === 'oktaLogs') return { id, type, org: '', clientId: '', privateKey: '' };
+  if (type === 'iceberg') return { id, type, catalog: '', namespace: '', table: '', fields: [] };
   if (type === 'delta') return { id, type, location: '', fields: [] };
   if (type === 'postgres' || type === 'mysql')
     return {
