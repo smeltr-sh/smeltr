@@ -705,7 +705,7 @@ fn every_entry_carries_the_prose_the_page_renders() {
 /// the page shows.
 #[derive(serde::Deserialize)]
 struct Examples {
-    /// Drawn with the input record beside the output.
+    /// Drawn with the input record beside the output, or as the code alone.
     blocks: std::collections::BTreeMap<String, Block>,
     /// Lists of code that does not compile, by page section.
     errors: std::collections::BTreeMap<String, Vec<Refused>>,
