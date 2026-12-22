@@ -200,14 +200,13 @@ impl Objects {
         ranges: &[std::ops::Range<u64>],
         held: &mut MemoryGrant,
     ) -> Result<Vec<Bytes>, String> {
-        let bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
-        // What does not fit `usize` is more than any account holds.
-        self.resize(held, usize::try_from(bytes).unwrap_or(usize::MAX))
+        self.resize(held, fetched_bytes(ranges))
             .map_err(|e| format!("reading {path}: {e}"))?;
         self.fetch(path, ranges)
     }
 
-    /// Byte ranges of the object at `path`, fetched together. The caller counts what they hold.
+    /// Byte ranges of the object at `path`, fetched together. The caller counts what they hold
+    /// ([`fetched_bytes`]).
     pub(crate) fn fetch(&self, path: &Path, ranges: &[std::ops::Range<u64>]) -> Result<Vec<Bytes>, String> {
         super::files::wait(&self.runtime, self.stall_after, self.store.get_ranges(path, ranges))
             .map_err(|e| format!("reading {path}: {e}"))
@@ -1646,6 +1645,22 @@ fn read_assumed(xml: &str) -> Result<(AwsCredential, SystemTime), String> {
     ))
 }
 
+/// The bytes that fetching `ranges` of one object together holds: those between two ranges close enough for the store to
+/// fetch as one, too, since each range's bytes keep the whole answer they came in.
+pub(crate) fn fetched_bytes(ranges: &[std::ops::Range<u64>]) -> usize {
+    let mut ranges = ranges.to_vec();
+    ranges.sort_unstable_by_key(|r| r.start);
+    let (mut bytes, mut end) = (0, 0);
+    for range in ranges {
+        let joined = range.start.saturating_sub(end) <= object_store::OBJECT_STORE_COALESCE_DEFAULT && bytes > 0;
+        let from = if joined { end } else { range.start };
+        bytes += range.end.saturating_sub(from);
+        end = end.max(range.end);
+    }
+    // What does not fit `usize` is more than any account holds.
+    usize::try_from(bytes).unwrap_or(usize::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use object_store::gcp::GoogleConfigKey;
@@ -1656,6 +1671,25 @@ mod tests {
 
     /// How long a maintenance run is watched to show it waits.
     const WAITS_FOR: Duration = Duration::from_millis(200);
+
+    #[test]
+    fn ranges_fetched_together_hold_the_bytes_between_those_the_store_joins() {
+        const JOINED: u64 = object_store::OBJECT_STORE_COALESCE_DEFAULT;
+        assert_eq!(fetched_bytes(&[]), 0);
+        assert_eq!(
+            fetched_bytes(std::slice::from_ref(&(5_000_000..5_000_010))),
+            10,
+            "what comes before the first is not fetched"
+        );
+        assert_eq!(fetched_bytes(&[20..30, 0..10]), 30, "in any order");
+        assert_eq!(fetched_bytes(&[0..30, 10..20]), 30, "one within another");
+        assert_eq!(fetched_bytes(&[0..10, 10 + JOINED..20 + JOINED]) as u64, 20 + JOINED);
+        assert_eq!(
+            fetched_bytes(&[0..10, 11 + JOINED..21 + JOINED]),
+            20,
+            "too far apart to join"
+        );
+    }
 
     #[test]
     fn a_maintenance_run_refused_room_waits_in_line_and_then_runs_again() {

@@ -13,8 +13,8 @@
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    ArrowPrimitiveType, Date32Type, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
-    Int64Type, Time64MicrosecondType, TimestampMicrosecondType, TimestampNanosecondType,
+    ArrowPrimitiveType, Date32Type, Decimal128Type, DecimalType, Float32Type, Float64Type, Int8Type, Int16Type,
+    Int32Type, Int64Type, Time64MicrosecondType, TimestampMicrosecondType, TimestampNanosecondType,
 };
 use arrow_array::{Array, ArrayRef};
 use arrow_schema::extension::Uuid;
@@ -22,10 +22,12 @@ use arrow_schema::{DataType as Arrow, Field, TimeUnit};
 use parquet_variant::Variant;
 
 use super::parquet::variant_group;
-use super::values::{Value, object, object_key, uuid_text};
+use super::table::uuid_text;
+use super::values::{Value, object, object_key};
 use crate::ops::civil::MICROS_PER_DAY;
 
-/// Each row of `array`, the column `field`, as a value. Err names a type no value is read from, or says why a variant
+/// Each row of `array`, the column `field`, as a value. `field` has `array`'s type, and names it and the fields within
+/// it, whatever `array` names them. Err names a type no value is read from, or says why a variant
 /// does not read.
 pub(crate) fn values(field: &Field, array: &ArrayRef) -> Result<Vec<Value>, String> {
     let rows = |value: &dyn Fn(usize) -> Value| -> Vec<Value> {
@@ -33,7 +35,7 @@ pub(crate) fn values(field: &Field, array: &ArrayRef) -> Result<Vec<Value>, Stri
             .map(|row| if array.is_null(row) { Value::Null } else { value(row) })
             .collect()
     };
-    Ok(match array.data_type() {
+    Ok(match field.data_type() {
         Arrow::Null => vec![Value::Null; array.len()],
         Arrow::Boolean => rows(&|row| Value::Bool(array.as_boolean().value(row))),
         Arrow::Int8 => primitives::<Int8Type>(array, |v| Value::Int(v.into())),
@@ -56,7 +58,7 @@ pub(crate) fn values(field: &Field, array: &ArrayRef) -> Result<Vec<Value>, Stri
         Arrow::Binary => rows(&|row| Value::Bytes(array.as_binary::<i32>().value(row).to_vec())),
         Arrow::FixedSizeBinary(16) if field.try_extension_type::<Uuid>().is_ok() => rows(&|row| {
             let bytes = array.as_fixed_size_binary().value(row);
-            Value::Str(uuid_text(bytes.try_into().expect("16 bytes")))
+            Value::Str(uuid_text(bytes))
         }),
         Arrow::FixedSizeBinary(_) => rows(&|row| Value::Bytes(array.as_fixed_size_binary().value(row).to_vec())),
         Arrow::List(element) => {
@@ -115,6 +117,16 @@ fn range(offsets: &[i32], row: usize) -> std::ops::Range<usize> {
     offsets[row] as usize..offsets[row + 1] as usize
 }
 
+/// A variant's decimal, `integer` over ten to the `scale`, with every digit of its scale, as a decimal column's text has.
+fn decimal(integer: i128, scale: u8) -> Value {
+    let scale = i8::try_from(scale).expect("a variant's scale is at most 38");
+    Value::Str(Decimal128Type::format_decimal(
+        integer,
+        Decimal128Type::MAX_PRECISION,
+        scale,
+    ))
+}
+
 fn variant(v: &Variant) -> Value {
     match v {
         Variant::Null => Value::Null,
@@ -126,9 +138,9 @@ fn variant(v: &Variant) -> Value {
         Variant::Int64(i) => Value::Int(*i),
         Variant::Float(f) => Value::Float((*f).into()),
         Variant::Double(f) => Value::Float(*f),
-        Variant::Decimal4(d) => Value::Str(d.to_string()),
-        Variant::Decimal8(d) => Value::Str(d.to_string()),
-        Variant::Decimal16(d) => Value::Str(d.to_string()),
+        Variant::Decimal4(d) => decimal(d.integer().into(), d.scale()),
+        Variant::Decimal8(d) => decimal(d.integer().into(), d.scale()),
+        Variant::Decimal16(d) => decimal(d.integer(), d.scale()),
         Variant::Date(d) => {
             let days = d.signed_duration_since(Default::default()).num_days();
             Value::Time(days * MICROS_PER_DAY)
@@ -263,6 +275,16 @@ mod tests {
         assert_eq!(read(map.finish()), [json(r#"{"1970-01-01T00:00:00.000000Z":1}"#)]);
     }
 
+    /// A Delta table that maps its columns holds each struct's fields under names of its own.
+    #[test]
+    fn a_structs_fields_are_named_as_its_column_is_not_as_its_file_is() {
+        let of = |name: &str| Field::new(name, Arrow::Int64, true);
+        let one = Arc::new(Int64Array::from(vec![1])) as ArrayRef;
+        let array: ArrayRef = Arc::new(StructArray::from(vec![(Arc::new(of("col-5f3a")), one)]));
+        let column = Field::new("s", Arrow::Struct(vec![of("a")].into()), true);
+        assert_eq!(values(&column, &array).unwrap(), [json(r#"{"a":1}"#)]);
+    }
+
     /// A column of Parquet's variant group, each row its metadata and its value.
     fn variants(rows: &[(Vec<u8>, Vec<u8>)]) -> StructArray {
         let metadata: ArrayRef = Arc::new(BinaryArray::from_iter_values(rows.iter().map(|(m, _)| m)));
@@ -294,14 +316,14 @@ mod tests {
     fn a_variant_another_writer_wrote_reads_each_type_as_its_columns_do() {
         let mut builder = VariantBuilder::new();
         let mut object = builder.new_object();
-        object.insert("decimal", VariantDecimal4::try_new(-125, 2).unwrap());
+        object.insert("decimal", VariantDecimal4::try_new(-1250, 3).unwrap());
         object.insert("float", 1.5f32);
         object.insert("int", 3i8);
         object.finish();
         let read_one = |parts: (Vec<u8>, Vec<u8>)| read(variants(&[parts])).remove(0);
         assert_eq!(
             read_one(builder.finish()),
-            json(r#"{"decimal":"-1.25","float":1.5,"int":3}"#)
+            json(r#"{"decimal":"-1.250","float":1.5,"int":3}"#)
         );
         // A date: basic type 0, primitive type 11, its days since 1970.
         let metadata = vec![1, 0, 0];

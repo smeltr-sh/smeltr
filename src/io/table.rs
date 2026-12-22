@@ -25,7 +25,7 @@ use tokio_util::bytes::{Buf, Bytes};
 use crate::core::column::DataType;
 use crate::format::bytes_text::BytesForm;
 use crate::heartbeat::TableKey;
-use crate::io::objects::Objects;
+use crate::io::objects::{Objects, fetched_bytes};
 use crate::io::parquet::OTHER_KEYS;
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, valid_date_days};
 use crate::plan::config::OtherKeys;
@@ -332,19 +332,22 @@ pub(crate) fn for_each_batch(
         path,
         size,
         wanted,
+        ROWS_PER_BATCH,
         |bytes| objects.resize(&mut held, bytes),
         each,
     )
 }
 
-/// Calls `each` with the rows of the Parquet file at `path`, `size` bytes long, a batch at a time, with the root
-/// columns `wanted` picks. A batch of none of them still has its rows. Only the footer and those columns are fetched,
-/// a row group at a time. Before the read holds more or fewer bytes, `hold` is told how many it will hold in all.
+/// Calls `each` with the rows of the Parquet file at `path`, `size` bytes long, up to `rows_per_batch`
+/// at a time, with the root columns `wanted` picks. A batch of none of them still has its rows. Only the footer and those
+/// columns are fetched, a row group at a time. `hold` is told how many bytes the read holds in all: before it fetches
+/// them, and once a batch is decoded.
 pub(crate) fn batches<E: From<String>>(
     objects: &Objects,
     path: &Path,
     size: u64,
     wanted: impl Fn(&Field) -> bool,
+    rows_per_batch: usize,
     mut hold: impl FnMut(usize) -> Result<(), E>,
     mut each: impl FnMut(RecordBatch) -> Result<(), E>,
 ) -> Result<(), E> {
@@ -369,11 +372,7 @@ pub(crate) fn batches<E: From<String>>(
                 start..start + length
             })
             .collect();
-        let fetched_bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
-        // What does not fit `usize` is more than any account holds.
-        let held = usize::try_from(fetched_bytes)
-            .unwrap_or(usize::MAX)
-            .saturating_add(metadata.memory_size());
+        let held = fetched_bytes(&ranges).saturating_add(metadata.memory_size());
         hold(held)?;
         let pieces = objects.fetch(path, &ranges)?;
         let fetched = Fetched {
@@ -383,7 +382,7 @@ pub(crate) fn batches<E: From<String>>(
         let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(fetched, reader_metadata.clone())
             .with_row_groups(vec![i])
             .with_projection(ProjectionMask::roots(descr, picked.iter().copied()))
-            .with_batch_size(ROWS_PER_BATCH)
+            .with_batch_size(rows_per_batch)
             .build()
             .map_err(bad)?;
         for batch in reader {

@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded, EncodedBuf};
-use crate::format::bytes_text::BytesForm;
 use crate::format::json_scan::Reader;
 use crate::io::RecordChunk;
 use crate::plan::tree;
@@ -325,7 +324,8 @@ fn build(
 
 /// `columns` as a chunk, each the values of one of the record's `fields`: a field declared as an object is its leaves
 /// (`SourceMeta::declaring`), each read from inside the field's value. A value that cannot be its field's type is null
-/// and counted failed, and so is a leaf under a value that is no object.
+/// and counted failed, and so is a leaf under a value that is no object. Each field's type is one a column is built as
+/// (`unbuilt`).
 pub(crate) fn chunk(fields: &[(String, DataType)], columns: Vec<Vec<Value>>) -> RecordChunk {
     let mut pool = crate::core::buffer::BufferPool::new();
     let mut failed = Vec::new();
@@ -362,7 +362,7 @@ pub(crate) fn chunk(fields: &[(String, DataType)], columns: Vec<Vec<Value>>) -> 
                     .collect()
             };
             let (column, refused) =
-                column(&mut pool, ty, &values).expect("match_fields refuses a type no column is built as");
+                column(&mut pool, ty, &values).expect("the caller refuses a type no column is built as");
             failed.extend(refused.into_iter().map(|row| (row as u32, f, spell(&values[row]))));
             out.push(column);
         }
@@ -399,19 +399,6 @@ pub(crate) fn object_key(v: &Value) -> String {
         // JSON has no text for NaN or an infinity.
         false => spell(v),
     }
-}
-
-/// A uuid's text.
-pub(crate) fn uuid_text(raw: [u8; 16]) -> String {
-    let hex = BytesForm::Hex.text(&raw);
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
 }
 
 /// The members of `object`, an object in `core::variant`'s encoding, whose key `claimed` does not take, as an object

@@ -1,7 +1,8 @@
 //! Compaction, as every table format does it: which of a table's small data files to rewrite together, and the rewrite
 //! itself. A rewrite reads each file a row group at a time, leaves out its deleted rows, fills in the row lineage its
 //! rows inherit, conforms its columns to the table's, and writes the rows through the destination's own Parquet writer.
-//! Each format finds the files, reads their deletes and commits the files that replace them.
+//! Each format finds the files, reads their deletes and commits the files that replace them. A table source reads its
+//! data files the same way ([`Reading`]) and rewrites none.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -273,6 +274,8 @@ pub(crate) struct Reading<'a, K> {
     pub(crate) schema: &'a Arc<ArrowSchema>,
     /// How the file's columns are matched to `schema`'s.
     pub(crate) by: &'a By,
+    /// The most rows a batch holds.
+    pub(crate) rows_per_batch: usize,
     /// Which rows of a batch of `schema` to keep of those `input` does not delete, or None for all of them.
     pub(crate) kept: K,
 }
@@ -294,11 +297,19 @@ impl<K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>> Reading<'_, K>
             key.is_none() || self.schema.fields().iter().any(|f| self.by.key(f) == key)
         };
         let mut position = 0u64;
-        table::batches(objects, &self.input.path, self.input.size, wanted, hold, |batch| {
-            let from = position;
-            position += batch.num_rows() as u64;
-            each(self.live(batch, from, &table)?)
-        })
+        table::batches(
+            objects,
+            &self.input.path,
+            self.input.size,
+            wanted,
+            self.rows_per_batch,
+            hold,
+            |batch| {
+                let from = position;
+                position += batch.num_rows() as u64;
+                each(self.live(batch, from, &table)?)
+            },
+        )
     }
 
     /// The live rows of `batch`, whose first row is at position `from` of its file, as rows of `table`.
@@ -364,6 +375,7 @@ pub(crate) fn rewrite(
             input,
             schema,
             by,
+            rows_per_batch: table::ROWS_PER_BATCH,
             kept: |batch: &RecordBatch| kept(at, batch),
         };
         let mut read = objects.memory.grant();
@@ -736,6 +748,7 @@ mod tests {
                 by: &By::Name {
                     initial: HashMap::new(),
                 },
+                rows_per_batch: table::ROWS_PER_BATCH,
                 kept: |_: &RecordBatch| Ok(None),
             },
         );
@@ -760,6 +773,7 @@ mod tests {
                 by: &By::Name {
                     initial: HashMap::from([("new".to_string(), nine)]),
                 },
+                rows_per_batch: table::ROWS_PER_BATCH,
                 kept: |_: &RecordBatch| Ok(None),
             },
         );

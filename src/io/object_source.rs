@@ -25,7 +25,7 @@ use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectStore};
 
 use arrow_array::{BooleanArray, RecordBatch};
-use arrow_schema::Schema as ArrowSchema;
+use arrow_schema::{Fields as ArrowFields, Schema as ArrowSchema};
 
 use crate::core::column::DataType;
 use crate::io::arrow_values;
@@ -63,7 +63,7 @@ const AHEAD: usize = 8;
 /// memory.
 const QUEUED: u64 = 4 * 1024 * 1024;
 
-/// How many of a table's rows are made records at a time, which limits how many values are in memory at once.
+/// The most of a table's rows made records at a time, which limits how many values are in memory at once.
 const ROWS_PER_CHUNK: usize = 1024;
 
 /// How long one GET may take before the object counts as unreadable.
@@ -408,6 +408,8 @@ type HeldMap = Arc<Mutex<HashMap<u64, Held>>>;
 pub struct TableFile {
     /// The record's fields, each read from the column at its place in `schema`.
     pub(crate) fields: Arc<[(String, DataType)]>,
+    /// The columns of `fields`, each of its type in `schema`, named at every depth as the table names them.
+    pub(crate) columns: ArrowFields,
     /// The columns to read, as the table types them: one for each of `fields`, then any only `kept` asks for.
     pub(crate) schema: Arc<ArrowSchema>,
     pub(crate) by: By,
@@ -419,6 +421,8 @@ pub struct TableFile {
 type Kept = Box<dyn Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>>;
 
 /// Answers how its table reads each data file a queue announces. Called on the file's fetch, so it may read the store.
+/// Asked again when a read refused room starts over, and must then give the same rows, since those already sent are
+/// skipped by count.
 pub type TableFiles = Arc<dyn Fn(&ObjectRef) -> Result<TableFile, String> + Send + Sync>;
 
 /// The objects a [`Queue`] announces, as records.
@@ -1163,7 +1167,8 @@ fn fetch(
         shared.release();
         match cut {
             // The object is read again from its start once there is room, and the records already sent are skipped by
-            // count. The read is pinned to the object's version or ETag. A store that gives neither cannot pin the read,
+            // count. The read is pinned to the object's version or ETag. A table's file is
+            // not, since a table never changes a data file. A store that gives neither cannot pin the read,
             // so an object that changed between the reads loses or repeats records.
             Err(Stop::NoRoom { need }) => match shared.wait_for_room(need, &runtime) {
                 Ok(()) => records_sent.restart(),
@@ -1346,19 +1351,19 @@ fn rows(
         input: &file.input,
         schema: &file.schema,
         by: &file.by,
+        rows_per_batch: ROWS_PER_CHUNK,
         kept: &file.kept,
     };
     reading.rows(&objects, hold, |batch| {
-        let mut from = sent.sent_before(batch.num_rows());
-        while from < batch.num_rows() {
-            let rows = batch.slice(from, ROWS_PER_CHUNK.min(batch.num_rows() - from));
-            from += rows.num_rows();
-            let columns = (file.schema.fields().iter().zip(rows.columns()).take(file.fields.len()))
-                .map(|(field, column)| arrow_values::values(field, column))
-                .collect::<Result<Vec<_>, String>>()?;
-            send(Fetch::Rows(chunk(&file.fields, columns), 0))?;
+        let skip = sent.sent_before(batch.num_rows());
+        if skip == batch.num_rows() {
+            return Ok(());
         }
-        Ok(())
+        let rows = batch.slice(skip, batch.num_rows() - skip);
+        let columns = (file.columns.iter().zip(rows.columns()))
+            .map(|(field, column)| arrow_values::values(field, column))
+            .collect::<Result<Vec<_>, String>>()?;
+        send(Fetch::Rows(chunk(&file.fields, columns), 0))
     })
 }
 
@@ -2058,14 +2063,20 @@ mod tests {
         }
     }
 
-    /// Rows `0..rows` of a table: `id`, the row, and `body`, that number as text, padded to `width`.
+    /// Rows `0..rows` of a table: `id`, the row, `body`, that number as text, padded to `width`, and `ids`, a list of it
+    /// alone.
     fn table_rows(rows: i64, width: usize) -> RecordBatch {
+        use arrow_array::types::Int64Type;
+        let lists = (0..rows).map(|id| Some([Some(id)]));
         let bodies = (0..rows).map(|id| format!("{id:0width$}"));
         RecordBatch::try_new(
             table_schema(),
             vec![
                 Arc::new(arrow_array::Int64Array::from_iter_values(0..rows)),
                 Arc::new(arrow_array::StringArray::from_iter_values(bodies)),
+                Arc::new(list_named(
+                    arrow_array::ListArray::from_iter_primitive::<Int64Type, _, _>(lists),
+                )),
             ],
         )
         .unwrap()
@@ -2076,7 +2087,19 @@ mod tests {
         Arc::new(ArrowSchema::new(vec![
             Field::new("id", Arrow::Int64, true),
             Field::new("body", Arrow::Utf8, true),
+            Field::new(
+                "ids",
+                Arrow::List(Arc::new(Field::new("element", Arrow::Int64, true))),
+                true,
+            ),
         ]))
+    }
+
+    /// `list` with its element named as Parquet names it.
+    fn list_named(list: arrow_array::ListArray) -> arrow_array::ListArray {
+        let element = Arc::new(arrow_schema::Field::new("element", arrow_schema::DataType::Int64, true));
+        let (_, offsets, values, nulls) = list.into_parts();
+        arrow_array::ListArray::new(element, offsets, values, nulls)
     }
 
     /// A store that holds `files`, each its key and its rows, the runtime it is read on, and how a table reads them: the
@@ -2097,7 +2120,12 @@ mod tests {
         let table = move |object: &ObjectRef| {
             let size = *sizes.get(&object.key).ok_or("the table has no such file")?;
             Ok(TableFile {
-                fields: Arc::from([("id".to_string(), DataType::I64), ("body".to_string(), DataType::Str)]),
+                fields: Arc::from([
+                    ("id".to_string(), DataType::I64),
+                    ("body".to_string(), DataType::Str),
+                    ("ids".to_string(), DataType::Array(Box::new(DataType::I64))),
+                ]),
+                columns: table_schema().fields().clone(),
                 schema: table_schema(),
                 by: By::Name {
                     initial: HashMap::new(),
@@ -2156,11 +2184,12 @@ mod tests {
             let batch = crate::fake::poll(source, 1000, 1 << 20, Duration::from_millis(50)).unwrap();
             for r in &batch.records {
                 let row = r.row as usize;
+                let id = r.chunk.column(0).i64().unwrap().values[row];
+                let ids = r.chunk.column(2).list().unwrap();
+                let (from, to) = (ids.offsets[row] as usize, ids.offsets[row + 1] as usize);
+                assert_eq!(ids.child.i64().unwrap().values[from..to], [id]);
                 let body = r.chunk.column(1).var().unwrap().get(row).to_vec();
-                read.push((
-                    r.chunk.column(0).i64().unwrap().values[row],
-                    String::from_utf8(body).unwrap(),
-                ));
+                read.push((id, String::from_utf8(body).unwrap()));
             }
             source.commit(&batch.ids).unwrap();
         }
@@ -2170,7 +2199,9 @@ mod tests {
     #[test]
     fn a_tables_file_is_read_as_typed_records_and_its_message_deleted_once_they_commit() {
         let (mut source, queue) = table_source(&[("a.parquet", table_rows(3000, 0))], &["a.parquet"]);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let batch = loop {
+            assert!(Instant::now() < deadline, "no row came");
             let batch = crate::fake::poll(&mut source, 1, 1 << 20, Duration::from_millis(50)).unwrap();
             if !batch.is_empty() {
                 break batch;
