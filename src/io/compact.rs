@@ -282,8 +282,9 @@ pub(crate) struct Reading<'a, K> {
     /// The most rows a batch holds.
     pub(crate) rows_per_batch: usize,
     /// Whether a timestamp of any unit is read into a timestamp column of the table, one with no zone being in UTC.
-    /// Writers store a table's timestamps in units and with zones the table's own type does not name. A rewrite, which
-    /// would drop what a finer unit holds, leaves this off and refuses such a file.
+    /// Writers store a table's timestamps in units and with zones the table's own type does not name. A rewrite leaves
+    /// this off and refuses a file whose timestamps are of another type than the table's. An INT96 timestamp is read as
+    /// microseconds with no zone, so a rewrite accepts an INT96 file in a column of that type.
     pub(crate) any_timestamp: bool,
     /// Which rows of a batch of `schema` to keep of those `input` does not delete, or None for all of them.
     pub(crate) kept: K,
@@ -752,7 +753,7 @@ mod tests {
     /// Spark stores a timestamp as INT96 unless told otherwise, and Trino in milliseconds with no zone. A date past 2262
     /// has no count of nanoseconds in 64 bits.
     #[test]
-    fn a_timestamp_of_any_unit_is_read_as_the_tables_and_a_rewrite_refuses_it() {
+    fn a_timestamp_of_any_unit_is_read_as_the_tables_and_a_rewrite_refuses_another_type() {
         use parquet::data_type::{Int64Type as Longs, Int96, Int96Type};
         const MESSAGE: &str = "message m { optional int96 spark; optional int64 trino (TIMESTAMP(MILLIS,false));
                                optional group within { optional int64 n; optional int96 at; } }";
@@ -814,6 +815,18 @@ mod tests {
 
         let refused = reading(false).rows(&objects, |_| Ok::<_, String>(()), |_| Ok(()));
         assert!(refused.unwrap_err().contains("does not widen it so"));
+        // An INT96 timestamp reads as the type of a column with no zone.
+        let unzoned = Field::new(
+            "spark",
+            Arrow::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+            true,
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![unzoned]));
+        let rewrite = Reading {
+            schema: &schema,
+            ..reading(false)
+        };
+        assert_eq!(micros(read(&objects, rewrite).0[0].column(0)), END_OF_9999);
     }
 
     #[test]

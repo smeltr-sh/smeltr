@@ -261,7 +261,7 @@ pub(crate) fn object(root: &Location, path: &str) -> Result<Path, String> {
 /// The key of the file that holds a deletion vector; None for one inline in the log. A vector of storage type `u` is
 /// in `<prefix>/deletion_vector_<uuid>.bin` under the table's root, its `pathOrInlineDv` holds the prefix and then the
 /// uuid in Z85 (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deletion-vector-descriptor-schema).
-fn dv_file(root: &Location, dv: &DeletionVector) -> Result<Option<Path>, String> {
+pub(super) fn dv_file(root: &Location, dv: &DeletionVector) -> Result<Option<Path>, String> {
     let text = &dv.path_or_inline_dv;
     match dv.storage_type.as_str() {
         "i" => Ok(None),

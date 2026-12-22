@@ -19,7 +19,7 @@
 //! - every row once when Trino reads it, on SeaweedFS.
 //!
 //! A Delta source reads the table from its first commit on, beside the writers and the maintenance. It must send each
-//! delivered row once, with the values the row was written with.
+//! delivered row once, with the integers, booleans and text the row was written with.
 //!
 //! Point it at `S3_TEST_ENDPOINT`, `SEAWEEDFS_TEST_ENDPOINT` and `TRINO_TEST_URL`. Under `SMELTR_LIVE_TESTS=required` a missing one
 //! fails rather than skips.

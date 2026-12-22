@@ -997,10 +997,11 @@ pub(crate) fn passed(log: &Log, version: i64) -> Result<bool, String> {
     Ok(passed)
 }
 
-/// The commits the log still holds, in order, each with its version.
-pub(crate) fn commits(log: &Log) -> Result<Vec<(i64, Entry)>, String> {
+/// The commits of version `from` or later the log still holds, in order, each with its version.
+pub(crate) fn commits(log: &Log, from: i64) -> Result<Vec<(i64, Entry)>, String> {
     let mut commits = Vec::new();
-    log.list(None, |entry| {
+    // `n` sorts before every name of version n.
+    log.list(Some(&format!("{from:020}")), |entry| {
         let more = !entry.name.starts_with('_');
         if let Name::Commit(version) = Name::of(&entry.name) {
             commits.push((version, entry));

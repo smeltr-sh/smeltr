@@ -121,7 +121,11 @@ impl SourceKind {
                 Api::OktaLogs(o) => format!("okta:{}", o.logs_url()),
             }),
             SourceKind::Sql(s) => Some(s.place.clone()),
-            SourceKind::Delta(d) => Some(format!("delta:{}", d.name())),
+            // The same table name in another workspace is another table.
+            SourceKind::Delta(d) => Some(match &d.unity_catalog {
+                Some(unity) => format!("delta:{}/{}", unity.workspace.trim_end_matches('/'), unity.table),
+                None => format!("delta:{}", d.location),
+            }),
             SourceKind::Kafka(_)
             | SourceKind::Metrics(_)
             | SourceKind::Logs(_)

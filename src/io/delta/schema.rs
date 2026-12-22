@@ -108,9 +108,7 @@ impl StructField {
     pub(crate) fn column_id(&self) -> Option<i64> {
         self.metadata.get(COLUMN_ID).and_then(Value::as_i64)
     }
-}
 
-impl StructField {
     /// The column without its metadata, at any depth: a column with no physical name goes by its own.
     pub(crate) fn unmapped(&self) -> StructField {
         fn unmapped(ty: &Type) -> Type {

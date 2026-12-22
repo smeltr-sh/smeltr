@@ -218,7 +218,7 @@ impl DeltaLog {
     /// back that far, and None when no commit is that late yet.
     fn start_at(&self, millis: i64) -> Result<Option<Read>, String> {
         let now = self.snapshot(i64::MAX)?;
-        let kept = commits(&self.log)?;
+        let kept = commits(&self.log, 0)?;
         let time = |at: usize| -> Result<i64, String> {
             let (version, entry) = &kept[at];
             let own = match now.in_commit_timestamps() {
@@ -250,7 +250,7 @@ impl DeltaLog {
         let mut held = self.table.lock();
         let table = match held.take() {
             Some(table) if table.version == version && table.whole.is_some() => table,
-            _ => self.table(self.snapshot(version)?)?,
+            _ => self.table(Snapshot::load_at(&self.log, "", version)?.ok_or_else(|| expired(version))?)?,
         };
         let table = held.insert(table);
         let snapshot = table.whole.as_ref().expect("loaded above");
@@ -441,15 +441,26 @@ impl TableLog for DeltaLog {
     }
 
     fn gone(&self, file: &File) -> Result<bool, String> {
-        let path = checkpoint::object(&self.root, &file.live.path)?;
+        let data = checkpoint::object(&self.root, &file.live.path)?;
+        let vector = (file.live.deletion_vector.as_ref())
+            .map(|dv| checkpoint::dv_file(&self.root, dv))
+            .transpose()?
+            .flatten();
         let objects = self.log.objects();
         wait(&objects.runtime, objects.stall_after, async {
-            match objects.store.head(&path).await {
-                Ok(_) => Ok(false),
-                Err(object_store::Error::NotFound { .. }) => Ok(true),
-                Err(e) => Err(e),
+            for path in std::iter::once(&data).chain(&vector) {
+                match objects.store.head(path).await {
+                    Ok(_) => {}
+                    Err(object_store::Error::NotFound { .. }) => return Ok(true),
+                    Err(e) => return Err(e),
+                }
             }
+            Ok(false)
         })
+    }
+
+    fn commits_from(&self, from: i64) -> Result<usize, String> {
+        commits(&self.log, from).map(|commits| commits.len())
     }
 }
 
@@ -926,6 +937,42 @@ pub(crate) mod tests {
         checkpoint_and_clean(&lake, 3);
         let expired = stopped(log(&lake), at_commit(2));
         assert!(expired.contains("no longer keeps version 2"), "{expired}");
+        let at_table = Progress {
+            cursor: Some(json!({"table": 2}).to_string()),
+            ..Progress::default()
+        };
+        let expired = stopped(log(&lake), at_table);
+        assert!(expired.contains("no longer keeps version 2"), "{expired}");
+    }
+
+    #[test]
+    fn a_source_stops_when_a_deletion_vectors_file_is_gone() {
+        let mut lake = Lake::new(json!({}), &["deletionVectors"]);
+        let add = lake.rows("a.parquet", &[1, 2]);
+        lake.commit(&[lake.deleting(&add, "a.bin", &[0])]);
+        lake.delete("a.bin");
+        let gone = stopped(lake.log(config(StartPosition::Earliest)), at_commit(1));
+        assert!(gone.contains("a.parquet of version 1 was deleted"), "{gone}");
+    }
+
+    #[test]
+    fn a_file_the_log_names_by_its_whole_address_is_read() {
+        let mut lake = Lake::new(json!({}), &[]);
+        let mut add = lake.rows("a.parquet", &[1, 2]);
+        add["add"]["path"] = json!("s3://b/t/a.parquet");
+        lake.commit(&[add]);
+        assert_eq!(read(&mut lake.source(config(StartPosition::Earliest)), 2), [1, 2]);
+    }
+
+    #[test]
+    fn the_lag_counts_the_commits_the_log_holds() {
+        let mut lake = Lake::new(json!({}), &[]);
+        for id in 1..=3 {
+            let add = lake.rows(&format!("{id}.parquet"), &[id]);
+            lake.commit(&[add]);
+        }
+        let log = lake.log(config(StartPosition::Earliest));
+        assert_eq!([0, 3, 4].map(|from| log.commits_from(from).unwrap()), [4, 1, 0]);
     }
 
     #[test]

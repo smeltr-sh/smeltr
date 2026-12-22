@@ -22,16 +22,18 @@
 //!    files this one did not commit.
 //! 3. A read of many files is taken [`FILES_AT_ONCE`] files at a time. The log is read again for the rest, less those
 //!    in the ledger.
-//! 4. A file handed out [`MAX_LAPSES`] times and never committed is unreadable: it counts as read, and a log line says
-//!    so. One the store no longer holds stops the source instead.
+//! 4. A file handed out and not committed in time has lapsed. Before it is handed out again, the table's store is asked
+//!    whether it still holds it. While the store does not answer, the lapse is not counted. A file the store no longer
+//!    holds stops the source. A file that lapsed [`MAX_LAPSES`] times is unreadable: it counts as read, and a log line
+//!    says so.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::io::ledger::{Generation, Ledger, Unkept};
-use crate::io::object_source::{MAX_LAPSES, Message, ObjectRef, Queue, TableFile};
-use crate::io::{IoError, Progress};
+use crate::io::object_source::{MAX_LAPSES, Message, ObjectRef, Queue, TableFile, Unread, queue_lag};
+use crate::io::{IoError, PartitionLag, Progress};
 use crate::memory_bank::MemoryBank;
 use crate::sync::{Condvar, Mutex, MutexGuard};
 
@@ -72,8 +74,11 @@ pub(crate) trait TableLog: Send + Sync {
     /// How the table reads `file`.
     fn open(&self, file: &Self::File) -> Result<TableFile, String>;
 
-    /// Whether `file` is no longer in the table's store.
+    /// Whether the table's store no longer holds what `file` is read from.
     fn gone(&self, file: &Self::File) -> Result<bool, String>;
+
+    /// How many commits of version `from` or later the log holds.
+    fn commits_from(&self, from: i64) -> Result<usize, String>;
 }
 
 /// The generation the ledger keeps a file of the read of `version` at.
@@ -210,16 +215,45 @@ impl<L: TableLog> TableQueue<L> {
     }
 
     /// Up to `max` files, each in flight for `visibility` from now: those that lapsed, then those found and not yet
-    /// offered.
-    fn offer(&self, max: usize, visibility: Duration) -> Vec<Message> {
+    /// offered. Asks the table's store for a lapsed file before offering it again (rule 4). Err when the store does not
+    /// answer, or no longer holds the file: its rows may be in a file that replaced it, whose commit sends none of
+    /// them, so the source goes no further.
+    fn offer(&self, max: usize, visibility: Duration) -> Result<Vec<Message>, String> {
         let now = Instant::now();
-        let mut state = self.state();
+        let lapsed: Vec<(String, L::File)> = (self.state().in_flight.iter())
+            .filter(|(_, f)| f.until <= now)
+            .take(max)
+            .map(|(name, f)| (name.clone(), f.file.clone()))
+            .collect();
         let mut offered = Vec::new();
-        for (name, file) in state.in_flight.iter_mut().filter(|(_, f)| f.until <= now).take(max) {
-            file.lapses += 1;
-            file.until = now + visibility;
-            offered.push(self.message(name));
+        for (name, file) in lapsed {
+            let (version, path) = file_of(&name);
+            if self.log.gone(&file)? {
+                return Err(format!(
+                    "the data file {path} of version {version} was deleted before this source read it"
+                ));
+            }
+            let mut state = self.state();
+            // Committed meanwhile.
+            let Some(f) = state.in_flight.get_mut(&name) else {
+                continue;
+            };
+            f.lapses += 1;
+            if f.lapses < MAX_LAPSES {
+                f.until = now + visibility;
+                offered.push(self.message(&name));
+                continue;
+            }
+            drop(state);
+            tracing::warn!(
+                name: "table_file_unreadable", target: "sources",
+                table = %self.name,
+                version,
+                "could not read the data file {path} in {MAX_LAPSES} tries; skipping its rows"
+            );
+            self.record(&name);
         }
+        let mut state = self.state();
         while offered.len() < max
             && let Some((name, file)) = state.found.pop_front()
         {
@@ -231,33 +265,7 @@ impl<L: TableLog> TableQueue<L> {
             };
             state.in_flight.insert(name, handed_out);
         }
-        offered
-    }
-
-    /// Counts each file handed out [`MAX_LAPSES`] times as read (rule 4). Err when the table's store no longer holds one:
-    /// its rows may be in a file that replaced it, whose commit sends none of them, so the source goes no further.
-    fn give_up(&self) -> Result<(), String> {
-        let now = Instant::now();
-        let spent: Vec<(String, L::File)> = (self.state().in_flight.iter())
-            .filter(|(_, f)| f.until <= now && f.lapses + 1 >= MAX_LAPSES)
-            .map(|(name, f)| (name.clone(), f.file.clone()))
-            .collect();
-        for (name, file) in spent {
-            let (version, path) = file_of(&name);
-            if self.log.gone(&file)? {
-                return Err(format!(
-                    "the data file {path} of version {version} was deleted before this source read it"
-                ));
-            }
-            tracing::warn!(
-                name: "table_file_unreadable", target: "sources",
-                table = %self.name,
-                version,
-                "could not read the data file {path} in {MAX_LAPSES} tries; skipping its rows"
-            );
-            self.record(&name);
-        }
-        Ok(())
+        Ok(offered)
     }
 
     fn message(&self, name: &str) -> Message {
@@ -281,6 +289,8 @@ impl<L: TableLog> TableQueue<L> {
         let state = self.state();
         let (read, waiting) = match (state.open.values().next_back().and_then(rest), state.next) {
             (Some((_, 1..)), _) => return Ok(false),
+            // The files committed since `settle` must be in the ledger before the log is read for the rest.
+            (Some(_), _) if !state.read.to_keep.is_empty() => return Ok(true),
             (Some((read, 0)), _) | (None, Some(read)) => (Some(read), state.ended),
             (None, None) => (None, state.ended),
         };
@@ -355,8 +365,7 @@ impl<L: TableLog> Queue for TableQueue<L> {
     /// read, waits up to `wait` for the next look at it, a read to finish or the source to close, and answers nothing.
     fn receive(&self, max: usize, wait: Duration, visibility: Duration) -> Result<Vec<Message>, IoError> {
         loop {
-            self.give_up().map_err(|why| self.failed(&why))?;
-            let offered = self.offer(max, visibility);
+            let offered = self.offer(max, visibility).map_err(|why| self.failed(&why))?;
             if !offered.is_empty() || self.state().stopping {
                 return Ok(offered);
             }
@@ -421,6 +430,20 @@ impl<L: TableLog> Queue for TableQueue<L> {
         self.settle().map_err(|why| self.failed(&why))
     }
 
+    /// How many commits the source has not finished. A table being read whole counts as one.
+    fn depth(&self) -> Option<Result<PartitionLag, Unread>> {
+        let state = self.state();
+        let oldest = (state.open.values().next()).map_or(state.next, |open| Some(open.read));
+        drop(state);
+        let behind = match oldest {
+            None => Ok(0),
+            Some(Read::Commit(version)) => self.log.commits_from(version),
+            Some(Read::Table(version)) => self.log.commits_from(version + 1).map(|commits| commits + 1),
+        };
+        let lag = |commits| queue_lag(&self.name, i64::try_from(commits).unwrap_or(i64::MAX));
+        Some(behind.map(lag).map_err(Unread::Failed))
+    }
+
     fn stop(&self) {
         self.state().stopping = true;
         self.changed.notify_all();
@@ -430,6 +453,7 @@ impl<L: TableLog> Queue for TableQueue<L> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
     use crate::heartbeat::LedgerEntry;
@@ -441,6 +465,8 @@ mod tests {
     struct Listed {
         whole: usize,
         commits: Arc<Mutex<Vec<usize>>>,
+        /// The store does not answer.
+        down: Arc<AtomicBool>,
     }
 
     impl TableLog for Listed {
@@ -467,7 +493,14 @@ mod tests {
         }
 
         fn gone(&self, _: &()) -> Result<bool, String> {
-            Ok(false)
+            match self.down.load(Ordering::Relaxed) {
+                true => Err("the store is down".to_string()),
+                false => Ok(false),
+            }
+        }
+
+        fn commits_from(&self, from: i64) -> Result<usize, String> {
+            Ok((self.commits.lock().len() + 1).saturating_sub(usize::try_from(from).unwrap()))
         }
     }
 
@@ -475,6 +508,7 @@ mod tests {
         let log = Listed {
             whole,
             commits: commits.clone(),
+            down: Arc::default(),
         };
         let ledgers = crate::io::ledger::tests::folder("table-source");
         TableQueue::new("t", log, Duration::ZERO, &MemoryBank::new(1 << 30), &ledgers)
@@ -567,6 +601,40 @@ mod tests {
         assert!(receive(&queue, 10, Duration::ZERO).is_empty());
         let cursor = queue.take_progress().unwrap().cursor;
         assert_eq!(cursor.as_deref(), Some(r#"{"commit":1}"#));
+    }
+
+    #[test]
+    fn a_store_that_does_not_answer_uses_up_none_of_a_files_tries() {
+        let queue = queue(1, &commits(&[]));
+        assert_eq!(receive(&queue, 10, Duration::ZERO), ["0/part/0"]);
+        queue.log.down.store(true, Ordering::Relaxed);
+        for _ in 0..2 * MAX_LAPSES {
+            let refused = queue.receive(10, Duration::ZERO, Duration::ZERO).unwrap_err();
+            assert!(refused.message.contains("the store is down"), "{}", refused.message);
+        }
+        queue.log.down.store(false, Ordering::Relaxed);
+        for _ in 1..MAX_LAPSES {
+            assert_eq!(receive(&queue, 10, Duration::ZERO), ["0/part/0"]);
+        }
+        assert!(receive(&queue, 10, Duration::ZERO).is_empty());
+    }
+
+    #[test]
+    fn the_lag_is_the_commits_not_yet_finished() {
+        let commits = commits(&[1, 1]);
+        let queue = queue(1, &commits);
+        let lag = || queue.depth().unwrap().ok().unwrap().lag;
+        assert_eq!(lag(), 0, "the start is not known yet");
+        assert_eq!(receive(&queue, 10, HOUR), ["0/part/0"]);
+        assert_eq!(lag(), 3, "the whole table and two commits");
+        assert_eq!(receive(&queue, 10, HOUR), ["1/part/0"]);
+        queue.record("1/part/0");
+        assert_eq!(lag(), 3, "the table is not read yet");
+        queue.record("0/part/0");
+        assert_eq!(lag(), 1);
+        assert_eq!(receive(&queue, 10, HOUR), ["2/part/0"]);
+        queue.record("2/part/0");
+        assert_eq!(lag(), 0);
     }
 
     /// The queue's offline fuzzer: commits of any number of files arrive while files are handed out, committed in any

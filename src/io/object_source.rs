@@ -369,6 +369,7 @@ impl Held {
 
 /// The object being read now.
 struct Current {
+    object: ObjectRef,
     fetched: Fetched,
     /// The rows of the chunk its fetch sent last.
     rows: Option<ChunkRows>,
@@ -714,7 +715,7 @@ impl ObjectSource {
             }
             match self.start_fetch(&object) {
                 Ok(fetched) => self.ahead.push_back((message, object, fetched)),
-                Err(why) => self.give_up(message, &object.bucket, &object.key, &why),
+                Err(why) => self.give_up(message, &object, &why),
             }
         }
     }
@@ -737,7 +738,11 @@ impl ObjectSource {
             }
             fetched.shared.make_current();
             (self.reads).open(Arc::from(format!("{}/{}", object.bucket, object.key)), message);
-            self.current = Some(Current { fetched, rows: None });
+            self.current = Some(Current {
+                object,
+                fetched,
+                rows: None,
+            });
             return true;
         }
         false
@@ -753,7 +758,6 @@ impl ObjectSource {
                 store
             }
         };
-        let path = Path::parse(&object.key).map_err(|e| format!("the key is no path the store can read: {e}"))?;
         let longest = longest_record(self.account.largest() as u64);
         let cutting = match &mut self.contents.0 {
             Kind::Frames(framing) => Cutting::Frames(framing.clone(), usize::try_from(longest).unwrap_or(usize::MAX)),
@@ -769,23 +773,23 @@ impl ObjectSource {
         let (runtime, object, counted) = (self.runtime.clone(), object.clone(), shared.clone());
         std::thread::Builder::new()
             .name("object-source-fetch".to_string())
-            .spawn(move || fetch(store, runtime, path, &object, cutting, &tx, counted))
+            .spawn(move || fetch(store, runtime, &object, cutting, &tx, counted))
             .map_err(|e| format!("could not start its fetch: {e}"))?;
         Ok(Fetched { blocks, shared })
     }
 
-    /// Reports `bucket/key` unreadable and lets its message go back to the queue: no longer extended, never deleted.
-    fn give_up(&mut self, message: u64, bucket: &str, key: &str, why: &str) {
+    /// Reports `object` unreadable and lets its message go back to the queue: no longer extended, never deleted.
+    fn give_up(&mut self, message: u64, object: &ObjectRef, why: &str) {
         self.unreadable += 1;
         tracing::warn!(
             name: "object_unreadable", target: "sources",
-            bucket,
-            key,
+            bucket = object.bucket,
+            key = object.key,
             error = why,
             unreadable = self.unreadable,
             "an object could not be read; its message is left on the queue"
         );
-        self.gave_up = Some(format!("{key} could not be read: {why}"));
+        self.gave_up = Some(format!("{} could not be read: {why}", object.key));
         self.held.lock().remove(&message);
     }
 
@@ -995,10 +999,9 @@ impl Source for ObjectSource {
                 }
                 Ok(false) => self.end_current(),
                 Err(why) => {
-                    self.current = None;
-                    let (topic, message) = self.reads.remove_newest();
-                    let (bucket, key) = topic.split_once('/').unwrap_or((&topic, ""));
-                    self.give_up(message, bucket, key, &why);
+                    let Current { object, .. } = self.current.take().expect("current");
+                    let (_, message) = self.reads.remove_newest();
+                    self.give_up(message, &object, &why);
                 }
             }
         }
@@ -1140,14 +1143,13 @@ impl std::fmt::Display for Stop {
 
 impl std::error::Error for Stop {}
 
-/// Reads `object`, at `path` in its store, to its end, decompressed, frames it as `cutting` says and sends it into
-/// `tx`, each record with its bucket, key and place in the object, counting in `shared` the bytes sent and not yet
-/// taken, whether it waited for the reader, and what it holds besides. An error, after the records before it, says why
-/// it is unreadable. Ends early once the receiver of `tx` is dropped.
+/// Reads `object` to its end, decompressed, frames it as `cutting` says and sends it into `tx`, each record with its
+/// bucket, key and place in the object, counting in `shared` the bytes sent and not yet taken, whether it waited for
+/// the reader, and what it holds besides. An error, after the records before it, says why it is unreadable. Ends early
+/// once the receiver of `tx` is dropped.
 fn fetch(
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
-    path: Path,
     object: &ObjectRef,
     cutting: Cutting,
     tx: &Sender<Result<Fetch, String>>,
@@ -1184,8 +1186,9 @@ fn fetch(
     let mut e_tag = None;
     let cut = loop {
         let mut lines = || {
+            let path = Path::parse(&object.key).map_err(|e| format!("the key is no path the store can read: {e}"))?;
             hold(CHUNK)?;
-            let (store, path, version) = (store.clone(), path.clone(), object.version.clone());
+            let (store, version) = (store.clone(), object.version.clone());
             open_object(store, runtime.clone(), path, version, &mut e_tag, hold.clone())
         };
         let cut = match &cutting {
@@ -2286,8 +2289,8 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (mut records, mut untaken, mut refused) = (Vec::new(), 0, false);
         std::thread::scope(|threads| {
-            let (path, shared_by) = (Path::from(object.key.as_str()), shared.clone());
-            threads.spawn(move || fetch(store.clone(), runtime.clone(), path, object, cutting, &tx, shared_by));
+            let shared_by = shared.clone();
+            threads.spawn(move || fetch(store.clone(), runtime.clone(), object, cutting, &tx, shared_by));
             loop {
                 match rx.recv_timeout(QUIET) {
                     Ok(Ok(Fetch::Rows(chunk, size))) => {
@@ -2825,7 +2828,7 @@ mod tests {
                 key: "object".into(),
                 version: None,
             };
-            std::thread::spawn(move || fetch(store, runtime, path, &object, cutting, &tx, second))
+            std::thread::spawn(move || fetch(store, runtime, &object, cutting, &tx, second))
         };
         let deadline = Instant::now() + REACH;
         while second.waiting().held() <= before {

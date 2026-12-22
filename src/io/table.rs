@@ -6,7 +6,7 @@ use arrow_array::types::{
     Date32Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, TimestampMicrosecondType,
 };
 use arrow_array::{Array, ArrayRef, RecordBatch};
-use arrow_schema::{DataType as Arrow, Field, FieldRef, Schema, TimeUnit};
+use arrow_schema::{DataType as Arrow, Field, FieldRef, Fields, Schema, TimeUnit};
 use object_store::path::Path;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
@@ -360,10 +360,10 @@ pub(crate) fn batches<E: From<String>>(
     let descr = metadata.file_metadata().schema_descr();
     let reader_metadata = match descr.columns().iter().any(|c| c.physical_type() == PhysicalType::INT96) {
         true => {
-            let root = Arrow::Struct(reader_metadata.schema().fields().clone());
-            let Arrow::Struct(fields) = int96_as_micros(&root, &mut descr.columns().iter()) else {
-                unreachable!("a struct stays one");
-            };
+            let mut leaves = descr.columns().iter();
+            let fields: Fields = (reader_metadata.schema().fields().iter())
+                .map(|field| int96_as_micros(field, &mut leaves))
+                .collect();
             let options = ArrowReaderOptions::new().with_schema(Arc::new(Schema::new(fields)));
             ArrowReaderMetadata::try_new(metadata.clone(), options).map_err(bad)?
         }
@@ -406,22 +406,19 @@ pub(crate) fn batches<E: From<String>>(
     Ok(())
 }
 
-/// Returns `ty`, a file's type, with each INT96 timestamp in microseconds: in nanoseconds, as it reads otherwise, a date
-/// after 2262 wraps around to another. `leaves` are the columns of values in `ty`, in order.
-fn int96_as_micros<'a>(ty: &Arrow, leaves: &mut impl Iterator<Item = &'a ColumnDescPtr>) -> Arrow {
-    let mut within = |field: &FieldRef| {
-        let ty = int96_as_micros(field.data_type(), leaves);
-        Arc::new(field.as_ref().clone().with_data_type(ty))
-    };
-    match ty {
-        Arrow::Struct(fields) => Arrow::Struct(fields.iter().map(within).collect()),
-        Arrow::List(element) => Arrow::List(within(element)),
-        Arrow::Map(entries, sorted) => Arrow::Map(within(entries), *sorted),
-        _ => match leaves.next().map(|leaf| leaf.physical_type()) {
+/// Returns `field`, a file's column, with each INT96 timestamp in microseconds: in nanoseconds, as it reads otherwise, a
+/// date after 2262 wraps around to another. `leaves` are the columns of values in `field`, in order.
+fn int96_as_micros<'a>(field: &FieldRef, leaves: &mut impl Iterator<Item = &'a ColumnDescPtr>) -> FieldRef {
+    let ty = match field.data_type() {
+        Arrow::Struct(fields) => Arrow::Struct(fields.iter().map(|f| int96_as_micros(f, leaves)).collect()),
+        Arrow::List(element) => Arrow::List(int96_as_micros(element, leaves)),
+        Arrow::Map(entries, sorted) => Arrow::Map(int96_as_micros(entries, leaves), *sorted),
+        ty => match leaves.next().map(|leaf| leaf.physical_type()) {
             Some(PhysicalType::INT96) => Arrow::Timestamp(TimeUnit::Microsecond, None),
             _ => ty.clone(),
         },
-    }
+    };
+    Arc::new(field.as_ref().clone().with_data_type(ty))
 }
 
 /// The footer of the Parquet file at `path`, `size` bytes long; `hold` is told the bytes it holds.

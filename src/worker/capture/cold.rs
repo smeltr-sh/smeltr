@@ -924,7 +924,7 @@ mod tests {
         let Some(CaptureEnd::Failed(why)) = &report.finished else {
             panic!("ended as {:?}", report.finished);
         };
-        assert!(why.contains("gone.parquet could not be read"), "{why}");
+        assert!(why.starts_with("gone.parquet could not be read"), "{why}");
         assert_eq!(report.sql.as_ref().unwrap().columns.len(), 2);
         assert_eq!(column(&report.batches, "id"), [1, 2]);
     }

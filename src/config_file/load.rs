@@ -1464,6 +1464,30 @@ mod tests {
         assert_eq!(named, vec![(&key, "password")]);
     }
 
+    #[test]
+    fn a_delta_source_starts_afresh_on_another_table() {
+        let place = |table: serde_json::Value| {
+            let mut source =
+                serde_json::json!({"id": "log", "type": "delta", "fields": [{"name": "id", "type": "i64"}]});
+            source
+                .as_object_mut()
+                .unwrap()
+                .extend(table.as_object().unwrap().clone());
+            let system = load_str(&serde_json::json!({"version": 1, "sources": [source]}).to_string()).unwrap();
+            system.topology.sources[0].kind.single_worker().unwrap()
+        };
+        let at = |location: &str| place(serde_json::json!({ "location": location }));
+        let in_workspace = |workspace: &str| {
+            place(serde_json::json!({"unityCatalog": {
+                "workspace": workspace, "table": "main.web.log", "clientId": "reader",
+                "clientSecret": {"secret": "unity", "version": 1}}}))
+        };
+        assert_ne!(at("s3://lake/a"), at("s3://lake/b"));
+        let one = in_workspace("https://dbc-1.cloud.databricks.com");
+        assert_eq!(one, in_workspace("https://dbc-1.cloud.databricks.com/"));
+        assert_ne!(one, in_workspace("https://dbc-2.cloud.databricks.com"));
+    }
+
     /// A source on another port reads there, and one naming its kind's own port reads where one naming none does.
     #[test]
     fn an_sql_source_reads_on_its_port() {
