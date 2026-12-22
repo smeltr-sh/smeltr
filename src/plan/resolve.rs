@@ -1029,6 +1029,9 @@ fn resolve_call(
     let Some(result_ty) = func.result_type(&arg_kinds) else {
         return Err(CompileError::new(None, call_type_error(func, name, &arg_kinds)));
     };
+    if func == StdFunc::ParseUserAgent {
+        crate::ops::useragent::rules();
+    }
     // An argument widens to the type the row gives it: the `f64` its parameter names, the type every argument met as
     // one, or the array the push builds.
     if let Some(row) = func.row_for(&arg_kinds) {

@@ -19,7 +19,7 @@ pub mod stdfuncs;
 pub mod strops;
 pub mod table;
 pub mod timeparse;
-mod useragent;
+pub(crate) mod useragent;
 pub(crate) mod webops;
 
 use crate::core::column::Column;
