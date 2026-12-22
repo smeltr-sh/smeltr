@@ -103,6 +103,7 @@ test("a step's docs open from its header", async ({ admin, api, leader }) => {
 });
 
 test('a docs link in the text of a page opens its section', async ({ admin, leader }) => {
+  // The page shows this link while no certificate is chosen, on a leader that runs a worker of its own.
   await admin.route('**/api/settings/tls', async (route) => {
     const response = await route.fetch();
     await route.fulfill({
