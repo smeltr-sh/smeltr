@@ -1,4 +1,4 @@
-use super::{child, held, memory};
+use super::{assigned, child, memory};
 use crate::heartbeat::{self, HeartbeatRequest, PartitionRef, ThreadHeartbeat, ThreadKind};
 use crate::metrics::{Metrics, MetricsHandle};
 use std::sync::Arc;
@@ -239,7 +239,7 @@ pub(crate) fn take_window(
         logs,
         own_logs,
         streams: gathered.streams.take(),
-        progress: held::take_ledger(&mut gathered.progress, PROGRESS_BYTES_PER_HEARTBEAT),
+        progress: assigned::take_ledger(&mut gathered.progress, PROGRESS_BYTES_PER_HEARTBEAT),
         counters_held,
     }
 }

@@ -118,7 +118,7 @@ geolocation database, matched exactly, by network or by pattern.
 **A10 — Sources and destinations from a form.** An analyst adds a source
 or a destination by filling in its form, and what the form saves is what
 the leader accepts. For a source one worker reads at a time, the analyst
-sees which worker holds it, and how long since that worker was last heard.
+sees which worker it is assigned to, and how long since that worker was last heard.
 
 **A11 — Check only what matters.** The analyst points at what a test
 checks: some fields, on every record or on chosen ones, or that a record

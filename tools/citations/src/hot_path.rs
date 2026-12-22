@@ -45,7 +45,7 @@ const ALLOWED: &[(&str, &str)] = &[
         "src/worker/child.rs",
         "one frame per message between a worker and its child",
     ),
-    ("src/worker/held.rs", "the progress ledger, one line per commit"),
+    ("src/worker/assigned.rs", "the progress ledger, one line per commit"),
     ("src/worker/enroll.rs", "messages to the leader"),
     ("src/worker/report.rs", "messages to the leader"),
     ("src/worker/supervisor.rs", "messages to the leader"),

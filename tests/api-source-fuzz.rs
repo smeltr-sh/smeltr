@@ -1,7 +1,7 @@
 //! The API sources' offline fuzzers: an HTTP API source and an Okta System Log source under random settings, each
 //! reading a service on this host that holds events added while it reads, pages them, and now and then refuses,
 //! redirects or asks to wait. A sender of what the source hands out commits all, some or none of it, and now and then
-//! the source fails over to a new holder that resumes from the progress the old one left.
+//! the source fails over to a new assigned worker that resumes from the progress the old one left.
 //!
 //! However it goes, every page the service answers is handed out as the source cuts its records, once and in order,
 //! and every event the service holds arrives: an HTTP API source asks each poll from where the last began, less its
@@ -171,8 +171,8 @@ const TEXTS: &[&str] = &["", "plain", "été 🎉", "say \"hi\"", "tab\there", "
 /// One page the service answered with 200, and what each of its records must be.
 #[derive(Clone, Debug)]
 struct Page {
-    /// The source holder that asked it.
-    holder: usize,
+    /// The assigned worker that asked it.
+    worker: usize,
     /// The address it was asked at, as the source writes it.
     url: String,
     records: Cut,
@@ -183,13 +183,13 @@ struct Page {
 /// Each record a page must be cut into, and the events it carries.
 type Cut = Vec<(Vec<u8>, Vec<u64>)>;
 
-/// The records each page handed out. A key is a holder and the page's place among the pages that holder read. Its
-/// entry is the page's records, in the order they were handed out.
+/// The records each page handed out. A key is an assigned worker and the page's place among the pages that assigned
+/// worker read. Its entry is the page's records, in the order they were handed out.
 type Delivered = BTreeMap<(usize, i32), Vec<Vec<u8>>>;
 
-/// A holder of the source, which polls it. `at` is its number, and `pages` returns every page the service has answered
-/// so far.
-struct Holder<'a> {
+/// A worker the source is assigned to, which polls it. `at` is its number, and `pages` returns every page the service
+/// has answered so far.
+struct Worker<'a> {
     at: usize,
     pages: &'a dyn Fn() -> Vec<Page>,
 }
@@ -209,20 +209,20 @@ impl Committed {
         self.records.get(&at).is_some_and(|c| *c >= n)
     }
 
-    /// A new holder knows none of the batches the old one handed out.
+    /// A new assigned worker knows none of the batches the old one handed out.
     fn fail_over(&mut self) {
         self.held.clear();
     }
 }
 
 /// Polls `source`, built from `config`, once. It checks that each record the poll hands out decodes as `config`'s
-/// encoding reads it, takes them into `delivered` under `holder`, each under the page it was read from, and marks all,
+/// encoding reads it, takes them into `delivered` under `worker`, each under the page it was read from, and marks all,
 /// some or none of the batches it holds done, in any order, as `rng` draws.
 fn poll(
     rng: &mut Rng,
     source: &mut Box<dyn Source>,
     config: &SourceConfig,
-    Holder { at: holder, pages }: Holder<'_>,
+    Worker { at: worker, pages }: Worker<'_>,
     delivered: &mut Delivered,
     committed: &mut Committed,
     cov: &mut Coverage,
@@ -241,29 +241,29 @@ fn poll(
     check_decoded(&batch, &config.meta(), config.encoding)?;
     let read: Vec<Page> = pages()
         .into_iter()
-        .filter(|p| p.holder == holder && p.readable)
+        .filter(|p| p.worker == worker && p.readable)
         .collect();
-    let mut at = (delivered.range((holder, 0)..(holder + 1, 0)).next_back()).map_or(0, |((_, p), _)| *p as usize);
+    let mut at = (delivered.range((worker, 0)..(worker + 1, 0)).next_back()).map_or(0, |((_, p), _)| *p as usize);
     let mut held = Vec::with_capacity(batch.len());
     for record in batch.iter() {
         let url = record.text("__source.url").ok_or("a record with no `__source.url`")?;
         // The page it was read from: the one being handed out, or the next with its address, which a service may
         // note as its path alone. A page with no records between two others hands out no record.
         while (read.get(at)).is_some_and(|page| {
-            !url.ends_with(&page.url) || delivered.get(&(holder, at as i32)).map_or(0, Vec::len) == page.records.len()
+            !url.ends_with(&page.url) || delivered.get(&(worker, at as i32)).map_or(0, Vec::len) == page.records.len()
         }) {
             at += 1;
         }
         if at == read.len() {
             return Err(format!(
-                "holder {holder} handed a record of {url}, a page it never read"
+                "worker {worker} handed a record of {url}, a page it never read"
             ));
         }
         delivered
-            .entry((holder, at as i32))
+            .entry((worker, at as i32))
             .or_default()
             .push(record.bytes().unwrap().to_vec());
-        held.push((holder, at as i32));
+        held.push((worker, at as i32));
     }
     if let Some(&id) = batch.ids.first() {
         committed.held.push((id, held));
@@ -334,28 +334,28 @@ fn open(
     Ok(source)
 }
 
-/// Why what `delivered` holds is not what the service answered in `pages`, or `Ok`: each page of each holder, in the
-/// order the holder asked, handed out as its records, once each, in order. A holder's last page may be cut short
-/// where it failed over.
-fn check_pages(pages: &[Page], delivered: &Delivered, holders: usize) -> Result<(), String> {
-    for holder in 0..holders {
-        let read: Vec<&Page> = pages.iter().filter(|p| p.holder == holder && p.readable).collect();
+/// Why what `delivered` holds is not what the service answered in `pages`, or `Ok`: each page of each assigned worker,
+/// in the order the assigned worker asked, handed out as its records, once each, in order. An assigned worker's last
+/// page may be cut short where it failed over.
+fn check_pages(pages: &[Page], delivered: &Delivered, workers: usize) -> Result<(), String> {
+    for worker in 0..workers {
+        let read: Vec<&Page> = pages.iter().filter(|p| p.worker == worker && p.readable).collect();
         for (partition, page) in read.iter().enumerate() {
             let got = delivered
-                .get(&(holder, partition as i32))
+                .get(&(worker, partition as i32))
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             let last = partition + 1 == read.len();
             for (i, bytes) in got.iter().enumerate() {
                 let Some((record, _)) = page.records.get(i) else {
                     return Err(format!(
-                        "holder {holder}'s page {partition} at {} handed more than it holds",
+                        "worker {worker}'s page {partition} at {} handed more than it holds",
                         page.url
                     ));
                 };
                 if bytes != record {
                     return Err(format!(
-                        "holder {holder}'s page {partition} at {} handed {:?}, not {:?}",
+                        "worker {worker}'s page {partition} at {} handed {:?}, not {:?}",
                         page.url,
                         String::from_utf8_lossy(bytes),
                         String::from_utf8_lossy(record)
@@ -364,7 +364,7 @@ fn check_pages(pages: &[Page], delivered: &Delivered, holders: usize) -> Result<
             }
             if got.len() < page.records.len() && !last {
                 return Err(format!(
-                    "holder {holder}'s page {partition} at {} handed {} of its {} records",
+                    "worker {worker}'s page {partition} at {} handed {} of its {} records",
                     page.url,
                     got.len(),
                     page.records.len()
@@ -372,11 +372,11 @@ fn check_pages(pages: &[Page], delivered: &Delivered, holders: usize) -> Result<
             }
         }
         if let Some(((_, partition), _)) = delivered
-            .range((holder, read.len() as i32)..(holder + 1, i32::MIN))
+            .range((worker, read.len() as i32)..(worker + 1, i32::MIN))
             .next()
         {
             return Err(format!(
-                "holder {holder} handed records of page {partition}, which it never read"
+                "worker {worker} handed records of page {partition}, which it never read"
             ));
         }
     }
@@ -384,12 +384,12 @@ fn check_pages(pages: &[Page], delivered: &Delivered, holders: usize) -> Result<
 }
 
 /// The events delivered whole: those of every record handed out.
-fn arrived(pages: &[Page], delivered: &Delivered, holders: usize) -> std::collections::BTreeSet<u64> {
+fn arrived(pages: &[Page], delivered: &Delivered, workers: usize) -> std::collections::BTreeSet<u64> {
     let mut ids = std::collections::BTreeSet::new();
-    for holder in 0..holders {
-        let read = pages.iter().filter(|p| p.holder == holder && p.readable);
+    for worker in 0..workers {
+        let read = pages.iter().filter(|p| p.worker == worker && p.readable);
         for (partition, page) in read.enumerate() {
-            let got = delivered.get(&(holder, partition as i32)).map(Vec::len).unwrap_or(0);
+            let got = delivered.get(&(worker, partition as i32)).map(Vec::len).unwrap_or(0);
             for (_, events) in page.records.iter().take(got) {
                 ids.extend(events);
             }
@@ -461,19 +461,19 @@ struct GetService {
     credentials: Vec<(String, String)>,
     /// What every request must POST, where the source POSTs: the JSON body, or `None` for nothing.
     post: Option<Option<String>>,
-    /// The holder the last failure was answered to, when, and how long it must wait after it. A new holder
-    /// starts afresh.
+    /// The assigned worker the last failure was answered to, when, and how long it must wait after it. A new assigned
+    /// worker starts afresh.
     failed: Option<(usize, i64, i64)>,
     /// A failure to answer the next request with.
     fail: Option<usize>,
     /// Whether the next page links back to itself, which ends a poll.
     loop_back: bool,
     pages: Vec<Page>,
-    /// Each poll's first request: its holder, when it was read, and its `since`.
+    /// Each poll's first request: its assigned worker, when it was read, and its `since`.
     firsts: Vec<(usize, i64, Option<i64>)>,
     /// Whether the address carries a query of its own, which every request must keep.
     query: bool,
-    holder: usize,
+    worker: usize,
     wrong: Vec<String>,
     labels: Vec<&'static str>,
     /// How the source's app signs in, where it does.
@@ -536,8 +536,8 @@ impl GetService {
             self.wrong
                 .push(format!("{} lost the address's own query", request.target));
         }
-        if let Some((holder, at, wait)) = self.failed.take()
-            && holder == self.holder
+        if let Some((worker, at, wait)) = self.failed.take()
+            && worker == self.worker
             && now < at + wait - 50
         {
             self.wrong.push(format!(
@@ -560,7 +560,7 @@ impl GetService {
             // A token refused after it was let through once is replaced and the request sent again at once.
             let resent = answer.0 == 401 && self.sign_in.as_ref().is_some_and(|s| s.answered);
             if !resent {
-                self.failed = Some((self.holder, millis(SystemTime::now()), asked_wait(kind)));
+                self.failed = Some((self.worker, millis(SystemTime::now()), asked_wait(kind)));
             }
             return answer;
         }
@@ -580,7 +580,7 @@ impl GetService {
                 Some(Ok(at)) => Some(at),
                 None => None,
             };
-            self.firsts.push((self.holder, now, since));
+            self.firsts.push((self.worker, now, since));
         }
         let from = since.as_deref().and_then(read_stamp).unwrap_or(i64::MIN);
         let held: Vec<Event> = self.events.iter().filter(|e| e.at >= from).cloned().collect();
@@ -638,7 +638,7 @@ impl GetService {
         }
         let (body, records) = self.render(&on_page);
         self.pages.push(Page {
-            holder: self.holder,
+            worker: self.worker,
             url,
             records,
             readable: true,
@@ -822,7 +822,7 @@ impl GetService {
 
 /// An HTTP API source under any settings, reading a service that holds events added while it reads, hands out every
 /// page it reads as its records once, in order, and in the end every event the service holds from its start, however
-/// its sender commits, its holder fails over and the service fails.
+/// its sender commits, its assigned worker fails over and the service fails.
 #[test]
 fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
     let mut cov = Coverage::new(
@@ -995,7 +995,7 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
             pages: Vec::new(),
             firsts: Vec::new(),
             query,
-            holder: 0,
+            worker: 0,
             wrong: Vec::new(),
             labels: Vec::new(),
             sign_in: None,
@@ -1067,7 +1067,7 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
 
         let mut next_id = 0u64;
         let opened = millis(SystemTime::now());
-        // When each holder opened, and the cursor it resumed from.
+        // When each assigned worker opened, and the cursor it resumed from.
         let mut resumed: Vec<(i64, Option<String>)> = vec![(opened, None)];
         // Some services hold nothing when the source first asks.
         let quiet_start = rng.chance(4);
@@ -1079,7 +1079,7 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
             ..crate::harness::source(kind.clone())
         };
         let mut source = open(&config, &secrets, None)?;
-        let mut holder = 0;
+        let mut worker = 0;
         let mut delivered = Delivered::new();
         let mut committed = Committed::default();
         let mut failed_shown = false;
@@ -1100,8 +1100,8 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
                     &mut rng,
                     &mut source,
                     &config,
-                    Holder {
-                        at: holder,
+                    Worker {
+                        at: worker,
                         pages: &|| state.lock().pages.clone(),
                     },
                     &mut delivered,
@@ -1117,17 +1117,17 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
                     failed_shown = false;
                 }
             }
-            // A new holder resumes from what the old ones handed on.
+            // A new assigned worker resumes from what the old ones handed on.
             if rng.chance(8) {
                 let read = state
                     .lock()
                     .pages
                     .iter()
-                    .filter(|p| p.holder == holder && p.readable)
+                    .filter(|p| p.worker == worker && p.readable)
                     .count();
                 let whole = (0..read).all(|p| {
-                    let handed = delivered.get(&(holder, p as i32)).map(Vec::len).unwrap_or(0);
-                    committed.whole((holder, p as i32), handed)
+                    let handed = delivered.get(&(worker, p as i32)).map(Vec::len).unwrap_or(0);
+                    committed.whole((worker, p as i32), handed)
                 });
                 cov.reach(if whole {
                     "a failover"
@@ -1135,8 +1135,8 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
                     "a failover with pages not committed"
                 });
                 drop(source);
-                holder += 1;
-                state.lock().holder = holder;
+                worker += 1;
+                state.lock().worker = worker;
                 resumed.push((
                     millis(SystemTime::now()),
                     stored.as_ref().and_then(|p| p.cursor.clone()),
@@ -1153,8 +1153,8 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
                 &mut rng,
                 &mut source,
                 &config,
-                Holder {
-                    at: holder,
+                Worker {
+                    at: worker,
                     pages: &|| state.lock().pages.clone(),
                 },
                 &mut delivered,
@@ -1168,7 +1168,7 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
                 }
                 _ => true,
             });
-            let got = arrived(&state.pages, &delivered, holder + 1);
+            let got = arrived(&state.pages, &delivered, worker + 1);
             let missing: Vec<u64> = expected.map(|e| e.id).filter(|id| !got.contains(id)).collect();
             if missing.is_empty() {
                 break;
@@ -1185,11 +1185,11 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
         if let Some(wrong) = state.wrong.first() {
             return Err(wrong.clone());
         }
-        check_pages(&state.pages, &delivered, holder + 1)?;
+        check_pages(&state.pages, &delivered, worker + 1)?;
         if (state.pages.iter()).any(|p| p.readable && p.records.iter().any(|(_, ids)| ids.len() > 1)) {
             cov.reach("a page of several events");
         }
-        // Each holder's first poll asks from the cursor it resumed from, less the overlap; without one, from
+        // Each assigned worker's first poll asks from the cursor it resumed from, less the overlap; without one, from
         // everything, or from a time it fixed between opening and asking.
         if let Some(s) = &since {
             let overlap = s.overlap.as_millis() as i64;
@@ -1204,26 +1204,26 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
                 };
                 if !fine {
                     return Err(format!(
-                        "holder {h} opened at {at} from {cursor:?} first asked from {asked:?}"
+                        "worker {h} opened at {at} from {cursor:?} first asked from {asked:?}"
                     ));
                 }
             }
         }
-        // Each poll of a holder after its first asks from where the poll before it began, less the overlap: before
-        // that poll's first request, and after the first request of the poll before that.
+        // Each poll of an assigned worker after its first asks from where the poll before it began, less the overlap:
+        // before that poll's first request, and after the first request of the poll before that.
         if let Some(s) = &since {
             let overlap = s.overlap.as_millis() as i64;
-            for h in 0..=holder {
+            for h in 0..=worker {
                 let firsts: Vec<_> = state.firsts.iter().filter(|f| f.0 == h).collect();
                 for (k, (_, _, since_k)) in firsts.iter().enumerate().skip(1) {
                     let Some(since_k) = since_k else {
-                        return Err(format!("holder {h}'s poll {k} asked without {}", s.param));
+                        return Err(format!("worker {h}'s poll {k} asked without {}", s.param));
                     };
                     let began_by = firsts[k - 1].1;
                     let began_after = k.checked_sub(2).map_or(i64::MIN, |b| firsts[b].1);
                     if since_k + overlap > began_by || since_k + overlap < began_after {
                         return Err(format!(
-                            "holder {h}'s poll {k} asked from {since_k} less {overlap}, not between {began_after} \
+                            "worker {h}'s poll {k} asked from {since_k} less {overlap}, not between {began_after} \
                              and {began_by}"
                         ));
                     }
@@ -1266,9 +1266,10 @@ struct OktaService {
     fail: Option<usize>,
     /// Whether the token endpoint asks for a nonce before it gives the next token.
     token_nonce_asked: bool,
-    /// The nonce the token endpoint gave and the holder it gave it to, whose every proof must carry it from then on.
+    /// The nonce the token endpoint gave and the assigned worker it gave it to, whose every proof must carry it from
+    /// then on.
     token_nonce: Option<(usize, String)>,
-    /// The nonce the API gave last and the holder it gave it to, whose every proof must carry it.
+    /// The nonce the API gave last and the assigned worker it gave it to, whose every proof must carry it.
     api_nonce: Option<(usize, String)>,
     /// Whether the API asks for a new nonce on the next request.
     api_nonce_asked: bool,
@@ -1278,11 +1279,12 @@ struct OktaService {
     /// Whether the API refuses the next request with a token used before.
     refuse_used: bool,
     pages: Vec<Page>,
-    /// Each poll's first request: its holder, when it was read, and its `since` where it names one.
+    /// Each poll's first request: its assigned worker, when it was read, and its `since` where it names one.
     firsts: Vec<(usize, i64, Option<i64>)>,
-    /// The holder the last failure was answered to, and when it may ask again. A new holder starts afresh.
+    /// The assigned worker the last failure was answered to, and when it may ask again. A new assigned worker starts
+    /// afresh.
     failed: Option<(usize, i64)>,
-    holder: usize,
+    worker: usize,
     wrong: Vec<String>,
     labels: Vec<&'static str>,
 }
@@ -1296,8 +1298,8 @@ impl OktaService {
             self.wrong.push(format!("asked {} {}", request.method, request.target));
             return (404, Vec::new(), Vec::new());
         }
-        if let Some((holder, not_before)) = self.failed.take()
-            && holder == self.holder
+        if let Some((worker, not_before)) = self.failed.take()
+            && worker == self.worker
             && millis(SystemTime::now()) < not_before
         {
             self.wrong.push(format!(
@@ -1316,7 +1318,7 @@ impl OktaService {
             let nonce = format!("an{}", self.pages.len());
             self.labels.push("a nonce moved on an answer");
             head.push(("DPoP-Nonce".to_string(), nonce.clone()));
-            self.api_nonce = Some((self.holder, nonce));
+            self.api_nonce = Some((self.worker, nonce));
         }
         if let Some(kind) = self.fail.take() {
             self.labels.push(OKTA_FAILURES[kind]);
@@ -1328,7 +1330,7 @@ impl OktaService {
             } else {
                 now + 1000 - 50
             };
-            self.failed = Some((self.holder, not_before));
+            self.failed = Some((self.worker, not_before));
             let failed = match kind {
                 0 => (
                     429,
@@ -1366,7 +1368,7 @@ impl OktaService {
                     Some(Ok(at)) => Some(at),
                     None => None,
                 };
-                self.firsts.push((self.holder, millis(SystemTime::now()), since));
+                self.firsts.push((self.worker, millis(SystemTime::now()), since));
                 self.events
                     .iter()
                     .filter(|e| e.at >= since.unwrap_or(i64::MIN))
@@ -1439,7 +1441,7 @@ impl OktaService {
             vec![(body.clone().into_bytes(), ids)]
         };
         self.pages.push(Page {
-            holder: self.holder,
+            worker: self.worker,
             url: request.target.clone(),
             records,
             readable: true,
@@ -1490,10 +1492,10 @@ impl OktaService {
                 self.wrong
                     .push(format!("a proof for token hash {}, not {ath}", claims["ath"]));
             }
-            // A new holder cannot know the nonce an old one was given, so the API asks it for one.
-            let theirs = self.api_nonce.as_ref().is_none_or(|n| n.0 == self.holder);
+            // A new assigned worker cannot know the nonce an old one was given, so the API asks it for one.
+            let theirs = self.api_nonce.as_ref().is_none_or(|n| n.0 == self.worker);
             if claims["nonce"].as_str() != self.api_nonce.as_ref().map(|n| n.1.as_str()) && !theirs {
-                self.labels.push("a new holder asked for the nonce");
+                self.labels.push("a new worker asked for the nonce");
                 self.api_nonce_asked = true;
             } else if claims["nonce"].as_str() != self.api_nonce.as_ref().map(|n| n.1.as_str()) {
                 self.wrong.push(format!(
@@ -1505,7 +1507,7 @@ impl OktaService {
                 self.api_nonce_asked = false;
                 self.labels.push("the API asked for a nonce");
                 let nonce = format!("an-asked{}", self.tokens);
-                self.api_nonce = Some((self.holder, nonce.clone()));
+                self.api_nonce = Some((self.worker, nonce.clone()));
                 let head = vec![
                     ("WWW-Authenticate".into(), r#"DPoP error="use_dpop_nonce""#.into()),
                     ("DPoP-Nonce".into(), nonce),
@@ -1560,10 +1562,10 @@ impl OktaService {
                 self.wrong
                     .push(format!("a sign-in proof for {} {}", proof["htm"], proof["htu"]));
             }
-            // A new holder cannot know the nonce an old one was given, so the endpoint asks it for one.
-            let theirs = self.token_nonce.as_ref().is_none_or(|n| n.0 == self.holder);
+            // A new assigned worker cannot know the nonce an old one was given, so the endpoint asks it for one.
+            let theirs = self.token_nonce.as_ref().is_none_or(|n| n.0 == self.worker);
             if proof["nonce"].as_str() != self.token_nonce.as_ref().map(|n| n.1.as_str()) && !theirs {
-                self.labels.push("a new holder asked for the nonce");
+                self.labels.push("a new worker asked for the nonce");
                 self.token_nonce_asked = true;
             } else if proof["nonce"].as_str() != self.token_nonce.as_ref().map(|n| n.1.as_str()) {
                 self.wrong.push(format!(
@@ -1575,7 +1577,7 @@ impl OktaService {
                 self.token_nonce_asked = false;
                 self.labels.push("a token asked for a nonce");
                 let nonce = format!("tn{}", self.tokens);
-                self.token_nonce = Some((self.holder, nonce.clone()));
+                self.token_nonce = Some((self.worker, nonce.clone()));
                 let body = br#"{"error":"use_dpop_nonce","error_description":"Authorization server requires nonce in DPoP proof."}"#;
                 return (400, vec![("DPoP-Nonce".into(), nonce)], body.to_vec());
             }
@@ -1613,7 +1615,7 @@ impl OktaService {
 
 /// An Okta System Log source under any sign-in and start, reading an org that holds events added while it reads,
 /// hands out every page it reads as its records once, in order, and every event from its start in the end: exactly
-/// once where its holder never fails over, and never one a holder handed on as delivered.
+/// once where its assigned worker never fails over, and never one an assigned worker handed on as delivered.
 #[test]
 fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_delivered() {
     let mut cov = Coverage::new(
@@ -1639,9 +1641,9 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
             "a role named for a 403",
             "a batch not yet committed",
             "a batch done before one handed out earlier",
-            "a holder handing on every page but its last",
-            "a holder handing on pages not committed",
-            "a new holder asked for the nonce",
+            "a worker handing on every page but its last",
+            "a worker handing on pages not committed",
+            "a new worker asked for the nonce",
             "a run that never failed over",
         ])
         .map(String::from),
@@ -1708,7 +1710,7 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
             pages: Vec::new(),
             firsts: Vec::new(),
             failed: None,
-            holder: 0,
+            worker: 0,
             wrong: Vec::new(),
             labels: Vec::new(),
         }));
@@ -1749,15 +1751,15 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
         add_events(&mut rng, &mut state.lock().events, &mut next_id);
         let config = crate::harness::source(kind.clone());
         let mut source = open(&config, &secrets, None)?;
-        let mut holder = 0;
+        let mut worker = 0;
         let mut delivered = Delivered::new();
         let mut committed = Committed::default();
         let mut stored = None;
-        // The highest event each holder handed on as delivered when it failed over.
+        // The highest event each assigned worker handed on as delivered when it failed over.
         let mut handed_on: Vec<Option<u64>> = Vec::new();
         let step = |rng: &mut Rng,
                     source: &mut Box<dyn Source>,
-                    holder: usize,
+                    worker: usize,
                     delivered: &mut Delivered,
                     committed: &mut Committed,
                     stored: &mut Option<smeltr::io::Progress>,
@@ -1768,8 +1770,8 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
                 rng,
                 source,
                 &config,
-                Holder {
-                    at: holder,
+                Worker {
+                    at: worker,
                     pages: &pages,
                 },
                 delivered,
@@ -1805,7 +1807,7 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
                 step(
                     &mut rng,
                     &mut source,
-                    holder,
+                    worker,
                     &mut delivered,
                     &mut committed,
                     &mut stored,
@@ -1813,12 +1815,12 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
                 )?;
             }
             if rng.chance(8) {
-                // What this holder handed on: its pages before the first not wholly committed, and never its last,
-                // which the source may not have finished.
+                // What this assigned worker handed on: its pages before the first not wholly committed, and never its
+                // last, which the source may not have finished.
                 let held = state.lock();
-                let read: Vec<&Page> = held.pages.iter().filter(|p| p.holder == holder && p.readable).collect();
+                let read: Vec<&Page> = held.pages.iter().filter(|p| p.worker == worker && p.readable).collect();
                 let whole = |(p, page): &(usize, &&Page)| {
-                    p + 1 < read.len() && committed.whole((holder, *p as i32), page.records.len())
+                    p + 1 < read.len() && committed.whole((worker, *p as i32), page.records.len())
                 };
                 let settled = read.iter().enumerate().take_while(|p| whole(p)).count();
                 let last = read[..settled]
@@ -1827,14 +1829,14 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
                     .max();
                 handed_on.push(last.copied());
                 cov.reach(if settled + 1 >= read.len() {
-                    "a holder handing on every page but its last"
+                    "a worker handing on every page but its last"
                 } else {
-                    "a holder handing on pages not committed"
+                    "a worker handing on pages not committed"
                 });
                 drop(held);
                 drop(source);
-                holder += 1;
-                state.lock().holder = holder;
+                worker += 1;
+                state.lock().worker = worker;
                 committed.fail_over();
                 source = open(&config, &secrets, stored.clone())?;
             }
@@ -1846,7 +1848,7 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
             step(
                 &mut rng,
                 &mut source,
-                holder,
+                worker,
                 &mut delivered,
                 &mut committed,
                 &mut stored,
@@ -1857,7 +1859,7 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
                 ListStart::New => state.firsts.first().and_then(|f| f.2).unwrap_or(opened),
                 ListStart::Everything => i64::MIN,
             };
-            let got = arrived(&state.pages, &delivered, holder + 1);
+            let got = arrived(&state.pages, &delivered, worker + 1);
             let missing: Vec<u64> = state
                 .events
                 .iter()
@@ -1890,11 +1892,11 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
                 return Err(format!("opened at {opened}, first asked since {asked:?}"));
             }
         }
-        check_pages(&state.pages, &delivered, holder + 1)?;
-        // Each holder's events, in the order it handed them out.
-        let by_holder: Vec<Vec<u64>> = (0..=holder)
+        check_pages(&state.pages, &delivered, worker + 1)?;
+        // Each assigned worker's events, in the order it handed them out.
+        let by_holder: Vec<Vec<u64>> = (0..=worker)
             .map(|h| {
-                let read = state.pages.iter().filter(|p| p.holder == h && p.readable);
+                let read = state.pages.iter().filter(|p| p.worker == h && p.readable);
                 (read.enumerate())
                     .flat_map(|(p, page)| {
                         let got = delivered.get(&(h, p as i32)).map(Vec::len).unwrap_or(0);
@@ -1905,17 +1907,17 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
             .collect();
         for (h, ids) in by_holder.iter().enumerate() {
             if let Some(w) = ids.windows(2).find(|w| w[1] <= w[0]) {
-                return Err(format!("holder {h} handed out event {} after {}", w[1], w[0]));
+                return Err(format!("worker {h} handed out event {} after {}", w[1], w[0]));
             }
             if let Some(on) = handed_on[..h].iter().flatten().max()
                 && let Some(again) = ids.iter().find(|id| *id <= on)
             {
                 return Err(format!(
-                    "holder {h} handed out event {again}, though an earlier holder handed on to {on}"
+                    "worker {h} handed out event {again}, though an earlier worker handed on to {on}"
                 ));
             }
         }
-        if holder == 0 {
+        if worker == 0 {
             cov.reach("a run that never failed over");
             let expected: Vec<u64> = state.events.iter().filter(|e| e.at >= from).map(|e| e.id).collect();
             if by_holder[0] != expected {

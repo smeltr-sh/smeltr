@@ -97,7 +97,7 @@ impl SourceKind {
     }
 
     /// The place this kind reads, when it is single-worker: its input has no protocol that divides it across a
-    /// group, so one worker of the group reads it at a time, while the leader holds it for that worker, and resumes
+    /// group, so one worker of the group reads it at a time, while the leader assigns it to that worker, and resumes
     /// from what every destination acknowledged. The place keys that progress, so a source pointed somewhere else
     /// starts afresh. `None` is a kind whose transport assigns its work.
     pub fn single_worker(&self) -> Option<String> {

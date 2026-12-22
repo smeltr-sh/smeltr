@@ -13,11 +13,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::Serialize;
 
 use super::access::{Access, Level};
-use super::holds::Seen;
+use super::assignments::Seen;
 use super::map::NodeKind;
 use super::series::{RegistryStore, SubjectPoints, Tier};
 use super::stats::{self, Live};
-use super::store::HeldSource;
+use super::store::AssignedSource;
 use super::throughput;
 use super::warnings::{self, SubjectKind};
 use super::{ROWS_DELIVERED_METRIC, ROWS_IN_METRIC, ROWS_UNMATCHED_METRIC, SOURCE_LAG_METRIC, subject_label};
@@ -104,13 +104,15 @@ pub struct NodeReading {
     /// A source's Kafka lag in records, summed over its partitions' current readings.
     #[serde(skip_serializing_if = "Option::is_none")]
     lag: Option<f64>,
-    /// The worker holding a single-worker source at the place it reads now.
+    /// The worker a single-worker source is assigned to at the place it reads now.
     #[serde(skip_serializing_if = "Option::is_none")]
-    holder: Option<String>,
-    /// When this leader last heard from `holder`. Absent with `holder` present: not heard since the leader started.
+    assigned_worker: Option<String>,
+    /// When this leader last heard from `assigned_worker`. Absent with `assigned_worker` present: not heard since the
+    /// leader started.
     #[serde(skip_serializing_if = "Option::is_none")]
-    holder_heard_millis: Option<i64>,
-    /// How many items that hold's ledger keeps. Present with `holder`; 0 for a source that keeps a cursor instead.
+    assigned_worker_heard_millis: Option<i64>,
+    /// How many items that assignment's ledger keeps. Present with `assigned_worker`; 0 for a source that keeps a
+    /// cursor instead.
     #[serde(skip_serializing_if = "Option::is_none")]
     ledger_entries: Option<u64>,
     /// A source's rows per second that no route claimed, over the same current bucket as `rate`. Absent when that
@@ -151,36 +153,38 @@ struct QueueSummary {
     workers: u32,
 }
 
-/// Who holds the single-worker sources: every hold the store keeps, and the holds that are at the place their
-/// source reads today ([`reading_now`]), each with when its holder was last heard. A hold at any other place is left
-/// over from where the source used to read, and is not its holder.
-pub struct Holding<'a> {
-    pub held: &'a [HeldSource],
+/// Which workers the single-worker sources are assigned to: every assignment the store keeps, and the assignments
+/// that are at the place their source reads today ([`reading_now`]), each with when its worker was last heard. An
+/// assignment at any other place is left over from where the source used to read, and does not name its assigned
+/// worker.
+pub struct Assigned<'a> {
+    pub sources: &'a [AssignedSource],
     pub reading_now: &'a BTreeMap<(String, SourceKey), Option<i64>>,
 }
 
-/// The holds in `held` at the place their source reads now, each with when its holder was last heard, in epoch
+/// The assignments in `sources` at the place their source reads now, each with when its worker was last heard, in epoch
 /// milliseconds, or `None` when this leader has not heard from it yet. `seen` says what the leader has heard
-/// ([`Holds::seen`](super::holds::Holds::seen)).
+/// ([`Assignments::seen`](super::assignments::Assignments::seen)).
 ///
-/// The leader compiles nothing here. A holder is answered with the key its deployed topology lists, place and all,
-/// so a hold its holder was last answered with is at the place its source reads now. A holder not heard since this
-/// leader started has been answered nothing yet, so its hold is taken as current only when it is the one hold its
-/// source has in its group: with two, either may be at a place the source has left.
+/// The leader compiles nothing here. An assigned worker is answered with the key its deployed topology lists, place and
+/// all, so an assignment its worker was last answered with is at the place its source reads now. An assigned worker not
+/// heard since this leader started has been answered nothing yet, so its assignment is taken as current only when it is
+/// the one assignment its source has in its group: with two, either may be at a place the source has left.
 pub fn reading_now(
-    held: &[HeldSource],
-    seen: impl Fn(&HeldSource) -> Option<Seen>,
+    sources: &[AssignedSource],
+    seen: impl Fn(&AssignedSource) -> Option<Seen>,
 ) -> BTreeMap<(String, SourceKey), Option<i64>> {
     let now = now_millis();
-    let mut holds_of: HashMap<(&str, &str), usize> = HashMap::new();
-    for h in held {
-        *holds_of.entry((&h.group, &h.key.source)).or_default() += 1;
+    let mut assignments_of: HashMap<(&str, &str), usize> = HashMap::new();
+    for h in sources {
+        *assignments_of.entry((&h.group, &h.key.source)).or_default() += 1;
     }
-    held.iter()
+    sources
+        .iter()
         .filter_map(|h| {
             let heard = match seen(h)? {
                 Seen::Answered(ago) => Some(now - i64::try_from(ago.as_millis()).unwrap_or(i64::MAX).min(now)),
-                Seen::Unheard if holds_of[&(h.group.as_str(), h.key.source.as_str())] == 1 => None,
+                Seen::Unheard if assignments_of[&(h.group.as_str(), h.key.source.as_str())] == 1 => None,
                 Seen::Unheard => return None,
             };
             Some(((h.group.clone(), h.key.clone()), heard))
@@ -193,7 +197,7 @@ pub fn reading_now(
 pub fn build(
     warnings: &[warnings::Warning],
     series: Option<&RegistryStore>,
-    holding: Holding<'_>,
+    assigned: Assigned<'_>,
     live: Live<'_>,
     now_ms: i64,
 ) -> Measurements {
@@ -227,12 +231,12 @@ pub fn build(
         }
     }
 
-    for held in holding.held {
-        if let Some(&heard) = holding.reading_now.get(&(held.group.clone(), held.key.clone())) {
-            let reading = node(&mut nodes, &held.group, NodeKind::Source, &held.key.source);
-            reading.holder = Some(held.holder.clone());
-            reading.holder_heard_millis = heard;
-            reading.ledger_entries = Some(held.ledger_entries);
+    for source in assigned.sources {
+        if let Some(&heard) = assigned.reading_now.get(&(source.group.clone(), source.key.clone())) {
+            let reading = node(&mut nodes, &source.group, NodeKind::Source, &source.key.source);
+            reading.assigned_worker = Some(source.worker.clone());
+            reading.assigned_worker_heard_millis = heard;
+            reading.ledger_entries = Some(source.ledger_entries);
         }
     }
 
@@ -282,8 +286,8 @@ fn node<'a>(nodes: &'a mut Nodes, group: &str, kind: NodeKind, id: &str) -> &'a 
             last_seen_millis: None,
             queue: None,
             lag: None,
-            holder: None,
-            holder_heard_millis: None,
+            assigned_worker: None,
+            assigned_worker_heard_millis: None,
             ledger_entries: None,
             unmatched: None,
             expected: None,
@@ -455,10 +459,10 @@ mod tests {
         }
     }
 
-    fn no_holds() -> Holding<'static> {
+    fn no_assignments() -> Assigned<'static> {
         static NONE: BTreeMap<(String, SourceKey), Option<i64>> = BTreeMap::new();
-        Holding {
-            held: &[],
+        Assigned {
+            sources: &[],
             reading_now: &NONE,
         }
     }
@@ -481,7 +485,7 @@ mod tests {
         store.record_delta(ROWS_IN_METRIC, key, open - 10_000, 1200.0).unwrap();
         store.record_delta(ROWS_IN_METRIC, key, open, 7.0).unwrap();
 
-        let answer = build(&[], Some(&store), no_holds(), live(&[]), now);
+        let answer = build(&[], Some(&store), no_assignments(), live(&[]), now);
         let node = reading(&answer, NodeKind::Source, "orders");
         assert_eq!(node.rate, Some(120.0));
         assert_eq!(node.last_seen_millis, Some(open));
@@ -505,7 +509,7 @@ mod tests {
             store.record_delta(metric, key, at, rows).unwrap();
         }
 
-        let answer = build(&[], Some(&store), no_holds(), live(&[]), now);
+        let answer = build(&[], Some(&store), no_assignments(), live(&[]), now);
         assert_eq!(reading(&answer, NodeKind::Source, "metrics").unmatched, Some(6.6));
         assert_eq!(reading(&answer, NodeKind::Source, "logs").unmatched, None);
     }
@@ -521,7 +525,7 @@ mod tests {
             .record_delta(ROWS_DELIVERED_METRIC, key, open - 120_000, 500.0)
             .unwrap();
 
-        let answer = build(&[], Some(&store), no_holds(), live(&[]), now);
+        let answer = build(&[], Some(&store), no_assignments(), live(&[]), now);
         let node = reading(&answer, NodeKind::Destination, "es-prod");
         assert_eq!(node.rate, None);
         assert_eq!(node.last_seen_millis, Some(open - 110_000));
@@ -551,7 +555,7 @@ mod tests {
             )
             .unwrap();
 
-        let answer = build(&[], Some(&store), no_holds(), live(&[]), now);
+        let answer = build(&[], Some(&store), no_assignments(), live(&[]), now);
         assert_eq!(reading(&answer, NodeKind::Source, "recent").rate, Some(10.0));
         let older = reading(&answer, NodeKind::Source, "older");
         assert_eq!(older.rate, None);
@@ -581,7 +585,7 @@ mod tests {
             )
             .unwrap();
 
-        let answer = build(&[], Some(&store), no_holds(), live(&[]), now);
+        let answer = build(&[], Some(&store), no_assignments(), live(&[]), now);
         let rates: Vec<(&str, Option<f64>)> = answer.nodes.iter().map(|n| (n.group.as_str(), n.rate)).collect();
         assert_eq!(rates, vec![("a", Some(1.0)), ("b", Some(3.0))]);
     }
@@ -603,7 +607,7 @@ mod tests {
             .record_gauge_max(SOURCE_LAG_METRIC, &key("2"), open - 600_000, 9_000.0)
             .unwrap();
 
-        let answer = build(&[], Some(&store), no_holds(), live(&[]), now);
+        let answer = build(&[], Some(&store), no_assignments(), live(&[]), now);
         assert_eq!(reading(&answer, NodeKind::Source, "orders").lag, Some(150.0));
     }
 
@@ -621,7 +625,7 @@ mod tests {
             silent,
         ];
 
-        let answer = build(&[], None, no_holds(), live(&fleet), now_millis());
+        let answer = build(&[], None, no_assignments(), live(&fleet), now_millis());
         let queue = reading(&answer, NodeKind::Destination, "es-prod")
             .queue
             .clone()
@@ -648,7 +652,7 @@ mod tests {
         now_in.report.group_id = "h".to_string();
         let fleet = [holding("w-stays", "es-prod", 20.0, 100.0, 0), left, now_in];
 
-        let answer = build(&[], None, no_holds(), live(&fleet), now_millis());
+        let answer = build(&[], None, no_assignments(), live(&fleet), now_millis());
         let in_g = answer
             .nodes
             .iter()
@@ -690,7 +694,7 @@ mod tests {
             },
         ];
 
-        let answer = build(&warnings, None, no_holds(), live(&[]), now_millis());
+        let answer = build(&warnings, None, no_assignments(), live(&[]), now_millis());
         assert_eq!(answer.nodes.len(), 2, "{:?}", answer.nodes);
         let conditions = |kind, id| -> Vec<Condition> {
             reading(&answer, kind, id)
@@ -741,31 +745,31 @@ mod tests {
         ];
         let payments = Access::Areas(BTreeMap::from([("payments".to_string(), Level::Viewer)]));
 
-        let answer = build(&warnings, None, no_holds(), live(&[]), now_millis()).visible_to(&payments);
+        let answer = build(&warnings, None, no_assignments(), live(&[]), now_millis()).visible_to(&payments);
         let groups: BTreeSet<&str> = answer.nodes.iter().map(|n| n.group.as_str()).collect();
         assert_eq!(groups, BTreeSet::from(["payments"]));
         assert_eq!(answer.group_warnings, vec![warnings[2].clone()]);
     }
 
-    /// A source held at the place it reads now names its holder and its ledger's size. A hold left at a place the
-    /// source no longer reads names nobody, and a source with no hold has neither.
+    /// A source assigned at the place it reads now names its assigned worker and its ledger's size. An assignment
+    /// left at a place the source no longer reads names nobody, and a source with no assignment has neither.
     #[test]
-    fn a_hold_rides_on_its_source_at_the_place_it_reads_now() {
+    fn an_assignment_rides_on_its_source_at_the_place_it_reads_now() {
         let key = |source: &str, place: &str| SourceKey {
             source: source.to_string(),
             place: place.to_string(),
         };
-        let held = |source: &str, place: &str, holder: &str, ledger_entries| HeldSource {
+        let assigned = |source: &str, place: &str, worker: &str, ledger_entries| AssignedSource {
             group: "g".to_string(),
             key: key(source, place),
-            holder: holder.to_string(),
+            worker: worker.to_string(),
             ledger_entries,
         };
-        let holds = [
-            held("logs", "s3://b/new", "w1", 42),
-            held("logs", "s3://b/old", "w0", 7),
-            held("moved", "s3://b/old", "w2", 3),
-            held("tables", "sftp://h/t", "w3", 0),
+        let sources = [
+            assigned("logs", "s3://b/new", "w1", 42),
+            assigned("logs", "s3://b/old", "w0", 7),
+            assigned("moved", "s3://b/old", "w2", 3),
+            assigned("tables", "sftp://h/t", "w3", 0),
         ];
         let reading_now: BTreeMap<_, _> = [
             (("g".to_string(), key("logs", "s3://b/new")), Some(1_000)),
@@ -781,37 +785,52 @@ mod tests {
             subject_kind: SubjectKind::Source,
             class: None,
             r#type: None,
-            subject_id: "unheld".to_string(),
+            subject_id: "unassigned".to_string(),
             group: Some("g".to_string()),
             severity: Severity::Warning,
             since_millis: None,
             message: String::new(),
         }];
 
-        let holding = Holding {
-            held: &holds,
+        let assigned = Assigned {
+            sources: &sources,
             reading_now: &reading_now,
         };
-        let answer = build(&warnings, None, holding, live(&[]), now_millis());
+        let answer = build(&warnings, None, assigned, live(&[]), now_millis());
         let logs = reading(&answer, NodeKind::Source, "logs");
-        assert_eq!((logs.holder.as_deref(), logs.ledger_entries), (Some("w1"), Some(42)));
-        assert_eq!(logs.holder_heard_millis, Some(1_000));
+        assert_eq!(
+            (logs.assigned_worker.as_deref(), logs.ledger_entries),
+            (Some("w1"), Some(42))
+        );
+        assert_eq!(logs.assigned_worker_heard_millis, Some(1_000));
         let tables = reading(&answer, NodeKind::Source, "tables");
-        assert_eq!((tables.holder.as_deref(), tables.ledger_entries), (Some("w3"), Some(0)));
-        assert_eq!(tables.holder_heard_millis, None, "not heard since the leader started");
+        assert_eq!(
+            (tables.assigned_worker.as_deref(), tables.ledger_entries),
+            (Some("w3"), Some(0))
+        );
+        assert_eq!(
+            tables.assigned_worker_heard_millis, None,
+            "not heard since the leader started"
+        );
         assert!(answer.nodes.iter().all(|n| n.id != "moved"), "{:?}", answer.nodes);
-        let unheld = reading(&answer, NodeKind::Source, "unheld");
-        assert_eq!((&unheld.holder, unheld.ledger_entries), (&None, None));
+        let unassigned = reading(&answer, NodeKind::Source, "unassigned");
+        assert_eq!((&unassigned.assigned_worker, unassigned.ledger_entries), (&None, None));
         let json = serde_json::to_value(logs).unwrap();
         assert_eq!(
-            (json["holder"].clone(), json["ledgerEntries"].clone()),
+            (json["assignedWorker"].clone(), json["ledgerEntries"].clone()),
             ("w1".into(), 42.into())
         );
-        assert!(serde_json::to_value(unheld).unwrap().get("holder").is_none());
+        assert!(
+            serde_json::to_value(unassigned)
+                .unwrap()
+                .get("assignedWorker")
+                .is_none()
+        );
     }
 
-    /// A hold its holder was answered with is current, dated by when the holder was heard. A holder not heard since
-    /// the leader started is taken at its word only where its source has one hold in the group.
+    /// An assignment its worker was answered with is current, dated by when the worker was heard. An assigned worker
+    /// not heard since the leader started is taken at its word only where its source has one assignment in the
+    /// group.
     #[test]
     fn a_source_s_normal_rides_on_its_node_in_rows_per_second() {
         let reading = throughput::Reading {
@@ -832,7 +851,7 @@ mod tests {
             outside: None,
             gap: None,
         };
-        let answer = build(&[], None, no_holds(), live(&[]), now_millis()).with_expected(&[reading]);
+        let answer = build(&[], None, no_assignments(), live(&[]), now_millis()).with_expected(&[reading]);
         assert_eq!(answer.nodes.len(), 1);
         assert_eq!(
             (answer.nodes[0].kind, answer.nodes[0].id.as_str()),
@@ -842,24 +861,24 @@ mod tests {
     }
 
     #[test]
-    fn a_hold_is_current_when_answered_or_alone_and_not_yet_heard() {
-        let held = |source: &str, place: &str, holder: &str| HeldSource {
+    fn an_assignment_is_current_when_answered_or_alone_and_not_yet_heard() {
+        let assigned = |source: &str, place: &str, worker: &str| AssignedSource {
             group: "g".to_string(),
             key: SourceKey {
                 source: source.to_string(),
                 place: place.to_string(),
             },
-            holder: holder.to_string(),
+            worker: worker.to_string(),
             ledger_entries: 0,
         };
-        let holds = [
-            held("answered", "p", "w1"),
-            held("alone", "p", "w2"),
-            held("moved", "old", "w3"),
-            held("moved", "new", "w3"),
-            held("gone", "p", "w4"),
+        let sources = [
+            assigned("answered", "p", "w1"),
+            assigned("alone", "p", "w2"),
+            assigned("moved", "old", "w3"),
+            assigned("moved", "new", "w3"),
+            assigned("gone", "p", "w4"),
         ];
-        let current = reading_now(&holds, |h| match h.holder.as_str() {
+        let current = reading_now(&sources, |h| match h.worker.as_str() {
             "w1" => Some(Seen::Answered(std::time::Duration::from_secs(5))),
             "w2" | "w3" => Some(Seen::Unheard),
             _ => None,

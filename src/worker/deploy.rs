@@ -1,6 +1,6 @@
 //! Running the deployed bundle.
 
-use super::{capture, child, held, memory};
+use super::{assigned, capture, child, memory};
 use crate::config_file::LoadedSystem;
 use crate::core::buffer::MemoryBudget;
 use crate::core::id::SourceId;
@@ -332,7 +332,7 @@ struct Shared {
     refusals: Arc<crate::runtime::refusals::RefusalRing>,
     captures: Arc<capture::session::Captures>,
     subjects: Arc<crate::metrics::Subjects>,
-    held: Arc<held::Held>,
+    assigned: Arc<assigned::Assigned>,
     /// What the deployment's sources borrow from above their reserves (`memory::fit`).
     sources: Arc<MemoryBank>,
     /// The folder the deployment's sources keep their ledgers in.
@@ -341,8 +341,8 @@ struct Shared {
     kafka: Arc<crate::io::kafka::Clients>,
 }
 
-/// A reader thread for `config`, and the lane the pool takes its batches from. A single-worker source is read
-/// through a [`held::HeldSource`] on the same thread and lane, so it is opened only while the leader holds it here.
+/// A reader thread for `config`, and the lane the pool takes its batches from. A single-worker source is read through a
+/// [`assigned::SingleWorkerSource`] on the same thread and lane, so it is opened only while the leader assigns it here.
 fn spawn_reader(
     topology: &crate::topology::CompiledTopology,
     config: &crate::io::settings::SourceConfig,
@@ -367,7 +367,7 @@ fn spawn_reader(
                 shared.sources.clone(),
                 shared.ledgers.clone(),
             );
-            Box::new(shared.held.source(
+            Box::new(shared.assigned.source(
                 key,
                 Box::new(move || crate::io::build_source(&config, &registry, &subjects, &secrets, &sources, &ledgers)),
             ))
@@ -453,7 +453,7 @@ pub(crate) fn deploy(
         captures,
         secrets,
         registry,
-        held,
+        assigned,
         sender_fields,
         ledgers,
     } = runtime;
@@ -578,7 +578,7 @@ pub(crate) fn deploy(
         refusals: refusals.clone(),
         captures: captures.clone(),
         subjects: subjects.clone(),
-        held: held.clone(),
+        assigned: assigned.clone(),
         sources: source_bank.clone(),
         ledgers: ledgers.clone(),
         // Each Kafka source has a fill queue for each transform thread that fills its batches.

@@ -119,7 +119,7 @@ pub enum Literal {
     Binary(Vec<u8>),
 }
 
-/// What a table's holder does on the maintenance thread, each at most once a period.
+/// What a table's assigned worker does on the maintenance thread, each at most once a period.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Maintenance {
     /// Does what Hourly does. It also removes orphan files. It rewrites any partition's small files once
@@ -158,8 +158,8 @@ pub(crate) trait Maintain: Send {
 struct MaintainedTable {
     /// How many committers here have it open.
     open: usize,
-    /// Whether the leader has given this worker the hold.
-    held: bool,
+    /// Whether the leader has assigned the table to this worker.
+    assigned: bool,
     /// When this process last ran each kind of maintenance.
     done: BTreeMap<Maintenance, Instant>,
     /// The newest open committer's copy, while one is open; None too while the maintenance thread runs it.
@@ -191,11 +191,11 @@ impl MaintainedTable {
 static TABLES: crate::sync::Mutex<BTreeMap<TableKey, MaintainedTable>> = crate::sync::Mutex::new(BTreeMap::new());
 
 /// A table a committer here writes and maintains, listed to the leader for as long as the committer lives, so this
-/// worker may be given its hold.
+/// worker may be assigned it.
 pub(crate) struct Listed(TableKey);
 
 impl Listed {
-    /// Lists `key`, which `keeper` maintains while this worker holds it.
+    /// Lists `key`, which `keeper` maintains while it is assigned to this worker.
     pub(crate) fn new(key: TableKey, keeper: Box<dyn Maintain>) -> Listed {
         let mut tables = TABLES.lock();
         let table = tables.entry(key.clone()).or_default();
@@ -227,33 +227,33 @@ pub fn listed() -> Vec<TableKey> {
         .collect()
 }
 
-/// Starts the thread that maintains the tables this worker holds, in turn, for as long as the process lives.
+/// Starts the thread that maintains the tables assigned to this worker, in turn, for as long as the process lives.
 pub(crate) fn start_maintaining() -> std::io::Result<()> {
     crate::sync::spawn("smeltr-table-maintenance", || {
         loop {
             std::thread::sleep(MAINTENANCE_PAUSE);
-            maintain_held();
+            maintain_assigned();
         }
     })
     .map(drop)
 }
 
-/// Runs the maintenance due on each table this worker holds, one table at a time.
-pub(crate) fn maintain_held() {
+/// Runs the maintenance due on each table assigned to this worker, one table at a time.
+pub(crate) fn maintain_assigned() {
     maintain_each(MaintainedTable::due);
 }
 
-/// Runs on each table this worker holds the kind of maintenance `due` gives it, one table at a time. The table's copy
-/// is run outside the lock, so its committers open and close meanwhile; a copy whose table closed meanwhile, or was
-/// opened again, is let go.
+/// Runs on each table assigned to this worker the kind of maintenance `due` gives it, one table at a time. The table's
+/// copy is run outside the lock, so its committers open and close meanwhile; a copy whose table closed meanwhile, or
+/// was opened again, is let go.
 fn maintain_each(mut due: impl FnMut(&mut MaintainedTable) -> Option<Maintenance>) {
-    let held: Vec<TableKey> = (TABLES.lock().iter())
-        .filter(|(_, t)| t.held && t.keeper.is_some())
+    let assigned: Vec<TableKey> = (TABLES.lock().iter())
+        .filter(|(_, t)| t.assigned && t.keeper.is_some())
         .map(|(key, _)| key.clone())
         .collect();
-    for key in held {
+    for key in assigned {
         let taken = (TABLES.lock().get_mut(&key))
-            .filter(|t| t.held && t.keeper.is_some())
+            .filter(|t| t.assigned && t.keeper.is_some())
             .and_then(|t| Some((due(t)?, t.keeper.take()?)));
         let Some((maintenance, mut keeper)) = taken else {
             continue;
@@ -274,19 +274,20 @@ fn maintain_each(mut due: impl FnMut(&mut MaintainedTable) -> Option<Maintenance
     }
 }
 
-/// Runs `maintenance` on each table this worker holds, due or not.
+/// Runs `maintenance` on each table assigned to this worker, due or not.
 pub fn maintain_now(maintenance: Maintenance) {
     maintain_each(|_| Some(maintenance));
 }
 
-/// Takes the tables the leader has given this worker, whole: each one this leaves out it no longer holds.
-pub fn hold(tables: Vec<TableKey>) {
+/// Takes the tables the leader has assigned to this worker, whole: each one this leaves out is no longer assigned to
+/// it.
+pub fn assign(tables: Vec<TableKey>) {
     let mut known = TABLES.lock();
     for table in known.values_mut() {
-        table.held = false;
+        table.assigned = false;
     }
     for key in tables {
-        known.entry(key).or_default().held = true;
+        known.entry(key).or_default().assigned = true;
     }
 }
 
@@ -956,16 +957,16 @@ mod tests {
     }
 
     #[test]
-    fn the_holder_maintains_a_table_daily_then_hourly_while_a_committer_has_it_open() {
+    fn the_assigned_worker_maintains_a_table_daily_then_hourly_while_a_committer_has_it_open() {
         let (keeper, runs) = noted();
         let listed = Listed::new(table("s3://b/maintained"), keeper);
         let (other, others) = noted();
         let _other = Listed::new(table("s3://b/maintained-elsewhere"), other);
-        maintain_held();
-        assert!(runs.lock().is_empty(), "no maintenance before the hold");
-        hold(vec![table("s3://b/maintained")]);
-        maintain_held();
-        maintain_held();
+        maintain_assigned();
+        assert!(runs.lock().is_empty(), "no maintenance before the assignment");
+        assign(vec![table("s3://b/maintained")]);
+        maintain_assigned();
+        maintain_assigned();
         assert_eq!(
             *runs.lock(),
             [Maintenance::Daily],
@@ -981,18 +982,18 @@ mod tests {
                 .insert(maintenance, ago(maintenance));
         };
         backdate(Maintenance::Hourly);
-        maintain_held();
+        maintain_assigned();
         backdate(Maintenance::Daily);
         backdate(Maintenance::Hourly);
-        maintain_held();
+        maintain_assigned();
         assert_eq!(
             *runs.lock(),
             [Maintenance::Daily, Maintenance::Hourly, Maintenance::Daily]
         );
-        assert!(others.lock().is_empty(), "a table another worker holds");
+        assert!(others.lock().is_empty(), "a table assigned to another worker");
         drop(listed);
         backdate(Maintenance::Hourly);
-        maintain_held();
+        maintain_assigned();
         assert_eq!(runs.lock().len(), 3, "a table no committer has open");
     }
 
@@ -1012,7 +1013,7 @@ mod tests {
         let _panics = Listed::new(table("s3://b/panics"), Box::new(Panics(runs.clone())));
         let (keeper, noted) = noted();
         let _noted = Listed::new(table("s3://b/runs"), keeper);
-        hold(vec![table("s3://b/panics"), table("s3://b/runs")]);
+        assign(vec![table("s3://b/panics"), table("s3://b/runs")]);
 
         maintain_now(Maintenance::Hourly);
         assert_eq!(*noted.lock(), [Maintenance::Hourly]);

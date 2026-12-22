@@ -133,7 +133,7 @@ LIMIT 5000`;
   {#snippet troubleshooting()}
     <dt><strong>The MySQL password is in …, which this worker does not have</strong></dt>
     <dd>
-      The credential is not on the worker that holds the source. See
+      The credential is not on the worker the source is assigned to. See
       <a href="/docs/secrets">Credentials</a>.
     </dd>
     <dt><strong>Run fails with a refusal to read a table</strong></dt>
