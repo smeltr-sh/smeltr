@@ -101,7 +101,7 @@ pub struct NodeReading {
     /// A destination's queues, across the workers of its group.
     #[serde(skip_serializing_if = "Option::is_none")]
     queue: Option<QueueSummary>,
-    /// A source's Kafka lag in records, summed over its partitions' current readings.
+    /// A source's lag, in what its system counts, summed over its partitions' current readings.
     #[serde(skip_serializing_if = "Option::is_none")]
     lag: Option<f64>,
     /// The worker a single-worker source is assigned to at the place it reads now.

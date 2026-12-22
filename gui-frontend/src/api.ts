@@ -4783,7 +4783,7 @@ export type NodeReadingDto = {
    * reading. */
   lastSeenMillis?: number;
   queue?: QueueSummaryDto;
-  /** A source's Kafka lag in records, over its partitions reporting now. */
+  /** A source's lag, in what its system counts (`LAG_UNITS`), summed over the partitions reporting now. */
   lag?: number;
   /** The worker a single-worker source is assigned to, which alone reads it. Absent when it is assigned to none. */
   assignedWorker?: string;
@@ -4945,7 +4945,7 @@ export type SourceStatsDto = {
   bytesRate?: SpreadDto;
   /** Microseconds inside the source's own read per row read, over the buckets that read a row. */
   pollPerRow?: SpreadDto;
-  /** Its lag in records, bucket by bucket: each partition's highest reading, summed. Absent for a
+  /** Its lag, bucket by bucket: each partition's highest reading, summed. Absent for a
    * source that reports no lag. */
   lag?: SpreadDto;
   /** What the source was expected to read per second, span by span, oldest first. Absent while it

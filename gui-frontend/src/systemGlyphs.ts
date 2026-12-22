@@ -89,6 +89,15 @@ export const SYSTEM_LABELS: Record<MapSystem, string> = {
   delta: 'Delta',
 };
 
+/** What a source's lag counts, by its system. A source of any other system reports no lag. */
+export const LAG_UNITS: Partial<Record<MapSystem, string>> = {
+  kafka: 'record',
+  eventHubs: 'record',
+  s3Sqs: 'message',
+  azureBlobQueue: 'message',
+  delta: 'commit',
+};
+
 /** A pipeline: the block a process is drawn as. */
 export const PIPELINE_GLYPH: Glyph = {
   d: 'M18 8 H46 A10 10 0 0 1 56 18 V46 A10 10 0 0 1 46 56 H18 A10 10 0 0 1 8 46 V18 A10 10 0 0 1 18 8 Z',
