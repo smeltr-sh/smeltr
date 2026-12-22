@@ -155,7 +155,11 @@
 
   const readOnly = !editable();
   let step = $derived(steps[index]);
-  provideDocs(() => `/docs/steps/${step.type}`);
+  provideDocs(() => {
+    const format =
+      step.type === 'parser' ? `#${step.kind.type.replace('keyValue', 'key-value')}` : '';
+    return `/docs/steps/${step.type}${format}`;
+  });
   const { moves } = stepMoves(() => steps);
   /** Holding the step's head picks it up, to drag it elsewhere. */
   const handle = moves.holds(() => (readOnly ? null : step));

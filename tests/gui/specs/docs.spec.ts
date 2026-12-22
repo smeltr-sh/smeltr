@@ -173,3 +173,31 @@ test("a step's help and its functions open their docs", async ({ admin, api, lea
   await expect(admin.locator('#docs-isNull')).toBeInViewport();
   await expect(condition).toHaveValue('isNul');
 });
+
+test("a parser's help opens the entry under its format", async ({ admin, api, leader }) => {
+  await api.put('/api/areas/shared/pipelines/orders?branch=work', {
+    id: 'orders',
+    name: 'orders',
+    steps: [
+      {
+        type: 'parser',
+        id: 'parser-1',
+        disabled: false,
+        input: '_raw',
+        into: '$',
+        filter: 'true',
+        kind: { type: 'keyValue', pairSep: ' ', kvSep: '=', rebuild: true },
+        declared: [{ name: 'user', type: 'str' }],
+      },
+    ],
+  });
+  await goto(admin, leader, '#/build/pipelines/orders');
+  const step = admin.locator('#step-parser-1');
+  await step.getByRole('button', { name: /^Parser/ }).click();
+  await step.getByRole('button', { name: 'About rebuild the line' }).click();
+  await step.getByRole('link', { name: 'Read more' }).filter({ visible: true }).click();
+  const entries = admin.locator('[id="docs-setting:rebuild"]');
+  await expect(entries).toHaveCount(2);
+  await expect(entries.last()).toBeInViewport();
+  await expect(entries.first()).not.toBeInViewport();
+});

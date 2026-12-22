@@ -58,9 +58,12 @@
     if (!reading || !page || !at) body.scrollTop = 0;
     else if (at.scroll !== undefined) body.scrollTop = at.scroll;
     else {
-      const entry = at.setting && document.getElementById(idOf(settingId(at.setting)));
-      const section = entry || (at.section && document.getElementById(idOf(at.section)));
-      if (section) section.scrollIntoView();
+      const section = at.section && `[id="${idOf(at.section)}"]`;
+      const entry = at.setting && `[id="${idOf(settingId(at.setting))}"]`;
+      // A page can list one setting under two sections, so the entry that follows the section to open at comes first.
+      const places = [section && entry && `${section} ~ ${entry}`, entry, section];
+      const place = places.map((p) => p && document.querySelector(p)).find(Boolean);
+      if (place) place.scrollIntoView();
       else body.scrollTop = 0;
     }
   });
