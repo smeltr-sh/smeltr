@@ -1470,9 +1470,9 @@ pub(crate) struct ObjectSettingsDto {
     /// The column `"column"` writes the other keys in. Absent is `rest`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) other_keys_column: Option<String>,
-    /// Absent is zstd.
-    #[serde(default = "CompressionDto::zstd", skip_serializing_if = "CompressionDto::is_zstd")]
-    pub(crate) compression: CompressionDto,
+    /// Absent is the format's default ([`Self::compression`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) compression: Option<CompressionDto>,
     /// When absent, the codec's default level is used (`CompressionDto::levels`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) compression_level: Option<u8>,
@@ -1488,6 +1488,17 @@ pub(crate) struct ObjectSettingsDto {
     /// acknowledged.
     #[serde(default, skip_serializing_if = "FileInterval::is_default")]
     pub(crate) file_interval_secs: FileInterval,
+}
+
+impl ObjectSettingsDto {
+    /// The codec its files are compressed with. When none is set, Parquet takes zstd. Every other format takes gzip,
+    /// for readers that cannot open zstd.
+    pub(crate) fn compression(&self) -> CompressionDto {
+        self.compression.unwrap_or(match self.format {
+            ObjectFormatDto::Parquet => CompressionDto::Zstd,
+            _ => CompressionDto::Gzip,
+        })
+    }
 }
 
 /// Seconds an object or table destination's files stay open before they are finished or committed. A source waits
@@ -1855,7 +1866,7 @@ impl CompressionDto {
         *self == CompressionDto::None
     }
 
-    /// The default of a destination that writes files or tables, and of Kafka.
+    /// The default of a table destination, and of Kafka.
     pub(crate) fn zstd() -> Self {
         CompressionDto::Zstd
     }
@@ -1906,7 +1917,7 @@ impl CompressionDto {
             CompressionDto::Zstd | CompressionDto::Gzip => {
                 let level = level.expect("gzip and zstd take a level wherever they are compressed");
                 match (self, by) {
-                    (CompressionDto::Zstd, _) => Compression::Zstd(level.max(1)),
+                    (CompressionDto::Zstd, _) => Compression::Zstd(level),
                     (_, Compressor::Smeltr) => Compression::Gzip(GzipLevel::Igzip(
                         IgzipLevel::new(level).expect("a level the loader checked against `levels`"),
                     )),

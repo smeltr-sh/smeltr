@@ -53,6 +53,7 @@
   import LimitedInput from './LimitedInput.svelte';
   import { exactBytes } from './bytes';
   import {
+    fileCompression,
     httpModified,
     isCloud,
     logAnalyticsModified,
@@ -848,15 +849,13 @@
         {#snippet help()}
           How each file is compressed. The file name's extension shows the compression. Parquet and
           Avro compress inside the file, so they keep their <code>.parquet</code> and
-          <code>.avro</code> extensions. zstd is strongly recommended for its balance of compression ratio
-          and speed.
+          <code>.avro</code> extensions. For Parquet, zstd is strongly recommended for its balance of
+          compression ratio and speed.
         {/snippet}
         <select
-          value={o.compression ?? 'zstd'}
+          value={fileCompression(o)}
           onchange={(e) => {
-            const v = e.currentTarget.value as Compression;
-            if (v === 'zstd') delete o.compression;
-            else o.compression = v;
+            o.compression = e.currentTarget.value as Compression;
             delete o.compressionLevel;
           }}
         >
@@ -869,7 +868,7 @@
       </Field>
       <CompressionLevel
         value={o}
-        codec={o.compression ?? 'zstd'}
+        codec={fileCompression(o)}
         by={o.format === 'parquet' ? 'parquet' : 'smeltr'}
       />
       {#if isCloud(o)}

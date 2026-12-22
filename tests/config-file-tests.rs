@@ -5,7 +5,7 @@
 use smeltr::config_file::{load_bundle_dir, load_str};
 use smeltr::core::batch::{Batch, RAW_SLOTS, SLOT_LIVE, SLOT_RAW, raw_layout};
 use smeltr::core::id::{DestId, Id, SlotId};
-use smeltr::io::settings::GzipLevel;
+use smeltr::io::settings::{GzipLevel, IgzipLevel};
 
 /// `__source.offset` for a Kafka source: third of the three fields it declares.
 const SLOT_OFFSET: usize = RAW_SLOTS + 2;
@@ -2892,8 +2892,8 @@ fn azure_config(extra: &str) -> String {
     store_config(r#""type":"azureBlob","account":"acme","container":"logs""#, extra)
 }
 
-/// An S3 destination needs only its bucket: it signs with the host's credentials, and writes NDJSON compressed with zstd
-/// under hourly folders.
+/// An S3 destination needs only its bucket: it signs with the host's credentials, and writes gzipped NDJSON under
+/// hourly folders.
 #[test]
 fn a_minimal_s3_destination_loads_with_the_defaults() {
     use smeltr::io::settings::{Compression, ObjectFormat};
@@ -2904,7 +2904,7 @@ fn a_minimal_s3_destination_loads_with_the_defaults() {
     let c = objects(&system);
     assert_eq!(c.prefix, "%Y/%m/%d/%H/");
     assert_eq!(c.format, ObjectFormat::Ndjson);
-    assert_eq!(c.compression, Compression::Zstd(1));
+    assert_eq!(c.compression, Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)));
     let s3 = s3(&system);
     assert_eq!(s3.bucket, "logs");
     assert!(s3.access.access_key().is_none() && s3.access.role().is_none());
@@ -2912,18 +2912,31 @@ fn a_minimal_s3_destination_loads_with_the_defaults() {
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
 }
 
-/// A file destination that names no codec keeps a level saved for gzip, the earlier default. Level 0, which zstd lacks,
-/// becomes zstd's lowest level.
+/// A file destination that names no codec compresses with its format's default, at any level that codec takes: zstd for
+/// Parquet, gzip for the rest.
 #[test]
-fn a_level_saved_for_gzip_loads_with_zstd() {
+fn a_file_destination_naming_no_codec_takes_its_formats_default() {
     use smeltr::io::settings::Compression;
 
-    for (level, runs_at) in [(0, 1), (1, 1), (3, 3)] {
-        let system = load_str(&s3_config(&format!(r#","compressionLevel":{level}"#))).expect("must load");
-        assert_eq!(objects(&system).compression, Compression::Zstd(runs_at));
+    let gzip = |level| Compression::Gzip(GzipLevel::Igzip(IgzipLevel::new(level).unwrap()));
+    for (extra, expected) in [
+        ("", gzip(1)),
+        (r#","compressionLevel":0"#, gzip(0)),
+        (r#","format":"json""#, gzip(1)),
+        (r#","format":"text""#, gzip(1)),
+        (r#","format":"bytes""#, gzip(1)),
+        (r#","format":"avro""#, gzip(1)),
+        (r#","format":"csv""#, gzip(1)),
+        (r#","format":"parquet""#, Compression::Zstd(1)),
+        (r#","format":"parquet","compressionLevel":9"#, Compression::Zstd(9)),
+        (
+            r#","format":"parquet","compression":"gzip""#,
+            Compression::Gzip(GzipLevel::Zlib(6)),
+        ),
+    ] {
+        let system = load_str(&s3_config(extra)).expect("must load");
+        assert_eq!(objects(&system).compression, expected, "{extra}");
     }
-    let e = refusal(&s3_config(r#","format":"parquet","compressionLevel":0"#));
-    assert!(e.contains("zstd takes levels 1 to 22"), "{e}");
 }
 
 /// A Kafka destination that names no codec compresses with zstd at level 1.

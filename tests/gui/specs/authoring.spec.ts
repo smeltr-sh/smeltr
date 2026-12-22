@@ -5747,13 +5747,16 @@ test("A10: a parquet file takes the parquet writer's gzip levels, and changing f
   await dialog.getByRole('textbox', { name: /^bucket/ }).fill('lake-zone');
   await dialog.getByRole('textbox', { name: /^id/ }).fill('lake');
   await dialog.getByRole('button', { name: /^Endpoint and delivery/ }).click();
-  await dialog.getByRole('combobox', { name: /^compression/ }).selectOption('gzip');
+  const compression = dialog.getByRole('combobox', { name: /^compression/ });
+  await expect(compression).toHaveValue('gzip');
   const level = dialog.getByRole('slider', { name: /^compression level/ });
   await expect(dialog.getByRole('slider', { name: 'compression level: 1' })).toBeVisible();
   await expect(level).toHaveAttribute('max', '3');
   await level.fill('3');
   await dialog.screenshot({ path: test.info().outputPath('destination-gzip-level-lines.png') });
   await dialog.getByRole('combobox', { name: /^format/ }).selectOption('parquet');
+  await expect(compression).toHaveValue('zstd');
+  await compression.selectOption('gzip');
   await expect(dialog.getByRole('slider', { name: 'compression level: 6' })).toBeVisible();
   await expect(level).toHaveAttribute('max', '9');
   await dialog.screenshot({ path: test.info().outputPath('destination-gzip-level-parquet.png') });
@@ -5763,7 +5766,9 @@ test("A10: a parquet file takes the parquet writer's gzip levels, and changing f
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
   const saved = await api.get(`/api/areas/shared${ON}`);
-  expect(saved.config.destinations).toMatchObject([{ id: 'lake', type: 's3', format: 'parquet' }]);
+  expect(saved.config.destinations).toMatchObject([
+    { id: 'lake', type: 's3', format: 'parquet', compression: 'gzip' },
+  ]);
   expect(saved.config.destinations[0].compressionLevel).toBeUndefined();
 });
 

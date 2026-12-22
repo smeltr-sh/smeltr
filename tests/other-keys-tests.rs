@@ -2,6 +2,7 @@
 //! to object destinations writing Parquet, CSV and Avro into an in-memory store, and read back. A key no field declares
 //! is its own column from the first row that brings it.
 
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -124,7 +125,14 @@ fn read_back(objects: &[(String, Vec<u8>)]) -> [Vec<(i64, Option<String>)>; 3] {
         .collect();
     let csv = (under(objects, "csv/").into_iter())
         .flat_map(|body| {
-            let text = String::from_utf8(zstd::stream::decode_all(body).unwrap()).unwrap();
+            let mut text = String::new();
+            match body.starts_with(&[0x1f, 0x8b]) {
+                true => flate2::read::GzDecoder::new(body).read_to_string(&mut text).unwrap(),
+                false => {
+                    text = String::from_utf8(body.to_vec()).unwrap();
+                    0
+                }
+            };
             let mut lines = text.lines();
             let header: Vec<&str> = lines.next().unwrap().split(',').collect();
             let n_at = header.iter().position(|h| *h == "n").expect("a column n");

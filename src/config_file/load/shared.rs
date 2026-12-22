@@ -1868,8 +1868,8 @@ pub(super) fn check_objects(id: &str, o: &ObjectSettingsDto, url: &str, tls: &Tl
         ObjectFormatDto::Parquet | ObjectFormatDto::Avro | ObjectFormatDto::Csv
     );
     check_other_keys(id, writes_record, o.other_keys, &o.other_keys_column, errors);
-    check_compression_level(id, o.compression, o.compression_level, o.format.compressor(), errors);
-    if o.format == ObjectFormatDto::Avro && o.compression == CompressionDto::Lz4 {
+    check_compression_level(id, o.compression(), o.compression_level, o.format.compressor(), errors);
+    if o.format == ObjectFormatDto::Avro && o.compression == Some(CompressionDto::Lz4) {
         errors.at("compression").push(format!(
             "destination {id:?} writes Avro compressed with lz4, which Avro has no codec for; use \"gzip\", \"snappy\", \"zstd\" or \"none\""
         ));
@@ -2975,9 +2975,6 @@ pub(super) fn check_compression_level(
     let codec = compression.to_plan(None, by).as_property();
     match compression.levels(by) {
         Some((levels, _)) if levels.contains(&level) => {}
-        // A file destination saved while gzip was the default names no codec and may hold gzip's level 0. zstd has no
-        // level 0, so level 0 runs at zstd's lowest level (`CompressionDto::to_plan`).
-        _ if (compression, by, level) == (CompressionDto::Zstd, Compressor::Smeltr, 0) => {}
         Some((levels, _)) => errors.at("compressionLevel").push(format!(
             "destination {id:?} compresses with {codec} at level {level}; {codec} takes levels {} to {}",
             levels.start(),
@@ -3049,7 +3046,7 @@ pub(super) fn to_objects(cloud: Cloud, o: &ObjectSettingsDto, settings: &CloudSe
                 newlines: to_newlines(o.newlines),
             },
         },
-        compression: o.compression.to_plan(o.compression_level, o.format.compressor()),
+        compression: o.compression().to_plan(o.compression_level, o.format.compressor()),
         storage_class: settings.storage_class.clone(),
         in_flight: o.in_flight.0,
         max_object_bytes: o.max_object_bytes.0,

@@ -32,7 +32,7 @@ describe('the object Advanced marker', () => {
   it('is off at the defaults', () => {
     expect(objectModified(s3())).toBe(false);
     expect(
-      objectModified({ ...s3(), compression: 'zstd', maxObjectBytes: 512 * 1024 * 1024 }),
+      objectModified({ ...s3(), compression: 'gzip', maxObjectBytes: 512 * 1024 * 1024 }),
     ).toBe(false);
   });
 
@@ -40,7 +40,10 @@ describe('the object Advanced marker', () => {
     expect(objectModified({ ...s3(), region: 'eu-west-1' })).toBe(true);
     expect(objectModified({ ...s3(), kmsKeyId: 'k' })).toBe(true);
     expect(objectModified({ ...azure(), storageClass: 'Cool' })).toBe(true);
-    expect(objectModified({ ...s3(), compression: 'gzip' })).toBe(true);
+    expect(objectModified({ ...s3(), compression: 'zstd' })).toBe(true);
+    expect(objectModified({ ...s3(), format: 'parquet' })).toBe(false);
+    expect(objectModified({ ...s3(), format: 'parquet', compression: 'zstd' })).toBe(false);
+    expect(objectModified({ ...s3(), format: 'parquet', compression: 'gzip' })).toBe(true);
     expect(objectModified({ ...s3(), maxObjectBytes: '32 MiB' })).toBe(true);
     expect(objectModified({ ...s3(), fileIntervalSecs: 600 })).toBe(true);
     expect(objectModified({ ...s3(), fileIntervalSecs: 300 })).toBe(false);
@@ -57,7 +60,7 @@ describe('an SFTP destination', () => {
   it('marks Advanced for a shared setting, and not for its credential or default port', () => {
     expect(objectModified(sftp())).toBe(false);
     expect(objectModified({ ...sftp(), privateKey: 'K', password: undefined })).toBe(false);
-    expect(objectModified({ ...sftp(), compression: 'gzip' })).toBe(true);
+    expect(objectModified({ ...sftp(), compression: 'zstd' })).toBe(true);
   });
 });
 
