@@ -529,6 +529,11 @@ impl Suggestion {
         self.counts
     }
 
+    /// Count what `other` saw beside what this saw.
+    pub(crate) fn absorb(&mut self, other: &Suggestion) {
+        self.counts.add(&other.counts);
+    }
+
     pub(crate) fn suggest(&self) -> DataType {
         suggested(self.counts, self.elements.as_deref())
     }

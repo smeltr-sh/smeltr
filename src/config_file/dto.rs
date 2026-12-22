@@ -2330,6 +2330,12 @@ pub enum ParserKindDto {
         rebuild: bool,
     },
     #[serde(rename_all = "camelCase")]
+    Xml {
+        /// Whether a name is split at its dots into a path; absent is the parser's default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        split_dots: Option<bool>,
+    },
+    #[serde(rename_all = "camelCase")]
     Grok {
         patterns: Vec<String>,
         #[serde(default)]
