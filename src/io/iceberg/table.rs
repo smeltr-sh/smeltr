@@ -1055,9 +1055,9 @@ impl IcebergCommitter {
     }
 
     /// The field ids of the columns whose distinct values each data file sketches: the first [`SKETCHED_COLUMNS`]
-    /// top-level ones of a primitive type, and none in a table the destination does not maintain.
+    /// top-level ones of a primitive type, and none with `maintainTable` off.
     fn sketched(&self) -> Vec<i32> {
-        if self.maintained.is_none() {
+        if !self.config.changes.maintain_table {
             return Vec::new();
         }
         (self.fit.schema.fields.iter())
@@ -3199,7 +3199,7 @@ mod tests {
             assert_eq!(told, usize::from(s3_tables));
             let committer = committer(&url, &config, &record, &store);
             assert_eq!(committer.maintained.is_some(), !s3_tables, "at {location:?}");
-            assert_eq!(committer.sketched().is_empty(), s3_tables, "at {location:?}");
+            assert!(!committer.sketched().is_empty(), "at {location:?}");
         }
     }
 
