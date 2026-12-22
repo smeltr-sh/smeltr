@@ -3260,8 +3260,8 @@ mod sql {
                  at timestamp GENERATED ALWAYS AS (timestamp '2026-10-01 00:00:00' + id * interval '1 millisecond') \
                  STORED, line text NOT NULL); GRANT SELECT ON {table} TO smeltr_reader"
             ),
-            // PostgreSQL plans from the row count of the last ANALYZE. Without one after each load, it can take a grown
-            // table for a small one and sort all of it for every poll.
+            // PostgreSQL plans each poll from the statistics of the last ANALYZE. Statistics from before or during the load
+            // can make it sort the whole table for every poll.
             &format!("COPY {table} (id, line) FROM STDIN; ANALYZE {table}"),
             &rows,
         );
