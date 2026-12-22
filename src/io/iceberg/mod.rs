@@ -16,9 +16,9 @@
 
 pub mod catalog;
 pub(crate) mod expiry;
-pub(crate) mod puffin;
 pub mod manifest;
 pub mod metadata;
+pub(crate) mod puffin;
 pub(crate) mod schema;
 pub(crate) mod statistics;
 pub(crate) mod table;

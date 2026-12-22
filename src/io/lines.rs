@@ -3,7 +3,6 @@
 
 use std::io::Write;
 
-
 use super::OwnedRecord;
 use super::files::{FileEncoder, FileFormat, FileRow, Partition};
 use super::parquet::Written;

@@ -2377,7 +2377,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_file_sketches_the_distinct_values_of_the_columns_asked() {
-        let id = |n: &str| std::collections::HashMap::from([(parquet::arrow::PARQUET_FIELD_ID_META_KEY.to_string(), n.to_string())]);
+        let id = |n: &str| {
+            std::collections::HashMap::from([(parquet::arrow::PARQUET_FIELD_ID_META_KEY.to_string(), n.to_string())])
+        };
         let schema = Arc::new(ArrowSchema::new(vec![
             Field::new("host", Arrow::Utf8, true).with_metadata(id("1")),
             Field::new("n", Arrow::Int64, true).with_metadata(id("2")),
@@ -2427,7 +2429,10 @@ pub(crate) mod tests {
             &Compression::Gzip(crate::io::settings::GzipLevel::Zlib(6)).into(),
         );
         plain.write(&rows(&schema, &["a", "b"]));
-        assert_eq!(plain.finish().1.metadata.row_group(0).column(0).bloom_filter_offset(), None);
+        assert_eq!(
+            plain.finish().1.metadata.row_group(0).column(0).bloom_filter_offset(),
+            None
+        );
     }
 
     #[test]

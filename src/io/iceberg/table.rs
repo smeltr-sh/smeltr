@@ -945,7 +945,9 @@ impl Committer for IcebergCommitter {
             Ok(()) => {
                 self.lost.clear();
                 let parents = parent.and_then(|parent| statistics::path_of(&self.fit.metadata, parent));
-                self.missed_statistics = parents.filter(|path| Some(*path) != held.as_deref()).map(str::to_string);
+                self.missed_statistics = parents
+                    .filter(|path| Some(*path) != held.as_deref())
+                    .map(str::to_string);
                 Ok(())
             }
             Err(CommitFailure::Conflict) => {
@@ -2634,20 +2636,31 @@ mod tests {
         let said = crate::logs::said(|| committer.commit(&first).unwrap());
         assert_eq!(counted(&fake, 1).as_deref(), Some("15"));
         // The table held no row before its counts began.
-        assert!(said.iter().all(|(_, _, name, _)| name != "statistics_incomplete"), "{said:?}");
+        assert!(
+            said.iter().all(|(_, _, name, _)| name != "statistics_incomplete"),
+            "{said:?}"
+        );
 
-        committer.commit(&[sketched(file(&committer, &[], 10), 1, 10..40)]).unwrap();
+        committer
+            .commit(&[sketched(file(&committer, &[], 10), 1, 10..40)])
+            .unwrap();
         assert_eq!(counted(&fake, 1).as_deref(), Some("40"));
 
         // The statistics file is where its entry says, and holds what the entry says.
         let table = fake.lock().table.clone().unwrap();
         let entry = table.other["statistics"].as_array().unwrap().last().unwrap().clone();
         let mut held = committer.fit.objects.memory.grant();
-        let bytes = committer.fit.get(entry["statistics-path"].as_str().unwrap(), &mut held).unwrap();
+        let bytes = committer
+            .fit
+            .get(entry["statistics-path"].as_str().unwrap(), &mut held)
+            .unwrap();
         assert_eq!(entry["file-size-in-bytes"], bytes.len());
         let blobs = puffin::read(&bytes).unwrap();
         assert_eq!(blobs[0].metadata.properties["ndv"], "40");
-        assert_eq!(blobs[0].metadata.snapshot_id, table.current_snapshot().unwrap().snapshot_id);
+        assert_eq!(
+            blobs[0].metadata.snapshot_id,
+            table.current_snapshot().unwrap().snapshot_id
+        );
 
         // A commit of files with no sketch leaves the counts on the last snapshot that has them.
         committer.commit(&[file(&committer, &[], 1)]).unwrap();
@@ -2685,19 +2698,32 @@ mod tests {
         let url = serve(fake.clone());
         let record = st(&[("host", DataType::Str)]);
         let mut committer = committer(&url, &config(&url, &[]), &record, &Arc::new(InMemory::new()));
-        committer.commit(&[sketched(file(&committer, &[], 10), 1, 0..10)]).unwrap();
+        committer
+            .commit(&[sketched(file(&committer, &[], 10), 1, 0..10)])
+            .unwrap();
 
         let last = committer.fit.metadata.current_snapshot().unwrap().snapshot_id;
         let recount = [sketched(file(&committer, &[], 0), 1, 0..1000)];
         let blobs = statistics::merge(&[], statistics::of_files(&recount), last, 1).unwrap();
         let written = puffin::write(blobs);
         let entry = statistics::entry(last, &committer.fit.meta.uri("recount.stats"), &written);
-        committer.fit.put(&committer.fit.meta.key("recount.stats"), written.bytes).unwrap();
-        apply(fake.lock().table.as_mut().unwrap(), &json!({"action": "set-statistics", "statistics": entry}), 0);
+        committer
+            .fit
+            .put(&committer.fit.meta.key("recount.stats"), written.bytes)
+            .unwrap();
+        apply(
+            fake.lock().table.as_mut().unwrap(),
+            &json!({"action": "set-statistics", "statistics": entry}),
+            0,
+        );
 
-        committer.commit(&[sketched(file(&committer, &[], 10), 1, 1000..1010)]).unwrap();
+        committer
+            .commit(&[sketched(file(&committer, &[], 10), 1, 1000..1010)])
+            .unwrap();
         assert_eq!(counted(&fake, 1).as_deref(), Some("20"));
-        committer.commit(&[sketched(file(&committer, &[], 10), 1, 1010..1020)]).unwrap();
+        committer
+            .commit(&[sketched(file(&committer, &[], 10), 1, 1010..1020)])
+            .unwrap();
         assert_eq!(counted(&fake, 1).as_deref(), Some("1020"));
         assert_eq!(committer.missed_statistics, None);
     }
@@ -2708,14 +2734,22 @@ mod tests {
         let url = serve(fake.clone());
         let record = st(&[("host", DataType::Str)]);
         let mut committer = committer(&url, &config(&url, &[]), &record, &Arc::new(InMemory::new()));
-        committer.commit(&[sketched(file(&committer, &[], 10), 1, 0..10)]).unwrap();
+        committer
+            .commit(&[sketched(file(&committer, &[], 10), 1, 0..10)])
+            .unwrap();
         let table = fake.lock().table.clone().unwrap();
         let path = statistics::newest(&table, table.current_snapshot().map(|s| s.snapshot_id)).unwrap();
-        committer.fit.put(&committer.fit.location.key_of(path).unwrap().to_string(), b"cut".to_vec()).unwrap();
+        committer
+            .fit
+            .put(committer.fit.location.key_of(path).unwrap().as_ref(), b"cut".to_vec())
+            .unwrap();
 
         let next = [sketched(file(&committer, &[], 10), 1, 10..20)];
         let said = crate::logs::said(|| committer.commit(&next).unwrap());
-        assert!(said.iter().any(|(_, _, name, _)| name == "statistics_not_written"), "{said:?}");
+        assert!(
+            said.iter().any(|(_, _, name, _)| name == "statistics_not_written"),
+            "{said:?}"
+        );
         assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 2);
         assert_eq!(counted(&fake, 1), None);
     }
@@ -2733,9 +2767,13 @@ mod tests {
             committer.fit.location.key_of(path).unwrap()
         };
         let exists = |path: &Path| objects::runtime().unwrap().block_on(store.head(path)).is_ok();
-        committer.commit(&[sketched(file(&committer, &[], 3), 1, 0..3)]).unwrap();
+        committer
+            .commit(&[sketched(file(&committer, &[], 3), 1, 0..3)])
+            .unwrap();
         let first = statistics_file(&committer);
-        committer.commit(&[sketched(file(&committer, &[], 4), 1, 3..7)]).unwrap();
+        committer
+            .commit(&[sketched(file(&committer, &[], 4), 1, 3..7)])
+            .unwrap();
         let second = statistics_file(&committer);
         fake.lock().table.as_mut().unwrap().snapshots[0].timestamp_ms -= 6 * 24 * 60 * 60 * 1000;
 
@@ -2751,7 +2789,9 @@ mod tests {
     fn a_tables_files_sketch_its_first_columns_only_where_this_worker_maintains_it() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
-        let fields: Vec<(String, DataType)> = (0..SKETCHED_COLUMNS + 5).map(|n| (format!("c{n}"), DataType::I64)).collect();
+        let fields: Vec<(String, DataType)> = (0..SKETCHED_COLUMNS + 5)
+            .map(|n| (format!("c{n}"), DataType::I64))
+            .collect();
         let mut fields: Vec<(&str, DataType)> = fields.iter().map(|(name, ty)| (name.as_str(), ty.clone())).collect();
         fields.insert(1, ("nested", st(&[("inner", DataType::Str)])));
         let record = st(&fields);

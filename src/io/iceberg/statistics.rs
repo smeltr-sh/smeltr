@@ -43,7 +43,9 @@ pub(crate) fn newest(metadata: &TableMetadata, from: Option<i64>) -> Option<&str
         if let Some(path) = path_of(metadata, id) {
             return Some(path);
         }
-        at = (metadata.snapshots.iter()).find(|s| s.snapshot_id == id)?.parent_snapshot_id;
+        at = (metadata.snapshots.iter())
+            .find(|s| s.snapshot_id == id)?
+            .parent_snapshot_id;
     }
     None
 }
@@ -63,9 +65,13 @@ pub(crate) fn of_files(files: &[DataFile]) -> Vec<Sketch> {
 }
 
 fn union<'a>(sketches: impl IntoIterator<Item = &'a CompactThetaSketch>) -> CompactThetaSketch {
-    let mut union = ThetaUnionBuilder::default().build().expect("the library's default size and seed");
+    let mut union = ThetaUnionBuilder::default()
+        .build()
+        .expect("the library's default size and seed");
     for sketch in sketches {
-        union.update(sketch).expect("sketches of the default seed, which `sketch_of` checks of a blob's");
+        union
+            .update(sketch)
+            .expect("sketches of the default seed, which `sketch_of` checks of a blob's");
     }
     union.to_sketch(true)
 }
@@ -191,7 +197,10 @@ mod tests {
 
     #[test]
     fn a_commits_files_count_each_value_once_per_column() {
-        let files = [file(vec![sketch(1, 0..10), sketch(2, 0..3)]), file(vec![sketch(1, 5..20)])];
+        let files = [
+            file(vec![sketch(1, 0..10), sketch(2, 0..3)]),
+            file(vec![sketch(1, 5..20)]),
+        ];
         let sketches = of_files(&files);
         let counts: Vec<(i32, f64)> = sketches.iter().map(|s| (s.field_id, s.theta.estimate())).collect();
         assert_eq!(counts, vec![(1, 20.0), (2, 3.0)]);
@@ -243,7 +252,10 @@ mod tests {
             {"snapshot-id": 9, "statistics-path": "s3://b/t/branch.stats"},
         ]);
         // 3 and 4 have no statistics; 9 is on no parent of 4.
-        let table = metadata(statistics, &[(1, None), (2, Some(1)), (3, Some(2)), (4, Some(3)), (9, Some(1))]);
+        let table = metadata(
+            statistics,
+            &[(1, None), (2, Some(1)), (3, Some(2)), (4, Some(3)), (9, Some(1))],
+        );
         assert_eq!(newest(&table, Some(4)), Some("s3://b/t/2.stats"));
         assert_eq!(newest(&table, Some(1)), Some("s3://b/t/1.stats"));
         assert_eq!(newest(&table, None), None);

@@ -72,7 +72,9 @@ impl Sketching {
 }
 
 pub(crate) fn new_sketch() -> ThetaSketch {
-    ThetaSketchBuilder::default().build().expect("the library's default size and seed")
+    ThetaSketchBuilder::default()
+        .build()
+        .expect("the library's default size and seed")
 }
 
 /// Whether a column of `ty` has an Iceberg single-value serialization that `update` writes.
@@ -118,10 +120,12 @@ fn update(sketch: &mut ThetaSketch, array: &dyn Array) {
             (array.as_primitive::<Decimal128Type>().iter().flatten()).for_each(|v| add(unscaled(&v.to_be_bytes())))
         }
         Arrow::Utf8 => (array.as_string::<i32>().iter().flatten()).for_each(|s| add(s.as_bytes())),
-        Arrow::Binary => (array.as_binary::<i32>().iter().flatten()).for_each(|b| add(b)),
+        Arrow::Binary => (array.as_binary::<i32>().iter().flatten()).for_each(&mut add),
         Arrow::FixedSizeBinary(_) => {
             let values = array.as_fixed_size_binary();
-            (0..values.len()).filter(|&row| valid(row)).for_each(|row| add(values.value(row)))
+            (0..values.len())
+                .filter(|&row| valid(row))
+                .for_each(|row| add(values.value(row)))
         }
         other => unreachable!("`serialized` admits no column of {other}"),
     }
@@ -153,7 +157,12 @@ mod tests {
     }
 
     fn estimate(sketches: &[Sketch], field_id: i32) -> f64 {
-        sketches.iter().find(|s| s.field_id == field_id).expect("a sketch of the column").theta.estimate()
+        sketches
+            .iter()
+            .find(|s| s.field_id == field_id)
+            .expect("a sketch of the column")
+            .theta
+            .estimate()
     }
 
     #[test]
@@ -210,7 +219,11 @@ mod tests {
                 vec![9; 16],
             ),
             (
-                Arc::new(Decimal128Array::from(vec![-129]).with_precision_and_scale(10, 2).unwrap()),
+                Arc::new(
+                    Decimal128Array::from(vec![-129])
+                        .with_precision_and_scale(10, 2)
+                        .unwrap(),
+                ),
                 vec![0xff, 0x7f],
             ),
         ];

@@ -60,7 +60,11 @@ pub(crate) struct File {
 pub(crate) fn write(blobs: Vec<Blob>) -> File {
     let mut bytes = MAGIC.to_vec();
     let mut placed = Vec::with_capacity(blobs.len());
-    for Blob { mut metadata, bytes: blob } in blobs {
+    for Blob {
+        mut metadata,
+        bytes: blob,
+    } in blobs
+    {
         metadata.offset = bytes.len() as u64;
         metadata.length = blob.len() as u64;
         bytes.extend(blob);
@@ -68,7 +72,10 @@ pub(crate) fn write(blobs: Vec<Blob>) -> File {
     }
     let footer = Footer {
         blobs: placed,
-        properties: BTreeMap::from([("created-by".to_string(), format!("smeltr {}", env!("CARGO_PKG_VERSION")))]),
+        properties: BTreeMap::from([(
+            "created-by".to_string(),
+            format!("smeltr {}", env!("CARGO_PKG_VERSION")),
+        )]),
     };
     let payload = serde_json::to_vec(&footer).expect("a footer of strings and numbers");
     let start = bytes.len();
@@ -93,7 +100,10 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Vec<Blob>, String> {
     }
     let flags = &bytes[end - 8..end - 4];
     let length = u32::from_le_bytes(bytes[end - 12..end - 8].try_into().expect("4 bytes")) as usize;
-    let start = (end - 12).checked_sub(length).filter(|&s| s >= 8).ok_or("its footer is longer than the file")?;
+    let start = (end - 12)
+        .checked_sub(length)
+        .filter(|&s| s >= 8)
+        .ok_or("its footer is longer than the file")?;
     if &bytes[start - 4..start] != MAGIC {
         return Err("its footer's magic is missing".into());
     }
@@ -165,7 +175,9 @@ mod tests {
         assert_eq!(&file.bytes[..4], MAGIC);
         let read = read(&file.bytes).unwrap();
         assert_eq!(
-            read.iter().map(|b| (b.metadata.offset, b.bytes.as_slice())).collect::<Vec<_>>(),
+            read.iter()
+                .map(|b| (b.metadata.offset, b.bytes.as_slice()))
+                .collect::<Vec<_>>(),
             vec![(4, &b"first"[..]), (9, &b"second"[..])]
         );
         assert_eq!(read.iter().map(|b| b.metadata.clone()).collect::<Vec<_>>(), file.blobs);
@@ -178,8 +190,14 @@ mod tests {
     fn the_footer_holds_the_specs_field_names() {
         let file = write(vec![blob("apache-datasketches-theta-v1", b"x")]);
         let text = String::from_utf8_lossy(&file.bytes);
-        for name in ["\"type\":", "\"fields\":", "\"snapshot-id\":", "\"sequence-number\":", "\"offset\":", "\"length\":"]
-        {
+        for name in [
+            "\"type\":",
+            "\"fields\":",
+            "\"snapshot-id\":",
+            "\"sequence-number\":",
+            "\"offset\":",
+            "\"length\":",
+        ] {
             assert!(text.contains(name), "{name} in {text}");
         }
     }

@@ -1293,9 +1293,7 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
     let ages = aged.aged.lock().clone();
     let kept_old = (listed.iter()).any(|key| !unreached.iter().any(|(k, _)| k == key) && ages[key] >= 3);
 
-    other
-        .maintainer()
-        .maintain(Maintenance::Daily);
+    other.maintainer().maintain(Maintenance::Daily);
 
     let after: Vec<String> = (w.runtime.block_on(store.list(None).try_collect::<Vec<_>>()))
         .map_err(|e| e.to_string())?
@@ -1956,7 +1954,10 @@ fn counted_as_written(
     let Some(path) = statistics::newest(table, current) else {
         return Ok(());
     };
-    let id = (schema.fields.iter()).find(|f| f.name == "id").ok_or("the table has no id column")?.id;
+    let id = (schema.fields.iter())
+        .find(|f| f.name == "id")
+        .ok_or("the table has no id column")?
+        .id;
     let blobs = puffin::read(&get(path)?).map_err(|e| format!("{path}: {e}"))?;
     let Some(blob) = blobs.iter().find(|b| b.metadata.fields == [id]) else {
         return Ok(());
@@ -1965,7 +1966,9 @@ fn counted_as_written(
         .ok_or(format!("{path}: the sketch of id has no ndv"))?;
     // A sketch is exact up to its 4096 entries, and within a few percent past them.
     if (ndv - rows as f64).abs() > rows as f64 * 0.05 {
-        return Err(format!("the table's statistics count {ndv} distinct ids, and {rows} rows were written"));
+        return Err(format!(
+            "the table's statistics count {ndv} distinct ids, and {rows} rows were written"
+        ));
     }
     reached.push("distinct values counted".into());
     Ok(())
