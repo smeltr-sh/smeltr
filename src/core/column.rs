@@ -71,9 +71,10 @@ enum Storage {
         validity: Validity,
     },
 
-    /// Named child columns, each the parent's length, and the unclaimed fields: where a declared object met a value
-    /// with keys it does not name, a variant column of those keys, one object per row. No validity of its own: a row
-    /// is null when every field and the unclaimed fields are.
+    /// Named child columns, each the parent's length, and the unclaimed fields: a variant column of the keys the
+    /// object does not name, one object per row. An open object always has that column, unbound where no row holds
+    /// such a key, and a closed object never does. No validity of its own: a row is null when every field and the
+    /// unclaimed fields are.
     Struct(Vec<(String, Column)>, Option<Box<Column>>),
 }
 
@@ -373,12 +374,12 @@ impl Column {
             DataType::Str => Self::alloc_varlen(pool, VarType::Str, len),
             DataType::Bytes => Self::alloc_varlen(pool, VarType::Bytes, len),
             DataType::Variant => Self::alloc_varlen(pool, VarType::Variant, len),
-            DataType::Struct(fields, _) => Storage::Struct(
+            DataType::Struct(fields, open) => Storage::Struct(
                 fields
                     .iter()
                     .map(|(n, t)| (n.clone(), Column::alloc(pool, t, len)))
                     .collect(),
-                None,
+                open.then(|| Box::new(Column::empty(DataType::Variant, len))),
             ),
             DataType::Array(child) => return Self::alloc_list(pool, child, len),
         };
@@ -467,10 +468,10 @@ impl Column {
             Storage::Bits { .. } => DataType::Bool,
             Storage::VarLen { var_type, .. } => (*var_type).into(),
             Storage::List { child, .. } => DataType::Array(Box::new(child.data_type())),
-            // Whether the object is open is the declaration's, which the column does not hold.
-            Storage::Struct(fields, _) => {
-                DataType::Struct(fields.iter().map(|(n, c)| (n.clone(), c.data_type())).collect(), false)
-            }
+            Storage::Struct(fields, unclaimed) => DataType::Struct(
+                fields.iter().map(|(n, c)| (n.clone(), c.data_type())).collect(),
+                unclaimed.is_some(),
+            ),
         }
     }
 
@@ -758,8 +759,8 @@ impl Column {
         }
     }
 
-    /// A struct's unclaimed fields: the keys a declared object met that it does not name, a variant object per row.
-    /// `None` where there are none, and for any other column.
+    /// An open object's unclaimed fields: the keys it does not name, a variant object per row, unbound where no row has
+    /// any. `None` for a closed object, and for any other column.
     pub(crate) fn unclaimed_fields(&self) -> Option<&Column> {
         match &self.storage {
             Storage::Struct(_, unclaimed_fields) => unclaimed_fields.as_deref(),

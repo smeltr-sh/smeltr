@@ -411,14 +411,11 @@ fn lay_beneath<'d>(object: &mut Fields<'d>, unclaimed_fields: Fields<'d>) {
 }
 
 /// The keys of `col`, a struct, that `names` does not name, its own unclaimed fields among them: a variant object per
-/// row. `None` where no row has any.
-pub(crate) fn unclaimed_fields_beyond(
-    col: &Column,
-    names: &[(String, DataType)],
-    pool: &mut BufferPool,
-) -> Option<Column> {
+/// row. The column is unbound where no row has any.
+pub(crate) fn unclaimed_fields_beyond(col: &Column, names: &[(String, DataType)], pool: &mut BufferPool) -> Column {
+    let none = Column::empty(DataType::Variant, col.len());
     let DataType::Struct(fields, _) = col.data_type() else {
-        return None;
+        return none;
     };
     let named = |k: &str| names.iter().any(|(m, _)| m == k);
     let left: Vec<&String> = fields.iter().map(|(n, _)| n).filter(|n| !named(n)).collect();
@@ -430,7 +427,7 @@ pub(crate) fn unclaimed_fields_beyond(
         })
     });
     if left.is_empty() && !names_unclaimed {
-        return unclaimed.map(|u| u.deep_copy(pool));
+        return unclaimed.map_or(none, |u| u.deep_copy(pool));
     }
     let values: Vec<Option<Tag<'_>>> = (0..col.len())
         .map(|row| {
@@ -447,7 +444,10 @@ pub(crate) fn unclaimed_fields_beyond(
             (!object.is_empty()).then_some(Tag::Object(object))
         })
         .collect();
-    values.iter().any(Option::is_some).then(|| encode_column(&values, pool))
+    match values.iter().any(Option::is_some) {
+        true => encode_column(&values, pool),
+        false => none,
+    }
 }
 
 /// A scalar's text, as `toString` renders it.

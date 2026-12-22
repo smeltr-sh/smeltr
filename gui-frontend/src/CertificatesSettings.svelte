@@ -40,6 +40,8 @@
     type CertificateSource,
     type CertificatesDto,
     type DescribedCertificate,
+    type KeyType,
+    DEFAULT_KEY_TYPE,
     type RotationDto,
     shownFingerprint,
   } from './api';
@@ -51,6 +53,7 @@
   import Collapsible from './Collapsible.svelte';
   import Segmented from './Segmented.svelte';
   import Advanced from './Advanced.svelte';
+  import KeyTypeField from './KeyTypeField.svelte';
   import PasswordField from './PasswordField.svelte';
   import LeaderSecretField from './LeaderSecretField.svelte';
   import TokenListInput from './TokenListInput.svelte';
@@ -142,8 +145,11 @@
   );
   /** What an order needs, as the leader will ask for it. */
   const orderable = $derived(directory !== '' && nameList.length > 0);
+  let authorityKeyType = $state<KeyType>(DEFAULT_KEY_TYPE);
+  let acmeKeyType = $state<KeyType>(DEFAULT_KEY_TYPE);
   const advancedChanged = $derived(
     challenge !== 'tls-alpn-01' ||
+      acmeKeyType !== DEFAULT_KEY_TYPE ||
       acmeAuthority.trim() !== '' ||
       eabKeyId.trim() !== '' ||
       eabHmac !== '' ||
@@ -172,6 +178,7 @@
     eabKeyId = stored.eabKeyId;
     eabHmac = '';
     dnsProvider = stored.dnsProvider;
+    acmeKeyType = stored.keyType;
     cloudflareToken = '';
     replacingToken = false;
   }
@@ -190,6 +197,7 @@
       // what removes both.
       eabHmac: eabHmac !== '' ? eabHmac : keyId === '' && acme?.eabHmacSet ? '' : null,
       dnsProvider,
+      keyType: acmeKeyType,
       cloudflareToken: cloudflareToken !== '' ? cloudflareToken : null,
     };
   }
@@ -818,10 +826,10 @@
                     >
                   </div>
                 </Field>
-                <div class="algorithm">
-                  <span>Key algorithm</span>
-                  <strong>ECDSA P-256</strong>
-                </div>
+                <KeyTypeField
+                  bind:value={authorityKeyType}
+                  help="Check that everything that trusts this authority accepts this key type."
+                />
               </div>
               <div class="buttons">
                 <Button
@@ -834,7 +842,7 @@
                       : ''}
                   onclick={() =>
                     rotationAct(
-                      () => beginRotation(waitHours, authorityValidityDays),
+                      () => beginRotation(waitHours, authorityValidityDays, authorityKeyType),
                       'a new authority is being published to the fleet',
                     )}
                 >
@@ -931,6 +939,7 @@
           </label>
           <Advanced modified={advancedChanged}>
             <div class="acme-advanced">
+              <KeyTypeField bind:value={acmeKeyType} offered={['p384', 'p256', 'rsa3072']} />
               <div class="challenge-group">
                 <Field
                   label="Challenge"
@@ -1193,16 +1202,6 @@
     grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
     gap: 0.85rem;
     align-items: start;
-  }
-
-  .algorithm {
-    display: grid;
-    gap: 0.3rem;
-    font-size: var(--text-label);
-  }
-
-  .algorithm > span {
-    font-weight: 600;
   }
 
   .buttons {

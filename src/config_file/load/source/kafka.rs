@@ -122,6 +122,10 @@ impl SourceSpec for KafkaSourceDto {
         Some(self.tls.clone())
     }
 
+    fn loaded_tls(&self, of: &str) -> Option<Tls> {
+        to_tls(&self.tls, of, Side::Kafka)
+    }
+
     fn schema_registry(&self) -> Option<&SchemaRegistryDto> {
         self.schema_registry.as_ref()
     }

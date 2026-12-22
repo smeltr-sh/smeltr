@@ -277,6 +277,13 @@ cases! {
     an_open_object_is_not_implicitly_closed:
         "Object.assign($, json(_raw)) function n(p: {name: str}): str { return p.name; } u: {name: str, ...} = u; x = n(u);",
         [USER], Error(&["`u`", "`n(u as {name: str})`"]);
+    a_closed_conversion_drops_other_keys_in_an_array: "Object.assign($, json(_raw)) o: array<{a: i64, ...}> = o; c = o as array<{a: i64}>;",
+        [r#"{"o": [{"a": 1, "z": 9}, {"z": 9}]}"#, r#"{"o": [{"a": 2}]}"#, r#"{"o": []}"#],
+        Rows(&[(r#"{"o": [{"a": 1, "z": 9}, {"z": 9}], "c": [{"a": 1}, null]}"#, None), (r#"{"o": [{"a": 2}], "c": [{"a": 2}]}"#, None), (r#"{"o": [], "c": []}"#, None)]);
+    a_closed_conversion_drops_other_keys_at_every_depth: "Object.assign($, json(_raw)) o: array<{x: {a: i64, ...}}> = o; c = o as array<{x: {a: i64}}>;",
+        [r#"{"o": [{"x": {"a": 1, "z": 9}}]}"#], Rows(&[(r#"{"o": [{"x": {"a": 1, "z": 9}}], "c": [{"x": {"a": 1}}]}"#, None)]);
+    a_closed_conversion_drops_other_keys_within_an_expression: "Object.assign($, json(_raw)) o: {a: i64, ...} = o; k = keys(o as {a: i64}); c = [o as {a: i64}];",
+        [r#"{"o": {"a": 1, "z": 9}}"#], Rows(&[(r#"{"o": {"a": 1, "z": 9}, "k": ["a"], "c": [{"a": 1}]}"#, None)]);
     a_closed_object_passes_as_open:
         r#"function n(p: {name: str, ...}): str { return p.name; } o = {name: "a"}; x = n(o);"#,
         ["{}"], Rows(&[(r#"{"o": {"name": "a"}, "x": "a"}"#, None)]);

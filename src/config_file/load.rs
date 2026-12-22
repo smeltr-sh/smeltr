@@ -3183,8 +3183,8 @@ mod tests {
         assert!(carried.trust_public, "absent is trusting the public roots");
         assert_eq!(
             carried.side,
-            crate::io::trust::Side::Client,
-            "a Kafka source connects out"
+            crate::io::trust::Side::Kafka,
+            "a Kafka source connects out through librdkafka's TLS"
         );
     }
 
