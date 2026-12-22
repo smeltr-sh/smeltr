@@ -89,24 +89,20 @@ pub(crate) fn swung(slices: &[f64]) -> Option<Swung> {
 /// enough to deliver them all before its clock stops runs again on its own speed ([`again`]).
 pub(crate) const FIRST_ROWS: u64 = 100_000;
 
-/// What a run gives the next run of its case to size its input by.
+/// What a run gives a later run of its case to size its input by: it read `rate` input records a second after a warm-up
+/// of `warm`. A run whose input ran out records the fastest speed it reached, and `WARM` as `warm`, so the later run is
+/// sized for the short warm-up.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Speed {
-    /// It was timed at `rate` input records a second, after a warm-up of `warm`.
-    Timed { rate: f64, warm: Duration },
-    /// Its input ran out before its clock stopped, at the fastest speed it `reached`, whose warm-up is not known.
-    RanOut { reached: f64 },
+pub(crate) struct Speed {
+    pub rate: f64,
+    pub warm: Duration,
 }
 
-/// The records a finite input holds for a run on `cores`, from `last`, the same case's last run and the cores it had:
-/// what [`seeded`] gives at its speed scaled to these cores, and `FIRST_ROWS` with no run before it.
+/// The records a finite input holds for a run on `cores`, from `last`, an earlier run of the same case and the cores it
+/// had: what [`seeded`] gives at its speed scaled to these cores, and `FIRST_ROWS` with no run before it.
 pub(crate) fn foretold(last: Option<(Speed, usize)>, cores: usize) -> u64 {
-    last.map_or(FIRST_ROWS, |(speed, then)| {
-        let scaled = |speed: f64| speed * cores as f64 / then as f64;
-        match speed {
-            Speed::Timed { rate, warm } => seeded(scaled(rate), warm),
-            Speed::RanOut { reached } => seeded(scaled(reached), MOST_WARM),
-        }
+    last.map_or(FIRST_ROWS, |(Speed { rate, warm }, then)| {
+        seeded(rate * cores as f64 / then as f64, warm)
     })
 }
 
@@ -393,7 +389,11 @@ impl Sweep {
                                 Ok(Ran::RanOut { reached }) => reached,
                                 Err(why) => break Err(why),
                             };
-                            speeds.push(((c, i), n, Speed::RanOut { reached }));
+                            let speed = Speed {
+                                rate: reached,
+                                warm: WARM,
+                            };
+                            speeds.push(((c, i), n, speed));
                             match again(&run, tries, reached, records, |more| sized(s, more)) {
                                 Ok(more) => {
                                     println!("{run}: ran out of {records} records, again on {more}");
@@ -416,7 +416,7 @@ mod tests {
 
     impl Paced for f64 {
         fn speed(&self) -> Option<Speed> {
-            Some(Speed::Timed {
+            Some(Speed {
                 rate: *self,
                 warm: Duration::ZERO,
             })
@@ -442,6 +442,7 @@ mod tests {
                 ran.push((run.to_string(), records));
                 match (s, n, run) {
                     (_, _, "a2r0") => Ok(Ran::RanOut { reached: 1_000.0 }),
+                    (_, _, "b4r0") => Ok(Ran::RanOut { reached: 10_000.0 }),
                     ('b', 4, _) => Err(format!("{run} failed")),
                     // A speed that does not scale with threads, so that scaling one and reusing one differ.
                     _ => Ok(Ran::Timed(if n == 4 { 300.0 } else { 200.0 })),
@@ -460,7 +461,9 @@ mod tests {
                 ("b2r0", FIRST_ROWS),
                 ("a4r0", sized(400.0)),
                 ("b4r0", sized(400.0)),
-                ("b4r1", sized(400.0)),
+                ("b4r0-1", seeded(10_000.0, WARM)),
+                // Its rerun gave nothing, so its last run at these threads is the one that ran out.
+                ("b4r1", seeded(10_000.0, WARM)),
                 ("a4r1", sized(300.0)),
                 ("b2r1", sized(200.0)),
                 ("a2r1", sized(200.0)),
@@ -474,7 +477,7 @@ mod tests {
                 ('a', 2, Ok(200.0)),
                 ('b', 2, Ok(200.0)),
                 ('a', 4, Ok(300.0)),
-                ('b', 4, Err("b4r0 failed".to_string())),
+                ('b', 4, Err("b4r0-1 failed".to_string())),
                 ('b', 4, Err("b4r1 failed".to_string())),
                 ('a', 4, Ok(300.0)),
                 ('b', 2, Ok(200.0)),
@@ -523,20 +526,16 @@ mod tests {
         assert!(!settled(size / 2, size / 2 + size / 10, size));
     }
 
-    /// A finite input holds what the case's last run gives, scaled to its cores: a timed run's speed times its warm-up
-    /// plus `TIMED`, or the speed one that ran out reached times `MOST_WARM`. Its first run holds `FIRST_ROWS`.
+    /// A finite input holds what an earlier run of the case gives, scaled to its cores: its speed over its warm-up, a
+    /// `STEADY` window and `TIMED`, and `SEEDED_MARGIN` more. The case's first run holds `FIRST_ROWS`.
     #[test]
     fn a_finite_input_holds_what_its_last_run_gives() {
         assert_eq!(foretold(None, 2), FIRST_ROWS);
-        let timed = Speed::Timed {
+        let timed = Speed {
             rate: 1_000.0,
             warm: Duration::from_secs(60),
         };
         assert_eq!(foretold(Some((timed, 2)), 4), 237_500);
-        assert_eq!(
-            foretold(Some((Speed::RanOut { reached: 10_000.0 }, 4)), 2),
-            seeded(5_000.0, MOST_WARM)
-        );
     }
 
     /// A count that moves a file at a time commits once it moves after resting, and a run whose input ran out waits
@@ -555,8 +554,8 @@ mod tests {
     }
 
     /// A run whose finite input ran out before its clock stopped runs again on what `seeded` gives at the fastest
-    /// speed the run reached, over `WARM` and then over `MOST_WARM`; it fails when the rerun would hold no more than the
-    /// input that ran out, or when it ran out on both reruns.
+    /// speed the run reached, over `WARM` and then over `MOST_WARM`; it fails when the rerun would hold no more than
+    /// the input that ran out, or when it ran out on both reruns.
     #[test]
     fn a_run_whose_input_ran_out_runs_again_twice_on_its_own_speed() {
         let all = |n| n;

@@ -643,7 +643,7 @@ struct Measured {
 
 impl Paced for Measured {
     fn speed(&self) -> Option<Speed> {
-        Some(Speed::Timed {
+        Some(Speed {
             rate: self.rows_per_sec(),
             warm: self.warm,
         })

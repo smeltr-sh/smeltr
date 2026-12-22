@@ -48,7 +48,7 @@ flowchart LR
     - The first rerun sizes for a 20-second warm-up. If that is no larger than the input that ran out, it sizes for 120
       seconds.
     - The second sizes for 120 seconds. A row that runs out on both is invalid.
-  - A row whose last round ran out starts its next round sized for the 120-second warm-up.
+  - A row whose last round ran out starts its next round sized for the 20-second warm-up.
 - **Order.** `BENCH_ROUNDS` sets the rounds: two rounds by default for connector rows, three for engine rows. Each round
   starts with a different subject, the next link for a connector or the next engine, and runs the thread counts in the
   reverse of the order the round before used, so a host that slows as it warms costs every subject and thread count
