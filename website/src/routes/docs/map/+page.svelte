@@ -2,16 +2,18 @@
   import GuideLayout from '#lib/components/GuideLayout.svelte';
   const sections = [
     { id: 'attention', title: 'Start with what needs attention' },
-    { id: 'read', title: 'Read the map' },
+    { id: 'read', title: 'Read the Map' },
     { id: 'path', title: 'Follow one path' },
     { id: 'panel', title: 'Read an object’s panel' },
-    { id: 'search', title: 'Search the map' },
+    { id: 'search', title: 'Search the Map' },
     { id: 'stacks', title: 'Open a stack' },
   ];
   const terms = [
     ['orders', 'Objects whose name or id contains the word'],
     ['id:orders', 'The object with exactly this id'],
-    ['kind:source', 'Sources. Also kind:pipeline and kind:destination'],
+    ['kind:source', 'Sources'],
+    ['kind:pipeline', 'Pipelines'],
+    ['kind:destination', 'Destinations'],
     ['system:kafka', 'Sources and destinations of one system'],
     ['shared', 'Objects from the shared configuration'],
     ['calls:geo', 'Pipelines that call a pipeline whose id contains the word'],
@@ -41,7 +43,7 @@
     <strong>Needs attention</strong> lists every problem on the Map, with failures first. Select a row
     to open the problem. If the list is not there, close the open panel.
   </p>
-  <h2 id="read">Read the map</h2>
+  <h2 id="read">Read the Map</h2>
   <p>
     Each worker group has a section of its own. Select the arrow beside its name to fold it. On a
     large fleet, a group with no problems starts folded.
@@ -52,12 +54,13 @@
       right.
     </li>
     <li>
-      <strong>Source cards</strong> show the rows read each second, and one more reading: a failure, the
-      rows that no route takes, the Kafka lag or the assigned worker.
+      <strong>Source cards</strong> show the records read each second, and one more reading: a failure,
+      the records that no route takes, the lag or the assigned worker. The card shows records each second
+      as rows/s.
     </li>
     <li>
-      <strong>Destination cards</strong> show the rows received each second. The bar shows how full the
-      buffer is on the worker where it is fullest.
+      <strong>Destination cards</strong> show the records received each second. The bar shows how full
+      the buffer is on the worker where it is fullest.
     </li>
     <li><strong>Colors:</strong> red marks a failure, and amber marks a warning.</li>
     <li>
@@ -94,11 +97,11 @@
     <li>
       <strong>Buffers:</strong> how full a destination's buffer is on each worker.
     </li>
-    <li><strong>Backlog:</strong> how many records wait in Kafka for a source.</li>
+    <li><strong>Backlog:</strong> how much is still waiting for a source to read.</li>
     <li><strong>History:</strong> a source's warnings and quiet spells over the past year.</li>
     <li><strong>Senders:</strong> which senders a source's records come from.</li>
     <li>
-      <strong>Steps:</strong> how long each of a pipeline's steps takes, and how many rows it drops.
+      <strong>Steps:</strong> how long each of a pipeline's steps takes, and how many records it drops.
     </li>
     <li><strong>Routes:</strong> the routes the object is on.</li>
   </ul>
@@ -108,7 +111,7 @@
     has records that no route takes, the panel lists them under <strong>Unrouted streams</strong>.
     Select <strong>+ Add route</strong> to route them.
   </p>
-  <h2 id="search">Search the map</h2>
+  <h2 id="search">Search the Map</h2>
   <p>
     Select the search box to see suggested searches. Type more than one term to find only the
     objects that match all of them. The objects connected to a match stay on the Map, dimmed.

@@ -61,11 +61,16 @@
   </p>
   <h2 id="permissions">Choose what your agent may do</h2>
   <p>
-    At first, your agent has the <strong>viewer</strong> level in every area you hold. To change
-    that, open <strong>Agent permissions</strong> from the account menu at the top right. Only you can
-    change them.
+    At first, your agent has the <strong>viewer</strong> level in every area you hold. It can read
+    there but not change anything. To change that, open <strong>Agent permissions</strong> from the account
+    menu at the top right. Only you can change them.
   </p>
   <ol>
+    <li>
+      If you are an administrator, tick <strong>Administrator</strong> only if your agent should be
+      able to do everything you can. The levels below then disappear, so go straight to
+      <strong>Save</strong>.
+    </li>
     <li>
       Under <strong>Every area</strong>, choose the <a href="/docs/accounts#roles">level</a> your
       agent gets everywhere. Choose <strong>editor</strong> to let it save changes on a branch without
@@ -75,10 +80,7 @@
       Under <strong>By area</strong>, choose another level for the shared configuration or for a
       worker group.
     </li>
-    <li>
-      If you are an administrator, tick <strong>Administrator</strong> only if your agent should be able
-      to do everything you can.
-    </li>
+
     <li>Select <strong>Save</strong>.</li>
   </ol>
   <p>
