@@ -3133,16 +3133,20 @@ fn a_late_rejection_for_an_older_batch_is_counted_and_both_commit() {
         unreachable!()
     };
     assert_eq!(dest.sent(), 6, "every row through both routes");
-    // Refuse a document of the first batch after the second is in flight.
+    // Refuse a document of the first batch while the second is in flight.
     dest.complete_with(first, vec![Rejection::of(&[], 1, "mapping conflict")]);
+    settle_until(&mut w, "the first batch to commit", || !src.committed().is_empty());
+    assert_eq!(counter_total(&w, "smeltr_rows_rejected_total"), 1);
     dest.complete(second);
     w.settle().unwrap();
 
-    assert_eq!(counter_total(&w, "smeltr_rows_rejected_total"), 1);
     assert_eq!(
         src.committed(),
-        vec![[(tp(0), 12i64)].into_iter().collect()],
-        "dropped, not retried, so both batches commit"
+        vec![
+            [(tp(0), 10i64)].into_iter().collect(),
+            [(tp(0), 12i64)].into_iter().collect()
+        ],
+        "dropped, not retried, so both batches commit, the older first"
     );
 }
 
