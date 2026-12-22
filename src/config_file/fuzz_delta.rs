@@ -216,7 +216,7 @@ pub(super) fn draw(rng: &mut Rng, clean: bool, pool: Pool) -> (Value, bool) {
 /// Whether the address `field` holds negotiates TLS. `None` when it is not set.
 pub(super) fn https(fields: &serde_json::Map<String, Value>, field: &str) -> Option<bool> {
     let url = fields.get(field)?.as_str().unwrap();
-    Some(url.to_ascii_lowercase().starts_with("https://"))
+    Some(url.trim().to_ascii_lowercase().starts_with("https://"))
 }
 
 /// Sets, of known values, the fields that name a Delta table and say how its storage is reached, which a source has

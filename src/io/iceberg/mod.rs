@@ -18,6 +18,8 @@ pub mod catalog;
 pub(crate) mod expiry;
 pub mod manifest;
 pub mod metadata;
+mod read;
 pub(crate) mod schema;
+pub(crate) mod source;
 pub(crate) mod table;
 pub mod transform;

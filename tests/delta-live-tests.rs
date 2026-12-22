@@ -545,7 +545,7 @@ fn live_rows_naming_unity_catalog_tables_are_each_written_to_their_own() {
 /// rows only. A delete and a compaction send nothing.
 #[test]
 fn live_a_source_sends_what_trino_changes_in_a_table() {
-    use crate::harness::delta_source;
+    use crate::harness::table_source;
     let name = "live_a_source_sends_what_trino_changes_in_a_table";
     let (Some(trino), Some(s3)) = (live::trino(name), live::seaweedfs(name)) else {
         return;
@@ -574,9 +574,9 @@ fn live_a_source_sends_what_trino_changes_in_a_table() {
              (4, 'b', NULL, NULL)"
         ));
         let config = serde_json::json!({"location": format!("s3://{BUCKET}/{table}"), "rewrittenFiles": rewritten});
-        let mut source = delta_source::open(&s3, config, &FIELDS, "earliest");
+        let mut source = table_source::open(table_source::delta(&s3, config), &FIELDS, "earliest", "");
         let mut next = |rows: usize| {
-            let mut read = delta_source::read(source.as_mut(), &FIELDS, rows, Duration::from_secs(60));
+            let mut read = table_source::read(source.as_mut(), &FIELDS, rows, Duration::from_secs(60));
             read.sort_by_key(|row| row[0].as_i64());
             read
         };

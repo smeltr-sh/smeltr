@@ -31,14 +31,36 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use object_store::ObjectStoreExt;
+use object_store::path::Path;
+
+use crate::core::column::DataType;
+use crate::io::files::wait;
 use crate::io::ledger::{Generation, Ledger, Unkept};
-use crate::io::object_source::{MAX_LAPSES, Message, ObjectRef, Queue, TableFile, Unread, queue_lag};
-use crate::io::{IoError, PartitionLag, Progress};
+use crate::io::object_source::{
+    Contents, MAX_LAPSES, Message, ObjectRef, ObjectSource, Queue, TableFile, Unread, queue_lag,
+};
+use crate::io::objects::{self, Objects};
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{TableSourceConfig, Tls};
+use crate::io::sql_source::Described;
+use crate::io::{IoError, PAYLOAD_RESERVE, PartitionLag, Progress, Source};
 use crate::memory_bank::MemoryBank;
+use crate::plan::fields::SourceMeta;
 use crate::sync::{Condvar, Mutex, MutexGuard};
 
 /// The most files of one read held at once (rule 3).
 const FILES_AT_ONCE: usize = 10_000;
+
+/// What a table source always has of the sources' bank to read the table's log and the deletes of the files being
+/// read. It borrows what a large log needs past it.
+pub(crate) const RESERVE: usize = 16 * 1024 * 1024;
+
+/// How long one call to a table's store, or to its catalog, may take.
+pub(crate) const STALL_AFTER: Duration = Duration::from_secs(60);
+
+/// How long a file is hidden once handed out, extended while its rows are in flight.
+const VISIBILITY: Duration = Duration::from_secs(300);
 
 /// What one read of a table's log is of (rule 1). As JSON it is the source's cursor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -80,6 +102,84 @@ pub(crate) trait TableLog: Send + Sync {
 
     /// How many commits of version `from` or later the log holds.
     fn commits_from(&self, from: i64) -> Result<usize, String>;
+}
+
+/// A table a source reads, of one table format.
+pub(crate) trait SourceTable: TableLog + Sized + 'static {
+    /// Where the format's tables are found.
+    type At: Clone;
+    /// What the format's records carry before the source declares its fields.
+    const META: SourceMeta;
+
+    /// Opens the table `config` names, its memory held of `sources`.
+    fn connect(
+        config: &TableSourceConfig<Self::At>,
+        tls: Option<&Tls>,
+        secrets: &HeldSecrets,
+        sources: &Arc<MemoryBank>,
+        runtime: Arc<tokio::runtime::Runtime>,
+    ) -> Result<Self, IoError>;
+
+    /// The table as its author named it.
+    fn name(&self) -> String;
+
+    /// The store its files are in.
+    fn objects(&self) -> &Objects;
+
+    /// The table's columns as they are now, each suggested as the type that holds its values.
+    fn describe(&self) -> Result<Vec<Described>, String>;
+
+    /// Reads `fields` of the table's rows, each from the column of its name.
+    fn reading(self, fields: Arc<[(String, DataType)]>) -> Self;
+}
+
+/// Opens the table `config` names as a live source, its clients speaking `tls`, its memory held of `sources` and its
+/// ledger kept in `ledgers`.
+pub(crate) fn open<T: SourceTable>(
+    config: &TableSourceConfig<T::At>,
+    tls: Option<&Tls>,
+    secrets: &HeldSecrets,
+    sources: &Arc<MemoryBank>,
+    ledgers: &std::path::Path,
+) -> Result<Box<dyn Source>, IoError> {
+    let table = T::connect(config, tls, secrets, sources, objects::runtime()?)?;
+    Ok(Box::new(source(table, config.poll_interval, sources, ledgers)?))
+}
+
+/// The source that reads `table`, looking for a new commit every `poll_interval`.
+pub(crate) fn source<T: SourceTable>(
+    table: T,
+    poll_interval: Duration,
+    sources: &Arc<MemoryBank>,
+    ledgers: &std::path::Path,
+) -> Result<ObjectSource, IoError> {
+    let objects = table.objects().clone();
+    let name = table.name();
+    let queue = Arc::new(TableQueue::new(&name, table, poll_interval, sources, ledgers));
+    let files = queue.clone();
+    ObjectSource::new(
+        queue,
+        Box::new(move |_| Ok(objects.store.clone())),
+        objects.runtime,
+        Contents::table(Arc::new(move |object| files.file(object))),
+        VISIBILITY,
+        sources,
+        PAYLOAD_RESERVE,
+    )
+}
+
+/// The first of `paths` that `objects` does not hold. `None` when it holds them all.
+pub(crate) fn missing(objects: &Objects, paths: &[Path]) -> Result<Option<String>, String> {
+    wait(&objects.runtime, objects.stall_after, async {
+        for path in paths {
+            match objects.store.head(path).await {
+                Ok(_) => {}
+                Err(object_store::Error::NotFound { .. }) => return Ok(Some(path.to_string())),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
+    })
 }
 
 /// The generation the ledger keeps a file of the read of `version` at.
@@ -469,15 +569,79 @@ impl<L: TableLog> Queue for TableQueue<L> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    use serde_json::json;
+
     use super::*;
-    use crate::heartbeat::LedgerEntry;
     use crate::io::ledger::GONE_AT_ONCE;
 
     const HOUR: Duration = Duration::from_secs(3600);
+
+    /// How long a test waits for rows it expects.
+    const DEADLINE: Duration = Duration::from_secs(30);
+
+    /// How often a test's source looks for a new commit.
+    pub(crate) const POLL: Duration = Duration::from_millis(20);
+
+    /// How long a test polls to show that no more rows come.
+    const QUIET: Duration = Duration::from_millis(300);
+
+    /// The ids of the next `rows` records `source` hands over, sorted, each committed and its body checked, and that
+    /// no more come.
+    pub(crate) fn read(source: &mut ObjectSource, rows: usize) -> Vec<i64> {
+        let (deadline, mut quiet) = (Instant::now() + DEADLINE, None);
+        let mut ids = Vec::new();
+        while quiet.is_none_or(|until| Instant::now() < until) {
+            assert!(Instant::now() < deadline, "{} of {rows} rows came: {ids:?}", ids.len());
+            let batch = crate::fake::poll(source, 1000, 1 << 20, Duration::from_millis(20)).unwrap();
+            for r in &batch.records {
+                let id = r.chunk.column(0).i64().unwrap().values[r.row as usize];
+                let body = r.chunk.column(1).var().unwrap().get(r.row as usize).to_vec();
+                assert_eq!(String::from_utf8(body).unwrap(), format!("row {id}"));
+                ids.push(id);
+            }
+            source.commit(&batch.ids).unwrap();
+            if ids.len() >= rows {
+                quiet.get_or_insert(Instant::now() + QUIET);
+            }
+        }
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Adds what `change` holds to `progress`, as the leader does.
+    pub(crate) fn keep(progress: &mut Progress, change: Option<Progress>) {
+        let Some(change) = change else { return };
+        progress.cursor = change.cursor.or(progress.cursor.take());
+        progress.added.retain(|e| !change.removed.contains(&e.item));
+        progress.added.extend(change.added);
+    }
+
+    /// Reads `log` from `from` on until it cannot be, and gives why.
+    pub(crate) fn stopped(log: impl TableLog, from: Progress) -> String {
+        let ledgers = crate::io::ledger::tests::folder("table-stopped");
+        let queue = TableQueue::new("t", log, POLL, &MemoryBank::new(1 << 28), &ledgers);
+        queue.resume(from).unwrap();
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            assert!(Instant::now() < deadline, "the source never stopped");
+            // Each message lapses at once.
+            if let Err(why) = queue.receive(10, Duration::from_millis(10), Duration::ZERO) {
+                return why.message;
+            }
+        }
+    }
+
+    /// The progress of a source that has read every commit before `version`.
+    pub(crate) fn at_commit(version: i64) -> Progress {
+        Progress {
+            cursor: Some(json!({"commit": version}).to_string()),
+            ..Progress::default()
+        }
+    }
 
     /// A log of `whole` files at version 0 and `commits`' files after it, read and never opened.
     struct Listed {
@@ -547,29 +711,6 @@ mod tests {
         messages.into_iter().map(|m| m.handle).collect()
     }
 
-    /// What the leader holds after `change`: removals apply first.
-    fn keep(leader: &mut (Option<String>, BTreeSet<String>), change: Option<Progress>) {
-        let Some(change) = change else { return };
-        for item in &change.removed {
-            leader.1.remove(item);
-        }
-        leader.1.extend(change.added.into_iter().map(|e| e.item));
-        leader.0 = change.cursor.or(leader.0.take());
-    }
-
-    fn resumed(leader: &(Option<String>, BTreeSet<String>)) -> Progress {
-        Progress {
-            cursor: leader.0.clone(),
-            added: (leader.1.iter())
-                .map(|item| LedgerEntry {
-                    item: item.clone(),
-                    entry: String::new(),
-                })
-                .collect(),
-            removed: Vec::new(),
-        }
-    }
-
     #[test]
     fn the_cursor_waits_for_the_oldest_read_and_the_ledger_names_what_is_past_it() {
         let commits = commits(&[2, 1]);
@@ -581,14 +722,17 @@ mod tests {
         queue.record("2/part/0");
         queue.record("1/part/1");
         keep(&mut leader, queue.take_progress());
-        assert_eq!(leader.0.as_deref(), Some(r#"{"table":0}"#));
-        assert_eq!(leader.1, ["1/part/1", "2/part/0"].map(String::from).into());
+        assert_eq!(leader.cursor.as_deref(), Some(r#"{"table":0}"#));
+        assert_eq!(
+            leader.added.iter().map(|e| &e.item).collect::<Vec<_>>(),
+            ["1/part/1", "2/part/0"]
+        );
         queue.record("0/part/0");
         queue.record("1/part/0");
         // The receive puts what was committed into the ledger and takes finished reads out of it.
         assert!(receive(&queue, 10, HOUR).is_empty());
         keep(&mut leader, queue.take_progress());
-        assert_eq!(leader, (Some(r#"{"commit":3}"#.to_string()), BTreeSet::new()));
+        assert_eq!(leader, at_commit(3));
     }
 
     #[test]
@@ -612,7 +756,7 @@ mod tests {
             assert!(receive(&queue, 10, HOUR).is_empty());
         }
         keep(&mut leader, queue.take_progress());
-        assert_eq!(leader, (Some(r#"{"commit":2}"#.to_string()), BTreeSet::new()));
+        assert_eq!(leader, at_commit(2));
     }
 
     #[test]
@@ -685,7 +829,7 @@ mod tests {
             let whole = rng.below(6);
             let commits = commits(&[]);
             let mut queue = queue(whole, &commits);
-            let mut leader = (None, BTreeSet::new());
+            let mut leader = Progress::default();
             let (mut held, mut read, mut heard): (Vec<String>, BTreeSet<String>, BTreeSet<String>) = Default::default();
             let mut expected: BTreeSet<String> = (0..whole).map(|at| format!("0/part/{at}")).collect();
             let mut committing = true;
@@ -727,7 +871,7 @@ mod tests {
                     5 if rng.chance(6) => {
                         coverage.reach(if heard == read { "moved" } else { "moved unheard" });
                         queue = super::tests::queue(whole, &commits);
-                        queue.resume(resumed(&leader)).unwrap();
+                        queue.resume(leader.clone()).unwrap();
                         held.clear();
                         // What the leader never heard of is read again.
                         read = heard.clone();

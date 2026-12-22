@@ -17,13 +17,13 @@ pub mod fuzz;
 pub mod iceberg_read_back;
 
 // The crate's unit tests use items of this file that the integration tests do not.
-#[allow(dead_code)]
-pub mod delta_source;
 pub mod destination;
 pub mod docker;
 pub mod http;
 pub mod leader_tls;
 pub mod receiver;
+#[allow(dead_code)]
+pub mod table_source;
 // The crate's unit tests use items of this file that the integration tests do not.
 #[allow(dead_code)]
 pub mod registry;

@@ -40,6 +40,7 @@ use super::metadata::{
     FIRST_PARTITION_ID, FORMAT_VERSION, MAIN, NestedField, PartitionField, PartitionSpec, Primitive,
     ROW_LINEAGE_VERSION, Schema, Snapshot, SnapshotRef, TableMetadata, Transform, Type,
 };
+use super::read::Files;
 use super::schema::{NAME_MAPPING, name_mapping, parquet_annotations, table_schema, with_field_ids};
 use super::transform::{TablePartitioner, literal_of, partition_name, partition_term, result_type};
 use crate::core::column::DataType;
@@ -53,7 +54,8 @@ use crate::io::objects::{self, Credentials, Location, Objects, RENEW_BEFORE, S3_
 use crate::io::parquet;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
-    AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, Records, S3Access,
+    AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, IcebergTable, Records,
+    S3Access, Tls,
 };
 use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUP_BYTES, not_evolved, sweep};
 use crate::io::vended::{self, Credential};
@@ -100,7 +102,14 @@ pub(crate) fn destination(
 ) -> Result<FileDestination, IoError> {
     let runtime = objects::runtime()?;
     // One sign-in for every table the destination opens.
-    let signed_in = catalog(config, d, secrets, &runtime)?;
+    let signed_in = catalog(
+        &config.table,
+        "the iceberg destination",
+        d.tls.as_ref(),
+        d.stall_after,
+        secrets,
+        &runtime,
+    )?;
     let open = {
         let (config, d, account, secrets, runtime) = (
             config.clone(),
@@ -110,15 +119,13 @@ pub(crate) fn destination(
             runtime.clone(),
         );
         move |table: &str, record: &DataType| {
-            let config = IcebergDestinationConfig {
-                table: table.to_string(),
-                ..config.clone()
-            };
+            let mut config = config.clone();
+            config.table.name = table.to_string();
             target(&config, &d, &account, record, &secrets, &runtime, &signed_in)
         }
     };
     let tables = Tables {
-        default: config.table.clone(),
+        default: config.table.name.clone(),
         records: records.cloned().unwrap_or_default(),
         open: Box::new(open),
     };
@@ -145,24 +152,18 @@ fn target(
     runtime: &Arc<tokio::runtime::Runtime>,
     signed_in: &Catalog,
 ) -> Result<Target, IoError> {
-    let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table));
+    let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table.name));
     let mut catalog = signed_in.another();
     let (loaded, schema) = open(&mut catalog, &d.name, config, record)?;
-    let location = Location::parse(&loaded.metadata.location).map_err(refused)?;
-    let (data, meta) = places(&location, &loaded.metadata).map_err(refused)?;
-    let (access, credentials) = storage(
-        config,
-        &loaded.config,
-        &loaded.storage_credentials,
-        &data,
-        &meta,
-        || Ok(signed_in.another()),
+    let (_, store) = opened(
+        &config.table,
+        &loaded,
+        signed_in,
+        d.tls.as_ref(),
+        d.stall_after,
+        secrets,
+        runtime,
     )?;
-    let grant = credentials.map(|credentials| objects::CatalogGrant {
-        credentials,
-        access_point: None,
-    });
-    let store = location.open(&access, grant, d.tls.as_ref(), d.stall_after, secrets, runtime)?;
     let committer = IcebergCommitter::new(
         catalog,
         d,
@@ -182,6 +183,30 @@ fn target(
     assemble(config, record, committer, store)
 }
 
+/// The location of `table`, which the catalog `signed_in` is a client of gave as `loaded`, and the store it is in.
+pub(super) fn opened(
+    table: &IcebergTable,
+    loaded: &Loaded,
+    signed_in: &Catalog,
+    tls: Option<&Tls>,
+    stall_after: Duration,
+    secrets: &HeldSecrets,
+    runtime: &Arc<tokio::runtime::Runtime>,
+) -> Result<(Location, Arc<dyn ObjectStore>), IoError> {
+    let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", table.name));
+    let location = Location::parse(&loaded.metadata.location).map_err(refused)?;
+    let (data, meta) = places(&location, &loaded.metadata).map_err(refused)?;
+    let (access, credentials) = storage(table, &loaded.config, &loaded.storage_credentials, &data, &meta, || {
+        Ok(signed_in.another())
+    })?;
+    let grant = credentials.map(|credentials| objects::CatalogGrant {
+        credentials,
+        access_point: None,
+    });
+    let store = location.open(&access, grant, tls, stall_after, secrets, runtime)?;
+    Ok((location, store))
+}
+
 /// The table `committer` commits to, `record`'s rows written into `store`.
 fn assemble(
     config: &IcebergDestinationConfig,
@@ -189,7 +214,7 @@ fn assemble(
     committer: IcebergCommitter,
     store: Arc<dyn ObjectStore>,
 ) -> Result<Target, IoError> {
-    let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table));
+    let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table.name));
     let settings = WriteSettings::of(&committer.fit.metadata.properties, config);
     let committer = Arc::new(Mutex::new(committer));
     let reopen: Reopen = Box::new({
@@ -237,18 +262,19 @@ fn layout(
     })
 }
 
-/// A client of the catalog `config` names, signed in as it says. An AWS signature is made on `runtime`.
-fn catalog(
-    config: &IcebergDestinationConfig,
-    d: &DestinationConfig,
+/// A client of the catalog `table` is in, signed in as it says for `owner`, each of its calls bounded by half of
+/// `stall_after`. An AWS signature is made on `runtime`.
+pub(super) fn catalog(
+    table: &IcebergTable,
+    owner: &str,
+    tls: Option<&Tls>,
+    stall_after: Duration,
     secrets: &HeldSecrets,
     runtime: &Arc<tokio::runtime::Runtime>,
 ) -> Result<Catalog, IoError> {
-    let auth = match &config.sign_in {
+    let auth = match &table.sign_in {
         CatalogSignIn::None => Auth::None,
-        CatalogSignIn::Bearer(token) => {
-            Auth::Bearer(crate::io::held(secrets, token, "the iceberg destination", "token")?)
-        }
+        CatalogSignIn::Bearer(token) => Auth::Bearer(crate::io::held(secrets, token, owner, "token")?),
         CatalogSignIn::ClientCredentials {
             token_url,
             client_id,
@@ -257,30 +283,30 @@ fn catalog(
         } => Auth::ClientCredentials {
             token_url: token_url.clone(),
             client_id: client_id.clone(),
-            client_secret: crate::io::held(secrets, client_secret, "the iceberg destination", "client secret")?,
+            client_secret: crate::io::held(secrets, client_secret, owner, "client secret")?,
             scope: scope.clone(),
         },
         CatalogSignIn::SigV4 { signing_name } => {
-            let mut access = config.storage.clone().unwrap_or_default();
+            let mut access = table.storage.clone().unwrap_or_default();
             // A signature for another region than the catalog's is refused, whatever region storage is in.
-            if let Some(region) = signing_region(&config.catalog) {
+            if let Some(region) = signing_region(&table.catalog) {
                 access.region = Some(region);
             }
             Auth::Signed(Arc::new(AwsSigner {
-                service: objects::Aws::new(&access, d.tls.as_ref(), secrets, runtime)?.service(signing_name),
+                service: objects::Aws::new(&access, tls, secrets, runtime)?.service(signing_name),
                 runtime: runtime.clone(),
-                within: d.stall_after / 2,
+                within: stall_after / 2,
             }))
         }
     };
-    let agent = crate::io::http::agent(crate::io::http::agent_config(d.tls.as_ref(), secrets)?);
+    let agent = crate::io::http::agent(crate::io::http::agent_config(tls, secrets)?);
     Ok(Catalog::new(
-        config.catalog.clone(),
-        config.warehouse.clone(),
+        table.catalog.clone(),
+        table.warehouse.clone(),
         auth,
         agent,
         // A call that times out leaves room in the commit's budget to try again, and to look for a lost one.
-        d.stall_after / 2,
+        stall_after / 2,
     ))
 }
 
@@ -331,8 +357,8 @@ fn open(
     config: &IcebergDestinationConfig,
     record: &DataType,
 ) -> Result<(Loaded, Schema), IoError> {
-    let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table));
-    let loaded = match catalog.load_table(&config.namespace, &config.table)? {
+    let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table.name));
+    let loaded = match catalog.load_table(&config.table.namespace, &config.table.name)? {
         Some(loaded) => loaded,
         None if config.changes.auto_create => create(catalog, subject, config, record)?,
         None => return Err(refused(NOT_CREATED.into())),
@@ -341,29 +367,36 @@ fn open(
     evolve(catalog, subject, config, record, loaded)
 }
 
-/// Err when this writer cannot write the table `table` describes: of a format version it does not write, encrypted, or
-/// partitioned by a transform of several columns.
-fn fits(table: &TableMetadata, config: &IcebergDestinationConfig) -> Result<(), String> {
+/// Err when smeltr supports no table like `table`, which `named` names: of a format version it does not know, or
+/// encrypted. `done` is what its caller does with a table, "read" or "written".
+pub(super) fn supported(table: &TableMetadata, named: &IcebergTable, done: &str) -> Result<(), String> {
     // A version 1 table upgrades in place, no file rewritten.
     if table.format_version == 1 {
         return Err(format!(
-            "it is of format version 1, and versions {FORMAT_VERSION} and {ROW_LINEAGE_VERSION} are written; upgrade \
-             it in place in Spark with ALTER TABLE {}.{} SET TBLPROPERTIES ('format-version'='{FORMAT_VERSION}')",
-            config.namespace.join("."),
-            config.table
+            "it is of format version 1, and versions {FORMAT_VERSION} and {ROW_LINEAGE_VERSION} are {done}; upgrade it \
+             in place in Spark with ALTER TABLE {}.{} SET TBLPROPERTIES ('format-version'='{FORMAT_VERSION}')",
+            named.namespace.join("."),
+            named.name
         ));
     }
     if !(FORMAT_VERSION..=ROW_LINEAGE_VERSION).contains(&table.format_version) {
         return Err(format!(
-            "it is of format version {}, and versions {FORMAT_VERSION} and {ROW_LINEAGE_VERSION} are written",
+            "it is of format version {}, and versions {FORMAT_VERSION} and {ROW_LINEAGE_VERSION} are {done}",
             table.format_version
         ));
     }
-    // An encrypted table's manifests carry key metadata, which this writer neither makes nor keeps.
+    // An encrypted table's manifests carry key metadata, which smeltr neither makes, keeps nor reads.
     let keys = table.other.get("encryption-keys").and_then(|k| k.as_array());
     if table.properties.contains_key("encryption.key-id") || keys.is_some_and(|k| !k.is_empty()) {
-        return Err("it is encrypted, and an encrypted table is not written".into());
+        return Err(format!("it is encrypted, and an encrypted table is not {done}"));
     }
+    Ok(())
+}
+
+/// Err when this writer cannot write the table `table` describes: it is not `supported`, or is partitioned by a
+/// transform of several columns.
+fn fits(table: &TableMetadata, config: &IcebergDestinationConfig) -> Result<(), String> {
+    supported(table, &config.table, "written")?;
     // A version 3 transform of several columns has no source column of its own to partition by.
     let spec = table.spec().into_iter().flat_map(|s| &s.fields);
     if let Some(field) = spec
@@ -406,7 +439,7 @@ impl WriteSettings {
         let codec = match property(CODEC).map(str::to_ascii_lowercase).as_deref() {
             None => config.compression,
             Some(name) => codec(name, config.compression).unwrap_or_else(|| {
-                tracing::warn!(name: "write", target: "destinations", table = config.table, codec = name,
+                tracing::warn!(name: "write", target: "destinations", table = config.table.name, codec = name,
                     "the table asks for a codec this writer has not, and its files take the destination's");
                 config.compression
             }),
@@ -479,7 +512,7 @@ fn create(
     config: &IcebergDestinationConfig,
     record: &DataType,
 ) -> Result<Loaded, IoError> {
-    let refused = |why: String| IoError::rejected(format!("creating the iceberg table {}: {why}", config.table));
+    let refused = |why: String| IoError::rejected(format!("creating the iceberg table {}: {why}", config.table.name));
     let fresh = table_schema(record, &config.other_keys, None, 0, FORMAT_VERSION).map_err(refused)?;
     let spec = spec_of(&config.partition_by, &fresh.schema).map_err(refused)?;
     let properties = BTreeMap::from([
@@ -490,8 +523,14 @@ fn create(
         // So that the catalog deletes the metadata files a commit leaves behind beyond the ones the table keeps.
         (DELETE_AFTER_COMMIT.to_string(), "true".to_string()),
     ]);
-    let created = catalog.create_table(&config.namespace, &config.table, &fresh.schema, &spec, &properties)?;
-    tracing::info!(name: "table_created", target: "destinations", destination = subject, table = %config.table, partition_by = config.partition_by.len(), "an Iceberg table was created with the pipeline's record as its schema");
+    let created = catalog.create_table(
+        &config.table.namespace,
+        &config.table.name,
+        &fresh.schema,
+        &spec,
+        &properties,
+    )?;
+    tracing::info!(name: "table_created", target: "destinations", destination = subject, table = %config.table.name, partition_by = config.partition_by.len(), "an Iceberg table was created with the pipeline's record as its schema");
     Ok(created)
 }
 
@@ -553,8 +592,8 @@ fn evolve(
     record: &DataType,
     mut loaded: Loaded,
 ) -> Result<(Loaded, Schema), IoError> {
-    let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table));
-    let failed = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
+    let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table.name));
+    let failed = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table.name));
     for _ in 0..=MAX_CONFLICT_RETRIES {
         let table = &loaded.metadata;
         let current = table.schema();
@@ -584,7 +623,7 @@ fn evolve(
         if let Some(current) = current {
             requirements.push(Requirement::CurrentSchemaId(current.schema_id));
         }
-        let mapping = name_mapping(&table.properties, &evolution, table.last_column_id, &config.table);
+        let mapping = name_mapping(&table.properties, &evolution, table.last_column_id, &config.table.name);
         let mut updates = vec![
             Update::AddSchema {
                 schema: evolution.schema,
@@ -593,16 +632,16 @@ fn evolve(
             Update::SetCurrentSchema(-1),
         ];
         updates.extend(mapping.map(|m| Update::SetProperties(BTreeMap::from([(NAME_MAPPING.to_string(), m)]))));
-        match catalog.commit(&config.namespace, &config.table, &requirements, &updates) {
+        match catalog.commit(&config.table.namespace, &config.table.name, &requirements, &updates) {
             Ok(committed) => {
-                tracing::info!(name: "schema_evolved", target: "destinations", destination = subject, table = %config.table, schema_id = committed.metadata.current_schema_id, "an Iceberg table's schema changed to take the route's record");
+                tracing::info!(name: "schema_evolved", target: "destinations", destination = subject, table = %config.table.name, schema_id = committed.metadata.current_schema_id, "an Iceberg table's schema changed to take the route's record");
                 loaded.metadata = committed.metadata;
                 loaded.metadata_location = Some(committed.metadata_location);
             }
             // Another writer changed the table, or the change's answer was lost: the table as it is now says which.
             Err(CommitFailure::Conflict | CommitFailure::Unknown(_)) => {
                 loaded = catalog
-                    .load_table(&config.namespace, &config.table)?
+                    .load_table(&config.table.namespace, &config.table.name)?
                     .ok_or_else(|| failed("the table was dropped while its schema was changed".into()))?;
             }
             Err(CommitFailure::Failed(why)) => {
@@ -644,14 +683,14 @@ fn partition_types(
 /// files go, and `meta`, where manifests go. `renewing` makes the catalog client that renews vended credentials,
 /// asked only when the catalog vends them.
 fn storage(
-    config: &IcebergDestinationConfig,
+    table: &IcebergTable,
     table_config: &BTreeMap<String, String>,
     vended: &[StorageCredential],
     data: &Location,
     meta: &Location,
     renewing: impl FnOnce() -> Result<Catalog, IoError>,
 ) -> Result<(S3Access, Option<Credentials>), IoError> {
-    let mut access = config.storage.clone().unwrap_or(S3Access {
+    let mut access = table.storage.clone().unwrap_or(S3Access {
         region: None,
         endpoint: None,
         auth_endpoint: None,
@@ -674,21 +713,21 @@ fn storage(
         access.region = ["client.region", "s3.region"]
             .iter()
             .find_map(|k| table_config.get(*k).cloned())
-            .or_else(|| signing_region(&config.catalog));
+            .or_else(|| signing_region(&table.catalog));
     }
     if !matches!(access.sign_in, AwsSignIn::Host) {
         return Ok((access, None));
     }
     let (data, meta) = (data.clone(), meta.clone());
     let Some(first) = vended_credential(vended, table_config, &data, &meta)
-        .map_err(|why| IoError::transient(format!("iceberg table {}: {why}", config.table)))?
+        .map_err(|why| IoError::transient(format!("iceberg table {}: {why}", table.name)))?
     else {
         return Ok((access, None));
     };
     // The renewing catalog client is its own: a put may need fresh credentials while the committer waits on the
     // catalog.
     let catalog = Mutex::new(renewing()?);
-    let (namespace, table) = (config.namespace.clone(), config.table.clone());
+    let (namespace, table) = (table.namespace.clone(), table.name.clone());
     let renew = move || {
         let mut catalog = catalog.lock();
         let found = match catalog.credentials(&namespace, &table).map_err(|e| e.to_string())? {
@@ -935,7 +974,7 @@ impl Committer for IcebergCommitter {
                 self.reload().map_err(CommitError::Transient)?;
                 // The conflict may be a lost commit of these files that landed late.
                 if self.landed() {
-                    tracing::debug!(name: "commit_found", target: "destinations", destination = %self.subject, table = %self.config.table, "a commit whose answer was lost had landed");
+                    tracing::debug!(name: "commit_found", target: "destinations", destination = %self.subject, table = %self.config.table.name, "a commit whose answer was lost had landed");
                     return Ok(());
                 }
                 Err(CommitError::Conflict)
@@ -960,21 +999,21 @@ impl Maintain for IcebergMaintainer {
         let mut fit = match objects.waiting(|| self.read()) {
             Ok(fit) => fit,
             Err(why) => {
-                tracing::warn!(name: "table_not_maintained", target: "destinations", destination = %self.subject, table = %self.config.table, error = %why, "the table could not be read for its maintenance: the worker tries again in an hour");
+                tracing::warn!(name: "table_not_maintained", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table could not be read for its maintenance: the worker tries again in an hour");
                 return;
             }
         };
         if let Err(why) = objects.waiting(|| self.expire(&mut fit)) {
-            tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.config.table, error = %why, "the table's snapshots could not all be expired: the worker tries again in an hour");
+            tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table's snapshots could not all be expired: the worker tries again in an hour");
         }
         if maintenance == Maintenance::Daily
             && gc_enabled(&fit.metadata)
             && let Err(why) = objects.waiting(|| fit.sweep(SystemTime::now() - ORPHAN_AGE))
         {
-            tracing::warn!(name: "orphan_files_left", target: "destinations", destination = %self.subject, table = %self.config.table, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
+            tracing::warn!(name: "orphan_files_left", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
         }
         if let Err(why) = objects.waiting(|| self.compact(&mut fit, maintenance, until)) {
-            tracing::warn!(name: "files_not_compacted", target: "destinations", destination = %self.subject, table = %self.config.table, error = %why, "the table's small files could not all be rewritten: the worker tries again in an hour");
+            tracing::warn!(name: "files_not_compacted", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table's small files could not all be rewritten: the worker tries again in an hour");
         }
     }
 }
@@ -1001,9 +1040,9 @@ impl IcebergCommitter {
         let s3_tables = matches!(&fit.location.store, Store::S3(bucket) if bucket.ends_with("--table-s3"));
         let maintain_table = config.changes.maintain_table && !s3_tables;
         if config.changes.maintain_table && s3_tables {
-            tracing::info!(name: "table_maintained_by_s3_tables", target: "destinations", destination = %d.name, table = %config.table, "the table is in S3 Tables, which maintains it: smeltr does not expire its snapshots or remove its orphan files");
+            tracing::info!(name: "table_maintained_by_s3_tables", target: "destinations", destination = %d.name, table = %config.table.name, "the table is in S3 Tables, which maintains it: smeltr does not expire its snapshots or remove its orphan files");
         } else if maintain_table && !deleting {
-            tracing::info!(name: "metadata_files_kept", target: "destinations", destination = %d.name, table = %config.table, "the table's old metadata files stay in storage, as it does not set write.metadata.delete-after-commit.enabled to true");
+            tracing::info!(name: "metadata_files_kept", target: "destinations", destination = %d.name, table = %config.table.name, "the table's old metadata files stay in storage, as it does not set write.metadata.delete-after-commit.enabled to true");
         }
         let mut committer = IcebergCommitter {
             catalog,
@@ -1050,7 +1089,7 @@ impl IcebergCommitter {
         widened: &DataType,
     ) -> Result<parquet::Schema, String> {
         let schema = parquet::Schema::route(record)?.with_keys(widened)?;
-        let loaded = load(&mut self.catalog, &self.config)?;
+        let loaded = load(&mut self.catalog, &self.config.table)?;
         if loaded.metadata.table_uuid != self.fit.metadata.table_uuid {
             return Err("the table was replaced by another of its name; the destination restarts on it".into());
         }
@@ -1061,7 +1100,7 @@ impl IcebergCommitter {
         fit.partition_types = partition_types(&fit.spec, &table, &loaded.metadata.schemas)?;
         fit.metadata = loaded.metadata;
         fit.metadata_location = loaded.metadata_location;
-        fit.metrics = Metrics::of(&fit.metadata.properties, &table, &self.config.table);
+        fit.metrics = Metrics::of(&fit.metadata.properties, &table, &self.config.table.name);
         fit.schema = table;
         self.file_schema(schema)
     }
@@ -1074,7 +1113,7 @@ impl IcebergCommitter {
 
     /// Reads the table as it is now. Err when it is gone, replaced, or no longer fits (`fits`), which no commit gets past.
     fn reload(&mut self) -> Result<(), String> {
-        let loaded = load(&mut self.catalog, &self.config)?;
+        let loaded = load(&mut self.catalog, &self.config.table)?;
         if loaded.metadata.table_uuid != self.fit.metadata.table_uuid {
             return Err("the table was replaced by another of its name; the destination restarts on it".into());
         }
@@ -1090,7 +1129,7 @@ impl IcebergCommitter {
         self.reload()?;
         let fit = &mut self.fit;
         (fit.spec, fit.partition_types) = default_spec(&fit.metadata, &fit.schema)?;
-        fit.metrics = Metrics::of(&fit.metadata.properties, &fit.schema, &self.config.table);
+        fit.metrics = Metrics::of(&fit.metadata.properties, &fit.schema, &self.config.table.name);
         Ok(())
     }
 }
@@ -1098,7 +1137,7 @@ impl IcebergCommitter {
 impl IcebergMaintainer {
     /// The table as it is now, its files written with its current schema. Err when it is gone, or does not fit.
     fn read(&mut self) -> Result<Fit, String> {
-        let loaded = load(&mut self.catalog, &self.config)?;
+        let loaded = load(&mut self.catalog, &self.config.table)?;
         let schema = (loaded.metadata.schema())
             .ok_or("the table has no current schema")?
             .clone();
@@ -1129,10 +1168,12 @@ impl IcebergMaintainer {
         let updates: Vec<Update> = (expiry.refs.iter().map(|name| Update::RemoveSnapshotRef(name.clone())))
             .chain([Update::RemoveSnapshots(expiry.snapshots.clone())])
             .collect();
-        let committed = match self
-            .catalog
-            .commit(&self.config.namespace, &self.config.table, &requirements, &updates)
-        {
+        let committed = match self.catalog.commit(
+            &self.config.table.namespace,
+            &self.config.table.name,
+            &requirements,
+            &updates,
+        ) {
             Ok(committed) => committed,
             Err(CommitFailure::Conflict) => return Ok(()),
             Err(CommitFailure::Unknown(why) | CommitFailure::Failed(why)) => return Err(why),
@@ -1171,7 +1212,7 @@ impl Fit {
                 ));
             }
         }
-        let metrics = Metrics::of(&metadata.properties, &schema, &config.table);
+        let metrics = Metrics::of(&metadata.properties, &schema, &config.table.name);
         Ok(Fit {
             objects,
             location,
@@ -1272,7 +1313,7 @@ impl Fit {
                 },
             },
         ];
-        let committed = catalog.commit(&config.namespace, &config.table, &requirements, &updates)?;
+        let committed = catalog.commit(&config.table.namespace, &config.table.name, &requirements, &updates)?;
         self.metadata = committed.metadata;
         self.metadata_location = Some(committed.metadata_location);
         Ok(())
@@ -1460,34 +1501,23 @@ impl Fit {
         .map_err(|e| format!("writing {key}: {e}"))
     }
 
-    /// The object at `uri`, whole; its bytes are added to what `held` counts.
+    /// The table's files, to read.
+    fn files(&self) -> Files<'_> {
+        Files {
+            objects: &self.objects,
+            location: &self.location,
+        }
+    }
+
+    /// See [`Files::get`].
     fn get(&self, uri: &str, held: &mut MemoryGrant) -> Result<Vec<u8>, String> {
-        let path = self.location.key_of(uri)?;
-        let store = self.objects.store.clone();
-        let got = wait(&self.objects.runtime, self.objects.stall_after, async {
-            let got = store.get(&path).await?;
-            if got.meta.size > MAX_METADATA_BYTES {
-                let too_large = format!(
-                    "holds {} bytes, more than the {MAX_METADATA_BYTES} a manifest may",
-                    got.meta.size
-                );
-                return Ok::<_, object_store::Error>(Err(too_large));
-            }
-            // `size as usize` is exact: it is at most MAX_METADATA_BYTES.
-            if let Err(why) = self.objects.grow(held, got.meta.size as usize) {
-                return Ok(Err(why));
-            }
-            got.bytes().await.map(Ok)
-        })
-        .map_err(|e| format!("reading {uri}: {e}"))?;
-        got.map(|bytes| bytes.to_vec())
-            .map_err(|why| format!("reading {uri}: {why}"))
+        self.files().get(uri, held)
     }
 }
 
-/// The table `config` names, as its catalog has it now. Err when it is gone.
-fn load(catalog: &mut Catalog, config: &IcebergDestinationConfig) -> Result<Loaded, String> {
-    (catalog.load_table(&config.namespace, &config.table))
+/// `table`, as its catalog has it now. Err when it is gone.
+pub(super) fn load(catalog: &mut Catalog, table: &IcebergTable) -> Result<Loaded, String> {
+    (catalog.load_table(&table.namespace, &table.name))
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "the table was dropped".into())
 }
@@ -1495,10 +1525,6 @@ fn load(catalog: &mut Catalog, config: &IcebergDestinationConfig) -> Result<Load
 /// How old a file nothing reaches must be before orphan-file removal deletes it: Iceberg's default, as a younger one
 /// may belong to a commit still being made (https://iceberg.apache.org/docs/latest/maintenance/#delete-orphan-files).
 const ORPHAN_AGE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
-
-/// The most a manifest or manifest list read from the table may hold. Iceberg's writers roll a manifest at 8 MiB by
-/// default, and the whole object is held while it is decoded.
-const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 
 /// A new snapshot's id: random, positive, as Iceberg's own writers make them.
 fn snapshot_id() -> i64 {
@@ -1899,13 +1925,15 @@ mod tests {
         IcebergDestinationConfig {
             other_keys: Default::default(),
             changes: TableChanges::ALL,
-            catalog: url.to_string(),
-            warehouse: None,
-            sign_in: CatalogSignIn::None,
-            namespace: vec!["ns".into()],
-            table: "t".into(),
+            table: IcebergTable {
+                catalog: url.to_string(),
+                warehouse: None,
+                sign_in: CatalogSignIn::None,
+                namespace: vec!["ns".into()],
+                name: "t".into(),
+                storage: None,
+            },
             partition_by: partition_by.iter().map(|t| t.to_string()).collect(),
-            storage: None,
             compression: Compression::Zstd(3),
             in_flight: 2,
             max_object_bytes: 1 << 20,
@@ -1925,7 +1953,7 @@ mod tests {
         }
     }
 
-    fn client(url: &str) -> Catalog {
+    pub(super) fn client(url: &str) -> Catalog {
         // The environment's proxy would carry a loopback call away.
         let agent = ureq::Agent::config_builder().proxy(None).build().new_agent();
         Catalog::new(url.to_string(), None, Auth::None, agent, Duration::from_secs(10))
@@ -3154,7 +3182,7 @@ mod tests {
             ("id".to_string(), 1, "AKIDEXAMPLE".to_string()),
             ("secret".to_string(), 1, "wJalrXUtnFEMI".to_string()),
         ]);
-        let config = IcebergDestinationConfig {
+        let table = IcebergTable {
             sign_in: CatalogSignIn::SigV4 {
                 signing_name: "glue".into(),
             },
@@ -3166,10 +3194,10 @@ mod tests {
                 }),
                 ..S3Access::default()
             }),
-            ..config("http://127.0.0.1:1", &[])
+            ..config("http://127.0.0.1:1", &[]).table
         };
         let runtime = objects::runtime().unwrap();
-        let catalog = catalog(&config, &destination(&config), &secrets, &runtime).unwrap();
+        let catalog = catalog(&table, "a test", None, Duration::from_secs(10), &secrets, &runtime).unwrap();
         let Auth::Signed(signer) = catalog.auth() else {
             panic!("a SigV4 sign-in signs each call");
         };
@@ -3211,7 +3239,7 @@ mod tests {
             ("id".to_string(), 1, "AKIDEXAMPLE".to_string()),
             ("secret".to_string(), 1, "wJalrXUtnFEMI".to_string()),
         ]);
-        let config = IcebergDestinationConfig {
+        let table = IcebergTable {
             sign_in: CatalogSignIn::SigV4 {
                 signing_name: "glue".into(),
             },
@@ -3230,14 +3258,10 @@ mod tests {
                 }),
                 ..S3Access::default()
             }),
-            ..config("http://127.0.0.1:1", &[])
-        };
-        let d = DestinationConfig {
-            stall_after: Duration::from_secs(2),
-            ..destination(&config)
+            ..config("http://127.0.0.1:1", &[]).table
         };
         let runtime = objects::runtime().unwrap();
-        let catalog = catalog(&config, &d, &secrets, &runtime).unwrap();
+        let catalog = catalog(&table, "a test", None, Duration::from_secs(2), &secrets, &runtime).unwrap();
         let Auth::Signed(signer) = catalog.auth() else {
             panic!("a SigV4 sign-in signs each call");
         };
@@ -3299,7 +3323,7 @@ mod tests {
         );
 
         // Credentials the destination names are used whatever the catalog vends.
-        let config = IcebergDestinationConfig {
+        let table = IcebergTable {
             storage: Some(S3Access {
                 sign_in: AwsSignIn::Key(AccessKey {
                     id: SecretRef::WorkerLocal("AWS_ACCESS_KEY_ID".into()),
@@ -3307,34 +3331,38 @@ mod tests {
                 }),
                 ..S3Access::default()
             }),
-            ..config("http://127.0.0.1:1", &[])
+            ..config("http://127.0.0.1:1", &[]).table
         };
         let renewing = || {
             catalog(
-                &config,
-                &destination(&config),
+                &table,
+                "a test",
+                None,
+                Duration::from_secs(10),
                 &HeldSecrets::default(),
                 &objects::runtime().unwrap(),
             )
         };
-        let (_, provider) = storage(&config, &BTreeMap::new(), &vended[1..], &data, &meta, renewing).unwrap();
+        let (_, provider) = storage(&table, &BTreeMap::new(), &vended[1..], &data, &meta, renewing).unwrap();
         assert!(provider.is_none());
 
         // Storage is in the region the catalog's AWS address names, unless the catalog says otherwise for the table.
-        let config = IcebergDestinationConfig {
+        let table = IcebergTable {
             catalog: "https://glue.eu-west-1.amazonaws.com/iceberg".into(),
-            ..config
+            ..table
         };
         let region = |table_config: &BTreeMap<String, String>| {
             let renewing = || {
                 catalog(
-                    &config,
-                    &destination(&config),
+                    &table,
+                    "a test",
+                    None,
+                    Duration::from_secs(10),
                     &HeldSecrets::default(),
                     &objects::runtime().unwrap(),
                 )
             };
-            storage(&config, table_config, &[], &data, &meta, renewing)
+            storage(&table, table_config, &[], &data, &meta, renewing)
                 .unwrap()
                 .0
                 .region
@@ -3498,3 +3526,6 @@ mod compact;
 #[cfg(test)]
 #[path = "fuzz.rs"]
 mod fuzz;
+
+#[cfg(test)]
+pub(crate) mod lake;

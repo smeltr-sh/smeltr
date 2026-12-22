@@ -25,8 +25,8 @@
 //! fails rather than skips.
 
 use crate::harness;
-use crate::harness::delta_source;
 use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::table_source;
 use crate::live;
 use smeltr::core::time::now_millis;
 use smeltr::io::settings::GzipLevel;
@@ -969,8 +969,8 @@ fn read_by_source(
     let fields: Vec<(&str, &str)> = std::iter::once(("id", "i64"))
         .chain(fields.iter().map(|(name, ty)| (name.as_str(), read_as(ty))))
         .collect();
-    let mut source = delta_source::open(s3, table, &fields, "earliest");
-    let mut rows = delta_source::read(source.as_mut(), &fields, delivered.len(), REACH_DESTINATION);
+    let mut source = table_source::open(table_source::delta(s3, table), &fields, "earliest", "s3cr3t");
+    let mut rows = table_source::read(source.as_mut(), &fields, delivered.len(), REACH_DESTINATION);
     rows.sort_by_key(|row| row[0].as_i64());
     let ids: Vec<i64> = rows.iter().map(|row| row[0].as_i64().expect("an id")).collect();
     assert_eq!(
