@@ -3214,19 +3214,10 @@ mod sql {
                "fields": fields(), "pollIntervalSecs": 1})
     }
 
-    /// How many clients load a table. A host with fewer hardware threads than `LOADERS` runs fewer of them at once.
-    const LOADERS: u64 = 8;
-
-    /// The part of `rows` that client `p` of `LOADERS` loads.
-    fn part(p: u64, rows: &Range<u64>) -> Range<u64> {
-        let each = rows.end.saturating_sub(rows.start).div_ceil(LOADERS);
-        let from = |p: u64| (rows.start + p * each).min(rows.end);
-        from(p)..from(p + 1)
-    }
-
     /// Creates `table` in `service` with `create`, unless it exists, and makes it hold every row below `rows.end`.
-    /// `table` must already hold every row below `rows.start`. `LOADERS` clients each run `load` and write it an `id`
-    /// and a `line` for each row of their part of `rows`. `client` is a command that runs the SQL given after it.
+    /// `table` must already hold every row below `rows.start`. One run of `client` runs `load`, which reads an `id` and
+    /// a `line` for each of `rows`. Several clients at once would load faster, but their rows would interleave on disk,
+    /// and MariaDB reads such a table more slowly. `client` is a command that runs the SQL given after it.
     fn seed(service: &str, client: &[&str], table: &str, create: &str, load: &str, rows: &Range<u64>) {
         if rows.is_empty() {
             return;
@@ -3234,17 +3225,15 @@ mod sql {
         // A load that failed left some of its rows, which this load brings again.
         let create = format!("{create}; DELETE FROM {table} WHERE id >= {}", rows.start);
         exec(service, &[client, &[&create]].concat(), b"");
-        engines::every_file(0..LOADERS, |p| {
-            exec_with(service, &[client, &[load]].concat(), |stdin| {
-                let mut out = std::io::BufWriter::new(stdin);
-                for i in part(p, rows) {
-                    // COPY's text format, and LOAD DATA's: a backslash escapes, a tab would end the field and a newline
-                    // the row.
-                    let escaped = line(i).replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n");
-                    writeln!(out, "{i}\t{escaped}")?;
-                }
-                out.flush()
-            });
+        exec_with(service, &[client, &[load]].concat(), |stdin| {
+            let mut out = std::io::BufWriter::new(stdin);
+            for i in rows.clone() {
+                // COPY's text format, and LOAD DATA's: a backslash escapes, a tab would end the field and a newline the
+                // row.
+                let escaped = line(i).replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n");
+                writeln!(out, "{i}\t{escaped}")?;
+            }
+            out.flush()
         });
     }
 
@@ -3265,7 +3254,7 @@ mod sql {
                 "-c",
             ],
             &table,
-            // An unlogged table loads faster than smeltr reads it.
+            // An unlogged table loads faster than a logged one.
             &format!(
                 "CREATE UNLOGGED TABLE IF NOT EXISTS {table} (id bigint PRIMARY KEY, \
                  at timestamp GENERATED ALWAYS AS (timestamp '2026-10-01 00:00:00' + id * interval '1 millisecond') \
@@ -3311,15 +3300,6 @@ mod sql {
     pub fn mariadb(table: &str, rows: Range<u64>) -> Option<Value> {
         let (host, port) = live::mariadb(&named(table))?;
         Some(mysql_like("mariadb", "mariadb", host, port, table, rows))
-    }
-
-    /// The clients' parts, in order, hold every row the table lacks once, however few, and none when it lacks none.
-    #[test]
-    fn the_loaders_parts_are_every_row_once() {
-        for rows in [0..0, 0..1, 0..7, 0..8, 5..14, 100_000..200_003] {
-            let loaded: Vec<u64> = (0..LOADERS).flat_map(|p| part(p, &rows)).collect();
-            assert_eq!(loaded, rows.clone().collect::<Vec<_>>(), "of rows {rows:?}");
-        }
     }
 }
 
