@@ -1,6 +1,6 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import type { Group, Link } from '#lib/nav.ts';
+  import type { Group, Link } from '#lib/docs-nav/nav.ts';
 
   /** `label` names the sidebar, `links` come before its groups, and `id` names the panel a narrow screen folds. A
    * group starts open when it holds the page, or always with `open`. */

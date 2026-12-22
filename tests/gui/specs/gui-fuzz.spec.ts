@@ -33,7 +33,7 @@ import {
   type Who,
 } from '../gui-fuzz';
 import { CLIENT_ID, CLIENT_SECRET, Provider } from '../oidc';
-import { CLICKABLE, TYPEABLE, listen, onScreen, screen } from '../onscreen';
+import { CLICKABLE, TYPEABLE, listen, onScreen, screen, topLayer } from '../onscreen';
 import { recordReached } from '../run';
 
 /** Where a walk may start before it has seen a link: each tab, the authoring pages behind the scope chip, and what
@@ -142,28 +142,28 @@ async function signIn(walk: Walk) {
 /** What a person chooses from: a select, or a searchable picker (`PickOrNew`). */
 const CHOICES = 'select, .pick-or-new [role="combobox"]';
 
-/** The controls of the layer a person can reach now: an open dialog or popover if there is one, else the page. */
+/** The controls of the layer a person can reach now (`topLayer`). */
 async function controls(page: Page, selector: string): Promise<number[]> {
-  return page.locator(selector).evaluateAll((els) => {
-    const layer =
-      document.querySelector('dialog[open]') ??
-      [...document.querySelectorAll('[popover]')].find((p) => p.matches(':popover-open'));
-    return els.flatMap((el, i) => {
-      const e = el as HTMLElement & { disabled?: boolean; readOnly?: boolean };
-      if (layer && !layer.contains(e)) return [];
-      if (e.disabled || e.matches(':disabled') || e.readOnly || e.closest('[inert]')) return [];
-      // What a closed <details> holds is laid out but not drawn, so it is neither covered nor clickable.
-      if (e.closest('details:not([open]) > :not(summary)')) return [];
-      if (e.getAttribute('aria-disabled') === 'true') return [];
-      const r = e.getBoundingClientRect();
-      if (r.width < 2 || r.height < 2 || getComputedStyle(e).visibility !== 'visible') return [];
-      // A link out of the GUI leaves what is being fuzzed.
-      const href = e.getAttribute('href');
-      if (href && !href.startsWith('#') && !href.startsWith('/api/auth/')) return [];
-      if (e.hasAttribute('download') || e.getAttribute('target') === '_blank') return [];
-      return [i];
-    });
-  });
+  return page.locator(selector).evaluateAll(
+    (els, layer) => {
+      return els.flatMap((el, i) => {
+        const e = el as HTMLElement & { disabled?: boolean; readOnly?: boolean };
+        if (layer && !layer.contains(e)) return [];
+        if (e.disabled || e.matches(':disabled') || e.readOnly || e.closest('[inert]')) return [];
+        // What a closed <details> holds is laid out but not drawn, so it is neither covered nor clickable.
+        if (e.closest('details:not([open]) > :not(summary)')) return [];
+        if (e.getAttribute('aria-disabled') === 'true') return [];
+        const r = e.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2 || getComputedStyle(e).visibility !== 'visible') return [];
+        // A link out of the GUI leaves what is being fuzzed. A docs link opens the docs panel.
+        const href = e.getAttribute('href');
+        if (href && !/^(#|\/api\/auth\/|https:\/\/smeltr\.sh\/docs)/.test(href)) return [];
+        if (e.hasAttribute('download') || e.getAttribute('target') === '_blank') return [];
+        return [i];
+      });
+    },
+    await topLayer(page),
+  );
 }
 
 /** The checks every step must leave true. */

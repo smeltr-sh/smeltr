@@ -175,6 +175,15 @@
         ]
       },
       {
+        "title": "Docs",
+        "items": [
+          {
+            "text": "You can now read these docs in the GUI, without internet access. Choose Docs in the top bar to open the page about what is on your screen. Choose Docs beside a source's, destination's or step's type to open the page about that type. The panel stays open as you work, and you can search the docs in it.",
+            "prs": []
+          }
+        ]
+      },
+      {
         "title": "Agent",
         "items": [
           {

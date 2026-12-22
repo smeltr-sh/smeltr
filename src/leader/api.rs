@@ -22,7 +22,7 @@ pub mod chat;
 pub mod config;
 pub(crate) mod connections;
 pub(crate) mod directives;
-pub(crate) mod docs;
+pub mod docs;
 pub(crate) mod enrollment_codes;
 pub(crate) mod export;
 pub(crate) mod forget;

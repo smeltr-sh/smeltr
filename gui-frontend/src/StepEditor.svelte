@@ -19,6 +19,7 @@
 
 <script lang="ts">
   import Button from './Button.svelte';
+  import DocsLink from './DocsLink.svelte';
   import type { AskAt, DictionaryOut } from './api';
   import InlineError from './InlineError.svelte';
   import StepList from './StepList.svelte';
@@ -590,6 +591,7 @@
 
 {#snippet controls()}
   <div class="controls">
+    <DocsLink path="/docs/steps/{step.type}" />
     {#if !readOnly && step.type !== 'if' && step.type !== 'comment'}
       <button
         type="button"
@@ -1655,8 +1657,13 @@
   /* Each control's box is the 24px target, so the boxes touch and the glyphs keep their spacing without a gap. */
   .controls {
     display: flex;
+    align-items: center;
     gap: 0;
     flex-shrink: 0;
+  }
+
+  .controls > :global(a) {
+    margin-right: 0.5rem;
   }
 
   /* Controls arrive when wanted: on the head's hover or keyboard focus,
@@ -1684,7 +1691,7 @@
     .card:not(.open, .if-card)
       > .card-head:is(:hover, :has(:focus-visible, [aria-expanded='true']))
       > .counts {
-      margin-right: 8.7rem;
+      margin-right: 11.3rem;
     }
 
     .card:not(.open, .if-card) > .card-head > .controls {

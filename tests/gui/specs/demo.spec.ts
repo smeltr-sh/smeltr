@@ -187,3 +187,12 @@ test("a pipeline's Fields menu exports its Elasticsearch mapping", async ({ page
   await page.getByRole('button', { name: 'Export Elasticsearch mapping ▾' }).click();
   await expect(page.getByRole('button', { name: 'Copy as Elasticsearch mapping' })).toBeVisible();
 });
+
+test('a visitor reads and searches the docs', async ({ page }) => {
+  await open(page, '#/build/destinations');
+  await page.getByRole('button', { name: 'Docs', exact: true }).click();
+  const panel = page.getByRole('complementary', { name: 'Docs' });
+  await expect(panel.getByRole('heading', { level: 2, name: 'Destinations' })).toBeVisible();
+  await panel.getByRole('searchbox').fill('consumer group');
+  await expect(panel.locator('mark').first()).toBeVisible();
+});
