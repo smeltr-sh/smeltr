@@ -915,6 +915,10 @@ fn default_spec(
     Ok((spec, types))
 }
 
+fn property_on(metadata: &TableMetadata, key: &str, default: bool) -> bool {
+    (metadata.properties.get(key)).map_or(default, |v| v.eq_ignore_ascii_case("true"))
+}
+
 /// The longest name a data file takes under the table's data location, after any hash: a partition's digest
 /// folder, then the file.
 const LONGEST_DATA_NAME: usize = "partition-".len() + 32 + 1 + 32 + ".parquet".len();
@@ -1030,10 +1034,7 @@ impl IcebergCommitter {
         schema: Schema,
         objects: Objects,
     ) -> Result<IcebergCommitter, String> {
-        let deleting = metadata
-            .properties
-            .get(DELETE_AFTER_COMMIT)
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let deleting = property_on(&metadata, DELETE_AFTER_COMMIT, false);
         let fit = Fit::of(objects, metadata, metadata_location, schema, config)?;
         // S3 Tables maintains its tables itself (https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html),
         // and its buckets are recognized by their names, which end in `--table-s3`.
@@ -1196,10 +1197,8 @@ impl Fit {
         let (spec, partition_types) = default_spec(&metadata, &schema)?;
         let location = Location::parse(&metadata.location)?;
         let (data, meta) = places(&location, &metadata)?;
-        let on =
-            |key: &str, default| (metadata.properties.get(key)).map_or(default, |v| v.eq_ignore_ascii_case("true"));
-        let hashed = on("write.object-storage.enabled", false).then(|| Hashed {
-            partitioned: on("write.object-storage.partitioned-paths", true),
+        let hashed = property_on(&metadata, "write.object-storage.enabled", false).then(|| Hashed {
+            partitioned: property_on(&metadata, "write.object-storage.partitioned-paths", true),
         });
         let hash_bytes = hashed.as_ref().map_or(0, |_| "0000/0000/0000/00000000/".len());
         // Every file would be refused by the store, and its write retried until the destination stalls.

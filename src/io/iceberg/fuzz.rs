@@ -1507,8 +1507,9 @@ struct Asked {
 }
 
 impl Asked {
-    /// Makes a table of an id and `columns` at `location`, partitioned by `partition_by`, sets `properties` on it, and writes each of `batches` as a
-    /// commit of its own, dated two hours back. `Err` when the table does not then hold each row once.
+    /// Makes a table of an id and `columns` at `location`, partitioned by `partition_by`, sets `properties` on it, and
+    /// writes each of `batches` as a commit of its own, dated two hours back. `Err` when the table does not then hold
+    /// each row once.
     fn written(
         w: &Writing,
         columns: &[(&str, &'static str)],
