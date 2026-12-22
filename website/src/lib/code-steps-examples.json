@@ -113,6 +113,79 @@
         }
       }
     },
+    "xmlNames": {
+      "code": "data = fromEntries(\n  Event.EventData.Data.map(p => ({key: p[\"@Name\"], value: p[\"#text\"]}))\n);",
+      "declared": {
+        "Event.EventData.Data": "array<{\"@Name\": str, \"#text\": str}>"
+      },
+      "input": [
+        {
+          "Event": {
+            "EventData": {
+              "Data": [
+                {
+                  "@Name": "User",
+                  "#text": "bob"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "Event": {
+            "EventData": {
+              "Data": [
+                {
+                  "@Name": "User",
+                  "#text": "amy"
+                },
+                {
+                  "@Name": "Ip",
+                  "#text": "10.0.0.5"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "output": [
+        {
+          "Event": {
+            "EventData": {
+              "Data": [
+                {
+                  "@Name": "User",
+                  "#text": "bob"
+                }
+              ]
+            }
+          },
+          "data": {
+            "User": "bob"
+          }
+        },
+        {
+          "Event": {
+            "EventData": {
+              "Data": [
+                {
+                  "@Name": "User",
+                  "#text": "amy"
+                },
+                {
+                  "@Name": "Ip",
+                  "#text": "10.0.0.5"
+                }
+              ]
+            }
+          },
+          "data": {
+            "User": "amy",
+            "Ip": "10.0.0.5"
+          }
+        }
+      ]
+    },
     "whileLoop": {
       "code": "let count = 0;\nwhile (count < 3) {\n  count = count + 1;\n}\nattempts = count;",
       "input": {
