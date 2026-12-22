@@ -150,8 +150,8 @@ export type SqlSource = Extract<SourceDto, { type: 'postgres' | 'mysql' }>;
 export function isSql(s: SourceDto): s is SqlSource {
   return s.type === 'postgres' || s.type === 'mysql';
 }
-/** A source that reads a table's files. */
 export type TableSource = Extract<SourceDto, { type: 'iceberg' | 'delta' }>;
+/** Whether the source reads a table's files. */
 export function isTable(s: SourceDto): s is TableSource {
   return s.type === 'iceberg' || s.type === 'delta';
 }
