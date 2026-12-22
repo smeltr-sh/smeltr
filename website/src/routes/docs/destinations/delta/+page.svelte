@@ -11,7 +11,7 @@
     { id: 'permissions', title: 'Storage permissions' },
     { id: 'example', title: 'Configure the destination' },
     { id: 'verify', title: 'Verify the first write' },
-    { id: 'maintenance', title: 'Manage retention and cleanup' },
+    { id: 'maintenance', title: 'Manage retention, cleanup and compaction' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'settings', title: 'Settings' },
     { id: 'fields-it-reads', title: 'Per-record overrides' },
@@ -199,26 +199,85 @@
     </li>
   </ol>
 
-  <h2 id="maintenance">Manage retention and cleanup</h2>
+  <h2 id="maintenance">Manage retention, cleanup and compaction</h2>
   <p>
-    Smeltr writes a checkpoint every <code>delta.checkpointInterval</code> commits (10 by default).
-    At a checkpoint, it removes log entries older than <code>delta.logRetentionDuration</code> (30
-    days by default). Set <code>delta.enableExpiredLogCleanup</code> to <code>false</code> to keep old
-    log entries.
+    Turn off <code>maintainTable</code> if another tool maintains the table. Smeltr then stops deleting
+    old log entries and orphan files, and stops compacting small files.
   </p>
   <p>
-    After a checkpoint, at most once a day per worker, Smeltr removes unreferenced files older than <code
-      >delta.deletedFileRetentionDuration</code
-    >
-    (seven days by default). This includes failed writes and files removed from the table before that
-    retention window. Files and directories whose names start with <code>_</code> or
-    <code>.</code> are excluded.
+    Smeltr writes a checkpoint every 10 commits by default. Set
+    <code>delta.checkpointInterval</code> on the table to change this interval. Smeltr writes
+    checkpoints even when <code>maintainTable</code> is off.
   </p>
-  <p>Disable <code>maintainTable</code> to stop both log cleanup and orphan removal.</p>
   <p>
-    The destination only appends. Compact small files with the table's own maintenance. Large files
-    go up as multipart uploads, and a worker that stops without shutting down can leave one
-    unfinished. In S3, give the bucket a
+    Smeltr assigns one worker in the group to maintain each table. The assigned worker runs
+    maintenance in the background while it has the table open:
+  </p>
+  <ul>
+    <li>Every hour, it checks for old log entries to delete and small files to compact.</li>
+    <li>Once a day, it also checks for orphan files to delete.</li>
+  </ul>
+  <h3>Old log entries</h3>
+  <p>
+    The assigned worker deletes log entries older than <code>delta.logRetentionDuration</code>. The
+    default retention period is 30 days. The assigned worker keeps the checkpoint needed to read the
+    retained history. Set <code>delta.enableExpiredLogCleanup</code> to <code>false</code> to keep every
+    log entry.
+  </p>
+  <h3>Orphan files</h3>
+  <p>
+    Give each table its own storage location. Store no other files there. Once a day, the assigned
+    worker deletes any file there that meets both conditions:
+  </p>
+  <ul>
+    <li>The table does not reference the file.</li>
+    <li>
+      The file was last modified longer ago than <code>delta.deletedFileRetentionDuration</code>.
+      The default retention period is seven days.
+    </li>
+  </ul>
+  <p>
+    Orphan files include files removed from the table and files left behind by failed writes. The
+    assigned worker never deletes a file whose name, or the name of a folder it is in, starts with
+    <code>_</code> or <code>.</code>, such as the files in <code>_delta_log/</code>.
+  </p>
+  <h3>Compaction</h3>
+  <p>
+    Compaction combines small files in the same partition into fewer, larger files. Smeltr considers
+    a file small if it's less than 75% of the target size.
+  </p>
+  <p>
+    The table's <code>delta.targetFileSize</code> property sets the target size. If the table
+    doesn't set it, the target is <strong>Largest file</strong> (<code>maxObjectBytes</code>).
+  </p>
+  <ul>
+    <li>
+      <strong>Hourly check.</strong> A partition qualifies when its small files total at least the target
+      size.
+    </li>
+    <li>
+      <strong>Daily check.</strong> A partition qualifies if it has at least two small files, even if
+      their combined size is below the target.
+    </li>
+  </ul>
+  <p>
+    A partition can still contain several files after compaction. Smeltr can finish the remaining
+    work in later runs.
+  </p>
+  <p>
+    Each new file leaves out deleted rows. If the table uses row tracking, each row keeps its row ID
+    and row commit version. If another writer changes those files during compaction, the assigned
+    worker leaves them for the next compaction.
+  </p>
+  <p>
+    Compaction leaves the original files in storage. Orphan removal can delete them once the table
+    no longer references them and their last modification is older than
+    <code>delta.deletedFileRetentionDuration</code> (seven days by default).
+  </p>
+  <h3>Incomplete uploads in S3</h3>
+  <p>
+    Large files go up as multipart uploads, and a worker that stops without shutting down can leave
+    one unfinished. In S3, give the bucket a
     <a
       href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html"
       >lifecycle rule that aborts incomplete multipart uploads</a
@@ -354,8 +413,7 @@
     </dd>
     <dt>
       <strong
-        >the table's orphan files could not all be removed: the next checkpoint after a day has
-        passed tries again</strong
+        >the table's orphan files could not all be removed: the worker tries again in a day</strong
       >
     </dt>
     <dd>

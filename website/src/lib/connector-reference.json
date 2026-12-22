@@ -726,7 +726,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["worker-1", "onprem-docker"],
-            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. The certificate's key must be RSA (2048 to 8192 bits), ECDSA (P-256, P-384 or P-521) or ML-DSA."
           },
           {
             "name": "trustAnchorArn",
@@ -1104,7 +1104,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["worker-1", "onprem-docker"],
-            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. The certificate's key must be RSA (2048 to 8192 bits), ECDSA (P-256, P-384 or P-521) or ML-DSA."
           },
           {
             "name": "trustAnchorArn",
@@ -6539,7 +6539,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["worker-1", "onprem-docker"],
-            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. The certificate's key must be RSA (2048 to 8192 bits), ECDSA (P-256, P-384 or P-521) or ML-DSA."
           },
           {
             "name": "trustAnchorArn",
@@ -7114,7 +7114,7 @@
             "type": "bool",
             "default": true,
             "examples": [false],
-            "what": "Whether the destination expires the table's old snapshots after each commit, as the table's retention settings say. It also removes the table's orphan files once a day. Turn it off when another tool maintains the table."
+            "what": "Whether Smeltr expires snapshots, compacts small files and removes orphan files. Smeltr assigns one worker in the group to maintain each table. Every hour, the assigned worker checks for snapshots to expire, according to the table's retention settings, and for small files to compact. Once a day, it also checks for orphan files to remove. Turn this off if another tool maintains the table."
           },
           {
             "name": "token",
@@ -7232,7 +7232,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["worker-1", "onprem-docker"],
-            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. The certificate's key must be RSA (2048 to 8192 bits), ECDSA (P-256, P-384 or P-521) or ML-DSA."
           },
           {
             "name": "trustAnchorArn",
@@ -7487,7 +7487,7 @@
             "type": "bool",
             "default": true,
             "examples": [false],
-            "what": "Whether the destination deletes the log entries older than `delta.logRetentionDuration` when it writes a checkpoint, and removes the table's orphan files once a day. It writes checkpoints either way. Turn it off when another tool maintains the table."
+            "what": "Whether Smeltr cleans up old log entries, compacts small files and removes orphan files. Smeltr assigns one worker in the group to maintain each table. Every hour, the assigned worker checks for log entries older than `delta.logRetentionDuration` to delete, and for small files to compact. Once a day, it also checks for orphan files to remove. Turn this off if another tool maintains the table. Smeltr continues writing checkpoints either way."
           },
           {
             "name": "accessKeyId",
@@ -7551,7 +7551,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["worker-1", "onprem-docker"],
-            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. The certificate's key must be RSA (2048 to 8192 bits), ECDSA (P-256, P-384 or P-521) or ML-DSA."
           },
           {
             "name": "trustAnchorArn",

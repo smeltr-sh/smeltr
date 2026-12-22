@@ -30,6 +30,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use crate::memory_bank::{Claim, MemoryGrant, Refused};
 use futures_util::StreamExt;
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, AwsAuthorizer, AwsCredential, AwsCredentialProvider};
 use object_store::azure::{AzureAuthorizer, AzureConfigKey, AzureCredentialProvider, MicrosoftAzureBuilder};
@@ -71,9 +72,90 @@ pub(crate) struct Objects {
     pub(crate) runtime: Arc<tokio::runtime::Runtime>,
     pub(crate) stall_after: Duration,
     pub(crate) memory: Arc<crate::memory_bank::MemoryAccount>,
+    /// A maintenance run's place in line for room on `memory`; None for a destination's own reads and writes.
+    pub(crate) room: Option<Arc<crate::sync::Mutex<Room>>>,
+}
+
+/// A maintenance run's claim (`memory_bank`, rule 5). When a grant is refused room:
+/// 1. The grant notes how much more it asked for.
+/// 2. The run gives back what it holds.
+/// 3. The run waits with the claim for all it has asked for.
+/// 4. The run starts again, taking from the claim's room first.
+#[derive(Default)]
+pub(crate) struct Room {
+    claim: Option<Claim>,
+    /// What the run's grants were refused since it last waited.
+    refused: usize,
+    /// What the claim last waited for.
+    asked: usize,
+}
+
+impl std::fmt::Debug for Room {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Room").field("asked", &self.asked).finish()
+    }
 }
 
 impl Objects {
+    /// Returns these objects for a maintenance run. The run waits in line for its memory.
+    pub(crate) fn maintaining(&self) -> Objects {
+        Objects {
+            room: Some(Arc::default()),
+            ..self.clone()
+        }
+    }
+
+    /// Sets what `held` holds to `bytes`, as [`MemoryGrant::resize`] does. In a maintenance run it takes from the
+    /// claim's room first, and a refusal is noted for [`Objects::waiting`].
+    pub(crate) fn resize(&self, held: &mut MemoryGrant, bytes: usize) -> Result<(), String> {
+        let (Some(room), Some(more)) = (&self.room, bytes.checked_sub(held.bytes())) else {
+            return held.resize(bytes);
+        };
+        let mut room = room.lock();
+        match held.try_grow_from(room.claim.as_mut(), more) {
+            Ok(()) => {
+                held.done_growing();
+                Ok(())
+            }
+            Err(Refused::NoRoom { .. }) => {
+                room.refused += more;
+                Err(format!("this worker has no memory free for {more} more bytes now"))
+            }
+            Err(Refused::TooLarge(e)) => Err(e.to_string()),
+        }
+    }
+
+    /// Takes `bytes` more for `held`, as [`Objects::resize`] does.
+    pub(crate) fn grow(&self, held: &mut MemoryGrant, bytes: usize) -> Result<(), String> {
+        self.resize(held, held.bytes() + bytes)
+    }
+
+    /// Runs `run`, a step of a maintenance run, and runs it again each time one of its grants was refused room, once
+    /// the claim holds all the run has asked for: on a busy worker, waiting in line is what lets the step run at all.
+    /// `run` gives back what it holds when it returns. Without a room it runs once.
+    pub(crate) fn waiting<T>(&self, mut run: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+        let Some(room) = &self.room else {
+            return run();
+        };
+        let ran = loop {
+            let ran = run();
+            let mut held = room.lock();
+            if ran.is_ok() || held.refused == 0 {
+                break ran;
+            }
+            held.asked += std::mem::take(&mut held.refused);
+            let (mut claim, need) = (held.claim.take(), held.asked);
+            drop(held);
+            let waited = self.memory.wait_blocking(&mut claim, need);
+            room.lock().claim = claim;
+            if let Err(e) = waited {
+                break Err(e.to_string());
+            }
+        };
+        // The room the claim still holds goes back to the bank.
+        *room.lock() = Room::default();
+        ran
+    }
     /// Lists the objects under `prefix` whose keys sort after `after`, in key order, until `more` says to stop. A prefix is
     /// whole path segments: `a/b` holds `a/b/c`, not `a/bc`.
     pub(crate) fn list(
@@ -108,6 +190,23 @@ impl Objects {
             }
         }
         Ok(())
+    }
+
+    /// Byte ranges of the object at `path`, fetched together, their bytes taken of `held`; Err when the account has no
+    /// room for them.
+    pub(crate) fn ranges(
+        &self,
+        path: &Path,
+        ranges: &[std::ops::Range<u64>],
+        held: &mut MemoryGrant,
+    ) -> Result<Vec<Bytes>, String> {
+        let bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
+        let reading = |e: String| format!("reading {path}: {e}");
+        // What does not fit `usize` is more than any account holds.
+        self.resize(held, usize::try_from(bytes).unwrap_or(usize::MAX))
+            .map_err(reading)?;
+        super::files::wait(&self.runtime, self.stall_after, self.store.get_ranges(path, ranges))
+            .map_err(|e| reading(e.to_string()))
     }
 
     /// Deletes the object at `path`; an object already gone is not an error.
@@ -1550,6 +1649,49 @@ mod tests {
 
     use super::*;
     use crate::io::settings::{AccessKey, SecretRef};
+
+    /// How long a maintenance run is watched to show it waits.
+    const WAITS_FOR: Duration = Duration::from_millis(200);
+
+    #[test]
+    fn a_maintenance_run_refused_room_waits_in_line_and_then_runs_again() {
+        let bank = crate::memory_bank::MemoryBank::new(100);
+        let queue = bank.open(0);
+        let delivering = queue.try_take(90).unwrap().expect("the bank is empty");
+        let objects = Objects {
+            store: Arc::new(object_store::memory::InMemory::new()),
+            runtime: runtime().unwrap(),
+            stall_after: Duration::from_secs(10),
+            memory: bank.open(0),
+            room: None,
+        };
+        let mut held = objects.memory.grant();
+        assert!(
+            objects.grow(&mut held, 50).is_err(),
+            "a destination's own read is refused at once"
+        );
+        drop(held);
+
+        let maintaining = objects.maintaining();
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let run = std::thread::spawn({
+            let (maintaining, runs) = (maintaining.clone(), runs.clone());
+            move || {
+                maintaining.waiting(|| {
+                    runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let mut held = maintaining.memory.grant();
+                    maintaining.grow(&mut held, 50)?;
+                    Ok(held.bytes())
+                })
+            }
+        });
+        std::thread::sleep(WAITS_FOR);
+        assert!(!run.is_finished(), "it waits while the queue holds the bank");
+        drop(delivering);
+        assert_eq!(run.join().unwrap(), Ok(50));
+        assert_eq!(runs.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(bank.borrowed(), 0, "the claim's room went back to the bank");
+    }
 
     #[test]
     fn a_prefix_fills_its_placeholders_from_the_write_time() {

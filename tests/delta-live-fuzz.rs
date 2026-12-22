@@ -6,15 +6,19 @@
 //!
 //! - a log of consecutive versions, each readable;
 //! - each delivered row in exactly one added file, under the row's own partition values, and no file added twice;
-//! - every added file in the bucket, and every data file in the bucket added;
+//! - every added file in the bucket, and every data file in the bucket added or removed;
 //! - each checkpoint what replaying the commits up to it gives;
 //! - where the table has an identity column, a value of it in every row, on its grid, within the mark the row's
 //!   commit leaves, and in no other row;
 //! - where the table keeps in-commit timestamps, each commit opening with one later than the commit's before it;
 //! - where another writer makes columns not nullable, no row that leaves one of them null, or empty in a partition
-//!   column, and every such row refused.
+//!   column, and every such row refused;
+//! - after maintenance beside the writers, nothing deleted, of the table's files or the files planted beside them;
+//! - once the table keeps no removed file and no log entry, after maintenance, only the planted files under its root
+//!   that no add or remove names deleted, and no log entry from its newest checkpoint on;
+//! - every row once when Trino reads it, on SeaweedFS.
 //!
-//! Point it at `S3_TEST_ENDPOINT` and `SEAWEEDFS_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a missing one
+//! Point it at `S3_TEST_ENDPOINT`, `SEAWEEDFS_TEST_ENDPOINT` and `TRINO_TEST_URL`. Under `SMELTR_LIVE_TESTS=required` a missing one
 //! fails rather than skips.
 
 use crate::harness;
@@ -37,13 +41,14 @@ use smeltr::io::settings::{
     AccessKey, AwsSignIn, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef, TableChanges,
     UnityCatalogTable,
 };
+use smeltr::io::table::Maintenance;
 use smeltr::io::{Destination, OwnedRecord};
 use tokio_util::bytes::Bytes;
 
 const BUCKET: &str = "delta-live";
 
 /// Each seed makes a table and writes a few commits to it; this many run against each store.
-const SEEDS: std::ops::Range<u64> = 0..24;
+const SEEDS: std::ops::Range<u64> = 0..48;
 
 /// A multipart upload's part, as the destination cuts them: a file past it goes up in parts.
 const PART_BYTES: u64 = 8 * 1024 * 1024;
@@ -305,8 +310,10 @@ struct Case {
     not_nullable: Vec<String>,
     /// Whether the writers may add columns. The table they create needs none.
     evolve_schema: bool,
-    /// Whether the writers may clean the table's log.
+    /// Whether the writers may maintain the table.
     maintain_table: bool,
+    /// Whether another writer, once the writers are done, sets the table to keep no removed file and no log entry.
+    keep_nothing: bool,
     writers: Vec<Vec<Batch>>,
     /// Each row's partition values by its id, in `partition_by`'s order.
     rows: BTreeMap<i64, Vec<Option<String>>>,
@@ -329,7 +336,8 @@ impl Case {
             .collect();
         format!(
             "fields [{}], partitionBy {:?}, unity {}, {:?}, maxObjectBytes {}, fileInterval {:?}, \
-             checkpointInterval {:?}, identity {:?}, inCommitTimestamps {}, not nullable {:?}, batches {writers:?}",
+             checkpointInterval {:?}, identity {:?}, inCommitTimestamps {}, not nullable {:?}, maintain {}, keep nothing {}, \
+             batches {writers:?}",
             fields.join("; "),
             self.partition_by,
             self.unity,
@@ -339,7 +347,9 @@ impl Case {
             self.checkpoint_interval,
             self.identity,
             self.in_commit_timestamps,
-            self.not_nullable
+            self.not_nullable,
+            self.maintain_table,
+            self.keep_nothing
         )
     }
 }
@@ -520,6 +530,20 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
         false if not_nullable.is_empty() => "every column nullable",
         false => "not nullable column",
     });
+    let keep_nothing = rng.chance(2);
+    coverage.reach(if keep_nothing {
+        "keep nothing"
+    } else {
+        "keep the defaults"
+    });
+    // A short interval commits nearly every batch on its own, so a partition gathers the small files compaction
+    // rewrites.
+    let file_interval = if rng.chance(3) {
+        coverage.reach("file interval short");
+        Duration::from_millis(20)
+    } else {
+        file_interval
+    };
     for batch in writers.iter_mut().flatten() {
         for (i, text) in batch.rows.iter().enumerate() {
             let object: Map<String, Value> = serde_json::from_str(text).unwrap();
@@ -550,6 +574,7 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
         not_nullable,
         evolve_schema,
         maintain_table,
+        keep_nothing,
         writers,
         rows,
     }
@@ -561,12 +586,25 @@ struct Seen {
     checkpoints: usize,
     multipart: bool,
     rolled: bool,
+    compacted: bool,
+    cleaned: bool,
+    orphans_removed: bool,
+    /// The log's last version.
+    latest: i64,
+    /// The key of each file the table holds at its last version.
+    files: BTreeSet<String>,
 }
 
 #[test]
 fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
-    live::each_s3("live_generated_tables_hold_every_row_once_in_a_consistent_log", |s3| {
+    let name = "live_generated_tables_hold_every_row_once_in_a_consistent_log";
+    let (Some(trino), seaweedfs) = (live::trino(name), live::seaweedfs(name)) else {
+        return;
+    };
+    live::each_s3(name, |s3| {
         live::bucket(s3, BUCKET);
+        // Trino's catalog reads SeaweedFS (`tests/live/trino/delta.properties`).
+        let trino = (seaweedfs.as_deref() == Some(s3)).then_some(trino.as_str());
         let mut coverage = Coverage::new(
             [
                 "type bool",
@@ -619,19 +657,26 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
                 "checkpoint written",
                 "multipart upload",
                 "file rolled",
+                "keep nothing",
+                "keep the defaults",
+                "file interval short",
+                "files compacted",
+                "log cleaned",
+                "orphans removed",
             ]
             .map(String::from),
         );
         fuzz::run(SEEDS, |seed| {
             let mut rng = Rng::seeded(seed);
             let case = case(seed, &mut rng, &mut coverage);
-            let seen =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(s3, seed, &case))).map_err(|panic| {
+            let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(s3, trino, seed, &case))).map_err(
+                |panic| {
                     let why = (panic.downcast_ref::<String>().cloned())
                         .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
                         .unwrap_or_default();
                     format!("{why}\n  case: {}", case.summary())
-                })?;
+                },
+            )?;
             if seen.checkpoints > 0 {
                 coverage.reach("checkpoint written");
             }
@@ -640,6 +685,15 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
             }
             if seen.rolled {
                 coverage.reach("file rolled");
+            }
+            if seen.compacted {
+                coverage.reach("files compacted");
+            }
+            if seen.cleaned {
+                coverage.reach("log cleaned");
+            }
+            if seen.orphans_removed {
+                coverage.reach("orphans removed");
             }
             Ok(())
         });
@@ -654,8 +708,9 @@ fn stored(name: &str) -> SecretRef {
     }
 }
 
-/// Writes `case` to a new table and checks what the bucket then holds.
-fn run(s3: &str, seed: u64, case: &Case) -> Seen {
+/// Writes `case` to a new table, maintaining it beside the writers, and checks what the bucket then holds. Trino reads
+/// the table back where `trino` is given.
+fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
     let root = format!(
         "fuzz{seed}_{}",
         std::time::SystemTime::now()
@@ -810,18 +865,169 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
         }
         (false, None) => None,
     };
+    // Each writer is built here and opens the table when it first prepares rows, so the writers still race to make it.
+    let mut destinations: Vec<_> = writers.iter().map(|_| first.take().unwrap_or_else(build)).collect();
+    let written = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
-        for batches in writers {
-            let made = first.take();
-            let build = &build;
-            let interval = case.file_interval;
-            scope.spawn(move || {
-                let mut d = made.unwrap_or_else(build);
-                drive(d.as_mut(), batches, interval);
-            });
+        let driving: Vec<_> = (destinations.iter_mut().zip(writers))
+            .map(|(d, batches)| scope.spawn(move || drive(d.as_mut(), batches, case.file_interval)))
+            .collect();
+        // Maintenance runs on a thread of its own, as the worker's does, beside the writers' commits.
+        let maintaining = scope.spawn(|| {
+            for run in 0.. {
+                if written.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                live::maintain(if run % 2 == 0 {
+                    Maintenance::Hourly
+                } else {
+                    Maintenance::Daily
+                });
+                std::thread::sleep(live::MAINTAIN_EVERY);
+            }
+        });
+        for d in driving {
+            d.join().expect("the writer delivered");
         }
+        written.store(true, std::sync::atomic::Ordering::Release);
+        maintaining.join().expect("maintained");
     });
-    verify(s3, &root, case)
+    // With the writers still open, so the table is listed: every file is days younger than the table's retention, so
+    // nothing in the bucket may go, the table's or not.
+    let planted = planted(&root);
+    for key in &planted {
+        put(s3, key, b"0");
+    }
+    let before = keys(s3, &root);
+    live::maintain(Maintenance::Hourly);
+    live::maintain(Maintenance::Daily);
+    let after = keys(s3, &root);
+    let gone: Vec<_> = before.difference(&after).collect();
+    assert!(
+        gone.is_empty(),
+        "maintenance deleted {gone:?}, each younger than the table's retention"
+    );
+    for key in &planted {
+        delete(s3, key);
+    }
+    let mut seen = verify(s3, &root, case);
+    if let Some(trino) = trino {
+        read_by_trino(trino, &root, case);
+    }
+    if case.keep_nothing {
+        keep_nothing(s3, &root, &mut seen, case);
+        if let Some(trino) = trino {
+            read_by_trino(trino, &root, case);
+        }
+    }
+    drop(destinations);
+    seen
+}
+
+/// Files beside the table at `root` and under it that no add or remove names.
+fn planted(root: &str) -> [String; 6] {
+    [
+        format!("{root}2/x.parquet"),
+        format!("{root}/_other/x.parquet"),
+        format!("{root}/.hidden/x.parquet"),
+        format!("{root}/p=1/.x.crc"),
+        format!("{root}/orphan.parquet"),
+        format!("{root}/p=1/q=2/orphan.parquet"),
+    ]
+}
+
+/// Sets the table to keep no removed file and no log entry, as another writer would, plants files no add or remove
+/// names, and maintains the table. A maintained table then loses the planted files under its root, except those of a
+/// path part starting with `_` or `.`, and the log entries before its newest checkpoint. It keeps every file of its
+/// last version. A table not maintained loses nothing.
+fn keep_nothing(s3: &str, root: &str, seen: &mut Seen, case: &Case) {
+    let mut metadata = (0..=seen.latest)
+        .rev()
+        .find_map(|v| (commit(s3, root, v).ok()?.into_iter()).find_map(|a| a.get("metaData").cloned()))
+        .expect("a metaData");
+    for key in ["delta.deletedFileRetentionDuration", "delta.logRetentionDuration"] {
+        metadata["configuration"][key] = json!("interval 0 seconds");
+    }
+    let mut info = json!({"commitInfo": {"timestamp": now_millis(), "operation": "SET TBLPROPERTIES",
+                                          "engineInfo": "fuzz"}});
+    if case.in_commit_timestamps {
+        info["commitInfo"]["inCommitTimestamp"] = json!(now_millis());
+    }
+    seen.latest += 1;
+    put_commit(s3, root, seen.latest, &[info, json!({"metaData": metadata})]);
+    let planted = planted(root);
+    for key in &planted {
+        put(s3, key, b"0");
+    }
+    let before = keys(s3, root);
+    live::maintain(Maintenance::Daily);
+    let after = keys(s3, root);
+    let lost: Vec<_> = seen.files.difference(&after).collect();
+    assert!(
+        lost.is_empty(),
+        "maintenance deleted {lost:?}, each a file of the table's last version"
+    );
+    let orphans: BTreeSet<&String> = planted.iter().filter(|k| k.ends_with("/orphan.parquet")).collect();
+    let deleted: BTreeSet<&String> = planted.iter().filter(|k| !after.contains(*k)).collect();
+    let versions = log_versions(&after, root);
+    if !case.maintain_table {
+        let gone: Vec<_> = before.difference(&after).collect();
+        assert!(
+            gone.is_empty(),
+            "maintenance deleted {gone:?} from a table not maintained"
+        );
+    } else {
+        assert_eq!(deleted, orphans, "the planted files maintenance deleted");
+        seen.orphans_removed = true;
+        let first = *versions.first().expect("a version");
+        seen.cleaned = first > 0;
+        assert!(
+            first == 0 || after.contains(&format!("{root}/_delta_log/{first:020}.checkpoint.parquet")),
+            "the log starts at {first}, where it has no checkpoint"
+        );
+    }
+    assert_eq!(
+        versions,
+        (versions[0]..=seen.latest).collect::<Vec<_>>(),
+        "the log's versions are not consecutive to its last"
+    );
+    for key in planted.iter().filter(|k| after.contains(*k)) {
+        delete(s3, key);
+    }
+}
+
+/// The versions of the commits in `keys`, the bucket's keys under the table at `root`, in order.
+fn log_versions(keys: &BTreeSet<String>, root: &str) -> Vec<i64> {
+    let log_prefix = format!("{root}/_delta_log/");
+    let mut versions: Vec<i64> = (keys.iter())
+        .filter_map(|k| k.strip_prefix(&log_prefix)?.strip_suffix(".json"))
+        .filter(|v| v.len() == 20)
+        .map(|v| v.parse().unwrap_or_else(|_| panic!("{v} is no version")))
+        .collect();
+    versions.sort();
+    versions
+}
+
+/// Registers the table at `root` with Trino and checks that it reads every row sent, once.
+fn read_by_trino(trino: &str, root: &str, case: &Case) {
+    // Trino 484 refuses LZ4_RAW pages: "Codec not supported in Parquet: LZ4_RAW".
+    if matches!(case.compression, Compression::Lz4(_)) {
+        return;
+    }
+    let query = |sql: &str| live::trino_query(trino, sql).unwrap_or_else(|e| panic!("Trino: {e}"));
+    query("CREATE SCHEMA IF NOT EXISTS delta.fuzz");
+    let registered = query(&format!("SHOW TABLES FROM delta.fuzz LIKE '{root}'"));
+    if registered.is_empty() {
+        query(&format!(
+            "CALL delta.system.register_table(schema_name => 'fuzz', table_name => '{root}', \
+             table_location => 's3://{BUCKET}/{root}')"
+        ));
+    }
+    let rows = query(&format!("SELECT id FROM delta.fuzz.\"{root}\""));
+    let mut ids: Vec<i64> = rows.iter().map(|r| r[0].as_i64().expect("an id")).collect();
+    ids.sort();
+    let want: Vec<i64> = case.rows.keys().copied().collect();
+    assert_eq!(ids, want, "the rows Trino reads");
 }
 
 /// Sets the table's `delta.checkpointInterval` in commit 1, adds the identity column `seq` of `identity`'s start and
@@ -872,11 +1078,28 @@ fn amend(
         actions.push(json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 7, "writerFeatures": features}}));
     }
     actions.push(json!({"metaData": metadata}));
+    put_commit(s3, root, 1, &actions);
+}
+
+/// Writes `actions` as commit `version` of the table at `root`, which must not be there yet.
+fn put_commit(s3: &str, root: &str, version: i64, actions: &[Value]) {
     let body = actions.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
-    ureq::put(object_url(s3, &format!("{root}/_delta_log/{:020}.json", 1)))
+    ureq::put(object_url(s3, &format!("{root}/_delta_log/{version:020}.json")))
         .header("If-None-Match", "*")
         .send(body)
-        .expect("commit 1");
+        .unwrap_or_else(|e| panic!("commit {version}: {e}"));
+}
+
+fn put(s3: &str, key: &str, body: &[u8]) {
+    ureq::put(object_url(s3, key))
+        .send(body)
+        .unwrap_or_else(|e| panic!("{key}: {e}"));
+}
+
+fn delete(s3: &str, key: &str) {
+    ureq::delete(object_url(s3, key))
+        .call()
+        .unwrap_or_else(|e| panic!("{key}: {e}"));
 }
 
 /// How long the batches handed over may take to reach the destination.
@@ -954,6 +1177,7 @@ fn verify(s3: &str, root: &str, case: &Case) -> Seen {
     let mut at = BTreeMap::new();
     let mut ever = HashSet::new();
     let mut adds: BTreeMap<String, (i64, Value)> = BTreeMap::new();
+    let mut removed = BTreeSet::new();
     // `seq`'s high-water mark as each version leaves it.
     let mut marks: BTreeMap<i64, Option<i64>> = BTreeMap::new();
     let mut timestamp = None;
@@ -997,6 +1221,7 @@ fn verify(s3: &str, root: &str, case: &Case) -> Seen {
                 let path = remove["path"].as_str().unwrap();
                 state.files.remove(path);
                 adds.remove(path);
+                removed.insert(format!("{root}/{}", percent_decode(path)));
             }
         }
         let schema: Value = serde_json::from_str(&state.schema).unwrap();
@@ -1092,7 +1317,9 @@ fn verify(s3: &str, root: &str, case: &Case) -> Seen {
         }
         // Two files of one partition in one commit: the first rolled at its size.
         let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
-        if !per_commit_partition.insert((*version, dir)) {
+        if add["dataChange"] == json!(false) {
+            seen.compacted = true;
+        } else if !per_commit_partition.insert((*version, dir)) {
             seen.rolled = true;
         }
     }
@@ -1101,10 +1328,22 @@ fn verify(s3: &str, root: &str, case: &Case) -> Seen {
     let missing: Vec<_> = case.rows.keys().filter(|id| !found.contains_key(id)).collect();
     assert!(missing.is_empty(), "rows delivered and in no added file: {missing:?}");
 
-    // And the bucket holds no data file the log does not add.
+    // And the bucket holds no data file the log neither adds nor removes. A file compaction removes stays until it is
+    // older than the table's retention.
     let added: BTreeSet<String> = adds.keys().map(|p| format!("{root}/{}", percent_decode(p))).collect();
     let data: BTreeSet<String> = keys.iter().filter(|k| !k.starts_with(&log_prefix)).cloned().collect();
-    assert_eq!(data, added, "the bucket's data files and the log's adds differ");
+    let kept: BTreeSet<String> = data.difference(&added).cloned().collect();
+    let unnamed: Vec<_> = kept.difference(&removed).collect();
+    assert!(
+        unnamed.is_empty(),
+        "the bucket holds data files the log never names: {unnamed:?}"
+    );
+    assert!(
+        case.maintain_table || !seen.compacted,
+        "a table not maintained was compacted"
+    );
+    seen.latest = *versions.last().expect("a version");
+    seen.files = added;
     seen
 }
 

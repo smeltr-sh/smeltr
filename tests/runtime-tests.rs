@@ -3133,16 +3133,20 @@ fn a_late_rejection_for_an_older_batch_is_counted_and_both_commit() {
         unreachable!()
     };
     assert_eq!(dest.sent(), 6, "every row through both routes");
-    // Refuse a document of the first batch after the second is in flight.
+    // Refuse a document of the first batch while the second is in flight.
     dest.complete_with(first, vec![Rejection::of(&[], 1, "mapping conflict")]);
+    settle_until(&mut w, "the first batch to commit", || !src.committed().is_empty());
+    assert_eq!(counter_total(&w, "smeltr_rows_rejected_total"), 1);
     dest.complete(second);
     w.settle().unwrap();
 
-    assert_eq!(counter_total(&w, "smeltr_rows_rejected_total"), 1);
     assert_eq!(
         src.committed(),
-        vec![[(tp(0), 12i64)].into_iter().collect()],
-        "dropped, not retried, so both batches commit"
+        vec![
+            [(tp(0), 10i64)].into_iter().collect(),
+            [(tp(0), 12i64)].into_iter().collect()
+        ],
+        "dropped, not retried, so both batches commit, the older first"
     );
 }
 
@@ -4355,6 +4359,7 @@ fn a_parquet_destination_is_handed_columns_and_no_json() {
     let mut topology = compile_topology(&routes, &pipelines).expect("topology compiles");
     let written =
         smeltr::plan::dictionary::record_type(topology.plan_for(SourceId::new(0), 0).unwrap(), DEFAULT_TAG_FIELD);
+    let schema = smeltr::io::parquet::Schema::new(&written).unwrap();
     topology
         .records
         .insert(DestId::new(0), [(smeltr::io::RecordOf::Route(0), written)].into());
@@ -4382,7 +4387,7 @@ fn a_parquet_destination_is_handed_columns_and_no_json() {
     assert_eq!(json.sent().len(), 1);
 
     let path = std::env::temp_dir().join(format!("smeltr-runtime-{}.parquet", std::process::id()));
-    std::fs::write(&path, write(&rows, Compression::None)).unwrap();
+    std::fs::write(&path, write(&schema, &rows, Compression::None)).unwrap();
     let file = std::fs::File::open(&path).unwrap();
     let mut reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
         .unwrap()
@@ -4462,6 +4467,7 @@ fn an_unmatched_record_of_declared_fields_is_written_with_its_source_s_record_ty
     on_exception.answers[ExceptionKind::Unmatched.index()] = deliver(&[DestId::new(0), DestId::new(1)]);
     let mut topology = compile_topology_with(&routes, &pipelines, on_exception, &metas).expect("topology compiles");
     let record = smeltr::plan::dictionary::source_record_type(&meta);
+    let schema = smeltr::io::parquet::Schema::new(&record).unwrap();
     let of = smeltr::io::RecordOf::Source(SourceId::new(0));
     for dest in [DestId::new(0), DestId::new(1)] {
         topology.records.insert(dest, [(of, record.clone())].into());
@@ -4504,7 +4510,7 @@ fn an_unmatched_record_of_declared_fields_is_written_with_its_source_s_record_ty
         .map(|r| r.columns.clone().expect("cut into columns"))
         .collect();
     let path = std::env::temp_dir().join(format!("smeltr-runtime-declared-{}.parquet", std::process::id()));
-    std::fs::write(&path, write(&rows, Compression::None)).unwrap();
+    std::fs::write(&path, write(&schema, &rows, Compression::None)).unwrap();
     let file = std::fs::File::open(&path).unwrap();
     let batch = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
         .unwrap()

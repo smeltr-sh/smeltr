@@ -2708,15 +2708,16 @@ fn agent() -> ureq::Agent {
     config.timeout_global(Some(PATIENCE)).build().into()
 }
 
-/// One request, and its status and body.
+/// One request, and its status and body. A thread's requests to a service share a connection: a closed connection holds
+/// its port for a minute, and a corpus is more files than the host has ports.
 fn call(method: &str, url: &str, headers: &[(&str, &str)], body: impl Into<Vec<u8>>) -> (u16, String) {
-    let agent = agent();
+    thread_local!(static AGENT: ureq::Agent = agent());
     let mut request = ureq::http::Request::builder().method(method).uri(url);
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
-    let mut response = agent
-        .run(request.body(body.into()).unwrap())
+    let mut response = AGENT
+        .with(|agent| agent.run(request.body(body.into()).unwrap()))
         .unwrap_or_else(|e| panic!("{method} {url}: {e}"));
     let status = response.status().as_u16();
     // A reply is read whole, however long: a bucket's listing outgrows ureq's default cap, and a truncated listing would
@@ -3282,8 +3283,22 @@ mod splunk {
             "POST",
             &format!("{}/services/data/indexes", splunk.api),
             &headers,
-            format!("name={run}"),
+            index_form(run),
         );
+    }
+
+    /// The form that makes the index named `run`. With Splunk's default of 6 concurrent splunk-optimize processes,
+    /// a row's hot bucket gathered tsidx files faster than they were merged, and Splunk paused the index for up to 7 s
+    /// at a time, which made a timing invalid. With 16, no pause in a row lasted longer than 1.4 s.
+    fn index_form(run: &str) -> String {
+        format!("name={run}&maxConcurrentOptimizes=16")
+    }
+
+    /// A row's index is made with more concurrent optimizes than Splunk's default, so that merging its tsidx files
+    /// keeps up with the row.
+    #[test]
+    fn a_row_index_runs_more_optimizes_than_the_default() {
+        assert_eq!(index_form("cs-x"), "name=cs-x&maxConcurrentOptimizes=16");
     }
 
     pub fn hec(run: &str) -> Option<Value> {
@@ -3676,6 +3691,33 @@ fn a_reply_longer_than_ureqs_default_cap_is_read_whole() {
     let (status, body) = call("GET", &url, &[], "");
     server.join().unwrap();
     assert_eq!((status, body.len()), (200, LONG));
+}
+
+/// The server takes one connection and then stops listening, so a second connection would be refused.
+#[test]
+fn a_threads_requests_share_a_connection() {
+    use std::io::BufRead;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        drop(listener);
+        let mut requests = std::io::BufReader::new(stream.try_clone().unwrap());
+        for _ in 0..2 {
+            let mut line = String::new();
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(requests.read_line(&mut line).unwrap(), 0, "the connection closed");
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                .unwrap();
+        }
+    });
+    for _ in 0..2 {
+        assert_eq!(call("GET", &url, &[], ""), (200, "ok".to_string()));
+    }
+    server.join().unwrap();
 }
 
 /// A gauge is summed over its series from the worker's metrics, and other gauges are left out, even one whose name

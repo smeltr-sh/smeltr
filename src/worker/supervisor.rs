@@ -75,6 +75,7 @@ pub(crate) struct Supervisor {
     log_levels: Relayed<heartbeat::LogLevels>,
     /// What an editor changed of each source's sender fields, as the leader last sent it.
     sender_fields: Relayed<Vec<heartbeat::SenderFields>>,
+    tables: Relayed<Vec<heartbeat::TableKey>>,
     /// The commit the leader's last answer said it deploys. `None` when the last beat went unanswered or the leader
     /// did not say, and then discovery fetches to find out.
     deployed_cue: Mutex<Option<String>>,
@@ -480,6 +481,7 @@ impl Supervisor {
             heartbeat_failing: Default::default(),
             log_levels: Default::default(),
             sender_fields: Default::default(),
+            tables: Default::default(),
             deployed_cue: Mutex::new(None),
             target: Mutex::new(None),
             arrived: Condvar::new(),
@@ -769,6 +771,7 @@ impl Supervisor {
                     self.follow_holds(resp.holds);
                     self.follow_log_levels(resp.log_levels);
                     self.follow_sender_fields(resp.sender_fields);
+                    self.follow_tables(resp.tables);
                     if let Some(ms) = resp.heartbeat_interval_ms {
                         self.heartbeat_interval_ms.store(ms, Ordering::Relaxed);
                     }
@@ -1490,7 +1493,8 @@ impl Supervisor {
             || self.route_holds(slot.handle_mut())
             || self.route_backlog(slot.handle_mut())
             || self.route_log_levels(slot.handle_mut())
-            || self.route_sender_fields(slot.handle_mut());
+            || self.route_sender_fields(slot.handle_mut())
+            || self.route_tables(slot.handle_mut());
 
         // A control pipe that has stopped taking frames: every capture forwarded to it from here on fails
         // the same way. `send_within`'s caller owes the tree a kill, and this is where that is paid -- the
@@ -1790,6 +1794,7 @@ impl Supervisor {
                 self.holds.lock().restarted();
                 self.log_levels.restarted();
                 self.sender_fields.restarted();
+                self.tables.restarted();
                 s.last_good = Some((commit.clone(), arriving.clone()));
                 *self.commit.lock() = Some(commit.clone());
                 hold_running(&self.repo_dir, &commit);
@@ -2323,6 +2328,20 @@ impl Supervisor {
         if self.sender_fields.follow(&fields) {
             self.arrived.notify_all();
         }
+    }
+
+    /// Have the runtime maintain the tables the leader has given this worker.
+    fn follow_tables(&self, tables: Vec<heartbeat::TableKey>) {
+        if self.tables.follow(&tables) {
+            self.arrived.notify_all();
+        }
+    }
+
+    /// Hand the running runtime the tables the leader last gave this worker, when it does not have them. Returns
+    /// whether the control pipe has stopped taking frames.
+    fn route_tables(&self, running: Option<&mut child::RuntimeHandle>) -> bool {
+        self.tables
+            .route(running, child::RuntimeHandle::tables, "the tables to maintain")
     }
 
     /// Hand the running runtime the levels the leader last sent, when it does not have them. Returns whether the
@@ -4384,6 +4403,43 @@ mod tests {
         );
         supervisor.log_levels.restarted();
         assert!(!supervisor.route_log_levels(Some(&mut handle)));
+        assert_eq!(frames(3).len(), 3, "a runtime that restarted is told again");
+    }
+
+    #[test]
+    fn the_runtime_is_told_the_tables_it_holds_once_each_time_they_change_and_again_when_it_restarts() {
+        let dir = temp_dir("runtime-tables");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("frames");
+        let inbox = Arc::new(child::RuntimeInbox::default());
+        let mut handle = recording_runtime(&file, &inbox);
+        let supervisor = supervisor_for(temp_dir("runtime-tables-supervisor"));
+        let frames = |count: usize| {
+            recorded_until(&file, |lines| {
+                lines.iter().filter(|l| l.contains(r#""kind":"tables""#)).count() >= count
+            })
+            .into_iter()
+            .filter(|l| l.contains(r#""kind":"tables""#))
+            .collect::<Vec<_>>()
+        };
+        let lake = vec![heartbeat::TableKey {
+            destination: "lake".to_string(),
+            place: "s3://b/t/".to_string(),
+        }];
+
+        assert!(!supervisor.route_tables(Some(&mut handle)));
+        assert_eq!(frames(1), [r#"{"kind":"tables","tables":[]}"#]);
+        supervisor.follow_tables(lake.clone());
+        assert!(!supervisor.route_tables(Some(&mut handle)));
+        assert!(!supervisor.route_tables(Some(&mut handle)));
+        supervisor.follow_tables(lake);
+        assert!(!supervisor.route_tables(Some(&mut handle)));
+        assert_eq!(
+            frames(2)[1],
+            r#"{"kind":"tables","tables":[{"destination":"lake","place":"s3://b/t/"}]}"#
+        );
+        supervisor.tables.restarted();
+        assert!(!supervisor.route_tables(Some(&mut handle)));
         assert_eq!(frames(3).len(), 3, "a runtime that restarted is told again");
     }
 

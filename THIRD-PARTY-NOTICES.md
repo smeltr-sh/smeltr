@@ -1548,8 +1548,8 @@ requirements of the license of GCC.
 
 ## Rust crates
 
-- Apache License 2.0 (395)
-- MIT License (94)
+- Apache License 2.0 (404)
+- MIT License (95)
 - Unicode License v3 (21)
 - BSD 3-Clause "New" or "Revised" License (15)
 - ISC License (7)
@@ -2034,13 +2034,13 @@ Used by:
 Used by:
 
 - [cmov 0.5.4](https://github.com/RustCrypto/utils)
-- [ctutils 0.4.8](https://github.com/RustCrypto/utils)
+- [ctutils 0.4.9](https://github.com/RustCrypto/utils)
 - [encoding_rs 0.8.44](https://github.com/hsivonen/encoding_rs)
 - [multiversion_no_op 1.0.0](https://github.com/hsivonen/multiversion_no_op)
 - [siphasher 1.0.4](https://github.com/jedisct1/rust-siphash)
 - [static_assertions 1.1.0](https://github.com/nvzqz/static-assertions-rs)
 - [tinyvec 1.13.3](https://github.com/Lokathor/tinyvec)
-- [ureq-proto 0.7.1](https://github.com/algesten/ureq-proto)
+- [ureq-proto 0.7.2](https://github.com/algesten/ureq-proto)
 - [utf8_iter 1.1.0](https://github.com/hsivonen/utf8_iter)
 - [utf_types 1.0.0](https://github.com/hsivonen/utf_types)
 - [zeroize 1.9.2](https://github.com/RustCrypto/utils)
@@ -2703,9 +2703,11 @@ Used by:
 
 - [arrow-array 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-buffer 60.2.0](https://github.com/apache/arrow-rs)
+- [arrow-cast 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-cmp 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-data 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-ipc 60.2.0](https://github.com/apache/arrow-rs)
+- [arrow-ord 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-schema 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-select 60.2.0](https://github.com/apache/arrow-rs)
 - [parquet 60.2.0](https://github.com/apache/arrow-rs)
@@ -4213,7 +4215,7 @@ Used by:
 - [crypto-primes 0.7.2](https://github.com/entropyxyz/crypto-primes)
 - [email-encoding 0.4.4](https://github.com/lettre/email-encoding)
 - [email_address 0.2.10](https://github.com/johnstonskj/rust-email_address.git)
-- [instant-acme 0.8.5](https://github.com/djc/instant-acme)
+- [instant-acme 0.8.6](https://github.com/djc/instant-acme)
 - [rustls-platform-verifier 0.7.1](https://github.com/rustls/rustls-platform-verifier)
 - [ureq 3.5.2](https://github.com/algesten/ureq)
 
@@ -6351,7 +6353,7 @@ limitations under the License.
 
 Used by:
 
-- [ctrlc 3.5.3](https://github.com/Detegr/rust-ctrlc.git)
+- [ctrlc 3.5.4](https://github.com/Detegr/rust-ctrlc.git)
 
 ```
                               Apache License
@@ -6773,7 +6775,7 @@ limitations under the License.
 
 Used by:
 
-- [http 1.5.0](https://github.com/hyperium/http)
+- [http 1.6.0](https://github.com/hyperium/http)
 
 ```
                               Apache License
@@ -8465,7 +8467,7 @@ limitations under the License.
 
 Used by:
 
-- [ahash 0.8.15](https://github.com/tkaitchuck/ahash)
+- [ahash 0.8.16](https://github.com/tkaitchuck/ahash)
 - [arc-swap 1.9.5](https://github.com/vorner/arc-swap)
 - [arrayvec 0.7.9](https://github.com/bluss/arrayvec)
 - [asn1-rs-derive 0.6.0](https://github.com/rusticata/asn1-rs.git)
@@ -8533,8 +8535,8 @@ Used by:
 - [parking_lot 0.12.5](https://github.com/Amanieu/parking_lot)
 - [parking_lot_core 0.9.12](https://github.com/Amanieu/parking_lot)
 - [percent-encoding 2.3.2](https://github.com/servo/rust-url/)
-- [postgres-protocol 0.6.12](https://github.com/rust-postgres/rust-postgres)
-- [postgres-types 0.2.14](https://github.com/rust-postgres/rust-postgres)
+- [postgres-protocol 0.6.13](https://github.com/rust-postgres/rust-postgres)
+- [postgres-types 0.2.15](https://github.com/rust-postgres/rust-postgres)
 - [prost-derive 0.14.6](https://github.com/tokio-rs/prost)
 - [prost 0.14.6](https://github.com/tokio-rs/prost)
 - [psl-types 2.0.11](https://github.com/addr-rs/psl-types)
@@ -8542,6 +8544,7 @@ Used by:
 - [regex-lite 0.1.9](https://github.com/rust-lang/regex)
 - [regex-syntax 0.8.12](https://github.com/rust-lang/regex)
 - [regex 1.13.2](https://github.com/rust-lang/regex)
+- [roaring 0.11.5](https://github.com/RoaringBitmap/roaring-rs)
 - [rusticata-macros 4.1.0](https://github.com/rusticata/rusticata-macros.git)
 - [rustix 1.1.6](https://github.com/bytecodealliance/rustix)
 - [rustls-ffi 0.15.7](https://github.com/rustls/rustls-ffi)
@@ -8553,9 +8556,9 @@ Used by:
 - [stable_deref_trait 1.2.1](https://github.com/storyyeller/stable_deref_trait)
 - [tempfile 3.27.0](https://github.com/Stebalien/tempfile)
 - [thread_local 1.1.10](https://github.com/Amanieu/thread_local-rs)
-- [tikv-jemalloc-sys 0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8](https://github.com/tikv/jemallocator)
-- [tikv-jemallocator 0.7.0](https://github.com/tikv/jemallocator)
-- [tokio-postgres 0.7.18](https://github.com/rust-postgres/rust-postgres)
+- [tikv-jemalloc-sys 0.8.0+5.4.0-1-g27ab18cd0c6e61b78bd38b900d106509f257fd72](https://github.com/tikv/jemallocator)
+- [tikv-jemallocator 0.8.0](https://github.com/tikv/jemallocator)
+- [tokio-postgres 0.7.19](https://github.com/rust-postgres/rust-postgres)
 - [unicode-bidi 0.3.18](https://github.com/servo/unicode-bidi)
 - [unicode-normalization 0.1.26](https://github.com/unicode-rs/unicode-normalization)
 - [unicode-properties 0.1.5](https://github.com/unicode-rs/unicode-properties)
@@ -9196,6 +9199,12 @@ limitations under the License.
 
 Used by:
 
+- [lexical-core 1.0.6](https://github.com/Alexhuszagh/rust-lexical)
+- [lexical-parse-float 1.0.6](https://github.com/Alexhuszagh/rust-lexical)
+- [lexical-parse-integer 1.0.6](https://github.com/Alexhuszagh/rust-lexical)
+- [lexical-util 1.0.7](https://github.com/Alexhuszagh/rust-lexical)
+- [lexical-write-float 1.0.6](https://github.com/Alexhuszagh/rust-lexical)
+- [lexical-write-integer 1.0.6](https://github.com/Alexhuszagh/rust-lexical)
 - [minimal-lexical 0.2.1](https://github.com/Alexhuszagh/minimal-lexical)
 
 ```
@@ -9624,7 +9633,7 @@ Used by:
 - [base64ct 1.8.3](https://github.com/RustCrypto/formats)
 - [blake2 0.11.0](https://github.com/RustCrypto/hashes)
 - [block-buffer 0.10.4](https://github.com/RustCrypto/utils)
-- [block-buffer 0.12.1](https://github.com/RustCrypto/utils)
+- [block-buffer 0.12.2](https://github.com/RustCrypto/utils)
 - [block-padding 0.4.2](https://github.com/RustCrypto/utils)
 - [blowfish 0.10.0](https://github.com/RustCrypto/block-ciphers)
 - [cbc 0.2.1](https://github.com/RustCrypto/block-modes)
@@ -9634,7 +9643,7 @@ Used by:
 - [cpubits 0.1.1](https://github.com/RustCrypto/utils)
 - [cpufeatures 0.2.17](https://github.com/RustCrypto/utils)
 - [cpufeatures 0.3.1](https://github.com/RustCrypto/utils)
-- [crypto-bigint 0.7.11](https://github.com/RustCrypto/crypto-bigint)
+- [crypto-bigint 0.7.12](https://github.com/RustCrypto/crypto-bigint)
 - [crypto-common 0.1.7](https://github.com/RustCrypto/traits)
 - [crypto-common 0.2.2](https://github.com/RustCrypto/traits)
 - [ctr 0.10.1](https://github.com/RustCrypto/block-modes)
@@ -9672,15 +9681,15 @@ Used by:
 - [sha1 0.11.0](https://github.com/RustCrypto/hashes)
 - [sha1dc 0.1.5](https://github.com/srijs/sha1dc)
 - [sha2 0.10.9](https://github.com/RustCrypto/hashes)
-- [sha2 0.11.1](https://github.com/RustCrypto/hashes)
+- [sha2 0.11.3](https://github.com/RustCrypto/hashes)
 - [sha3 0.12.0](https://github.com/RustCrypto/hashes)
 - [shake 0.1.0](https://github.com/RustCrypto/XOFs)
 - [signature 3.0.0](https://github.com/RustCrypto/traits)
 - [spki 0.8.1](https://github.com/RustCrypto/formats)
 - [sponge-cursor 0.1.0](https://github.com/RustCrypto/utils)
-- [ssh-cipher 0.3.0](https://github.com/RustCrypto/SSH)
-- [ssh-encoding 0.3.0](https://github.com/RustCrypto/SSH)
-- [ssh-key 0.7.0-rc.12](https://github.com/RustCrypto/SSH)
+- [ssh-cipher 0.4.0-rc.0](https://github.com/RustCrypto/SSH)
+- [ssh-encoding 0.4.0-rc.2](https://github.com/RustCrypto/SSH)
+- [ssh-key 0.7.0-rc.13](https://github.com/RustCrypto/SSH)
 - [universal-hash 0.6.1](https://github.com/RustCrypto/traits)
 - [wnaf 0.14.1](https://github.com/RustCrypto/elliptic-curves)
 
@@ -10514,7 +10523,7 @@ APPENDIX: How to apply the Apache License to your work.
 Used by:
 
 - [getrandom 0.3.4](https://github.com/rust-random/getrandom)
-- [getrandom 0.4.3](https://github.com/rust-random/getrandom)
+- [getrandom 0.4.4](https://github.com/rust-random/getrandom)
 
 ```
                               Apache License
@@ -12044,18 +12053,18 @@ Used by:
 - [ouroboros_macro 0.18.5](https://github.com/someguynamedjosh/ouroboros)
 - [pageant 0.2.5](https://github.com/warp-tech/russh)
 - [pastey 0.2.3](https://github.com/as1100k/pastey)
-- [pin-project-lite 0.2.17](https://github.com/taiki-e/pin-project-lite)
+- [pin-project-lite 0.2.19](https://github.com/taiki-e/pin-project-lite)
 - [portable-atomic 1.15.0](https://github.com/taiki-e/portable-atomic)
 - [prettyplease 0.3.0](https://github.com/dtolnay/prettyplease)
 - [proc-macro2-diagnostics 0.10.1](https://github.com/SergioBenitez/proc-macro2-diagnostics)
 - [proc-macro2 1.0.107](https://github.com/dtolnay/proc-macro2)
-- [psl 2.1.268](https://github.com/addr-rs/psl)
+- [psl 2.1.274](https://github.com/addr-rs/psl)
 - [quote 1.0.47](https://github.com/dtolnay/quote)
 - [rand 0.10.4](https://github.com/rust-random/rand)
-- [rcgen 0.14.10](https://github.com/rustls/rcgen)
-- [russh-cryptovec 0.62.0](https://github.com/warp-tech/russh)
-- [russh-util 0.52.0](https://github.com/warp-tech/russh)
-- [russh 0.65.4](https://github.com/warp-tech/russh)
+- [rcgen 0.14.11](https://github.com/rustls/rcgen)
+- [russh-cryptovec 0.66.0](https://github.com/warp-tech/russh)
+- [russh-util 0.66.0](https://github.com/warp-tech/russh)
+- [russh 0.66.1](https://github.com/warp-tech/russh)
 - [rustversion 1.0.23](https://github.com/dtolnay/rustversion)
 - [ryu 1.0.23](https://github.com/dtolnay/ryu)
 - [sasl2-sys 0.1.22+2.1.28](https://github.com/MaterializeInc/rust-sasl)
@@ -12070,7 +12079,7 @@ Used by:
 - [simdutf8 0.1.5](https://github.com/rusticstuff/simdutf8)
 - [syn 2.0.119](https://github.com/dtolnay/syn)
 - [syn 3.0.10](https://github.com/dtolnay/syn)
-- [sync_wrapper 1.0.2](https://github.com/Actyx/sync_wrapper)
+- [sync_wrapper 1.0.3](https://github.com/Actyx/sync_wrapper)
 - [tagptr 0.2.0](https://github.com/oliver-giersch/tagptr.git)
 - [thiserror-impl 2.0.21](https://github.com/dtolnay/thiserror)
 - [thiserror 2.0.21](https://github.com/dtolnay/thiserror)
@@ -15880,6 +15889,37 @@ SOFTWARE.
 
 Used by:
 
+- [atoi 3.1.1](https://github.com/pacman82/atoi-rs)
+
+```
+MIT License
+
+Copyright (c) 2017 
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+```
+
+### MIT License
+
+Used by:
+
 - [darling 0.24.1](https://github.com/TedDriggs/darling)
 - [darling_core 0.24.1](https://github.com/TedDriggs/darling)
 - [darling_macro 0.24.1](https://github.com/TedDriggs/darling)
@@ -16476,12 +16516,12 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 Used by:
 
 - [aho-corasick 1.1.5](https://github.com/BurntSushi/aho-corasick)
-- [byteorder 1.5.0](https://github.com/BurntSushi/byteorder)
+- [byteorder 1.5.1](https://github.com/BurntSushi/byteorder)
 - [jiff-core 0.1.8](https://github.com/BurntSushi/jiff)
 - [jiff-tzdb-platform 0.1.3](https://github.com/BurntSushi/jiff)
 - [jiff-tzdb 0.1.10](https://github.com/BurntSushi/jiff)
 - [jiff 0.2.46](https://github.com/BurntSushi/jiff)
-- [memchr 2.8.3](https://github.com/BurntSushi/memchr)
+- [memchr 2.8.4](https://github.com/BurntSushi/memchr)
 - [walkdir 2.5.1](https://github.com/BurntSushi/walkdir)
 
 ```
