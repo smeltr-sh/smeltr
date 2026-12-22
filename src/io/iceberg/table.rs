@@ -434,8 +434,8 @@ impl WriteSettings {
         };
         let mut options = parquet::properties(codec, level)
             .set_statistics_truncate_length(manifest::statistics_length(properties))
-            // Neither a page nor a dictionary is larger than its row group, and zstd's memory is counted for the larger of
-            // the two.
+            // Neither a page nor a dictionary is larger than its row group, and zstd's memory is counted for the larger
+            // of the two.
             .set_data_page_size_limit(page_bytes.min(row_group_bytes))
             .set_data_page_row_count_limit(page_rows)
             // The writer ends a page only between the batches in which it writes a column.
@@ -1938,8 +1938,8 @@ mod tests {
         assert_eq!(bloom(&id), Some((BLOOM_FILTER_FPP, most)));
         assert_eq!(bloom(&ColumnPath::from("off")), None);
 
-        // A page or dictionary size past the row group's size is cut to the row group's size. A value that does not parse takes
-        // Iceberg's default.
+        // A page or dictionary size past the row group's size is cut to the row group's size. A value that does not
+        // parse takes Iceberg's default.
         let odd = of(&[
             ("write.parquet.row-group-size-bytes", "4096"),
             ("write.parquet.page-size-bytes", "1099511627776"),
