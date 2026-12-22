@@ -2965,6 +2965,20 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         .map(|(leaf, kind)| (leaf.clone(), narrow.get(leaf).copied().unwrap_or(kind)))
         .collect();
     check_table(&fake, &store, &runtime, &read, &lacked, &taken, reached)?;
+    if config.count_distinct_values && !taken.is_empty() {
+        let fake = fake.lock();
+        let table = fake.table.as_ref().ok_or("no table was made")?;
+        // Every snapshot the destination commits carries the counts, a compaction's too. The current one is never
+        // expired, so the counts outlive every snapshot before it.
+        let current = table.current_snapshot().map(|s| s.snapshot_id);
+        let entries = table.other.get("statistics").and_then(serde_json::Value::as_array);
+        if !entries.is_some_and(|entries| entries.iter().any(|e| e["snapshot-id"].as_i64() == current)) {
+            return Err(format!(
+                "{} rows were written, and the current snapshot has no statistics",
+                taken.len()
+            ));
+        }
+    }
     if !config.changes.maintain_table || !assigned {
         let fake = fake.lock();
         let table = fake.table.as_ref().ok_or("no table was made")?;

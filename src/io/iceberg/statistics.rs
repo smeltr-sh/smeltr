@@ -1,8 +1,9 @@
 //! A table's distinct-value counts: one theta sketch per column, kept in the Puffin file of a snapshot's statistics
 //! entry (https://iceberg.apache.org/spec/#table-statistics). A reader goes by the newest entry alone: the first it
-//! finds from the current snapshot back through its ancestors. So after each data commit the newest entry's file must
-//! cover the commit's rows and every row a file with an entry on an ancestor covers, whoever wrote that file and
-//! whenever its entry was set.
+//! finds from the current snapshot back through its ancestors. So each snapshot the destination commits, a data
+//! commit's or a compaction's, has an entry whose file covers the rows the snapshot adds and every row a file with an
+//! entry on an ancestor covers, whoever wrote that file and whenever its entry was set. A snapshot has no entry when
+//! `countDistinctValues` is off or its file could not be written.
 //!
 //! Each file written here names, in its covered set, the files it covers, so a commit finds what is not yet covered
 //! from the table's metadata alone and keeps nothing between commits.
@@ -100,7 +101,7 @@ fn sketch_of(blob: &Blob) -> Result<CompactThetaSketch, String> {
     CompactThetaSketch::deserialize(&puffin::uncompressed(blob)?).map_err(|e| format!("its sketch: {e}"))
 }
 
-/// A data commit's statistics file, before it is written.
+/// A snapshot's statistics file, before it is written.
 pub(crate) struct Next {
     pub(crate) blobs: Vec<Blob>,
     /// The file's footer properties: its covered set.
@@ -268,7 +269,7 @@ mod tests {
             .unwrap()
         }
 
-        /// Adds snapshot `id` on the current one, without statistics, as a compaction does.
+        /// Adds snapshot `id` on the current one, without statistics, as another engine's commit may.
         pub(super) fn snapshot(&mut self, id: i64) {
             self.snapshots.push((id, self.current()));
         }

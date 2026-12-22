@@ -937,7 +937,7 @@ impl Committer for IcebergCommitter {
         }
         let snapshot = self.fit.write_snapshot(files).map_err(CommitError::Transient)?;
         let id = snapshot.snapshot_id;
-        let statistics = self.statistics(&snapshot, files);
+        let statistics = (self.fit).statistics(&self.subject, &self.config, &snapshot, files);
         match (self.fit).commit_snapshot(&mut self.catalog, &self.config, snapshot, statistics) {
             Ok(()) => {
                 self.lost.clear();
@@ -1089,22 +1089,6 @@ impl IcebergCommitter {
         fit.metrics = Metrics::of(&fit.metadata.properties, &table, &self.config.table);
         fit.schema = table;
         self.file_schema(schema)
-    }
-
-    /// The entry of `snapshot`'s statistics file (`Fit::write_statistics`). `None` when `files` carry no sketch, or
-    /// the file could not be written: the snapshot then commits without statistics, and readers go by the table's
-    /// newest entry.
-    fn statistics(&self, snapshot: &Snapshot, files: &[DataFile]) -> Option<serde_json::Value> {
-        let written = (self.fit.objects).waiting(|| self.fit.write_statistics(snapshot, files));
-        let (entry, unioned) = written.unwrap_or_else(|why| {
-            tracing::warn!(name: "statistics_not_written", target: "destinations", destination = %self.subject, table = %self.config.table, error = %why, "the commit's distinct-value counts could not be added to the table's: the commit goes on without them");
-            None
-        })?;
-        let held_rows = |parent: &Snapshot| parent.summary.get("total-records").is_none_or(|rows| rows != "0");
-        if unioned == 0 && self.fit.metadata.current_snapshot().is_some_and(held_rows) {
-            tracing::warn!(name: "statistics_incomplete", target: "destinations", destination = %self.subject, table = %self.config.table, "the table held rows before its distinct-value counts began, so the counts are too low until the table's statistics are recomputed with a query engine: in Trino, run ANALYZE on the table");
-        }
-        Some(entry)
     }
 
     /// Whether a lost commit is in the table as last read.
@@ -1287,21 +1271,49 @@ impl Fit {
         Ok(reachable)
     }
 
+    /// The entry of `snapshot`'s statistics file (`Fit::write_statistics`), for every snapshot the destination
+    /// commits: the newest entry is then on the current snapshot, which no expiry removes. `None` in three cases:
+    /// `countDistinctValues` is off; the table lists no statistics file and `files` carry no sketch; or the file could
+    /// not be written. The snapshot then commits without statistics, and readers go by the table's newest entry.
+    fn statistics(
+        &self,
+        subject: &str,
+        config: &IcebergDestinationConfig,
+        snapshot: &Snapshot,
+        files: &[DataFile],
+    ) -> Option<serde_json::Value> {
+        if !config.count_distinct_values {
+            return None;
+        }
+        let written = self.objects.waiting(|| self.write_statistics(snapshot, files));
+        let (entry, unioned) = written.unwrap_or_else(|why| {
+            tracing::warn!(name: "statistics_not_written", target: "destinations", destination = subject, table = %config.table, error = %why, "the commit's distinct-value counts could not be added to the table's: the commit goes on without them");
+            None
+        })?;
+        let held_rows = |parent: &Snapshot| parent.summary.get("total-records").is_none_or(|rows| rows != "0");
+        if unioned == 0 && self.metadata.current_snapshot().is_some_and(held_rows) {
+            tracing::warn!(name: "statistics_incomplete", target: "destinations", destination = subject, table = %config.table, "the table held rows before its distinct-value counts began, so the counts are too low until the table's statistics are recomputed with a query engine: in Trino, run ANALYZE on the table");
+        }
+        Some(entry)
+    }
+
     /// Writes the statistics file of `snapshot`, which adds `files` (`statistics::next`). Gives the file's entry and
-    /// how many statistics files it was unioned from, or `None` when the files carry no sketch.
+    /// how many statistics files it was unioned from, or `None` when there is nothing to count: the files carry no
+    /// sketch and the table lists no statistics file.
     fn write_statistics(
         &self,
         snapshot: &Snapshot,
         files: &[DataFile],
     ) -> Result<Option<(serde_json::Value, usize)>, String> {
         let sketches = statistics::of_files(files);
-        if sketches.is_empty() {
-            return Ok(None);
-        }
+        let sketched = !sketches.is_empty();
         let mut grant = self.objects.memory.grant();
         let read = |path: &str| puffin::read(&self.get(path, &mut grant)?);
         let at = (snapshot.snapshot_id, snapshot.sequence_number);
         let next = statistics::next(&self.metadata, snapshot.parent_snapshot_id, read, sketches, at)?;
+        if !sketched && next.unioned == 0 {
+            return Ok(None);
+        }
         let file = puffin::write(next.blobs, next.properties);
         let name = format!("{}.stats", objects::object_id());
         let entry = statistics::entry(snapshot.snapshot_id, &self.meta.uri(&name), &file);
@@ -2587,7 +2599,11 @@ mod tests {
     }
 
     /// `file` carrying a sketch of column `field_id` that holds `values`.
-    fn sketched(mut file: DataFile, field_id: i32, values: std::ops::Range<u64>) -> DataFile {
+    pub(in crate::io::iceberg) fn sketched(
+        mut file: DataFile,
+        field_id: i32,
+        values: std::ops::Range<u64>,
+    ) -> DataFile {
         let mut theta = crate::io::sketch::new_sketch();
         let bytes = |v: u64| v.to_le_bytes();
         values.for_each(|v| theta.update(datasketches::hash::value::raw_bytes::from_slice(&bytes(v))));
@@ -2599,7 +2615,7 @@ mod tests {
     }
 
     /// The distinct values the statistics of the table's current snapshot count in column `field_id`.
-    fn counted(fake: &Arc<Mutex<Fake>>, field_id: i32) -> Option<String> {
+    pub(in crate::io::iceberg) fn counted(fake: &Arc<Mutex<Fake>>, field_id: i32) -> Option<String> {
         let table = fake.lock().table.clone().unwrap();
         let current = table.current_snapshot().unwrap().snapshot_id;
         let entries = table.other.get("statistics")?.as_array()?.clone();
@@ -2650,15 +2666,9 @@ mod tests {
             table.current_snapshot().unwrap().snapshot_id
         );
 
-        // A commit of files with no sketch leaves the counts on the last snapshot that has them.
+        // A commit of files with no sketch carries the counts to its snapshot as they are.
         committer.commit(&[file(&committer, &[], 1)]).unwrap();
-        assert_eq!(counted(&fake, 1), None);
-        let table = fake.lock().table.clone().unwrap();
-        let parent = table.current_snapshot().unwrap().parent_snapshot_id;
-        assert_eq!(
-            statistics::listed(&table, parent).first().copied(),
-            entry["statistics-path"].as_str()
-        );
+        assert_eq!(counted(&fake, 1).as_deref(), Some("40"));
     }
 
     #[test]

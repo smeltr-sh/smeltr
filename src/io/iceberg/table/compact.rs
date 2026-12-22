@@ -245,7 +245,8 @@ impl IcebergMaintainer {
             let Some(snapshot) = fit.replace(snapshot_id, read, &inputs, entry, group)? else {
                 return Ok(false);
             };
-            match fit.commit_snapshot(&mut self.catalog, &self.config, snapshot, None) {
+            let statistics = fit.statistics(&self.subject, &self.config, &snapshot, &[]);
+            match fit.commit_snapshot(&mut self.catalog, &self.config, snapshot, statistics) {
                 Ok(()) => return Ok(true),
                 Err(CommitFailure::Conflict) => *fit = self.read()?,
                 Err(CommitFailure::Unknown(why) | CommitFailure::Failed(why)) => return Err(why),
@@ -493,7 +494,7 @@ pub(super) mod tests {
     use object_store::{ObjectStoreExt, PutPayload};
     use parquet::arrow::ArrowWriter;
 
-    use super::super::tests::{Fake, committer, compaction, config, live_files, serve, st};
+    use super::super::tests::{Fake, committer, compaction, config, counted, live_files, serve, sketched, st};
     use super::*;
     use crate::core::column::DataType;
     use crate::io::files::Committer;
@@ -501,6 +502,7 @@ pub(super) mod tests {
     use crate::io::iceberg::metadata::Literal;
     use crate::io::iceberg::table::IcebergCommitter;
     use crate::io::objects;
+    use crate::io::table::Maintain;
     use crate::sync::Mutex;
 
     pub(in crate::io::iceberg::table) fn put(store: &InMemory, key: &str, bytes: Vec<u8>) {
@@ -518,6 +520,13 @@ pub(super) mod tests {
 
     /// A data file of host `host` holding rows of `ids`, put in `store` and committed in a snapshot of its own.
     fn commit_rows(committer: &mut IcebergCommitter, store: &InMemory, host: &str, ids: &[i64]) -> String {
+        let file = file_of(committer, store, host, ids);
+        committer.commit(std::slice::from_ref(&file)).unwrap();
+        committer.fit.location.at(&file.path)
+    }
+
+    /// A data file of `ids` in partition `host`, written to `store`.
+    fn file_of(committer: &IcebergCommitter, store: &InMemory, host: &str, ids: &[i64]) -> DataFile {
         let (schema, _) = with_field_ids(&ArrowSchema::empty(), &committer.fit.schema).unwrap();
         let columns: Vec<ArrayRef> = (schema.fields().iter())
             .map(|f| match f.name().as_str() {
@@ -543,8 +552,7 @@ pub(super) mod tests {
             sketches: Vec::new(),
         };
         put(store, &path, bytes);
-        committer.commit(&[file]).unwrap();
-        committer.fit.location.at(&path)
+        file
     }
 
     /// Commits `deletes`, each with its bytes put at its key, in a snapshot of their own.
@@ -705,6 +713,35 @@ pub(super) mod tests {
         live.iter()
             .filter(|e| e.content == FileContent::Data && e.partition == partition)
             .collect()
+    }
+
+    #[test]
+    fn a_compaction_snapshot_carries_the_tables_counts_past_the_expiry_of_the_commits_that_counted() {
+        for counting in [true, false] {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let url = serve(fake.clone());
+            let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+            let store = Arc::new(InMemory::new());
+            let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
+            let id = committer.fit.schema.fields.iter().find(|f| f.name == "id").unwrap().id;
+            for (row, values) in [(1, 0..10), (2, 10..20)] {
+                let file = sketched(file_of(&committer, &store, "a", &[row]), id, values);
+                committer.commit(&[file]).unwrap();
+            }
+            assert_eq!(counted(&fake, id).as_deref(), Some("20"));
+            // Both commits are past the five days a table keeps by default.
+            for s in &mut fake.lock().table.as_mut().unwrap().snapshots {
+                s.timestamp_ms -= 6 * 24 * 60 * 60 * 1000;
+            }
+            committer.config.count_distinct_values = counting;
+
+            assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
+            committer.maintainer().maintain(Maintenance::Hourly);
+
+            assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 1);
+            assert_eq!(live_files(&committer).len(), 1, "the two files were rewritten as one");
+            assert_eq!(counted(&fake, id).as_deref(), counting.then_some("20"));
+        }
     }
 
     #[test]
