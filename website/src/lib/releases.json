@@ -205,6 +205,10 @@
           {
             "text": "Object storage, Iceberg and Delta destinations now log `committed`, the line written when their files are committed, at debug. Before, they logged it at info. A commit that lands after a `commit_failed` warning also logs `recovered` at info. Update filters and alerts that match `committed` at info.",
             "prs": [1576]
+          },
+          {
+            "text": "Smeltr's own logs now include names as well as IDs.",
+            "prs": [1686]
           }
         ]
       },
@@ -262,6 +266,10 @@
           {
             "text": "Destinations that write Parquet, Iceberg or Delta no longer crash. The crash happened when `other keys` was set to `a column each` (`otherKeys: each`) and the pipeline declared a field named `__other_keys` of a type other than `str`.",
             "prs": [1664]
+          },
+          {
+            "text": "Sources that read files, such as Amazon S3 and Azure Blob sources, no longer lose records when a worker runs short of memory partway through a file. The worker waits for memory, then reads the file again and sends the records it had not sent. Before, it could skip some of those records.",
+            "prs": [1687]
           }
         ]
       },
@@ -275,6 +283,10 @@
           {
             "text": "URL fields now say what's wrong with a URL as soon as you leave the field, and Save waits until it's fixed. Before, most were checked only on Save. They now say a URL needs `http://` or `https://` when it has neither, such as `localhost:8000`. Before, the message said it named no host.",
             "prs": [1605, 1610]
+          },
+          {
+            "text": "A worker no longer sends a heartbeat of over 64 MiB. It drops most of what that heartbeat reported, including its metrics and logs. Before, the leader could refuse the same heartbeat again and again, and the \"Worker silent\" warning appeared until the worker restarted.",
+            "prs": [1700]
           }
         ]
       }

@@ -6,7 +6,7 @@ use arrow_array::types::{
     Date32Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, TimestampMicrosecondType,
 };
 use arrow_array::{Array, ArrayRef, RecordBatch};
-use arrow_schema::{DataType as Arrow, TimeUnit};
+use arrow_schema::{DataType as Arrow, Field, TimeUnit};
 use object_store::path::Path;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
@@ -25,9 +25,8 @@ use tokio_util::bytes::{Buf, Bytes};
 use crate::core::column::DataType;
 use crate::format::bytes_text::BytesForm;
 use crate::heartbeat::TableKey;
-use crate::io::objects::Objects;
+use crate::io::objects::{Objects, fetched_bytes};
 use crate::io::parquet::OTHER_KEYS;
-use crate::memory_bank::MemoryGrant;
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, valid_date_days};
 use crate::plan::config::OtherKeys;
 
@@ -326,30 +325,49 @@ pub(crate) fn sweep(
     Ok(deleted)
 }
 
-/// Calls `each` with every row group of the Parquet file at `path`, `size` bytes long, as one batch of its root columns
-/// named in `roots`, or of every column when `roots` is None. Only the footer and those columns are fetched, a row
-/// group at a time.
+/// [`batches`] of the file at `path`, what the read holds counted on `objects`' account.
 pub(crate) fn for_each_batch(
     objects: &Objects,
     path: &Path,
     size: u64,
-    roots: Option<&[&str]>,
-    mut each: impl FnMut(RecordBatch) -> Result<(), String>,
+    wanted: impl Fn(&Field) -> bool,
+    each: impl FnMut(RecordBatch) -> Result<(), String>,
 ) -> Result<(), String> {
-    let bad = |e: ParquetError| format!("{path} is no Parquet file this writer reads: {e}");
     let mut held = objects.memory.grant();
-    let metadata = Arc::new(footer(objects, path, size, &mut held)?);
+    batches(
+        objects,
+        path,
+        size,
+        wanted,
+        ROWS_PER_BATCH,
+        |bytes| objects.resize(&mut held, bytes),
+        each,
+    )
+}
+
+/// Calls `each` with the rows of the Parquet file at `path`, `size` bytes long, up to `rows_per_batch` at
+/// a time, with the root columns `wanted` picks. A batch of none of them still has its rows. Only the footer and those
+/// columns are fetched, a row group at a time. `hold` is told how many bytes the read holds in all: before the read
+/// fetches them, and once a batch is decoded.
+pub(crate) fn batches<E: From<String>>(
+    objects: &Objects,
+    path: &Path,
+    size: u64,
+    wanted: impl Fn(&Field) -> bool,
+    rows_per_batch: usize,
+    mut hold: impl FnMut(usize) -> Result<(), E>,
+    mut each: impl FnMut(RecordBatch) -> Result<(), E>,
+) -> Result<(), E> {
+    let bad = |e: ParquetError| format!("{path} is no Parquet file this writer reads: {e}");
+    let metadata = Arc::new(footer(objects, path, size, &mut hold)?);
     // A column reads as its Parquet type says, whatever Arrow type a writer embedded: a string is always `Utf8`.
     let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
     let reader_metadata = ArrowReaderMetadata::try_new(metadata.clone(), options).map_err(bad)?;
     let descr = metadata.file_metadata().schema_descr();
-    let fields = descr.root_schema().get_fields();
-    let picked: Vec<usize> = (0..fields.len())
-        .filter(|&i| roots.is_none_or(|roots| roots.contains(&fields[i].name())))
+    let picked: Vec<usize> = (reader_metadata.schema().fields().iter().enumerate())
+        .filter(|(_, field)| wanted(field))
+        .map(|(i, _)| i)
         .collect();
-    if picked.is_empty() {
-        return Ok(());
-    }
     for (i, group) in metadata.row_groups().iter().enumerate() {
         if group.num_rows() == 0 {
             continue;
@@ -361,8 +379,9 @@ pub(crate) fn for_each_batch(
                 start..start + length
             })
             .collect();
-        let mut fetched_held = objects.memory.grant();
-        let pieces = objects.ranges(path, &ranges, &mut fetched_held)?;
+        let held = fetched_bytes(&ranges).saturating_add(metadata.memory_size());
+        hold(held)?;
+        let pieces = objects.fetch(path, &ranges)?;
         let fetched = Fetched {
             len: size,
             pieces: ranges.iter().map(|r| r.start).zip(pieces).collect(),
@@ -370,47 +389,44 @@ pub(crate) fn for_each_batch(
         let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(fetched, reader_metadata.clone())
             .with_row_groups(vec![i])
             .with_projection(ProjectionMask::roots(descr, picked.iter().copied()))
-            .with_batch_size(ROWS_PER_BATCH)
+            .with_batch_size(rows_per_batch)
             .build()
             .map_err(bad)?;
-        let mut batch_held = objects.memory.grant();
         for batch in reader {
             let batch = batch.map_err(|e| format!("reading {path}: {e}"))?;
-            objects.resize(&mut batch_held, batch.get_array_memory_size())?;
+            hold(held.saturating_add(batch.get_array_memory_size()))?;
             each(batch)?;
         }
     }
     Ok(())
 }
 
-/// The footer of the Parquet file at `path`, `size` bytes long; `held` counts its bytes.
-pub(crate) fn footer(
+/// The footer of the Parquet file at `path`, `size` bytes long; `hold` is told the bytes it holds.
+pub(crate) fn footer<E: From<String>>(
     objects: &Objects,
     path: &Path,
     size: u64,
-    held: &mut MemoryGrant,
-) -> Result<ParquetMetaData, String> {
-    let bad = |e: ParquetError| format!("{path} is no Parquet file this writer reads: {e}");
+    mut hold: impl FnMut(usize) -> Result<(), E>,
+) -> Result<ParquetMetaData, E> {
     let mut tail = FOOTER_GUESS.min(size);
     loop {
         let start = size - tail;
+        hold(usize::try_from(tail).unwrap_or(usize::MAX))?;
         let fetched = Fetched {
             len: size,
-            pieces: (objects
-                .ranges(path, std::slice::from_ref(&(start..size)), held)?
-                .into_iter())
-            .map(|bytes| (start, bytes))
-            .collect(),
+            pieces: (objects.fetch(path, std::slice::from_ref(&(start..size)))?.into_iter())
+                .map(|bytes| (start, bytes))
+                .collect(),
         };
         match ParquetMetaDataReader::new().parse_and_finish(&fetched) {
             Ok(metadata) => {
-                objects.resize(held, metadata.memory_size())?;
+                hold(metadata.memory_size())?;
                 return Ok(metadata);
             }
             Err(ParquetError::NeedMoreData(needed)) if (needed as u64) > tail && (needed as u64) <= size => {
                 tail = needed as u64;
             }
-            Err(e) => return Err(bad(e)),
+            Err(e) => return Err(format!("{path} is no Parquet file this writer reads: {e}").into()),
         }
     }
 }

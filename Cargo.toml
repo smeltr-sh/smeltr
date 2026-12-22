@@ -226,6 +226,8 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 tracing-log = "0.2.0"
 parquet = { version = "60", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "zstd", "lz4", "snap", "flate2-rust_backend"] }
 arrow-array = "60"
+# Reads Parquet's variant encoding, which `io::parquet_variant` writes. Its tests read what that writes with it too.
+parquet-variant = "60"
 # Compaction casts a file written before the table widened a column, such as a 32-bit to a 64-bit integer, to the
 # table's type.
 arrow-cast = "60"
@@ -252,8 +254,6 @@ datasketches = { version = "0.7.1", default-features = false, features = ["theta
 # The tests' own Avro reader and writer take every codec smeltr's containers do, so they check smeltr's snappy and
 # zstandard as they check its deflate. Their crates are already in the graph.
 apache-avro = { version = "0.22", default-features = false, features = ["snappy", "zstandard"] }
-# The tests' own reader of Parquet's variant encoding, by other hands than `io::parquet_variant`'s writer.
-parquet-variant = "60"
 # The fuzzers read the Iceberg tables smeltr writes back through Apache Iceberg's Rust implementation, a reader smeltr
 # did not write.
 iceberg = "0.11"

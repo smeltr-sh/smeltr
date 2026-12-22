@@ -17,6 +17,8 @@ use smeltr::runtime::handoff::{Handed, Ready};
 use smeltr::runtime::streams::{SenderEdits, Streams};
 use smeltr::runtime::{Lane, Transform};
 use smeltr::topology::{DeliverRule, RouteConfig, compile_topology};
+use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+use tracing_subscriber::registry::LookupSpan;
 
 fn code(id: u32, body: &str) -> Step {
     let id = FunctionId::new(id);
@@ -149,6 +151,69 @@ fn the_first_batch_of_an_interval_is_tallied_and_the_next_is_not() {
         "the second batch was not tallied"
     );
     assert!(streams.drain().is_none(), "drained");
+}
+
+/// Every line logged under it, as its own fields and then those of each span it is in.
+#[derive(Default)]
+struct Lines(Arc<std::sync::Mutex<Vec<String>>>);
+
+/// A line's or a span's fields, each as ` name=value`.
+struct Fields(String);
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!(" {}={value:?}", field.name()));
+    }
+}
+
+impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Lines {
+    fn on_new_span(&self, attrs: &tracing::span::Attributes<'_>, id: &tracing::span::Id, ctx: Context<'_, S>) {
+        let mut fields = Fields(String::new());
+        attrs.record(&mut fields);
+        ctx.span(id).unwrap().extensions_mut().insert(fields);
+    }
+
+    fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
+        let mut line = Fields(String::new());
+        event.record(&mut line);
+        for span in ctx.event_scope(event).into_iter().flatten() {
+            line.0.push_str(&span.extensions().get::<Fields>().unwrap().0);
+        }
+        self.0.lock().unwrap().push(line.0);
+    }
+}
+
+/// A line logged while a pipeline runs carries its name and its id, each in a field of its own, and the route's too.
+#[test]
+fn a_running_pipelines_lines_carry_its_name_and_its_id() {
+    let streams = Arc::new(Streams::new(
+        1,
+        vec!["pipeline-2tj1hrww".to_string()],
+        Duration::from_secs(3600),
+        Default::default(),
+    ));
+    let named = RouteConfig {
+        name: "orders to normalize".to_string(),
+        ..route("route-1", None)
+    };
+    let (mut transform, lane, _dest) = transform_with(&streams, Answer::Drop, vec![named], "$.a = 1;");
+    push(&lane, 1, vec![record(0, b"{}")]);
+    let lines = Lines::default();
+    let written = lines.0.clone();
+    let subscriber = tracing_subscriber::registry().with(lines);
+    tracing::subscriber::with_default(subscriber, || transform.step(Duration::from_millis(5)).unwrap());
+
+    let written = written.lock().unwrap();
+    let ran = written.iter().find(|line| line.contains("a route ran its pipeline"));
+    let ran = ran.unwrap_or_else(|| panic!("no route ran: {written:?}"));
+    for field in [
+        r#"pipeline="normalize""#,
+        r#"pipeline_id="pipeline-2tj1hrww""#,
+        "route=orders to normalize",
+        "route_id=route-1",
+    ] {
+        assert!(ran.contains(field), "{field}: {ran}");
+    }
 }
 
 /// Every batch keys the rows no route took, so a stream that arrived while nothing selected it is reported from its

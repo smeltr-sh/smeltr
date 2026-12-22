@@ -18,6 +18,7 @@ use std::time::Duration;
 pub mod api;
 mod app_sign_in;
 mod arn;
+mod arrow_values;
 pub mod avro;
 mod batch_wait;
 mod chunk;

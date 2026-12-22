@@ -138,6 +138,7 @@ impl Kind {
 
 struct Key {
     id: String,
+    label: &'static str,
     secret: String,
     created_at: i64,
     expires_at: Option<i64>,
@@ -194,6 +195,14 @@ struct Model {
 }
 
 impl Model {
+    /// What a reader calls the account `id`.
+    fn name(&self, id: &str) -> &str {
+        let account = self.accounts.iter().find(|a| a.id == id);
+        &account
+            .expect("the model holds every account an event names")
+            .display_name
+    }
+
     fn new() -> Model {
         Model {
             accounts: Vec::new(),
@@ -499,10 +508,10 @@ pub(crate) fn recorded(tap: &crate::logs::Tap) -> Vec<(String, String, String)> 
     .collect()
 }
 
-/// The newest security event is `action` on `target`, by `actor`. It reaches the tap on a thread of its own, so
-/// this waits for it.
-fn audited(leader: &Leader, actor: &str, action: &str, target: &str) -> Result<(), String> {
-    let want = (actor.to_string(), action.to_string(), target.to_string());
+/// The newest security event is `action` on `target`, by the account `actor`, which the event names as `model` does. It
+/// reaches the tap on a thread of its own, so this waits for it.
+fn audited(leader: &Leader, model: &Model, actor: &str, action: &str, target: &str) -> Result<(), String> {
+    let want = (model.name(actor).to_string(), action.to_string(), target.to_string());
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     let mut newest = leader.newest.borrow_mut();
     while newest.as_ref() != Some(&want) && Instant::now() < deadline {
@@ -549,7 +558,7 @@ async fn create_local(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &m
         cov.reach("username-reused");
     }
     let id = answer["userId"].as_str().ok_or("no userId")?.to_string();
-    audited(leader, &by, "account-create", &id)?;
+    let named = display_name.clone();
     model.accounts.push(Account {
         id,
         kind: Kind::Local,
@@ -563,7 +572,7 @@ async fn create_local(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &m
         agent: AgentPermissions::default(),
         session: None,
     });
-    Ok(())
+    audited(leader, model, &by, "account-create", &named)
 }
 
 async fn create_key_account(
@@ -590,7 +599,7 @@ async fn create_key_account(
     expect("a new key account", status, 201, &answer)?;
     cov.reach("create-key-account");
     let id = answer["id"].as_str().ok_or("no id")?.to_string();
-    audited(leader, &by, "account-create", &id)?;
+    let named = display_name.clone();
     model.accounts.push(Account {
         id,
         kind: Kind::Key,
@@ -604,7 +613,7 @@ async fn create_key_account(
         agent: AgentPermissions::default(),
         session: None,
     });
-    Ok(())
+    audited(leader, model, &by, "account-create", &named)
 }
 
 /// The provider signs someone in: a new identity makes its account, and a known one says its groups again.
@@ -695,8 +704,8 @@ async fn change(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Cov
             let (status, answer) = leader.send(false, &credential, "PATCH", &target, Some(&body)).await;
             expect("a rename", status, 200, &answer)?;
             cov.reach("rename");
-            audited(leader, &by, "account-rename", &id)?;
-            model.accounts[i].display_name = name;
+            model.accounts[i].display_name = name.clone();
+            audited(leader, model, &by, "account-rename", &name)?;
         }
         1 => {
             let roles = some_roles(rng);
@@ -721,7 +730,7 @@ async fn change(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Cov
             }
             expect("roles given", status, 200, &answer)?;
             cov.reach("roles-given");
-            audited(leader, &by, "account-access", &id)?;
+            audited(leader, model, &by, "account-access", model.name(&id))?;
             model.accounts[i].roles = kept(roles);
         }
         2 => {
@@ -757,7 +766,7 @@ async fn change(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Cov
             } else {
                 "administrator-taken"
             });
-            audited(leader, &by, "account-access", &id)?;
+            audited(leader, model, &by, "account-access", model.name(&id))?;
             model.accounts[i].roles = kept(roles);
         }
         _ => {
@@ -771,7 +780,7 @@ async fn change(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Cov
             expect("an account enabled or disabled", status, 200, &answer)?;
             let action = if enabled { "account-enable" } else { "account-disable" };
             cov.reach(if enabled { "enable" } else { "disable" });
-            audited(leader, &by, action, &id)?;
+            audited(leader, model, &by, action, model.name(&id))?;
             model.accounts[i].enabled = enabled;
             if !enabled {
                 for key in &mut model.accounts[i].keys {
@@ -798,13 +807,13 @@ async fn sign_out(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut C
         }
         expect("a password reset", status, 200, &answer)?;
         cov.reach("reset-password");
-        audited(leader, &by, "password-reset", &id)?;
+        audited(leader, model, &by, "password-reset", model.name(&id))?;
     } else {
         let target = format!("/api/accounts/{id}/revoke-sessions");
         let (status, answer) = leader.send(false, &credential, "POST", &target, None).await;
         expect("sessions revoked", status, 200, &answer)?;
         cov.reach("revoke-sessions");
-        audited(leader, &by, "revoke-sessions", &id)?;
+        audited(leader, model, &by, "revoke-sessions", model.name(&id))?;
     }
     model.end_sessions(&id);
     Ok(())
@@ -834,7 +843,7 @@ async fn delete_account(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: 
     }
     expect("a disabled account deleted", status, 200, &answer)?;
     cov.reach("delete");
-    audited(leader, &by, "account-delete", &id)?;
+    audited(leader, model, &by, "account-delete", model.name(&id))?;
     let gone = model.accounts.remove(i);
     model.released_usernames.extend(gone.username);
     model.released_subjects.extend(gone.subject);
@@ -859,7 +868,8 @@ async fn key(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Covera
         }
         expect("a key revoked", status, 200, &answer)?;
         cov.reach("key-revoked");
-        audited(leader, &by, "key-revoke", &key_id)?;
+        let said = format!("key \"{}\" of {}", model.accounts[i].keys[k].label, model.name(&id));
+        audited(leader, model, &by, "key-revoke", &said)?;
         model.accounts[i].keys[k].revoked = true;
         return Ok(());
     }
@@ -891,6 +901,7 @@ async fn key(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Covera
         cov.reach("key-already-expired");
         model.accounts[i].keys.push(Key {
             id: key_id,
+            label: "expired",
             secret,
             created_at,
             expires_at: Some(created_at + DAY_MILLIS),
@@ -932,15 +943,16 @@ async fn key(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Covera
     } else {
         "key-never-expires"
     });
-    audited(leader, &by, "key-create", &key_id)?;
+    let said = format!("key \"fuzz\" of {}", account.display_name);
     account.keys.push(Key {
         id: key_id,
+        label: "fuzz",
         secret: answer["key"].as_str().ok_or("no key")?.to_string(),
         created_at,
         expires_at,
         revoked: false,
     });
-    Ok(())
+    audited(leader, model, &by, "key-create", &said)
 }
 
 /// An account sets what its agent may use.
@@ -1105,7 +1117,7 @@ async fn role(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Cover
         }
         expect("a role deleted", status, 200, &answer)?;
         cov.reach("role-deleted");
-        audited(leader, &by, "role-delete", name)?;
+        audited(leader, model, &by, "role-delete", name)?;
         // Off every account it was given to, and its groups with it.
         model.stands[r] = false;
         model.groups[r].clear();
@@ -1128,7 +1140,7 @@ async fn role(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Cover
     }
     expect("a role given other groups", status, 200, &answer)?;
     cov.reach("role-groups-changed");
-    audited(leader, &by, "role-put", name)?;
+    audited(leader, model, &by, "role-put", name)?;
     model.groups[r] = groups;
     model.stands[r] = true;
     Ok(())

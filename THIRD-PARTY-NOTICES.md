@@ -2937,6 +2937,7 @@ Used by:
 - [arrow-ord 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-schema 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-select 60.2.0](https://github.com/apache/arrow-rs)
+- [parquet-variant 60.2.0](https://github.com/apache/arrow-rs)
 - [parquet 60.2.0](https://github.com/apache/arrow-rs)
 
 ```
