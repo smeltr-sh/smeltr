@@ -589,10 +589,13 @@ test('a deployed commit that fails its own tests is deployed, and flagged on the
   await expect(failing).toContainText('a test fails at the deployed commit', { timeout: 30_000 });
   await expect(failing).toContainText('"orders keep their id"');
 
+  // The leader writes its own logs into its store about once a second.
+  const began = async () => (await api.get('/api/logs?pipeline=Normalize+orders&q=began')).rows;
+  await expect.poll(began).toHaveLength(1);
   // The log calls the pipeline what the pages do, so its name finds the line, and its id is a field of its own.
   await goto(admin, leader, '#/status/logs?pipeline=Normalize+orders');
   const line = admin.getByRole('row').filter({ hasText: 'an issue began' });
-  await expect(line).toContainText('Normalize orders', { timeout: 30_000 });
+  await expect(line).toContainText('Normalize orders');
   await line.getByRole('button', { name: /fields/ }).click();
   await expect(admin.getByText('deployFailsTests')).toBeVisible();
   await expect(line).toContainText(/pipeline_id\s*pipeline-2tj1hrww/);
@@ -656,6 +659,9 @@ test("the map's Logs link shows one pipeline's lines when two share a name", asy
   const failing = admin.getByRole('link', { name: 'Normalize orders', exact: true });
   await expect(failing).toHaveCount(2, { timeout: 30_000 });
 
+  // The leader writes its own logs into its store about once a second.
+  const began = async () => (await api.get('/api/logs?pipeline=Normalize+orders&q=began')).rows;
+  await expect.poll(began).toHaveLength(2);
   await goto(admin, leader, '#/status/logs?pipeline=Normalize+orders');
   const lines = admin.getByRole('row').filter({ hasText: 'an issue began' });
   await expect(lines).toHaveCount(2);
