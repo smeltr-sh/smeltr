@@ -229,6 +229,14 @@
           {
             "text": "The \"Field no longer arriving\" issue no longer appears briefly when records resume after a quiet spell.",
             "prs": [1676]
+          },
+          {
+            "text": "A `while` loop that calls `parseUserAgent` no longer stops early with `LoopBudgetExceeded` on the first records after a worker starts.",
+            "prs": [1681]
+          },
+          {
+            "text": "`parseUserAgent` now uses less memory on workers. It also finds a browser or crawler named late in a long header. For some long headers, `device.name` is now `Spider`, the name for a crawler. Before, it was `Other`. Once a pipeline calls `parseUserAgent`, the leader uses 70 MB more memory.",
+            "prs": [1681]
           }
         ]
       },

@@ -385,6 +385,10 @@ opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 
+# Unoptimized, a thread's first match of `parseUserAgent`'s rules can take longer than a `while` may run.
+[profile.dev.package.regex-automata]
+opt-level = 3
+
 # Unoptimized, AWS-LC's FIPS module keeps absolute relocations against its own symbols, which lld refuses to link
 # into a position-independent test binary. Wolfi's builder, where `just image-tests` builds the tests, links that way.
 [profile.dev.package.aws-lc-fips-sys]
