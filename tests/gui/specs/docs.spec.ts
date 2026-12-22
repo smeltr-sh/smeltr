@@ -1,6 +1,7 @@
 // The docs panel (`gui-frontend/src/DocsPanel.svelte`): what a person reads, finds and follows in it, on a page and
 // from a dialog, over the docs the leader ships with.
 import { test, expect, goto } from '../fleet';
+import { source } from '../moves/certificates';
 import type { Page } from '@playwright/test';
 
 function panel(page: Page) {
@@ -59,6 +60,7 @@ test('a search opens the section it matched, and the contents any page', async (
 
   await panel(admin).getByRole('button', { name: 'Contents' }).click();
   await expect(panel(admin).locator('[aria-current=page]')).toHaveText('Review & deploy');
+  await expect(panel(admin).getByRole('link', { name: 'Overview' }).first()).toBeVisible();
   await panel(admin).getByText('Operations', { exact: true }).click();
   await panel(admin).getByRole('link', { name: 'Troubleshooting' }).click();
   await expect(title(admin, 'Troubleshooting')).toBeVisible();
@@ -98,4 +100,18 @@ test("a step's docs open from its header", async ({ admin, api, leader }) => {
   await admin.locator('#step-code-1').hover();
   await admin.locator('#step-code-1').getByRole('link', { name: 'Docs', exact: true }).click();
   await expect(title(admin, 'Code step')).toBeVisible();
+});
+
+test('a docs link in the text of a page opens its section', async ({ admin, leader }) => {
+  await admin.route('**/api/settings/tls', async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({
+      response,
+      json: { ...(await response.json()), entry: null, workerName: '127.0.0.1' },
+    });
+  });
+  await goto(admin, leader, '#/admin/system/certificates');
+  await source(admin.getByRole('main'), 'Uploaded').click();
+  await admin.getByRole('link', { name: 'Names a certificate must cover' }).click();
+  await expect(admin.locator('#docs-names')).toBeInViewport();
 });

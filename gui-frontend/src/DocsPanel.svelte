@@ -156,6 +156,7 @@
           {#if hits}<p class="dim">No section matches.</p>{/if}
         {/each}
       {:else if docs.contents}
+        {@render entry({ href: '/docs', title: 'Overview' })}
         {#each docsGroups as g (g.title)}
           <details open={g === group}>
             <summary>{g.title}</summary>

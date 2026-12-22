@@ -2572,10 +2572,11 @@ fn a_note_with_an_unknown_key_is_refused() {
 #[test]
 fn every_docs_link_has_its_page_and_heading() {
     let site = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/routes");
-    let link = regex::Regex::new(r"'(/docs[^'#$]*)(?:#([^']+))?'").unwrap();
+    let link = regex::Regex::new(r##"['}](/docs[\w/-]*)(?:#([\w-]+))?['"]"##).unwrap();
     let mut links = 0;
     for source in [
         include_str!("../gui-frontend/src/docs.svelte.ts"),
+        include_str!("../gui-frontend/src/CertificatesSettings.svelte"),
         include_str!("../website/src/lib/docs-nav/connections.ts"),
         include_str!("../website/src/lib/docs-nav/nav.ts"),
     ] {
