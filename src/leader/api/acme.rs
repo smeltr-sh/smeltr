@@ -146,6 +146,8 @@ struct PutSettings {
     /// `None` keeps the stored provider.
     #[serde(default)]
     dns_provider: Option<acme_dns::Kind>,
+    #[serde(default)]
+    key_type: tls::KeyType,
     /// `None` keeps the stored token; empty removes it.
     #[serde(default)]
     cloudflare_token: Option<String>,
@@ -185,6 +187,7 @@ async fn write(state: &Acme, actor: &Actor, request: PutSettings) -> Result<(), 
         eab_hmac: None,
         dns_provider: request.dns_provider.unwrap_or_default(),
         cloudflare_token: None,
+        key_type: request.key_type,
     };
     let acme::Settings { directory, names, .. } = &new;
     let texts = [directory, &new.contact, &new.eab_key_id];
@@ -206,6 +209,11 @@ async fn write(state: &Acme, actor: &Actor, request: PutSettings) -> Result<(), 
         && let Some(ip) = names.iter().find(|name| name.parse::<std::net::IpAddr>().is_ok())
     {
         return invalid(&format!("DNS-01 cannot prove an IP address: {ip}"));
+    }
+    // Let's Encrypt, the directory the page offers by name, accepts only RSA, ECDSA P-256 and ECDSA P-384 keys
+    // (https://letsencrypt.org/docs/integration-guide/, "Supported Key Algorithms").
+    if new.key_type == tls::KeyType::MlDsa87 {
+        return invalid("an ACME order's key must be ECDSA P-384, ECDSA P-256 or RSA 3072");
     }
     if !directory.is_empty() && !directory.starts_with("https://") {
         return invalid("the directory is an https:// URL");

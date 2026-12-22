@@ -524,6 +524,8 @@ struct RotateRequest {
     /// The incoming authority's lifetime in whole days. It is explicit here:
     /// a rotation is the one time changing an authority's policy takes effect.
     authority_validity_days: Option<i64>,
+    #[serde(default)]
+    key_type: tls::KeyType,
 }
 
 /// At most a fortnight. A rotation held open indefinitely is one an operator forgets, and every hour of it is an
@@ -592,7 +594,7 @@ async fn begin_rotation(
         .authority_validity_days
         .map(|days| std::time::Duration::from_secs(days as u64 * 24 * 60 * 60))
         .unwrap_or(serving.validity);
-    match tls::begin_rotation(&serving.dir, authority_validity, deadline, now_ms) {
+    match tls::begin_rotation(&serving.dir, authority_validity, req.key_type, deadline, now_ms) {
         // The socket is untouched: what is served has not moved, and the file that did is the one `/api/worker/authority`
         // and the heartbeat read afresh.
         Ok(_) => answer(&state).await,

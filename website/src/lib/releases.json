@@ -7,6 +7,10 @@
         "title": "Before you upgrade",
         "items": [
           {
+            "text": "Clients of a certificate the leader makes: before you upgrade, check that every client that uses or trusts one accepts ECDSA P-384, the new default key type. The leader's own certificate, its ACME certificate and each certificate it issued take an ECDSA P-384 key when each one next renews. The authority takes an ECDSA P-384 key at its next rotation, unless you choose another key type.",
+            "prs": [1670]
+          },
+          {
             "text": "Scripts that send `PUT /api/areas/:area/sources`, `PUT /api/areas/:area/routes` or `PUT /api/areas/:area/manifest`: these API paths are gone. Send `PUT /api/areas/:area/sources-and-routes` instead, with any of `sources`, `routes` and `exceptions`, which holds what `manifest` held. It saves them in one commit, and leaves a part you leave out as it is.",
             "prs": [1580]
           },
@@ -92,6 +96,10 @@
       {
         "title": "Sources and destinations",
         "items": [
+          {
+            "text": "A Kafka source's or destination's certificate field now says when a certificate has an ML-DSA key. Choose another certificate before you deploy: Kafka sources and destinations cannot use one, and a deploy refuses it.",
+            "prs": [1670]
+          },
           {
             "text": "You can now use certificates with ECDSA P-384 or P-521 keys to sign in to IAM Roles Anywhere.",
             "prs": [1661]
@@ -179,6 +187,10 @@
       {
         "title": "Run a fleet",
         "items": [
+          {
+            "text": "You can now choose the type of key the leader makes, under Key type: ECDSA P-384, ECDSA P-256, RSA 3072 or ML-DSA-87. Key type is there when you pick Issued by this leader, under Rotate authority and in the ACME settings. ACME offers only the first three. Before, every key was ECDSA P-256.",
+            "prs": [1670]
+          },
           {
             "text": "Each worker now records metrics of its CPU and memory, `smeltr_worker_cpu_*` and `smeltr_worker_memory_*`. They include what it uses, its limit, and the fraction of that limit in use. The fractions put workers with different limits on one scale. Chart them by worker on Status → Metrics, over up to 30 days, to see which workers run near their limit and which sit idle. Before, only the Status page showed each worker's CPU and memory, and only as it was at that moment.",
             "prs": [1582, 1585]
