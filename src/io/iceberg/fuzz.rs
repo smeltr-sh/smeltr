@@ -1168,7 +1168,7 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
     };
     commit_deletes(&mut other, &store, vec![delete]);
 
-    let rewritten = super::tests::compaction(&mut other, Maintenance::Daily, Instant::now() + Duration::from_secs(60))?;
+    let rewritten = super::tests::compaction(&mut other, Maintenance::Daily)?;
     if rewritten == 0 {
         return Err(format!("no files were compacted after {how}"));
     }
@@ -1240,7 +1240,7 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
     other.fit.objects.store = aged.clone();
     // After compaction, only older snapshots reference the files it replaced.
     if rng.chance(2) {
-        super::tests::compaction(&mut other, Maintenance::Daily, Instant::now() + Duration::from_secs(60))?;
+        super::tests::compaction(&mut other, Maintenance::Daily)?;
     }
 
     let fit = &other.fit;
@@ -1294,7 +1294,7 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
 
     other
         .maintainer()
-        .maintain(Maintenance::Daily, Instant::now() + Duration::from_secs(60));
+        .maintain(Maintenance::Daily);
 
     let after: Vec<String> = (w.runtime.block_on(store.list(None).try_collect::<Vec<_>>()))
         .map_err(|e| e.to_string())?

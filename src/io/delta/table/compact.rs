@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
 
 use arrow_array::{Array, ArrayRef, StringArray};
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
@@ -60,10 +59,10 @@ pub(super) struct Live {
 
 impl DeltaMaintainer {
     /// Rewrites the small files of the table `fit` shows as `maintenance` says, from the live files of its newest
-    /// checkpoint that no commit since has changed, each group in a commit of its own, starting none after `until`.
-    /// Gives how many groups were rewritten. When a group fails, tries every other group, then gives the first failure
+    /// checkpoint that no commit since has changed, each group in a commit of its own. Gives how many groups were
+    /// rewritten. When a group fails, tries every other group, then gives the first failure
     /// as Err.
-    pub(super) fn compact(&self, fit: &mut Fit, maintenance: Maintenance, until: Instant) -> Result<usize, String> {
+    pub(super) fn compact(&self, fit: &mut Fit, maintenance: Maintenance) -> Result<usize, String> {
         let Some(Rewrites { options, file_bytes }) = &self.rewrites else {
             return Ok(0);
         };
@@ -78,9 +77,6 @@ impl DeltaMaintainer {
         let groups = compact::rewrites(files, target, maintenance);
         let (mut rewritten, mut failed) = (0, None);
         for group in groups {
-            if Instant::now() >= until {
-                break;
-            }
             // Another writer may have changed the table into one this writer does not support since the last group.
             fits(&fit.snapshot)?;
             match self.rewrite(fit, &group, options) {

@@ -9,7 +9,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
@@ -91,10 +90,9 @@ fn read_column(batch: &RecordBatch, id: i32, path: &object_store::path::Path) ->
 type Deleted = HashSet<Vec<Option<Vec<u8>>>>;
 
 impl IcebergMaintainer {
-    /// Rewrites the table's small files as `maintenance` says, each group in a snapshot of its own, starting none after
-    /// `until`. Gives how many groups were rewritten. When a group fails, tries every other group, then gives the
-    /// first failure as Err.
-    pub(super) fn compact(&mut self, fit: &mut Fit, maintenance: Maintenance, until: Instant) -> Result<usize, String> {
+    /// Rewrites the table's small files as `maintenance` says, each group in a snapshot of its own. Gives how many
+    /// groups were rewritten. When a group fails, tries every other group, then gives the first failure as Err.
+    pub(super) fn compact(&mut self, fit: &mut Fit, maintenance: Maintenance) -> Result<usize, String> {
         let Some(read) = fit.metadata.current_snapshot().cloned() else {
             return Ok(0);
         };
@@ -111,9 +109,6 @@ impl IcebergMaintainer {
             .map(|l| (l.partition(), l.entry.file_size_in_bytes as u64, l));
         let (mut rewritten, mut failed) = (0, None);
         for group in compact::rewrites(small, target, maintenance) {
-            if Instant::now() >= until {
-                break;
-            }
             // A delete's partition text and a data file's may differ for one value, and the delete would then not be
             // applied.
             if let Some(d) = deletes.iter().find(|d| group.iter().any(|f| f.typed_apart(d))) {
@@ -493,8 +488,6 @@ fn replaced(added: Option<&DataFileEntry>, removed: &[DataFileEntry], parent: &S
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::time::Duration;
-
     use arrow_array::{Int64Array, StringArray};
     use object_store::memory::InMemory;
     use object_store::{ObjectStoreExt, PutPayload};
@@ -509,10 +502,6 @@ pub(super) mod tests {
     use crate::io::iceberg::table::IcebergCommitter;
     use crate::io::objects;
     use crate::sync::Mutex;
-
-    fn an_hour() -> Instant {
-        Instant::now() + Duration::from_secs(3600)
-    }
 
     pub(in crate::io::iceberg::table) fn put(store: &InMemory, key: &str, bytes: Vec<u8>) {
         let runtime = objects::runtime().unwrap();
@@ -743,7 +732,7 @@ pub(super) mod tests {
         schema.fields.extend(added);
         drop(held);
 
-        assert_eq!(compaction(&mut committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
 
         let live = live_files(&committer);
         let key = committer
@@ -847,7 +836,7 @@ pub(super) mod tests {
         element.fields.push(rack);
         drop(held);
 
-        assert_eq!(compaction(&mut committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
 
         let live = live_files(&committer);
         let key = committer
@@ -904,7 +893,7 @@ pub(super) mod tests {
         let delete = equality_delete(&committer, host("a"), &[1, 2, 3]);
         commit_deletes(&mut committer, &store, vec![delete]);
 
-        assert_eq!(compaction(&mut committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
 
         assert!(data_of(&live_files(&committer), "a").is_empty());
         let summary = &committer.fit.metadata.current_snapshot().unwrap().summary;
@@ -953,7 +942,7 @@ pub(super) mod tests {
         entry.file_size_in_bytes = bytes.len() as i64;
         commit_deletes(&mut committer, &store, vec![(entry, bytes)]);
 
-        assert_eq!(compaction(&mut committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
 
         let live = live_files(&committer);
         let a = data_of(&live, "a");
@@ -996,16 +985,11 @@ pub(super) mod tests {
         let ((first_row, first_seq), (second_row, second_seq)) = (lineage(&first), lineage(&second));
 
         assert_eq!(
-            compaction(&mut committer, Maintenance::Daily, Instant::now()),
-            Ok(0),
-            "no group starts after the deadline"
-        );
-        assert_eq!(
-            compaction(&mut committer, Maintenance::Hourly, an_hour()),
+            compaction(&mut committer, Maintenance::Hourly),
             Ok(0),
             "two small files do not add up to the target"
         );
-        assert_eq!(compaction(&mut committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
 
         let live = live_files(&committer);
         let a = data_of(&live, "a");
@@ -1058,7 +1042,7 @@ pub(super) mod tests {
         let deletes = position_delete(&committer, host("a"), &[(&first, 0), (&second, 1)]);
         commit_deletes(&mut committer, &store, vec![deletes]);
 
-        assert_eq!(compaction(&mut committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
 
         let live = live_files(&committer);
         let a = data_of(&live, "a");
@@ -1093,7 +1077,7 @@ pub(super) mod tests {
         entry.file_size_in_bytes = bytes.len() as i64;
         commit_deletes(&mut committer, &store, vec![(entry, bytes)]);
 
-        assert_eq!(compaction(&mut committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
 
         let live = live_files(&committer);
         let mut ids = rows(&committer, &store, &data_of(&live, "a")[0].file_path)["id"].clone();
@@ -1181,7 +1165,7 @@ pub(super) mod tests {
             committer.commit(&[file]).unwrap();
         }
 
-        assert!(compaction(&mut committer, Maintenance::Daily, an_hour()).is_err());
+        assert!(compaction(&mut committer, Maintenance::Daily).is_err());
 
         assert_eq!(data_of(&live_files(&committer), "a").len(), 2, "both files stay");
     }
@@ -1209,7 +1193,7 @@ pub(super) mod tests {
         commit_deletes(&mut other, &store, vec![dv]);
 
         // The maintainer read the table before the other's delete.
-        assert_eq!(maintainer.compact(&mut fit, Maintenance::Daily, an_hour()), Ok(0));
+        assert_eq!(maintainer.compact(&mut fit, Maintenance::Daily), Ok(0));
 
         committer.reload().unwrap();
         let live = live_files(&committer);
@@ -1232,7 +1216,7 @@ pub(super) mod tests {
         let gone = committer.fit.location.key_of(&first).unwrap();
         objects::runtime().unwrap().block_on(store.delete(&gone)).unwrap();
 
-        let failed = compaction(&mut committer, Maintenance::Daily, an_hour()).unwrap_err();
+        let failed = compaction(&mut committer, Maintenance::Daily).unwrap_err();
 
         assert!(failed.contains(gone.as_ref()), "{failed}");
         let live = live_files(&committer);
@@ -1278,7 +1262,7 @@ pub(super) mod tests {
         commit_rows(&mut writing, &store, "a", &[2]);
         committer.reload().unwrap();
 
-        assert_eq!(compaction(&mut committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
 
         let live = live_files(&committer);
         let key = committer

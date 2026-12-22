@@ -24,7 +24,7 @@ use crate::format::bytes_text::BytesForm;
 use crate::sync::Mutex;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use object_store::aws::AwsCredential;
 use object_store::azure::AzureCredential;
@@ -955,7 +955,7 @@ impl Committer for IcebergCommitter {
 }
 
 impl Maintain for IcebergMaintainer {
-    fn maintain(&mut self, maintenance: Maintenance, until: Instant) {
+    fn maintain(&mut self, maintenance: Maintenance) {
         let objects = self.objects.clone();
         let mut fit = match objects.waiting(|| self.read()) {
             Ok(fit) => fit,
@@ -973,7 +973,7 @@ impl Maintain for IcebergMaintainer {
         {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = %self.subject, table = %self.config.table, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
         }
-        if let Err(why) = objects.waiting(|| self.compact(&mut fit, maintenance, until)) {
+        if let Err(why) = objects.waiting(|| self.compact(&mut fit, maintenance)) {
             tracing::warn!(name: "files_not_compacted", target: "destinations", destination = %self.subject, table = %self.config.table, error = %why, "the table's small files could not all be rewritten: the worker tries again in an hour");
         }
     }
@@ -1981,11 +1981,10 @@ mod tests {
     pub(in crate::io::iceberg) fn compaction(
         committer: &mut IcebergCommitter,
         maintenance: Maintenance,
-        until: Instant,
     ) -> Result<usize, String> {
         let mut maintainer = committer.maintainer();
         let mut fit = maintainer.read()?;
-        let compacted = maintainer.compact(&mut fit, maintenance, until);
+        let compacted = maintainer.compact(&mut fit, maintenance);
         committer.reload().unwrap();
         compacted
     }
@@ -2574,7 +2573,7 @@ mod tests {
             }
             snapshots.reverse();
         }
-        committer.maintainer().maintain(Maintenance::Hourly, Instant::now());
+        committer.maintainer().maintain(Maintenance::Hourly);
         committer.reload().unwrap();
         // Orphan-file removal deletes what only the expired snapshots used.
         committer.fit.sweep(SystemTime::now() + Duration::from_secs(1)).unwrap();
@@ -2661,7 +2660,7 @@ mod tests {
                 let table = fake.table.as_mut().unwrap();
                 table.properties.insert("gc.enabled".into(), "false".into());
             }
-            committer.maintainer().maintain(Maintenance::Daily, Instant::now());
+            committer.maintainer().maintain(Maintenance::Daily);
             let runtime = committer.fit.objects.runtime.clone();
             let left = runtime.block_on(aged.inner.head(&Path::from(orphan.as_str()))).is_ok();
             assert_eq!(left, gc_off, "gc off: {gc_off}");
@@ -2686,7 +2685,7 @@ mod tests {
             table.properties.insert("encryption.key-id".into(), "k".into());
         }
 
-        committer.maintainer().maintain(Maintenance::Daily, Instant::now());
+        committer.maintainer().maintain(Maintenance::Daily);
 
         let runtime = committer.fit.objects.runtime.clone();
         assert!(runtime.block_on(aged.inner.head(&Path::from(orphan.as_str()))).is_ok());
