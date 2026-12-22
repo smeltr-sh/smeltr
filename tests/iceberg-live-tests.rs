@@ -398,3 +398,48 @@ fn live_a_table_it_may_not_create_is_written_once_it_may() {
     let table = polaris.table(std::slice::from_ref(&namespace), "t");
     assert_eq!(summary(&table)["total-records"], "1");
 }
+
+/// The distinct values Trino's statistics of `table` hold for each of `columns`.
+fn distinct(trino: &str, table: &str, columns: &[&str]) -> Vec<Option<f64>> {
+    let stats = live::trino_query(trino, &format!("SHOW STATS FOR {table}")).expect("Trino shows the statistics");
+    let of = |column: &str| stats.iter().find(|row| row[0] == column).and_then(|row| row[2].as_f64());
+    columns.iter().map(|column| of(column)).collect()
+}
+
+/// Each commit adds its rows' distinct values to the table's statistics, as sketches a query engine reads and adds its
+/// own rows to: a value the destination wrote and Trino then inserts again is counted once.
+#[test]
+fn live_each_commit_counts_its_distinct_values_where_trino_reads_and_adds_to_them() {
+    let name = "live_each_commit_counts_its_distinct_values_where_trino_reads_and_adds_to_them";
+    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+        return;
+    };
+    let namespace = harness::unique("smeltr");
+    polaris.make_namespace(std::slice::from_ref(&namespace));
+    let plan = harness::compile_ok(vec![harness::code(
+        0,
+        "host: str; n: i64; Object.assign($, json(_raw));",
+    )]);
+    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
+    let mut d = open(&polaris, writer, &namespace, "counted", &[], &plan);
+    let table = format!("iceberg.\"{namespace}\".counted");
+
+    let first = [
+        r#"{"host":"a","n":1}"#,
+        r#"{"host":"b","n":2}"#,
+        r#"{"host":"a","n":3}"#,
+    ];
+    deliver(d.as_mut(), 1, rows(&plan, &first));
+    assert_eq!(distinct(&trino, &table, &["host", "n"]), [Some(2.0), Some(3.0)]);
+
+    deliver(d.as_mut(), 2, rows(&plan, &[r#"{"host":"c","n":3}"#, r#"{"host":"c","n":4}"#]));
+    assert_eq!(distinct(&trino, &table, &["host", "n"]), [Some(3.0), Some(4.0)]);
+
+    // Trino adds its insert's values to the sketches the destination wrote: `a` and 1 are in them already.
+    live::trino_query(&trino, &format!("INSERT INTO {table} (host, n) VALUES ('a', 1), ('z', 99)")).expect("inserted");
+    assert_eq!(distinct(&trino, &table, &["host", "n"]), [Some(4.0), Some(5.0)]);
+
+    // And the destination adds its next commit's values to the sketches Trino wrote.
+    deliver(d.as_mut(), 3, rows(&plan, &[r#"{"host":"z","n":100}"#]));
+    assert_eq!(distinct(&trino, &table, &["host", "n"]), [Some(4.0), Some(6.0)]);
+}
