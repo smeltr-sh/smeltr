@@ -2,7 +2,7 @@
 // connections, the line they fold into, and where each name leads.
 
 import type { Connected, ConnectionKind, ConnectionsResponse } from './api';
-import { quoted } from './mapTerms';
+import { quoted } from './map';
 
 /** How many names a row shows before the rest fold into "and N more". */
 export const SHOWN = 5;

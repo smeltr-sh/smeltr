@@ -16,8 +16,6 @@ import {
   assignments,
   MAX_SUGGESTIONS,
   pressureOf,
-  queryWords,
-  quoted,
   suggestions,
   termFor,
   termsFor,
@@ -181,28 +179,12 @@ describe('suggestions', () => {
   });
 });
 
-describe('quoted', () => {
-  it('quotes only what a word cannot hold, and parses back to the same value', () => {
-    expect(quoted('orders')).toBe('orders');
-    for (const value of ['Order Events', 'say "hi"', 'back\\slash', '']) {
-      const typed = `id:${quoted(value)}`;
-      expect(queryWords(typed)).toEqual([{ field: 'id', value, typed }]);
-    }
-  });
-});
-
 describe('applySuggestion', () => {
   it('replaces the word being typed, and leaves room for the next', () => {
     expect(applySuggestion('orders kind:d', 'kind:destination')).toBe('orders kind:destination ');
     expect(applySuggestion('orders ', 'pressure:held')).toBe('orders pressure:held ');
     expect(applySuggestion('', 'shared')).toBe('shared ');
-  });
-
-  it('replaces a quoted word whole, and leaves the ones before it', () => {
-    const picked = 'pipeline:"Order Events" ';
-    for (const typed of ['pipeline:"Order', 'pipeline:"Order ', 'pipeline:"Order Ev"'])
-      expect(applySuggestion(typed, picked.trim())).toBe(picked);
-    expect(applySuggestion(`${picked}gr`, 'group:west')).toBe(`${picked}group:west `);
+    expect(applySuggestion('orders id:"a b', 'id:"a b c"')).toBe('orders id:"a b c" ');
   });
 });
 

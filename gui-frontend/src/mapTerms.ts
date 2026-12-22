@@ -208,6 +208,9 @@ export type Suggestion =
   | { section: string; kind: 'node'; node: MapNode; label: string; detail: string }
   | { section: string; kind: 'none'; label: string };
 
+/** What separates a search's words: whitespace outside double quotes. */
+export const WORD_GAP = /(?<=^(?:[^"]*"[^"]*")*[^"]*)\s+/;
+
 /** The most the box lists at once: past it a list is read as noise. */
 export const MAX_SUGGESTIONS = 14;
 
@@ -221,8 +224,9 @@ export function suggestions(
   readingOf: (n: MapNode) => NodeReadingDto | undefined,
 ): Suggestion[] {
   const terms = termsFor(nodes, readingOf);
-  const typing = wordBeingTyped(query).toLowerCase();
-  const used = new Set(queryWords(query).map((w) => w.typed.toLowerCase()));
+  const words = query.split(WORD_GAP);
+  const typing = words[words.length - 1].toLowerCase();
+  const used = new Set(words.filter((w) => w.length > 0).map((w) => w.toLowerCase()));
   const matching = (t: Term) => nodes.filter((n) => t.test(n, readingOf(n)));
   const out: Suggestion[] = [];
 
@@ -281,33 +285,7 @@ export function suggestions(
 /** The query once a suggestion is picked: the word being typed is replaced by the term, and a
  * space follows it so the box offers the next one. */
 export function applySuggestion(query: string, term: string): string {
-  return `${query.slice(0, query.length - wordBeingTyped(query).length)}${term} `;
-}
-
-/** Returns each `field:value` and bare word of a search. `field` is `null` for a bare word. `typed` is the word as it
- * stands in the search, with its field and quotes. A value in double quotes may hold spaces; `\` escapes a quote or a
- * `\` inside it. */
-export function queryWords(
-  query: string,
-): { field: string | null; value: string; typed: string }[] {
-  const words: { field: string | null; value: string; typed: string }[] = [];
-  for (const m of query.matchAll(/(?:([^\s:"]+):)?(?:"((?:[^"\\]|\\.)*)"?|(\S*))/g)) {
-    if (m[0].length === 0) continue;
-    words.push({ field: m[1] ?? null, value: m[2]?.replace(/\\(.)/g, '$1') ?? m[3], typed: m[0] });
-  }
-  return words;
-}
-
-/** Returns `value` as one word of a search (`queryWords`): quoted and escaped when it is empty or
- * holds whitespace, a quote or a `\`, so `queryWords` reads the same value back. */
-export function quoted(value: string): string {
-  return /^[^\s"\\]+$/.test(value) ? value : `"${value.replace(/["\\]/g, '\\$&')}"`;
-}
-
-/** The word at the end of `query`, with its quotes, or '' when `query` ends in a space outside quotes. */
-export function wordBeingTyped(query: string): string {
-  const last = queryWords(query).at(-1)?.typed ?? '';
-  return query.endsWith(last) ? last : '';
+  return [...query.split(WORD_GAP).slice(0, -1), term].join(' ') + ' ';
 }
 
 /** One row of the attention list: what is wrong and where, worst first. A row about a node names

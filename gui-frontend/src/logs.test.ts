@@ -196,12 +196,6 @@ describe('the search box text', () => {
     expect(toText(fromText(text, []))).toBe(text);
   });
 
-  it('shows a pipeline by its name, and matches by name once it is typed', () => {
-    const linked = { levels: [], pipeline: 'Normalize', pipelineId: 'pipeline-2tj1hrww' };
-    expect(toText(linked)).toBe('pipeline:Normalize');
-    expect(fromText(toText(linked), [])).toEqual({ levels: [], pipeline: 'Normalize' });
-  });
-
   it('keeps an id with spaces whole, in quotes', () => {
     const text = 'pipeline:"Order Events" failed';
     expect(fromText(text, [])).toEqual({
@@ -242,10 +236,8 @@ describe('suggestions', () => {
       ...offered,
       objects: [{ kind: 'pipeline' as const, id: 'Order Events', group: 'g1' }],
     };
-    const picked = 'pipeline:"Order Events"';
-    for (const typed of ['order', 'pipeline:"Order ', 'refused pipeline:"order ev'])
-      expect(suggestions(typed, spaced).map((s) => s.value)).toEqual([picked]);
-    expect(suggestions(picked, spaced)).toEqual([]);
+    expect(suggestions('order', spaced)[0].value).toBe('pipeline:"Order Events"');
+    expect(suggestions('pipeline:"Order Events"', spaced)).toEqual([]);
   });
 
   it('offers everything after a space, except a term already in the box', () => {

@@ -167,18 +167,30 @@
     return true;
   }
 
+  let debounceHandle: ReturnType<typeof setTimeout> | undefined;
+
+  function clearDebounce() {
+    if (debounceHandle !== undefined) {
+      clearTimeout(debounceHandle);
+      debounceHandle = undefined;
+    }
+  }
+
   // The box applies as it is typed; Enter skips the wait.
   $effect(() => {
     const typed = text;
+    clearDebounce();
     if (typed === untrack(() => toText(filters))) return;
-    const wait = setTimeout(() => go(fromText(typed, filters.levels)), SEARCH_DEBOUNCE_MS);
-    return () => clearTimeout(wait);
+    debounceHandle = setTimeout(() => go(fromText(typed, filters.levels)), SEARCH_DEBOUNCE_MS);
   });
 
   function submit(event: SubmitEvent) {
     event.preventDefault();
+    clearDebounce();
     go(fromText(text, filters.levels));
   }
+
+  $effect(() => clearDebounce);
 
   /** Which bound to page toward: `before` reads further into the past,
    * `after` back toward the current head. Only ever one cursor at a time. */

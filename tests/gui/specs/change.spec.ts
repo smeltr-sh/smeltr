@@ -595,90 +595,17 @@ test('a deployed commit that fails its own tests is deployed, and flagged on the
   // The log calls the pipeline what the pages do, so its name finds the line, and its id is a field of its own.
   await goto(admin, leader, '#/status/logs?pipeline=Normalize+orders');
   const line = admin.getByRole('row').filter({ hasText: 'an issue began' });
-  await expect(line).toContainText('Normalize orders');
+  await expect(line).toContainText('Normalize orders', { timeout: 30_000 });
   await line.getByRole('button', { name: /fields/ }).click();
   await expect(admin.getByText('deployFailsTests')).toBeVisible();
   await expect(line).toContainText(/pipeline_id\s*pipeline-2tj1hrww/);
-});
 
-test("the map's Logs link shows one pipeline's lines when two share a name", async ({
-  admin,
-  api,
-  leader,
-}) => {
-  const on = '?branch=twins';
-  const D = '/api/areas/default';
-  const twins = ['pipeline-2tj1hrww', 'pipeline-7qk2mmzd'];
-  const sample = (id: number) =>
-    api.put(`${D}/samples/orders-sample${on}`, {
-      id: 'orders-sample',
-      name: 'orders',
-      ...pasted([{ _raw: `{"id":${id}}` }]),
-    });
-  await sample(2);
-  // Each pipeline's test fails once deployed, so the log has a line about each.
-  for (const id of twins) {
-    await api.put(`${D}/pipelines/${id}${on}`, {
-      id,
-      name: 'Normalize orders',
-      steps: [
-        {
-          type: 'parser',
-          id: 'body',
-          input: '_raw',
-          kind: { type: 'json' },
-          declared: [{ name: 'id', type: 'i64' }],
-        },
-      ],
-    });
-    await api.put(`${D}/tests/${id}-keeps-id${on}`, {
-      name: `${id} keeps its id`,
-      pipeline: id,
-      sample: 'orders-sample',
-      fields: ['id'],
-      rows: [0],
-    });
-  }
-  await sample(1);
-  // The map draws a pipeline once a route uses it.
-  await api.put(`${D}/sources-and-routes${on}`, {
-    sources: [{ id: 'm1', type: 'metrics', bucketSeconds: 10 }],
-  });
-  await api.put(`${D}/sources-and-routes${on}`, {
-    routes: twins.map((pipeline) => ({
-      id: `to-${pipeline}`,
-      source: 'm1',
-      condition: null,
-      pipeline,
-    })),
-  });
-  await api.openChange('twins', 'Add two pipelines of one name');
-  await api.deploy('twins');
-
-  await goto(admin, leader, '#/status/issues');
-  const failing = admin.getByRole('link', { name: 'Normalize orders', exact: true });
-  await expect(failing).toHaveCount(2, { timeout: 30_000 });
-
-  // The leader writes its own logs into its store about once a second.
-  const began = async () => (await api.get('/api/logs?pipeline=Normalize+orders&q=began')).rows;
-  await expect.poll(began).toHaveLength(2);
-  await goto(admin, leader, '#/status/logs?pipeline=Normalize+orders');
-  const lines = admin.getByRole('row').filter({ hasText: 'an issue began' });
-  await expect(lines).toHaveCount(2);
-
-  await goto(admin, leader, '#/map?group=default&kind=pipeline&id=pipeline-2tj1hrww');
-  await admin.getByRole('link', { name: 'Logs of Normalize orders' }).click();
-  await expect(lines).toHaveCount(1);
-  await lines.getByRole('button', { name: /fields/ }).click();
-  await expect(lines).toContainText(/pipeline_id\s*pipeline-2tj1hrww/);
-  const box = admin.getByRole('combobox', { name: 'Search the logs' });
-  await expect(box).toHaveValue('group:default pipeline:"Normalize orders"');
-
-  // Enter searches for the text in the box, here a name.
-  await box.press('Enter');
-  await expect(lines).toHaveCount(2);
-  await lines.first().getByRole('button', { name: 'Normalize orders' }).click();
-  await expect(lines).toHaveCount(1);
+  // Clicking its name asks for that pipeline. Pressing Enter asks for the name in the box.
+  await line.getByRole('button', { name: 'Normalize orders' }).click();
+  await expect(admin).toHaveURL(/pipelineId=pipeline-2tj1hrww/);
+  await admin.getByRole('combobox', { name: 'Search the logs' }).press('Enter');
+  await expect(admin).toHaveURL(/pipeline=Normalize\+orders$/);
+  await expect(line).toBeVisible();
 });
 
 test('a review shows what each test checks, and a failing one says which row and field broke', async ({

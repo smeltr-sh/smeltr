@@ -1032,13 +1032,8 @@ export class DemoLeader {
         is('group', r.group) &&
         is('class', r.class) &&
         is('service', r.service) &&
-        [
-          ['source', 'source'],
-          ['destination', 'destination'],
-          q.has('pipelineId') ? ['pipelineId', 'pipeline_id'] : ['pipeline', 'pipeline'],
-        ].every(
-          ([k, name]) =>
-            !q.has(k) || fields(r).some((f) => f.name === name && f.value === q.get(k)),
+        ['source', 'pipeline', 'destination'].every(
+          (k) => !q.has(k) || fields(r).some((f) => f.name === k && f.value === q.get(k)),
         ) &&
         (q.get('typeExact') === 'true' ? is('type', r.type) : has('type', r.type)) &&
         has('q', r.message) &&

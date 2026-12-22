@@ -3,7 +3,8 @@
  * can be tested without one (`logs.test.ts`). */
 
 import type { LogRowDto, MapNodeKind } from './api';
-import { MAX_SUGGESTIONS, queryWords, quoted, wordBeingTyped } from './mapTerms';
+import { quoted, queryWords } from './map';
+import { MAX_SUGGESTIONS, WORD_GAP } from './mapTerms';
 
 /** The levels a filter may name, most severe first. Mirrors
  * `logs::LEVEL_LABELS`. */
@@ -25,8 +26,7 @@ export type Filters = {
   // a map panel's Logs link sets one of them.
   source?: string;
   pipeline?: string;
-  /** The id of the pipeline meant, among those with that name. The map's Logs link sets it, and so does clicking
-   * a line's pipeline. The search box shows only the name, so text typed there matches by name again. */
+  /** Which pipeline of that name, by its id. A link sets it, and the search box does not show it. */
   pipelineId?: string;
   destination?: string;
   q?: string;
@@ -178,8 +178,8 @@ export type Offered = {
 /** What the box offers for `text` as typed: every term the word being typed is part of, or with
  * nothing being typed, every term, less those already in the text. */
 export function suggestions(text: string, offered: Offered): Suggestion[] {
-  const typing = wordBeingTyped(text).toLowerCase();
-  const used = new Set(queryWords(text).map((w) => w.typed));
+  const typing = (text.split(WORD_GAP).pop() ?? '').toLowerCase();
+  const used = new Set(text.split(WORD_GAP));
   const groupName = (id: string) => offered.groups.find((g) => g.id === id)?.name ?? id;
   const term = (
     section: string,

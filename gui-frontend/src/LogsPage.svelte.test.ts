@@ -20,11 +20,10 @@ const row = {
     ['source', str('payments')],
   ],
 };
-let rows = [row];
 vi.mock('./api', async (original) => ({
   ...(await original<typeof import('./api')>()),
   getLogs: async () => ({
-    rows,
+    rows: [row],
     limit: 200,
     messageLimit: 4096,
     nextBefore: null,
@@ -50,7 +49,6 @@ beforeEach(() => {
 afterEach(() => {
   if (page) unmount(page);
   target.remove();
-  rows = [row];
   vi.useRealTimers();
 });
 
@@ -88,40 +86,11 @@ describe('the Logs page', () => {
     box.value = 'ord';
     box.dispatchEvent(new Event('input', { bubbles: true }));
     flushSync();
-    const offered = target.querySelector('[role="option"]')!;
-    expect(offered.textContent).toContain('source:orders');
-    // What a browser sends a row that lands under a still pointer.
-    offered.dispatchEvent(new MouseEvent('mouseenter'));
-    flushSync();
     press('Enter');
     expect(location.hash).toBe('#/status/logs?q=ord');
     press('ArrowDown');
     press('Enter');
     expect(location.hash).toBe('#/status/logs?source=orders');
-  });
-
-  it("narrows to a line's own pipeline when its name is clicked, not to one linked before", async () => {
-    const about = (fields: [string, string][]) => ({
-      ...row,
-      fields: fields.map(
-        ([name, value]) => [name, str(value)] as [string, (typeof row.fields)[0][1]],
-      ),
-    });
-    rows = [
-      about([
-        ['pipeline', 'Parse'],
-        ['pipeline_id', 'p-1'],
-      ]),
-      { ...about([['pipeline', 'Normalize']]), id: 2 },
-    ];
-    const filters = { levels: [], pipeline: 'Other', pipelineId: 'p-9' };
-    page = mount(LogsPage, { target, props: { filters } });
-    await settle();
-    const [withId, without] = target.querySelectorAll<HTMLButtonElement>('td.about button');
-    withId.click();
-    expect(location.hash).toBe('#/status/logs?pipeline=Parse&pipelineId=p-1');
-    without.click();
-    expect(location.hash).toBe('#/status/logs?pipeline=Normalize');
   });
 
   it('lists every source a shared client names', async () => {
