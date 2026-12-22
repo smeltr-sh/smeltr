@@ -121,9 +121,10 @@ pub(crate) fn seeded(speed: f64, warm: Duration) -> u64 {
 /// scaled from does more on each core than scaling by cores gives.
 const SEEDED_MARGIN: f64 = 1.25;
 
-/// The records `run` runs again on, once, after its finite input of `rows` ran out before its clock stopped on try
-/// `tries`: what `sized` makes of what [`seeded`] gives at the fastest speed it `reached` over the longest warm-up,
-/// `MOST_WARM`. It fails on a second try, or when that many records are no more than `rows`.
+/// The size of the input `run` reruns on after its finite input of `rows` ran out before its clock stopped on try
+/// `tries`. It is `sized` of [`seeded`] at the fastest speed the run `reached`. The first rerun sizes for `WARM`, or
+/// for `MOST_WARM` if `WARM` gives no more than `rows`. The second sizes for `MOST_WARM`. It fails on a third try, or
+/// when the rerun would hold no more than `rows`.
 pub(crate) fn again(
     run: &str,
     tries: usize,
@@ -131,17 +132,21 @@ pub(crate) fn again(
     rows: u64,
     sized: impl Fn(u64) -> u64,
 ) -> Result<u64, String> {
-    let more = sized(seeded(reached, MOST_WARM));
-    match tries {
-        1 if more > rows => Ok(more),
-        1 => Err(format!(
-            "{run}'s input of {rows} records ran out before its clock stopped, and the speed it reached, \
-             {reached:.0} records/s, would not hold more records"
-        )),
-        _ => Err(format!(
+    let warms = [WARM, MOST_WARM];
+    if tries > warms.len() {
+        return Err(format!(
             "{run}'s input of {rows} records ran out again before its clock stopped"
-        )),
+        ));
     }
+    (warms[tries - 1..].iter())
+        .map(|warm| sized(seeded(reached, *warm)))
+        .find(|more| *more > rows)
+        .ok_or_else(|| {
+            format!(
+                "{run}'s input of {rows} records ran out before its clock stopped, and the speed it reached, \
+                 {reached:.0} records/s, would not hold more records"
+            )
+        })
 }
 
 /// The speed a run whose input ran out reports: its fastest window (`reached`), or if more, the records it delivered
@@ -364,7 +369,10 @@ impl Sweep {
                 for &n in &threads {
                     for i in (0..case.len()).map(|i| (i + round) % case.len()) {
                         let s = case[i];
-                        let last = speeds.iter().rev().find(|p| p.0 == (c, i)).map(|p| (p.2, p.1));
+                        // `max_by_key` returns the last of equal keys, so this is the subject's last run at these
+                        // threads, or else its last run at any.
+                        let runs = speeds.iter().filter(|p| p.0 == (c, i));
+                        let last = runs.max_by_key(|p| p.1 == n).map(|p| (p.2, p.1));
                         let mut records = sized(s, foretold(last, n));
                         let named = name(s, n, round);
                         let mut tries = 0;
@@ -416,9 +424,9 @@ mod tests {
     }
 
     /// A sweep runs a case's subjects one after another at each thread count, and its next round runs the thread counts
-    /// the other way from the case's next subject. Each run's input is sized by what the subject's last run gave,
-    /// scaled to its threads; a run whose input ran out runs again under a name of its own; and a run that fails ends
-    /// as it failed.
+    /// the other way from the case's next subject. Each run's input is sized by what the subject's last run at this
+    /// run's thread count gave, or else by its last run at any, scaled to this run's thread count; a run whose input
+    /// ran out runs again under a name of its own; and a run that fails ends as it failed.
     #[test]
     fn a_sweep_runs_each_subject_in_turn_sized_by_its_last_run() {
         let sweep = Sweep {
@@ -435,7 +443,8 @@ mod tests {
                 match (s, n, run) {
                     (_, _, "a2r0") => Ok(Ran::RanOut { reached: 1_000.0 }),
                     ('b', 4, _) => Err(format!("{run} failed")),
-                    _ => Ok(Ran::Timed(100.0 * n as f64)),
+                    // A speed that does not scale with threads, so that scaling one and reusing one differ.
+                    _ => Ok(Ran::Timed(if n == 4 { 300.0 } else { 200.0 })),
                 }
             },
             |s, n, result| done.push((s, n, result)),
@@ -452,7 +461,7 @@ mod tests {
                 ("a4r0", sized(400.0)),
                 ("b4r0", sized(400.0)),
                 ("b4r1", sized(400.0)),
-                ("a4r1", sized(400.0)),
+                ("a4r1", sized(300.0)),
                 ("b2r1", sized(200.0)),
                 ("a2r1", sized(200.0)),
             ],
@@ -464,10 +473,10 @@ mod tests {
             [
                 ('a', 2, Ok(200.0)),
                 ('b', 2, Ok(200.0)),
-                ('a', 4, Ok(400.0)),
+                ('a', 4, Ok(300.0)),
                 ('b', 4, Err("b4r0 failed".to_string())),
                 ('b', 4, Err("b4r1 failed".to_string())),
-                ('a', 4, Ok(400.0)),
+                ('a', 4, Ok(300.0)),
                 ('b', 2, Ok(200.0)),
                 ('a', 2, Ok(200.0)),
             ],
@@ -545,23 +554,26 @@ mod tests {
         assert!(commit("r", &count, interval, &|| false, &mut || {}));
     }
 
-    /// A run whose finite input ran out before its clock stopped runs again, once, on what `seeded` gives at the
-    /// fastest speed it reached; it fails when that many records are no more than it had, or when it ran out on its
-    /// rerun.
+    /// A run whose finite input ran out before its clock stopped runs again on what `seeded` gives at the fastest
+    /// speed the run reached, over `WARM` and then over `MOST_WARM`; it fails when the rerun would hold no more than the
+    /// input that ran out, or when it ran out on both reruns.
     #[test]
-    fn a_run_whose_input_ran_out_runs_again_once_on_its_own_speed() {
+    fn a_run_whose_input_ran_out_runs_again_twice_on_its_own_speed() {
         let all = |n| n;
-        assert_eq!(again("r", 1, 10_000.0, FIRST_ROWS, all), Ok(1_937_500));
+        assert_eq!(again("r", 1, 10_000.0, FIRST_ROWS, all), Ok(687_500));
+        assert_eq!(again("r", 2, 10_000.0, 687_500, all), Ok(1_937_500));
+        // A run too slow for `WARM` to give more than the input that ran out reruns for `MOST_WARM` at once.
+        assert_eq!(again("r", 1, 1_000.0, FIRST_ROWS, all), Ok(193_750));
         let why = again("r", 1, 10_000.0, 1_937_500, all).unwrap_err();
         assert!(
             why.starts_with("r's input of 1937500 records ran out before its clock stopped"),
             "{why}"
         );
         assert!(again("r", 1, 1e9, 1_000, |_| 1_000).is_err());
-        let why = again("r", 2, 10_000.0, FIRST_ROWS, all).unwrap_err();
+        let why = again("r", 3, 10_000.0, 1_937_500, all).unwrap_err();
         assert_eq!(
             why,
-            "r's input of 100000 records ran out again before its clock stopped"
+            "r's input of 1937500 records ran out again before its clock stopped"
         );
         // An input that ran out before its first window still reruns, on its speed over the whole run.
         let ten = Duration::from_secs(10);
@@ -569,7 +581,7 @@ mod tests {
         assert_eq!(ran_out_at(50_000.0, 100_000.0, ten), 50_000.0);
         assert_eq!(
             again("r", 1, ran_out_at(0.0, 100_000.0, ten), FIRST_ROWS, all),
-            Ok(1_937_500)
+            Ok(687_500)
         );
     }
 }
