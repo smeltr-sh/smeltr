@@ -250,7 +250,7 @@ it.each([
         ?.querySelector('.pop')
         ?.textContent?.replace(/\s+/g, ' ')
         .trim();
-    expect(help(key)).toBe(`Optional. ${explained}`);
+    expect(help(key)).toBe(`Optional. ${explained} Read more`);
     // A `?` on every one of the four, whatever the endpoint.
     for (const other of ['index', 'sourcetype', 'source', 'host'])
       expect(help(other)).toBeDefined();

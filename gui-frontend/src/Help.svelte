@@ -67,8 +67,7 @@
   >{#if warning}<StateMark state="warning" size={15} />{:else}?{/if}</span
 >
 <Popover bind:this={pop} bind:open {id} anchor={() => ask}>
-  {@render children()}
-  {#if !warning && path()}
+  {@render children()}{#if !warning && path()}
     <a
       class="link"
       href="{SITE}{path()}"
