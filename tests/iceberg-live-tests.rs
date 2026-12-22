@@ -25,20 +25,6 @@ use smeltr::plan::compile::Plan;
 
 use live::{POLARIS_BUCKET as BUCKET, Polaris};
 
-/// What a principal needs to create tables and write to them.
-const WRITER: [&str; 3] = ["TABLE_CREATE", "TABLE_READ_DATA", "TABLE_WRITE_DATA"];
-
-/// A name no earlier run used.
-fn unique(prefix: &str) -> String {
-    format!(
-        "{prefix}_{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    )
-}
-
 /// A destination writing `plan`'s record to `table` of `namespace`, signed in to Polaris as `principal`, a client id and
 /// secret. Its files are written with the credentials Polaris vends.
 fn open(
@@ -169,14 +155,14 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
         return;
     };
     let s3 = polaris.s3.as_str();
-    let namespace = unique("smeltr");
+    let namespace = harness::unique("smeltr");
     polaris.make_namespace(std::slice::from_ref(&namespace));
 
     let plan = harness::compile_ok(vec![harness::code(
         0,
         "host: str; n: i64; Object.assign($, json(_raw));",
     )]);
-    let writer = polaris.principal(&namespace, &WRITER);
+    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
     let mut d = open(&polaris, writer, &namespace, "access", &["host"], &plan);
     deliver(
         d.as_mut(),
@@ -257,7 +243,7 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
         return;
     };
     let s3 = polaris.s3.as_str();
-    let namespace = unique("smeltr");
+    let namespace = harness::unique("smeltr");
     polaris.make_namespace(std::slice::from_ref(&namespace));
     // As Spark makes it: an int, a float, a date and a timestamp without a zone, partitioned by the last two.
     let field =
@@ -283,7 +269,7 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
         0,
         "n: i64; ratio: f64; day: datetime; at: datetime; Object.assign($, json(_raw));",
     )]);
-    let writer = polaris.principal(&namespace, &WRITER);
+    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
     let d = open(&polaris, writer, &namespace, "narrow", &[], &plan);
 
     let texts = [
@@ -382,10 +368,10 @@ fn live_a_table_it_may_not_create_is_written_once_it_may() {
     let Some(polaris) = live::polaris("live_a_table_it_may_not_create_is_written_once_it_may") else {
         return;
     };
-    let namespace = unique("smeltr");
+    let namespace = harness::unique("smeltr");
     polaris.make_namespace(std::slice::from_ref(&namespace));
     let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
-    let [create, others @ ..] = WRITER;
+    let [create, others @ ..] = live::POLARIS_WRITER;
     let writer = polaris.principal(&namespace, &others);
     let d = open(&polaris, writer, &namespace, "t", &[], &plan);
 

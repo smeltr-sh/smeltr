@@ -77,6 +77,9 @@ pub const POLARIS_ROOT: (&str, &str) = ("root", "smeltr-live-1");
 /// The scope that signs a principal in with every role it has.
 pub const POLARIS_SCOPE: &str = "PRINCIPAL_ROLE:ALL";
 
+/// What a principal needs to create tables and write to them.
+pub const POLARIS_WRITER: [&str; 3] = ["TABLE_CREATE", "TABLE_READ_DATA", "TABLE_WRITE_DATA"];
+
 /// A live Polaris, signed in to as its root principal.
 pub struct Polaris {
     address: String,

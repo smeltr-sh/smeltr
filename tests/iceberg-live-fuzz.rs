@@ -452,10 +452,7 @@ fn live_generated_tables_hold_every_row_once() {
         return;
     };
     // Every seed's tables are written as one principal, which may do no more than a writer needs to.
-    let principal = polaris.principal(
-        &unique("fuzz"),
-        &["TABLE_CREATE", "TABLE_READ_DATA", "TABLE_WRITE_DATA"],
-    );
+    let principal = polaris.principal(&harness::unique("fuzz"), &live::POLARIS_WRITER);
     let mut expected: Vec<String> = COLUMNS.iter().map(|(n, _)| format!("column {n}")).collect();
     expected.extend(NAMES.iter().map(|n| format!("table {n}")));
     expected.extend(COMPRESSIONS.iter().map(|(_, c)| format!("compression {c}")));
@@ -539,19 +536,11 @@ fn stored(name: &str) -> SecretRef {
     }
 }
 
-/// A name no earlier run used.
-fn unique(prefix: &str) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap();
-    format!("{prefix}_{}", now.as_nanos())
-}
-
 /// Writes `case` to a new table and checks what the catalog and the bucket then hold.
 fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, case: &Case) -> Seen {
     let s3 = polaris.s3.as_str();
     // A namespace no earlier run used, its levels made one by one.
-    let mut namespace = vec![unique(&format!("fuzz{seed}"))];
+    let mut namespace = vec![harness::unique(&format!("fuzz{seed}"))];
     namespace.extend(case.namespace.iter().cloned());
     for depth in 1..=namespace.len() {
         polaris.make_namespace(&namespace[..depth]);
