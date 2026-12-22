@@ -209,6 +209,10 @@
           {
             "text": "Object storage, Iceberg and Delta destinations now log `committed`, the line written when their files are committed, at debug. Before, they logged it at info. A commit that lands after a `commit_failed` warning also logs `recovered` at info. Update filters and alerts that match `committed` at info.",
             "prs": [1576]
+          },
+          {
+            "text": "Smeltr's own logs now include names as well as IDs.",
+            "prs": [1686]
           }
         ]
       },

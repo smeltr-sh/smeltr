@@ -239,10 +239,12 @@ impl LoadedSystem {
         }
     }
 
-    /// `e` as one line for a log or a refusal that carries no fields: a step's error after its pipeline and step.
+    /// `e` as one line for a log or a refusal that carries no fields: a step's error after its pipeline's name and its
+    /// step.
     pub(crate) fn describe(&self, e: CompileError) -> String {
+        let pipeline = e.pipeline.and_then(|at| Some(&self.pipelines.get(at)?.name));
         let e = self.to_validation_error(e);
-        match (e.pipeline, e.step) {
+        match (pipeline, e.step) {
             (Some(p), Some(s)) => format!("pipeline {p}, step {s}: {}", e.message),
             (Some(p), None) => format!("pipeline {p}: {}", e.message),
             _ => e.message,
@@ -524,16 +526,16 @@ fn route_name<E: PartialEq>(ends: &[E], at: usize, source: &str, pipeline: &str)
 impl FileConfig {
     /// What a reader calls pipeline `id`: its name, or its id when it has none.
     pub fn pipeline_name<'a>(&'a self, id: &'a str) -> &'a str {
-        match self.pipelines.iter().find(|p| p.id == id) {
-            Some(p) if !p.name.is_empty() => &p.name,
-            _ => id,
-        }
+        self.pipelines
+            .iter()
+            .find(|p| p.id == id)
+            .map_or(id, PipelineDto::shown)
     }
 
     /// Each pipeline's name by its id.
     pub fn pipeline_names(&self) -> BTreeMap<String, String> {
         (self.pipelines.iter())
-            .map(|p| (p.id.clone(), self.pipeline_name(&p.id).to_string()))
+            .map(|p| (p.id.clone(), p.shown().to_string()))
             .collect()
     }
 
@@ -587,6 +589,23 @@ mod tests {
                 "in \u{2192} bare"
             ]
         );
+    }
+
+    /// A log's line for a pipeline that does not compile gives its name, never its id.
+    #[test]
+    fn a_compile_error_is_described_by_its_pipelines_name() {
+        let system = load_str(
+            r#"{"version": 1,
+                "sources": [{"id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"}],
+                "destinations": [{"id": "out", "type": "kafka", "brokers": "b:9092", "defaultTopic": "t"}],
+                "pipelines": [{"id": "pipeline-0w383wed", "name": "Parse logins", "steps": [
+                    {"type": "if", "id": "keep", "condition": "nope(1)"}]}],
+                "routes": [{"id": "r", "source": "k", "pipeline": "pipeline-0w383wed", "deliver": [{"to": ["out"]}]}]}"#,
+        )
+        .unwrap();
+        let errors = system.compile_topology().err().unwrap();
+        let said: Vec<String> = errors.into_iter().map(|e| system.describe(e)).collect();
+        assert!(said[0].starts_with("pipeline Parse logins, step keep: "), "{said:?}");
     }
 
     #[test]

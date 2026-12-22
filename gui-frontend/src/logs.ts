@@ -22,7 +22,7 @@ export type Filters = {
   type?: string;
   typeExact?: boolean;
   service?: string;
-  // The source, pipeline and destination a line must be about, each by the id its author gave it;
+  // The source, pipeline and destination a line must be about, each by what a reader calls it;
   // a map panel's Logs link sets one of them.
   source?: string;
   pipeline?: string;

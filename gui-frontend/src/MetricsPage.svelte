@@ -191,7 +191,7 @@
           : [
               {
                 at: w.sinceMillis,
-                name: issueName(w.condition, w.subjectId),
+                name: issueName(w.condition, w.subjectName ?? w.subjectId),
                 group: w.group ?? '',
               },
             ],

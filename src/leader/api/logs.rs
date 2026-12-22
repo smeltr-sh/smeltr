@@ -28,7 +28,7 @@ pub(crate) struct LogsQuery {
     source: Option<String>,
     /// The destination whose lines are asked for, by the id its author gave it.
     destination: Option<String>,
-    /// The pipeline whose lines are asked for, by the id its author gave it.
+    /// The pipeline whose lines are asked for, by the name it had when the line was logged.
     pipeline: Option<String>,
     /// Matched anywhere in the message.
     q: Option<String>,

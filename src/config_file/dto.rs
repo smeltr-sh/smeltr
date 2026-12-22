@@ -2150,6 +2150,13 @@ pub struct PipelineDto {
     pub produces: Vec<String>,
 }
 
+impl PipelineDto {
+    /// What a reader calls it: its name, or its id when it has none.
+    pub(crate) fn shown(&self) -> &str {
+        if self.name.is_empty() { &self.id } else { &self.name }
+    }
+}
+
 impl Serialize for PipelineDto {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         PipelineDto::serialize(self, s)

@@ -3040,6 +3040,8 @@ export interface WarningDto {
     | 'certificate';
   /** Unique only within `group`, not fleet-wide -- a worker's own id is the exception. */
   subjectId: string;
+  /** What a reader calls the subject, where that is not `subjectId`: a pipeline's name. */
+  subjectName?: string;
   /** Which group this is about, or null where there is none to report -- an enrolled worker
    * that never heartbeated has never said which group it belongs to. */
   group: string | null;

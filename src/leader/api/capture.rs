@@ -72,10 +72,11 @@ pub async fn start_capture(
         .map(config_file::SourceDto::dials)
         .unwrap_or_default();
     // A capture reads live records out of a group, so who opened one, and on what, is recorded.
-    let open = open_capture(state, request, actor.id.clone(), config);
-    let event = move |(_, lent): &(StartedCapture, Vec<String>)| {
-        let what = with_lent(what, lent, &dials);
-        Some(accounts::event_for(&actor, "capture-start", &what, "ok"))
+    let open = open_capture(state, request, actor.clone(), config);
+    let event = move |(started, lent): &(StartedCapture, Vec<String>)| {
+        let mut event = accounts::event_for(&actor, "capture-start", &with_lent(what, lent, &dials), "ok");
+        event.target_id = started.session.clone();
+        Some(event)
     };
     let started = accounts::audited(store, open, event).await;
     Envelope::from(started.map(|(started, _)| started)).into_response()
@@ -131,7 +132,7 @@ fn runs(data_dir: &std::path::Path, commit: &str, group: &str, source: &config_f
 async fn open_capture(
     state: AppState,
     request: CaptureRequest,
-    owner: String,
+    owner: Actor,
     config: Option<String>,
 ) -> Result<(StartedCapture, Vec<String>), Refusal> {
     if !takes_its_start(&request) {
@@ -236,7 +237,7 @@ async fn open_capture(
 fn start_destination_capture(
     state: &AppState,
     request: CaptureRequest,
-    owner: String,
+    owner: Actor,
     destination: &str,
     config: Option<String>,
 ) -> Result<StartedCapture, Refusal> {
@@ -374,14 +375,21 @@ pub async fn hold_paste(
     let session = format!("{:016x}", rand_session());
     let held = state.captures.hold(
         session.clone(),
-        actor.id.clone(),
+        actor.clone(),
         request.group,
         request.source,
         request.records,
     );
     match held {
         Ok(()) => {
-            accounts::record_async(state.store.clone(), &actor, "capture-paste", &session, "ok").await;
+            record(
+                &state,
+                &actor,
+                "capture-paste",
+                state.captures.described(&session),
+                &session,
+            )
+            .await;
             status_of(&state.captures, &access, &session).into_response()
         }
         Err(e) => Envelope::<Followed>::refused(Refusal::invalid(e)).into_response(),
@@ -680,12 +688,20 @@ pub async fn stop_capture(
     Extension(actor): Extension<Actor>,
     AxPath(session): AxPath<String>,
 ) -> Envelope<Followed> {
+    let what = state.captures.described(&session);
     let found = followed(&state.captures, &access, &session);
     let stopped = stop(&state.captures, &access, &session);
     if found {
-        accounts::record_async(state.store.clone(), &actor, "capture-stop", &session, "ok").await;
+        record(&state, &actor, "capture-stop", what, &session).await;
     }
     stopped
+}
+
+/// Says that `actor` did `action` to the capture `session`, which `what` describes.
+async fn record(state: &AppState, actor: &Actor, action: &str, what: Option<String>, session: &str) {
+    let mut event = accounts::event_for(actor, action, &what.unwrap_or_default(), "ok");
+    event.target_id = Some(session.to_string());
+    accounts::record_event(state.store.clone(), event).await;
 }
 
 fn stop(captures: &Captures, access: &Access, session: &str) -> Envelope<Followed> {
@@ -700,9 +716,10 @@ pub async fn discard_capture(
     Extension(actor): Extension<Actor>,
     AxPath(session): AxPath<String>,
 ) -> Envelope {
+    let what = state.captures.described(&session);
     match discard(&state.captures, &access, &session) {
         true => {
-            accounts::record_async(state.store.clone(), &actor, "capture-discard", &session, "ok").await;
+            record(&state, &actor, "capture-discard", what, &session).await;
             Envelope::done()
         }
         false => Envelope::refused(Refusal::not_found(NO_CAPTURE)),
@@ -950,7 +967,7 @@ mod tests {
         captures
             .hold(
                 "p1".into(),
-                "alice".into(),
+                Actor::account("alice", "alice"),
                 "payments".into(),
                 Some("orders".into()),
                 vec![record("a"), record("b")],
@@ -972,12 +989,24 @@ mod tests {
         let too_many = vec![record("x"); config_file::MAX_SAMPLE_RECORDS + 1];
         assert!(
             captures
-                .hold("p2".into(), "alice".into(), "payments".into(), None, too_many)
+                .hold(
+                    "p2".into(),
+                    Actor::account("alice", "alice"),
+                    "payments".into(),
+                    None,
+                    too_many
+                )
                 .is_err()
         );
         assert!(
             captures
-                .hold("p3".into(), "alice".into(), "payments".into(), None, Vec::new())
+                .hold(
+                    "p3".into(),
+                    Actor::account("alice", "alice"),
+                    "payments".into(),
+                    None,
+                    Vec::new()
+                )
                 .is_err()
         );
         assert_eq!(
@@ -1003,7 +1032,7 @@ mod tests {
             Default::default(),
             Vec::new(),
             Opened {
-                owner: "alice".to_string(),
+                owner: Actor::account("alice", "alice"),
                 config: None,
             },
         );

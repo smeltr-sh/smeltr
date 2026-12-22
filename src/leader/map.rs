@@ -1111,6 +1111,7 @@ mod tests {
             class: None,
             r#type: None,
             subject_id: "orders-west".to_string(),
+            subject_name: None,
             group: Some("ingest-1".to_string()),
             severity: warnings::Severity::Failed,
             since_millis: None,
