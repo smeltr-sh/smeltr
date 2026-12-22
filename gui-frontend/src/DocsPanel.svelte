@@ -192,7 +192,7 @@
         {@const headings = page.sections.filter((s) => s.level === 2 && s.id)}
         <h2>{page.title}</h2>
         {#if headings.length}
-          <details class="toc" bind:open={at!.toc}>
+          <details class="toc" bind:open={() => at!.toc, (open) => (at!.toc = open)}>
             <summary>On this page</summary>
             {#each headings as s (s.id)}
               {@render entry({ href: `${page.path}#${s.id}`, title: firstLineText(s.heading) })}
