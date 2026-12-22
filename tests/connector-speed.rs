@@ -3224,9 +3224,9 @@ mod sql {
         from(p)..from(p + 1)
     }
 
-    /// Creates `table` in `service` with `create`, unless it exists, and makes it hold every row below `rows.end`. It
-    /// must already hold every row below `rows.start`. `LOADERS` clients each run `load` and write it an `id` and a
-    /// `line` for each row of their part of `rows`. `client` is a command that runs the SQL given after it.
+    /// Creates `table` in `service` with `create`, unless it exists, and makes it hold every row below `rows.end`.
+    /// `table` must already hold every row below `rows.start`. `LOADERS` clients each run `load` and write it an `id`
+    /// and a `line` for each row of their part of `rows`. `client` is a command that runs the SQL given after it.
     fn seed(service: &str, client: &[&str], table: &str, create: &str, load: &str, rows: &Range<u64>) {
         if rows.is_empty() {
             return;
