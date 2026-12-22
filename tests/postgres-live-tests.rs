@@ -966,7 +966,7 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
 fn a_query_its_source_stops_reading_closes_and_no_row_is_lost() {
     /// Rows and their width: more than the connection's buffers hold, so the database waits to send the rest.
     const ROWS: usize = 40_000;
-    const WIDTH: usize = 1_000;
+    const WIDTH: usize = 5_000;
     let Some((host, port)) = live::postgres("a_query_its_source_stops_reading_closes_and_no_row_is_lost") else {
         return;
     };
@@ -1001,6 +1001,7 @@ fn a_query_its_source_stops_reading_closes_and_no_row_is_lost() {
         read.extend(ids(&objects(&fields, &records(&mut s))));
     }
     assert!(read.iter().copied().eq(1..=ROWS as i64), "each row once, in order");
+    owner.run(&format!("DROP TABLE {table}"));
 }
 
 /// A grant for a driver's results, with nothing to borrow above its account's reserve.
