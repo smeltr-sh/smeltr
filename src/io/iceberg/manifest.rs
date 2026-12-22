@@ -350,8 +350,8 @@ struct FieldSummary {
 }
 
 /// Returns column statistics from a Parquet footer, each column's as `metrics` allows. A leaf without an Iceberg field
-/// id is skipped; a leaf inside a list or a map has sizes and counts but no bounds, and so does a leaf whose row groups
-/// do not all carry min and max.
+/// id is skipped, except a variant's metadata leaf, whose counts are the variant's. A leaf inside a list or a map has
+/// sizes and counts but no bounds, and so does a leaf whose row groups do not all carry min and max.
 pub(crate) fn stats(metadata: &ParquetMetaData, schema: &Schema, metrics: &Metrics) -> Stats {
     let mut types = HashMap::new();
     bounded_types(&schema.fields, &mut types);

@@ -2256,6 +2256,24 @@ mod tests {
         assert_eq!(rows, [(Some(0), Some(3))]);
     }
 
+    #[test]
+    fn an_existing_table_keeps_its_format_version_under_a_destination_that_names_another() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let record = st(&[("host", DataType::Str), ("doc", DataType::Variant)]);
+        for (format_version, files) in [(2, 1), (3, 2)] {
+            let config = IcebergDestinationConfig {
+                format_version,
+                ..config(&url, &[])
+            };
+            let mut committer = committer(&url, &config, &record, &store);
+            committer.commit(&[file(&committer, &[], 1)]).unwrap();
+            let table = fake.lock().table.clone().unwrap();
+            assert_eq!((table.format_version, table.snapshots.len()), (2, files));
+        }
+    }
+
     /// In a version 2 table a variant is text, which a partition takes. From version 3 it is a variant, which no
     /// partition takes.
     #[test]
