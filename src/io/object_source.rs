@@ -69,6 +69,10 @@ const ROWS_PER_CHUNK: usize = 1024;
 /// How long one GET may take before the object counts as unreadable.
 const GET_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How many times a queue that keeps its own list hands out one object, or one version of it, before it counts as
+/// unreadable.
+pub(crate) const MAX_LAPSES: u32 = 5;
+
 /// The most messages one receive asks for. SQS's own limit.
 const RECEIVE_MAX: usize = 10;
 
@@ -402,7 +406,7 @@ type Deleted = (usize, Vec<(String, String)>);
 type HeldMap = Arc<Mutex<HashMap<u64, Held>>>;
 
 /// A table's data file, as its table reads it. The queue that announced the file gives this.
-pub struct TableFile {
+pub(crate) struct TableFile {
     /// The record's fields, each read from the column at its place in `schema`.
     pub(crate) fields: Arc<[(String, DataType)]>,
     /// The columns of `fields`, each of its type in `schema`, named at every depth as the table names them.
@@ -413,6 +417,8 @@ pub struct TableFile {
     pub(crate) input: Input,
     /// Which rows of a batch of `schema` to keep of those `input` does not delete, or None for all of them.
     pub(crate) kept: Kept,
+    /// Counts the positions of the deleted rows in `input`.
+    pub(crate) _held: MemoryGrant,
 }
 
 type Kept = Box<dyn Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>>;
@@ -420,7 +426,7 @@ type Kept = Box<dyn Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>>;
 /// Answers how its table reads each data file a queue announces. Called on the file's fetch, so it may read the store.
 /// Asked again when a read that was refused room starts over, and must then give the same rows, since those already
 /// sent are skipped by count.
-pub type TableFiles = Arc<dyn Fn(&ObjectRef) -> Result<TableFile, String> + Send + Sync>;
+pub(crate) type TableFiles = Arc<dyn Fn(&ObjectRef) -> Result<TableFile, String> + Send + Sync>;
 
 /// What an [`ObjectSource`] reads each object as.
 pub struct Contents(Kind);
@@ -450,7 +456,7 @@ impl Contents {
     }
 
     /// A table's data file, as `files` answers for it.
-    pub fn table(files: TableFiles) -> Contents {
+    pub(crate) fn table(files: TableFiles) -> Contents {
         Contents(Kind::Table(files))
     }
 }
@@ -494,6 +500,10 @@ pub struct ObjectSource {
     unreadable: u64,
     /// Why the last receive failed, until one succeeds.
     receive_error: Option<String>,
+    /// Whether the last receive answered no message.
+    received_none: bool,
+    /// Why the last object given up could not be read.
+    gave_up: Option<String>,
     /// The one receive waiting on the queue. It waits on a thread of its own so an idle source asks rarely, while
     /// the reader keeps polling at its own pace.
     receiving: Option<Call<Result<Vec<Message>, IoError>>>,
@@ -553,11 +563,19 @@ impl ObjectSource {
             blocked: false,
             unreadable: 0,
             receive_error: None,
+            received_none: false,
+            gave_up: None,
             receiving: None,
             deleting: None,
             receive_failing: Relog::default(),
             delete_failing: Relog::default(),
         })
+    }
+
+    /// Answers once it has handed out every record of what its queue held. Err names an object it could not read.
+    pub(crate) fn read_once(&self) -> Option<Result<(), String>> {
+        let read = self.received_none && self.current.is_none() && self.waiting.is_empty() && self.ahead.is_empty();
+        read.then(|| self.gave_up.clone().map_or(Ok(()), Err))
     }
 
     /// Takes a receive that answered meanwhile, and deletes what is finished.
@@ -647,6 +665,7 @@ impl ObjectSource {
             }
         };
         self.receive_error = None;
+        self.received_none = messages.is_empty();
         for message in messages {
             let objects = match message.objects {
                 Ok(objects) => objects,
@@ -766,6 +785,7 @@ impl ObjectSource {
             unreadable = self.unreadable,
             "an object could not be read; its message is left on the queue"
         );
+        self.gave_up = Some(format!("{key} could not be read: {why}"));
         self.held.lock().remove(&message);
     }
 
@@ -963,6 +983,10 @@ impl Source for ObjectSource {
                     let rows = current.rows.as_mut().expect("a row ready");
                     let size = rows.next_size();
                     if !records.is_empty() && bytes + size > max_bytes {
+                        break;
+                    }
+                    // A batch of typed records is decoded from the one chunk they are all in.
+                    if matches!(self.contents.0, Kind::Table(_)) && records.last().is_some_and(|r| !rows.are_of(r)) {
                         break;
                     }
                     self.reads.hand_out(batch);
@@ -1363,6 +1387,7 @@ fn rows(
         schema: &file.schema,
         by: &file.by,
         rows_per_batch: ROWS_PER_CHUNK,
+        any_timestamp: true,
         kept: &file.kept,
     };
     reading.rows(&objects, hold, |batch| {
@@ -2152,6 +2177,7 @@ mod tests {
                     let ids = batch.column(0).as_primitive::<arrow_array::types::Int64Type>();
                     Ok(Some(ids.iter().map(|id| Some(id != Some(2))).collect()))
                 }),
+                _held: MemoryBank::new(0).open(0).grant(),
             })
         };
         (store, runtime, Arc::new(table))
@@ -2194,6 +2220,7 @@ mod tests {
             assert!(Instant::now() < deadline, "{} of {rows} rows came", read.len());
             let batch = crate::fake::poll(source, 1000, 1 << 20, Duration::from_millis(50)).unwrap();
             for r in &batch.records {
+                assert!(Arc::ptr_eq(&r.chunk, &batch.records[0].chunk), "a poll is of one chunk");
                 let row = r.row as usize;
                 let id = r.chunk.column(0).i64().unwrap().values[row];
                 let ids = r.chunk.column(2).list().unwrap();

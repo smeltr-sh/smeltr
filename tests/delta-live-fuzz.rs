@@ -18,10 +18,14 @@
 //!   that no add or remove names deleted, and no log entry from its newest checkpoint on;
 //! - every row once when Trino reads it, on SeaweedFS.
 //!
+//! A Delta source reads the table from its first commit on, beside the writers and the maintenance. It must send each
+//! delivered row once, with the values the row was written with.
+//!
 //! Point it at `S3_TEST_ENDPOINT`, `SEAWEEDFS_TEST_ENDPOINT` and `TRINO_TEST_URL`. Under `SMELTR_LIVE_TESTS=required` a missing one
 //! fails rather than skips.
 
 use crate::harness;
+use crate::harness::delta_source;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
 use smeltr::core::time::now_millis;
@@ -797,6 +801,20 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
         )
         .expect("built")
     };
+    // What the source must send: each row the table takes, by its id.
+    let delivered: BTreeMap<i64, Map<String, Value>> = (case.writers.iter().flatten())
+        .flat_map(|batch| {
+            batch
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !batch.refused.contains(i))
+        })
+        .map(|(_, text)| {
+            let row: Map<String, Value> = serde_json::from_str(text).unwrap();
+            (row["id"].as_i64().unwrap(), row)
+        })
+        .collect();
     let writers: Vec<Vec<Sent>> = (case.writers.iter())
         .map(|batches| {
             (batches.iter())
@@ -886,9 +904,11 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
                 std::thread::sleep(live::MAINTAIN_EVERY);
             }
         });
+        let reading = scope.spawn(|| read_by_source(s3, &config, &case.fields, &delivered));
         for d in driving {
             d.join().expect("the writer delivered");
         }
+        reading.join().expect("the source read the table");
         written.store(true, std::sync::atomic::Ordering::Release);
         maintaining.join().expect("maintained");
     });
@@ -922,6 +942,52 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
     }
     drop(destinations);
     seen
+}
+
+/// Reads the table of `config`, which writers are filling, with a Delta source, and checks that it sends each of
+/// `delivered` once: a row's fields by its id.
+fn read_by_source(
+    s3: &str,
+    config: &DeltaDestinationConfig,
+    fields: &[(String, Ty)],
+    delivered: &BTreeMap<i64, Map<String, Value>>,
+) {
+    let table = match &config.unity_catalog {
+        Some(unity) => json!({"unityCatalog": {
+            "workspace": unity.workspace, "table": unity.table, "clientId": unity.client_id,
+            "clientSecret": {"secret": "client-secret", "version": 1}}}),
+        None => json!({"location": config.location}),
+    };
+    let read_as = |ty: &Ty| match ty {
+        Ty::Bool => "bool",
+        Ty::Long => "i64",
+        Ty::Double => "f64",
+        Ty::Str => "str",
+        Ty::Time => "datetime",
+        Ty::Struct { .. } | Ty::Array(_) | Ty::Variant => "variant",
+    };
+    let fields: Vec<(&str, &str)> = std::iter::once(("id", "i64"))
+        .chain(fields.iter().map(|(name, ty)| (name.as_str(), read_as(ty))))
+        .collect();
+    let mut source = delta_source::open(s3, table, &fields, "earliest");
+    let mut rows = delta_source::read(source.as_mut(), &fields, delivered.len(), REACH_DESTINATION);
+    rows.sort_by_key(|row| row[0].as_i64());
+    let ids: Vec<i64> = rows.iter().map(|row| row[0].as_i64().expect("an id")).collect();
+    assert_eq!(
+        ids,
+        delivered.keys().copied().collect::<Vec<_>>(),
+        "the rows the source sent"
+    );
+    for (row, sent) in rows.iter().zip(delivered.values()) {
+        for (value, (name, ty)) in row.iter().zip(&fields) {
+            // An empty string in a partition column is null in the table.
+            let partition = config.partition_by.iter().any(|p| p == name);
+            let sent = sent.get(*name).filter(|v| !(partition && *v == ""));
+            if ["i64", "bool", "str"].contains(ty) {
+                assert_eq!(value, sent.unwrap_or(&Value::Null), "{name} of row {}", row[0]);
+            }
+        }
+    }
 }
 
 /// Files beside the table at `root` and under it that no add or remove names.

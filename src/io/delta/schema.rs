@@ -110,6 +110,38 @@ impl StructField {
     }
 }
 
+impl StructField {
+    /// The column without its metadata, at any depth: a column with no physical name goes by its own.
+    pub(crate) fn unmapped(&self) -> StructField {
+        fn unmapped(ty: &Type) -> Type {
+            match ty {
+                Type::Primitive(_) => ty.clone(),
+                Type::Struct(s) => Type::Struct(StructType {
+                    fields: s.fields.iter().map(StructField::unmapped).collect(),
+                }),
+                Type::Array { element, contains_null } => Type::Array {
+                    element: Box::new(unmapped(element)),
+                    contains_null: *contains_null,
+                },
+                Type::Map {
+                    key,
+                    value,
+                    value_contains_null,
+                } => Type::Map {
+                    key: Box::new(unmapped(key)),
+                    value: Box::new(unmapped(value)),
+                    value_contains_null: *value_contains_null,
+                },
+            }
+        }
+        StructField {
+            data_type: unmapped(&self.data_type),
+            metadata: Map::new(),
+            ..self.clone()
+        }
+    }
+}
+
 impl Type {
     fn value(&self) -> Value {
         match self {
@@ -134,7 +166,7 @@ impl Type {
     }
 
     /// The type's name as a refusal spells it.
-    fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         match self {
             Type::Primitive(name) => name,
             Type::Struct(_) => "struct",
@@ -410,7 +442,7 @@ fn file_type(ty: &Type, nested: Option<&Map<String, Value>>, key: &str) -> Resul
             (None, Some((precision, scale))) => Arrow::Decimal128(precision, scale),
             (None, None) => {
                 return Err(format!(
-                    "the table holds a column of type {p}, which this writer does not read"
+                    "the table holds a column of type {p}, which Smeltr does not read"
                 ));
             }
         },

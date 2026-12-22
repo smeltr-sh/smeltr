@@ -54,12 +54,20 @@ pub(crate) struct Grant {
     pub(crate) access_point: Option<String>,
 }
 
+/// What the credentials Unity Catalog vends for a table's storage may do.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Operation {
+    Read,
+    ReadWrite,
+}
+
 /// A blocking client of one workspace's Unity Catalog, signed in to as a service principal.
 #[derive(Clone)]
 pub(crate) struct UnityCatalog {
     workspace: String,
     /// Shared with every clone, so each signs in as the others.
     sign_in: Arc<Mutex<ClientCredentials>>,
+    operation: Operation,
     agent: ureq::Agent,
     timeout: Duration,
 }
@@ -70,6 +78,7 @@ impl UnityCatalog {
         workspace: &str,
         client_id: String,
         client_secret: String,
+        operation: Operation,
         agent: ureq::Agent,
         timeout: Duration,
     ) -> UnityCatalog {
@@ -87,6 +96,7 @@ impl UnityCatalog {
         UnityCatalog {
             workspace,
             sign_in: Arc::new(Mutex::new(sign_in)),
+            operation,
             agent,
             timeout,
         }
@@ -122,7 +132,7 @@ impl UnityCatalog {
             Some("EXTERNAL") => {}
             other => {
                 return refuse(format!(
-                    "is {}; only an external table is written",
+                    "is {}; only an external table is supported",
                     other.unwrap_or("of no type")
                 ));
             }
@@ -133,7 +143,7 @@ impl UnityCatalog {
         Ok(Table { id, location })
     }
 
-    /// Credentials to read and write the storage of the table `id`, and when they expire.
+    /// Credentials for the storage of the table `id`, and when they expire.
     pub(crate) fn credentials(&mut self, id: &str) -> Result<Grant, IoError> {
         #[derive(Deserialize)]
         struct Aws {
@@ -159,7 +169,11 @@ impl UnityCatalog {
             expiration_time: Option<u64>,
         }
         let url = format!("{}/api/2.0/unity-catalog/temporary-table-credentials", self.workspace);
-        let request = json!({"table_id": id, "operation": "READ_WRITE"});
+        let operation = match self.operation {
+            Operation::Read => "READ",
+            Operation::ReadWrite => "READ_WRITE",
+        };
+        let request = json!({"table_id": id, "operation": operation});
         let (status, body) = self.call(&url, Some(&request))?;
         if !(200..300).contains(&status) {
             return Err(refused("credentials for the table's storage", status, &body));
@@ -333,7 +347,14 @@ mod tests {
     fn unity(url: &str) -> UnityCatalog {
         // The environment's proxy would carry a loopback call away.
         let agent = ureq::Agent::config_builder().proxy(None).build().new_agent();
-        UnityCatalog::new(url, "app".into(), "s3cr3t".into(), agent, Duration::from_secs(5))
+        UnityCatalog::new(
+            url,
+            "app".into(),
+            "s3cr3t".into(),
+            Operation::ReadWrite,
+            agent,
+            Duration::from_secs(5),
+        )
     }
 
     fn token(value: &str) -> (u16, String) {
@@ -1003,7 +1024,7 @@ mod tests {
                     } else if kind.as_deref() != Some("EXTERNAL") {
                         (
                             "table not external",
-                            Err("only an external table is written".to_string()),
+                            Err("only an external table is supported".to_string()),
                         )
                     } else {
                         match (id, location) {

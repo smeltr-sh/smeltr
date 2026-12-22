@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crate::core::time::now_millis;
-use crate::io::compact::{self, By};
+use crate::io::compact::{self, By, Input};
 use crate::io::files::Upload;
 use crate::io::objects::Location;
 use crate::io::table;
@@ -44,7 +44,7 @@ use serde_json::{Map, Value, json};
 use tokio_util::bytes::Bytes;
 
 use super::log::{
-    Action, Checkpoint, DeletionVector, Entry, FileAction, Log, Metadata, Name, Snapshot, each_since, file_key,
+    Action, Checkpoint, DeletionVector, Entry, FileAction, Live, Log, Metadata, Name, Snapshot, each_since, file_key,
     last_checkpoint,
 };
 use super::table::Fit;
@@ -137,6 +137,26 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String
         sidecars: Vec::new(),
     };
     Ok(checkpoint)
+}
+
+/// Calls `each` with every file `checkpoint` adds, and its add action as JSON.
+pub(crate) fn for_each_live(
+    log: &Log,
+    checkpoint: &Checkpoint,
+    mut each: impl FnMut(Live, Value) -> Result<(), String>,
+) -> Result<(), String> {
+    for_each_file_batch(log, checkpoint, |batch| {
+        let Some(adds) = batch.column_by_name("add") else {
+            return Ok(());
+        };
+        for row in (0..adds.len()).filter(|&row| adds.is_valid(row)) {
+            let add = to_json(adds, row)?;
+            let live =
+                serde_json::from_value(add.clone()).map_err(|e| format!("an add action of a checkpoint: {e}"))?;
+            each(live, add)?;
+        }
+        Ok(())
+    })
 }
 
 /// Calls `each` with every `RecordBatch` of the file actions in `checkpoint`'s `add` and `remove` columns: from each
@@ -262,9 +282,25 @@ fn dv_file(root: &Location, dv: &DeletionVector) -> Result<Option<Path>, String>
     }
 }
 
+/// The data file `live` of the table at `root`, to read without the rows its deletion vector deletes, whose positions
+/// `held` holds.
+pub(crate) fn input(log: &Log, root: &Location, live: &Live, held: &mut MemoryGrant) -> Result<Input, String> {
+    let deleted = match &live.deletion_vector {
+        Some(dv) => deleted_rows(log, root, dv)?,
+        None => RoaringTreemap::new(),
+    };
+    log.objects().grow(held, deleted.serialized_size())?;
+    Ok(Input {
+        path: object(root, &live.path)?,
+        size: live.size,
+        deleted,
+        inherited: Vec::new(),
+    })
+}
+
 /// Returns the positions of the rows `dv` deletes from its file, read from the log or from the file that holds it
 /// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deletion-vector-format).
-pub(crate) fn deleted_rows(log: &Log, root: &Location, dv: &DeletionVector) -> Result<RoaringTreemap, String> {
+fn deleted_rows(log: &Log, root: &Location, dv: &DeletionVector) -> Result<RoaringTreemap, String> {
     let unread = |why: &str| format!("the deletion vector {:?} {why}", dv.path_or_inline_dv);
     let size = u32::try_from(dv.size_in_bytes).map_err(|_| unread("has a size no vector has"))?;
     let mut held = log.grant();
@@ -280,7 +316,7 @@ pub(crate) fn deleted_rows(log: &Log, root: &Location, dv: &DeletionVector) -> R
                 .ok_or_else(|| unread("is not the size its file says"))?
         }
     };
-    let not_read = || unread("is not a deletion vector this writer reads");
+    let not_read = || unread("is not a deletion vector Smeltr reads");
     if serialized.len() != size as usize {
         return Err(not_read());
     }
@@ -789,7 +825,7 @@ pub(crate) fn to_json(array: &ArrayRef, row: usize) -> Result<Value, String> {
         }
         other => {
             return Err(format!(
-                "a checkpoint holds a column of type {other}, which this writer does not read"
+                "a checkpoint holds a column of type {other}, which Smeltr does not read"
             ));
         }
     })

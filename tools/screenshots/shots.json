@@ -630,6 +630,29 @@
     ]
   },
   {
+    "name": "12u2-source-delta-form",
+    "site": "delta-source-form",
+    "hash": "#/build/routes",
+    "scope": "apps",
+    "branch": "work",
+    "themes": ["light", "dark"],
+    "height": 1000,
+    "steps": [
+      { "delay": 2500 },
+      { "text": "+ Add source" },
+      { "click": "button:has-text('Pull, one worker')" },
+      { "click": "button.tile:has-text('Delta')" },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "access-rows"] },
+      {
+        "fill": [
+          "dialog label:has(> .name :text-matches('^location')) input",
+          "s3://lake/tables/access_log"
+        ]
+      },
+      { "blur": true }
+    ]
+  },
+  {
     "name": "12v-source-mysql-form",
     "site": "mysql-source-form",
     "hash": "#/build/routes",

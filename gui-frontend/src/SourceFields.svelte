@@ -21,6 +21,7 @@
   import ReceiverTokens from './ReceiverTokens.svelte';
   import ReceiverSourcetypes from './ReceiverSourcetypes.svelte';
   import LineBreakerField from './LineBreakerField.svelte';
+  import DeltaSourceFields from './DeltaSourceFields.svelte';
   import SqlSourceFields from './SqlSourceFields.svelte';
   import AvroRead from './AvroRead.svelte';
   import LimitedInput from './LimitedInput.svelte';
@@ -1394,6 +1395,8 @@
     {@render httpApiFields(source)}
   {:else if source.type === 'oktaLogs'}
     {@render oktaFields(source)}
+  {:else if source.type === 'delta'}
+    <DeltaSourceFields {source} />
   {:else if isSql(source)}
     <SqlSourceFields {source} {readAt} {onsaved} />
   {:else if isReceiver(source)}

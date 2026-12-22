@@ -25,12 +25,15 @@
 //!    waiting for the leader is bounded. A key last stamped before a generation is still gone at any later generation,
 //!    so the next gone takes the rest.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::heartbeat::LedgerEntry;
+use crate::io::Progress;
 use crate::memory_bank::{MemoryBank, MemoryGrant};
 
 /// The page cache a ledger reads its file through, in KiB.
@@ -50,6 +53,11 @@ pub(crate) const FOLDER: &str = "ledgers";
 pub(crate) struct Generation(u64);
 
 impl Generation {
+    /// The generation numbered `at`, for a ledger whose keys carry a number of their own.
+    pub(crate) fn at(at: u64) -> Generation {
+        Generation(at)
+    }
+
     /// The generation after this one.
     pub(crate) fn next(self) -> Generation {
         Generation(self.0 + 1)
@@ -201,12 +209,12 @@ impl Ledger {
         })
     }
 
-    /// Keeps each of `entries`, a key and its entry, stamped with `generation`, all or none. A key given twice keeps its
-    /// last entry.
+    /// Keeps each of `entries`, a key and its entry, stamped with the generation `stamped` gives its key, all or none. A
+    /// key given twice keeps its last entry.
     pub(crate) fn keep<'e>(
         &mut self,
         entries: impl Iterator<Item = (&'e str, &'e str)>,
-        generation: Generation,
+        stamped: impl Fn(&str) -> Generation,
     ) -> Result<(), String> {
         let mut entries = entries.peekable();
         if entries.peek().is_none() {
@@ -216,7 +224,7 @@ impl Ledger {
         file.commit()?;
         let kept = (|| {
             let tx = file.db.transaction()?;
-            put(&tx, entries, generation)?;
+            put(&tx, entries, stamped)?;
             tx.commit()
         })();
         kept.map_err(|e| file.failed(&e))
@@ -237,7 +245,7 @@ impl Ledger {
         file.commit()?;
         let settled = (|| {
             let tx = file.db.transaction()?;
-            put(&tx, entries, generation)?;
+            put(&tx, entries, |_| generation)?;
             let gone = gone(&tx, generation)?;
             tx.commit()?;
             Ok(gone)
@@ -282,18 +290,18 @@ impl Ledger {
     }
 }
 
-/// Puts each of `entries` in `db`, stamped with `generation`.
+/// Puts each of `entries` in `db`, stamped with the generation `stamped` gives its key.
 fn put<'e>(
     db: &Connection,
     entries: impl Iterator<Item = (&'e str, &'e str)>,
-    generation: Generation,
+    stamped: impl Fn(&str) -> Generation,
 ) -> rusqlite::Result<()> {
     let mut put = db.prepare_cached(
         "INSERT INTO ledger (key, entry, stamped) VALUES (?1, ?2, ?3)
          ON CONFLICT (key) DO UPDATE SET entry = excluded.entry, stamped = excluded.stamped",
     )?;
     for (key, entry) in entries {
-        put.execute(params![key, entry, generation.stored()])?;
+        put.execute(params![key, entry, stamped(key).stored()])?;
     }
     Ok(())
 }
@@ -307,6 +315,77 @@ fn gone(db: &Connection, generation: Generation) -> rusqlite::Result<Vec<String>
     )?
     .query_map(params![generation.stored(), at_most], |r| r.get(0))?
     .collect()
+}
+
+/// What a queue has read and its ledger or the leader has not been given yet. The queue holds it in its state, apart from
+/// the ledger, so a commit never waits on the ledger's file.
+#[derive(Default)]
+pub(crate) struct Unkept {
+    /// The keys committed and not yet in the ledger, with their entries.
+    pub(crate) to_keep: HashMap<String, String>,
+    /// While the ledger may hold keys that are gone: the generation those were last stamped before.
+    pub(crate) draining: Option<Generation>,
+    /// What [`take_progress`](Self::take_progress) hands out next. `added` is by key, so a key read twice is sent once.
+    pub(crate) cursor: Option<String>,
+    added: BTreeMap<String, String>,
+    removed: Vec<String>,
+}
+
+impl Unkept {
+    /// Records `key` as read at `entry`, for the ledger and the leader.
+    pub(crate) fn keep(&mut self, key: String, entry: String) {
+        self.added.insert(key.clone(), entry.clone());
+        self.to_keep.insert(key, entry);
+    }
+
+    /// Takes back what the ledger could not be given. A key committed again since then holds its newer entry.
+    pub(crate) fn put_back(&mut self, to_keep: HashMap<String, String>) {
+        for (key, entry) in to_keep {
+            self.to_keep.entry(key).or_insert(entry);
+        }
+    }
+
+    /// Forgets each key `gone` names that the leader was not given yet, which neither it nor the ledger needs. One the
+    /// leader was given goes into the ledger, and so comes out of it as removed.
+    pub(crate) fn forget(&mut self, gone: impl Fn(&str) -> bool) {
+        let to_keep = &mut self.to_keep;
+        self.added.retain(|key, _| {
+            let keep = !gone(key);
+            if !keep {
+                to_keep.remove(key);
+            }
+            keep
+        });
+    }
+
+    /// Takes a batch of the keys last stamped before `generation` out of `ledger`, to hand to the leader as removed. Err
+    /// says why the ledger could not be read, and changes nothing.
+    pub(crate) fn take_gone(&mut self, ledger: &mut Ledger, generation: Generation) -> Result<(), String> {
+        let gone = ledger.gone(generation)?;
+        self.draining = (gone.len() == GONE_AT_ONCE).then_some(generation);
+        for key in gone {
+            // A key committed but not yet put into the ledger is handed on as read; a later read that does not find it
+            // removes it.
+            if self.to_keep.contains_key(&key) {
+                continue;
+            }
+            self.added.remove(&key);
+            self.removed.push(key);
+        }
+        Ok(())
+    }
+
+    /// The change since the last call, for the leader; None when nothing changed.
+    pub(crate) fn take_progress(&mut self) -> Option<Progress> {
+        let progress = Progress {
+            cursor: self.cursor.take(),
+            added: (std::mem::take(&mut self.added).into_iter())
+                .map(|(item, entry)| LedgerEntry { item, entry })
+                .collect(),
+            removed: std::mem::take(&mut self.removed),
+        };
+        (progress != Progress::default()).then_some(progress)
+    }
 }
 
 /// Empties `folder` of what earlier runtimes' ledgers left, when a runtime starts with `folder` as its ledgers' folder.
@@ -365,7 +444,7 @@ pub(crate) mod tests {
             "nothing kept, nothing held"
         );
         ledger
-            .keep(pairs(&entries(100_000, "abc")), Generation::default())
+            .keep(pairs(&entries(100_000, "abc")), |_| Generation::default())
             .unwrap();
         assert_eq!(bank.borrowed(), 0, "a hundred thousand keys borrow nothing");
         assert!(bank.open(0).try_take(1025).is_err(), "the reserve is its own");
@@ -376,7 +455,7 @@ pub(crate) mod tests {
     fn a_stamp_tells_new_same_changed_and_again() {
         let (mut ledger, _bank) = ledger("stamp");
         let first = Generation::default();
-        ledger.keep(pairs(&entries(2, "a")), first).unwrap();
+        ledger.keep(pairs(&entries(2, "a")), |_| first).unwrap();
         let next = first.next();
         assert_eq!(ledger.stamp("key-0", "a", next), Ok(Seen::Same));
         assert_eq!(ledger.stamp("key-1", "b", next), Ok(Seen::Changed));
@@ -388,7 +467,7 @@ pub(crate) mod tests {
     fn keys_a_generation_did_not_stamp_are_gone() {
         let (mut ledger, _bank) = ledger("gone");
         let first = Generation::default();
-        ledger.keep(pairs(&entries(3, "a")), first).unwrap();
+        ledger.keep(pairs(&entries(3, "a")), |_| first).unwrap();
         let next = first.next();
         assert_eq!(ledger.stamp("key-1", "a", next), Ok(Seen::Same));
         let mut gone = ledger.gone(next).unwrap();
@@ -405,11 +484,11 @@ pub(crate) mod tests {
     fn a_gone_takes_a_bounded_batch_and_the_next_the_rest() {
         let (mut ledger, _bank) = ledger("batches");
         let first = Generation::default();
-        ledger.keep(pairs(&entries(GONE_AT_ONCE + 10, "a")), first).unwrap();
+        ledger.keep(pairs(&entries(GONE_AT_ONCE + 10, "a")), |_| first).unwrap();
         let next = first.next();
         assert_eq!(ledger.gone(next).unwrap().len(), GONE_AT_ONCE);
         let later = next.next();
-        ledger.keep([("new", "a")].into_iter(), later).unwrap();
+        ledger.keep([("new", "a")].into_iter(), |_| later).unwrap();
         assert_eq!(ledger.gone(next).unwrap().len(), 10, "the rest");
         assert!(ledger.holds("new", "a").unwrap(), "stamped since");
         assert!(ledger.gone(next).unwrap().is_empty());
@@ -419,9 +498,9 @@ pub(crate) mod tests {
     fn a_kept_key_takes_its_last_entry() {
         let (mut ledger, _bank) = ledger("last");
         let first = Generation::default();
-        ledger.keep([("k", "a"), ("k", "b")].into_iter(), first).unwrap();
+        ledger.keep([("k", "a"), ("k", "b")].into_iter(), |_| first).unwrap();
         assert!(ledger.holds("k", "b").unwrap());
-        ledger.keep([("k", "c")].into_iter(), first.next()).unwrap();
+        ledger.keep([("k", "c")].into_iter(), |_| first.next()).unwrap();
         assert!(ledger.holds("k", "c").unwrap());
         assert_eq!(
             ledger.stamp("k", "c", first.next()),
@@ -434,7 +513,7 @@ pub(crate) mod tests {
     fn a_removed_key_is_new_again() {
         let (mut ledger, _bank) = ledger("remove");
         let first = Generation::default();
-        ledger.keep(pairs(&entries(1, "a")), first).unwrap();
+        ledger.keep(pairs(&entries(1, "a")), |_| first).unwrap();
         ledger.remove("key-0").unwrap();
         ledger.remove("never kept").unwrap();
         assert_eq!(ledger.stamp("key-0", "a", first.next()), Ok(Seen::New));
@@ -446,7 +525,9 @@ pub(crate) mod tests {
         let folder = folder("drop");
         let bank = MemoryBank::new(2 * RESERVE);
         let mut ledger = Ledger::new(&folder, &bank);
-        ledger.keep([("k", "a")].into_iter(), Generation::default()).unwrap();
+        ledger
+            .keep([("k", "a")].into_iter(), |_| Generation::default())
+            .unwrap();
         let path = ledger.file.as_ref().unwrap().path.0.clone();
         assert!(path.exists());
         drop(ledger);
@@ -461,7 +542,7 @@ pub(crate) mod tests {
     fn a_settle_that_fails_partway_keeps_nothing() {
         let (mut ledger, _bank) = ledger("rollback");
         let first = Generation::default().next();
-        ledger.keep(pairs(&entries(10, "a")), first).unwrap();
+        ledger.keep(pairs(&entries(10, "a")), |_| first).unwrap();
         let file = ledger.file.as_ref().unwrap();
         let pages: i64 = file.db.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
         file.db
@@ -477,7 +558,7 @@ pub(crate) mod tests {
     #[test]
     fn stamps_share_one_transaction_that_a_gone_commits() {
         let (mut ledger, _bank) = ledger("shared");
-        ledger.keep(pairs(&entries(3, "a")), Generation::default()).unwrap();
+        ledger.keep(pairs(&entries(3, "a")), |_| Generation::default()).unwrap();
         let next = Generation::default().next();
         assert_eq!(ledger.stamp("key-0", "a", next).unwrap(), Seen::Same);
         assert_eq!(ledger.stamp("key-1", "b", next).unwrap(), Seen::Changed);

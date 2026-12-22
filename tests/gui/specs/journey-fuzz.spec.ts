@@ -12,7 +12,7 @@ import { test as base, expect, signedIn, watchRequests, type Api } from '../flee
 import { Rng, seeds } from '../fuzz';
 import { THEMES, VIEWPORTS } from '../gui-fuzz';
 import {
-  AVRO_OBJECTS,
+  BUCKETS,
   JOURNEY_SEEDS,
   PROVIDER_GROUP,
   REVIEW_GROUP,
@@ -32,11 +32,6 @@ import { FakeElasticsearch } from '../sinks';
  * `SMELTR_JOURNEY_MOVES` asks, as `just fuzz-journey` does so its seeds reach the moves that need a long way there. */
 const MOVES_PER_SEED = Number(process.env.SMELTR_JOURNEY_MOVES ?? 24);
 
-// The fake S3 checks no signature, but a worker signs with something: these, before the host's instance
-// metadata, which is not here to answer.
-process.env.AWS_ACCESS_KEY_ID = 'journey';
-process.env.AWS_SECRET_ACCESS_KEY = 'journey';
-
 // The sink and the bucket are stopped after the fleet, so no worker spends its shutdown failing to reach them.
 const test = base.extend<{ sink: FakeElasticsearch; bucket: FakeS3 }>({
   sink: async ({}, use) => {
@@ -45,7 +40,7 @@ const test = base.extend<{ sink: FakeElasticsearch; bucket: FakeS3 }>({
     await sink.stop();
   },
   bucket: async ({}, use) => {
-    const bucket = await FakeS3.start(AVRO_OBJECTS);
+    const bucket = await FakeS3.start(BUCKETS);
     await use(bucket);
     await bucket.stop();
   },

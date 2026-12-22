@@ -1,0 +1,651 @@
+//! A [`Queue`] over a table's log: each data file a commit adds is a message of its own, and an
+//! [`ObjectSource`](crate::io::object_source::ObjectSource) reads its rows. The table's format says what each read of
+//! its log finds ([`TableLog`]).
+//!
+//! ```mermaid
+//! flowchart LR
+//!   start[the start position] --> whole[every file of the table at one version]
+//!   start --> commit
+//!   whole --> commit[the files the next commit adds]
+//!   commit --> commit
+//!   whole & commit --> offer[receive: one file per message]
+//!   offer -->|every row of the file committed| ledger[the file joins the ledger]
+//!   ledger -->|every file of the read committed| cursor[the cursor moves to the next read,<br/>and the ledger drops the files]
+//! ```
+//!
+//! The rules:
+//!
+//! 1. A read is the whole table at one version, or one commit. Reads are made in the log's order, and the files of
+//!    several may be in flight at once.
+//! 2. The cursor names the oldest read that is not finished. The ledger names each file committed since, of that read
+//!    or a later one. Both go to the leader as [`Progress`], so the worker that holds the source next reads only the
+//!    files this one did not commit.
+//! 3. A read of many files is taken [`FILES_AT_ONCE`] files at a time. The log is read again for the rest, less those
+//!    in the ledger.
+//! 4. A file handed out [`MAX_LAPSES`] times and never committed is unreadable: it counts as read, and a log line says
+//!    so. One the store no longer holds stops the source instead.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::io::ledger::{Generation, Ledger, Unkept};
+use crate::io::object_source::{MAX_LAPSES, Message, ObjectRef, Queue, TableFile};
+use crate::io::{IoError, Progress};
+use crate::memory_bank::MemoryBank;
+use crate::sync::{Condvar, Mutex, MutexGuard};
+
+/// The most files of one read held at once (rule 3).
+const FILES_AT_ONCE: usize = 10_000;
+
+/// What one read of a table's log is of (rule 1). As JSON it is the source's cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Read {
+    /// Every row the table holds at this version.
+    Table(i64),
+    /// The rows this version's commit added.
+    Commit(i64),
+}
+
+impl Read {
+    fn version(self) -> i64 {
+        match self {
+            Read::Table(version) | Read::Commit(version) => version,
+        }
+    }
+}
+
+/// A table's log, as its format reads it.
+pub(crate) trait TableLog: Send + Sync {
+    /// A data file, and what its format needs to read it.
+    type File: Clone + Send;
+
+    /// What the source reads first when it has no progress. None when its start position is a time no commit has
+    /// reached yet.
+    fn start(&self) -> Result<Option<Read>, String>;
+
+    /// Calls `each` with every file `read` is of that holds rows to send, and the path that names the file in the
+    /// table. Answers false when the log has no such commit yet. Err when the log no longer holds what `read` needs.
+    fn files(&self, read: Read, each: &mut dyn FnMut(&str, Self::File)) -> Result<bool, String>;
+
+    /// How the table reads `file`.
+    fn open(&self, file: &Self::File) -> Result<TableFile, String>;
+
+    /// Whether `file` is no longer in the table's store.
+    fn gone(&self, file: &Self::File) -> Result<bool, String>;
+}
+
+/// The generation the ledger keeps a file of the read of `version` at.
+fn generation(version: i64) -> Generation {
+    Generation::at(u64::try_from(version).expect("a table's versions count up from 0"))
+}
+
+/// The version of the read that found the file `name` names, and its path in the table: `name` is the two with a `/`
+/// between, in the ledger and as a message's handle.
+fn file_of(name: &str) -> (i64, &str) {
+    let (version, path) = name.split_once('/').unwrap_or_default();
+    (version.parse().unwrap_or_default(), path)
+}
+
+/// See the module doc.
+pub(crate) struct TableQueue<L: TableLog> {
+    /// The table as its author named it.
+    name: String,
+    log: L,
+    poll_interval: Duration,
+    state: Mutex<State<L::File>>,
+    /// Taken only by a receive and [`Queue::resume`], after `state`.
+    ledger: Mutex<Ledger>,
+    /// Wakes a waiting receive when a read's last file is committed, or the source closes.
+    changed: Condvar,
+}
+
+struct State<F> {
+    /// The next read, or None before the start is known.
+    next: Option<Read>,
+    /// The reads begun and not finished, by version.
+    open: BTreeMap<i64, Open>,
+    /// Each by its name ([`file_of`]).
+    found: VecDeque<(String, F)>,
+    in_flight: HashMap<String, InFlight<F>>,
+    /// The files committed since the last receive, which puts them into the ledger.
+    read: Unkept,
+    /// When the log was last found to have no next commit.
+    ended: Option<Instant>,
+    stopping: bool,
+}
+
+/// A read begun and not finished.
+struct Open {
+    read: Read,
+    /// Its files found and not yet committed.
+    left: usize,
+    /// The log holds more of its files than were taken (rule 3).
+    more: bool,
+}
+
+/// A file handed out and not yet committed.
+struct InFlight<F> {
+    file: F,
+    /// When it is offered again unless extended.
+    until: Instant,
+    /// How many times it was handed out before and lapsed.
+    lapses: u32,
+}
+
+impl<F> State<F> {
+    /// Counts the file `name` names as read.
+    fn commit(&mut self, name: &str) {
+        if let Some(open) = self.open.get_mut(&file_of(name).0) {
+            open.left -= 1;
+        }
+        self.read.keep(name.to_string(), String::new());
+        self.finish();
+    }
+
+    /// Moves the cursor to `read`.
+    fn begin(&mut self, read: Read) {
+        self.read.cursor = Some(serde_json::to_string(&read).expect("a number serializes"));
+    }
+
+    /// Moves the cursor past each of the oldest reads that is finished, and forgets its files (rule 2).
+    fn finish(&mut self) {
+        let mut finished = None;
+        while let Some(oldest) = self.open.first_entry()
+            && oldest.get().left == 0
+            && !oldest.get().more
+        {
+            finished = Some(oldest.remove().read.version());
+        }
+        let Some(version) = finished else { return };
+        self.begin(Read::Commit(version + 1));
+        self.read.forget(|name| file_of(name).0 <= version);
+        self.read.draining = Some(generation(version + 1));
+    }
+}
+
+impl<L: TableLog> TableQueue<L> {
+    /// Reads `log`, the log of the table `name`, looking for a new commit every `poll_interval`, its ledger kept in
+    /// `ledgers` and its reserve held of `sources`.
+    pub(crate) fn new(
+        name: &str,
+        log: L,
+        poll_interval: Duration,
+        sources: &Arc<MemoryBank>,
+        ledgers: &std::path::Path,
+    ) -> TableQueue<L> {
+        TableQueue {
+            name: name.to_string(),
+            log,
+            poll_interval,
+            state: Mutex::new(State {
+                next: None,
+                open: BTreeMap::new(),
+                found: VecDeque::new(),
+                in_flight: HashMap::new(),
+                read: Unkept::default(),
+                ended: None,
+                stopping: false,
+            }),
+            ledger: Mutex::new(Ledger::new(ledgers, sources)),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State<L::File>> {
+        // Each field is whole at every point the lock is released.
+        self.state.lock()
+    }
+
+    fn failed(&self, why: &str) -> IoError {
+        IoError::transient(format!("table {}: {why}", self.name))
+    }
+
+    /// How the table reads the file `object`, of a message this queue handed out, names.
+    pub(crate) fn file(&self, object: &ObjectRef) -> Result<TableFile, String> {
+        let handle = format!("{}/{}", object.version.as_deref().unwrap_or_default(), object.key);
+        let file = (self.state().in_flight.get(&handle)).map(|f| f.file.clone());
+        self.log.open(&file.ok_or("its message lapsed")?)
+    }
+
+    /// Up to `max` files, each in flight for `visibility` from now: those that lapsed, then those found and not yet
+    /// offered.
+    fn offer(&self, max: usize, visibility: Duration) -> Vec<Message> {
+        let now = Instant::now();
+        let mut state = self.state();
+        let mut offered = Vec::new();
+        for (name, file) in state.in_flight.iter_mut().filter(|(_, f)| f.until <= now).take(max) {
+            file.lapses += 1;
+            file.until = now + visibility;
+            offered.push(self.message(name));
+        }
+        while offered.len() < max
+            && let Some((name, file)) = state.found.pop_front()
+        {
+            offered.push(self.message(&name));
+            let handed_out = InFlight {
+                file,
+                until: now + visibility,
+                lapses: 0,
+            };
+            state.in_flight.insert(name, handed_out);
+        }
+        offered
+    }
+
+    /// Counts each file handed out [`MAX_LAPSES`] times as read (rule 4). Err when the table's store no longer holds one:
+    /// its rows may be in a file that replaced it, whose commit sends none of them, so the source goes no further.
+    fn give_up(&self) -> Result<(), String> {
+        let now = Instant::now();
+        let spent: Vec<(String, L::File)> = (self.state().in_flight.iter())
+            .filter(|(_, f)| f.until <= now && f.lapses + 1 >= MAX_LAPSES)
+            .map(|(name, f)| (name.clone(), f.file.clone()))
+            .collect();
+        for (name, file) in spent {
+            let (version, path) = file_of(&name);
+            if self.log.gone(&file)? {
+                return Err(format!(
+                    "the data file {path} of version {version} was deleted before this source read it"
+                ));
+            }
+            tracing::warn!(
+                name: "table_file_unreadable", target: "sources",
+                table = %self.name,
+                version,
+                "could not read the data file {path} in {MAX_LAPSES} tries; skipping its rows"
+            );
+            self.record(&name);
+        }
+        Ok(())
+    }
+
+    fn message(&self, name: &str) -> Message {
+        let (version, path) = file_of(name);
+        Message {
+            handle: name.to_string(),
+            objects: Ok(vec![ObjectRef {
+                bucket: self.name.clone(),
+                key: path.to_string(),
+                // A path may be of two reads at once.
+                version: Some(version.to_string()),
+            }]),
+        }
+    }
+
+    /// Makes the next read of the log: the rest of a read that had more files than it took, else the read after the
+    /// last. Answers false when there is nothing to read yet.
+    fn pull(&self) -> Result<bool, String> {
+        self.settle()?;
+        let rest = |open: &Open| open.more.then_some((open.read, open.left));
+        let state = self.state();
+        let (read, waiting) = match (state.open.values().next_back().and_then(rest), state.next) {
+            (Some((_, 1..)), _) => return Ok(false),
+            (Some((read, 0)), _) | (None, Some(read)) => (Some(read), state.ended),
+            (None, None) => (None, state.ended),
+        };
+        if waiting.is_some_and(|at| at.elapsed() < self.poll_interval) {
+            return Ok(false);
+        }
+        drop(state);
+        let Some(read) = read.map_or_else(|| self.log.start(), |read| Ok(Some(read)))? else {
+            self.state().ended = Some(Instant::now());
+            return Ok(false);
+        };
+        let version = read.version();
+        let (mut files, mut more, mut unread) = (Vec::new(), false, None);
+        let there = {
+            let ledger = self.ledger.lock();
+            self.log.files(read, &mut |path, file| {
+                let name = format!("{version}/{path}");
+                match ledger.holds(&name, "") {
+                    Ok(true) => {}
+                    Ok(false) if files.len() == FILES_AT_ONCE => more = true,
+                    Ok(false) => files.push((name, file)),
+                    Err(why) => unread = Some(why),
+                }
+            })?
+        };
+        if let Some(why) = unread {
+            return Err(why);
+        }
+        let mut state = self.state();
+        if state.next.is_none() {
+            // The start is fixed from here on, whichever worker holds the source.
+            state.begin(read);
+        }
+        state.next = Some(Read::Commit(version + 1));
+        if !there {
+            state.next = Some(read);
+            state.ended = Some(Instant::now());
+            return Ok(false);
+        }
+        state.ended = None;
+        let left = files.len();
+        state.open.insert(version, Open { read, left, more });
+        state.found.extend(files);
+        state.finish();
+        Ok(true)
+    }
+
+    /// Puts what was committed since the last receive into the ledger, and takes a batch of the files of finished reads
+    /// out of it. On Err a later receive tries again.
+    fn settle(&self) -> Result<(), String> {
+        let to_keep = std::mem::take(&mut self.state().read.to_keep);
+        let entries = to_keep.iter().map(|(name, entry)| (name.as_str(), entry.as_str()));
+        let kept = (self.ledger.lock()).keep(entries, |name| generation(file_of(name).0));
+        let mut state = self.state();
+        if kept.is_err() {
+            state.read.put_back(to_keep);
+            return kept;
+        }
+        match state.read.draining {
+            Some(before) => state.read.take_gone(&mut self.ledger.lock(), before),
+            None => Ok(()),
+        }
+    }
+}
+
+impl<L: TableLog> Queue for TableQueue<L> {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The files found and not yet offered, reading the log further when there are none. With nothing in the log to
+    /// read, waits up to `wait` for the next look at it, a read to finish or the source to close, and answers nothing.
+    fn receive(&self, max: usize, wait: Duration, visibility: Duration) -> Result<Vec<Message>, IoError> {
+        loop {
+            self.give_up().map_err(|why| self.failed(&why))?;
+            let offered = self.offer(max, visibility);
+            if !offered.is_empty() || self.state().stopping {
+                return Ok(offered);
+            }
+            if !self.pull().map_err(|why| self.failed(&why))? {
+                let state = self.state();
+                let due = state.ended.map_or(wait, |at| {
+                    (at + self.poll_interval).saturating_duration_since(Instant::now())
+                });
+                let committed = state.read.to_keep.len();
+                let _ = (self.changed).wait_timeout_while(state, wait.min(due), |s| {
+                    !s.stopping && s.read.to_keep.len() == committed
+                });
+                return Ok(Vec::new());
+            }
+        }
+    }
+
+    /// In flight for `visibility` from now; zero offers it again on the next receive and counts a lapse, unless the
+    /// source is closing.
+    fn extend(&self, handles: &[String], visibility: Duration) -> Vec<(String, String)> {
+        let until = Instant::now() + visibility;
+        let mut state = self.state();
+        for handle in handles {
+            // One no longer in flight is committed: nothing is left to extend.
+            if let Some(f) = state.in_flight.get_mut(handle) {
+                f.until = until;
+            }
+        }
+        Vec::new()
+    }
+
+    fn record(&self, handle: &str) -> bool {
+        let mut state = self.state();
+        if state.in_flight.remove(handle).is_some() {
+            state.commit(handle);
+            self.changed.notify_all();
+        }
+        false
+    }
+
+    /// Nothing is deleted: `record` answers false for every message.
+    fn delete(&self, _: &[String]) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    fn take_progress(&self) -> Option<Progress> {
+        self.state().read.take_progress()
+    }
+
+    fn resume(&self, from: Progress) -> Result<(), IoError> {
+        let Some(cursor) = from.cursor else {
+            return Ok(());
+        };
+        let read: Read =
+            serde_json::from_str(&cursor).map_err(|e| self.failed(&format!("its progress {cursor:?}: {e}")))?;
+        let mut state = self.state();
+        state.next = Some(read);
+        state.read.to_keep = (from.added.into_iter()).map(|kept| (kept.item, kept.entry)).collect();
+        // What a finished read left behind is of an earlier version than the cursor's.
+        state.read.draining = Some(generation(read.version()));
+        drop(state);
+        self.settle().map_err(|why| self.failed(&why))
+    }
+
+    fn stop(&self) {
+        self.state().stopping = true;
+        self.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::heartbeat::LedgerEntry;
+    use crate::io::ledger::GONE_AT_ONCE;
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// A log of `whole` files at version 0 and `commits`' files after it, read and never opened.
+    struct Listed {
+        whole: usize,
+        commits: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl TableLog for Listed {
+        type File = ();
+
+        fn start(&self) -> Result<Option<Read>, String> {
+            Ok(Some(Read::Table(0)))
+        }
+
+        fn files(&self, read: Read, each: &mut dyn FnMut(&str, ())) -> Result<bool, String> {
+            let files = match read {
+                Read::Table(_) => self.whole,
+                Read::Commit(version) => match self.commits.lock().get(usize::try_from(version).unwrap() - 1) {
+                    Some(&files) => files,
+                    None => return Ok(false),
+                },
+            };
+            (0..files).for_each(|at| each(&format!("part/{at}"), ()));
+            Ok(true)
+        }
+
+        fn open(&self, _: &()) -> Result<TableFile, String> {
+            Err("no test opens a file".to_string())
+        }
+
+        fn gone(&self, _: &()) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    fn queue(whole: usize, commits: &Arc<Mutex<Vec<usize>>>) -> TableQueue<Listed> {
+        let log = Listed {
+            whole,
+            commits: commits.clone(),
+        };
+        let ledgers = crate::io::ledger::tests::folder("table-source");
+        TableQueue::new("t", log, Duration::ZERO, &MemoryBank::new(1 << 30), &ledgers)
+    }
+
+    fn commits(files: &[usize]) -> Arc<Mutex<Vec<usize>>> {
+        Arc::new(Mutex::new(files.to_vec()))
+    }
+
+    /// The handles of one receive.
+    fn receive<L: TableLog>(queue: &TableQueue<L>, max: usize, visibility: Duration) -> Vec<String> {
+        let messages = queue.receive(max, Duration::ZERO, visibility).unwrap();
+        messages.into_iter().map(|m| m.handle).collect()
+    }
+
+    /// What the leader holds after `change`: removals apply first.
+    fn keep(leader: &mut (Option<String>, BTreeSet<String>), change: Option<Progress>) {
+        let Some(change) = change else { return };
+        for item in &change.removed {
+            leader.1.remove(item);
+        }
+        leader.1.extend(change.added.into_iter().map(|e| e.item));
+        leader.0 = change.cursor.or(leader.0.take());
+    }
+
+    fn resumed(leader: &(Option<String>, BTreeSet<String>)) -> Progress {
+        Progress {
+            cursor: leader.0.clone(),
+            added: (leader.1.iter())
+                .map(|item| LedgerEntry {
+                    item: item.clone(),
+                    entry: String::new(),
+                })
+                .collect(),
+            removed: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_cursor_waits_for_the_oldest_read_and_the_ledger_names_what_is_past_it() {
+        let commits = commits(&[2, 1]);
+        let queue = queue(1, &commits);
+        assert_eq!(receive(&queue, 10, HOUR), ["0/part/0"]);
+        assert_eq!(receive(&queue, 10, HOUR), ["1/part/0", "1/part/1"]);
+        assert_eq!(receive(&queue, 10, HOUR), ["2/part/0"]);
+        let mut leader = Default::default();
+        queue.record("2/part/0");
+        queue.record("1/part/1");
+        keep(&mut leader, queue.take_progress());
+        assert_eq!(leader.0.as_deref(), Some(r#"{"table":0}"#));
+        assert_eq!(leader.1, ["1/part/1", "2/part/0"].map(String::from).into());
+        queue.record("0/part/0");
+        queue.record("1/part/0");
+        // The receive puts what was committed into the ledger and takes finished reads out of it.
+        assert!(receive(&queue, 10, HOUR).is_empty());
+        keep(&mut leader, queue.take_progress());
+        assert_eq!(leader, (Some(r#"{"commit":3}"#.to_string()), BTreeSet::new()));
+    }
+
+    #[test]
+    fn a_read_of_more_files_than_are_held_at_once_is_read_whole() {
+        let files = 2 * FILES_AT_ONCE + 7;
+        let commits = commits(&[1]);
+        let queue = queue(files, &commits);
+        let mut leader = Default::default();
+        let mut read = BTreeSet::new();
+        for _ in 0..files {
+            for handle in receive(&queue, 1000, HOUR) {
+                assert!(!queue.record(&handle), "nothing is left to delete");
+                assert!(read.insert(handle));
+            }
+            if read.len() > files {
+                break;
+            }
+        }
+        assert_eq!(read.len(), files + 1);
+        for _ in 0..files / GONE_AT_ONCE + 2 {
+            assert!(receive(&queue, 10, HOUR).is_empty());
+        }
+        keep(&mut leader, queue.take_progress());
+        assert_eq!(leader, (Some(r#"{"commit":2}"#.to_string()), BTreeSet::new()));
+    }
+
+    #[test]
+    fn a_file_that_keeps_lapsing_is_given_up_and_the_cursor_goes_on() {
+        let queue = queue(1, &commits(&[]));
+        for _ in 0..MAX_LAPSES {
+            assert_eq!(receive(&queue, 10, Duration::ZERO), ["0/part/0"]);
+        }
+        assert!(receive(&queue, 10, Duration::ZERO).is_empty());
+        let cursor = queue.take_progress().unwrap().cursor;
+        assert_eq!(cursor.as_deref(), Some(r#"{"commit":1}"#));
+    }
+
+    /// The queue's offline fuzzer: commits of any number of files arrive while files are handed out, committed in any
+    /// order, lapse, and move to another worker with what the leader last heard. Every file is committed, and none is
+    /// handed out again once the leader has heard of it.
+    #[test]
+    fn a_table_fuzz_reads_every_file_across_workers() {
+        use crate::fuzz::{Coverage, Rng};
+        let mut coverage = Coverage::new(["lapsed", "moved", "moved unheard", "empty commit", "finished late"]);
+        crate::fuzz::run(0..200, |seed| {
+            let mut rng = Rng::seeded(seed);
+            let whole = rng.below(6);
+            let commits = commits(&[]);
+            let mut queue = queue(whole, &commits);
+            let mut leader = (None, BTreeSet::new());
+            let (mut held, mut read, mut heard): (Vec<String>, BTreeSet<String>, BTreeSet<String>) = Default::default();
+            let mut expected: BTreeSet<String> = (0..whole).map(|at| format!("0/part/{at}")).collect();
+            let mut committing = true;
+            for step in 0.. {
+                if step > 2_000 {
+                    return Err(format!(
+                        "{:?} never came",
+                        expected.difference(&read).collect::<Vec<_>>()
+                    ));
+                }
+                committing &= step < 60;
+                match rng.below(8) {
+                    0 if committing => {
+                        let files = rng.below(5);
+                        let version = commits.lock().len() + 1;
+                        if files == 0 {
+                            coverage.reach("empty commit");
+                        }
+                        expected.extend((0..files).map(|at| format!("{version}/part/{at}")));
+                        commits.lock().push(files);
+                    }
+                    1 | 2 if !held.is_empty() => {
+                        let handle = held.swap_remove(rng.below(held.len()));
+                        if held.iter().any(|h| file_of(h) < file_of(&handle)) {
+                            coverage.reach("finished late");
+                        }
+                        queue.record(&handle);
+                        read.insert(handle);
+                    }
+                    3 if !held.is_empty() && rng.chance(4) => {
+                        coverage.reach("lapsed");
+                        let handle = held.swap_remove(rng.below(held.len()));
+                        queue.extend(&[handle], Duration::ZERO);
+                    }
+                    4 => {
+                        keep(&mut leader, queue.take_progress());
+                        heard = read.clone();
+                    }
+                    5 if rng.chance(6) => {
+                        coverage.reach(if heard == read { "moved" } else { "moved unheard" });
+                        queue = super::tests::queue(whole, &commits);
+                        queue.resume(resumed(&leader)).unwrap();
+                        held.clear();
+                        // What the leader never heard of is read again.
+                        read = heard.clone();
+                    }
+                    _ => {
+                        for handle in receive(&queue, 1 + rng.below(4), HOUR) {
+                            if heard.contains(&handle) {
+                                return Err(format!("{handle} was read, and the leader had heard of it"));
+                            }
+                            if held.contains(&handle) {
+                                return Err(format!("{handle} is in flight, and was handed out again"));
+                            }
+                            held.push(handle);
+                        }
+                    }
+                }
+                if !committing && read == expected {
+                    return Ok(());
+                }
+            }
+            unreachable!("the steps end")
+        });
+        coverage.assert_complete();
+    }
+}

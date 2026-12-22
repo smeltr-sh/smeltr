@@ -666,6 +666,14 @@ pub fn sql_connection(source: &SourceDto) -> Option<crate::io::settings::SqlData
     Some(sql_database(&sql.connection, kind))
 }
 
+/// The Delta table `source` reads, as [`sql_connection`] answers for a database.
+pub(crate) fn delta_table(source: &SourceDto) -> Option<crate::io::settings::DeltaSourceConfig> {
+    match source.kind.spec().to_kind() {
+        SourceKind::Delta(delta) => Some(delta),
+        _ => None,
+    }
+}
+
 /// `name` is the DTO's `id`: v1 has no separate display label.
 fn to_source(dto: &SourceDto, id: SourceId) -> SourceConfig {
     let mut kind = dto.kind.spec().to_kind();

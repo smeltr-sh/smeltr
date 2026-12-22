@@ -104,7 +104,8 @@ to one of them. The leader keeps each assignment where it is, and spreads new
 ones across the group's workers. The assigned worker reads; the others read
 nothing. The source's progress is what every destination has acknowledged: a **cursor**, one position, where the source's
 own protocol orders what it holds, or a **ledger**, the items it has read,
-where nothing does. The assigned worker reports progress on its next
+where nothing does. A table source has both: its cursor is the oldest commit it has not finished, and its
+ledger the data files it has read of that commit and later ones. The assigned worker reports progress on its next
 heartbeat, and the leader keeps it, taking it only from the assigned worker:
 the cursor in `leader.db`, and the ledger in `ledgers.db`, a store of its own,
 so a heartbeat's ledger never makes anything in `leader.db` wait. A ledger is

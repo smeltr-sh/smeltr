@@ -134,13 +134,18 @@ impl By {
                 "a column is {from} in a file and {to} in the table, which does not widen it so"
             ));
         }
-        let fails = arrow_cast::CastOptions {
-            safe: false,
-            ..Default::default()
-        };
-        arrow_cast::cast_with_options(array, to, &fails)
-            .map_err(|e| format!("a column is {from} in a file and {to} in the table: {e}"))
+        cast(array, to)
     }
+}
+
+/// Returns `array`, a file's column, as the table's type `to`. Err when a value does not fit it.
+fn cast(array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
+    let fails = arrow_cast::CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    arrow_cast::cast_with_options(array, to, &fails)
+        .map_err(|e| format!("a column is {} in a file and {to} in the table: {e}", array.data_type()))
 }
 
 /// Returns the key and value fields of `entries`, a map's entry struct, renamed to `to`'s names and given `to`'s
@@ -276,6 +281,10 @@ pub(crate) struct Reading<'a, K> {
     pub(crate) by: &'a By,
     /// The most rows a batch holds.
     pub(crate) rows_per_batch: usize,
+    /// Whether a timestamp of any unit is read into a timestamp column of the table, one with no zone being in UTC.
+    /// Writers store a table's timestamps in units and with zones the table's own type does not name. A rewrite, which
+    /// would drop what a finer unit holds, leaves this off and refuses such a file.
+    pub(crate) any_timestamp: bool,
     /// Which rows of a batch of `schema` to keep of those `input` does not delete, or None for all of them.
     pub(crate) kept: K,
 }
@@ -314,7 +323,16 @@ impl<K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>> Reading<'_, K>
 
     /// The live rows of `batch`, whose first row is at position `from` of its file, as rows of `table`.
     fn live(&self, batch: RecordBatch, from: u64, table: &Arrow) -> Result<RecordBatch, String> {
-        let batch = (self.by).conform(&(Arc::new(StructArray::from(batch)) as ArrayRef), table)?;
+        let batch: ArrayRef = Arc::new(StructArray::from(batch));
+        let batch = conform(&batch, table, self.by, &|array, to| match (array.data_type(), to) {
+            (Arrow::Timestamp(_, zone), Arrow::Timestamp(unit, _)) if self.any_timestamp => {
+                let units = cast(array, &Arrow::Timestamp(*unit, zone.clone()))?;
+                // A file's timestamp is in UTC, or has no zone and is read as if it were, so its count stands.
+                let zoned = units.into_data().into_builder().data_type(to.clone()).build();
+                zoned.map(arrow_array::make_array).map_err(|e| e.to_string())
+            }
+            _ => self.by.widen(array, to),
+        })?;
         let mut columns = batch.as_struct().columns().to_vec();
         for inherited in &self.input.inherited {
             columns[inherited.column] = filled(&columns[inherited.column], inherited, from);
@@ -376,6 +394,7 @@ pub(crate) fn rewrite(
             schema,
             by,
             rows_per_batch: table::ROWS_PER_BATCH,
+            any_timestamp: false,
             kept: |batch: &RecordBatch| kept(at, batch),
         };
         let mut read = objects.memory.grant();
@@ -471,6 +490,10 @@ mod tests {
         let mut writer = parquet::arrow::ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
         writer.write(batch).unwrap();
         writer.close().unwrap();
+        put_bytes(objects, name, bytes)
+    }
+
+    fn put_bytes(objects: &Objects, name: &str, bytes: Vec<u8>) -> Input {
         let size = bytes.len() as u64;
         let path = Path::from(name);
         objects
@@ -726,6 +749,73 @@ mod tests {
         (batches, most)
     }
 
+    /// Spark stores a timestamp as INT96 unless told otherwise, and Trino in milliseconds with no zone. A date past 2262
+    /// has no count of nanoseconds in 64 bits.
+    #[test]
+    fn a_timestamp_of_any_unit_is_read_as_the_tables_and_a_rewrite_refuses_it() {
+        use parquet::data_type::{Int64Type as Longs, Int96, Int96Type};
+        const MESSAGE: &str = "message m { optional int96 spark; optional int64 trino (TIMESTAMP(MILLIS,false));
+                               optional group within { optional int64 n; optional int96 at; } }";
+        const END_OF_9999: i64 = 253_402_300_799_000_000;
+        let objects = objects();
+        let mut bytes = Vec::new();
+        let schema = Arc::new(parquet::schema::parser::parse_message_type(MESSAGE).unwrap());
+        let mut writer =
+            parquet::file::writer::SerializedFileWriter::new(&mut bytes, schema, Default::default()).unwrap();
+        let mut group = writer.next_row_group().unwrap();
+        // The last second of the year 9999: its nanoseconds in the day, then its Julian day.
+        let (nanos, day) = (86_399_000_000_000u64, 2_440_588 + 2_932_896);
+        let mut last = Int96::new();
+        last.set_data(nanos as u32, (nanos >> 32) as u32, day);
+        for depth in [1, 1, 2, 2] {
+            let mut column = group.next_column().unwrap().unwrap();
+            match column.untyped() {
+                parquet::column::writer::ColumnWriter::Int96ColumnWriter(_) => {
+                    column.typed::<Int96Type>().write_batch(&[last], Some(&[depth]), None)
+                }
+                _ => column.typed::<Longs>().write_batch(&[7], Some(&[depth]), None),
+            }
+            .unwrap();
+            column.close().unwrap();
+        }
+        group.close().unwrap();
+        writer.close().unwrap();
+        let input = put_bytes(&objects, "t/a.parquet", bytes);
+
+        let utc = |name: &str| {
+            Field::new(
+                name,
+                Arrow::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            )
+        };
+        let within = Field::new("within", Arrow::Struct(vec![longs("n"), utc("at")].into()), true);
+        let schema = Arc::new(ArrowSchema::new(vec![utc("spark"), utc("trino"), within]));
+        let by = By::Name {
+            initial: HashMap::new(),
+        };
+        let reading = |any_timestamp| Reading {
+            input: &input,
+            schema: &schema,
+            by: &by,
+            rows_per_batch: table::ROWS_PER_BATCH,
+            any_timestamp,
+            kept: |_: &RecordBatch| Ok(None),
+        };
+        let (batches, _) = read(&objects, reading(true));
+        let micros = |column: &ArrayRef| {
+            column
+                .as_primitive::<arrow_array::types::TimestampMicrosecondType>()
+                .value(0)
+        };
+        assert_eq!(micros(batches[0].column(0)), END_OF_9999);
+        assert_eq!(micros(batches[0].column(1)), 7_000);
+        assert_eq!(micros(batches[0].column(2).as_struct().column(1)), END_OF_9999);
+
+        let refused = reading(false).rows(&objects, |_| Ok::<_, String>(()), |_| Ok(()));
+        assert!(refused.unwrap_err().contains("does not widen it so"));
+    }
+
     #[test]
     fn only_the_columns_asked_for_are_fetched() {
         const UNREAD: usize = 1 << 20;
@@ -749,6 +839,7 @@ mod tests {
                     initial: HashMap::new(),
                 },
                 rows_per_batch: table::ROWS_PER_BATCH,
+                any_timestamp: false,
                 kept: |_: &RecordBatch| Ok(None),
             },
         );
@@ -774,6 +865,7 @@ mod tests {
                     initial: HashMap::from([("new".to_string(), nine)]),
                 },
                 rows_per_batch: table::ROWS_PER_BATCH,
+                any_timestamp: false,
                 kept: |_: &RecordBatch| Ok(None),
             },
         );
@@ -877,10 +969,10 @@ mod tests {
         assert!(widens(&delta, dates(), Arrow::Timestamp(Microsecond, None)));
         assert!(!widens(&delta, dates(), Arrow::Timestamp(Nanosecond, None)));
         assert!(widens(&iceberg, dates(), Arrow::Timestamp(Nanosecond, None)));
-        // An INT96 timestamp reads as nanoseconds, which neither format narrows to microseconds.
-        let int96 = Arc::new(arrow_array::TimestampNanosecondArray::from(vec![7])) as ArrayRef;
-        assert!(!widens(&delta, int96.clone(), Arrow::Timestamp(Microsecond, None)));
-        assert!(!widens(&iceberg, int96, Arrow::Timestamp(Microsecond, None)));
+        // Neither format narrows nanoseconds to microseconds.
+        let nanos = Arc::new(arrow_array::TimestampNanosecondArray::from(vec![7])) as ArrayRef;
+        assert!(!widens(&delta, nanos.clone(), Arrow::Timestamp(Microsecond, None)));
+        assert!(!widens(&iceberg, nanos, Arrow::Timestamp(Microsecond, None)));
     }
 
     #[test]

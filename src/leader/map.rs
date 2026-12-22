@@ -102,6 +102,7 @@ impl From<&crate::io::settings::SourceKind> for System {
                 crate::io::settings::SqlDatabase::Postgres(_) => System::Postgres,
                 crate::io::settings::SqlDatabase::MySql(_) => System::MySql,
             },
+            SourceKind::Delta(_) => System::Delta,
         }
     }
 }

@@ -5,22 +5,19 @@
 //! Before each commit the log is read since the checkpoint, and a group another writer removed or gave a deletion
 //! vector meanwhile is left as it is; the file written for it is an orphan file, which orphan-file removal deletes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
 use arrow_array::{Array, ArrayRef, StringArray};
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
-use roaring::RoaringTreemap;
 use serde_json::{Value, json};
 
 use super::{DeltaMaintainer, Fit, add_action, fits, high_water_mark, size_bytes};
 use crate::core::time::now_millis;
 use crate::io::compact::{self, By, Inherited, Input};
-use crate::io::delta::checkpoint::{self, to_json};
-use crate::io::delta::log::{
-    Action, Checkpoint, DeletionVector, DomainMetadata, FileAction, Snapshot, commit_name, each_since, line,
-};
+use crate::io::delta::checkpoint;
+use crate::io::delta::log::{Action, Checkpoint, DomainMetadata, Live, Snapshot, commit_name, each_since, line};
 use crate::io::delta::schema::file_field;
 use crate::io::files::{DataFile, MAX_CONFLICT_RETRIES, Partition};
 use crate::io::parquet::{FileWriter, WriteOptions};
@@ -40,22 +37,6 @@ pub(super) struct LiveFiles {
     /// Each file's add action, as the checkpoint has it.
     pub(super) files: Vec<(Live, Value)>,
     pub(super) held: MemoryGrant,
-}
-
-/// A live data file, as the checkpoint's add action has it.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Live {
-    path: String,
-    #[serde(default)]
-    partition_values: BTreeMap<String, Option<String>>,
-    size: u64,
-    #[serde(default)]
-    deletion_vector: Option<DeletionVector>,
-    #[serde(default)]
-    base_row_id: Option<i64>,
-    #[serde(default)]
-    default_row_commit_version: Option<i64>,
 }
 
 impl DeltaMaintainer {
@@ -98,25 +79,17 @@ impl DeltaMaintainer {
     pub(super) fn live_files(&self, fit: &Fit, checkpoint: &Checkpoint) -> Result<LiveFiles, String> {
         let mut changed = HashSet::new();
         each_since(&self.log, &fit.snapshot, |action, _| {
-            changed.insert(path_of(action).to_string());
+            changed.insert(action.path().to_string());
             Ok(())
         })?;
         let mut files = Vec::new();
         let mut held = self.log.grant();
-        checkpoint::for_each_file_batch(&self.log, checkpoint, |batch| {
-            let Some(adds) = batch.column_by_name("add") else {
-                return Ok(());
-            };
-            for row in (0..adds.len()).filter(|&row| adds.is_valid(row)) {
-                let add = to_json(adds, row)?;
-                let live: Live =
-                    serde_json::from_value(add.clone()).map_err(|e| format!("an add action of a checkpoint: {e}"))?;
-                if !changed.contains(&live.path) {
-                    // The add's JSON text stands in for the size of its parsed copy, which is not measured.
-                    let bytes = add.to_string().len() + size_of::<Live>();
-                    self.log.objects().grow(&mut held, bytes)?;
-                    files.push((live, add));
-                }
+        checkpoint::for_each_live(&self.log, checkpoint, |live, add| {
+            if !changed.contains(&live.path) {
+                // The add's JSON text stands in for the size of its parsed copy, which is not measured.
+                let bytes = add.to_string().len() + size_of::<Live>();
+                self.log.objects().grow(&mut held, bytes)?;
+                files.push((live, add));
             }
             Ok(())
         })?;
@@ -132,21 +105,8 @@ impl DeltaMaintainer {
         // Holds the group's deletion vectors until the group is rewritten.
         let mut vectors_held = objects.memory.grant();
         for (live, _) in group {
-            let path = checkpoint::object(&self.root, &live.path)?;
-            let deleted = match &live.deletion_vector {
-                Some(dv) => checkpoint::deleted_rows(&self.log, &self.root, dv)?,
-                None => RoaringTreemap::new(),
-            };
-            objects.grow(&mut vectors_held, deleted.serialized_size())?;
-            inputs.push((
-                Input {
-                    path,
-                    size: live.size,
-                    deleted,
-                    inherited: Vec::new(),
-                },
-                live,
-            ));
+            let input = checkpoint::input(&self.log, &self.root, live, &mut vectors_held)?;
+            inputs.push((input, live));
         }
         // The table's columns, in its order, as its files hold them. A partition column's values are in the log, and
         // in each file too when the table materializes them. A file another writer wrote may not hold them.
@@ -225,7 +185,7 @@ impl DeltaMaintainer {
             fit.advance(&self.log)?;
             let mut touched = false;
             each_since(&self.log, &fit.snapshot, |action, _| {
-                touched |= paths.contains(&path_of(action));
+                touched |= paths.contains(&action.path());
                 Ok(())
             })?;
             if touched {
@@ -307,7 +267,7 @@ fn materialized(snapshot: &Snapshot) -> (Option<String>, Option<String>) {
 /// the same way
 /// (https://github.com/delta-io/delta-kernel-rs/blob/e3581cf0079cd1353fb68c5b2fb53f974ead40fb/kernel/src/expressions/scalars.rs#L1015).
 /// Err when `value` does not parse as the type of `to`.
-fn partition_value(value: Option<&str>, to: &Arrow) -> Result<ArrayRef, String> {
+pub(crate) fn partition_value(value: Option<&str>, to: &Arrow) -> Result<ArrayRef, String> {
     let value = value.filter(|v| !v.is_empty());
     let fails = arrow_cast::CastOptions {
         safe: false,
@@ -325,11 +285,6 @@ fn partition_value(value: Option<&str>, to: &Arrow) -> Result<ArrayRef, String> 
         .into_builder()
         .data_type(to.clone());
     Ok(arrow_array::make_array(utc.build().map_err(|e| e.to_string())?))
-}
-
-/// The path of the file `action` adds or removes.
-fn path_of(action: &FileAction) -> &str {
-    action.key.split('\0').next().unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 use crate::core::buffer::BufferPool;
 use crate::core::column::DataType;
+use crate::io::sql_source::Described;
 use crate::io::{DecodedBatch, SourceRecord};
 use crate::plan::fields::SourceMeta;
 use std::sync::Arc;
@@ -87,6 +88,9 @@ pub fn run_cold_capture(
     };
     if cold.config.kind.sql().is_some() {
         return run_sql_capture(&cold, registry, secrets);
+    }
+    if let Some(table) = crate::config_file::delta_table(&cold.config) {
+        return run_table_capture(&cold, registry, secrets, table);
     }
 
     let loaded = match source_config_of(cold.config.clone()) {
@@ -183,17 +187,20 @@ pub fn run_cold_capture(
     drive(&cold, source.as_mut(), &meta, writers, &metrics, None);
 }
 
+/// Whether a source read once is done: None while it still reads, and Err for what it could not read.
+type ReadOnce<S> = fn(&S) -> Option<Result<(), String>>;
+
 /// Poll `source` into `cold`'s session until the session closes or a deployment starts reading the source. A session
 /// that reads its source itself (`CaptureInvitation::reads_source_itself`) reads on whatever is deployed. An SQL Run
-/// passes `run`, and ends once `run` says it has read all it reads; a connection error ends it with that as the
-/// reason. `writers` are the schemas an Avro source's payloads name.
+/// or a table's Read columns passes `run`, and ends once `run` answers, as it does when all it reads is read; its Err, or
+/// a connection error, is then the reason it ends. `writers` are the schemas an Avro source's payloads name.
 fn drive<S: crate::io::Source + ?Sized>(
     cold: &Cold,
     source: &mut S,
     meta: &SourceMeta,
     writers: Option<Arc<crate::io::avro::Writers>>,
     metrics: &crate::metrics::MetricsHandle,
-    run: Option<fn(&S) -> bool>,
+    run: Option<ReadOnce<S>>,
 ) {
     let session = &cold.admitted.invitation.session;
     // A sample holds everything its source set, read or not.
@@ -227,11 +234,11 @@ fn drive<S: crate::io::Source + ?Sized>(
             return;
         }
         if records.is_empty() {
-            if run.is_some_and(|read| read(source)) {
-                cold.end();
-                return;
+            match run.and_then(|read| read(source)) {
+                Some(Ok(())) => return cold.end(),
+                Some(Err(why)) => return cold.fail(why),
+                None => continue,
             }
-            continue;
         }
         // The decode ingest would have done, with this source's own encoding: a captured record is text, however it
         // was captured.
@@ -305,7 +312,6 @@ fn run_sql_capture_on<D: crate::io::sql_source::Driver + 'static>(
     let (kind, sql) = dto.kind.sql().expect("only an SQL source is run here");
     // Every mode reads what the capture wants a poll: Run shows the query's first rows, never its whole result.
     let wanted = u32::try_from(invitation.max_matches).unwrap_or(u32::MAX).max(1);
-    let declared: Vec<String> = sql.fields.iter().map(|f| f.name.clone()).collect();
     let poll_interval = std::time::Duration::from_secs(sql.poll_interval_secs.0);
     let typed: Vec<(String, DataType)> = (sql.fields.iter())
         .filter_map(|f| {
@@ -328,27 +334,11 @@ fn run_sql_capture_on<D: crate::io::sql_source::Driver + 'static>(
         Ok(described) => described,
         Err(why) => return cold.fail(why),
     };
-    let columns: Vec<crate::heartbeat::SqlColumn> = described
-        .iter()
-        .map(|d| crate::heartbeat::SqlColumn {
-            name: d.name.clone(),
-            database_type: d.database_type.clone(),
-            suggested: d.suggested.as_ref().unwrap_or(&DataType::Str).spell(),
-            table: d.table.clone(),
-            unique: d.unique,
-        })
-        .collect();
-
-    // A query edited since its fields were declared may no longer return them. Run reads it as one that declares
-    // none, so its author sees the new columns rather than a poll that refuses them.
-    let declares_none = declared.is_empty() || !declared.iter().all(|name| described.iter().any(|d| &d.name == name));
+    let declares_none = declares_none(sql.fields.iter().map(|f| f.name.as_str()), &described);
 
     // The source as it would run, but from the beginning and a capture's worth at a time.
     let (mut config, meta) = if declares_none {
-        let fields: Vec<(String, DataType)> = described
-            .iter()
-            .map(|d| (d.name.clone(), d.suggested.clone().unwrap_or(DataType::Str)))
-            .collect();
+        let fields = every_field(&described);
         let meta = match kind.meta().declaring(fields.clone()) {
             Ok(meta) => meta,
             Err(why) => return cold.fail(format!("the query's columns cannot be fields: {why}")),
@@ -413,12 +403,84 @@ fn run_sql_capture_on<D: crate::io::sql_source::Driver + 'static>(
         None => None,
     };
     source.read_at_most(wanted);
-    cold.describe(
-        crate::heartbeat::SqlRun { columns, verdict },
-        declares_none.then(|| meta.clone()),
-    );
+    cold.describe(&described, verdict, declares_none.then(|| meta.clone()));
     let metrics = crate::metrics::MetricsHandle::new(registry.clone(), CAPTURE_LABEL);
-    drive(cold, &mut source, &meta, None, &metrics, Some(SqlSource::read_once));
+    let read_once = |source: &SqlSource<D>| source.read_once().then_some(Ok(()));
+    drive(cold, &mut source, &meta, None, &metrics, Some(read_once));
+}
+
+/// Whether a capture reads every column of `described` rather than the fields its source declares: it declares none,
+/// or its query or table was changed since and no longer has them, so its author sees the new columns rather than a
+/// poll that refuses them.
+fn declares_none<'a>(mut declared: impl ExactSizeIterator<Item = &'a str>, described: &[Described]) -> bool {
+    declared.len() == 0 || !declared.all(|name| described.iter().any(|d| d.name == name))
+}
+
+/// Every column of `described` as a field.
+fn every_field(described: &[Described]) -> Vec<(String, DataType)> {
+    (described.iter())
+        .map(|d| (d.name.clone(), d.suggested.clone().unwrap_or(DataType::Str)))
+        .collect()
+}
+
+/// Read columns: the capture of a source that reads a table, `table` as its author has it now.
+fn run_table_capture(
+    cold: &Cold,
+    registry: &Arc<crate::metrics::Metrics>,
+    secrets: &crate::io::secrets::HeldSecrets,
+    table: crate::io::settings::DeltaSourceConfig,
+) {
+    use crate::io::delta::source::DeltaLog;
+    let mut secrets = secrets.clone();
+    secrets.take(cold.admitted.invitation.secrets.clone());
+    let table = crate::io::settings::DeltaSourceConfig {
+        start: crate::io::settings::StartPosition::Earliest,
+        // It ends once a look finds nothing more, which a receive answers after waiting this long for the next look.
+        poll_interval: POLL_TIMEOUT,
+        ..table
+    };
+    // A capture's source holds only its reserve.
+    let bank = crate::memory_bank::MemoryBank::new(0);
+    let opened = crate::io::objects::runtime()
+        .and_then(|runtime| DeltaLog::open(&table, cold.config.loaded_tls().as_ref(), &secrets, &bank, runtime));
+    match opened {
+        Ok(log) => run_table_capture_on(cold, registry, log, table, &bank),
+        Err(e) => cold.fail(format!("opening the source failed: {e}")),
+    }
+}
+
+/// `run_table_capture` once `table`'s log is open. It reports the table's columns beside its first rows, and reads
+/// every column when the source declares no fields yet.
+fn run_table_capture_on(
+    cold: &Cold,
+    registry: &Arc<crate::metrics::Metrics>,
+    log: crate::io::delta::source::DeltaLog,
+    table: crate::io::settings::DeltaSourceConfig,
+    bank: &Arc<crate::memory_bank::MemoryBank>,
+) {
+    let described = match log.describe() {
+        Ok(described) => described,
+        Err(why) => return cold.fail(why),
+    };
+    let declares_none = declares_none(table.fields.iter().map(|(name, _)| name.as_str()), &described);
+    let (fields, meta) = if declares_none {
+        let fields = every_field(&described);
+        match SourceMeta::DELTA.declaring(fields.clone()) {
+            Ok(meta) => (fields.into(), meta),
+            Err(why) => return cold.fail(format!("the table's columns cannot be fields: {why}")),
+        }
+    } else {
+        (table.fields, table.meta)
+    };
+    // A capture commits nothing, so its source keeps no ledger.
+    let mut source = match crate::io::delta::source::source(log.reading(fields), bank, &std::env::temp_dir()) {
+        Ok(source) => source,
+        Err(e) => return cold.fail(format!("opening the source failed: {e}")),
+    };
+    cold.describe(&described, None, declares_none.then(|| meta.clone()));
+    let metrics = crate::metrics::MetricsHandle::new(registry.clone(), CAPTURE_LABEL);
+    let read_once = crate::io::object_source::ObjectSource::read_once;
+    drive(cold, &mut source, &meta, None, &metrics, Some(read_once));
 }
 
 /// A session this worker reads a source of its own for, and the source as it reads it (`cold_source_config`). Built
@@ -442,7 +504,22 @@ impl Cold<'_> {
         self.captures.offer(self.admitted, records, meta, decoded)
     }
 
-    fn describe(&self, run: crate::heartbeat::SqlRun, meta: Option<SourceMeta>) {
+    fn describe(
+        &self,
+        described: &[Described],
+        verdict: Option<crate::heartbeat::SqlVerdict>,
+        meta: Option<SourceMeta>,
+    ) {
+        let columns = (described.iter())
+            .map(|d| crate::heartbeat::SqlColumn {
+                name: d.name.clone(),
+                database_type: d.database_type.clone(),
+                suggested: d.suggested.as_ref().unwrap_or(&DataType::Str).spell(),
+                table: d.table.clone(),
+                unique: d.unique,
+            })
+            .collect();
+        let run = crate::heartbeat::SqlRun { columns, verdict };
         self.captures.describe(self.admitted, run, meta)
     }
 
@@ -795,6 +872,85 @@ mod tests {
             !captures.watching("orders"),
             "the deployment's records would fill the Run"
         );
+    }
+
+    /// A table of the files `paths`, each of two rows.
+    fn lake(paths: &[&str]) -> crate::io::delta::source::tests::Lake {
+        let mut lake = crate::io::delta::source::tests::Lake::new(serde_json::json!({}), &[]);
+        for (at, path) in (0..).zip(paths) {
+            let add = lake.rows(path, &[2 * at + 1, 2 * at + 2]);
+            lake.commit(&[add]);
+        }
+        lake
+    }
+
+    /// Reads the columns of `lake`'s table with a source that declares `fields`, and gives what the leader is told.
+    fn read_columns(
+        lake: &crate::io::delta::source::tests::Lake,
+        fields: serde_json::Value,
+    ) -> crate::heartbeat::CaptureReport {
+        let source: SourceDto = serde_json::from_value(serde_json::json!({
+            "id": "log", "type": "delta", "location": "s3://b/t", "fields": fields
+        }))
+        .unwrap();
+        let table = crate::io::settings::DeltaSourceConfig {
+            poll_interval: Duration::ZERO,
+            ..crate::config_file::delta_table(&source).unwrap()
+        };
+        let captures = Arc::new(with_room());
+        let read = CaptureInvitation {
+            source: Some(source.clone()),
+            ..invitation("s1", 10, 1_000_000, 60)
+        };
+        let admitted = captures.admit(&[read]).remove(0);
+        let cold = Cold {
+            captures: &captures,
+            admitted: &admitted,
+            config: source,
+        };
+        let registry = Arc::new(crate::metrics::Metrics::new());
+        let bank = crate::memory_bank::MemoryBank::new(0);
+        run_table_capture_on(&cold, &registry, lake.log(table.clone()), table, &bank);
+        captures.reports("w1").remove(0)
+    }
+
+    /// The columns come from the table and the rows from its files, so a file that does not read costs only its rows, and
+    /// says why they are missing.
+    #[test]
+    fn read_columns_says_which_file_it_could_not_read() {
+        let lake = lake(&["a.parquet", "gone.parquet"]);
+        lake.delete("gone.parquet");
+        let report = read_columns(&lake, serde_json::json!([]));
+        let Some(CaptureEnd::Failed(why)) = &report.finished else {
+            panic!("ended as {:?}", report.finished);
+        };
+        assert!(why.contains("gone.parquet could not be read"), "{why}");
+        assert_eq!(report.sql.as_ref().unwrap().columns.len(), 2);
+        assert_eq!(column(&report.batches, "id"), [1, 2]);
+    }
+
+    #[test]
+    fn read_columns_reports_a_tables_columns_and_its_rows_and_ends() {
+        let id = serde_json::json!([{"name": "id", "type": "i64"}]);
+        // A column renamed since its field was declared: every column is read, so its author sees the new name.
+        let renamed = serde_json::json!([{"name": "old_id", "type": "i64"}]);
+        for (fields, read) in [
+            (serde_json::json!([]), vec!["id", "body"]),
+            (id, vec!["id"]),
+            (renamed, vec!["id", "body"]),
+        ] {
+            let report = read_columns(&lake(&["a.parquet", "b.parquet"]), fields.clone());
+            assert_eq!(report.finished, Some(CaptureEnd::Matches), "{fields}");
+            let columns: Vec<_> = (report.sql.as_ref().unwrap().columns.iter())
+                .map(|c| (c.name.as_str(), c.database_type.as_str(), c.suggested.as_str()))
+                .collect();
+            assert_eq!(columns, [("id", "long", "i64"), ("body", "string", "str")], "{fields}");
+            assert_eq!(column(&report.batches, "id"), [1, 2, 3, 4], "{fields}");
+            let captured: Vec<_> = (report.batches[0].columns.iter().map(|c| c.name.as_str()))
+                .filter(|name| !name.starts_with("__source."))
+                .collect();
+            assert_eq!(captured, read, "{fields}");
+        }
     }
 
     /// What a deployment taps is only what arrives now, so a capture that starts elsewhere reads the source itself

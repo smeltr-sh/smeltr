@@ -88,6 +88,7 @@ pub mod sqs;
 pub mod storage_queue;
 mod stored;
 pub mod table;
+mod table_source;
 pub mod trust;
 pub mod values;
 mod vended;
@@ -121,6 +122,7 @@ pub fn build_source(
         SourceKind::Objects(cfg) => object_source::open(cfg, tls, secrets, sources, ledgers),
         SourceKind::Api(cfg) => api::open(cfg, tls, secrets, sources),
         SourceKind::Receiver(cfg) => receiver::open(cfg, tls, secrets, sources),
+        SourceKind::Delta(cfg) => delta::source::open(cfg, tls, secrets, sources, ledgers),
         SourceKind::Sql(cfg) => match &cfg.database {
             crate::io::settings::SqlDatabase::Postgres(connection) => Ok(Box::new(sql_source::SqlSource::new(
                 postgres::PostgresDriver::new(connection.clone(), tls, secrets)?,

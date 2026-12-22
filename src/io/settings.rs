@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::core::column::DataType;
 use crate::core::id::{DestId, SourceId};
 use crate::format::encoding::Encoding;
 use crate::io::framing::Framing;
@@ -47,6 +48,8 @@ pub enum SourceKind {
     Receiver(ReceiverConfig),
     /// The rows a query returns from a database, on a timer.
     Sql(SqlConfig),
+    /// The rows of a Delta table, each new commit's found on a timer.
+    Delta(DeltaSourceConfig),
 }
 
 impl SourceKind {
@@ -84,6 +87,7 @@ impl SourceKind {
                 Api::OktaLogs(_) => SourceMeta::OKTA_LOGS,
             },
             SourceKind::Sql(s) => s.meta.clone(),
+            SourceKind::Delta(d) => d.meta.clone(),
             SourceKind::Receiver(r) => match r.receiver {
                 Receiver::Http(_) => SourceMeta::HTTP_RECEIVER,
                 Receiver::Hec(_) => SourceMeta::HEC_RECEIVER,
@@ -117,6 +121,7 @@ impl SourceKind {
                 Api::OktaLogs(o) => format!("okta:{}", o.logs_url()),
             }),
             SourceKind::Sql(s) => Some(s.place.clone()),
+            SourceKind::Delta(d) => Some(format!("delta:{}", d.name())),
             SourceKind::Kafka(_)
             | SourceKind::Metrics(_)
             | SourceKind::Logs(_)
@@ -739,6 +744,40 @@ pub struct DeltaDestinationConfig {
     /// What the table holds of an object's other keys.
     pub other_keys: OtherKeys,
     pub changes: TableChanges,
+}
+
+/// A Delta source: the rows of a table, and then of each commit to it.
+#[derive(Clone, Debug)]
+pub struct DeltaSourceConfig {
+    /// The table's root. Empty when the table is reached through `unity_catalog`, which gives its root.
+    pub location: String,
+    pub unity_catalog: Option<UnityCatalogTable>,
+    /// How the bucket is reached and signed for.
+    pub storage: S3Access,
+    /// The record's fields, each read from the table's column of its name.
+    pub fields: std::sync::Arc<[(String, DataType)]>,
+    /// What its records carry: `fields`, and where each row came from.
+    pub meta: SourceMeta,
+    pub start: StartPosition,
+    pub rewritten_files: RewrittenFiles,
+    /// How long after one look for new commits the next is.
+    pub poll_interval: std::time::Duration,
+}
+
+impl DeltaSourceConfig {
+    /// The table as its author named it.
+    pub(crate) fn name(&self) -> &str {
+        self.unity_catalog.as_ref().map_or(&self.location, |unity| &unity.table)
+    }
+}
+
+/// What a table source sends of a commit that replaces files, when the table does not say which rows changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RewrittenFiles {
+    /// Every row of the new files, those the commit only carried over too.
+    Read,
+    /// None of them, those the commit changed or added too.
+    Skip,
 }
 
 /// A PostgreSQL table that already exists, which the route's record is written into, each field to the column of its
