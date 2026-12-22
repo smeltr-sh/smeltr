@@ -187,6 +187,10 @@
           {
             "text": "You can now use `__destination.index` to set the Splunk HEC index for each record on both the raw and event endpoints. Previously, Smeltr rejected records that overrode the destination’s index on the raw endpoint.",
             "prs": [1645]
+          },
+          {
+            "text": "When many workers write to one Iceberg or Delta table, their commits now collide less often. Each worker makes its first timed commit at a random time within `fileIntervalSecs`. When another writer commits first, the worker waits a random time and tries again, for up to `stallAfterSecs`. Before, it tried again immediately, up to 8 times, then wrote its records again. S3, GCS, Azure Blob and SFTP destinations also close their first files at a random time within `fileIntervalSecs`.",
+            "prs": [1707]
           }
         ]
       },
