@@ -24,7 +24,6 @@ use super::fetch::{fetch_deployed, fetched_reads, hold_running, is_bare_clone, m
 use super::report::{
     COUNTERS_BYTES_PER_HEARTBEAT, Owed, PROGRESS_BYTES_PER_HEARTBEAT, Reporting, build_heartbeat_request,
     record_log_counts, record_memory_gauge, record_resource_metrics, resolve_subject_labels, take_window,
-    warn_if_heartbeat_body_large,
 };
 use super::{EXIT_BUDGET, GRACEFUL_STOP_BUDGET, HARD_STOP_BUDGET, NOTICE_BUDGET, WorkerConfig, stop_before_exit};
 
@@ -707,7 +706,6 @@ impl Supervisor {
 
             let req = self.next_beat(stopping);
             self.mirror_due.store(true, Ordering::Relaxed);
-            warn_if_heartbeat_body_large(&req);
             // Cloned out rather than held: a beat that took the lock for the length of its request would be one
             // an upload could not replace the client behind, and the reverse is the stall that matters more.
             let client = self.client.lock().clone();
@@ -908,10 +906,10 @@ impl Supervisor {
         }
     }
 
-    /// The leader refused `req` for its size, so the window it carried is dropped rather than kept: sent again it
-    /// would be refused again, on every beat, and this worker would never report again. Metrics and logs are where
-    /// this system trades durability for simplicity, and losing a window of them is that trade (design doc,
-    /// Observability). Progress is not part of that trade: it goes back to the runtime's report, ahead of what has
+    /// `req` was refused for its size, by this worker or by the leader, so the window it carried is dropped rather than
+    /// kept. Kept, it would be refused again on every heartbeat, and this worker would never report again. Metrics and
+    /// logs are where this system trades durability for simplicity, and losing a window of them is that trade (design
+    /// doc, Observability). Progress is not part of that trade: it goes back to the runtime's report, ahead of what has
     /// come since, and its cap keeps it inside the next window.
     fn drop_window(&self, req: &HeartbeatRequest) {
         let Some(window) = self.owed.lock().window.take() else {
@@ -4586,6 +4584,8 @@ mod tests {
                 let _ = stream.read(&mut buf);
                 let _ = stream
                     .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                // What is left of the request. Hanging up on it would lose the answer with the connection.
+                let _ = std::io::copy(&mut stream, &mut std::io::sink());
             }
         });
         let supervisor = supervisor_for(temp_dir("window-413"));
@@ -4594,6 +4594,21 @@ mod tests {
             .send(&supervisor.next_beat(false))
             .expect_err("a 413 was taken for an answer");
         assert!(e.too_large(), "a 413 was not a beat too large: {e}");
+    }
+
+    /// A leader hangs up on a beat past its limit while the rest is still being sent, and its 413 can be lost with the
+    /// connection. The worker would then send the same window on every beat, so it refuses such a beat itself.
+    #[test]
+    fn a_beat_past_the_leaders_limit_is_too_large_and_never_sent() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+        let port = listener.local_addr().expect("an address").port();
+        let mut beat = supervisor_for(temp_dir("window-past-the-limit")).next_beat(false);
+        beat.smeltr_version = "x".repeat(heartbeat::HEARTBEAT_BODY_LIMIT);
+        let client = HeartbeatClient::new(format!("http://127.0.0.1:{port}"), "t", None, true).unwrap();
+        let e = client.send(&beat).expect_err("a beat past the limit was answered");
+        assert!(e.too_large(), "a beat past the limit was not too large: {e}");
+        listener.set_nonblocking(true).expect("a listener that does not wait");
+        assert!(listener.accept().is_err(), "a beat past the limit was sent");
     }
 
     /// A worker that is running nothing says so -- no threads, no incarnation, no commit -- while still owing
