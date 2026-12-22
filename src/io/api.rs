@@ -35,8 +35,8 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
 
 /// One API's half of a poll: what to ask, and what each answer says.
 pub(crate) trait Api: Send {
-    /// What a poll begun at `now` asks first, from `cursor`: the last a page carried, or what an earlier holder
-    /// delivered.
+    /// What a poll begun at `now` asks first, from `cursor`: the last a page carried, or what an earlier assigned
+    /// worker delivered.
     fn first(&mut self, cursor: Option<&str>, now: SystemTime) -> Result<First, String>;
 
     /// What the answer to `url` holds. An error is retried, from the same request.

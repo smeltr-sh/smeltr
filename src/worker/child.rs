@@ -16,7 +16,7 @@
 //!       |--- Capture: an invitation ------------>|
 //!       |<-- Captured: a finished session -------|
 //!       |--- Listed: captures still wanted ----->|   whenever the leader's list changes
-//!       |--- Holds: sources this worker holds -->|   whenever the leader's list changes (`super::held`)
+//!       |--- Assignments: assigned sources ----->|   whenever the leader's list changes (`super::assigned`)
 //!       |--- Backlogged: progress past bound --->|   whenever that changes
 //!       |--- Stop ------------------------------>|   cooperative, with a deadline
 //!       |<-- Stopped ----------------------------|
@@ -139,12 +139,15 @@ enum ToRuntime {
         #[serde(default)]
         logs: Vec<LogDto>,
     },
-    /// Every single-worker source the leader holds for this worker. The runtime reads each one it deploys while
+    /// Every single-worker source the leader assigns to this worker. The runtime reads each one it deploys while
     /// this names it, and drops each one it leaves out. `seq` grows with every frame, and each report names the
     /// last one applied.
-    Holds { seq: u64, holds: Vec<super::held::Holding> },
-    /// Whether the progress the supervisor holds for the leader is past its bound. While it is, held sources read
-    /// nothing new (`super::held::BACKLOG_FULL`). Sent when it changes, and to a runtime as it starts.
+    Assignments {
+        seq: u64,
+        assignments: Vec<super::assigned::Granted>,
+    },
+    /// Whether the progress the supervisor holds for the leader is past its bound. While it is, assigned sources read
+    /// nothing new (`super::assigned::BACKLOG_FULL`). Sent when it changes, and to a runtime as it starts.
     Backlogged { full: bool },
     /// The levels this runtime keeps its lines at, as the leader last sent them. Sent when they change, and to a
     /// runtime as it starts.
@@ -161,14 +164,15 @@ enum ToRuntime {
     Stop,
 }
 
-/// What one runtime process holds for as long as it runs, shared by the deployment it starts and the supervisor's
-/// commands it obeys: the captures it serves, the secrets it was sent, its metrics registry and the sources it holds.
+/// What one runtime process keeps for as long as it runs, shared by the deployment it starts and the supervisor's
+/// commands it obeys: the captures it serves, the secrets it was sent, its metrics registry and the sources assigned
+/// to it.
 #[derive(Clone, Default)]
 pub(crate) struct Runtime {
     pub(crate) captures: Arc<super::capture::session::Captures>,
     pub(crate) secrets: crate::io::secrets::HeldSecrets,
     pub(crate) registry: Arc<crate::metrics::Metrics>,
-    pub(crate) held: Arc<super::held::Held>,
+    pub(crate) assigned: Arc<super::assigned::Assigned>,
     pub(crate) sender_fields: crate::runtime::streams::SenderEdits,
     /// The folder its sources keep their ledgers in, under the worker's state folder.
     pub(crate) ledgers: std::path::PathBuf,
@@ -246,13 +250,14 @@ pub(crate) struct RuntimeState {
     pub(crate) egress_refusals: Vec<(crate::core::id::DestId, Vec<MetricSampleDto>)>,
     /// What the metrics' subject labels resolve against: the topology they were written under.
     pub(crate) subjects: crate::metrics::Subjects,
-    /// Every single-worker source this deployment runs, held here or not.
+    /// Every single-worker source this deployment runs, assigned here or not.
     pub(crate) single_worker: Vec<crate::heartbeat::SourceKey>,
-    /// Every single-worker source this runtime holds now, as of the holds frame numbered `holds_applied`. One the
-    /// supervisor sent in that frame or before and that this leaves out is a grant that failed.
-    pub(crate) holding: Vec<crate::heartbeat::SourceKey>,
-    pub(crate) holds_applied: u64,
-    /// Every table this deployment writes and may maintain, held here or not.
+    /// Every single-worker source assigned to this runtime now, as of the assignments frame numbered
+    /// `assignments_applied`. One the supervisor sent in that frame or before and that this leaves out is a grant that
+    /// failed.
+    pub(crate) granted: Vec<crate::heartbeat::SourceKey>,
+    pub(crate) assignments_applied: u64,
+    /// Every table this deployment writes and may maintain, assigned here or not.
     pub(crate) tables: Vec<crate::heartbeat::TableKey>,
 }
 
@@ -267,7 +272,7 @@ pub(crate) struct Gathered {
     /// Each carries the boot id of the runtime that numbered it, so the leader dedupes a batch that arrives twice
     /// by sequence number, and two runtimes' sequences never collide under one key.
     pub(crate) logs: Vec<LogDto>,
-    /// What held sources have delivered since the last report, oldest first. Owed to the supervisor once written,
+    /// What assigned sources have delivered since the last report, oldest first. Owed to the supervisor once written,
     /// as the logs are, and carried on until the leader acknowledges it.
     pub(crate) progress: Vec<crate::heartbeat::SourceProgress>,
     /// What the deployment saw of its streams since the last report (`runtime::streams::Streams::drain`). Owed to the
@@ -438,7 +443,7 @@ impl Frame for ToRuntime {
             ToRuntime::Stop
             | ToRuntime::Listed { .. }
             | ToRuntime::Mirror { .. }
-            | ToRuntime::Holds { .. }
+            | ToRuntime::Assignments { .. }
             | ToRuntime::Backlogged { .. }
             | ToRuntime::LogLevels { .. }
             | ToRuntime::SenderFields { .. }
@@ -564,7 +569,7 @@ pub fn run_runtime_child() -> ! {
     let Runtime {
         captures,
         registry,
-        held,
+        assigned,
         ..
     } = &runtime;
 
@@ -605,7 +610,7 @@ pub fn run_runtime_child() -> ! {
         })
         .expect("start the thread that reads the supervisor's commands");
     }
-    crate::io::table::start_maintaining().expect("start the thread that maintains the tables this worker holds");
+    crate::io::table::start_maintaining().expect("start the thread that maintains the tables assigned to this worker");
 
     let out = std::io::stdout();
     let deployment = match super::supervisor::start_deployment(&spec, &runtime) {
@@ -636,14 +641,14 @@ pub fn run_runtime_child() -> ! {
         deployment.relog_memory_warning();
         deployment.note_banks();
         let mut locked = out.lock();
-        let pending = collect_report(&facts, registry, held, spec.memory);
+        let pending = collect_report(&facts, registry, assigned, spec.memory);
         let owed = Pending {
             report: RuntimeReport::default(),
             peeked: pending.peeked,
             logs: pending.logs,
         };
         let streams = pending.report.gathered.streams.clone();
-        match send_report(&mut locked, incarnation, pending.report, held) {
+        match send_report(&mut locked, incarnation, pending.report, assigned) {
             Ok(()) => owed.committed(registry),
             // A window nothing can carry is dropped rather than kept: the same collection would build the same
             // frame on every interval, and holding it would stop this runtime ever reporting again. Metrics are
@@ -693,15 +698,15 @@ pub fn run_runtime_child() -> ! {
     // more as the progress it yielded needs.
     // A report that does not go hands its progress back, so a last report too large for its logs leaves the
     // progress to the reports that carry nothing else.
-    let pending = collect_report(&facts, registry, held, spec.memory);
-    let _ = send_report(&mut locked, incarnation, pending.report, held);
+    let pending = collect_report(&facts, registry, assigned, spec.memory);
+    let _ = send_report(&mut locked, incarnation, pending.report, assigned);
     loop {
-        let progress = held.take_progress(PROGRESS_BYTES_PER_REPORT);
+        let progress = assigned.take_progress(PROGRESS_BYTES_PER_REPORT);
         if progress.is_empty() {
             break;
         }
         let report = RuntimeReport {
-            state: held_state(held),
+            state: assigned_state(assigned),
             gathered: Gathered {
                 progress,
                 ..Default::default()
@@ -709,7 +714,7 @@ pub fn run_runtime_child() -> ! {
         };
         // A report that does not go keeps its progress, though a pipe that refused a frame of this size will take
         // nothing more: the supervisor is gone.
-        if send_report(&mut locked, incarnation, report, held).is_err() {
+        if send_report(&mut locked, incarnation, report, assigned).is_err() {
             break;
         }
     }
@@ -725,7 +730,7 @@ fn obey(frame: ToRuntime, runtime: &Runtime) -> bool {
         captures,
         secrets,
         registry,
-        held,
+        assigned,
         sender_fields,
         ..
     } = runtime;
@@ -745,11 +750,11 @@ fn obey(frame: ToRuntime, runtime: &Runtime) -> bool {
             }
             crate::logs::mirror(events);
         }
-        ToRuntime::Holds { seq, holds } => held.apply(seq, holds),
-        ToRuntime::Backlogged { full } => held.set_upstream_backlogged(full),
+        ToRuntime::Assignments { seq, assignments } => assigned.apply(seq, assignments),
+        ToRuntime::Backlogged { full } => assigned.set_upstream_backlogged(full),
         ToRuntime::LogLevels { levels } => levels.apply(),
         ToRuntime::SenderFields { fields } => sender_fields.set(fields),
-        ToRuntime::Tables { tables } => crate::io::table::hold(tables),
+        ToRuntime::Tables { tables } => crate::io::table::assign(tables),
         ToRuntime::Start(_) => {}
     }
     true
@@ -782,7 +787,7 @@ impl Pending {
 fn collect_report(
     facts: &super::deploy::DeployedFacts,
     registry: &Arc<crate::metrics::Metrics>,
-    held: &super::held::Held,
+    assigned: &super::assigned::Assigned,
     memory: usize,
 ) -> Pending {
     super::report::record_log_counts(registry, "runtime");
@@ -814,12 +819,12 @@ fn collect_report(
                 .map(|id| (*id, facts.refusals.heartbeat_facts(*id)))
                 .collect(),
             subjects: (*facts.subjects).clone(),
-            ..held_state(held)
+            ..assigned_state(assigned)
         },
         gathered: Gathered {
             metrics,
             logs,
-            progress: held.take_progress(PROGRESS_BYTES_PER_REPORT),
+            progress: assigned.take_progress(PROGRESS_BYTES_PER_REPORT),
             streams: facts.streams.drain(),
         },
     };
@@ -830,14 +835,14 @@ fn collect_report(
     }
 }
 
-/// What `held` says of the single-worker sources this deployment runs.
-fn held_state(held: &super::held::Held) -> RuntimeState {
+/// What `assigned` says of the single-worker sources this deployment runs.
+fn assigned_state(assigned: &super::assigned::Assigned) -> RuntimeState {
     RuntimeState {
-        single_worker: held.keys(),
-        // Read before what it holds: a frame applied between the two reads leaves this behind what `holding`
+        single_worker: assigned.keys(),
+        // Read before what it holds: a frame applied between the two reads leaves this behind what `granted`
         // shows, never ahead of it, so no grant is judged failed before it was tried.
-        holds_applied: held.applied(),
-        holding: held.holding(),
+        assignments_applied: assigned.applied(),
+        granted: assigned.granted(),
         tables: crate::io::table::listed(),
         ..Default::default()
     }
@@ -848,7 +853,7 @@ fn send_report(
     out: &mut impl Write,
     incarnation: u64,
     report: RuntimeReport,
-    held: &super::held::Held,
+    assigned: &super::assigned::Assigned,
 ) -> Result<(), Refused> {
     let progress = report.gathered.progress.clone();
     let sent = write_frame(
@@ -859,7 +864,7 @@ fn send_report(
         },
     );
     if sent.is_err() {
-        held.untake_progress(progress);
+        assigned.untake_progress(progress);
     }
     sent
 }
@@ -1043,10 +1048,10 @@ impl RuntimeHandle {
             .send_within(ToRuntime::Listed { sessions }, CONTROL_FRAME_BUDGET)
     }
 
-    /// Tell this runtime every single-worker source the leader holds for this worker, in frame `seq`.
-    pub(crate) fn holds(&mut self, seq: u64, holds: Vec<super::held::Holding>) -> std::io::Result<()> {
+    /// Tell this runtime every single-worker source the leader assigns to this worker, in frame `seq`.
+    pub(crate) fn assignments(&mut self, seq: u64, assignments: Vec<super::assigned::Granted>) -> std::io::Result<()> {
         self.control
-            .send_within(ToRuntime::Holds { seq, holds }, CONTROL_FRAME_BUDGET)
+            .send_within(ToRuntime::Assignments { seq, assignments }, CONTROL_FRAME_BUDGET)
     }
 
     /// Tell this runtime whether the progress the supervisor holds for the leader is past its bound.
@@ -1699,14 +1704,14 @@ mod tests {
         }
     }
 
-    /// A holds frame crosses the pipe whole, and the runtime grants what it names to the source it deploys under
+    /// An assignments frame crosses the pipe whole, and the runtime grants what it names to the source it deploys under
     /// that key.
     #[test]
-    fn obeying_holds_grants_the_sources_they_name() {
+    fn obeying_assignments_grants_the_sources_they_name() {
         let ledger = std::env::temp_dir().join(format!("smeltr-obey-holds-{}.ndjson", std::process::id()));
         std::fs::write(&ledger, "").unwrap();
-        let holding = super::super::held::Holding {
-            hold: crate::heartbeat::Hold {
+        let granted = super::super::assigned::Granted {
+            assignment: crate::heartbeat::Assignment {
                 key: key("listing"),
                 cursor: Some("c1".to_string()),
             },
@@ -1715,21 +1720,21 @@ mod tests {
         let mut buffer = Vec::new();
         send(
             &mut buffer,
-            &ToRuntime::Holds {
+            &ToRuntime::Assignments {
                 seq: 1,
-                holds: vec![holding.clone()],
+                assignments: vec![granted.clone()],
             },
         )
-        .expect("a holds frame is written");
+        .expect("an assignments frame is written");
         let read: Vec<ToRuntime> = frames(buffer.as_slice()).collect();
-        let [ToRuntime::Holds { holds, .. }] = read.as_slice() else {
-            panic!("expected one holds frame, got {read:?}")
+        let [ToRuntime::Assignments { assignments, .. }] = read.as_slice() else {
+            panic!("expected one assignments frame, got {read:?}")
         };
-        assert_eq!(holds, &vec![holding]);
+        assert_eq!(assignments, &vec![granted]);
 
         let runtime = Runtime::default();
         let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut source = runtime.held.source(key("listing"), {
+        let mut source = runtime.assigned.source(key("listing"), {
             let opened = opened.clone();
             Box::new(move || {
                 opened.fetch_add(1, Ordering::Relaxed);

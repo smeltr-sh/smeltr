@@ -104,10 +104,7 @@
       an object already there when it first started until it changes.
     </dd>
     <dt><strong>The worker column is empty</strong></dt>
-    <dd>
-      No worker of the group holds the source: check that a worker of the group is running and
-      reaches the leader.
-    </dd>
+    <dd>Check that at least one worker in the group is running and can reach the leader.</dd>
     <dt><strong>Objects stay in the bucket with delete or move</strong></dt>
     <dd>
       Check <code>s3:DeleteObject</code> under the prefix, and for <code>move</code>
@@ -133,12 +130,11 @@
     and the source does not read it.
   </p>
   <p>
-    One worker of the group reads the source at a time: the leader <strong>holds</strong> it for that
-    worker, and the others run it and read nothing. The leader gives the hold to another worker after
-    three heartbeat intervals without hearing from the holder, and that worker resumes from the last progress
-    the leader kept. That worker delivers again what the previous holder delivered after that progress.
-    A holder cut off from the leader keeps reading, so until that heals two workers can read the same
-    objects: that costs duplicates, never lost records.
+    Normally, only one worker in the group reads this source. If the leader misses three heartbeats
+    from that worker, the next worker in the group to report this source can take over. It resumes
+    from the last progress the leader saved, so you may receive duplicate records. A worker that
+    loses contact with the leader can keep reading. Until it reconnects, both workers may read the
+    same objects.
   </p>
   <p>
     <code>afterCommit</code> says what the source does with an object once Smeltr delivers every record
@@ -148,9 +144,9 @@
     <li>
       <strong><code>keep</code></strong> leaves it in the bucket and records its key and ETag in a
       <strong>ledger</strong>. When an object's ETag changes, the source reads the object again,
-      whole. The holder reports the ledger to the leader, and the next holder reads only what it
-      does not hold. A key gone from the bucket leaves the ledger. Every listing lists everything
-      under the prefix.
+      whole. The assigned worker reports the ledger to the leader, and the next assigned worker
+      reads only what is not in it. A key gone from the bucket leaves the ledger. Every listing
+      lists everything under the prefix.
     </li>
     <li>
       <strong><code>delete</code></strong> deletes it, and <strong><code>move</code></strong> copies
@@ -181,7 +177,8 @@
     warning naming it. With <code>keep</code> it is recorded as read; with <code>delete</code> or
     <code>move</code> it is left in the bucket. It is read again only once it changes. With
     <code>delete</code>
-    or <code>move</code> only the holder remembers it, so a restart or a new holder hands it out again.
+    or <code>move</code> only the assigned worker remembers it, so a restart or a newly assigned worker
+    hands it out again.
   </p>
 
   <h2 id="see-also">See also</h2>

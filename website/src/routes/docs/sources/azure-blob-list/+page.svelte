@@ -166,16 +166,20 @@
     other as it is. An empty blob holds no record, and the source does not read it.
   </p>
   <p>
-    One worker of the group reads it at a time, the one the leader holds it for; the others read
-    nothing. The leader gives the hold to another worker after three heartbeat intervals without
-    hearing from the holder. With <code>keep</code>, its progress is a <strong>ledger</strong>: the
-    blobs it has read, each with the ETag it read. When a blob's ETag changes, the source reads the
-    blob again, whole. The holder reports it on its heartbeat and the leader keeps it; the next
-    holder fetches the ledger and reads only what is not in it. The next holder delivers again what
-    the previous holder delivered after the last progress the leader kept. With <code>delete</code>
-    or
-    <code>move</code> the source keeps no ledger: the next holder reads what the container still holds,
-    so it delivers again a blob delivered but not yet deleted or moved.
+    Normally, only one worker in the group reads this source. If the leader misses three heartbeats
+    from that worker, the next worker in the group to report this source can take over. It resumes
+    from the last progress the leader saved, so you may receive duplicate records.
+  </p>
+  <p>
+    With <code>keep</code>, the source's progress is a <strong>ledger</strong>: the blobs it has
+    read, each with the ETag it read. When a blob's ETag changes, the source reads the blob again,
+    whole. The assigned worker reports the ledger to the leader on its heartbeat, and the leader
+    keeps it. The next assigned worker fetches the ledger and reads only what is not in it.
+  </p>
+  <p>
+    With <code>delete</code> or <code>move</code> the source keeps no ledger. The next assigned worker
+    reads what the container still holds, so it delivers again a blob delivered but not yet deleted or
+    moved.
   </p>
   <p>
     <code>afterCommit</code> says what it does with a blob once Smeltr delivers every record.
@@ -199,7 +203,8 @@
     <code>keep</code> it is recorded in the ledger as read; with <code>delete</code> or
     <code>move</code> it stays in the container. The worker log says which blob. With
     <code>delete</code>
-    or <code>move</code> only the holder remembers it, so a restart or a new holder hands it out again.
+    or <code>move</code> only the assigned worker remembers it, so a restart or a newly assigned worker
+    hands it out again.
   </p>
   <p>
     <code>start</code> says what the source reads first. <code>everything</code> reads every blob

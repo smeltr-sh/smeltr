@@ -249,6 +249,15 @@ cases! {
         ["{}"], Rows(&[(r#"{"o": {"a": 5}}"#, None)]);
     o7_a_converted_object_replaces_an_object: r#"o = {a: 1}; o = {b: "x"} as {b: str};"#,
         ["{}"], Rows(&[(r#"{"o": {"b": "x"}}"#, None)]);
+    as_makes_one_value_an_array: r#"a = 7 as array<i64>; b = "7" as array<i64>; c = {x: "1"} as array<{x: i64}>; d = [1, 2] as array<array<i64>>;"#,
+        ["{}"], Rows(&[(r#"{"a": [7], "b": [7], "c": [{"x": 1}], "d": [[1], [2]]}"#, None)]);
+    as_refuses_an_array_whose_one_element_does_not_fit: "s: str; Object.assign($, json(_raw)) a = s as array<i64>;",
+        [r#"{"s": "x"}"#, r#"{"s": "7"}"#, "{}"],
+        Rows(&[(r#"{"s": "x"}"#, Some(r#"s is "x", which could not convert to array<i64> in a"#)), (r#"{"s": "7", "a": [7]}"#, None), ("{}", None)]);
+    as_makes_text_an_objects_text: r##"a = "42" as {"#text": i64}; b = "42" as {x: i64, ...};"##,
+        ["{}"], Rows(&[(r##"{"a": {"#text": 42}, "b": {"#text": "42"}}"##, None)]);
+    as_refuses_text_a_closed_object_does_not_name: r#"a = "42" as {x: i64};"#,
+        ["{}"], Error(&["cannot coerce str to {x: i64}"]);
 
     // -- a write adds a field
     a_write_adds_a_field_after_csv: r#"Object.assign($, csv(_raw, ["a", "b"])) c = 1;"#,
@@ -268,6 +277,13 @@ cases! {
     an_open_object_is_not_implicitly_closed:
         "Object.assign($, json(_raw)) function n(p: {name: str}): str { return p.name; } u: {name: str, ...} = u; x = n(u);",
         [USER], Error(&["`u`", "`n(u as {name: str})`"]);
+    a_closed_conversion_drops_other_keys_in_an_array: "Object.assign($, json(_raw)) o: array<{a: i64, ...}> = o; c = o as array<{a: i64}>;",
+        [r#"{"o": [{"a": 1, "z": 9}, {"z": 9}]}"#, r#"{"o": [{"a": 2}]}"#, r#"{"o": []}"#],
+        Rows(&[(r#"{"o": [{"a": 1, "z": 9}, {"z": 9}], "c": [{"a": 1}, null]}"#, None), (r#"{"o": [{"a": 2}], "c": [{"a": 2}]}"#, None), (r#"{"o": [], "c": []}"#, None)]);
+    a_closed_conversion_drops_other_keys_at_every_depth: "Object.assign($, json(_raw)) o: array<{x: {a: i64, ...}}> = o; c = o as array<{x: {a: i64}}>;",
+        [r#"{"o": [{"x": {"a": 1, "z": 9}}]}"#], Rows(&[(r#"{"o": [{"x": {"a": 1, "z": 9}}], "c": [{"x": {"a": 1}}]}"#, None)]);
+    a_closed_conversion_drops_other_keys_within_an_expression: "Object.assign($, json(_raw)) o: {a: i64, ...} = o; k = keys(o as {a: i64}); c = [o as {a: i64}];",
+        [r#"{"o": {"a": 1, "z": 9}}"#], Rows(&[(r#"{"o": {"a": 1, "z": 9}, "k": ["a"], "c": [{"a": 1}]}"#, None)]);
     a_closed_object_passes_as_open:
         r#"function n(p: {name: str, ...}): str { return p.name; } o = {name: "a"}; x = n(o);"#,
         ["{}"], Rows(&[(r#"{"o": {"name": "a"}, "x": "a"}"#, None)]);

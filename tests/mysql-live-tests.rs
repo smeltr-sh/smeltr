@@ -361,7 +361,7 @@ fn a_source_starting_now_skips_the_rows_already_there() {
         assert_eq!(
             ids(&objects(&fields, &records(&mut moved))),
             [3, 4],
-            "where the first holder began"
+            "where the first assigned worker began"
         );
 
         let mut from = source(&server, config(&query, at(Start::From(Value::Int(2))), &fields));

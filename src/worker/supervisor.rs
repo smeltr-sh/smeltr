@@ -2,7 +2,7 @@
 //! to a leader that compares it against its own clock.
 
 use super::slot::{Exited, Slot, Vacant};
-use super::{capture, child, held, memory, slot};
+use super::{assigned, capture, child, memory, slot};
 use crate::config_file::LoadedSystem;
 use crate::core::time::now_millis;
 use crate::format::bytes_text::BytesForm;
@@ -127,9 +127,9 @@ pub(crate) struct Supervisor {
     restart_due: AtomicBool,
     /// The certificates the running deployment presents, by name: a new version of one restarts it.
     presenting: Mutex<Vec<String>>,
-    /// The single-worker sources the leader holds for this worker, and what the running runtime was told of them.
+    /// The single-worker sources the leader assigns to this worker, and what the running runtime was told of them.
     /// Shared with the thread fetching their ledgers.
-    holds: Arc<Mutex<Holds>>,
+    assignments: Arc<Mutex<Assignments>>,
     /// The sockets of the receivers this worker runs, held across the runtimes it starts.
     receiver_sockets: Mutex<crate::io::receiver::Sockets>,
     /// How often this worker beats, in milliseconds, as the leader's last answer set it.
@@ -138,8 +138,8 @@ pub(crate) struct Supervisor {
 
 /// How long a grant the runtime did not make waits before it is offered again, at first and at most. It doubles
 /// with each try, so a ledger that will never read costs one fetch every few minutes rather than one a turn.
-const HOLD_RETRY_MIN: Duration = Duration::from_secs(5);
-const HOLD_RETRY_MAX: Duration = Duration::from_secs(300);
+const ASSIGNMENT_RETRY_MIN: Duration = Duration::from_secs(5);
+const ASSIGNMENT_RETRY_MAX: Duration = Duration::from_secs(300);
 
 /// What the leader last sent of a setting the runtime keeps too, whole on every answer, and whether the running
 /// runtime has it.
@@ -199,29 +199,29 @@ impl<T: Clone + PartialEq> Relayed<T> {
     }
 }
 
-/// The leader's holds for this worker, set by the heartbeat and handed to the runtime by the deployer. Each grant
+/// The leader's assignments to this worker, set by the heartbeat and handed to the runtime by the deployer. Each grant
 /// goes with its ledger, fetched on a thread of its own: a ledger can take far longer than a beat or a deployer
 /// turn may.
 ///
 /// ```text
 ///   heartbeat           deployer turn                              fetch thread
-///   listed ------> plan: what the runtime holds vs listed --+--> fetch each ledger
+///   listed ------> plan: what the runtime has vs listed ----+--> fetch each ledger
 ///                         |                                  |        |
 ///                         | nothing to fetch                 |   fetched (if the epoch still stands)
 ///                         v                                  v        |
-///                    Holds frame (seq) <---------------------+--------+
+///                    Assignments frame (seq) <---------------+--------+
 ///                         |
-///   report: holding, holds_applied --> a grant missing once applied is offered again, after a backoff
+///   report: granted, assignments_applied --> a grant missing once applied is offered again, after a backoff
 /// ```
 #[derive(Default)]
-pub(crate) struct Holds {
-    /// What the leader's last answer held. An answer that did not come changes nothing, so a holder keeps reading
-    /// through an outage.
-    listed: Vec<heartbeat::Hold>,
-    /// Every source the running runtime was last told it holds, and the frame that last offered it a grant.
+pub(crate) struct Assignments {
+    /// What the leader's last answer assigned. An answer that did not come changes nothing, so an assigned worker keeps
+    /// reading through an outage.
+    listed: Vec<heartbeat::Assignment>,
+    /// Every source the running runtime was last told is assigned to it, and the frame that last offered it a grant.
     /// Empty for a runtime that has just started.
     told: std::collections::BTreeMap<heartbeat::SourceKey, Offered>,
-    /// The number of the last holds frame sent. Never reset, so a report naming the last frame a runtime applied
+    /// The number of the last assignments frame sent. Never reset, so a report naming the last frame a runtime applied
     /// cannot be read against frames sent to the one before it.
     seq: u64,
     /// Moves when the sources listed change and when a runtime starts. A fetch begun under an earlier epoch is
@@ -229,12 +229,12 @@ pub(crate) struct Holds {
     epoch: u64,
     /// The epoch a ledger fetch is running for.
     fetching: Option<u64>,
-    /// Whether the progress waiting for the leader here is past [`held::BACKLOG_FULL`], and what the running
+    /// Whether the progress waiting for the leader here is past [`assigned::BACKLOG_FULL`], and what the running
     /// runtime was last told of it: `None` for one that has just started.
     backlogged: bool,
     told_backlogged: Option<bool>,
     /// A frame whose ledgers have been fetched, for the deployer to send.
-    fetched: Option<(u64, Vec<(held::Holding, Offer)>)>,
+    fetched: Option<(u64, Vec<(assigned::Granted, Offer)>)>,
 }
 
 /// The frame that last offered a source a grant, and how many offers it has had.
@@ -245,49 +245,49 @@ struct Offered {
     tries: u32,
 }
 
-/// What a holds frame asks of the runtime for one source.
+/// What an assignments frame asks of the runtime for one source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Offer {
-    /// Keep it as it is: reading if it is held, unheld if it is not, since without its ledger it would read
+    /// Keep it as it is: reading if it is assigned, unassigned if it is not, since without its ledger it would read
     /// everything again.
     Keep,
     /// Grant it, with its ledger.
     Grant,
 }
 
-impl Holds {
+impl Assignments {
     /// What a frame would carry now, or `None` when the runtime has been told all there is: every listed source,
     /// each with what it asks. A source is granted when it is new to this runtime, or when a grant the runtime has
     /// applied did not take and its backoff has run. `holding` and `applied` are the runtime's latest report.
     fn plan(
         &self,
-        holding: &[heartbeat::SourceKey],
+        granted: &[heartbeat::SourceKey],
         applied: u64,
         now: Instant,
-    ) -> Option<Vec<(heartbeat::Hold, Offer)>> {
+    ) -> Option<Vec<(heartbeat::Assignment, Offer)>> {
         let listed = |key: &heartbeat::SourceKey| self.listed.iter().any(|h| &h.key == key);
         let mut due = self.listed.len() != self.told.len()
             || self.listed.iter().any(|h| !self.told.contains_key(&h.key))
-            || holding.iter().any(|key| !listed(key));
+            || granted.iter().any(|key| !listed(key));
         let planned = self
             .listed
             .iter()
-            .map(|hold| {
-                let offer = match self.told.get(&hold.key) {
-                    _ if holding.contains(&hold.key) => Offer::Keep,
+            .map(|assignment| {
+                let offer = match self.told.get(&assignment.key) {
+                    _ if granted.contains(&assignment.key) => Offer::Keep,
                     None => Offer::Grant,
                     // Not applied yet, or applied and backing off.
-                    Some(o) if applied < o.seq || now < o.at + hold_retry(o.tries) => Offer::Keep,
+                    Some(o) if applied < o.seq || now < o.at + assignment_retry(o.tries) => Offer::Keep,
                     Some(_) => Offer::Grant,
                 };
                 due |= offer == Offer::Grant;
-                (hold.clone(), offer)
+                (assignment.clone(), offer)
             })
             .collect();
         due.then_some(planned)
     }
 
-    /// A new runtime holds nothing, so every listed source is granted it again, under a new epoch.
+    /// A new runtime has nothing assigned, so every listed source is granted it again, under a new epoch.
     pub(crate) fn restarted(&mut self) {
         self.told.clear();
         self.epoch += 1;
@@ -295,10 +295,10 @@ impl Holds {
     }
 
     /// Record frame `seq` as sent, with what it asked of each source.
-    fn sent(&mut self, seq: u64, frame: &[(held::Holding, Offer)], now: Instant) {
+    fn sent(&mut self, seq: u64, frame: &[(assigned::Granted, Offer)], now: Instant) {
         let before = std::mem::take(&mut self.told);
-        for (holding, offer) in frame {
-            let key = &holding.hold.key;
+        for (granted, offer) in frame {
+            let key = &granted.assignment.key;
             let offered = match (offer, before.get(key)) {
                 (Offer::Keep, Some(o)) => *o,
                 (Offer::Keep, None) => Offered { seq, at: now, tries: 0 },
@@ -314,10 +314,10 @@ impl Holds {
 }
 
 /// How long a source offered `tries` grants waits before the next.
-fn hold_retry(tries: u32) -> Duration {
-    HOLD_RETRY_MIN
+fn assignment_retry(tries: u32) -> Duration {
+    ASSIGNMENT_RETRY_MIN
         .saturating_mul(1 << tries.saturating_sub(1).min(6))
-        .min(HOLD_RETRY_MAX)
+        .min(ASSIGNMENT_RETRY_MAX)
 }
 
 /// A worker's way out, in the order it goes.
@@ -504,7 +504,7 @@ impl Supervisor {
             took: Mutex::new(None),
             restart_due: AtomicBool::new(false),
             presenting: Mutex::new(Vec::new()),
-            holds: Arc::new(Mutex::new(Holds::default())),
+            assignments: Arc::new(Mutex::new(Assignments::default())),
             receiver_sockets: Mutex::new(crate::io::receiver::Sockets::default()),
             heartbeat_interval_ms: AtomicU64::new(u64::try_from(heartbeat_interval.as_millis()).unwrap_or(u64::MAX)),
             config,
@@ -768,7 +768,7 @@ impl Supervisor {
                     }
                     self.hand_back_captures();
                     self.follow_captures(resp.captures);
-                    self.follow_holds(resp.holds);
+                    self.follow_assignments(resp.assignments);
                     self.follow_log_levels(resp.log_levels);
                     self.follow_sender_fields(resp.sender_fields);
                     self.follow_tables(resp.tables);
@@ -826,7 +826,7 @@ impl Supervisor {
         }
         tracing::trace!(
             name: "answer_received", target: "heartbeats",
-            holds = resp.holds.len(),
+            assignments = resp.assignments.len(),
             captures = resp.captures.len(),
             directive = resp.directive.is_some(),
             deployed = resp.deployed.as_deref(),
@@ -871,7 +871,7 @@ impl Supervisor {
             // Nothing follows the notice, so the progress the drain committed since the window was taken goes with
             // it. The leader applies progress by item, so a window it already recorded takes this too.
             if stopping && let Some(held) = runtime.as_mut() {
-                window.progress.extend(held::take_ledger(
+                window.progress.extend(assigned::take_ledger(
                     &mut held.gathered.progress,
                     PROGRESS_BYTES_PER_HEARTBEAT,
                 ));
@@ -1048,16 +1048,16 @@ impl Supervisor {
         Duration::from_millis(self.heartbeat_interval_ms.load(Ordering::Relaxed))
     }
 
-    /// Take the leader's holds, which are whole on every answer, for the deployer to hand the runtime.
-    /// A change in which sources are held supersedes a ledger fetch in flight.
-    pub(crate) fn follow_holds(&self, holds: Vec<heartbeat::Hold>) {
-        let mut held = self.holds.lock();
-        let keys = |list: &[heartbeat::Hold]| list.iter().map(|h| h.key.clone()).collect::<HashSet<_>>();
-        if keys(&held.listed) != keys(&holds) {
-            held.epoch += 1;
-            tracing::info!(name: "holds_changed", target: "heartbeats", held = holds.len(), epoch = held.epoch, "the single-worker sources this worker holds changed");
+    /// Take the leader's assignments, which are whole on every answer, for the deployer to hand the runtime.
+    /// A change in which sources are assigned supersedes a ledger fetch in flight.
+    pub(crate) fn follow_assignments(&self, assignments: Vec<heartbeat::Assignment>) {
+        let mut assigned = self.assignments.lock();
+        let keys = |list: &[heartbeat::Assignment]| list.iter().map(|h| h.key.clone()).collect::<HashSet<_>>();
+        if keys(&assigned.listed) != keys(&assignments) {
+            assigned.epoch += 1;
+            tracing::info!(name: "assignments_changed", target: "heartbeats", assigned = assignments.len(), epoch = assigned.epoch, "the single-worker sources assigned to this worker changed");
         }
-        held.listed = holds;
+        assigned.listed = assignments;
     }
 
     /// The leader has this worker's final report for `session`. This process forgets it, and the deployer decides
@@ -1490,7 +1490,7 @@ impl Supervisor {
     fn end_wedged(&self, mut slot: Slot, s: &mut Schedule) -> Slot {
         let wedged = self.route_invitations(slot.handle_mut())
             || self.mirror_to(slot.handle_mut())
-            || self.route_holds(slot.handle_mut())
+            || self.route_assignments(slot.handle_mut())
             || self.route_backlog(slot.handle_mut())
             || self.route_log_levels(slot.handle_mut())
             || self.route_sender_fields(slot.handle_mut())
@@ -1789,9 +1789,9 @@ impl Supervisor {
                     supervising.incarnation = Some(s.incarnation);
                     supervising.listens = validated.listening.clone();
                 }
-                // It holds nothing yet. Its first turn tells it what the leader holds here, each ledger
+                // It has nothing assigned yet. Its first turn tells it what the leader assigns here, each ledger
                 // fetched afresh: the last runtime's reports have moved them since.
-                self.holds.lock().restarted();
+                self.assignments.lock().restarted();
                 self.log_levels.restarted();
                 self.sender_fields.restarted();
                 self.tables.restarted();
@@ -2247,46 +2247,46 @@ impl Supervisor {
         wedged
     }
 
-    /// Tell the running runtime which single-worker sources it holds, when that has changed or a grant it did not
-    /// make is due again ([`Holds::plan`]). A frame that grants a source waits for a thread of its own to fetch its
-    /// ledger, and is sent on the first turn after; one that grants none goes at once.
+    /// Tell the running runtime which single-worker sources are assigned to it, when that has changed or a grant it did
+    /// not make is due again ([`Assignments::plan`]). A frame that grants a source waits for a thread of its own to
+    /// fetch its ledger, and is sent on the first turn after; one that grants none goes at once.
     ///
     /// `true` is a control pipe that would not take the frame, as for [`Supervisor::route_invitations`].
-    pub(crate) fn route_holds(&self, running: Option<&mut child::RuntimeHandle>) -> bool {
+    pub(crate) fn route_assignments(&self, running: Option<&mut child::RuntimeHandle>) -> bool {
         let Some(handle) = running else { return false };
-        let (holding, applied) = self
+        let (granted, applied) = self
             .runtime
             .lock()
             .as_ref()
-            .map(|r| (r.state.holding.clone(), r.state.holds_applied))
+            .map(|r| (r.state.granted.clone(), r.state.assignments_applied))
             .unwrap_or_default();
         let now = Instant::now();
         let (seq, frame) = {
-            let mut holds = self.holds.lock();
-            let fetched = holds.fetched.take();
+            let mut assignments = self.assignments.lock();
+            let fetched = assignments.fetched.take();
             let frame = match fetched {
-                Some((epoch, frame)) if epoch == holds.epoch => frame,
+                Some((epoch, frame)) if epoch == assignments.epoch => frame,
                 stale => {
                     // Superseded while it was fetched: what it fetched is not this epoch's to hand over.
-                    for (holding, _) in stale.into_iter().flat_map(|(_, frame)| frame) {
-                        holding.discard_ledger();
+                    for (granted, _) in stale.into_iter().flat_map(|(_, frame)| frame) {
+                        granted.discard_ledger();
                     }
-                    if holds.fetching == Some(holds.epoch) {
+                    if assignments.fetching == Some(assignments.epoch) {
                         return false;
                     }
-                    let Some(plan) = holds.plan(&holding, applied, now) else {
+                    let Some(plan) = assignments.plan(&granted, applied, now) else {
                         return false;
                     };
                     if plan.iter().any(|(_, offer)| *offer == Offer::Grant) {
-                        holds.fetching = Some(holds.epoch);
-                        self.fetch_ledgers(holds.epoch, plan);
+                        assignments.fetching = Some(assignments.epoch);
+                        self.fetch_ledgers(assignments.epoch, plan);
                         return false;
                     }
                     plan.into_iter()
-                        .map(|(hold, offer)| {
+                        .map(|(assignment, offer)| {
                             (
-                                held::Holding {
-                                    hold,
+                                assigned::Granted {
+                                    assignment,
                                     ledger_file: None,
                                 },
                                 offer,
@@ -2295,20 +2295,20 @@ impl Supervisor {
                         .collect()
                 }
             };
-            holds.seq += 1;
-            (holds.seq, frame)
+            assignments.seq += 1;
+            (assignments.seq, frame)
         };
-        let holding: Vec<held::Holding> = frame.iter().map(|(h, _)| h.clone()).collect();
-        match handle.holds(seq, holding) {
+        let granted: Vec<assigned::Granted> = frame.iter().map(|(h, _)| h.clone()).collect();
+        match handle.assignments(seq, granted) {
             Ok(()) => {
-                self.holds.lock().sent(seq, &frame, now);
+                self.assignments.lock().sent(seq, &frame, now);
                 false
             }
             Err(e) => {
                 tracing::warn!(
-                    name: "holds_not_forwarded", target: "heartbeats",
+                    name: "assignments_not_forwarded", target: "heartbeats",
                     error = %e,
-                    "could not tell the runtime which sources the leader holds for it, so it is being ended"
+                    "could not tell the runtime which sources the leader assigns to it, so it is being ended"
                 );
                 true
             }
@@ -2369,30 +2369,30 @@ impl Supervisor {
         let weight = {
             let owed = self.owed.lock();
             let runtime = self.runtime.lock();
-            owed.window.as_ref().map_or(0, |w| held::backlog(&w.progress))
-                + runtime.as_ref().map_or(0, |r| held::backlog(&r.gathered.progress))
+            owed.window.as_ref().map_or(0, |w| assigned::backlog(&w.progress))
+                + runtime.as_ref().map_or(0, |r| assigned::backlog(&r.gathered.progress))
         };
         let full = {
-            let mut holds = self.holds.lock();
-            let full = held::backlogged(holds.backlogged, weight);
-            if full != holds.backlogged {
-                holds.backlogged = full;
+            let mut assignments = self.assignments.lock();
+            let full = assigned::backlogged(assignments.backlogged, weight);
+            if full != assignments.backlogged {
+                assignments.backlogged = full;
                 if full {
                     tracing::warn!(
                         name: "progress_backlogged", target: "pipelines",
                         weight,
-                        "more progress is waiting for the leader than this worker keeps, so its held sources read \
+                        "more progress is waiting for the leader than this worker keeps, so its assigned sources read \
                          nothing new until the leader takes it"
                     );
                 } else {
                     tracing::info!(
                         name: "progress_drained", target: "pipelines",
                         weight,
-                        "the progress waiting for the leader has drained, so this worker's held sources read again"
+                        "the progress waiting for the leader has drained, so this worker's assigned sources read again"
                     );
                 }
             }
-            if holds.told_backlogged == Some(full) {
+            if assignments.told_backlogged == Some(full) {
                 return false;
             }
             full
@@ -2400,7 +2400,7 @@ impl Supervisor {
         let Some(handle) = running else { return false };
         match handle.backlogged(full) {
             Ok(()) => {
-                self.holds.lock().told_backlogged = Some(full);
+                self.assignments.lock().told_backlogged = Some(full);
                 false
             }
             Err(e) => {
@@ -2417,45 +2417,45 @@ impl Supervisor {
     /// Fetch the ledger of each source `plan` grants, on a thread of its own, and leave the frame for the deployer.
     /// A ledger that could not be fetched leaves its source kept rather than granted, and so offered again after its
     /// backoff. A frame whose epoch has moved on by the time it is ready is thrown away with its files.
-    fn fetch_ledgers(&self, epoch: u64, plan: Vec<(heartbeat::Hold, Offer)>) {
-        let holds = self.holds.clone();
+    fn fetch_ledgers(&self, epoch: u64, plan: Vec<(heartbeat::Assignment, Offer)>) {
+        let assignments = self.assignments.clone();
         let client = self.client.lock().clone();
         let dir = self.config.state_dir.join("ledgers");
         let spawned =
             std::thread::Builder::new()
                 .name("smeltr-ledger-fetch".to_string())
                 .spawn(move || {
-                    let frame: Vec<(held::Holding, Offer)> = plan
+                    let frame: Vec<(assigned::Granted, Offer)> = plan
                     .into_iter()
-                    .map(|(hold, offer)| {
+                    .map(|(assignment, offer)| {
                         if offer == Offer::Keep {
-                            return (held::Holding { hold, ledger_file: None }, offer);
+                            return (assigned::Granted { assignment, ledger_file: None }, offer);
                         }
-                        match fetch_ledger(&client, &dir, &hold.key, epoch) {
-                            Ok(file) => (held::Holding { hold, ledger_file: Some(file) }, offer),
+                        match fetch_ledger(&client, &dir, &assignment.key, epoch) {
+                            Ok(file) => (assigned::Granted { assignment, ledger_file: Some(file) }, offer),
                             Err(e) => {
                                 tracing::warn!(
                                     name: "ledger_not_fetched", target: "deploy",
-                                    subject = %hold.key.source,
+                                    subject = %assignment.key.source,
                                     error = %e,
-                                    "could not fetch the ledger of a source the leader holds for this worker, so it \
+                                    "could not fetch the ledger of a source the leader assigns to this worker, so it \
                                      is not read until it is fetched"
                                 );
                                 // Offered all the same, so the backoff counts this try.
-                                (held::Holding { hold, ledger_file: None }, offer)
+                                (assigned::Granted { assignment, ledger_file: None }, offer)
                             }
                         }
                     })
                     .collect();
-                    let mut held = holds.lock();
-                    if held.fetching == Some(epoch) {
-                        held.fetching = None;
+                    let mut assigned = assignments.lock();
+                    if assigned.fetching == Some(epoch) {
+                        assigned.fetching = None;
                     }
-                    if held.epoch == epoch {
-                        held.fetched = Some((epoch, frame));
+                    if assigned.epoch == epoch {
+                        assigned.fetched = Some((epoch, frame));
                     } else {
-                        for (holding, _) in frame {
-                            holding.discard_ledger();
+                        for (granted, _) in frame {
+                            granted.discard_ledger();
                         }
                     }
                 });
@@ -2465,7 +2465,7 @@ impl Supervisor {
                 error = %e,
                 "could not start the thread that fetches ledgers, so the sources waiting on one are not read yet"
             );
-            self.holds.lock().fetching = None;
+            self.assignments.lock().fetching = None;
         }
     }
 
@@ -2808,12 +2808,12 @@ mod tests {
     use crate::worker::report::Window;
     use crate::worker::report::threads_held;
     use crate::worker::tests::RUNTIME_WRITES_WITHIN;
+    use crate::worker::tests::assignment_of;
     use crate::worker::tests::beat_from;
     use crate::worker::tests::capture_invitation;
     use crate::worker::tests::commit;
     use crate::worker::tests::dead_pipe_runtime;
     use crate::worker::tests::head_of;
-    use crate::worker::tests::hold_of;
     use crate::worker::tests::install_crypto_provider;
     use crate::worker::tests::invited;
     use crate::worker::tests::ledger_entries;
@@ -4237,28 +4237,28 @@ mod tests {
     }
 
     /// A source is granted when it is new to the runtime, and again once a grant the runtime applied did not take
-    /// and its backoff has run. Where a held source resumes moves with every beat, and changes nothing.
+    /// and its backoff has run. Where an assigned source resumes moves with every beat, and changes no assignment.
     #[test]
-    fn a_grant_is_offered_again_once_the_runtime_applied_it_and_does_not_hold_it() {
+    fn a_grant_is_offered_again_once_the_runtime_applied_it_and_does_not_have_it() {
         let t0 = Instant::now();
-        let mut holds = Holds {
-            listed: vec![hold_of("a", "c1")],
+        let mut assignments = Assignments {
+            listed: vec![assignment_of("a", "c1")],
             ..Default::default()
         };
-        let offers = |plan: Option<Vec<(heartbeat::Hold, Offer)>>| {
+        let offers = |plan: Option<Vec<(heartbeat::Assignment, Offer)>>| {
             plan.map(|p| p.into_iter().map(|(h, o)| (h.key.source, o)).collect::<Vec<_>>())
         };
         assert_eq!(
-            offers(holds.plan(&[], 0, t0)),
+            offers(assignments.plan(&[], 0, t0)),
             Some(vec![("a".to_string(), Offer::Grant)])
         );
-        let frame = |offers: &[(&str, Offer)]| -> Vec<(held::Holding, Offer)> {
+        let frame = |offers: &[(&str, Offer)]| -> Vec<(assigned::Granted, Offer)> {
             offers
                 .iter()
                 .map(|(source, offer)| {
                     (
-                        held::Holding {
-                            hold: hold_of(source, "c1"),
+                        assigned::Granted {
+                            assignment: assignment_of(source, "c1"),
                             ledger_file: None,
                         },
                         *offer,
@@ -4266,44 +4266,44 @@ mod tests {
                 })
                 .collect()
         };
-        holds.sent(1, &frame(&[("a", Offer::Grant)]), t0);
+        assignments.sent(1, &frame(&[("a", Offer::Grant)]), t0);
 
         assert_eq!(
-            offers(holds.plan(&[], 0, t0)),
+            offers(assignments.plan(&[], 0, t0)),
             None,
             "a grant was judged before the runtime applied it"
         );
         let later = t0 + Duration::from_secs(1);
         assert_eq!(
-            offers(holds.plan(&[], 1, later)),
+            offers(assignments.plan(&[], 1, later)),
             None,
             "a failed grant was offered inside its backoff"
         );
-        let due = t0 + hold_retry(1) + Duration::from_millis(1);
+        let due = t0 + assignment_retry(1) + Duration::from_millis(1);
         assert_eq!(
-            offers(holds.plan(&[], 1, due)),
+            offers(assignments.plan(&[], 1, due)),
             Some(vec![("a".to_string(), Offer::Grant)]),
             "a grant the runtime did not make was never offered again"
         );
-        holds.sent(2, &frame(&[("a", Offer::Grant)]), due);
-        assert_eq!(holds.told[&source_key("a")].tries, 2);
-        assert!(hold_retry(2) > hold_retry(1), "the backoff does not grow");
+        assignments.sent(2, &frame(&[("a", Offer::Grant)]), due);
+        assert_eq!(assignments.told[&source_key("a")].tries, 2);
+        assert!(assignment_retry(2) > assignment_retry(1), "the backoff does not grow");
 
-        assert_eq!(offers(holds.plan(&[source_key("a")], 2, due)), None);
-        holds.listed = vec![hold_of("a", "c9")];
+        assert_eq!(offers(assignments.plan(&[source_key("a")], 2, due)), None);
+        assignments.listed = vec![assignment_of("a", "c9")];
         assert_eq!(
-            offers(holds.plan(&[source_key("a")], 2, due)),
+            offers(assignments.plan(&[source_key("a")], 2, due)),
             None,
             "a moved cursor was taken for a new hold"
         );
-        holds.listed.push(hold_of("b", "c1"));
+        assignments.listed.push(assignment_of("b", "c1"));
         assert_eq!(
-            offers(holds.plan(&[source_key("a")], 2, due)),
+            offers(assignments.plan(&[source_key("a")], 2, due)),
             Some(vec![("a".to_string(), Offer::Keep), ("b".to_string(), Offer::Grant)])
         );
-        holds.listed.clear();
+        assignments.listed.clear();
         assert_eq!(
-            offers(holds.plan(&[source_key("a")], 2, due)),
+            offers(assignments.plan(&[source_key("a")], 2, due)),
             Some(vec![]),
             "a revoke was missed"
         );
@@ -4313,7 +4313,7 @@ mod tests {
     /// turn, and one that could not be fetched leaves its source kept rather than granted. A fetch superseded by a
     /// newer answer hands nothing over.
     #[test]
-    fn the_runtime_is_told_which_sources_it_holds() {
+    fn the_runtime_is_told_which_sources_are_assigned_to_it() {
         let dir = temp_dir("runtime-holds");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("frames");
@@ -4322,7 +4322,7 @@ mod tests {
         let supervisor = supervisor_for(temp_dir("runtime-holds-supervisor"));
 
         // This supervisor's leader is nowhere to fetch a ledger from.
-        supervisor.follow_holds(vec![hold_of("a", "c1"), hold_of("b", "c1")]);
+        supervisor.follow_assignments(vec![assignment_of("a", "c1"), assignment_of("b", "c1")]);
         let frames = routed_until(&supervisor, &mut handle, &file, 1);
         let first = &frames[0];
         assert!(first.contains(r#""seq":1"#), "{first}");
@@ -4336,10 +4336,13 @@ mod tests {
         );
 
         // A fetch the next answer supersedes hands nothing over.
-        supervisor.follow_holds(vec![hold_of("c", "c1")]);
-        assert!(!supervisor.route_holds(Some(&mut handle)));
-        assert!(supervisor.holds.lock().fetching.is_some(), "no fetch began for a grant");
-        supervisor.follow_holds(vec![hold_of("d", "c1")]);
+        supervisor.follow_assignments(vec![assignment_of("c", "c1")]);
+        assert!(!supervisor.route_assignments(Some(&mut handle)));
+        assert!(
+            supervisor.assignments.lock().fetching.is_some(),
+            "no fetch began for a grant"
+        );
+        supervisor.follow_assignments(vec![assignment_of("d", "c1")]);
         let frames = routed_until(&supervisor, &mut handle, &file, 2);
         assert!(frames[1].contains(r#""source":"d""#), "{}", frames[1]);
         assert!(
@@ -4348,12 +4351,12 @@ mod tests {
             frames[1]
         );
 
-        supervisor.follow_holds(vec![]);
+        supervisor.follow_assignments(vec![]);
         let frames = routed_until(&supervisor, &mut handle, &file, 3);
-        assert!(frames[2].ends_with(r#""holds":[]}"#), "{}", frames[2]);
+        assert!(frames[2].ends_with(r#""assignments":[]}"#), "{}", frames[2]);
         std::thread::sleep(Duration::from_millis(200));
-        assert!(!supervisor.route_holds(Some(&mut handle)));
-        assert!(supervisor.holds.lock().told.is_empty());
+        assert!(!supervisor.route_assignments(Some(&mut handle)));
+        assert!(supervisor.assignments.lock().told.is_empty());
         assert_eq!(
             routed_until(&supervisor, &mut handle, &file, 3).len(),
             3,
@@ -4407,7 +4410,7 @@ mod tests {
     }
 
     #[test]
-    fn the_runtime_is_told_the_tables_it_holds_once_each_time_they_change_and_again_when_it_restarts() {
+    fn the_runtime_is_told_the_tables_assigned_to_it_once_each_time_they_change_and_again_when_it_restarts() {
         let dir = temp_dir("runtime-tables");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("frames");
@@ -4468,7 +4471,7 @@ mod tests {
 
         *supervisor.runtime.lock() = Some(child::RuntimeReport {
             gathered: child::Gathered {
-                progress: vec![progress_weighing("a", held::BACKLOG_FULL)],
+                progress: vec![progress_weighing("a", assigned::BACKLOG_FULL)],
                 ..Default::default()
             },
             ..Default::default()
@@ -4479,19 +4482,19 @@ mod tests {
 
         // Drained to between the marks: still full.
         supervisor.runtime.lock().as_mut().unwrap().gathered.progress =
-            vec![progress_weighing("a", held::BACKLOG_EASED + 1)];
+            vec![progress_weighing("a", assigned::BACKLOG_EASED + 1)];
         assert!(!supervisor.route_backlog(Some(&mut handle)));
         supervisor.runtime.lock().as_mut().unwrap().gathered.progress.clear();
         assert!(!supervisor.route_backlog(Some(&mut handle)));
         assert_eq!(frames(3)[2], r#"{"kind":"backlogged","full":false}"#);
 
-        supervisor.holds.lock().restarted();
+        supervisor.assignments.lock().restarted();
         assert!(!supervisor.route_backlog(Some(&mut handle)));
         assert_eq!(frames(4).len(), 4, "a runtime that started was not told");
 
         // What the owed window took waits for the leader too.
         supervisor.owed.lock().window = Some(Window {
-            progress: vec![progress_weighing("a", held::BACKLOG_FULL)],
+            progress: vec![progress_weighing("a", assigned::BACKLOG_FULL)],
             ..Default::default()
         });
         assert!(!supervisor.route_backlog(Some(&mut handle)));
@@ -5006,7 +5009,7 @@ mod tests {
         *supervisor.client.lock() =
             Arc::new(HeartbeatClient::new(format!("http://127.0.0.1:{port}"), "t", None, true).unwrap());
 
-        supervisor.follow_holds(vec![hold_of("a", "c1")]);
+        supervisor.follow_assignments(vec![assignment_of("a", "c1")]);
         let frames = routed_until(&supervisor, &mut handle, &file, 1);
         assert!(
             frames[0].contains(".ndjson"),
@@ -5016,8 +5019,8 @@ mod tests {
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
 
         // The same answer, heard again by a runtime that has just started.
-        supervisor.holds.lock().restarted();
-        supervisor.follow_holds(vec![hold_of("a", "c1")]);
+        supervisor.assignments.lock().restarted();
+        supervisor.follow_assignments(vec![assignment_of("a", "c1")]);
         let frames = routed_until(&supervisor, &mut handle, &file, 2);
         assert!(
             frames[1].contains(".ndjson"),

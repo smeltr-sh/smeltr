@@ -246,7 +246,7 @@ const COVERED: &[&str] = &[
     "old file the table names kept",
     "orphans kept, the table not maintained here",
     "table maintenance off",
-    "table not held",
+    "table not assigned",
 ];
 
 thread_local! {
@@ -1593,7 +1593,7 @@ struct Run {
     /// Whether another writer changed that default since the writer last opened.
     default_changed: bool,
     /// Whether the leader gives this worker the table, so this worker maintains it.
-    held: bool,
+    assigned: bool,
 }
 
 /// Runs seed `seed`. Err names the property it breaks.
@@ -1642,7 +1642,7 @@ fn run(seed: u64) -> Result<(), String> {
         default: None,
         default_changed: false,
         // Drawn from a seed of its own, so it varies independently of the other options.
-        held: !Rng::seeded(seed.rotate_left(29)).chance(5),
+        assigned: !Rng::seeded(seed.rotate_left(29)).chance(5),
     };
     let must_refuse = run.existing()?;
     run.harvest()?;
@@ -1675,7 +1675,7 @@ fn run(seed: u64) -> Result<(), String> {
 }
 
 impl Run {
-    /// Runs maintenance on the table once, as the worker holding it does every hour and every day.
+    /// Runs maintenance on the table once, as the assigned worker does every hour and every day.
     fn maintain(&mut self) -> Result<(), String> {
         let before = self.latest();
         let maintenance = if self.rng.chance(2) {
@@ -1756,7 +1756,7 @@ impl Run {
         self.harvest()?;
 
         let after = keys()?;
-        let maintains = self.changes.maintain_table && self.held;
+        let maintains = self.changes.maintain_table && self.assigned;
         for key in named
             .iter()
             .filter(|k| before.contains(*k))
@@ -2048,7 +2048,7 @@ impl Run {
                 .map_err(|e| e.to_string()),
         };
         // As the leader answers once the worker lists the table.
-        crate::io::table::hold(if self.held {
+        crate::io::table::assign(if self.assigned {
             crate::io::table::listed()
         } else {
             Vec::new()
@@ -3069,10 +3069,10 @@ impl Run {
             held += matches!(Name::of(&e.name), Name::Commit(_)) as i64;
             true
         })?;
-        match (held <= latest, self.changes.maintain_table && self.held) {
+        match (held <= latest, self.changes.maintain_table && self.assigned) {
             (true, false) => return Err("the log was cleaned, and this worker may not maintain the table".into()),
             (true, true) => reach("log cleaned"),
-            (false, false) if !self.held => reach("table not held"),
+            (false, false) if !self.assigned => reach("table not assigned"),
             (false, false) => reach("table maintenance off"),
             (false, true) => {}
         }

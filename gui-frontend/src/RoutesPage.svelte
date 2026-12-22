@@ -25,7 +25,7 @@
   import IdField from './IdField.svelte';
   import SourceFields from './SourceFields.svelte';
   import { SOURCE_KIND } from './sourceKinds';
-  import { holdings, sourceReadings } from './mapTerms';
+  import { assignments, sourceReadings } from './mapTerms';
   import { Polled } from './poll.svelte';
   import MoveDialog, { type MoveTarget } from './MoveDialog.svelte';
   import type { Area } from './areas';
@@ -632,10 +632,10 @@
               key: 'worker',
               label: 'worker',
               // Readings carry no source type, so a source that took a single-worker source's id is shown none of its
-              // holder.
+              // assigned worker.
               value: cell((s) =>
                 SOURCE_KIND[s.type] === 'pullOne'
-                  ? holdings(readings.get(s.id) ?? [], inShared)
+                  ? assignments(readings.get(s.id) ?? [], inShared)
                   : '',
               ),
             },

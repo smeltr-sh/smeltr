@@ -3,7 +3,7 @@
 use crate::core::time::now_millis;
 use crate::leader::envelope::{Envelope, Refusal, Settings};
 use crate::leader::forget::{
-    DEFAULT_FORGET_AFTER, Forgetting, MAX_FORGET_AFTER, MIN_FORGET_AFTER, checked, forget_after, free_holds,
+    DEFAULT_FORGET_AFTER, Forgetting, MAX_FORGET_AFTER, MIN_FORGET_AFTER, checked, forget_after, free_assignments,
 };
 use crate::leader::store::{Actor, StoredSettings};
 use crate::leader::{AppState, accounts, asked_by, heartbeat_window, run_store, store};
@@ -96,7 +96,7 @@ pub(crate) async fn remove_worker(
             tracing::info!(name: "removed", target: "enrollment", subject = %worker_id, "a worker was removed");
             state.registry.forget_worker(&worker_id);
             state.directives.forget(&worker_id);
-            free_holds(&state, &worker_id).await;
+            free_assignments(&state, &worker_id).await;
             Envelope::done()
         }
         Ok(false) => Envelope::refused(Refusal::not_found("no such worker has ever enrolled")),
@@ -120,7 +120,7 @@ pub(crate) async fn revoke_worker(
     match result {
         Ok(true) => {
             tracing::info!(name: "revoked", target: "enrollment", subject = %worker_id, "a worker was revoked");
-            free_holds(&state, &worker_id).await;
+            free_assignments(&state, &worker_id).await;
             Envelope::done()
         }
         Ok(false) => Envelope::refused(Refusal::not_found("no such worker has ever enrolled")),

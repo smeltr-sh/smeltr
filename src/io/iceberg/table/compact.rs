@@ -1,10 +1,10 @@
-//! Compaction of an Iceberg table. The table's holder reads the live data files of its current snapshot that its
-//! default spec partitions, and the delete files that apply to them, as the spec's scan planning says. It rewrites each
-//! group of a partition's small files (`compact::rewrites`) into one file without their deleted rows, and commits it
-//! in a `replace` snapshot that deletes the group's files and their deletion vectors. The new file takes the data
+//! Compaction of an Iceberg table. The table's assigned worker reads the live data files of its current snapshot that
+//! its default spec partitions, and the delete files that apply to them, as the spec's scan planning says. It rewrites
+//! each group of a partition's small files (`compact::rewrites`) into one file without their deleted rows, and commits
+//! it in a `replace` snapshot that deletes the group's files and their deletion vectors. The new file takes the data
 //! sequence number of the snapshot it read, so a delete committed after it still applies to its rows. When the table
-//! tracks row lineage, each row keeps its row id and last updated sequence number in the file's own columns for them.
-//! A group another writer changed meanwhile is left as it is; the file written for it is an orphan file, which
+//! tracks row lineage, each row keeps its row id and last updated sequence number in the file's own columns for them. A
+//! group another writer changed meanwhile is left as it is; the file written for it is an orphan file, which
 //! orphan-file removal deletes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};

@@ -7,6 +7,10 @@
         "title": "Before you upgrade",
         "items": [
           {
+            "text": "Clients of a certificate the leader makes: before you upgrade, check that every client that uses or trusts one accepts ECDSA P-384, the new default key type. The leader's own certificate, its ACME certificate and each certificate it issued take an ECDSA P-384 key when each one next renews. The authority takes an ECDSA P-384 key at its next rotation, unless you choose another key type.",
+            "prs": [1670]
+          },
+          {
             "text": "Scripts that send `PUT /api/areas/:area/sources`, `PUT /api/areas/:area/routes` or `PUT /api/areas/:area/manifest`: these API paths are gone. Send `PUT /api/areas/:area/sources-and-routes` instead, with any of `sources`, `routes` and `exceptions`, which holds what `manifest` held. It saves them in one commit, and leaves a part you leave out as it is.",
             "prs": [1580]
           },
@@ -31,8 +35,16 @@
             "prs": [1640]
           },
           {
-            "text": "Back up `leader.db` before upgrading if you may need to roll back to 1.5.0. The first time a 1.5.1 leader opens it, the leader upgrades it to a format that 1.5.0 cannot open. Before upgrading, stop the leader and copy `leader.db` from its data directory to a safe place. To roll back, stop the leader. Restore your backup of `leader.db`. Delete `leader.db-wal` and `leader.db-shm` from the same directory if they exist. Only then start the 1.5.0 leader. Otherwise, SQLite can corrupt the restored copy. Rolling back loses every change the leader recorded after the backup, including newly enrolled workers and account changes.",
-            "prs": [1640]
+            "text": "Upgrade the leader and its workers together if you run S3 listing, GCS listing, Azure Blob listing, SFTP, HTTP API, Okta System Log, PostgreSQL or MySQL sources. A source of these types is not read while it is assigned to a worker whose release differs from the leader's. It is read again once that worker and the leader both run 1.5.1.",
+            "prs": [1648]
+          },
+          {
+            "text": "Scripts that read `GET /api/map/measurements`: a source's `holder` is now `assignedWorker`, and `holderHeardMillis` is now `assignedWorkerHeardMillis`. Read the new keys instead.",
+            "prs": [1648]
+          },
+          {
+            "text": "Back up `leader.db` and `ledgers.db` before upgrading if you may need to roll back to 1.5.0. The first time a 1.5.1 leader opens them, the leader upgrades them to a format that 1.5.0 cannot open. Before upgrading, stop the leader and copy `leader.db` and `ledgers.db` from its data directory to a safe place. To roll back, stop the leader. Restore your backups of both. Delete `leader.db-wal`, `leader.db-shm`, `ledgers.db-wal` and `ledgers.db-shm` from the same directory if they exist. Only then start the 1.5.0 leader. Otherwise, SQLite can corrupt the restored copies. Rolling back loses every change the leader recorded after the backup, including newly enrolled workers and account changes. Restoring the backups also rolls back source progress. Sources may deliver records again if they processed them after the backup.",
+            "prs": [1640, 1648]
           }
         ]
       },
@@ -90,12 +102,20 @@
           {
             "text": "A field declared as an object can now accept plain text and store it under `#text`. If the object keeps only declared fields, add `#text` to the declaration. Otherwise, text input still produces a null field and an exception.",
             "prs": [1663]
+          },
+          {
+            "text": "In a Code step, `as` can now make one value a one-item array, and put text in an object's `#text`. `7 as array<i64>` gives `[7]`, and `\"42\" as {\"#text\": i64}` gives `{\"#text\": 42}`. Before, neither compiled.",
+            "prs": [1671]
           }
         ]
       },
       {
         "title": "Sources and destinations",
         "items": [
+          {
+            "text": "A Kafka source's or destination's certificate field now says when a certificate has an ML-DSA key. Choose another certificate before you deploy: Kafka sources and destinations cannot use one, and a deploy refuses it.",
+            "prs": [1670]
+          },
           {
             "text": "You can now use certificates with ECDSA P-384 or P-521 keys to sign in to IAM Roles Anywhere.",
             "prs": [1661]
@@ -184,6 +204,10 @@
         "title": "Run a fleet",
         "items": [
           {
+            "text": "You can now choose the type of key the leader makes, under Key type: ECDSA P-384, ECDSA P-256, RSA 3072 or ML-DSA-87. Key type is there when you pick Issued by this leader, under Rotate authority and in the ACME settings. ACME offers only the first three. Before, every key was ECDSA P-256.",
+            "prs": [1670]
+          },
+          {
             "text": "Each worker now records metrics of its CPU and memory, `smeltr_worker_cpu_*` and `smeltr_worker_memory_*`. They include what it uses, its limit, and the fraction of that limit in use. The fractions put workers with different limits on one scale. Chart them by worker on Status → Metrics, over up to 30 days, to see which workers run near their limit and which sit idle. Before, only the Status page showed each worker's CPU and memory, and only as it was at that moment.",
             "prs": [1582, 1585]
           },
@@ -194,11 +218,36 @@
           {
             "text": "Issues now warns when a worker's CPU use averages 90% or more of its limit over 5 minutes. The warning says to add workers to its group or give it more CPU.",
             "prs": [1585]
+          },
+          {
+            "text": "The Map and the Routes page's worker column now say `assigned to w-1` for a source that one worker reads. Before, they said `held by w-1`.",
+            "prs": [1648]
           }
         ]
       }
     ],
     "fixes": [
+      {
+        "title": "Build pipelines",
+        "items": [
+          {
+            "text": "Converting with `as` to a closed object type, such as `hosts as array<{ip: str}>`, now always drops the fields the type does not name. Before, objects in an array kept them. So did an object converted inside a larger expression, such as `keys(host as {ip: str})`. To keep those fields, end the type with `...`, as in `{ip: str, ...}`.",
+            "prs": [1674]
+          },
+          {
+            "text": "The \"Field no longer arriving\" issue no longer appears briefly when records resume after a quiet spell.",
+            "prs": [1676]
+          },
+          {
+            "text": "A `while` loop that calls `parseUserAgent` no longer stops early with `LoopBudgetExceeded` on the first records after a worker starts.",
+            "prs": [1681]
+          },
+          {
+            "text": "`parseUserAgent` now uses less memory on workers. It also finds a browser or crawler named late in a long header. For some long headers, `device.name` is now `Spider`, the name for a crawler. Before, it was `Other`. Once a pipeline calls `parseUserAgent`, the leader uses 70 MB more memory.",
+            "prs": [1681]
+          }
+        ]
+      },
       {
         "title": "Sources and destinations",
         "items": [

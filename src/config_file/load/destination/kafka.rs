@@ -151,6 +151,10 @@ impl DestinationSpec for KafkaDestinationDto {
         Some(self.tls.clone())
     }
 
+    fn loaded_tls(&self, of: &str) -> Option<Tls> {
+        to_tls(&self.tls, of, Side::Kafka)
+    }
+
     fn stall_after(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.stall_after_secs.0)
     }

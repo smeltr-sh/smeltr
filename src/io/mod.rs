@@ -221,7 +221,7 @@ pub struct Progress {
 impl Progress {
     /// Drops what is over the limits a ledger keeps (`heartbeat::MAX_CURSOR`, `MAX_LEDGER_ITEM`,
     /// `MAX_LEDGER_ENTRY`), and answers whether the cursor went and how many entries did. What is dropped is read
-    /// again by the next holder: duplicates, never lost rows.
+    /// again by the next assigned worker: duplicates, never lost rows.
     pub(crate) fn admit(&mut self) -> (bool, usize) {
         use crate::heartbeat::{MAX_CURSOR, MAX_LEDGER_ENTRY, MAX_LEDGER_ITEM};
         let cursor_refused = self.cursor.as_ref().is_some_and(|c| c.len() > MAX_CURSOR);
@@ -423,7 +423,7 @@ impl std::error::Error for IoError {}
 /// duplication, not redelivery. An implementation must satisfy one of: the transport assigns (Kafka's group protocol,
 /// SQS's visibility timeout); the store can be made to assign (a lease claimed where the data lives -- timeouts, not
 /// fencing, since a split-brain reader only duplicates); or its kind declares itself single-worker
-/// (`SourceKind::single_worker`), the leader holds it for one worker of the group, and it hands its progress over
+/// (`SourceKind::single_worker`), the leader assigns it to one worker of the group, and it hands its progress over
 /// through `take_progress` and `resume`.
 pub trait Source: Send {
     /// Blocking. Up to `max_rows` records and `max_bytes` of raw payload, whichever binds first; a single record over
@@ -549,8 +549,8 @@ pub trait Source: Send {
         None
     }
 
-    /// Resume from what an earlier holder delivered. Called once, before the first `poll_batch`, on a source opened
-    /// for a hold. The default ignores it.
+    /// Resume from what an earlier assigned worker delivered. Called once, before the first `poll_batch`, on a source
+    /// opened for an assignment. The default ignores it.
     fn resume(&mut self, _from: Progress) -> Result<(), IoError> {
         Ok(())
     }

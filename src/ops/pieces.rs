@@ -74,7 +74,7 @@ pub(crate) fn build<'a>(pool: &mut BufferPool, ty: &DataType, pieces: &[Piece<'a
         DataType::Array(inner) => build_list_elements(pool, inner, pieces, total),
         // A struct is its fields, each built from the same pieces. It has no validity of its own, so a null element
         // is null in every leaf.
-        DataType::Struct(fields, _) => {
+        DataType::Struct(fields, open) => {
             let parts = fields
                 .iter()
                 .map(|(name, field_ty)| {
@@ -82,13 +82,12 @@ pub(crate) fn build<'a>(pool: &mut BufferPool, ty: &DataType, pieces: &[Piece<'a
                     (name.clone(), build(pool, field_ty, &field, total))
                 })
                 .collect();
-            // The elements' unclaimed fields, where any element has some.
-            let any_unclaimed_fields = pieces
-                .iter()
-                .any(|p| p.source().0.is_some_and(|c| c.unclaimed_fields().is_some()));
-            let unclaimed_fields = any_unclaimed_fields.then(|| {
+            let unclaimed_fields = open.then(|| {
                 let part: Vec<Piece<'a>> = pieces.iter().map(|p| p.unclaimed_fields()).collect();
-                build(pool, &DataType::Variant, &part, total)
+                match part.iter().any(|p| p.source().0.is_some_and(|c| !c.is_unbound())) {
+                    true => build(pool, &DataType::Variant, &part, total),
+                    false => Column::empty(DataType::Variant, total),
+                }
             });
             Column::struct_with_unclaimed_fields(parts, unclaimed_fields, total)
         }

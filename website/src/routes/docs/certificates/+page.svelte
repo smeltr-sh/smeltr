@@ -90,6 +90,11 @@
     the next version on its own, valid for the same length of time, and workers use it from their
     next heartbeat.
   </p>
+  <p>
+    Under <strong>Advanced</strong>, <strong>Key type</strong> picks the type of the certificate's key.
+    Each renewal keeps that type. Do not pick ML-DSA-87 for a certificate that a Kafka source or destination
+    will use.
+  </p>
   <h2 id="connectors">Give a connector a certificate</h2>
   <p>
     A source, destination or receiver names a certificate from this list by name, under its TLS
@@ -273,6 +278,7 @@
       an account with it. It gives you both. The leader stores the HMAC key encrypted and never shows
       it again.
     </li>
+    <li><strong>Key type</strong> picks the type of the certificate's key.</li>
   </ul>
   <h2 id="rotation">Rotate the authority</h2>
   <ol>
@@ -280,9 +286,10 @@
       Back up the leader state and key; inventory offline workers and workers using explicit
       worker.leader.ca files.
     </li>
+    <li>Check that everything that trusts this authority accepts the key type you will choose.</li>
     <li>
-      Under Rotate authority, set <strong>Wait for the fleet</strong> and select
-      <strong>Start rotation</strong>.
+      Under Rotate authority, set <strong>Wait for the fleet</strong> and <strong>Key type</strong>,
+      and select <strong>Start rotation</strong>.
     </li>
     <li>
       The leader publishes the incoming authority on heartbeats while it still signs under the old

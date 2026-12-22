@@ -2002,8 +2002,9 @@ impl Cut<'_> {
     }
 }
 
-/// Whether a column of `col` is written as `record` as it is: the same type, a struct's openness aside, which the
-/// column does not hold.
+/// Whether a column of type `col` is written as the type `record` as it is, which holds when the types are the same,
+/// leaving aside whether each object is open or closed. Where `record` is open and the column closed, `direct` writes
+/// null for the record's other keys.
 fn fits(col: &DataType, record: &DataType) -> bool {
     match (col, record) {
         (DataType::Struct(a, _), DataType::Struct(b, _)) => {

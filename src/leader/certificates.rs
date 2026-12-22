@@ -25,6 +25,9 @@ struct CertificateOut {
     for_servers: bool,
     /// Whether the newest version can be presented by a client, to a server enforcing them.
     for_clients: bool,
+    /// Whether the newest version can be presented by a Kafka connector, as `for_clients`, and with a key its TLS
+    /// can sign with.
+    for_kafka: bool,
     /// Whether the newest version's key may sign, as its Key Usage permits.
     for_signing: bool,
     /// How this leader keeps it up to date, `issued` or `acme`, where it does.
@@ -101,9 +104,10 @@ pub async fn list_certificates(State(state): State<AppState>) -> Result<Envelope
             let pem = newest_chain(s, &r.name)?.map(|(_, chain)| chain).unwrap_or_default();
             let chain = tls::describe_each(pem.as_bytes(), "the certificate").unwrap_or_default();
             let usable = |side| !chain.is_empty() && crate::io::trust::refuse_unless_usable(&pem, side).is_ok();
-            let (for_servers, for_clients) = (
+            let (for_servers, for_clients, for_kafka) = (
                 usable(crate::io::trust::Side::Server),
                 usable(crate::io::trust::Side::Client),
+                usable(crate::io::trust::Side::Kafka),
             );
             let for_signing = !chain.is_empty() && crate::io::trust::signs(&pem).is_ok();
             let SecretOut {
@@ -125,6 +129,7 @@ pub async fn list_certificates(State(state): State<AppState>) -> Result<Envelope
                 served,
                 for_servers,
                 for_clients,
+                for_kafka,
                 for_signing,
                 kept,
             });
@@ -193,6 +198,8 @@ pub struct IssueRequest {
     /// How long each version is valid, at most until the leader's authority expires.
     #[serde(default = "a_year")]
     validity_days: i64,
+    #[serde(default)]
+    key_type: tls::KeyType,
 }
 
 fn a_year() -> i64 {
@@ -214,6 +221,7 @@ async fn issue_certificate(state: AppState, actor: &store::Actor, req: IssueRequ
     let issued = Issued {
         names,
         validity_days: req.validity_days,
+        key_type: req.key_type,
     };
     let (chain, key) = match sign_under_authority(&state, &issued).await {
         Ok(signed) => signed,
@@ -248,7 +256,7 @@ async fn sign_under_authority(state: &AppState, issued: &Issued) -> Result<(Stri
     let issued = issued.clone();
     blocking(move || {
         let validity = issued.validity();
-        tls::issue(&dir, issued.names, validity)
+        tls::issue(&dir, issued.names, validity, issued.key_type)
     })
     .await
     .map_err(Refusal::internal)
@@ -408,6 +416,10 @@ fn purposes_lost(store: &Store, name: &str, chain: &str) -> Result<Vec<&'static 
         Purpose {
             name: "as a client certificate",
             fits: |pem| usable(pem, Side::Client).is_ok(),
+        },
+        Purpose {
+            name: "by a Kafka connector",
+            fits: |pem| usable(pem, Side::Kafka).is_ok(),
         },
         Purpose {
             name: "for signing",
@@ -596,6 +608,7 @@ mod certificate_list_tests {
                 description: String::new(),
                 names: names.iter().map(|n| n.to_string()).collect(),
                 validity_days,
+                key_type: tls::KeyType::default(),
             },
         )
         .await
@@ -839,6 +852,31 @@ mod certificate_list_tests {
         assert!(issued_certificates_not_renewed(&state, now).await.unwrap().is_empty());
     }
 
+    /// A certificate issued with a key type keeps it at each renewal. The list tells an ML-DSA one apart, because a
+    /// Kafka connector cannot present it.
+    #[tokio::test]
+    async fn a_renewal_keeps_the_key_type_it_was_issued_with() {
+        let state = issuing("renew-key-type");
+        let request = IssueRequest {
+            name: "pq".to_string(),
+            description: String::new(),
+            names: vec!["receiver.example.com".to_string()],
+            validity_days: 90,
+            key_type: tls::KeyType::MlDsa87,
+        };
+        let out = issue_certificate(state.clone(), &store::Actor::system(), request).await;
+        assert!(out.succeeded(), "{:?}", out.errors);
+        let leaf = listed(&state, "pq").await;
+        assert!(leaf.for_clients && leaf.for_servers && !leaf.for_kafka);
+
+        let due = leaf.chain[0].not_before_millis
+            + (leaf.chain[0].not_after_millis - leaf.chain[0].not_before_millis) * 2 / 3;
+        assert_eq!(renewed(&state, due).await, ["pq"]);
+        let renewal = listed(&state, "pq").await;
+        assert_eq!(renewal.versions.len(), 2);
+        assert!(renewal.for_clients && !renewal.for_kafka, "the renewal is ML-DSA too");
+    }
+
     /// A renewal needs nothing the old version sealed: after the key is regenerated, the leader issues a new key on
     /// its own, and the certificate is no longer one to enter again.
     #[tokio::test]
@@ -865,8 +903,13 @@ mod certificate_list_tests {
     #[tokio::test]
     async fn only_an_issued_certificate_is_renewed() {
         let state = issuing("renew-not-issued");
-        let (chain, key) =
-            tls::issue(&tls::dir_of(&state.data_dir), vec!["a.example.com".to_string()], A_YEAR).unwrap();
+        let (chain, key) = tls::issue(
+            &tls::dir_of(&state.data_dir),
+            vec!["a.example.com".to_string()],
+            A_YEAR,
+            tls::KeyType::default(),
+        )
+        .unwrap();
         state
             .store
             .create_certificate("uploaded", "", &chain, &key, None)
@@ -879,7 +922,7 @@ mod certificate_list_tests {
     #[test]
     fn a_certificate_under_another_root_is_due() {
         let dir = own("renew-root");
-        let (chain, _) = tls::issue(&dir, vec!["a.example.com".to_string()], A_YEAR).unwrap();
+        let (chain, _) = tls::issue(&dir, vec!["a.example.com".to_string()], A_YEAR, tls::KeyType::default()).unwrap();
         let chain = tls::describe_each(chain.as_bytes(), "c").unwrap();
         let signing = tls::signing_root_fingerprint(&dir).unwrap();
         let now = chain[0].not_before_millis + 1;
@@ -895,6 +938,7 @@ mod certificate_list_tests {
         let how = Issued {
             names: vec!["a.example.com".to_string()],
             validity_days: 365,
+            key_type: tls::KeyType::default(),
         };
         let issued = [("acme".to_string(), how, chain)];
         assert!(warnings::issued_certificates_not_renewed(&issued, "another root", i64::MAX / 2).is_empty());

@@ -188,7 +188,7 @@
 
   <h2 id="how-it-works">Polling and rate limits</h2>
   <p>
-    One worker of the group holds the source. Each poll asks the System Log API for events in
+    One worker of the group is assigned the source. Each poll asks the System Log API for events in
     ascending order and follows Okta's next links until a page holds nothing new, then waits
     <code>pollIntervalSecs</code> from the poll's start. When the source reaches Okta's rate limit, it
     waits until the reset time Okta names.
