@@ -1,0 +1,133 @@
+<script lang="ts">
+  import GuideLayout from '#lib/components/GuideLayout.svelte';
+  const sections = [
+    { id: 'attention', title: 'Start with what needs attention' },
+    { id: 'read', title: 'Read the map' },
+    { id: 'path', title: 'Follow one path' },
+    { id: 'panel', title: 'Read an object’s panel' },
+    { id: 'search', title: 'Search the map' },
+    { id: 'stacks', title: 'Open a stack' },
+  ];
+  const terms = [
+    ['orders', 'Objects whose name or id contains the word'],
+    ['id:orders', 'The object with exactly this id'],
+    ['kind:source', 'Sources. Also kind:pipeline and kind:destination'],
+    ['system:kafka', 'Sources and destinations of one system'],
+    ['shared', 'Objects from the shared configuration'],
+    ['calls:geo', 'Pipelines that call a pipeline whose id contains the word'],
+    ['warning:', 'Objects with any warning'],
+    ['pressure:held', 'Destinations with a full buffer'],
+    ['pressure:near', 'Destinations with a buffer that is almost full, 90% or more'],
+
+    ['unmatched:', 'Sources with records that no route takes'],
+    ['stale:', 'Sources and destinations whose readings are out of date'],
+    ['nodata:', 'Sources and destinations with no readings'],
+  ];
+</script>
+
+<GuideLayout
+  title="Map"
+  description="Follow records through your fleet on Smeltr's Map, and find what needs attention."
+  {sections}
+>
+  <h1>Map</h1>
+  <p>
+    The Map shows how records travel from your sources, through your pipelines, to your
+    destinations. It draws the configuration saved on the branch you have selected, with the fleet's
+    latest readings on it.
+  </p>
+  <h2 id="attention">Start with what needs attention</h2>
+  <p>
+    <strong>Needs attention</strong> lists every problem on the Map, with failures first. Select a row
+    to open the problem. If the list is not there, close the open panel.
+  </p>
+  <h2 id="read">Read the map</h2>
+  <p>
+    Each worker group has a section of its own. Select the arrow beside its name to fold it. On a
+    large fleet, a group with no problems starts folded.
+  </p>
+  <ul>
+    <li>
+      <strong>Columns:</strong> sources are on the left, pipelines in the middle and destinations on the
+      right.
+    </li>
+    <li>
+      <strong>Source cards</strong> show the rows read each second, and one more reading: a failure, the
+      rows that no route takes, the Kafka lag or the assigned worker.
+    </li>
+    <li>
+      <strong>Destination cards</strong> show the rows received each second. The bar shows how full the
+      buffer is on the worker where it is fullest.
+    </li>
+    <li><strong>Colors:</strong> red marks a failure, and amber marks a warning.</li>
+    <li>
+      <strong>Lines</strong> show which objects are connected. They do not show how many records travel
+      between them.
+    </li>
+    <li>
+      <strong>The shared tag</strong> marks an object from the shared configuration. It appears in each
+      worker group that uses it.
+    </li>
+  </ul>
+  <p>
+    The readings refresh on their own. When <strong>The layout is out of date</strong> appears,
+    select <strong>Update layout</strong> to draw what has changed.
+  </p>
+  <h2 id="path">Follow one path</h2>
+  <ol>
+    <li>Select a card. Its path stays bright, and everything else dims.</li>
+    <li>
+      Look for dashed lines, which appear only on a selected path. They show where records go when
+      they cannot take their normal route: amber for records that no route matched, and red for
+      records that could not be processed or that a destination refused.
+    </li>
+    <li>Select <strong>Show this path</strong> in the panel to hide everything else.</li>
+    <li>To clear the selection, press Escape or select an empty part of the Map.</li>
+  </ol>
+  <p>The page's address holds your selection, so you can send somebody the link.</p>
+  <h2 id="panel">Read an object's panel</h2>
+  <p>
+    Selecting a card opens its panel. <strong>Overview</strong> shows its warnings and its throughput
+    over time. The other tabs depend on the object:
+  </p>
+  <ul>
+    <li>
+      <strong>Buffers:</strong> how full a destination's buffer is on each worker.
+    </li>
+    <li><strong>Backlog:</strong> how many records wait in Kafka for a source.</li>
+    <li><strong>History:</strong> a source's warnings and quiet spells over the past year.</li>
+    <li><strong>Senders:</strong> which senders a source's records come from.</li>
+    <li>
+      <strong>Steps:</strong> how long each of a pipeline's steps takes, and how many rows it drops.
+    </li>
+    <li><strong>Routes:</strong> the routes the object is on.</li>
+  </ul>
+  <p>
+    From the panel, you can also edit the object, open its logs or
+    <a href="/docs/capture-sample">capture</a> records from a source or a destination. If a source
+    has records that no route takes, the panel lists them under <strong>Unrouted streams</strong>.
+    Select <strong>+ Add route</strong> to route them.
+  </p>
+  <h2 id="search">Search the map</h2>
+  <p>
+    Select the search box to see suggested searches. Type more than one term to find only the
+    objects that match all of them. The objects connected to a match stay on the Map, dimmed.
+  </p>
+  <div class="table-scroll">
+    <table>
+      <thead><tr><th>Type</th><th>To find</th></tr></thead>
+      <tbody>
+        {#each terms as [term, finds] (term)}
+          <tr><th><code>{term}</code></th><td>{finds}</td></tr>
+        {/each}
+      </tbody>
+    </table>
+  </div>
+  <p>To see one worker group, choose it in the list beside the search box.</p>
+  <h2 id="stacks">Open a stack</h2>
+  <p>
+    A stack is one card for three or more sources or destinations that have similar names, use the
+    same system and connect to the same pipelines. Select the stack to list its objects, then select
+    one to see that object's path. An object that needs attention has a card of its own.
+  </p>
+</GuideLayout>

@@ -153,6 +153,18 @@ test("Read more under a page's help opens the page's docs", async ({ admin, lead
   await expect(title(admin, 'Secrets & credentials')).toBeInViewport();
 });
 
+test("Read more on the map and on AI agents opens each one's docs", async ({ admin, leader }) => {
+  await goto(admin, leader, '#/map');
+  await admin.getByRole('button', { name: 'About Map', exact: true }).click();
+  await admin.getByRole('link', { name: 'Read more' }).click();
+  await expect(title(admin, 'Map')).toBeInViewport();
+
+  await goto(admin, leader, '#/admin/system/agents');
+  await admin.getByRole('button', { name: 'About AI agents', exact: true }).click();
+  await admin.getByRole('link', { name: 'Read more' }).click();
+  await expect(admin.locator('#docs-turn-on')).toBeInViewport();
+});
+
 test("a step's help and its functions open their docs", async ({ admin, api, leader }) => {
   await api.put('/api/areas/shared/pipelines/orders?branch=work', {
     id: 'orders',
