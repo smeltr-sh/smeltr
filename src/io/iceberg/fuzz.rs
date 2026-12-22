@@ -1212,7 +1212,8 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
     Ok(())
 }
 
-/// smeltr writes a file of variants, shredded when the table asks, by the keys of as many of the first rows as it asks.
+/// smeltr writes a file of variants, shredded when the table asks, by the keys of its first rows, as many as the table
+/// sets.
 /// Another engine shreds the variants of that file in the shape of one of its values, and adds the file to the table.
 /// Once compaction rewrites the table's files, the table holds each variant as it was.
 fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {

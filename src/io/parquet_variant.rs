@@ -431,7 +431,7 @@ pub(crate) mod tests {
             ("s", Arrow::Utf8),
         ]);
         let mut columns = 100;
-        // `rare` is in one of 11 values, and two are a tenth of them.
+        // `rare` is in one of 11 values, and a key needs two to be in a tenth of them.
         assert_eq!(shape(&sample, &mut columns), Some(expected.clone()));
         // The group's own, two for each scalar, and one for each object and list around one.
         assert_eq!(columns, 100 - 1 - 2 - 3 - 3 - 2);

@@ -387,7 +387,7 @@ fn fits(table: &TableMetadata, config: &IcebergDestinationConfig) -> Result<(), 
 /// destination's config, or Iceberg's own default where the config has no say.
 struct WriteSettings {
     options: WriterProperties,
-    /// How many of a file's first rows say how its variants are shredded; `None` when they are written whole.
+    /// How many of a file's first rows the shredded keys are chosen from; `None` when variants are written whole.
     shred_by: Option<usize>,
     row_group_bytes: usize,
     file_bytes: usize,
@@ -408,8 +408,8 @@ const DICT_SIZE_BYTES: usize = 2 << 20;
 /// Iceberg's default for `write.parquet.variant-inference-buffer-size`, used when a table sets none.
 const SHRED_BY_ROWS: usize = 100;
 
-/// The most columns shredding adds to a file: for each of 300 keys, the most Iceberg's own writer shreds of one object, a
-/// typed column and one for the values that do not fit it.
+/// The most columns shredding adds to a file: two for each of 300 keys, a typed column and one for the values that do not
+/// fit it. Iceberg's own writer shreds at most 300 keys of one object.
 const MOST_SHREDDED_COLUMNS: usize = 600;
 
 const CODEC: &str = "write.parquet.compression-codec";
@@ -1257,8 +1257,8 @@ impl Fit {
         self.data.key(&format!("{a}/{b}/{c}/{d}{end}{name}"))
     }
 
-    /// How files written as `settings` say hold their variants shredded. The columns shredding adds each hold a codec, so
-    /// a file gains no more than an eighth of the destination's memory holds, a quarter of what its open files may.
+    /// How files written as `settings` say hold their variants shredded. Each column that shredding adds holds a
+    /// codec. A file gains only as many columns as an eighth of the destination's memory holds codecs for.
     fn shredding(&self, settings: &WriteSettings) -> Option<parquet::Shredding> {
         let codec = parquet::columns_codec_bytes(1, &settings.options).max(1);
         settings.shred_by.map(|rows| parquet::Shredding {
