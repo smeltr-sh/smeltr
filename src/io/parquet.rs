@@ -1460,10 +1460,7 @@ pub(crate) fn codec_bytes(schema: &Schema, props: &WriterProperties) -> usize {
     let converted = (ArrowSchemaConverter::new().with_coerce_types(props.coerce_types()))
         .convert(&file_schema(schema))
         .expect("a writable schema");
-    let shredded = (schema.shredding)
-        .filter(|_| variant_columns(&file_schema(schema)).next().is_some())
-        .map_or(0, |s| s.columns);
-    columns_codec_bytes(converted.num_columns() + shredded, props)
+    columns_codec_bytes(converted.num_columns(), props)
 }
 
 /// The columns of `file` that hold a table's variants (`variant_group`).
@@ -1642,23 +1639,23 @@ impl FileWriter {
     /// Chooses how the file's variants are shredded from the rows held so far, when it is not yet chosen, and writes
     /// those rows.
     fn shape(&mut self) {
-        let Variants::Sampling(shredding, sample) = &self.variants else {
+        let Variants::Sampling(shredding, sample) = &mut self.variants else {
             return;
         };
-        let sample = arrow_select::concat::concat_batches(&self.file, sample).expect("batches of the file's schema");
-        let first = shredding.rows.min(sample.num_rows());
-        let mut columns = shredding.columns;
+        let (rows, mut columns) = (shredding.rows, shredding.columns);
+        let sample = std::mem::take(sample);
         let shapes: Vec<(usize, Arrow)> = variant_columns(&self.file)
             .filter_map(|c| {
-                Some((
-                    c,
-                    parquet_variant::shape(&sample.column(c).slice(0, first), &mut columns)?,
-                ))
+                let groups = sample.iter().map(|batch| batch.column(c));
+                Some((c, parquet_variant::shape(groups, rows, &mut columns)?))
             })
             .collect();
-        let sample = shredded(sample, &shapes);
-        (self.writer, self.sink, self.codec_bytes) = self.opening.writer(&sample.schema());
-        self.writer.write(&sample).expect("a batch of the writer's own schema");
+        let file = shredded(RecordBatch::new_empty(self.file.clone()), &shapes).schema();
+        (self.writer, self.sink, self.codec_bytes) = self.opening.writer(&file);
+        for batch in sample {
+            let batch = shredded(batch, &shapes);
+            self.writer.write(&batch).expect("a batch of the writer's own schema");
+        }
         self.variants = Variants::Shaped(shapes);
     }
 

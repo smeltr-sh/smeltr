@@ -408,8 +408,8 @@ const DICT_SIZE_BYTES: usize = 2 << 20;
 /// Iceberg's default for `write.parquet.variant-inference-buffer-size`, used when a table sets none.
 const SHRED_BY_ROWS: usize = 100;
 
-/// The most columns shredding adds to a file: two for each of 300 keys, a typed column and one for the values that do not
-/// fit it. Iceberg's own writer shreds at most 300 keys of one object.
+/// The most columns shredding adds to a file: two for each of 300 keys, a typed column and one for the values that do
+/// not fit it. Iceberg's own writer shreds at most 300 keys of one object.
 const MOST_SHREDDED_COLUMNS: usize = 600;
 
 const CODEC: &str = "write.parquet.compression-codec";

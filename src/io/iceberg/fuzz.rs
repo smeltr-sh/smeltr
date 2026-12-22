@@ -629,7 +629,7 @@ fn variant_tag(rng: &mut Rng, depth: usize) -> Tag<'static> {
         1 => Tag::I64(*rng.pick(&[0, -1, i64::MIN, i64::MAX, 42])),
         2 => Tag::F64(*rng.pick(&[0.0, -0.0, 1e308, -5.5, f64::NAN])),
         3 => Tag::Str(Cow::Owned(odd_string(rng))),
-        4 => Tag::DateTime(*rng.pick(&[0, -1, 1_510_871_468_123_456])),
+        4 => Tag::DateTime(*rng.pick(&[0, -1, 1_510_871_468_123_456, i64::MIN, i64::MAX])),
         5 => Tag::Duration(*rng.pick(&[0, 90, -1])),
         6 => Tag::Bytes(Cow::Owned(vec![0, 255, b'"'][..rng.below(4)].to_vec())),
         7 => Tag::Str(Cow::Borrowed("")),
@@ -659,6 +659,11 @@ fn spec_text(b: variant::Encoded) -> String {
         Value::I64(v) | Value::Duration(v) => v.to_string(),
         Value::F64(v) => format!("{v:?}"),
         Value::Str(s) => format!("{s:?}"),
+        Value::DateTime(v) if [i64::MIN, i64::MAX].contains(&v) => {
+            let mut text = Vec::new();
+            crate::ops::datetime::write_iso8601_micros_bare(v, &mut text);
+            format!("{:?}", String::from_utf8(text).unwrap())
+        }
         Value::DateTime(v) => format!("ts:{v}"),
         Value::Bytes(b) => format!("bin:{b:?}"),
         Value::Array(items) => format!("[{}]", items.map(spec_text).collect::<Vec<_>>().join(",")),
@@ -1246,8 +1251,8 @@ fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> 
         doc.ok_or("the table has no doc")?.field_type = Type::Primitive(Primitive::Other("variant".into()));
     }
     let mut dest = writer(&config, w.d, w.secrets, &record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
-    // In a third of the seeds, one key is in each sampled row and another in each row after them. In another third, each
-    // row is an array.
+    // In a third of the seeds, one key is in each sampled row and another in each row after them. In another third,
+    // each row is an array.
     let kind = rng.below(3);
     let keyed = kind == 0;
     let rows: Vec<_> = (1..=1 + rng.below(12) as i64)
