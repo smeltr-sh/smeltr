@@ -40,11 +40,15 @@ flowchart LR
 - **Whole files.** A count that moves a whole file at a time, as a destination that writes files or an S3 or Azure Blob
   output does, changes in steps, so no window compares it. Its row warms without the steady check, and is timed from one
   file to the first file 30 or more seconds later, so the clock spans whole intervals.
-- **Finite inputs.** A seeded input holds a quarter more than what the same subject last delivered, at any thread count,
-  over that round's warm-up, one more 5-second window and the clock, scaled to this row's threads; the first such row
-  holds 100,000 records. A row whose input runs out before its clock stops runs again once. The rerun is sized the same
-  way, from the longest warm-up and the speed the row reached: its fastest window's, or the whole row's if that is
-  faster. A row that runs out again is invalid. A row whose last round ran out starts its next round sized that way.
+- **Finite inputs.** A seeded input holds a quarter more than the records the same subject would read, at the rate of
+  its last round at this thread count, over that round's warm-up, one more 5-second window and the clock.
+  - With no such round, the rate is that of the subject's last round at any thread count, scaled to this row's.
+  - A subject's first row holds 100,000 records.
+  - A row whose input runs out before its clock stops reruns, at most twice, at the fastest rate it reached.
+    - The first rerun sizes for a 20-second warm-up. If that is no larger than the input that ran out, it sizes for 120
+      seconds.
+    - The second sizes for 120 seconds. A row that runs out on both is invalid.
+  - A row whose last round ran out starts its next round sized for the 20-second warm-up.
 - **Order.** `BENCH_ROUNDS` sets the rounds: two rounds by default for connector rows, three for engine rows. Each round
   starts with a different subject, the next link for a connector or the next engine, and runs the thread counts in the
   reverse of the order the round before used, so a host that slows as it warms costs every subject and thread count

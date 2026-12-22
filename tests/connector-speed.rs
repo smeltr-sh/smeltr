@@ -643,7 +643,7 @@ struct Measured {
 
 impl Paced for Measured {
     fn speed(&self) -> Option<Speed> {
-        Some(Speed::Timed {
+        Some(Speed {
             rate: self.rows_per_sec(),
             warm: self.warm,
         })
@@ -3153,71 +3153,83 @@ mod sql {
                "fields": fields(), "pollIntervalSecs": 1})
     }
 
+    /// How many clients load a table. A host with fewer hardware threads than `LOADERS` runs fewer of them at once.
+    const LOADERS: u64 = 8;
+
+    /// The rows client `p` of `LOADERS` loads, of `rows` in all.
+    fn part(p: u64, rows: u64) -> std::ops::Range<u64> {
+        let each = rows.div_ceil(LOADERS);
+        (p * each).min(rows)..((p + 1) * each).min(rows)
+    }
+
+    /// Creates the table in `service` by running `create` with `client`. Then `LOADERS` clients each run `load` and
+    /// write it an `id` and a `line` for each of their rows, `rows` in all. `client` is a command that runs the SQL
+    /// given after it.
+    fn seed(service: &str, client: &[&str], create: &str, load: &str, rows: u64) {
+        exec(service, &[client, &[create]].concat(), b"");
+        engines::every_file(0..LOADERS, |p| {
+            exec_with(service, &[client, &[load]].concat(), |stdin| {
+                let mut out = std::io::BufWriter::new(stdin);
+                for i in part(p, rows) {
+                    // COPY's text format, and LOAD DATA's: a backslash escapes, a tab would end the field and a newline
+                    // the row.
+                    let escaped = line(i).replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n");
+                    writeln!(out, "{i}\t{escaped}")?;
+                }
+                out.flush()
+            });
+        });
+    }
+
     pub fn postgres(run: &str, rows: u64) -> Option<Value> {
         let (host, port) = live::postgres(&named(run))?;
         let table = underscored(run);
-        let mut script = format!(
-            "CREATE TABLE {table} (id bigint PRIMARY KEY, \
-             at timestamp GENERATED ALWAYS AS (timestamp '2026-10-01 00:00:00' + id * interval '1 millisecond') STORED, \
-             line text NOT NULL);\n\
-             GRANT SELECT ON {table} TO smeltr_reader;\n\
-             COPY {table} (id, line) FROM STDIN;\n"
-        );
-        for i in 0..rows {
-            // COPY's text format: a backslash escapes, and a tab or a newline would end the field.
-            let escaped = line(i).replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n");
-            script.push_str(&format!("{i}\t{escaped}\n"));
-        }
-        script.push_str("\\.\n");
-        exec(
+        seed(
             "postgres",
-            &["psql", "-q", "-v", "ON_ERROR_STOP=1", "-U", "smeltr", "-d", "smeltr"],
-            script.as_bytes(),
+            &[
+                "psql",
+                "-q",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-U",
+                "smeltr",
+                "-d",
+                "smeltr",
+                "-c",
+            ],
+            // An unlogged table loads faster than smeltr reads it.
+            &format!(
+                "CREATE UNLOGGED TABLE {table} (id bigint PRIMARY KEY, \
+                 at timestamp GENERATED ALWAYS AS (timestamp '2026-10-01 00:00:00' + id * interval '1 millisecond') \
+                 STORED, line text NOT NULL); GRANT SELECT ON {table} TO smeltr_reader"
+            ),
+            &format!("COPY {table} (id, line) FROM STDIN"),
+            rows,
         );
         Some(decl("postgres", host, port, &table))
     }
 
-    /// Row `i`'s `at`, as MySQL writes a `DATETIME(6)`: MariaDB will not compute it from `id` as a stored column.
-    fn at(i: u64) -> String {
-        let day = i / 86_400_000;
-        assert!(day < 31, "row {i} is past October 31st, which `at` cannot name");
-        format!(
-            "2026-10-{:02} {:02}:{:02}:{:02}.{:03}000",
-            day + 1,
-            i / 3_600_000 % 24,
-            i / 60_000 % 60,
-            i / 1000 % 60,
-            i % 1000
-        )
-    }
-
-    /// MySQL and MariaDB share a script: the reader may already read the whole database.
+    /// MySQL and MariaDB share their SQL. Neither needs a GRANT: `smeltr_reader` already has SELECT on the whole
+    /// database.
     fn mysql_like(service: &str, client: &str, host: String, port: u16, run: &str, rows: u64) -> Value {
         let table = underscored(run);
-        let mut script = format!(
-            "CREATE TABLE {table} (id BIGINT PRIMARY KEY, \
-             at DATETIME(6) NOT NULL, line TEXT NOT NULL);\n"
-        );
-        for chunk in (0..rows).collect::<Vec<_>>().chunks(500) {
-            let values: Vec<String> = chunk
-                .iter()
-                .map(|&i| {
-                    format!(
-                        "({i},'{}','{}')",
-                        at(i),
-                        line(i).replace('\\', "\\\\").replace('\'', "\\'")
-                    )
-                })
-                .collect();
-            script.push_str(&format!(
-                "INSERT INTO {table} (id, at, line) VALUES {};\n",
-                values.join(",")
-            ));
-        }
-        exec(
+        seed(
             service,
-            &[client, "-usmeltr", "-psmeltr-live-1", "smeltr"],
-            script.as_bytes(),
+            &[
+                client,
+                "--local-infile=1",
+                "-usmeltr",
+                "-psmeltr-live-1",
+                "smeltr",
+                "-e",
+            ],
+            &format!(
+                "CREATE TABLE {table} (id BIGINT PRIMARY KEY, \
+                 at DATETIME(6) GENERATED ALWAYS AS ('2026-10-01' + INTERVAL id * 1000 MICROSECOND) STORED, \
+                 line TEXT NOT NULL)"
+            ),
+            &format!("LOAD DATA LOCAL INFILE '/dev/stdin' INTO TABLE {table} CHARACTER SET utf8mb4 (id, line)"),
+            rows,
         );
         decl("mysql", host, port, &table)
     }
@@ -3232,12 +3244,13 @@ mod sql {
         Some(mysql_like("mariadb", "mariadb", host, port, run, rows))
     }
 
-    /// Checks that row `i`'s `at` equals Postgres's stored `at`: October 1st plus `i` milliseconds, past the first day too.
+    /// The clients' parts, in order, hold every row once, however few the rows.
     #[test]
-    fn at_counts_milliseconds_from_october_1st() {
-        assert_eq!(at(0), "2026-10-01 00:00:00.000000");
-        assert_eq!(at(86_399_999), "2026-10-01 23:59:59.999000");
-        assert_eq!(at(86_400_000 + 3_723_004), "2026-10-02 01:02:03.004000");
+    fn the_loaders_parts_are_every_row_once() {
+        for rows in [0, 1, 7, 8, 9, 100_003] {
+            let loaded: Vec<u64> = (0..LOADERS).flat_map(|p| part(p, rows)).collect();
+            assert_eq!(loaded, (0..rows).collect::<Vec<_>>(), "of {rows} rows");
+        }
     }
 }
 
