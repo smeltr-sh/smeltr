@@ -4508,8 +4508,6 @@ test('A10: an SFTP destination is added from its form and saved as the leader ac
       password: { secret: 'drop-password', version: 1 },
       hostKey,
       directory: '/upload',
-      compression: 'zstd',
-      compressionLevel: 1,
     },
   ]);
 
@@ -4603,7 +4601,6 @@ test('A10: an Elasticsearch destination signs in with a username and password', 
       defaultIndex: 'logs',
       username: 'smeltr_writer',
       password: { secret: 'es-password', version: 1 },
-      compression: 'gzip',
     },
   ]);
 });
@@ -4645,7 +4642,6 @@ test('A10: an Elasticsearch ID field starts empty, with __destination.id as its 
     type: 'elasticsearch',
     url: 'https://es.example.com:9200',
     defaultIndex: 'logs',
-    compression: 'gzip',
   };
   expect(saved.config.destinations).toEqual([
     { id: 'computed', ...common },
@@ -4707,7 +4703,6 @@ test('A10: Elasticsearch and Splunk HEC send each request gzipped', async ({
       type: 'elasticsearch',
       url: 'https://es.example.com:9200',
       defaultIndex: 'logs',
-      compression: 'gzip',
       compressionLevel: 3,
     },
     {
@@ -4715,7 +4710,6 @@ test('A10: Elasticsearch and Splunk HEC send each request gzipped', async ({
       type: 'splunkHec',
       url: 'https://splunk.example.com:8088',
       token: { secret: 'hec-token', version: 1 },
-      compression: 'gzip',
     },
   ]);
 });
@@ -4778,8 +4772,6 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
       partitionBy: ['host'],
       evolveSchema: false,
       maintainTable: false,
-      // zstd, which a table defaults to, stays out of the file.
-      compressionLevel: 1,
     },
   ]);
 
@@ -4905,7 +4897,6 @@ test('A10: a Unity Catalog Delta destination is added from its form and saved as
         clientSecret: { secret: 'databricks-secret', version: 1 },
       },
       region: 'us-west-2',
-      compressionLevel: 1,
     },
   ]);
 
@@ -4977,7 +4968,6 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
       tokenUrl: 'https://auth.example.com/oauth2/token',
       scope: 'PRINCIPAL_ROLE:ALL',
       region: 'eu-west-1',
-      compressionLevel: 1,
     },
   ]);
 });
@@ -5404,7 +5394,6 @@ test('A10: an OTLP destination is added from its form, sending spans gzipped, it
       type: 'otlp',
       url: 'https://otel-collector.example.com:4318',
       signal: 'traces',
-      compression: 'gzip',
       compressionLevel: 3,
       credentials: { Authorization: { secret: 'otlp-token', version: 1 } },
     },
@@ -5541,7 +5530,6 @@ test('A10: an Elasticsearch destination sends from each zone to its own address,
       defaultIndex: 'logs',
       sniff: true,
       zoneAttribute: 'rack',
-      compression: 'gzip',
     },
   ]);
 });
@@ -5602,7 +5590,6 @@ for (const [kind, button, url, zoneA, zoneB] of [
         type: kind,
         url,
         zoneUrls: { 'us-east-1a': zoneA, 'us-east-1b': zoneB },
-        ...(kind === 'otlp' && { compression: 'gzip' }),
       },
     ]);
   });

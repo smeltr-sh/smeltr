@@ -1499,12 +1499,13 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
                 Give::Sink { url, to } => match to {
                     Out::Http => json!({"id": "out", "type": "http", "url": format!("{url}/"), "compression": "gzip"}),
                     Out::Elasticsearch => {
-                        json!({"id": "out", "type": "elasticsearch", "url": url, "defaultIndex": "bench"})
+                        json!({"id": "out", "type": "elasticsearch", "url": url, "defaultIndex": "bench",
+                               "compression": "none"})
                     }
                     Out::SplunkHec => json!({"id": "out", "type": "splunkHec", "url": url, "token": "SM_HEC_TOKEN",
-                            "index": "main"}),
+                            "index": "main", "compression": "none"}),
                     Out::Prometheus => json!({"id": "out", "type": "prometheus", "url": format!("{url}/api/v1/write")}),
-                    Out::Otlp => json!({"id": "out", "type": "otlp", "url": url}),
+                    Out::Otlp => json!({"id": "out", "type": "otlp", "url": url, "compression": "none"}),
                     Out::LogAnalytics => json!({"id": "out", "type": "logAnalytics", "endpoint": url,
                             "ruleId": entra::RULE, "stream": entra::STREAM, "tenantId": entra::TENANT,
                             "clientId": entra::CLIENT, "clientSecret": "SM_ENTRA_SECRET",
@@ -1518,7 +1519,7 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
                 Give::Store(store) => {
                     // Its files are finished as often as Vector's batches, so neither holds the run's last records
                     // for the minutes each holds them by default.
-                    let common = json!({"id": "out", "fileIntervalSecs": STORE_SECS});
+                    let common = json!({"id": "out", "fileIntervalSecs": STORE_SECS, "compression": "gzip"});
                     let mut d = match store.to {
                         Out::S3 => json!({"type": "s3", "bucket": store.bucket, "region": "us-east-1",
                                 "endpoint": store.url, "accessKeyId": "SM_AWS_ID", "secretAccessKey": "SM_AWS_KEY"}),
@@ -1724,7 +1725,7 @@ mod vector {
                        "acknowledgements": {"enabled": true}, "compression": "zstd",
                        "librdkafka_options": {"compression.level": ZSTD_LEVEL.to_string()}})
             }
-            // Both its batches and smeltr's files end every `STORE_SECS`, and are gzipped, as both do by default.
+            // Both its batches and smeltr's files end every `STORE_SECS`, and are gzipped.
             Give::Store(store) => {
                 let common = json!({"encoding": {"codec": "text"}, "framing": {"method": "newline_delimited"},
                        "batch": {"timeout_secs": STORE_SECS}, "healthcheck": {"enabled": false}});

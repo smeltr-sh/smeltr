@@ -7,6 +7,14 @@
         "title": "Before you upgrade",
         "items": [
           {
+            "text": "Before you upgrade, check that everything that reads your files and Kafka topics accepts zstd, and that your Elasticsearch, Splunk HEC and OTLP services accept gzip. After the upgrade, destinations that set no `compression` use a new default. S3, GCS, Azure Blob, SFTP and Kafka use zstd. Elasticsearch, Splunk HEC and OTLP use gzip. Names of new zstd files end in `.zst` instead of `.gz`. Parquet and Avro files keep their extensions. If a file destination sets only `compressionLevel`, that level now applies to zstd. Level 0 becomes level 1. To go back to the old default, set `compression` to `gzip` for files, or to `none` for the others. Do this after the upgrade, because 1.5.0 does not save a value that equals its default. Until you deploy that change, destinations use the new default.",
+            "prs": [1672]
+          },
+          {
+            "text": "Destinations that compress with zstd and set no `compressionLevel`: after the upgrade, they use level 1 instead of 3. This includes Delta and Iceberg destinations that set no `compression`, because zstd is their default. To keep level 3, set `compressionLevel` to `3` after the upgrade.",
+            "prs": [1672]
+          },
+          {
             "text": "Clients of a certificate the leader makes: before you upgrade, check that every client that uses or trusts one accepts ECDSA P-384, the new default key type. The leader's own certificate, its ACME certificate and each certificate it issued take an ECDSA P-384 key when each one next renews. The authority takes an ECDSA P-384 key at its next rotation, unless you choose another key type.",
             "prs": [1670]
           },
@@ -96,10 +104,6 @@
       {
         "title": "Sources and destinations",
         "items": [
-          {
-            "text": "New destinations added in the GUI now start with new compression settings. S3, GCS, Azure Blob, SFTP, Kafka, Delta and Iceberg destinations use zstd at level 1. Elasticsearch, Splunk HEC and OTLP destinations use gzip. Existing destinations keep their compression. API defaults have not changed. To match the GUI's zstd settings through the API, set `compression` to `zstd` and `compressionLevel` to `1`. Without `compressionLevel`, zstd uses level 3.",
-            "prs": [1672]
-          },
           {
             "text": "A Kafka source's or destination's certificate field now says when a certificate has an ML-DSA key. Choose another certificate before you deploy: Kafka sources and destinations cannot use one, and a deploy refuses it.",
             "prs": [1670]

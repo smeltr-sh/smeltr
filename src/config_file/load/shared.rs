@@ -2975,6 +2975,9 @@ pub(super) fn check_compression_level(
     let codec = compression.to_plan(None, by).as_property();
     match compression.levels(by) {
         Some((levels, _)) if levels.contains(&level) => {}
+        // A file destination saved while gzip was the default names no codec and may hold gzip's level 0. zstd has no
+        // level 0, so level 0 runs at zstd's lowest level (`CompressionDto::to_plan`).
+        _ if (compression, by, level) == (CompressionDto::Zstd, Compressor::Smeltr, 0) => {}
         Some((levels, _)) => errors.at("compressionLevel").push(format!(
             "destination {id:?} compresses with {codec} at level {level}; {codec} takes levels {} to {}",
             levels.start(),
@@ -2986,7 +2989,7 @@ pub(super) fn check_compression_level(
     }
 }
 
-impl RequestCompressionDto {
+impl<const GZIP_BY_DEFAULT: bool> RequestCompressionDto<GZIP_BY_DEFAULT> {
     /// Refuses a codec other than none or gzip, and a level gzip does not take.
     pub(super) fn check(&self, id: &str, errors: &mut ItemErrors<'_>) {
         let Self {

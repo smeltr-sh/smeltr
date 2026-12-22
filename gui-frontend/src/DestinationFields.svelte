@@ -18,7 +18,7 @@
   import PropsEditor from './PropsEditor.svelte';
   import ZoneUrls from './ZoneUrls.svelte';
   import RequestDelivery, { requestDeliveryModified } from './RequestDelivery.svelte';
-  import RequestCompression from './RequestCompression.svelte';
+  import RequestCompression, { compressionModified } from './RequestCompression.svelte';
   import Toggle from './Toggle.svelte';
   import {
     batchedFormat,
@@ -53,8 +53,6 @@
   import LimitedInput from './LimitedInput.svelte';
   import { exactBytes } from './bytes';
   import {
-    compressionModified,
-    setCompression,
     httpModified,
     isCloud,
     logAnalyticsModified,
@@ -92,7 +90,8 @@
     if (d.type !== 'kafka') return false;
     return (
       hasProps(d) ||
-      compressionModified(d) ||
+      (d.compression ?? 'zstd') !== 'zstd' ||
+      d.compressionLevel !== undefined ||
       (d.acks ?? 'all') !== 'all' ||
       d.idempotent === true ||
       (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default
@@ -103,7 +102,8 @@
     if (d.type !== 'eventHubs') return false;
     return (
       accessModified('eventHubs', d) ||
-      compressionModified(d) ||
+      (d.compression ?? 'none') !== 'none' ||
+      d.compressionLevel !== undefined ||
       (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default
     );
   }
@@ -174,10 +174,13 @@
           worker.
         {/snippet}
         <select
-          value={destination.compression ?? 'none'}
-          onchange={(e) =>
-            destination.type === 'kafka' &&
-            setCompression(destination, e.currentTarget.value as Compression)}
+          value={destination.compression ?? 'zstd'}
+          onchange={(e) => {
+            if (destination.type === 'kafka') {
+              destination.compression = e.currentTarget.value as Compression;
+              delete destination.compressionLevel;
+            }
+          }}
         >
           {#each COMPRESSIONS as codec (codec)}
             <option value={codec}>{codec}</option>
@@ -186,7 +189,7 @@
       </Field>
       <CompressionLevel
         value={destination}
-        codec={destination.compression ?? 'none'}
+        codec={destination.compression ?? 'zstd'}
         by="librdkafka"
       />
       <Field optional field="acks" label="acks">
@@ -282,9 +285,12 @@
         {/snippet}
         <select
           value={destination.compression ?? 'none'}
-          onchange={(e) =>
-            destination.type === 'eventHubs' &&
-            setCompression(destination, e.currentTarget.value as 'none' | 'gzip')}
+          onchange={(e) => {
+            if (destination.type === 'eventHubs') {
+              destination.compression = e.currentTarget.value as 'none' | 'gzip';
+              delete destination.compressionLevel;
+            }
+          }}
         >
           <option value="none">none</option>
           <option value="gzip">gzip</option>
@@ -846,8 +852,13 @@
           and speed.
         {/snippet}
         <select
-          value={o.compression ?? 'gzip'}
-          onchange={(e) => setCompression(o, e.currentTarget.value as Compression)}
+          value={o.compression ?? 'zstd'}
+          onchange={(e) => {
+            const v = e.currentTarget.value as Compression;
+            if (v === 'zstd') delete o.compression;
+            else o.compression = v;
+            delete o.compressionLevel;
+          }}
         >
           {#each COMPRESSIONS.filter((c) => o.format !== 'avro' || c !== 'lz4') as codec (codec)}
             <option value={codec}
@@ -858,7 +869,7 @@
       </Field>
       <CompressionLevel
         value={o}
-        codec={o.compression ?? 'gzip'}
+        codec={o.compression ?? 'zstd'}
         by={o.format === 'parquet' ? 'parquet' : 'smeltr'}
       />
       {#if isCloud(o)}

@@ -141,8 +141,8 @@
   <p>
     It writes a file under a hidden temporary name in the same folder, a dot, its own name and a
     tag, ending in <code>.tmp</code>, such as
-    <code>.3f9c…e1.ndjson.gz.4182-7-123456789.tmp</code>. Once it has written every byte, it renames
-    the file to its own name, so a reader sees the whole file or none of it. An
+    <code>.3f9c…e1.ndjson.zst.4182-7-123456789.tmp</code>. Once it has written every byte, it
+    renames the file to its own name, so a reader sees the whole file or none of it. An
     <a href="/docs/sources/sftp">SFTP source</a> skips these temporary files.
   </p>
   <p>

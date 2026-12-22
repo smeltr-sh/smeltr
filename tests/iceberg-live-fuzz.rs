@@ -63,7 +63,7 @@ const COMPRESSIONS: [(Compression, &str); 5] = [
     (Compression::Snappy, "snappy"),
     (Compression::Gzip(GzipLevel::Zlib(6)), "gzip"),
     (Compression::Lz4(0), "lz4"),
-    (Compression::Zstd(3), "zstd"),
+    (Compression::Zstd(1), "zstd"),
 ];
 
 /// Table and namespace names that a path or a URL escapes.

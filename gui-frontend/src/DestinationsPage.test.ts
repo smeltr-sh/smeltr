@@ -17,16 +17,8 @@ const azure = (): Extract<ObjectDestination, { type: 'azureBlob' }> => ({
   type: 'azureBlob',
   account: 'acct',
   container: 'logs',
-  compression: 'zstd',
-  compressionLevel: 1,
 });
-const s3 = (): Extract<ObjectDestination, { type: 's3' }> => ({
-  id: 's',
-  type: 's3',
-  bucket: 'b',
-  compression: 'zstd',
-  compressionLevel: 1,
-});
+const s3 = (): Extract<ObjectDestination, { type: 's3' }> => ({ id: 's', type: 's3', bucket: 'b' });
 const sftp = (): Extract<ObjectDestination, { type: 'sftp' }> => ({
   id: 'f',
   type: 'sftp',
@@ -34,14 +26,14 @@ const sftp = (): Extract<ObjectDestination, { type: 'sftp' }> => ({
   username: 'smeltr',
   password: 'SFTP_PASSWORD',
   hostKey: 'ssh-ed25519 AAAA',
-  compression: 'zstd',
-  compressionLevel: 1,
 });
 
 describe('the object Advanced marker', () => {
   it('is off at the defaults', () => {
     expect(objectModified(s3())).toBe(false);
-    expect(objectModified({ ...s3(), maxObjectBytes: 512 * 1024 * 1024 })).toBe(false);
+    expect(
+      objectModified({ ...s3(), compression: 'zstd', maxObjectBytes: 512 * 1024 * 1024 }),
+    ).toBe(false);
   });
 
   it('is on for an access field, the KMS key or a shared setting it hides', () => {
@@ -86,6 +78,17 @@ describe('the HTTP Advanced marker', () => {
     expect(httpModified({ ...http(), maxRequestBytes: '1 MiB' })).toBe(true);
     expect(httpModified({ ...http(), maxRequestBytes: '4 MiB' })).toBe(false);
     expect(httpModified({ ...http(), stallAfterSecs: 5 })).toBe(true);
+  });
+
+  it('is on for the codec that is not the kind’s default: none over HTTP, gzip to OTLP', () => {
+    const otlp: Extract<DestinationDto, { type: 'otlp' }> = {
+      id: 'o',
+      type: 'otlp',
+      url: 'https://x',
+    };
+    expect(httpModified(otlp)).toBe(false);
+    expect(httpModified({ ...otlp, compression: 'gzip' })).toBe(false);
+    expect(httpModified({ ...otlp, compression: 'none' })).toBe(true);
   });
 
   it('is on for a zone URL, on each kind that shows one', () => {

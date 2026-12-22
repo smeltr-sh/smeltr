@@ -12,16 +12,11 @@ import {
 import { byteCount } from './bytes';
 import { accessModified } from './ConnectorAccess.svelte';
 import { requestDeliveryModified } from './RequestDelivery.svelte';
+import { compressionModified } from './RequestCompression.svelte';
 import { tlsSet, type HeaderedDestination } from './http';
 import type { CatalogType } from './TypeCatalog.svelte';
 import { SYSTEM_GLYPHS, SYSTEM_LABELS } from './systemGlyphs';
 import { suggestId } from './ids';
-
-/** The settings a destination compresses by. */
-export type Compressed = { compression?: Compression; compressionLevel?: number };
-
-/** zstd at the level a new destination gets. The leader reads an absent level as a different one. */
-const ZSTD = { compression: 'zstd', compressionLevel: 1 } as const;
 
 /** What the shared format select edits: a destination's `format`, the `field` only `text` and `bytes` write,
  * the `newlines` only `text` and `bytes` read, the `variant` only `parquet` reads, the other keys only `parquet`,
@@ -59,14 +54,16 @@ export function setFormat(
     delete d.otherKeys;
     delete d.otherKeysColumn;
   }
-  // The parquet writer compresses a parquet file, and its gzip levels are not smeltr's.
-  if (d.compression !== 'zstd' && (format === 'parquet') !== (was === 'parquet'))
-    delete d.compressionLevel;
+  // The parquet writer compresses a parquet file, and its levels are not smeltr's.
+  if ((format === 'parquet') !== (was === 'parquet')) delete d.compressionLevel;
   // Only a stream's Avro registers in a schema registry.
   if (format !== 'avro') delete d.schemaRegistry;
   else if (writes === 'stream') d.schemaRegistry ??= { url: '' };
-  // An Avro file has no lz4 codec.
-  if (writes === 'file' && format === 'avro' && d.compression === 'lz4') setCompression(d, 'zstd');
+  // An Avro file has no lz4 codec, and a level set for lz4 means nothing to the codec that replaces it.
+  if (writes === 'file' && format === 'avro' && d.compression === 'lz4') {
+    delete d.compression;
+    delete d.compressionLevel;
+  }
 }
 
 /** A destination that writes objects to a cloud's bucket or files to an SFTP server's directory. */
@@ -87,7 +84,8 @@ export function objectModified(d: ObjectDestination): boolean {
   return (
     accessModified(d.type, d) ||
     (d.type === 's3' && d.kmsKeyId !== undefined) ||
-    compressionModified(d) ||
+    (d.compression ?? 'zstd') !== 'zstd' ||
+    d.compressionLevel !== undefined ||
     (isCloud(d) && d.storageClass !== undefined) ||
     (d.inFlight ?? LIMITS.inFlight.default) !== LIMITS.inFlight.default ||
     byteCount(d.maxObjectBytes, LIMITS.maxObjectBytes.default) !== LIMITS.maxObjectBytes.default ||
@@ -248,48 +246,31 @@ export function blankDestination(type: DestinationDto['type'], taken: string[]):
   const id = suggestId(type, taken);
   switch (type) {
     case 'kafka':
-      return { id, type, brokers: '', defaultTopic: '', ...ZSTD };
+      return { id, type, brokers: '', defaultTopic: '' };
     case 'eventHubs':
       return { id, type, namespace: '', defaultEventHub: '', connectionString: '' };
     case 'elasticsearch':
-      return { id, type, url: '', defaultIndex: '', compression: 'gzip' };
+      return { id, type, url: '', defaultIndex: '' };
     case 'splunkHec':
-      return { id, type, url: '', token: '', compression: 'gzip' };
+      return { id, type, url: '', token: '' };
     case 'http':
     case 'prometheus':
-      return { id, type, url: '' };
     case 'otlp':
-      return { id, type, url: '', compression: 'gzip' };
+      return { id, type, url: '' };
     case 'logAnalytics':
       return { id, type, endpoint: '', ruleId: '', stream: '' };
     case 's3':
     case 'gcs':
-      return { id, type, bucket: '', ...ZSTD };
+      return { id, type, bucket: '' };
     case 'azureBlob':
-      return { id, type, account: '', container: '', ...ZSTD };
+      return { id, type, account: '', container: '' };
     case 'sftp':
-      return { id, type, host: '', username: '', password: '', hostKey: '', ...ZSTD };
+      return { id, type, host: '', username: '', password: '', hostKey: '' };
     case 'iceberg':
-      return { id, type, catalog: '', namespace: '', table: '', ...ZSTD };
+      return { id, type, catalog: '', namespace: '', table: '' };
     case 'delta':
-      return { id, type, location: '', ...ZSTD };
+      return { id, type, location: '' };
     case 'postgres':
       return { id, type, host: '', database: '', user: '', table: '' };
   }
-}
-
-/** Compresses `d` with `codec`, at the level a destination is given with it. */
-export function setCompression(d: Compressed, codec: Compression) {
-  d.compression = codec;
-  if (codec === 'zstd') d.compressionLevel = ZSTD.compressionLevel;
-  else delete d.compressionLevel;
-}
-
-/** Whether `d` compresses differently from a new destination of its type, for the Advanced header's marker. */
-export function compressionModified(d: Compressed & { type: DestinationDto['type'] }): boolean {
-  const { compression = 'none', compressionLevel } = blankDestination(d.type, []) as Compressed;
-  // The leader reads an absent codec as zstd for a table. For a file destination it reads gzip, but `none` works here
-  // too, because a new file destination has zstd, which differs from both gzip and `none`.
-  const absent = d.type === 'iceberg' || d.type === 'delta' ? 'zstd' : 'none';
-  return (d.compression ?? absent) !== compression || d.compressionLevel !== compressionLevel;
 }

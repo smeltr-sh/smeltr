@@ -79,7 +79,7 @@ it('keeps a Kafka destination’s lz4 and its level when it writes Avro', () => 
   expect(destination).toMatchObject({ format: 'avro', compression: 'lz4', compressionLevel: 9 });
 });
 
-it('gives an object destination’s lz4 way to zstd when it writes Avro, which has no lz4', () => {
+it('drops an object destination’s lz4 and its level when it writes Avro, which has no lz4', () => {
   const destination = $state<DestinationDto>({
     id: 'out',
     type: 's3',
@@ -88,7 +88,9 @@ it('gives an object destination’s lz4 way to zstd when it writes Avro, which h
     compressionLevel: 9,
   });
   pickFormat(destination, 'avro');
-  expect(destination).toMatchObject({ format: 'avro', compression: 'zstd', compressionLevel: 1 });
+  expect(destination).toMatchObject({ format: 'avro' });
+  expect(destination).not.toHaveProperty('compression');
+  expect(destination).not.toHaveProperty('compressionLevel');
 });
 
 it('marks an SFTP destination’s stall under the least a sign-in takes', () => {
