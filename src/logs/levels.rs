@@ -239,6 +239,7 @@ mod tests {
             "secrets",
             "senders",
             "settings",
+            "sketch",
             "stored",
             "table",
             "trust",
