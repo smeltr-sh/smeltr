@@ -3,10 +3,10 @@
 
 use std::io::Write;
 
-use parquet::file::metadata::ParquetMetaData;
 
 use super::OwnedRecord;
 use super::files::{FileEncoder, FileFormat, FileRow, Partition};
+use super::parquet::Written;
 use crate::io::settings::{Compression, GzipLevel, Newlines, ObjectFormat};
 
 /// Rows as lines: NDJSON, a JSON array, one field's text, or bytes as they arrived, compressed as a stream.
@@ -132,7 +132,7 @@ impl FileEncoder for LineEncoder {
         self.rows
     }
 
-    fn finish(mut self: Box<Self>) -> (Vec<u8>, Option<ParquetMetaData>) {
+    fn finish(mut self: Box<Self>) -> (Vec<u8>, Option<Written>) {
         let joiner = self.joiner;
         joiner.end(self.rows, |bytes| self.put(bytes));
         // A file of one JSON array ends its line, as a file of lines does.

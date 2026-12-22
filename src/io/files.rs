@@ -50,7 +50,8 @@ use parquet::file::metadata::ParquetMetaData;
 use tokio_util::bytes::Bytes;
 
 use super::other_keys::Parts;
-use super::parquet::{Columns, FileWriter, Schema, WriteOptions};
+use super::parquet::{Columns, FileWriter, Schema, WriteOptions, Written};
+use super::sketch::Sketch;
 use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, Unsent};
 use crate::core::column::DataType;
 use crate::io::settings::Records;
@@ -198,6 +199,8 @@ pub struct DataFile {
     pub record_count: u64,
     /// The file's Parquet metadata, when it is Parquet: a table format derives its statistics from it.
     pub metadata: Option<Arc<ParquetMetaData>>,
+    /// The distinct values of the columns its format sketched (`WriteOptions::sketched`).
+    pub(crate) sketches: Vec<Sketch>,
 }
 
 /// Why a commit did not land.
@@ -378,8 +381,8 @@ pub trait FileEncoder: Send {
     fn bytes_written(&self) -> usize;
     /// Rows written, buffered included.
     fn rows(&self) -> u64;
-    /// The file's remaining bytes, and its Parquet metadata when it is Parquet.
-    fn finish(self: Box<Self>) -> (Vec<u8>, Option<ParquetMetaData>);
+    /// The file's remaining bytes, and what was written when it is Parquet.
+    fn finish(self: Box<Self>) -> (Vec<u8>, Option<Written>);
 }
 
 /// Parquet files, one schema per part (`other_keys::Parts`): each row's chunk is cut to its record type's schema, and
@@ -550,9 +553,9 @@ impl FileEncoder for ParquetEncoder {
         self.0.rows()
     }
 
-    fn finish(self: Box<Self>) -> (Vec<u8>, Option<ParquetMetaData>) {
-        let (tail, metadata) = self.0.finish();
-        (tail, Some(metadata))
+    fn finish(self: Box<Self>) -> (Vec<u8>, Option<Written>) {
+        let (tail, written) = self.0.finish();
+        (tail, Some(written))
     }
 }
 
@@ -1705,7 +1708,11 @@ impl Encoder {
 /// Ends `file`'s encoding and hands its tail to its upload, which is left to land.
 fn seal(file: OpenFile) -> Result<(DataFile, Upload), String> {
     let record_count = file.encoder.rows();
-    let (tail, metadata) = file.encoder.finish();
+    let (tail, written) = file.encoder.finish();
+    let (metadata, sketches) = match written {
+        Some(written) => (Some(Arc::new(written.metadata)), written.sketches),
+        None => (None, Vec::new()),
+    };
     let size_bytes = (file.uploaded + tail.len()) as u64;
     let mut upload = file.upload;
     upload.write(tail)?;
@@ -1714,7 +1721,8 @@ fn seal(file: OpenFile) -> Result<(DataFile, Upload), String> {
         partition: file.partition,
         size_bytes,
         record_count,
-        metadata: metadata.map(Arc::new),
+        metadata,
+        sketches,
     };
     Ok((closed, upload))
 }

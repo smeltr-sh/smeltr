@@ -1825,6 +1825,7 @@ mod tests {
             size_bytes: 100,
             record_count: 2,
             metadata,
+            sketches: Vec::new(),
         }
     }
 
@@ -2364,7 +2365,7 @@ mod tests {
 
         // The data commit reads the reservation first. Plenty is left, so it reserves no more, and its stats count the
         // column.
-        let mut data = file(&committer, &[], &[], Some(Arc::new(footer)));
+        let mut data = file(&committer, &[], &[], Some(Arc::new(footer.metadata)));
         data.record_count = 3;
         let files = [data];
         assert!(matches!(committer.commit(&files), Err(CommitError::Conflict)));
@@ -2562,7 +2563,7 @@ mod tests {
         assert_eq!(p.iter().collect::<Vec<_>>(), [Some("x"); 3]);
 
         // Its stats are the file's own.
-        let mut data = file(&committer, &["p=x"], &[("p", "x")], Some(Arc::new(footer)));
+        let mut data = file(&committer, &["p=x"], &[("p", "x")], Some(Arc::new(footer.metadata)));
         data.record_count = 3;
         committer.commit(&[data]).unwrap();
         let actions = table.commit(1).unwrap();

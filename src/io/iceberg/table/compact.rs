@@ -540,6 +540,7 @@ pub(super) mod tests {
             size_bytes: bytes.len() as u64,
             record_count: ids.len() as u64,
             metadata: None,
+            sketches: Vec::new(),
         };
         put(store, &path, bytes);
         committer.commit(&[file]).unwrap();
@@ -813,6 +814,7 @@ pub(super) mod tests {
                 size_bytes: bytes.len() as u64,
                 record_count: 1,
                 metadata: None,
+                sketches: Vec::new(),
             };
             put(&store, &path, bytes);
             committer.commit(&[file]).unwrap();
@@ -1160,6 +1162,7 @@ pub(super) mod tests {
                 size_bytes: bytes.len() as u64,
                 record_count: 1,
                 metadata: None,
+                sketches: Vec::new(),
             };
             put(&store, &path, bytes);
             committer.commit(&[file]).unwrap();

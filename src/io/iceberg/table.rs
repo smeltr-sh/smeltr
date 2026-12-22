@@ -218,7 +218,10 @@ fn layout(
 ) -> Result<Layout, String> {
     let held = table.lock();
     let partitioner = TablePartitioner::new(&held.fit.spec, &held.fit.schema)?.reading(record, &config.other_keys);
-    let options = WriteSettings::of(&held.fit.metadata.properties, config).options;
+    let options = parquet::WriteOptions {
+        sketched: held.sketched(),
+        ..WriteSettings::of(&held.fit.metadata.properties, config).options
+    };
     drop(held);
     let format = match config.other_keys {
         OtherKeys::Each => {
@@ -395,6 +398,10 @@ const BLOOM_FILTER_FPP: f64 = 0.01;
 /// (https://iceberg.apache.org/docs/latest/configuration/#write-properties).
 const BLOOM_FILTER_MAX_BYTES: usize = 1 << 20;
 
+/// The most columns whose distinct values a data file sketches. Each costs the file's writer up to
+/// [`crate::io::sketch::SKETCH_BYTES`] of memory while the file is open, and the table's statistics a blob per commit.
+const SKETCHED_COLUMNS: usize = 100;
+
 const CODEC: &str = "write.parquet.compression-codec";
 const BLOOM_FILTER: &str = "write.parquet.bloom-filter-enabled.column.";
 const DELETE_AFTER_COMMIT: &str = "write.metadata.delete-after-commit.enabled";
@@ -435,6 +442,7 @@ impl WriteSettings {
                 level: property("write.parquet.compression-level").and_then(|v| v.parse().ok()),
                 bloom_filters,
                 statistics_length: manifest::statistics_length(properties),
+                sketched: Vec::new(),
             },
             row_group_bytes: positive("write.parquet.row-group-size-bytes").unwrap_or(ROW_GROUP_BYTES),
             file_bytes: positive("write.target-file-size-bytes").unwrap_or(config.max_object_bytes),
@@ -1031,6 +1039,19 @@ impl IcebergCommitter {
             objects: self.fit.objects.maintaining(),
             config: self.config.clone(),
         }
+    }
+
+    /// The field ids of the columns whose distinct values each data file sketches: the first [`SKETCHED_COLUMNS`]
+    /// top-level ones that hold a single value, and none unless this worker maintains the table.
+    fn sketched(&self) -> Vec<i32> {
+        if !self.config.changes.maintain_table {
+            return Vec::new();
+        }
+        (self.fit.schema.fields.iter())
+            .filter(|field| matches!(field.field_type, Type::Primitive(_)))
+            .map(|field| field.id)
+            .take(SKETCHED_COLUMNS)
+            .collect()
     }
 
     /// `schema`, its files carrying the table's field ids, the table's columns it lacks taking their write defaults.
@@ -1886,6 +1907,7 @@ mod tests {
                         },
                     ],
                     statistics_length: Some(64),
+                    sketched: Vec::new(),
                 },
                 row_group_bytes: 8 << 20,
                 file_bytes: 256 << 20,
@@ -1974,6 +1996,7 @@ mod tests {
             size_bytes: 100,
             record_count: rows,
             metadata: None,
+            sketches: Vec::new(),
         }
     }
 

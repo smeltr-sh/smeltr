@@ -215,6 +215,7 @@ impl DeltaMaintainer {
             size_bytes: written.size,
             record_count: written.rows,
             metadata: Some(Arc::new(written.metadata)),
+            sketches: Vec::new(),
         });
         let paths: Vec<&str> = group.iter().map(|(live, _)| live.path.as_str()).collect();
         for _ in 0..=MAX_CONFLICT_RETRIES {

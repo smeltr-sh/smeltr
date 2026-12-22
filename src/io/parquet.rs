@@ -56,6 +56,7 @@ use crate::format::json;
 use crate::format::record::{self, RecordView};
 use crate::format::tag;
 use crate::io::settings::Compression;
+use crate::io::sketch::{Sketch, Sketching};
 use crate::io::table::uuid_bytes;
 use crate::plan::config::OtherKeys;
 
@@ -1286,6 +1287,13 @@ pub(crate) struct FileWriter {
     nulled: Vec<usize>,
     /// What its columns' codecs hold while a row group is in progress; each row group's codecs are its own.
     codec_bytes: usize,
+    sketching: Sketching,
+}
+
+/// A finished file's footer metadata, from which a format derives its statistics, and its columns' sketches.
+pub struct Written {
+    pub(crate) metadata: ParquetMetaData,
+    pub(crate) sketches: Vec<Sketch>,
 }
 
 /// `node` with each node whose field id `annotations` names taking its logical type, and with `variants` each variant
@@ -1396,6 +1404,8 @@ pub struct WriteOptions {
     pub(crate) bloom_filters: Vec<BloomFilter>,
     /// The bytes a string or a binary min and max keep in a row group's statistics; `None` keeps them whole.
     pub(crate) statistics_length: Option<usize>,
+    /// The field ids of the top-level columns whose distinct values each file sketches.
+    pub(crate) sketched: Vec<i32>,
 }
 
 impl From<Compression> for WriteOptions {
@@ -1405,6 +1415,7 @@ impl From<Compression> for WriteOptions {
             level: None,
             bloom_filters: Vec::new(),
             statistics_length: DEFAULT_STATISTICS_TRUNCATE_LENGTH,
+            sketched: Vec::new(),
         }
     }
 }
@@ -1455,13 +1466,15 @@ fn file_schema(schema: &Schema) -> Arc<ArrowSchema> {
     Arc::new(ArrowSchema::new_with_metadata(fields, own.metadata().clone()))
 }
 
-/// What the columns' codecs of a file of `schema` hold while a row group is in progress.
+/// What the columns' codecs of a file of `schema` hold while a row group is in progress, and its sketches while the
+/// file is open.
 pub(crate) fn codec_bytes(schema: &Schema, options: &WriteOptions) -> usize {
     let props = options.properties();
+    let file = file_schema(schema);
     let converted = (ArrowSchemaConverter::new().with_coerce_types(props.coerce_types()))
-        .convert(&file_schema(schema))
+        .convert(&file)
         .expect("a writable schema");
-    columns_codec_bytes(converted.num_columns(), &props)
+    columns_codec_bytes(converted.num_columns(), &props) + Sketching::of(&file, &options.sketched).bytes()
 }
 
 /// What the codecs of `columns`, written with `props`, hold while a row group is in progress. Each column compresses its pages
@@ -1529,6 +1542,7 @@ impl FileWriter {
             sink,
             rows: 0,
             schema: cut,
+            sketching: Sketching::of(&file, &options.sketched),
             file,
             nulled: Vec::new(),
             codec_bytes,
@@ -1597,12 +1611,14 @@ impl FileWriter {
             batch = RecordBatch::try_new(self.file.clone(), columns).expect("computed columns of their fields' types");
         }
         self.writer.write(&batch).expect("a batch of the writer's own schema");
+        self.sketching.update(&batch);
         self.rows += at.len() as u64;
     }
 
     /// Appends `batch`, of the writer's own schema, to the row group in progress.
     pub(crate) fn write_batch(&mut self, batch: &RecordBatch) {
         self.writer.write(batch).expect("a batch of the writer's own schema");
+        self.sketching.update(batch);
         self.rows += batch.num_rows() as u64;
     }
 
@@ -1611,12 +1627,14 @@ impl FileWriter {
         self.writer.in_progress_size()
     }
 
-    /// What its columns' codecs hold, besides the bytes they have encoded, until the row group in progress is taken.
+    /// What its columns' codecs hold, besides the bytes they have encoded, until the row group in progress is taken,
+    /// and what its sketches hold until the file is finished.
     pub fn codec_bytes(&self) -> usize {
-        match self.writer.in_progress_rows() {
+        let codecs = match self.writer.in_progress_rows() {
             0 => 0,
             _ => self.codec_bytes,
-        }
+        };
+        codecs + self.sketching.bytes()
     }
 
     /// Ends the row group in progress and hands back every byte written so far and not yet taken. Empty if nothing is
@@ -1644,12 +1662,12 @@ impl FileWriter {
         self.rows
     }
 
-    /// Ends the file: the remaining bytes (the last row group and the footer) and the file's metadata, from which a
-    /// format derives its statistics.
-    pub(crate) fn finish(mut self) -> (Vec<u8>, ParquetMetaData) {
+    /// Ends the file: the remaining bytes (the last row group and the footer), and what was written.
+    pub(crate) fn finish(mut self) -> (Vec<u8>, Written) {
         let metadata = self.writer.finish().expect("writing to memory");
         self.writer.sync().expect("writing to memory");
-        (self.sink.drain(), metadata)
+        let sketches = self.sketching.finish();
+        (self.sink.drain(), Written { metadata, sketches })
     }
 }
 
@@ -2371,10 +2389,11 @@ pub(crate) mod tests {
                 })
                 .into(),
             statistics_length: DEFAULT_STATISTICS_TRUNCATE_LENGTH,
+            sketched: Vec::new(),
         };
         let mut w = FileWriter::open(&schema, &options);
         w.write(&rows(&schema, &["a", "b"]));
-        let (_, metadata) = w.finish();
+        let (_, Written { metadata, .. }) = w.finish();
         let column = metadata.row_group(0).column(0);
         assert!(matches!(column.compression(), parquet::basic::Compression::GZIP(_)));
         assert!(column.bloom_filter_offset().is_some(), "a bloom filter for _raw");
@@ -2383,7 +2402,7 @@ pub(crate) mod tests {
             &Compression::Gzip(crate::io::settings::GzipLevel::Zlib(6)).into(),
         );
         plain.write(&rows(&schema, &["a", "b"]));
-        assert_eq!(plain.finish().1.row_group(0).column(0).bloom_filter_offset(), None);
+        assert_eq!(plain.finish().1.metadata.row_group(0).column(0).bloom_filter_offset(), None);
     }
 
     #[test]
@@ -2400,7 +2419,7 @@ pub(crate) mod tests {
             }];
             let mut w = FileWriter::open(&schema, &options);
             w.write(&rows(&schema, &texts));
-            let (bytes, metadata) = w.finish();
+            let (bytes, Written { metadata, .. }) = w.finish();
             let file = tokio_util::bytes::Bytes::from(bytes);
             let filter = parquet::bloom_filter::Sbbf::read_from_column_chunk(metadata.row_group(0).column(0), &file);
             filter.unwrap().expect("a bloom filter for _raw").num_blocks() * 32
@@ -2422,7 +2441,7 @@ pub(crate) mod tests {
             };
             let mut w = FileWriter::open(&schema, &options);
             w.write(&rows(&schema, &[&long]));
-            let (_, metadata) = w.finish();
+            let (_, Written { metadata, .. }) = w.finish();
             let statistics = metadata.row_group(0).column(0).statistics().cloned().unwrap();
             statistics.min_bytes_opt().unwrap().len()
         };
@@ -2472,7 +2491,7 @@ pub(crate) mod tests {
         let second = rows(&schema, &["c"]);
         w.write(second.iter().chain(&first));
         assert_eq!(w.rows(), 5);
-        let (rest, metadata) = w.finish();
+        let (rest, Written { metadata, .. }) = w.finish();
         file.extend(rest);
         assert_eq!(metadata.num_row_groups(), 2);
         assert_eq!(metadata.file_metadata().num_rows(), 5);

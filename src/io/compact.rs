@@ -337,7 +337,7 @@ pub(crate) fn rewrite(
         })?;
     }
     let rows = writer.rows();
-    let (tail, metadata) = writer.finish();
+    let (tail, written) = writer.finish();
     size += tail.len();
     upload.write(tail)?;
     upload.finish()?;
@@ -348,7 +348,7 @@ pub(crate) fn rewrite(
         key,
         size: size as u64,
         rows,
-        metadata,
+        metadata: written.metadata,
     })
 }
 
