@@ -306,13 +306,6 @@ impl DeltaLog {
         };
         let table = held.insert(table);
         table.whole = None;
-        if table.version + 1 < version {
-            return Err(format!(
-                "the table is at version {}, and the source has read it past version {}: another table replaced it",
-                table.version,
-                version - 1
-            ));
-        }
         let (mut protocol, mut metadata) = (None, None);
         let (mut adds, mut removed, mut files_held) = (Vec::<FileAction>::new(), HashSet::new(), self.log.grant());
         let there = self.log.lines(&commit_name(version), |line| {
@@ -376,6 +369,19 @@ fn expired(version: i64) -> String {
 
 impl TableLog for DeltaLog {
     type File = File;
+
+    fn id(&self) -> Result<String, String> {
+        if let Some(table) = &*self.table.lock() {
+            return Ok(table.metadata.id.clone());
+        }
+        Ok(self.snapshot(i64::MAX)?.metadata.id)
+    }
+
+    /// A table replaced in place keeps its log and takes a new id.
+    fn had_id(&self, id: &str, version: i64) -> Result<bool, String> {
+        let then = Snapshot::load_at(&self.log, "", version)?;
+        Ok(then.is_some_and(|then| then.version == version && then.metadata.id == id))
+    }
 
     fn start(&self) -> Result<Option<Read>, String> {
         match self.config.start {
@@ -441,14 +447,13 @@ impl TableLog for DeltaLog {
     }
 
     fn gone(&self, file: &File) -> Result<Option<String>, String> {
-        let data = checkpoint::object(&self.root, &file.live.path)?;
-        let vector = (file.live.deletion_vector.as_ref())
-            .map(|dv| checkpoint::dv_file(&self.root, dv))
-            .transpose()?
-            .flatten();
+        // A file in another bucket is one the source cannot read, not one that is gone.
+        let data = checkpoint::object(&self.root, &file.live.path).ok();
+        let vector =
+            (file.live.deletion_vector.as_ref()).and_then(|dv| checkpoint::dv_file(&self.root, dv).ok().flatten());
         let objects = self.log.objects();
         wait(&objects.runtime, objects.stall_after, async {
-            for path in std::iter::once(&data).chain(&vector) {
+            for path in data.iter().chain(&vector) {
                 match objects.store.head(path).await {
                     Ok(_) => {}
                     Err(object_store::Error::NotFound { .. }) => return Ok(Some(path.to_string())),
@@ -519,6 +524,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::io::Progress;
     use crate::io::object_source::Queue;
+    use crate::io::table_source::tests::lapsing;
     use crate::plan::fields::SourceMeta;
 
     /// How long a test waits for rows it expects.
@@ -721,7 +727,7 @@ pub(crate) mod tests {
 
         let mut progress = Progress::default();
         keep(&mut progress, source.take_progress());
-        assert_eq!(progress.cursor.as_deref(), Some(r#"{"commit":3}"#));
+        assert_eq!(progress.cursor.as_deref(), Some(r#"{"commit":3,"id":"t"}"#));
         assert!(progress.added.is_empty(), "{:?}", progress.added);
         drop(source);
         let more = lake.rows("d.parquet", &[6]);
@@ -903,7 +909,9 @@ pub(crate) mod tests {
     fn stopped(log: DeltaLog, from: Progress) -> String {
         let ledgers = crate::io::ledger::tests::folder("delta-stopped");
         let queue = TableQueue::new("t", log, Duration::from_millis(20), &MemoryBank::new(1 << 28), &ledgers);
-        queue.resume(from).unwrap();
+        if let Err(why) = queue.resume(from) {
+            return why.message;
+        }
         let deadline = Instant::now() + DEADLINE;
         loop {
             assert!(Instant::now() < deadline, "the source never stopped");
@@ -916,7 +924,7 @@ pub(crate) mod tests {
 
     fn at_commit(version: i64) -> Progress {
         Progress {
-            cursor: Some(json!({"commit": version}).to_string()),
+            cursor: Some(json!({"commit": version, "id": "t"}).to_string()),
             ..Progress::default()
         }
     }
@@ -929,8 +937,6 @@ pub(crate) mod tests {
             lake.commit(&[add]);
         }
         let log = |lake: &Lake| lake.log(config(StartPosition::Earliest));
-        let replaced = stopped(log(&lake), at_commit(9));
-        assert!(replaced.contains("another table replaced it"), "{replaced}");
         lake.delete("2.parquet");
         let gone = stopped(log(&lake), at_commit(2));
         assert!(gone.contains("the file t/2.parquet of version 2 was deleted"), "{gone}");
@@ -938,11 +944,56 @@ pub(crate) mod tests {
         let expired = stopped(log(&lake), at_commit(2));
         assert!(expired.contains("no longer keeps version 2"), "{expired}");
         let at_table = Progress {
-            cursor: Some(json!({"table": 2}).to_string()),
+            cursor: Some(json!({"table": 2, "id": "t"}).to_string()),
             ..Progress::default()
         };
         let expired = stopped(log(&lake), at_table);
         assert!(expired.contains("no longer keeps version 2"), "{expired}");
+    }
+
+    /// The action that gives the table the id `id`, as replacing a table in place does.
+    fn renewed(id: &str) -> Value {
+        let mut renewed = metadata(&json!([column("id", "long"), column("body", "string")]), json!({}), &[]);
+        renewed["metaData"]["id"] = json!(id);
+        renewed
+    }
+
+    #[test]
+    fn a_source_stops_when_another_table_took_its_tables_place_meanwhile() {
+        let mut lake = Lake::new(json!({}), &[]);
+        lake.next = 0;
+        let protocol = json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}});
+        lake.commit(&[protocol, renewed("another")]);
+        for id in 1..=3 {
+            let add = lake.rows(&format!("{id}.parquet"), &[id]);
+            lake.commit(&[add]);
+        }
+        let why = stopped(lake.log(config(StartPosition::Earliest)), at_commit(2));
+        assert!(why.contains("another table replaced it"), "{why}");
+    }
+
+    #[test]
+    fn a_source_reads_on_when_its_table_was_replaced_in_place() {
+        let mut lake = Lake::new(json!({}), &[]);
+        let a = lake.rows("a.parquet", &[1]);
+        lake.commit(std::slice::from_ref(&a));
+        let b = lake.rows("b.parquet", &[2]);
+        lake.commit(&[renewed("another"), remove(&a), b]);
+        let mut source = lake.source(config(StartPosition::Earliest));
+        source.resume(at_commit(2)).unwrap();
+        assert_eq!(read(&mut source, 1), [2]);
+        let cursor = source.take_progress().unwrap().cursor;
+        assert_eq!(cursor.as_deref(), Some(r#"{"commit":3,"id":"another"}"#));
+    }
+
+    #[test]
+    fn a_file_in_another_bucket_is_skipped_and_the_source_goes_on() {
+        let mut lake = Lake::new(json!({}), &[]);
+        let mut elsewhere = lake.rows("a.parquet", &[1]);
+        elsewhere["add"]["path"] = json!("s3://elsewhere/a.parquet");
+        lake.commit(&[elsewhere]);
+        let given_up = lapsing(lake.log(config(StartPosition::Earliest)));
+        assert_eq!(given_up.cursor, at_commit(2).cursor);
     }
 
     #[test]

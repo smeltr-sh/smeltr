@@ -149,12 +149,7 @@
         >delta.deletedFileRetentionDuration</code
       > on the table.
     </dd>
-    <dt>
-      <strong
-        >the table is at version …, and the source has read it past version …: another table
-        replaced it</strong
-      >
-    </dt>
+    <dt><strong>another table replaced it</strong></dt>
     <dd>
       A different table is now at the location. Add a new source to read it and remove this one.
     </dd>

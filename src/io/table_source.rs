@@ -19,7 +19,8 @@
 //!    several may be in flight at once.
 //! 2. The cursor names the oldest read that is not finished. The ledger names each file committed since, of that read
 //!    or a later one. Both go to the leader as [`Progress`], so the worker that holds the source next reads only the
-//!    files this one did not commit.
+//!    files this one did not commit. The cursor also names the table's id, so a source stops when another table has
+//!    taken its table's place.
 //! 3. A read of many files is taken [`FILES_AT_ONCE`] files at a time. The log is read again for the rest, less those
 //!    in the ledger.
 //! 4. A file handed out and not committed in time has lapsed. Before it is handed out again, the table's store is asked
@@ -40,7 +41,7 @@ use crate::sync::{Condvar, Mutex, MutexGuard};
 /// The most files of one read held at once (rule 3).
 const FILES_AT_ONCE: usize = 10_000;
 
-/// What one read of a table's log is of (rule 1). As JSON it is the source's cursor.
+/// What one read of a table's log is of (rule 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Read {
@@ -58,10 +59,28 @@ impl Read {
     }
 }
 
+/// How far a source has read its table (rule 2). As JSON it is the source's cursor.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Cursor {
+    #[serde(flatten)]
+    next: Read,
+    /// The id of the table that `next` is a read of.
+    id: String,
+}
+
+/// Why a source cannot go on when its table's name is another table's.
+pub(crate) const REPLACED: &str = "another table replaced it";
+
 /// A table's log, as its format reads it.
 pub(crate) trait TableLog: Send + Sync {
     /// A data file, and what its format needs to read it.
     type File: Clone + Send;
+
+    /// The table's id as the log was last read, which no other table has.
+    fn id(&self) -> Result<String, String>;
+
+    /// Whether the table's id was `id` at `version`, for a format whose tables can take a new one.
+    fn had_id(&self, id: &str, version: i64) -> Result<bool, String>;
 
     /// What the source reads first when it has no progress. None when its start position is a time no commit has
     /// reached yet.
@@ -115,6 +134,8 @@ struct State<F> {
     /// Each by its name ([`file_of`]).
     found: VecDeque<(String, F)>,
     in_flight: HashMap<String, InFlight<F>>,
+    /// The table's id as of the last read.
+    id: String,
     /// The files committed since the last receive, which puts them into the ledger.
     read: Unkept,
     /// When the log was last found to have no next commit.
@@ -154,7 +175,8 @@ impl<F> State<F> {
 
     /// Moves the cursor to `read`.
     fn begin(&mut self, read: Read) {
-        self.read.cursor = Some(serde_json::to_string(&read).expect("a number serializes"));
+        let id = self.id.clone();
+        self.read.cursor = Some(serde_json::to_string(&Cursor { next: read, id }).expect("a cursor serializes"));
     }
 
     /// Moves the cursor past each of the oldest reads that is finished, and forgets its files (rule 2).
@@ -193,6 +215,7 @@ impl<L: TableLog> TableQueue<L> {
                 open: BTreeMap::new(),
                 found: VecDeque::new(),
                 in_flight: HashMap::new(),
+                id: String::new(),
                 read: Unkept::default(),
                 ended: None,
                 finished: 0,
@@ -328,7 +351,9 @@ impl<L: TableLog> TableQueue<L> {
         if let Some(why) = unread {
             return Err(why);
         }
+        let id = self.log.id()?;
         let mut state = self.state();
+        state.id = id;
         if state.next.is_none() {
             // The start is fixed from here on, whichever worker holds the source.
             state.begin(read);
@@ -428,9 +453,18 @@ impl<L: TableLog> Queue for TableQueue<L> {
         let Some(cursor) = from.cursor else {
             return Ok(());
         };
-        let read: Read =
+        let Cursor { next: read, id } =
             serde_json::from_str(&cursor).map_err(|e| self.failed(&format!("its progress {cursor:?}: {e}")))?;
+        let done = match read {
+            Read::Table(version) => version,
+            Read::Commit(version) => version - 1,
+        };
+        let same = (self.log.id()).and_then(|now| Ok(now == id || self.log.had_id(&id, done)?));
+        if !same.map_err(|why| self.failed(&why))? {
+            return Err(self.failed(REPLACED));
+        }
         let mut state = self.state();
+        state.id = id;
         state.next = Some(read);
         state.read.to_keep = (from.added.into_iter()).map(|kept| (kept.item, kept.entry)).collect();
         // What a finished read left behind is of an earlier version than the cursor's.
@@ -469,7 +503,7 @@ impl<L: TableLog> Queue for TableQueue<L> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -491,6 +525,14 @@ mod tests {
 
     impl TableLog for Listed {
         type File = ();
+
+        fn id(&self) -> Result<String, String> {
+            Ok("t".to_string())
+        }
+
+        fn had_id(&self, _: &str, _: i64) -> Result<bool, String> {
+            Ok(false)
+        }
 
         fn start(&self) -> Result<Option<Read>, String> {
             Ok(Some(Read::Table(0)))
@@ -547,6 +589,16 @@ mod tests {
         messages.into_iter().map(|m| m.handle).collect()
     }
 
+    /// The progress of a source of `log` whose files each lapse until it gives them up.
+    pub(crate) fn lapsing(log: impl TableLog) -> Progress {
+        let ledgers = crate::io::ledger::tests::folder("table-lapsing");
+        let queue = TableQueue::new("t", log, Duration::ZERO, &MemoryBank::new(1 << 28), &ledgers);
+        for _ in 0..=MAX_LAPSES {
+            receive(&queue, 10, Duration::ZERO);
+        }
+        queue.take_progress().unwrap()
+    }
+
     /// What the leader holds after `change`: removals apply first.
     fn keep(leader: &mut (Option<String>, BTreeSet<String>), change: Option<Progress>) {
         let Some(change) = change else { return };
@@ -581,14 +633,14 @@ mod tests {
         queue.record("2/part/0");
         queue.record("1/part/1");
         keep(&mut leader, queue.take_progress());
-        assert_eq!(leader.0.as_deref(), Some(r#"{"table":0}"#));
+        assert_eq!(leader.0.as_deref(), Some(r#"{"table":0,"id":"t"}"#));
         assert_eq!(leader.1, ["1/part/1", "2/part/0"].map(String::from).into());
         queue.record("0/part/0");
         queue.record("1/part/0");
         // The receive puts what was committed into the ledger and takes finished reads out of it.
         assert!(receive(&queue, 10, HOUR).is_empty());
         keep(&mut leader, queue.take_progress());
-        assert_eq!(leader, (Some(r#"{"commit":3}"#.to_string()), BTreeSet::new()));
+        assert_eq!(leader, (Some(r#"{"commit":3,"id":"t"}"#.to_string()), BTreeSet::new()));
     }
 
     #[test]
@@ -612,7 +664,7 @@ mod tests {
             assert!(receive(&queue, 10, HOUR).is_empty());
         }
         keep(&mut leader, queue.take_progress());
-        assert_eq!(leader, (Some(r#"{"commit":2}"#.to_string()), BTreeSet::new()));
+        assert_eq!(leader, (Some(r#"{"commit":2,"id":"t"}"#.to_string()), BTreeSet::new()));
     }
 
     #[test]
@@ -623,7 +675,7 @@ mod tests {
         }
         assert!(receive(&queue, 10, Duration::ZERO).is_empty());
         let cursor = queue.take_progress().unwrap().cursor;
-        assert_eq!(cursor.as_deref(), Some(r#"{"commit":1}"#));
+        assert_eq!(cursor.as_deref(), Some(r#"{"commit":1,"id":"t"}"#));
     }
 
     /// The store answers for none of the lapsed files, or for the first of them only.
