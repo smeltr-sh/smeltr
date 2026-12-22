@@ -9,7 +9,13 @@ vi.mock('./access', async (actual) => ({
   holdsSomewhere: () => true,
 }));
 
-const listed = (name: string, forServers: boolean, forClients: boolean, forSigning = true) => ({
+const listed = (
+  name: string,
+  forServers: boolean,
+  forClients: boolean,
+  forSigning = true,
+  forKafka = forClients,
+) => ({
   name,
   description: '',
   versions: [{ version: 1, setAt: 0, usable: true }],
@@ -17,6 +23,7 @@ const listed = (name: string, forServers: boolean, forClients: boolean, forSigni
   served: false,
   forServers,
   forClients,
+  forKafka,
   forSigning,
 });
 
@@ -42,6 +49,7 @@ async function options(usableAs: Use, value?: string): Promise<string[]> {
               listed('mtls', false, true),
               listed('both', true, true),
               listed('encrypts', true, true, false),
+              listed('mldsa', true, true, true, false),
             ],
           }),
           { headers: { 'content-type': 'application/json' } },
@@ -62,7 +70,7 @@ const error = () => document.querySelector('.error')?.textContent?.trim();
 
 // Every certificate is listed, one the use refuses included, so nobody is left wondering why theirs is missing.
 it('offers every certificate, whatever it is used for', async () => {
-  expect(await options('client')).toEqual(['none', 'web', 'mtls', 'both', 'encrypts']);
+  expect(await options('client')).toEqual(['none', 'web', 'mtls', 'both', 'encrypts', 'mldsa']);
   expect(error()).toBeUndefined();
 });
 
@@ -71,6 +79,16 @@ it('says why a chosen certificate cannot be used for what it is picked for', asy
   expect(error()).toBe(
     'This certificate cannot be used for a server: its Extended Key Usage or Key Usage does not permit server authentication.',
   );
+});
+
+it('refuses a certificate for a Kafka connector that its TLS cannot sign with', async () => {
+  await options('kafka', 'mldsa');
+  expect(error()).toContain('its key is ML-DSA');
+});
+
+it('takes a client certificate for a Kafka connector', async () => {
+  await options('kafka', 'mtls');
+  expect(error()).toBeUndefined();
 });
 
 it('takes a certificate for signing whatever its Extended Key Usage', async () => {

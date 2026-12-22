@@ -2285,11 +2285,7 @@ fn live_plan(seed: u64) -> LivePlan {
         .collect();
     // A forwarder's frames carry up to 64 KiB of a file.
     let max_request_bytes = (128 << 10) + rng.below(896 << 10);
-    let port = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = receiver::free_port(Ipv4Addr::UNSPECIFIED.into());
     let listen = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port);
     let settings = Settings {
         listen,
@@ -2549,7 +2545,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warned {
 /// A real universal forwarder reads files of random sourcetypes, hosts, indexes and `_meta`, and sends each seed's to
 /// its own receiver of random settings through an output group of random settings: TLS, verifying the receiver or
 /// presenting a certificate, a token, acks, compression and queue size. Each receiver gives each file's records once,
-/// in order, as an indexer breaks the whole file, filed as its input says, and warns of nothing.
+/// as an indexer breaks the whole file, filed as its input says, and warns of nothing.
 #[test]
 fn live_universal_forwarders_send_random_outputs_as_an_indexer_breaks_them() {
     const TEST: &str = "live_universal_forwarders_send_random_outputs_as_an_indexer_breaks_them";
@@ -2708,12 +2704,17 @@ fn live_universal_forwarders_send_random_outputs_as_an_indexer_breaks_them() {
         }
         for (file, records) in &expected {
             let source = plan.source(file);
-            let got: Vec<&(Vec<u8>, SourceFields)> = received[at]
+            let mut got: Vec<&(Vec<u8>, SourceFields)> = received[at]
                 .iter()
                 .filter(|(_, f)| f["source"] == source.as_str())
                 .collect();
+            // The forwarder reconnects every second, and the connection it leaves can still be delivering a file's
+            // records while the next one sends the rest: their records reach the inbox side by side, in no one order.
+            got.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut records = records.clone();
+            records.sort();
             let missing = || format!("{what}: {source} gave {} of {} records", got.len(), records.len());
-            for (n, ((raw, fields), want)) in got.iter().zip(records).enumerate() {
+            for (n, ((raw, fields), want)) in got.iter().zip(&records).enumerate() {
                 if raw != want {
                     return Err(format!(
                         "{}: record {n} is {}, not {}",

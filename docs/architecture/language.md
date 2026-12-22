@@ -165,11 +165,22 @@ and the record carries an exception.
   datetime  a time, recognized or by format  epoch   epoch   ·       keep      ·         ·      ·
   duration  a duration, recognized           micros  micros  ·       ·         keep      ·      ·
   bytes     base64, untrimmed                ·       ·       ·       ·         ·         keep   ·
-  array<T>  ·                                ·       ·       ·       ·         ·         ·      each element to T
-  struct    ·                                ·       ·       ·       ·         ·         ·      each declared leaf; the rest kept if open, else dropped
+  array<T>  one                              one     one     one     one       one       one    an array: each element to T; an object: one
+  struct    its `#text`                      ·       ·       ·       ·         ·         ·      each declared leaf; the rest kept if open, else dropped
 
   ·  refused: null and an exception
+  one  an array of that one element, converted to T
 ```
+
+If a field sometimes contains one value and sometimes a list, declare it as an
+array. For example, with `array<i64>`, the string `"7"` becomes `[7]`. Each
+item must convert to the declared type.
+
+If a field can contain either text or an object, declare it as an object with a
+`#text` field. Declare `#text` as `str` to keep the text or as `i64` to convert
+`"42"` to `{"#text": 42}`. If you omit `#text`, an open object still keeps the
+text under that name. A closed object rejects the text, so the field becomes
+null and Smeltr records an exception.
 
 An `f64` into `i64` rounds, half away from zero: `2.5` is `3` and `-2.5` is
 `-3`; nothing truncates, and a value out of `i64`'s range refuses. Text into

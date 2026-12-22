@@ -1449,8 +1449,14 @@ mod authority_delivery_tests {
         let data_dir = a_leader_with_an_authority("cut-over-recorded");
         let dir = tls::dir_of(&data_dir);
         let now_ms = now_millis();
-        let rotation = tls::begin_rotation(&dir, Duration::from_secs(365 * 24 * 60 * 60), now_ms - 1000, now_ms)
-            .expect("a rotation past its deadline");
+        let rotation = tls::begin_rotation(
+            &dir,
+            Duration::from_secs(365 * 24 * 60 * 60),
+            tls::KeyType::default(),
+            now_ms - 1000,
+            now_ms,
+        )
+        .expect("a rotation past its deadline");
         let state = AppState {
             store: Arc::new(
                 store::Store::open(std::path::Path::new(":memory:"), &test_secret_key("cut-over")).unwrap(),

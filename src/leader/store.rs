@@ -94,6 +94,8 @@ pub(crate) struct Issued {
     pub(crate) names: Vec<String>,
     /// How long each version is valid, in days. Never past the leader's authority.
     pub(crate) validity_days: i64,
+    /// The type of each version's key.
+    pub(crate) key_type: super::tls::KeyType,
 }
 
 impl Issued {

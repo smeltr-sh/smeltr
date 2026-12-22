@@ -436,47 +436,34 @@ mod tests {
     }
 
     /// An ML-DSA key signs the string to sign as it is, under `AWS4-X509-MLDSA`, the one algorithm Roles Anywhere
-    /// names for all three ML-DSA parameter sets. It does not cover loading an ML-DSA certificate: rcgen issues none
-    /// without an unstable feature, so the certificate beside the key is P-256.
+    /// names for all three ML-DSA parameter sets.
     #[test]
     fn an_ml_dsa_key_signs_the_string_to_sign() {
-        use aws_lc_rs::signature::{
-            KeyPair, ML_DSA_44, ML_DSA_44_SIGNING, ML_DSA_65, ML_DSA_65_SIGNING, ML_DSA_87, ML_DSA_87_SIGNING,
-            PqdsaKeyPair,
-        };
+        use aws_lc_rs::signature::{ML_DSA_44, ML_DSA_65, ML_DSA_87};
 
-        for (signing, verify) in [
-            (&ML_DSA_44_SIGNING, &ML_DSA_44),
-            (&ML_DSA_65_SIGNING, &ML_DSA_65),
-            (&ML_DSA_87_SIGNING, &ML_DSA_87),
+        for (algorithm, verify) in [
+            (&rcgen::PKCS_ML_DSA_44, &ML_DSA_44),
+            (&rcgen::PKCS_ML_DSA_65, &ML_DSA_65),
+            (&rcgen::PKCS_ML_DSA_87, &ML_DSA_87),
         ] {
-            let pair = PqdsaKeyPair::generate(signing).unwrap();
-            let pkcs8 = pair.to_pkcs8v1().unwrap().as_ref().to_vec();
-            // rcgen issues no certificate for an ML-DSA key without an unstable feature, so the test pairs the key with a
-            // P-256 certificate: what is signed, and how, depends on the key alone.
-            let leaf = rcgen::CertificateParams::new(vec!["worker-1".to_string()])
-                .map(|mut params| {
-                    params.serial_number = Some(rcgen::SerialNumber::from(7u64));
-                    params
-                })
-                .unwrap()
-                .self_signed(&rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap())
-                .unwrap();
-            let held = holding_certificate(leaf.pem(), private_key_pem(&pkcs8));
+            let (held, public) = holding(algorithm, 7);
             let certificate = Certificate::held("source \"in\"", "acme", &held).unwrap();
-            let now = noon();
             let request = certificate
-                .session_request("https://rolesanywhere.eu-west-2.amazonaws.com", "eu-west-2", &ROLE, now)
+                .session_request(
+                    "https://rolesanywhere.eu-west-2.amazonaws.com",
+                    "eu-west-2",
+                    &ROLE,
+                    noon(),
+                )
                 .unwrap();
-            let body = session_body();
             assert!(
                 request.headers()["authorization"]
                     .to_str()
                     .unwrap()
                     .starts_with("AWS4-X509-MLDSA Credential=7/")
             );
-            let (_, to_sign, signature) = signed_over(&request, &body);
-            UnparsedPublicKey::new(verify, pair.public_key().as_ref())
+            let (_, to_sign, signature) = signed_over(&request, &session_body());
+            UnparsedPublicKey::new(verify, &public)
                 .verify(to_sign.as_bytes(), &signature)
                 .expect("ML-DSA verifies");
         }

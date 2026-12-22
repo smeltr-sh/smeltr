@@ -2210,8 +2210,8 @@ mod tests {
         assert_eq!(chunk.column(2).i64().unwrap().values[0], 4);
         assert!(chunk.column(1).is_valid(0) && chunk.column(3).is_valid(0));
         assert!(!chunk.column(2).is_valid(1) && !chunk.column(3).is_valid(1));
-        assert!(!chunk.column(1).is_valid(1), "text is not a list");
-        assert_eq!(chunk.failed(), [(1, 1, r#""not a list""#.to_string())]);
+        assert!(chunk.column(1).is_valid(1), "a single value is a list of one");
+        assert!(chunk.failed().is_empty());
     }
 
     #[test]

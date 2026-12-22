@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use crate::core::buffer::check;
 use crate::core::keys::Keys;
 use crate::format::json::MAX_NESTING;
-use crate::format::spread::{Lost, Step};
+use crate::format::spread::{Arrives, Lost, Step};
 use crate::format::tag::{self, Bytes, Emit, Tag};
 use crate::format::typed::Slot;
 
@@ -28,8 +28,8 @@ const MAX_DEPTH: u32 = 128;
 /// Receives each key of the document and its value, as the step it answers asks: a JSON `null` is no value and is not
 /// entered. A `Tag::Str` and a key borrow from the input when nothing needed unescaping.
 pub trait Sink<'d> {
-    /// Enter `key`; `object` says its value is an object.
-    fn enter(&mut self, key: Cow<'d, str>, object: bool) -> Step;
+    /// Enter `key`, whose value `arrives`.
+    fn enter(&mut self, key: Cow<'d, str>, arrives: Arrives) -> Step;
     /// Where a `Step::Whole` value is written.
     type Leaf<'a>: Emit
     where
@@ -220,8 +220,12 @@ fn scan_object<'d>(
         };
         // A `null`, or a number no f64 holds, is no value: absent, no key.
         if scalar.as_ref().is_none_or(Option::is_some) {
-            let object = s.peek() == Some(b'{');
-            let step = sink.enter(key, object);
+            let arrives = match (&scalar, s.peek()) {
+                (Some(Some(Tag::Str(_))), _) => Arrives::Text,
+                (None, Some(b'{')) => Arrives::Object,
+                _ => Arrives::Other,
+            };
+            let step = sink.enter(key, arrives);
             if let Some(Some(tag)) = scalar {
                 match step {
                     Step::Whole => sink.scalar(&tag),
@@ -864,9 +868,13 @@ mod tests {
         repeats: Vec<String>,
     }
     impl<'d> Sink<'d> for Collect<'d> {
-        fn enter(&mut self, key: Cow<'d, str>, object: bool) -> Step {
+        fn enter(&mut self, key: Cow<'d, str>, arrives: Arrives) -> Step {
             self.path.push(key);
-            if object { Step::Into } else { Step::Whole }
+            if arrives == Arrives::Object {
+                Step::Into
+            } else {
+                Step::Whole
+            }
         }
         type Leaf<'a>
             = Bytes<&'a mut Vec<u8>>
@@ -923,7 +931,7 @@ mod tests {
     fn copied(doc: &str) -> Option<Option<Tag<'_>>> {
         struct One(Vec<u8>, bool);
         impl<'d> Sink<'d> for One {
-            fn enter(&mut self, _: Cow<'d, str>, _: bool) -> Step {
+            fn enter(&mut self, _: Cow<'d, str>, _: Arrives) -> Step {
                 Step::Copy
             }
             type Leaf<'a> = Slot<'a>;
