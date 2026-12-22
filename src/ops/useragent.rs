@@ -92,14 +92,15 @@ pub(crate) fn parse_user_agent(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     b.finish(ctx)
 }
 
-/// The three lists of rules, compiled once per process, the first time a row needs them: about a second in a release
-/// build.
-fn rules() -> &'static Rules {
-    static RULES: OnceLock<Rules> = OnceLock::new();
+static RULES: OnceLock<Rules> = OnceLock::new();
+
+/// The three lists of rules, compiled once per process, when the first plan that calls `parseUserAgent` compiles.
+/// Building them takes longer than a `while` may run.
+pub(crate) fn rules() -> &'static Rules {
     RULES.get_or_init(|| Rules::parse(REGEXES))
 }
 
-struct Rules {
+pub(crate) struct Rules {
     agents: RuleList,
     systems: RuleList,
     devices: RuleList,
@@ -194,9 +195,7 @@ struct RuleList {
 }
 
 struct Rule {
-    pattern: String,
-    /// Compiled the first time the set says this rule is the first to match: most never are.
-    regex: OnceLock<Regex>,
+    regex: Regex,
     /// The name's replacement, then the four version parts'. `None` takes the capture group of that place.
     replacements: [Option<String>; 5],
 }
@@ -235,12 +234,12 @@ impl RuleList {
                 _ => source,
             };
             let replacements = keys.map(|k| (!k.is_empty()).then(|| e.get(k).cloned()).flatten());
-            patterns.push(pattern.clone());
-            rules.push(Rule {
-                pattern,
-                regex: OnceLock::new(),
-                replacements,
-            });
+            let regex = RegexBuilder::new(&pattern)
+                .size_limit(SIZE)
+                .build()
+                .unwrap_or_else(|err| panic!("regexes.yaml: `{pattern}`: {err}"));
+            patterns.push(pattern);
+            rules.push(Rule { regex, replacements });
         }
         let set = RegexSetBuilder::new(&patterns)
             .size_limit(SIZE)
@@ -254,13 +253,7 @@ impl RuleList {
     fn first(&self, text: &str) -> Option<Match> {
         let i = self.set.matches(text).into_iter().next()?;
         let rule = &self.rules[i];
-        let regex = rule.regex.get_or_init(|| {
-            RegexBuilder::new(&rule.pattern)
-                .size_limit(SIZE)
-                .build()
-                .unwrap_or_else(|err| panic!("regexes.yaml: `{}`: {err}", rule.pattern))
-        });
-        let caps = regex.captures(text)?;
+        let caps = rule.regex.captures(text)?;
         let group = |n: usize| caps.get(n).map(|m| m.as_str()).filter(|s| !s.is_empty());
         // A replacement names a group as `$1`; the place's own group fills in where it has none.
         let fill = |place: usize| -> Option<String> {
@@ -297,6 +290,8 @@ fn substitute<'a>(template: &str, group: &dyn Fn(usize) -> Option<&'a str>) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::id::FunctionId;
+    use crate::plan::config::{FunctionConfig, FunctionKind, PipelineConfig, Step};
 
     /// A header that names a browser and its version, and an operating system and its version, has a value at every
     /// leaf `USER_AGENT` names, so `UserAgent::get` returns a value for each leaf's path.
@@ -316,5 +311,25 @@ mod tests {
         for path in paths {
             assert!(ua.get(&path).is_some(), "{path:?}");
         }
+    }
+
+    #[test]
+    fn compiling_a_call_builds_the_rules() {
+        let pipeline = PipelineConfig {
+            id: 0,
+            name: "p".into(),
+            body: vec![Step::Function(FunctionConfig::new(
+                FunctionId::new(0),
+                FunctionKind::Code {
+                    body: "i = 0; while (i < 2) { i = i + 1; agent = parseUserAgent(\"curl/8.0\"); }".into(),
+                },
+            ))],
+            step_ids: Default::default(),
+            lookup_tables: Default::default(),
+            grok_patterns: Default::default(),
+            produces: Vec::new(),
+        };
+        crate::plan::compile::compile(&pipeline, &crate::plan::fields::SourceMeta::NONE).unwrap();
+        assert!(RULES.get().is_some());
     }
 }
