@@ -329,7 +329,7 @@ pub(crate) fn rewrite(
                 })
                 .collect();
             let batch = arrow_select::filter::filter_record_batch(&batch, &live).map_err(|e| e.to_string())?;
-            writer.write_batch(&batch);
+            writer.write_batch(batch);
             if writer.in_progress_bytes() >= ROW_GROUP_BYTES {
                 let group = writer.take_row_group();
                 size += group.len();
@@ -639,7 +639,12 @@ mod tests {
                 by_position: false,
             },
         ];
-        let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
+        let writer = FileWriter::of_table(
+            schema.clone(),
+            &crate::io::settings::Compression::Snappy.into(),
+            &[],
+            None,
+        );
         // An equality delete drops v = 5.
         let kept = |_: usize, batch: &RecordBatch| {
             let v = batch.column(0).as_primitive::<Int64Type>();
@@ -697,7 +702,12 @@ mod tests {
         .unwrap();
         let inputs = [put(&objects, "t/a.parquet", &file)];
         let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
-        let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
+        let writer = FileWriter::of_table(
+            schema.clone(),
+            &crate::io::settings::Compression::Snappy.into(),
+            &[],
+            None,
+        );
         let written = rewrite(
             &objects,
             &inputs,
@@ -797,7 +807,12 @@ mod tests {
         .unwrap();
         let inputs = [put(&objects, "t/a.parquet", &file)];
         let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
-        let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
+        let writer = FileWriter::of_table(
+            schema.clone(),
+            &crate::io::settings::Compression::Snappy.into(),
+            &[],
+            None,
+        );
         let Err(refused) = rewrite(
             &objects,
             &inputs,

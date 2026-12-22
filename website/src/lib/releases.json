@@ -161,6 +161,10 @@
             "prs": [1701]
           },
           {
+            "text": "An Iceberg destination now follows the table's `write.parquet.shred-variants` property. Set it to `true` if you query a few keys of a variant column. Each new data file then also has a typed column for each common key, so a query engine that supports shredded variants can read one key without reading the whole variant. The destination chooses the keys from the first rows of each file. `write.parquet.variant-inference-buffer-size` sets how many rows, and the default is 100. Compaction follows the same properties. Unless `write.parquet.shred-variants` is `true`, compaction rewrites variants that another engine shredded as whole variants. Before, the destination ignored both properties.",
+            "prs": [0]
+          },
+          {
             "text": "Smeltr now checks every hour for old Iceberg snapshots to expire. It follows the table's `history.expire.*` settings. By default, it keeps five days of snapshot history, and always the newest snapshot. Before, snapshots stayed until another engine expired them.",
             "prs": [1618]
           },

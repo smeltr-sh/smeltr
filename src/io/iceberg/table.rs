@@ -387,6 +387,8 @@ fn fits(table: &TableMetadata, config: &IcebergDestinationConfig) -> Result<(), 
 /// destination's config, or Iceberg's own default where the config has no say.
 struct WriteSettings {
     options: WriterProperties,
+    /// How many of a file's first rows say how its variants are shredded; `None` when they are written whole.
+    shred_by: Option<usize>,
     row_group_bytes: usize,
     file_bytes: usize,
 }
@@ -402,6 +404,13 @@ const BLOOM_FILTER_MAX_BYTES: usize = 1 << 20;
 /// Iceberg's default for `write.parquet.dict-size-bytes`, used when a table sets none
 /// (https://iceberg.apache.org/docs/latest/configuration/#write-properties).
 const DICT_SIZE_BYTES: usize = 2 << 20;
+
+/// Iceberg's default for `write.parquet.variant-inference-buffer-size`, used when a table sets none.
+const SHRED_BY_ROWS: usize = 100;
+
+/// The most columns shredding adds to a file: for each of 300 keys, the most Iceberg's own writer shreds of one object, a
+/// typed column and one for the values that do not fit it.
+const MOST_SHREDDED_COLUMNS: usize = 600;
 
 const CODEC: &str = "write.parquet.compression-codec";
 const BLOOM_FILTER: &str = "write.parquet.bloom-filter-enabled.column.";
@@ -462,6 +471,9 @@ impl WriteSettings {
         }
         WriteSettings {
             options: options.build(),
+            shred_by: property("write.parquet.shred-variants")
+                .filter(|v| v.eq_ignore_ascii_case("true"))
+                .map(|_| positive("write.parquet.variant-inference-buffer-size").unwrap_or(SHRED_BY_ROWS)),
             row_group_bytes,
             file_bytes: positive("write.target-file-size-bytes").unwrap_or(config.max_object_bytes),
         }
@@ -1076,8 +1088,10 @@ impl IcebergCommitter {
     /// `schema`, its files carrying the table's field ids, the table's columns it lacks taking their write defaults.
     fn file_schema(&self, schema: parquet::Schema) -> Result<parquet::Schema, String> {
         let (written, defaults) = with_field_ids(schema.named(), &self.fit.schema)?;
+        let settings = WriteSettings::of(&self.fit.metadata.properties, &self.config);
         Ok((schema.with_written(written).with_defaults(defaults))
-            .with_annotations(parquet_annotations(&self.fit.schema)))
+            .with_annotations(parquet_annotations(&self.fit.schema))
+            .with_shredding(self.fit.shredding(&settings)))
     }
 
     /// The schema that files of `record` widened by its keys (`OtherKeys::Each`) are written with, once the table
@@ -1241,6 +1255,16 @@ impl Fit {
         let (a, b, c, d) = (&bits[12..16], &bits[16..20], &bits[20..24], &bits[24..]);
         let end = if partitioned { '/' } else { '-' };
         self.data.key(&format!("{a}/{b}/{c}/{d}{end}{name}"))
+    }
+
+    /// How files written as `settings` say hold their variants shredded. The columns shredding adds each hold a codec, so
+    /// a file gains no more than an eighth of the destination's memory holds, a quarter of what its open files may.
+    fn shredding(&self, settings: &WriteSettings) -> Option<parquet::Shredding> {
+        let codec = parquet::columns_codec_bytes(1, &settings.options).max(1);
+        settings.shred_by.map(|rows| parquet::Shredding {
+            rows,
+            columns: (self.objects.memory.most() / 8 / codec).min(MOST_SHREDDED_COLUMNS),
+        })
     }
 
     /// Deletes the files under the table's data and metadata locations that were last written before `before` and that

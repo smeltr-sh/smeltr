@@ -196,7 +196,7 @@ impl DeltaMaintainer {
                 input
             })
             .collect();
-        let writer = FileWriter::of_table(schema.clone(), options, &[]);
+        let writer = FileWriter::of_table(schema.clone(), options, &[], None);
         let written = compact::rewrite(
             &objects,
             &inputs,

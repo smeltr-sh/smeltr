@@ -9,8 +9,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, StructArray};
-use arrow_schema::{ArrowError, DataType as Arrow, Fields};
-use parquet_variant_compute::{VariantArray, unshred_variant};
+use arrow_schema::{ArrowError, DataType as Arrow, Field, Fields, TimeUnit};
+use parquet_variant::Variant;
+use parquet_variant_compute::{VariantArray, shred_variant, unshred_variant};
 
 use crate::core::variant::{self, Encoded, Value};
 
@@ -61,6 +62,111 @@ pub(crate) fn whole(group: &ArrayRef, fields: &Fields) -> Result<ArrayRef, Arrow
         .collect::<Result<Vec<_>, _>>()?;
     let nulls = variants.nulls().cloned();
     Ok(Arc::new(StructArray::try_new(fields.clone(), parts, nulls)?))
+}
+
+/// The variants of `group`, a whole variant group, shredded: the parts of each that fit `shape` in typed columns.
+pub(crate) fn shredded(group: &ArrayRef, shape: &Arrow) -> ArrayRef {
+    let variants = VariantArray::try_new(group).expect("a variant group");
+    Arc::new((shred_variant(&variants, shape).expect("a shape of `shape`'s")).into_inner())
+}
+
+/// The type to shred variants like those of `sample`, a whole variant group, into; `None` when they are best whole. It
+/// adds up to `columns` Parquet columns to the file, and takes those it adds from `columns`. As in Iceberg's own writer,
+/// a key gets a typed column when a tenth of the sampled variants hold it, always as one type. The commonest keys go
+/// first.
+pub(crate) fn shape(sample: &ArrayRef, columns: &mut usize) -> Option<Arrow> {
+    let variants = VariantArray::try_new(sample).expect("a variant group");
+    let mut seen = Seen::default();
+    variants.iter().flatten().for_each(|v| seen.add(&v));
+    seen.shape(seen.values.div_ceil(10), columns)
+}
+
+/// What a sample of variants holds at one place.
+#[derive(Default)]
+struct Seen {
+    /// How many values, nulls aside.
+    values: usize,
+    kind: Kind,
+}
+
+#[derive(Default)]
+enum Kind {
+    #[default]
+    Nothing,
+    Scalar(Arrow),
+    Array(Box<Seen>),
+    Object(BTreeMap<String, Seen>),
+    /// Values of several kinds, or of a type smeltr never writes, which stay whole.
+    Mixed,
+}
+
+impl Seen {
+    fn add(&mut self, v: &Variant) {
+        if matches!(v, Variant::Null) {
+            return;
+        }
+        self.values += 1;
+        if matches!(self.kind, Kind::Nothing) {
+            self.kind = match v {
+                Variant::List(_) => Kind::Array(Box::default()),
+                Variant::Object(_) => Kind::Object(BTreeMap::new()),
+                scalar => scalar_type(scalar).map_or(Kind::Mixed, Kind::Scalar),
+            };
+        }
+        match (&mut self.kind, v) {
+            (Kind::Array(element), Variant::List(items)) => items.iter().for_each(|item| element.add(&item)),
+            (Kind::Object(fields), Variant::Object(entries)) => {
+                for (key, value) in entries.iter() {
+                    fields.entry(key.to_string()).or_default().add(&value);
+                }
+            }
+            (Kind::Scalar(ty), v) if scalar_type(v).as_ref() == Some(ty) => {}
+            (kind, _) => *kind = Kind::Mixed,
+        }
+    }
+
+    /// The type of the typed column, or columns, for what is here, beside which one more column holds the values that do
+    /// not fit. A key fewer than `least` values hold is left out.
+    fn shape(&self, least: usize, columns: &mut usize) -> Option<Arrow> {
+        let mut left = columns.checked_sub(1)?;
+        let shape = match &self.kind {
+            Kind::Nothing | Kind::Mixed => return None,
+            Kind::Scalar(ty) => {
+                left = left.checked_sub(1)?;
+                ty.clone()
+            }
+            Kind::Array(element) => {
+                let element = Field::new("element", element.shape(least, &mut left)?, true);
+                Arrow::List(Arc::new(element))
+            }
+            Kind::Object(fields) => {
+                let mut fields: Vec<_> = fields.iter().filter(|(_, seen)| seen.values >= least).collect();
+                fields.sort_by_key(|(_, seen)| std::cmp::Reverse(seen.values));
+                let shredded: Fields = (fields.into_iter())
+                    .filter_map(|(key, seen)| Some(Field::new(key, seen.shape(least, &mut left)?, true)))
+                    .collect();
+                if shredded.is_empty() {
+                    return None;
+                }
+                Arrow::Struct(shredded)
+            }
+        };
+        *columns = left;
+        Some(shape)
+    }
+}
+
+/// The type of the column that holds scalars like `v`, for the types smeltr writes. Integers of every width share one.
+fn scalar_type(v: &Variant) -> Option<Arrow> {
+    Some(match v {
+        Variant::BooleanTrue | Variant::BooleanFalse => Arrow::Boolean,
+        Variant::Int8(_) | Variant::Int16(_) | Variant::Int32(_) | Variant::Int64(_) => Arrow::Int64,
+        Variant::Double(_) => Arrow::Float64,
+        Variant::TimestampMicros(_) => Arrow::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        Variant::Binary(_) => Arrow::Binary,
+        Variant::String(_) | Variant::ShortString(_) => Arrow::Utf8,
+        _ => return None,
+    })
 }
 
 fn collect_keys<'a>(b: Encoded<'a>, keys: &mut BTreeMap<&'a str, u32>) {
@@ -198,7 +304,7 @@ pub(crate) mod tests {
     /// The value as JSON-like text, as arrow-rs's reader of the encoding reads it: what a reader of the spec sees.
     /// Panics where the encoding is invalid, or its dictionary is not sorted, as its header says.
     pub(crate) fn read(metadata: &[u8], value: &[u8]) -> String {
-        use parquet_variant::{Variant, VariantMetadata};
+        use parquet_variant::VariantMetadata;
         let dictionary = VariantMetadata::try_new(metadata).expect("valid metadata");
         assert!(dictionary.is_sorted(), "the dictionary is sorted, as its header says");
         let v = Variant::try_new(metadata, value).expect("a valid variant");
@@ -294,5 +400,77 @@ pub(crate) mod tests {
         let (metadata, value) = encode(variant::Encoded::check(&b));
         assert_eq!((value[0] >> 2 >> 2 & 3) + 1, 2, "300 keys take two-byte ids");
         assert!(read(&metadata, &value).ends_with("k299:299}"));
+    }
+
+    /// A variant group of `values`.
+    pub(crate) fn group(values: impl IntoIterator<Item = Variant<'static, 'static>>) -> ArrayRef {
+        VariantArray::from_iter(values).into()
+    }
+
+    /// The JSON objects `docs`, as a variant group.
+    pub(crate) fn docs(docs: &[&str]) -> ArrayRef {
+        let docs = arrow_array::StringArray::from(docs.to_vec());
+        parquet_variant_compute::json_to_variant(&(Arc::new(docs) as ArrayRef))
+            .unwrap()
+            .into()
+    }
+
+    fn object(fields: &[(&str, Arrow)]) -> Arrow {
+        Arrow::Struct(fields.iter().map(|(k, ty)| Field::new(*k, ty.clone(), true)).collect())
+    }
+
+    #[test]
+    fn a_shape_holds_each_common_key_of_one_type() {
+        let mut docs_of = vec![r#"{"n":1,"s":"a","mixed":1,"in":{"n":1},"list":[1,2]}"#; 10];
+        docs_of.push(r#"{"n":70000,"mixed":"x","rare":1,"nothing":null}"#);
+        let sample = docs(&docs_of);
+        let expected = object(&[
+            ("n", Arrow::Int64),
+            ("in", object(&[("n", Arrow::Int64)])),
+            ("list", Arrow::List(Arc::new(Field::new("element", Arrow::Int64, true)))),
+            ("s", Arrow::Utf8),
+        ]);
+        let mut columns = 100;
+        // `rare` is in one of 11 values, and two are a tenth of them.
+        assert_eq!(shape(&sample, &mut columns), Some(expected.clone()));
+        // The group's own, two for each scalar, and one for each object and list around one.
+        assert_eq!(columns, 100 - 1 - 2 - 3 - 3 - 2);
+        let shredded = shredded(&sample, &expected);
+        let whole = unshred_variant(&VariantArray::try_new(&shredded).unwrap()).unwrap();
+        // As JSON, because an integer's typed column has one width.
+        let json = |group: ArrayRef| parquet_variant_compute::variant_to_json(&group).unwrap();
+        assert_eq!(json(whole.into()), json(sample));
+    }
+
+    #[test]
+    fn a_shape_takes_the_commonest_keys_its_columns_hold() {
+        let sample = docs(&[r#"{"a":1,"b":1,"c":{"d":1}}"#, r#"{"b":1}"#]);
+        for (most, keys) in [(2, None), (3, Some(vec!["b"])), (5, Some(vec!["b", "a"]))] {
+            let mut columns = most;
+            let taken = shape(&sample, &mut columns).map(|shape| match shape {
+                Arrow::Struct(fields) => fields.iter().map(|f| f.name().clone()).collect::<Vec<_>>(),
+                other => panic!("{other}"),
+            });
+            assert_eq!(taken, keys.map(|keys| keys.into_iter().map(String::from).collect()));
+            assert_eq!(columns, if most == 2 { 2 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn values_of_no_one_type_have_no_shape() {
+        for values in [
+            vec![],
+            vec![Variant::Null],
+            vec![Variant::from(1i64), Variant::from("x")],
+        ] {
+            assert_eq!(shape(&group(values), &mut 100), None);
+        }
+        assert_eq!(
+            shape(&group([Variant::Null, Variant::from(1.5)]), &mut 100),
+            Some(Arrow::Float64)
+        );
+        // smeltr writes no decimal, and one is left as it is.
+        let decimal = parquet_variant::VariantDecimal4::try_new(15, 1).unwrap();
+        assert_eq!(shape(&group([Variant::from(decimal)]), &mut 100), None);
     }
 }

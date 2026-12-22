@@ -232,7 +232,8 @@ arrow-cast = "60"
 arrow-schema = "60"
 arrow-buffer = "60"
 arrow-select = "60"
-# Compaction reassembles a variant that another engine shredded across typed columns.
+# A table's files may hold its variants shredded, across typed columns, which these write and reassemble.
+parquet-variant = "60"
 parquet-variant-compute = "60"
 # Delta's deletion vectors and Iceberg's, read when compaction leaves their rows out. Already in the graph.
 roaring = "0.11"
@@ -253,8 +254,6 @@ rpds = "1.2.1"
 # The tests' own Avro reader and writer take every codec smeltr's containers do, so they check smeltr's snappy and
 # zstandard as they check its deflate. Their crates are already in the graph.
 apache-avro = { version = "0.22", default-features = false, features = ["snappy", "zstandard"] }
-# The tests' own reader of Parquet's variant encoding, by other hands than `io::parquet_variant`'s writer.
-parquet-variant = "60"
 # The fuzzers read the Iceberg tables smeltr writes back through Apache Iceberg's Rust implementation, a reader smeltr
 # did not write.
 iceberg = "0.11"

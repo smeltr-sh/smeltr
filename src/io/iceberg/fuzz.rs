@@ -163,6 +163,8 @@ const COVERED: &[&str] = &[
     "compacted variants shredded as a scalar",
     "compacted variants shredded as an array",
     "compacted variants shredded as an object",
+    "variants shredded as asked",
+    "variants written whole as asked",
     "table object storage with partitions",
     "table object storage without partitions",
     "table snapshots kept at its count",
@@ -599,11 +601,7 @@ fn value(rng: &mut Rng, kind: &str) -> Val {
             _ => Val::Null,
         },
         "bool" => Val::Bool(rng.chance(2)),
-        "variant" => {
-            let mut b = Vec::new();
-            tag::encode(&variant_tag(rng, 2), &mut b);
-            Val::Variant(b)
-        }
+        "variant" => encoded(&variant_tag(rng, 2)),
         // Either side of 1970, the years ISO 8601 writes in four digits, and an hour that fits no `int` of hours.
         _ => Val::Micros(*rng.pick(&[
             0,
@@ -614,6 +612,13 @@ fn value(rng: &mut Rng, kind: &str) -> Val {
             i64::MAX,
         ])),
     }
+}
+
+/// The variant `tag` holds.
+fn encoded(tag: &Tag) -> Val {
+    let mut b = Vec::new();
+    tag::encode(tag, &mut b);
+    Val::Variant(b)
 }
 
 /// A variant of every type, nested no deeper than `depth`.
@@ -1207,10 +1212,11 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
     Ok(())
 }
 
-/// Another engine shreds the variants of a file smeltr wrote, in the shape of one of that file's values, and adds the
-/// file to the table. Once compaction rewrites the table's files, the table holds each variant as it was.
+/// smeltr writes a file of variants, shredded when the table asks, by the keys of as many of the first rows as it asks.
+/// Another engine shreds the variants of that file in the shape of one of its values, and adds the file to the table.
+/// Once compaction rewrites the table's files, the table holds each variant as it was.
 fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
-    use parquet_variant_compute::{VariantArray, shred_variant};
+    use parquet_variant_compute::{VariantArray, shred_variant, unshred_variant};
     let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
     let config = IcebergDestinationConfig {
         catalog: serve(fake.clone()),
@@ -1224,21 +1230,36 @@ fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> 
     let (record, leaves) = (record_of(&columns, false), leaves(&columns));
     let open = || committer(&config, w.d, w.secrets, &record, &store, w.runtime).map_err(|e| format!("{e:?}"));
     open()?;
+    let (shred, sampled) = (rng.chance(2), 1 + rng.below(4));
     {
         let mut fake = fake.lock();
         let table = fake.table.as_mut().ok_or("no table was made")?;
+        (table.properties).insert("write.parquet.shred-variants".into(), shred.to_string());
+        (table.properties).insert(
+            "write.parquet.variant-inference-buffer-size".into(),
+            sampled.to_string(),
+        );
         table.format_version = 3;
         table.next_row_id = Some(0);
         let doc = table.schemas[0].fields.iter_mut().find(|f| f.name == "doc");
         doc.ok_or("the table has no doc")?.field_type = Type::Primitive(Primitive::Other("variant".into()));
     }
     let mut dest = writer(&config, w.d, w.secrets, &record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
+    // In a third of the seeds, one key is in each sampled row and another in each row after them. In another third, each
+    // row is an array.
+    let kind = rng.below(3);
+    let keyed = kind == 0;
     let rows: Vec<_> = (1..=1 + rng.below(12) as i64)
         .map(|id| {
-            let doc = if rng.chance(6) {
-                Val::Null
-            } else {
-                value(rng, "variant")
+            let doc = match kind {
+                0 => {
+                    let key = if id <= sampled as i64 { "sampled" } else { "later" };
+                    let fields = [(key, Tag::I64(id)), ("value", variant_tag(rng, 2))];
+                    encoded(&Tag::Object(fields.map(|(k, v)| (Cow::Borrowed(k), v)).into()))
+                }
+                1 => encoded(&Tag::Array(vec![Some(variant_tag(rng, 1))])),
+                _ if rng.chance(6) => Val::Null,
+                _ => value(rng, "variant"),
             };
             Some(BTreeMap::from([
                 ("id".to_string(), Val::Long(id)),
@@ -1274,7 +1295,21 @@ fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> 
         .ok_or("the file has no row")?
         .map_err(|e| e.to_string())?;
     let at = batch.schema().index_of("doc").map_err(|e| e.to_string())?;
-    let variants = VariantArray::try_new(batch.column(at)).map_err(|e| e.to_string())?;
+    let shredded = format!("{:?}", batch.column(at).data_type());
+    if shredded.contains("typed_value") && !shred
+        || keyed && (shredded.contains("\"sampled\"") != shred || shredded.contains("\"later\""))
+    {
+        return Err(format!(
+            "variants are written as {shredded}, shredded {shred} by {sampled} rows"
+        ));
+    }
+    if keyed {
+        let how = if shred { "shredded" } else { "written whole" };
+        reached.push(format!("variants {how} as asked"));
+    }
+    let variants = VariantArray::try_new(batch.column(at))
+        .and_then(|variants| unshred_variant(&variants))
+        .map_err(|e| e.to_string())?;
     let present: Vec<usize> = (0..variants.len()).filter(|&row| variants.is_valid(row)).collect();
     let shape = match present.is_empty() {
         true => Arrow::Int64,
@@ -1291,8 +1326,9 @@ fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> 
         schema,
         &w.config.compression.into(),
         &parquet_annotations(&other.fit.schema),
+        None,
     );
-    file.write_batch(&batch);
+    file.write_batch(batch.clone());
     let (bytes, _) = file.finish();
     let partition = Partition {
         table: None,
@@ -2194,7 +2230,13 @@ fn read_cell(columns: &StructArray, path: &str, kind: &str, mut row: usize) -> R
         }
         // As `spec_text`, where the table holds a variant; else as a string.
         "variant" => match array.as_struct_opt() {
-            Some(v) => {
+            Some(_) => {
+                let Arrow::Struct(parts) = parquet::variant_group() else {
+                    unreachable!("a variant group is a struct")
+                };
+                let whole = crate::io::parquet_variant::whole(&array.slice(0, array.len()), &parts)
+                    .map_err(|e| e.to_string())?;
+                let v = whole.as_struct();
                 let (metadata, value) = (v.column(0).as_binary::<i32>(), v.column(1).as_binary::<i32>());
                 Val::Str(read_variant(metadata.value(row), value.value(row)))
             }
