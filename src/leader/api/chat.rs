@@ -914,7 +914,8 @@ pub(crate) async fn delete(
     }
     let (chats, store, gone) = (auth.chats.clone(), auth.store.clone(), id.clone());
     // That it was deleted is recorded; what it said is not kept.
-    let event = crate::leader::accounts::event_for(&actor, "conversation-delete", &gone, "ok");
+    let mut event = crate::leader::accounts::event_for(&actor, "conversation-delete", "conversation", "ok");
+    event.target_id = Some(gone.clone());
     let deleted = blocking(move || {
         let slot = chats.slot(&id);
         let mut run = hold(&slot);

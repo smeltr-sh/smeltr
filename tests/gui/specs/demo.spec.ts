@@ -116,6 +116,11 @@ test('the Schemas page reads a schema through the service', async ({ page }) => 
   await expect(page.getByRole('cell', { name: 'src_endpoint.port', exact: true })).toBeVisible();
 });
 
+test("the Issues page links a pipeline's issue to the pipeline", async ({ page }) => {
+  await open(page, '#/status/issues');
+  await expect(page.getByRole('link', { name: 'fortigate-traffic', exact: true })).toBeVisible();
+});
+
 test('the guide ticks a task when its work is there', async ({ page }) => {
   await open(page, '#/map');
   const guide = page.getByRole('button', { name: /^Guide · / });

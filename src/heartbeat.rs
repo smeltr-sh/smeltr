@@ -1188,7 +1188,31 @@ pub struct CaptureInvitation {
     pub secrets: Vec<SecretDelivery>,
 }
 
+/// What it captures: its worker group, then its destination or source. A capture of neither holds pasted records.
+impl std::fmt::Display for CaptureInvitation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: ", self.group)?;
+        match (&self.destination, &self.source) {
+            (Some(destination), _) => write!(f, "destination {destination}"),
+            (None, Some(source)) => write!(f, "source {}", source.id),
+            (None, None) => f.write_str("pasted records"),
+        }
+    }
+}
+
 impl CaptureInvitation {
+    /// The span a capture's lines are logged in, which gives them the capture's id and, since a capture has no name,
+    /// what it reads.
+    pub(crate) fn span(&self) -> tracing::Span {
+        tracing::trace_span!(
+            target: "captures", "a capture",
+            session = self.session,
+            group = self.group,
+            source = self.source.as_ref().map(|s| s.id.as_str()),
+            destination = self.destination,
+        )
+    }
+
     /// Whether this capture reads its source itself on a worker whose deployment already reads it, rather than
     /// tapping what the deployment reads: an SQL Run, which reads its query as its author has it now, or a capture
     /// that starts somewhere other than the latest.
