@@ -3335,7 +3335,7 @@
         {
           "name": "parseUserAgent",
           "signature": "text.parseUserAgent()",
-          "summary": "The browser, operating system and device a User-Agent header names, as an object of `name`, `version`, `os.name`, `os.version`, `os.full` and `device.name`. The rules are uap-core's, compiled in. `name` and `device.name` are `Other` where no rule matches, and `os` is null where none names an operating system. `os.full` is `os.name`, then `os.version` where there is one.",
+          "summary": "The browser, operating system and device a User-Agent header names, as an object of `name`, `version`, `os.name`, `os.version`, `os.full` and `device.name`. The rules are uap-core's, compiled in and optimized. `name` and `device.name` are `Other` where no rule matches, and `os` is null where none names an operating system. `os.full` is `os.name`, then `os.version` where there is one.",
           "examples": [
             {
               "expr": "\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.109 Safari/537.36\".parseUserAgent()",
