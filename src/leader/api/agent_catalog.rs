@@ -889,7 +889,7 @@ pub const CATALOG: &[Route] = &[
         method: "PUT",
         path: "/api/settings/tls/acme",
         what: "Set ordering the leader's certificate over ACME. No query.",
-        body: "{ enabled: boolean, directory: url, contact?: string, names?: string[], challenge: 'tls-alpn-01'|'http-01'|'dns-01', authority?: pem, eabKeyId?: string, eabHmac?: string (absent keeps, '' removes), dnsProvider?: 'cloudflare' (absent keeps), cloudflareToken?: string (absent keeps, '' removes) }",
+        body: "{ enabled: boolean, directory: url, contact?: string, names?: string[], challenge: 'tls-alpn-01'|'http-01'|'dns-01', authority?: pem, eabKeyId?: string, eabHmac?: string (absent keeps, '' removes), dnsProvider?: 'cloudflare' (absent keeps), cloudflareToken?: string (absent keeps, '' removes), keyType?: 'p384'|'p256'|'rsa3072' ('p384' if left out) }",
     },
     Route {
         method: "POST",
@@ -913,7 +913,7 @@ pub const CATALOG: &[Route] = &[
         method: "POST",
         path: "/api/settings/tls/rotation",
         what: "Start rotating the authority, waiting up to waitHours for workers to hold the new root. No query.",
-        body: "{ waitHours: number (1..336), authorityValidityDays?: number }",
+        body: "{ waitHours: number (1..336), authorityValidityDays?: number, keyType?: 'p384'|'p256'|'rsa3072'|'mldsa87' ('p384' if left out) }",
     },
     Route {
         method: "DELETE",
@@ -999,7 +999,7 @@ pub const CATALOG: &[Route] = &[
         method: "POST",
         path: "/api/certificates",
         what: "Add a certificate, either supplied with its private key, or issued by this leader under its own authority for the DNS names and IP addresses given, valid for validityDays (365 if left out) and renewed on its own. No query.",
-        body: "{ kind: 'supplied', name: string, description?: string, certificate: pem, privateKey: pem } | { kind: 'issued', name: string, description?: string, names: string[], validityDays?: number }",
+        body: "{ kind: 'supplied', name: string, description?: string, certificate: pem, privateKey: pem } | { kind: 'issued', name: string, description?: string, names: string[], validityDays?: number, keyType?: 'p384'|'p256'|'rsa3072'|'mldsa87' ('p384' if left out) }",
     },
     Route {
         method: "PUT",

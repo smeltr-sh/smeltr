@@ -4197,6 +4197,8 @@ export type CertificateDto = {
   forServers: boolean;
   /** Whether the newest version can be presented by a connector connecting out. */
   forClients: boolean;
+  /** Whether the newest version can be presented by a Kafka connector, whose TLS cannot sign with an ML-DSA key. */
+  forKafka: boolean;
   /** Whether the newest version's key may sign, which IAM Roles Anywhere requires. */
   forSigning: boolean;
   /** How this leader keeps it up to date, where it renews it. */
@@ -4221,16 +4223,23 @@ export function createCertificate(
   );
 }
 
-/** Has this leader issue a certificate for `names` under its own authority. */
+/** The type of a key this leader makes (`leader::tls::KeyType`). */
+export type KeyType = 'p384' | 'p256' | 'rsa3072' | 'mldsa87';
+/** The type the leader makes when none is chosen (`KeyType::default`). */
+export const DEFAULT_KEY_TYPE: KeyType = 'p384';
+
+/** Has this leader issue a certificate for `names` under its own authority, with a key of `keyType` at every
+ * version. */
 export function issueCertificate(
   name: string,
   description: string,
   names: string[],
   validityDays: number,
+  keyType: KeyType,
 ): Promise<AdminActionResult> {
   return apiJson(
     '/api/certificates',
-    json('POST', { kind: 'issued', name, description, names, validityDays }),
+    json('POST', { kind: 'issued', name, description, names, validityDays, keyType }),
   );
 }
 
@@ -5973,10 +5982,11 @@ export const AUTHORITY_VALIDITY_DAYS = [365, 3 * 365, 5 * 365, 10 * 365, 20 * 36
 export function beginRotation(
   waitHours: number,
   authorityValidityDays: number,
+  keyType: KeyType,
 ): Promise<CertificatesDto | AccountRefusal> {
   return accountCall(
     '/api/settings/tls/rotation',
-    json('POST', { waitHours, authorityValidityDays }),
+    json('POST', { waitHours, authorityValidityDays, keyType }),
   );
 }
 
@@ -6017,6 +6027,8 @@ export interface AcmeDto {
   /** Whether an external account HMAC key is stored. The key itself is never sent back. */
   eabHmacSet: boolean;
   dnsProvider: AcmeDnsProvider;
+  /** The type of the key of each order's certificate. */
+  keyType: KeyType;
   /** Whether a Cloudflare API token is stored. The token itself is never sent back. */
   cloudflareTokenSet: boolean;
   /** Where this leader answers an authority's HTTP-01 challenge. */
@@ -6052,6 +6064,7 @@ export interface AcmeSettings {
   /** `null` keeps the stored key; empty removes it. */
   eabHmac: string | null;
   dnsProvider: AcmeDnsProvider;
+  keyType: KeyType;
   /** `null` keeps the stored token; empty removes it. */
   cloudflareToken: string | null;
 }

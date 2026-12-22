@@ -427,6 +427,7 @@ fn pebble_issues_over_dns_01_and_every_record_is_removed() {
         eab_hmac: None,
         dns_provider: acme_dns::Kind::Cloudflare,
         cloudflare_token: Some(smeltr::leader::secrets::Secret::from("a token".to_string())),
+        key_type: smeltr::leader::tls::KeyType::default(),
     };
 
     let runtime = tokio::runtime::Runtime::new().unwrap();
