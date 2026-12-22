@@ -517,6 +517,7 @@ export function parseRoute(hash: string): Route {
         service: one('service'),
         source: one('source'),
         pipeline: one('pipeline'),
+        pipelineId: one('pipelineId'),
         destination: one('destination'),
         q: one('q'),
         before: cursor('before'),

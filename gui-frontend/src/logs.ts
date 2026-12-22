@@ -26,6 +26,9 @@ export type Filters = {
   // a map panel's Logs link sets one of them.
   source?: string;
   pipeline?: string;
+  /** The id of the pipeline meant, among those with that name. The map's Logs link sets it. The search box shows
+   * only the name, so text typed there matches by name again. */
+  pipelineId?: string;
   destination?: string;
   q?: string;
   /** The pager's position: rows below/above this id
@@ -57,7 +60,7 @@ function params(f: Filters): URLSearchParams {
   // One comma-separated key, not a repeated one: the leader decodes its
   // query with `serde_urlencoded`, which refuses a repeated key outright.
   if (f.levels.length > 0) params.set('level', f.levels.join(','));
-  for (const name of [...TERMS, 'q'] as const) {
+  for (const name of [...TERMS, 'pipelineId', 'q'] as const) {
     const value = f[name];
     if (value) params.set(name, value);
   }

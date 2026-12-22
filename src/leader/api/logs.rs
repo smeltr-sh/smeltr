@@ -30,6 +30,9 @@ pub(crate) struct LogsQuery {
     destination: Option<String>,
     /// The pipeline whose lines are asked for, by the name it had when the line was logged.
     pipeline: Option<String>,
+    /// The pipeline whose lines are asked for, by its id, whatever its name was. `pipeline` is then only what a reader
+    /// calls it, since two pipelines may share a name.
+    pipeline_id: Option<String>,
     /// Matched anywhere in the message.
     q: Option<String>,
     since_millis: Option<i64>,
@@ -136,7 +139,10 @@ pub(crate) async fn get_logs(
                 about: [
                     ("source", &query.source),
                     ("destination", &query.destination),
-                    ("pipeline", &query.pipeline),
+                    match &query.pipeline_id {
+                        None => ("pipeline", &query.pipeline),
+                        id => ("pipeline_id", id),
+                    },
                 ]
                 .into_iter()
                 .filter_map(|(field, id)| Some((field, id.as_deref()?)))
@@ -519,6 +525,37 @@ mod logs_endpoint_tests {
             back.next_after.is_none(),
             "walked back to the head, so there is nothing newer to offer"
         );
+    }
+
+    /// Two pipelines may share a name and one may be renamed, so a pipeline's id finds that pipeline's lines and no
+    /// others.
+    #[tokio::test]
+    async fn a_pipelines_id_finds_its_lines_whatever_it_was_called() {
+        let state = state();
+        let from = |seq, id: &str, name: &str| {
+            let field = |k: &str, v: &str| (k.to_string(), crate::heartbeat::FieldValueDto::Str(v.to_string()));
+            crate::heartbeat::LogDto {
+                fields: vec![field("pipeline", name), field("pipeline_id", id)],
+                ..said(seq, "info", ("pipelines", "ran"), &format!("{id} as {name}"))
+            }
+        };
+        let lines = [
+            from(0, "p-1", "Parse"),
+            from(1, "p-1", "Normalize"),
+            from(2, "p-2", "Normalize"),
+        ];
+        state.registry.record_logs("w-1", 3, None, &lines);
+
+        let msgs = |r: &LogsResponse| r.rows.iter().map(|row| row.message.clone()).collect::<Vec<_>>();
+        let asked = |id: Option<&str>| LogsQuery {
+            pipeline: Some("Normalize".to_string()),
+            pipeline_id: id.map(str::to_string),
+            ..Default::default()
+        };
+        let named = get(&state, asked(None)).await;
+        assert_eq!(msgs(&named), ["p-2 as Normalize", "p-1 as Normalize"]);
+        let exact = get(&state, asked(Some("p-1"))).await;
+        assert_eq!(msgs(&exact), ["p-1 as Normalize", "p-1 as Parse"]);
     }
 
     /// The same question at the other end: a filter whose rows number exactly one page has nothing below it,

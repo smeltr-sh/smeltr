@@ -47,6 +47,8 @@ describe('toHash', () => {
       type: 'poll',
       typeExact: true,
       service: 'kafka',
+      pipeline: 'Normalize orders',
+      pipelineId: 'pipeline-2tj1hrww',
       destination: 'iceberg-1',
       q: '100%',
     };
@@ -192,6 +194,12 @@ describe('the search box text', () => {
     const text =
       'worker:w-1 group:west source:syslog class:sources type:poll service:kafka timed out';
     expect(toText(fromText(text, []))).toBe(text);
+  });
+
+  it('shows a pipeline by its name, and matches by name once it is typed', () => {
+    const linked = { levels: [], pipeline: 'Normalize', pipelineId: 'pipeline-2tj1hrww' };
+    expect(toText(linked)).toBe('pipeline:Normalize');
+    expect(fromText(toText(linked), [])).toEqual({ levels: [], pipeline: 'Normalize' });
   });
 
   it('keeps an id with spaces whole, in quotes', () => {
