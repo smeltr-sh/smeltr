@@ -211,8 +211,7 @@
   <p>
     Setting <code>gc.enabled</code> to <code>false</code> stops snapshot expiry and orphan removal.
     Smeltr can still compact files and count distinct values. To stop all of this, turn off
-    <code>maintainTable</code>.
-    Smeltr skips every task for
+    <code>maintainTable</code>. Smeltr skips every task for
     <a
       href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html"
       >Amazon S3 Tables, which manages its own maintenance</a
@@ -249,10 +248,10 @@
   </p>
   <h3>Distinct-value counts</h3>
   <p>
-    With <code>maintainTable</code> on, every commit adds its rows to the table’s distinct-value
-    counts. Smeltr stores the counts in the table’s
-    <a href="https://iceberg.apache.org/spec/#table-statistics">statistics</a>, where a query engine
-    can read them to plan queries.
+    A distinct-value count estimates how many different values a column contains. For example, if
+    <code>region</code> contains <code>east</code>, <code>west</code>, and <code>east</code>, it has
+    two distinct values. With <code>maintainTable</code> on, Smeltr updates these counts as it commits
+    rows. Query engines can use them to plan queries.
   </p>
   <p>
     If the table held rows before Smeltr began counting, recompute the table’s statistics once with
@@ -265,8 +264,9 @@
     <li>Counts are estimates. Deleted rows stay counted until you recompute the statistics.</li>
     <li>If another tool adds rows without updating the statistics, recompute the statistics.</li>
     <li>
-      Each commit writes a new statistics file. Orphan removal deletes a statistics file after its
-      snapshot expires.
+      Each commit writes a new
+      <a href="https://iceberg.apache.org/spec/#table-statistics">statistics file</a>. Orphan
+      removal deletes a statistics file after its snapshot expires.
     </li>
   </ul>
   <h3>When files are deleted</h3>
@@ -403,7 +403,8 @@
     <dt>
       <strong
         >the table held rows before its distinct-value counts began, so the counts are too low until
-        the table's statistics are recomputed with a query engine: in Trino, run ANALYZE on the table</strong
+        the table's statistics are recomputed with a query engine: in Trino, run ANALYZE on the
+        table</strong
       >
     </dt>
     <dd>
@@ -422,8 +423,8 @@
     </dd>
     <dt>
       <strong
-        >the table's maintenance ran for more than an hour, so its next run and the other tables' runs
-        on this worker started late</strong
+        >the table's maintenance ran for more than an hour, so its next run and the other tables'
+        runs on this worker started late</strong
       >
     </dt>
     <dd>

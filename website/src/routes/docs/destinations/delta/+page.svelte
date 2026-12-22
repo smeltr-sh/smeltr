@@ -423,8 +423,8 @@
     </dd>
     <dt>
       <strong
-        >the table's maintenance ran for more than an hour, so its next run and the other tables' runs
-        on this worker started late</strong
+        >the table's maintenance ran for more than an hour, so its next run and the other tables'
+        runs on this worker started late</strong
       >
     </dt>
     <dd>

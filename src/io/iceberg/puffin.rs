@@ -181,7 +181,7 @@ mod tests {
             vec![(4, &b"first"[..]), (9, &b"second"[..])]
         );
         assert_eq!(read.iter().map(|b| b.metadata.clone()).collect::<Vec<_>>(), file.blobs);
-        // The footer is from its magic to the file's last byte (the spec's `FileMetadata` section).
+        // The footer is from its magic to the file's last byte.
         let footer_at = file.bytes.len() - file.footer_bytes as usize;
         assert_eq!((footer_at, &file.bytes[footer_at..footer_at + 4]), (15, &MAGIC[..]));
     }
