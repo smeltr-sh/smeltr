@@ -1381,17 +1381,6 @@ fn parse_int_is_lenient_like_str_parse() {
 }
 
 #[test]
-fn parse_float_rejects_non_finite_results() {
-    let mut p = BufferPool::new();
-    let a = opt_str_col(&mut p, &[Some("3.5"), Some("1e400"), Some("garbage")]);
-    let (out, _) = run(&mut p, convert::parse_float, &[&a]);
-    assert_eq!(read_f64s(&out), vec![Some(3.5), None, None]);
-    for c in [out, a] {
-        c.reclaim(&mut p);
-    }
-}
-
-#[test]
 fn round_f64_propagates_null() {
     let mut p = BufferPool::new();
     let a = opt_f64_col(&mut p, &[Some(1.1), None]);

@@ -16,7 +16,8 @@ use crate::core::tally::TagCounts;
 use crate::core::variant::{self, Encoded};
 use crate::format::bytes_text::BytesForm;
 use crate::format::tag::{self, Bytes, Emit, Tag};
-use crate::ops::convert::{parse_bool, parse_f64, parse_i64, read_time, round_i64, timeparse_duration};
+use crate::ops::convert::{parse_bool, parse_f64, parse_i64, read_time, round_i64};
+use crate::ops::datetime::parse_duration_text;
 use crate::ops::timeparse::parse_epoch_digits;
 use crate::plan::config::TimeSource;
 
@@ -784,8 +785,8 @@ pub(crate) fn time_of(cell: Cell<'_, '_>, format: Option<&str>, hint: &mut usize
 #[inline(always)]
 pub(crate) fn duration_of(cell: Cell<'_, '_>) -> Option<i64> {
     match cell {
-        Cell::Text { text, .. } => timeparse_duration(text),
-        Cell::Tag(Tag::Str(s)) => timeparse_duration(s),
+        Cell::Text { text, .. } => parse_duration_text(text),
+        Cell::Tag(Tag::Str(s)) => parse_duration_text(s),
         Cell::Tag(Tag::Duration(x) | Tag::I64(x)) => Some(*x),
         Cell::Tag(Tag::F64(x)) => round_i64(*x),
         _ => None,

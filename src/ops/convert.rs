@@ -201,34 +201,6 @@ pub(crate) fn parse_hex(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     out
 }
 
-/// Str -> F64. A parse that overflows to infinity is null.
-pub fn parse_float(ctx: &mut Ctx, ins: &[&Column]) -> Column {
-    let len = ins[0].len();
-    if let Some(e) = short_circuit_empty(ins, &DataType::F64, len) {
-        return e;
-    }
-    let v = ins[0].var().unwrap();
-    map_f64(ctx, len, &[Some(v.validity)], |i| {
-        std::str::from_utf8(v.get(i)).ok().and_then(parse_f64)
-    })
-}
-
-/// The text a duration reads from: `datetime::parse_duration_text`, under the name this module's arms use.
-pub(crate) fn timeparse_duration(s: &str) -> Option<i64> {
-    datetime::parse_duration_text(s)
-}
-
-/// `parseDuration(value)`: the count of microseconds `toString` writes, read back. A miss is null.
-pub(crate) fn parse_duration(ctx: &mut Ctx, ins: &[&Column]) -> Column {
-    let len = ins[0].len();
-    let v = ins[0].var().unwrap();
-    map_i64(ctx, &DataType::Duration, len, &[Some(v.validity)], |i| {
-        std::str::from_utf8(v.get(i))
-            .ok()
-            .and_then(datetime::parse_duration_text)
-    })
-}
-
 /// `parseTime(value, format)` for one format known when the plan compiled: what the convert pass after a parse runs over a declared
 /// `datetime` field. The year a yearless format lacks comes from the batch's `now()`, as it does with no reference.
 pub(crate) fn parse_time_with_format(ctx: &mut Ctx, value: &Column, fmt: &str) -> Column {
