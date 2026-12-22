@@ -974,7 +974,7 @@
 
 <!-- A Kafka source's TLS and security. -->
 {#snippet kafkaSecurity(source: Extract<SourceDto, { type: 'kafka' }>)}
-  <TlsFields value={source} farEnd="source" />
+  <TlsFields value={source} farEnd="source" kafka />
 
   <div class="section">
     <div class="section-head uppercase-label">security</div>

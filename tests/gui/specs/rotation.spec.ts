@@ -10,8 +10,10 @@ import {
   signInThroughGui,
   watchRequests,
   ADMIN_PASSWORD,
+  goto,
 } from '../fleet';
 import { openCertificates } from '../moves/certificates';
+import { historyRow } from '../moves/change';
 
 const roots = (pem: string) => pem.split('-----BEGIN CERTIFICATE-----').length - 1;
 
@@ -44,6 +46,47 @@ test('a rotation the fleet finishes leaves the leader presenting what is on disk
   expect(roots(await handed.text())).toBe(1);
   // The outgoing root leaves the worker's trust by its absence from the bundle handed whole on the next beat.
   await expect.poll(() => roots(fs.readFileSync(pinned, 'utf8')), { timeout: 30_000 }).toBe(1);
+  await api.ctx.dispose();
+});
+
+test('a fleet rotated onto an ML-DSA-87 authority keeps heartbeating and takes the next deploy', async ({
+  fleet,
+  page,
+}) => {
+  // S6
+  test.setTimeout(180_000);
+  const leader = await fleet.startLeader();
+  const api = await claimAdmin(leader);
+  const worker = await fleet.startWorker(leader, api, 'default', 'w-ml-dsa');
+  const pinned = path.join(worker.dir, 'smeltr-worker-data', 'pinned-ca.pem');
+  await expect.poll(() => fs.existsSync(pinned), { timeout: 30_000 }).toBe(true);
+  const before = await api.get('/api/settings/tls');
+  watchRequests(page);
+  await page.goto(leader.url);
+  await signInThroughGui(page, leader.username, ADMIN_PASSWORD);
+
+  const served = await openCertificates(page);
+  await served.getByText('Rotate authority').click();
+  await served.getByRole('combobox', { name: 'Key type' }).selectOption({ label: 'ML-DSA-87' });
+  await served.getByRole('button', { name: 'Start rotation' }).click();
+  // The worker takes the overlap bundle on a beat, and the beat after cuts the rotation over.
+  await expect
+    .poll(async () => (await api.get('/api/settings/tls')).rotation, { timeout: 60_000 })
+    .toBeNull();
+  expect((await api.get('/api/settings/tls')).authority.fingerprint).not.toBe(
+    before.authority.fingerprint,
+  );
+  await expect.poll(() => roots(fs.readFileSync(pinned, 'utf8')), { timeout: 30_000 }).toBe(1);
+
+  // A deploy is a git fetch over TLS under the new authority: running it means the worker verified it.
+  const table = { id: 'colors', type: 'inline', headers: ['key', 'value'], rows: [['red', '1']] };
+  await api.put('/api/areas/shared/lookups?branch=ml-dsa', [table]);
+  await api.openChange('ml-dsa', 'Add the colors table');
+  await api.deploy('ml-dsa');
+  await goto(page, leader, '#/changes/history');
+  await expect(historyRow(page, 'Add the colors table')).toContainText('running now', {
+    timeout: 60_000,
+  });
   await api.ctx.dispose();
 });
 
