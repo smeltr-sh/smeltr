@@ -1207,7 +1207,7 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
     Ok(())
 }
 
-/// Another engine shreds the variants of a file smeltr wrote, as one of the file's own values is shaped, and adds the
+/// Another engine shreds the variants of a file smeltr wrote, in the shape of one of that file's values, and adds the
 /// file to the table. Once compaction rewrites the table's files, the table holds each variant as it was.
 fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
     use parquet_variant_compute::{VariantArray, shred_variant};
