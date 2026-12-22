@@ -199,6 +199,10 @@
         "title": "Build pipelines",
         "items": [
           {
+            "text": "Converting with `as` to a closed object type, such as `hosts as array<{ip: str}>`, now always drops the fields the type does not name. Before, objects in an array kept them. So did an object converted inside a larger expression, such as `keys(host as {ip: str})`. To keep those fields, end the type with `...`, as in `{ip: str, ...}`.",
+            "prs": [1674]
+          },
+          {
             "text": "The \"Field no longer arriving\" issue no longer appears briefly when records resume after a quiet spell.",
             "prs": [1676]
           }
