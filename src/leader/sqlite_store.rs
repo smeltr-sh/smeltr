@@ -2382,7 +2382,6 @@ impl Store {
     ) -> Result<Result<(), AccountError>, StoreError> {
         let mut conn = self.conn();
         let mut tx = Audited(conn.transaction()?, Vec::new());
-        let target = format!("{}: {display_name}", shown(&tx, user_id));
         let renamed = tx.execute(
             "UPDATE users SET display_name = ?2, updated_at = ?3 WHERE id = ?1",
             rusqlite::params![user_id, display_name, now_millis()],
@@ -2390,10 +2389,7 @@ impl Store {
         if !renamed {
             return Ok(Err(AccountError::NoSuchUser));
         }
-        tx.note(&SecurityEvent {
-            target,
-            ..event.clone()
-        });
+        tx.note(event);
         tx.commit()?;
         Ok(Ok(()))
     }
@@ -3023,11 +3019,11 @@ impl<'c> std::ops::Deref for Audited<'c> {
     }
 }
 
-/// A security event as its log line says it, its ids [`shown`].
+/// A security event as its log line says it: its actor and its subject by name, each with its id ([`shown`]).
 struct Said {
     event: SecurityEvent,
-    actor: String,
-    subject: String,
+    actor: (String, Option<String>),
+    subject: (String, Option<String>),
 }
 
 impl Said {
@@ -3035,41 +3031,46 @@ impl Said {
         Said {
             event: event.clone(),
             actor: shown(conn, &event.actor),
-            subject: shown(conn, &event.target),
+            subject: match &event.target_id {
+                Some(id) => (event.target.clone(), Some(id.clone())),
+                None => shown(conn, &event.target),
+            },
         }
     }
 
     /// The `recorded` line, which marks the request it answers for as recorded. An outcome other than "refused" is
     /// a success, and logged at info.
     fn say(self) {
-        let Said { event, actor, subject } = self;
+        let Said {
+            event,
+            actor: (actor, actor_id),
+            subject: (subject, subject_id),
+        } = self;
         if event.outcome == "refused" {
-            tracing::warn!(name: "recorded", target: "api", actor, action = %event.action, subject, outcome = %event.outcome, "an audited action was recorded");
+            tracing::warn!(name: "recorded", target: "api", actor, actor_id, action = %event.action, subject, subject_id, outcome = %event.outcome, "an audited action was recorded");
         } else {
-            tracing::info!(name: "recorded", target: "api", actor, action = %event.action, subject, outcome = %event.outcome, "an audited action was recorded");
+            tracing::info!(name: "recorded", target: "api", actor, actor_id, action = %event.action, subject, subject_id, outcome = %event.outcome, "an audited action was recorded");
         }
         event.recorded.mark();
     }
 }
 
-/// What a line calls `id`. An account is called by its name, deleted or not. An API key or an enrollment code has no
-/// name, so it is called by what it is for, with its id beside it. Anything else, such as a reserved actor, is called
-/// `id`.
-fn shown(conn: &Connection, id: &str) -> String {
+/// What a line calls `id`, and `id` beside it, since two accounts, API keys or enrollment codes may be called the same.
+/// An account is called by its name, deleted or not. An API key or an enrollment code has no name, so it is called by
+/// what it is for. Anything else, such as a reserved actor, is called `id`, with nothing beside it.
+fn shown(conn: &Connection, id: &str) -> (String, Option<String>) {
     conn.query_row(
         "SELECT display_name FROM users WHERE id = ?1
          UNION ALL SELECT display_name FROM deleted_accounts WHERE id = ?1
-         UNION ALL SELECT 'key ' || CASE label WHEN '' THEN '' ELSE '\"' || label || '\" ' END
-                          || 'of ' || display_name || ' (' || k.id || ')'
+         UNION ALL SELECT 'key ' || CASE label WHEN '' THEN '' ELSE '\"' || label || '\" ' END || 'of ' || display_name
                      FROM api_keys k JOIN users u ON u.id = k.user_id WHERE k.id = ?1
-         UNION ALL SELECT 'code ' || CASE group_id WHEN '' THEN '' ELSE 'for worker group ' || group_id || ' ' END
-                          || '(' || id || ')'
+         UNION ALL SELECT 'code' || CASE group_id WHEN '' THEN '' ELSE ' for worker group ' || group_id END
                      FROM enrollment_codes WHERE id = ?1
          LIMIT 1",
         (id,),
         |row| row.get(0),
     )
-    .unwrap_or_else(|_| id.to_string())
+    .map_or_else(|_| (id.to_string(), None), |name| (name, Some(id.to_string())))
 }
 
 // -- account helpers --------------------------------------------------------
@@ -3778,6 +3779,7 @@ mod tests {
                 actor: "system".to_string(),
                 action: "enrollment-code-withdrawn".to_string(),
                 target: id.to_string(),
+                target_id: None,
                 outcome: "ok".to_string(),
             })
             .unwrap()
@@ -3801,7 +3803,7 @@ mod tests {
         assert_eq!(
             events
                 .iter()
-                .filter(|(_, subject, _)| subject == "code for worker group default (outgoing-live)")
+                .filter(|(_, subject, _)| subject == "code for worker group default")
                 .count(),
             1,
             "an enrollment code was withdrawn with nobody recorded as having withdrawn it"
@@ -3847,6 +3849,7 @@ mod tests {
             actor: "u_1".to_string(),
             action: "enrollment-code-withdrawn".to_string(),
             target: "j1".to_string(),
+            target_id: None,
             outcome: "ok".to_string(),
         };
 
@@ -5249,6 +5252,7 @@ mod tests {
                     actor: actor.into(),
                     action: "login".into(),
                     target: target.into(),
+                    target_id: None,
                     outcome: "ok".into(),
                 });
             }
@@ -5261,14 +5265,16 @@ mod tests {
         let named = |f: &Vec<(String, String)>, key: &str| f.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
         assert_eq!(named(fields[0], "actor").as_deref(), Some("Dana"));
         assert_eq!(named(fields[0], "subject").as_deref(), Some("Dana"));
-        assert!(!fields[0].iter().any(|(_, v)| v == "u_admin"), "no id: {:?}", fields[0]);
+        assert_eq!(named(fields[0], "actor_id").as_deref(), Some("u_admin"));
+        assert_eq!(named(fields[0], "subject_id").as_deref(), Some("u_admin"));
         assert_eq!(named(fields[1], "actor").as_deref(), Some("system"), "a reserved actor");
+        assert_eq!(named(fields[1], "actor_id"), None, "which has no other name");
     }
 
-    /// An API key and an enrollment code have no name, so a line about one says what it is for, its id beside it; and a
-    /// rename says both names.
+    /// An API key and an enrollment code have no name, so a line about one says what it is for, with its id in a field of
+    /// its own, and a rename says the new name.
     #[test]
-    fn an_audited_action_describes_a_key_and_a_code_and_a_rename_says_both_names() {
+    fn an_audited_action_describes_a_key_and_a_code_and_a_rename_says_the_new_name() {
         let s = store();
         let event = |target: &str| {
             crate::leader::accounts::event_for(&crate::leader::store::Actor::system(), "a", target, "ok")
@@ -5278,7 +5284,7 @@ mod tests {
             display_name: "exporter",
         };
         s.create_key_account(exporter, &[], &event("u_key")).unwrap();
-        let (_, said) = recording(|| {
+        let said = crate::logs::said(|| {
             for (id, label) in [("key_1", "ci"), ("key_2", "")] {
                 let key = NewApiKey {
                     id,
@@ -5301,17 +5307,25 @@ mod tests {
                 .unwrap()
                 .unwrap();
         });
-        let subjects: Vec<&str> = said.iter().map(|(_, subject, _)| subject.as_str()).collect();
+        let field = |fields: &[(String, String)], key: &str| {
+            let found = fields.iter().find(|(k, _)| k == key);
+            found.map(|(_, v)| v.clone()).unwrap_or_default()
+        };
+        let subjects: Vec<_> = (said.iter())
+            .filter(|(_, _, kind, _)| kind == "recorded")
+            .map(|(.., fields)| (field(fields, "subject"), field(fields, "subject_id")))
+            .collect();
         assert_eq!(
             subjects,
             [
-                "key \"ci\" of exporter (key_1)",
-                "key of exporter (key_2)",
-                "key \"ci\" of exporter (key_1)",
-                "code for worker group edge (j1)",
-                "code (j2)",
-                "exporter: shipper",
+                ("key \"ci\" of exporter", "key_1"),
+                ("key of exporter", "key_2"),
+                ("key \"ci\" of exporter", "key_1"),
+                ("code for worker group edge", "j1"),
+                ("code", "j2"),
+                ("shipper", "u_key"),
             ]
+            .map(|(subject, id)| (subject.to_string(), id.to_string()))
         );
     }
 
@@ -5367,6 +5381,7 @@ mod tests {
                     actor: "system".into(),
                     action: "authority-rotation".into(),
                     target: "leader".into(),
+                    target_id: None,
                     outcome: outcome.into(),
                 });
             }

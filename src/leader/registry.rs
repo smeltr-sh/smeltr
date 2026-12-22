@@ -1367,9 +1367,9 @@ mod tests {
         assert_eq!((fields.get("subject"), fields.get("source")), (Some(&str("w1")), None));
     }
 
-    /// A pipeline's id is a key nobody chose, so its issue's lines give its name, or no pipeline where none is known.
+    /// Two pipelines may share a name, so an issue's lines give its pipeline's name and id, each in a field of its own.
     #[test]
-    fn an_issue_about_a_pipeline_gives_its_name_and_never_its_id() {
+    fn an_issue_about_a_pipeline_gives_its_name_and_its_id() {
         let str = |s: &str| crate::logs::Value::Str(s.into());
         let names = |pairs: &[(&str, &str, &str)]| {
             let mut names = PipelineNames::default();
@@ -1389,25 +1389,31 @@ mod tests {
                 Registry::default().observe_facts(&HashSet::from([key]), names, 1_000);
             });
             let fields = &lines[0].2;
-            (fields.get("pipeline").cloned(), fields.get("subject").cloned())
+            ["pipeline", "pipeline_id", "subject"].map(|name| fields.get(name).cloned())
         };
         use warnings::Condition::{DeclaredFieldGone, DeployFailsTests};
         let own = r#"["prod","pipeline-2tj1hrww"]"#;
-        assert_eq!(said(DeclaredFieldGone, own, &known), (Some(str("Parse logins")), None));
-        assert_eq!(said(DeclaredFieldGone, own, &names(&[])), (None, None));
+        assert_eq!(
+            said(DeclaredFieldGone, own, &known),
+            [Some(str("Parse logins")), Some(str("pipeline-2tj1hrww")), None]
+        );
+        assert_eq!(
+            said(DeclaredFieldGone, own, &names(&[])),
+            [None, Some(str("pipeline-2tj1hrww")), None]
+        );
         assert_eq!(
             said(DeclaredFieldGone, r#"["prod","pipeline-ab"]"#, &known),
-            (Some(str("Enrich")), None),
+            [Some(str("Enrich")), Some(str("pipeline-ab")), None],
             "a shared pipeline a group runs"
         );
         assert_eq!(
             said(DeployFailsTests, "pipeline-ab", &known),
-            (Some(str("Enrich")), None),
+            [Some(str("Enrich")), Some(str("pipeline-ab")), None],
             "a test of a shared pipeline"
         );
         assert_eq!(
             said(DeployFailsTests, r#"["prod","prod"]"#, &known),
-            (None, Some(str("prod"))),
+            [None, None, Some(str("prod"))],
             "an end-to-end test is about its group"
         );
     }

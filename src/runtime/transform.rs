@@ -963,7 +963,12 @@ impl Transform {
                     .plan_for(lane.source_id, pipeline_id)
                     .expect("compile_topology validated every route's pipeline id");
                 // Every line the pipeline logs while it runs, a panic's included, names the pipeline.
-                let _about = tracing::trace_span!(target: "pipelines", "a route", pipeline = plan.name).entered();
+                let pipeline_id = self
+                    .streams
+                    .as_ref()
+                    .map_or(plan.id_label.as_str(), |s| s.pipeline_id(plan));
+                let _about =
+                    tracing::trace_span!(target: "pipelines", "a route", pipeline = plan.name, pipeline_id).entered();
                 let taps = Self::route_taps(
                     &mut self.capture_filters,
                     self.captures.as_deref(),
@@ -1068,6 +1073,7 @@ impl Transform {
                 tracing::trace!(
                     name: "route_ran", target: "pipelines",
                     route = %self.topology.routes[route_idx].name,
+                    route_id = %self.topology.routes[route_idx].id,
                     rows = docs.rows.len(),
                     dropped,
                     no_rule,

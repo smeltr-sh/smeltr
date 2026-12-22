@@ -73,9 +73,10 @@ pub async fn start_capture(
         .unwrap_or_default();
     // A capture reads live records out of a group, so who opened one, and on what, is recorded.
     let open = open_capture(state, request, actor.clone(), config);
-    let event = move |(_, lent): &(StartedCapture, Vec<String>)| {
-        let what = with_lent(what, lent, &dials);
-        Some(accounts::event_for(&actor, "capture-start", &what, "ok"))
+    let event = move |(started, lent): &(StartedCapture, Vec<String>)| {
+        let mut event = accounts::event_for(&actor, "capture-start", &with_lent(what, lent, &dials), "ok");
+        event.target_id = started.session.clone();
+        Some(event)
     };
     let started = accounts::audited(store, open, event).await;
     Envelope::from(started.map(|(started, _)| started)).into_response()
@@ -375,14 +376,20 @@ pub async fn hold_paste(
     let held = state.captures.hold(
         session.clone(),
         actor.clone(),
-        request.group.clone(),
+        request.group,
         request.source,
         request.records,
     );
     match held {
         Ok(()) => {
-            let what = format!("{}: pasted records ({session})", request.group);
-            accounts::record_async(state.store.clone(), &actor, "capture-paste", &what, "ok").await;
+            record(
+                &state,
+                &actor,
+                "capture-paste",
+                state.captures.described(&session),
+                &session,
+            )
+            .await;
             status_of(&state.captures, &access, &session).into_response()
         }
         Err(e) => Envelope::<Followed>::refused(Refusal::invalid(e)).into_response(),
@@ -681,12 +688,20 @@ pub async fn stop_capture(
     Extension(actor): Extension<Actor>,
     AxPath(session): AxPath<String>,
 ) -> Envelope<Followed> {
+    let what = state.captures.described(&session);
     let found = followed(&state.captures, &access, &session);
     let stopped = stop(&state.captures, &access, &session);
     if found {
-        accounts::record_async(state.store.clone(), &actor, "capture-stop", &session, "ok").await;
+        record(&state, &actor, "capture-stop", what, &session).await;
     }
     stopped
+}
+
+/// Says that `actor` did `action` to the capture `session`, which `what` describes.
+async fn record(state: &AppState, actor: &Actor, action: &str, what: Option<String>, session: &str) {
+    let mut event = accounts::event_for(actor, action, &what.unwrap_or_default(), "ok");
+    event.target_id = Some(session.to_string());
+    accounts::record_event(state.store.clone(), event).await;
 }
 
 fn stop(captures: &Captures, access: &Access, session: &str) -> Envelope<Followed> {
@@ -701,9 +716,10 @@ pub async fn discard_capture(
     Extension(actor): Extension<Actor>,
     AxPath(session): AxPath<String>,
 ) -> Envelope {
+    let what = state.captures.described(&session);
     match discard(&state.captures, &access, &session) {
         true => {
-            accounts::record_async(state.store.clone(), &actor, "capture-discard", &session, "ok").await;
+            record(&state, &actor, "capture-discard", what, &session).await;
             Envelope::done()
         }
         false => Envelope::refused(Refusal::not_found(NO_CAPTURE)),

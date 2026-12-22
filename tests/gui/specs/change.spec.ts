@@ -589,13 +589,13 @@ test('a deployed commit that fails its own tests is deployed, and flagged on the
   await expect(failing).toContainText('a test fails at the deployed commit', { timeout: 30_000 });
   await expect(failing).toContainText('"orders keep their id"');
 
-  // The log calls the pipeline what the pages do, so its name finds the line and its id is nowhere in it.
+  // The log calls the pipeline what the pages do, so its name finds the line, and its id is a field of its own.
   await goto(admin, leader, '#/status/logs?pipeline=Normalize+orders');
   const line = admin.getByRole('row').filter({ hasText: 'an issue began' });
   await expect(line).toContainText('Normalize orders', { timeout: 30_000 });
   await line.getByRole('button', { name: /fields/ }).click();
   await expect(admin.getByText('deployFailsTests')).toBeVisible();
-  await expect(admin.getByText('pipeline-2tj1hrww')).toHaveCount(0);
+  await expect(line).toContainText(/pipeline_id\s*pipeline-2tj1hrww/);
 });
 
 test('a review shows what each test checks, and a failing one says which row and field broke', async ({

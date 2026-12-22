@@ -704,8 +704,8 @@ async fn change(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Cov
             let (status, answer) = leader.send(false, &credential, "PATCH", &target, Some(&body)).await;
             expect("a rename", status, 200, &answer)?;
             cov.reach("rename");
-            let was = std::mem::replace(&mut model.accounts[i].display_name, name.clone());
-            audited(leader, model, &by, "account-rename", &format!("{was}: {name}"))?;
+            model.accounts[i].display_name = name.clone();
+            audited(leader, model, &by, "account-rename", &name)?;
         }
         1 => {
             let roles = some_roles(rng);
@@ -868,11 +868,7 @@ async fn key(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Covera
         }
         expect("a key revoked", status, 200, &answer)?;
         cov.reach("key-revoked");
-        let said = format!(
-            "key \"{}\" of {} ({key_id})",
-            model.accounts[i].keys[k].label,
-            model.name(&id)
-        );
+        let said = format!("key \"{}\" of {}", model.accounts[i].keys[k].label, model.name(&id));
         audited(leader, model, &by, "key-revoke", &said)?;
         model.accounts[i].keys[k].revoked = true;
         return Ok(());
@@ -947,7 +943,7 @@ async fn key(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Covera
     } else {
         "key-never-expires"
     });
-    let said = format!("key \"fuzz\" of {} ({key_id})", account.display_name);
+    let said = format!("key \"fuzz\" of {}", account.display_name);
     account.keys.push(Key {
         id: key_id,
         label: "fuzz",

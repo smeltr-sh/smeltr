@@ -301,6 +301,7 @@ fn judge(store: &Store, credential: LocalCredentialRecord, password: &str) -> Re
             tracing::error!(
                 name: "password_hash_unreadable", target: "accounts",
                 subject = %credential.display_name,
+                subject_id = %credential.user_id,
                 error = %e,
                 "a stored password hash could not be read, so its account cannot sign in"
             );
@@ -420,6 +421,7 @@ pub fn event_for(actor: &Actor, action: &str, target: &str, outcome: &str) -> Se
         actor: actor.id.clone(),
         action: action.to_string(),
         target: target.to_string(),
+        target_id: None,
         outcome: outcome.to_string(),
         recorded: actor.recorded.clone(),
     }
@@ -451,7 +453,11 @@ pub(crate) fn record(store: &Store, actor: &Actor, action: &str, target: &str, o
 /// The store reads the names the line carries on the blocking pool, and the line is said before this returns, so
 /// before the answer goes out.
 pub async fn record_async(store: std::sync::Arc<Store>, actor: &Actor, action: &str, target: &str, outcome: &str) {
-    let event = event_for(actor, action, target, outcome);
+    record_event(store, event_for(actor, action, target, outcome)).await;
+}
+
+/// [`record_async`] for an `event` the caller has already made.
+pub(crate) async fn record_event(store: std::sync::Arc<Store>, event: SecurityEvent) {
     let _ = audited(store, async { Ok::<(), StoreError>(()) }, move |_| Some(event)).await;
 }
 

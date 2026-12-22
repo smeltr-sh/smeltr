@@ -507,7 +507,7 @@ fn make_room(
 ) -> MemoryGrant {
     for (_, dropped) in sessions.extract_if(|_, s| s.owner.id == owner.id) {
         let _about = dropped.invitation.span().entered();
-        tracing::info!(name: "dropped_for_next", target: "captures", owner = dropped.owner.display_name, "Smeltr removed this capture because the same user started another one.");
+        tracing::info!(name: "dropped_for_next", target: "captures", owner = dropped.owner.display_name, owner_id = dropped.owner.id, "Smeltr removed this capture because the same user started another one.");
     }
     sessions.values_mut().for_each(Session::settle);
     loop {
@@ -523,7 +523,7 @@ fn make_room(
             .expect("one capture fits what the leader holds of every capture");
         let dropped = sessions.remove(&oldest).expect("the oldest was just found among them");
         let _about = dropped.invitation.span().entered();
-        tracing::info!(name: "dropped_for_room", target: "captures", owner = dropped.owner.display_name, "the oldest capture was dropped to make room for a new one");
+        tracing::info!(name: "dropped_for_room", target: "captures", owner = dropped.owner.display_name, owner_id = dropped.owner.id, "the oldest capture was dropped to make room for a new one");
     }
 }
 
@@ -931,6 +931,11 @@ impl Captures {
         Some(s.status(session))
     }
 
+    /// What `session` captures, as its security events say it.
+    pub(crate) fn described(&self, session: &str) -> Option<String> {
+        Some(self.sessions.lock().get(session)?.invitation.to_string())
+    }
+
     /// Forget a session. Called when its records have been saved as a sample, or when whoever started it gave up.
     pub fn close(&self, session: &str) -> Option<CaptureStatus> {
         let mut sessions = self.sessions.lock();
@@ -948,7 +953,7 @@ impl Captures {
             let keep = (!s.done() || s.used.elapsed() < idle) && s.elapsed() < at_most;
             if !keep {
                 let _about = s.invitation.span().entered();
-                tracing::info!(name: "dropped_unread", target: "captures", owner = s.owner.display_name, "a capture nobody read was dropped");
+                tracing::info!(name: "dropped_unread", target: "captures", owner = s.owner.display_name, owner_id = s.owner.id, "a capture nobody read was dropped");
             }
             keep
         });

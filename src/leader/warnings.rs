@@ -416,10 +416,11 @@ pub(crate) struct LoggedIssue<'a> {
 impl LoggedIssue<'_> {
     /// The span its began and cleared lines are said in, which lends them what names the issue. A subject that is a
     /// source, a destination or a pipeline goes under the field of its kind, the field every line about that object
-    /// carries, so the issue shows among that object's logs. A pipeline goes by its name in `pipelines`, and is left
-    /// out where `pipelines` has no name for it.
+    /// carries, so the issue shows among that object's logs. A pipeline goes by its name in `pipelines`, where
+    /// `pipelines` has one, with its id beside it, since two pipelines may share a name.
     pub(crate) fn span(&self, pipelines: &PipelineNames) -> tracing::Span {
         let named = |kind| (self.kind == kind).then_some(self.subject);
+        let pipeline = named(Some(SubjectKind::Pipeline));
         tracing::trace_span!(
             target: "status", "an issue",
             issue = self.issue,
@@ -427,7 +428,8 @@ impl LoggedIssue<'_> {
             commit = self.commit,
             source = named(Some(SubjectKind::Source)),
             destination = named(Some(SubjectKind::Destination)),
-            pipeline = named(Some(SubjectKind::Pipeline)).and_then(|id| Some(pipelines.find(self.group, id)?.1)),
+            pipeline = pipeline.and_then(|id| Some(pipelines.find(self.group, id)?.1)),
+            pipeline_id = pipeline,
             subject = named(None),
         )
     }

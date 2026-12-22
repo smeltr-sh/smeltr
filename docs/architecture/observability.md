@@ -182,9 +182,11 @@ is found. Every request and its answer are logged at trace, with who asked, the
 status and how long it took, and never a body.
 
 A log line names a pipeline, a route or an account as the GUI does, with the
-name it had when the line was logged. It never gives the generated id for these.
-An API key, an enrollment code and a capture have no name, so a line describes
-each one and gives its id beside the description.
+name it had when the line was logged. Two pipelines, routes or accounts may
+share a name, so the line gives the ID too, in a field of its own: `pipeline`
+and `pipeline_id`, `actor` and `actor_id`. An API key, an enrollment code, a
+capture and a conversation have no name, so a line describes each one in place
+of a name, and gives its ID in a field of its own.
 
 A line names what it is about, so a line deep in a commit names its source and
 batch. A thing that recurs, such as a failure retried every round, is logged at

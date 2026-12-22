@@ -47,7 +47,11 @@
             "prs": [1640, 1648]
           },
           {
-            "text": "If you filter or alert on Smeltr's own logs, update any filter that matches a pipeline, route or account by its ID. Log lines now give the name you see in the GUI instead. The `pipeline`, `route`, `actor` and `subject` fields hold these names, and `route_name`, `actor_name` and `subject_name` are gone. The Logs page finds a pipeline's lines by its name. API keys, enrollment codes and captures have no name, so their lines describe them and keep the ID. Lines logged before the upgrade still hold IDs.",
+            "text": "If you filter or alert on Smeltr's own logs by ID, update those filters. The `pipeline`, `route`, `actor` and `subject` fields now hold the name you see in the GUI. The IDs are in `pipeline_id`, `route_id`, `actor_id` and `subject_id`. The `route_name`, `actor_name` and `subject_name` fields are gone. The Logs page finds a pipeline's lines by its name. Lines logged before the upgrade still hold IDs in the old fields.",
+            "prs": [1686]
+          },
+          {
+            "text": "Alerts about a pipeline now name it in place of its ID in the message. A Generic JSON alert has the name in a new `subjectName` field. `subjectId` still holds the ID.",
             "prs": [1686]
           }
         ]

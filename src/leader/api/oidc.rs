@@ -814,7 +814,7 @@ async fn end_session(auth: &Auth, d: &Due, why: &str) {
             .ok()
             .flatten()
             .map(|u| u.display_name);
-        tracing::info!(name: "session_ended", target: "accounts", user, reason = %bounded(why), "an OIDC session ended at its provider");
+        tracing::info!(name: "session_ended", target: "accounts", user, user_id = %d.user_id, reason = %bounded(why), "an OIDC session ended at its provider");
         accounts::record_async(auth.store.clone(), &Actor::system(), "logout", &d.user_id, "ok").await;
     }
 }

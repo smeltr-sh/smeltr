@@ -778,6 +778,7 @@ fn commit_tree_in(
         %tree,
         parents = parents.len(),
         author = %author.display_name,
+        author_id = %author.id,
         "a commit was written"
     );
     Ok(id)
@@ -2503,6 +2504,7 @@ fn deploy_in(
         %subject,
         hold,
         author = %author.display_name,
+        author_id = %author.id,
         "the fleet was deployed to a commit"
     );
     Ok(())
@@ -6835,10 +6837,12 @@ mod tests {
         };
         let said = crate::logs::said(|| assert_eq!(deploy_commit(&data, &first, &dana).unwrap(), first));
         let (.., fields) = said.iter().find(|(_, _, kind, _)| kind == "moved").expect("logged");
-        assert!(
-            fields.contains(&("author".to_string(), "Dana".to_string())),
-            "the deploy names who made it: {fields:?}"
-        );
+        for (field, value) in [("author", "Dana"), ("author_id", "u-dana")] {
+            assert!(
+                fields.contains(&(field.to_string(), value.to_string())),
+                "the deploy names who made it: {fields:?}"
+            );
+        }
         assert_eq!(
             deployed(&repo).as_deref(),
             Some(first.as_str()),
