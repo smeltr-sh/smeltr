@@ -3157,7 +3157,7 @@ mod sql {
                "fields": fields(), "pollIntervalSecs": 1})
     }
 
-    /// How many clients load a table at once. With 8, each service loads at least as fast as smeltr reads it.
+    /// How many clients load a table. A host with fewer hardware threads than `LOADERS` runs fewer of them at once.
     const LOADERS: u64 = 8;
 
     /// The rows client `p` of `LOADERS` loads, of `rows` in all.
@@ -3166,8 +3166,8 @@ mod sql {
         (p * each).min(rows)..((p + 1) * each).min(rows)
     }
 
-    /// Creates the table in `service` by running `create` with `client`. Then `LOADERS` clients at once each run `load`
-    /// and write it an `id` and a `line` for each of their rows, `rows` in all. `client` is a command that runs the SQL
+    /// Creates the table in `service` by running `create` with `client`. Then `LOADERS` clients each run `load` and
+    /// write it an `id` and a `line` for each of their rows, `rows` in all. `client` is a command that runs the SQL
     /// given after it.
     fn seed(service: &str, client: &[&str], create: &str, load: &str, rows: u64) {
         exec(service, &[client, &[create]].concat(), b"");
