@@ -92,8 +92,9 @@
       <ul>
         <li><strong>Amber:</strong> records that no route matched.</li>
         <li>
-          <strong>Red:</strong> records that had an exception, that no delivery condition took, that could
-          not be processed or that a destination refused.
+          <strong>Red:</strong> records that had an
+          <a href="/docs/routing/exceptions#answers">exception</a>, that no delivery condition took,
+          that were in a batch nothing could process, or that a destination refused.
         </li>
       </ul>
     </li>
