@@ -834,9 +834,6 @@ struct IcebergCommitter {
     fit: Fit,
     /// Lost commits, by their snapshot ids.
     lost: Lost<i64>,
-    /// A statistics file another writer gave this committer's last snapshot after the committer read the table, as a
-    /// query engine's recount does. The next commit builds on the committer's own counts, so it unions these in too.
-    missed_statistics: Option<String>,
     /// The table as this worker may maintain it (`TableChanges::maintain_table`), listed for this worker's maintenance.
     /// None when this worker does not maintain the table.
     maintained: Option<Listed>,
@@ -939,16 +936,11 @@ impl Committer for IcebergCommitter {
             ));
         }
         let snapshot = self.fit.write_snapshot(files).map_err(CommitError::Transient)?;
-        let (id, parent) = (snapshot.snapshot_id, snapshot.parent_snapshot_id);
-        let held = statistics::newest(&self.fit.metadata, parent).map(str::to_string);
-        let statistics = self.statistics(&snapshot, files, held.as_deref());
+        let id = snapshot.snapshot_id;
+        let statistics = self.statistics(&snapshot, files);
         match (self.fit).commit_snapshot(&mut self.catalog, &self.config, snapshot, statistics) {
             Ok(()) => {
                 self.lost.clear();
-                let parents = parent.and_then(|parent| statistics::path_of(&self.fit.metadata, parent));
-                self.missed_statistics = parents
-                    .filter(|path| Some(*path) != held.as_deref())
-                    .map(str::to_string);
                 Ok(())
             }
             Err(CommitFailure::Conflict) => {
@@ -1030,7 +1022,6 @@ impl IcebergCommitter {
             subject: d.name.clone(),
             fit,
             lost: Lost::none(),
-            missed_statistics: None,
             maintained: None,
             config: config.clone(),
         };
@@ -1100,19 +1091,17 @@ impl IcebergCommitter {
         self.file_schema(schema)
     }
 
-    /// The entry of `snapshot`'s statistics file, written from the sketches of `files`, the snapshot's own, and the
-    /// counts the table holds: those at `held`, and those another writer put on this committer's last snapshot. `None`
-    /// when the files carry no sketch, or the counts could not be read or written: the snapshot then commits without
-    /// statistics, and readers go by the table's last.
-    fn statistics(&self, snapshot: &Snapshot, files: &[DataFile], held: Option<&str>) -> Option<serde_json::Value> {
-        let building_on: Vec<&str> = held.into_iter().chain(self.missed_statistics.as_deref()).collect();
-        let written = (self.fit.objects).waiting(|| self.fit.write_statistics(snapshot, files, &building_on));
-        let entry = written.unwrap_or_else(|why| {
+    /// The entry of `snapshot`'s statistics file (`Fit::write_statistics`). `None` when `files` carry no sketch, or
+    /// the file could not be written: the snapshot then commits without statistics, and readers go by the table's
+    /// newest entry.
+    fn statistics(&self, snapshot: &Snapshot, files: &[DataFile]) -> Option<serde_json::Value> {
+        let written = (self.fit.objects).waiting(|| self.fit.write_statistics(snapshot, files));
+        let (entry, unioned) = written.unwrap_or_else(|why| {
             tracing::warn!(name: "statistics_not_written", target: "destinations", destination = %self.subject, table = %self.config.table, error = %why, "the commit's distinct-value counts could not be added to the table's: the commit goes on without them");
             None
         })?;
         let held_rows = |parent: &Snapshot| parent.summary.get("total-records").is_none_or(|rows| rows != "0");
-        if held.is_none() && self.fit.metadata.current_snapshot().is_some_and(held_rows) {
+        if unioned == 0 && self.fit.metadata.current_snapshot().is_some_and(held_rows) {
             tracing::warn!(name: "statistics_incomplete", target: "destinations", destination = %self.subject, table = %self.config.table, "the table held rows before its distinct-value counts began, so the counts are too low until the table's statistics are recomputed with a query engine: in Trino, run ANALYZE on the table");
         }
         Some(entry)
@@ -1298,29 +1287,26 @@ impl Fit {
         Ok(reachable)
     }
 
-    /// Writes the statistics file of `snapshot`, which adds `files`: their sketches unioned with the counts in each of
-    /// `held`, the statistics files the snapshot builds on. Gives the file's entry, or `None` when the files carry no
-    /// sketch.
+    /// Writes the statistics file of `snapshot`, which adds `files` (`statistics::next`). Gives the file's entry and
+    /// how many statistics files it was unioned from, or `None` when the files carry no sketch.
     fn write_statistics(
         &self,
         snapshot: &Snapshot,
         files: &[DataFile],
-        held: &[&str],
-    ) -> Result<Option<serde_json::Value>, String> {
+    ) -> Result<Option<(serde_json::Value, usize)>, String> {
         let sketches = statistics::of_files(files);
         if sketches.is_empty() {
             return Ok(None);
         }
-        let mut read = self.objects.memory.grant();
-        let held = (held.iter())
-            .map(|path| puffin::read(&self.get(path, &mut read)?).map_err(|why| format!("{path}: {why}")))
-            .collect::<Result<Vec<_>, String>>()?;
-        let blobs = statistics::merge(&held, sketches, snapshot.snapshot_id, snapshot.sequence_number)?;
-        let file = puffin::write(blobs);
+        let mut grant = self.objects.memory.grant();
+        let read = |path: &str| puffin::read(&self.get(path, &mut grant)?);
+        let at = (snapshot.snapshot_id, snapshot.sequence_number);
+        let next = statistics::next(&self.metadata, snapshot.parent_snapshot_id, read, sketches, at)?;
+        let file = puffin::write(next.blobs, next.properties);
         let name = format!("{}.stats", objects::object_id());
         let entry = statistics::entry(snapshot.snapshot_id, &self.meta.uri(&name), &file);
         self.put(&self.meta.key(&name), file.bytes)?;
-        Ok(Some(entry))
+        Ok(Some((entry, next.unioned)))
     }
 
     /// Commits `snapshot` through `catalog` as the main branch's head, on its parent, in the table `config` names,
@@ -2657,7 +2643,7 @@ mod tests {
             .get(entry["statistics-path"].as_str().unwrap(), &mut held)
             .unwrap();
         assert_eq!(entry["file-size-in-bytes"], bytes.len());
-        let blobs = puffin::read(&bytes).unwrap();
+        let blobs = puffin::read(&bytes).unwrap().blobs;
         assert_eq!(blobs[0].metadata.properties["ndv"], "40");
         assert_eq!(
             blobs[0].metadata.snapshot_id,
@@ -2669,7 +2655,10 @@ mod tests {
         assert_eq!(counted(&fake, 1), None);
         let table = fake.lock().table.clone().unwrap();
         let parent = table.current_snapshot().unwrap().parent_snapshot_id;
-        assert_eq!(statistics::newest(&table, parent), entry["statistics-path"].as_str());
+        assert_eq!(
+            statistics::listed(&table, parent).first().copied(),
+            entry["statistics-path"].as_str()
+        );
     }
 
     #[test]
@@ -2692,42 +2681,45 @@ mod tests {
         assert_eq!(counted(&fake, 1).as_deref(), Some("20"));
     }
 
-    /// A query engine recounts the table on the committer's last snapshot, between two of its commits. The committer's
-    /// next commit builds on the counts it read before, and the one after takes the recount in.
+    /// A query engine recomputes the statistics of an older snapshot, after commits that built on that snapshot's
+    /// file. The next commit takes them in, from a committer that has only just opened the table.
     #[test]
-    fn a_recount_another_writer_put_on_the_last_snapshot_joins_the_counts() {
+    fn statistics_another_writer_recomputed_on_an_older_snapshot_join_the_counts() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
         let record = st(&[("host", DataType::Str)]);
-        let mut committer = committer(&url, &config(&url, &[]), &record, &Arc::new(InMemory::new()));
-        committer
-            .commit(&[sketched(file(&committer, &[], 10), 1, 0..10)])
-            .unwrap();
+        let (config, store) = (config(&url, &[]), Arc::new(InMemory::new()));
+        let mut first = committer(&url, &config, &record, &store);
+        first.commit(&[sketched(file(&first, &[], 10), 1, 1000..1010)]).unwrap();
+        let older = first.fit.metadata.current_snapshot().unwrap().snapshot_id;
+        first.commit(&[sketched(file(&first, &[], 10), 1, 1010..1020)]).unwrap();
 
-        let last = committer.fit.metadata.current_snapshot().unwrap().snapshot_id;
-        let recount = [sketched(file(&committer, &[], 0), 1, 0..1000)];
-        let blobs = statistics::merge(&[], statistics::of_files(&recount), last, 1).unwrap();
-        let written = puffin::write(blobs);
-        let entry = statistics::entry(last, &committer.fit.meta.uri("recount.stats"), &written);
-        committer
-            .fit
-            .put(&committer.fit.meta.key("recount.stats"), written.bytes)
+        let recomputed = [sketched(file(&first, &[], 0), 1, 0..1010)];
+        let unread = |_: &str| unreachable!("a snapshot with no parent builds on no file");
+        let alone = statistics::next(
+            &first.fit.metadata,
+            None,
+            unread,
+            statistics::of_files(&recomputed),
+            (older, 1),
+        );
+        let written = puffin::write(alone.unwrap().blobs, BTreeMap::new());
+        let entry = statistics::entry(older, &first.fit.meta.uri("recomputed.stats"), &written);
+        (first.fit)
+            .put(&first.fit.meta.key("recomputed.stats"), written.bytes)
             .unwrap();
         apply(
             fake.lock().table.as_mut().unwrap(),
             &json!({"action": "set-statistics", "statistics": entry}),
             0,
         );
-
-        committer
-            .commit(&[sketched(file(&committer, &[], 10), 1, 1000..1010)])
-            .unwrap();
         assert_eq!(counted(&fake, 1).as_deref(), Some("20"));
-        committer
-            .commit(&[sketched(file(&committer, &[], 10), 1, 1010..1020)])
+
+        let mut second = committer(&url, &config, &record, &store);
+        second
+            .commit(&[sketched(file(&second, &[], 10), 1, 1020..1030)])
             .unwrap();
-        assert_eq!(counted(&fake, 1).as_deref(), Some("1020"));
-        assert_eq!(committer.missed_statistics, None);
+        assert_eq!(counted(&fake, 1).as_deref(), Some("1030"));
     }
 
     #[test]
@@ -2740,7 +2732,7 @@ mod tests {
             .commit(&[sketched(file(&committer, &[], 10), 1, 0..10)])
             .unwrap();
         let table = fake.lock().table.clone().unwrap();
-        let path = statistics::newest(&table, table.current_snapshot().map(|s| s.snapshot_id)).unwrap();
+        let path = statistics::listed(&table, table.current_snapshot().map(|s| s.snapshot_id))[0];
         committer
             .fit
             .put(committer.fit.location.key_of(path).unwrap().as_ref(), b"cut".to_vec())
@@ -2765,7 +2757,7 @@ mod tests {
         let mut committer = committer(&url, &config(&url, &[]), &record, &store);
         let statistics_file = |committer: &IcebergCommitter| {
             let table = &committer.fit.metadata;
-            let path = statistics::newest(table, table.current_snapshot().map(|s| s.snapshot_id)).unwrap();
+            let path = statistics::listed(table, table.current_snapshot().map(|s| s.snapshot_id))[0];
             committer.fit.location.key_of(path).unwrap()
         };
         let exists = |path: &Path| objects::runtime().unwrap().block_on(store.head(path)).is_ok();

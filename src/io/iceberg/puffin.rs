@@ -56,8 +56,14 @@ pub(crate) struct File {
     pub(crate) blobs: Vec<BlobMetadata>,
 }
 
-/// A file of `blobs`, its footer uncompressed.
-pub(crate) fn write(blobs: Vec<Blob>) -> File {
+/// A Puffin file as read: its blobs, each as it is stored, and its footer's properties.
+pub(crate) struct Contents {
+    pub(crate) blobs: Vec<Blob>,
+    pub(crate) properties: BTreeMap<String, String>,
+}
+
+/// A file of `blobs` with `properties` in its footer, which is uncompressed.
+pub(crate) fn write(blobs: Vec<Blob>, mut properties: BTreeMap<String, String>) -> File {
     let mut bytes = MAGIC.to_vec();
     let mut placed = Vec::with_capacity(blobs.len());
     for Blob {
@@ -70,12 +76,13 @@ pub(crate) fn write(blobs: Vec<Blob>) -> File {
         bytes.extend(blob);
         placed.push(metadata);
     }
+    properties.insert(
+        "created-by".to_string(),
+        format!("smeltr {}", env!("CARGO_PKG_VERSION")),
+    );
     let footer = Footer {
         blobs: placed,
-        properties: BTreeMap::from([(
-            "created-by".to_string(),
-            format!("smeltr {}", env!("CARGO_PKG_VERSION")),
-        )]),
+        properties,
     };
     let payload = serde_json::to_vec(&footer).expect("a footer of strings and numbers");
     let start = bytes.len();
@@ -92,8 +99,8 @@ pub(crate) fn write(blobs: Vec<Blob>) -> File {
     }
 }
 
-/// The blobs of the Puffin file `bytes`, each as it is stored.
-pub(crate) fn read(bytes: &[u8]) -> Result<Vec<Blob>, String> {
+/// The Puffin file `bytes`.
+pub(crate) fn read(bytes: &[u8]) -> Result<Contents, String> {
     let end = bytes.len();
     if end < 2 * MAGIC.len() + 12 || &bytes[..4] != MAGIC || &bytes[end - 4..] != MAGIC {
         return Err("it is no Puffin file: its magic is missing".into());
@@ -113,7 +120,7 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Vec<Blob>, String> {
         _ => decompress("lz4", payload)?,
     };
     let footer: Footer = serde_json::from_slice(&payload).map_err(|e| format!("its footer: {e}"))?;
-    (footer.blobs.into_iter())
+    let blobs = (footer.blobs.into_iter())
         .map(|metadata| {
             let at = usize::try_from(metadata.offset).ok();
             let blob = at
@@ -125,7 +132,11 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Vec<Blob>, String> {
                 metadata,
             })
         })
-        .collect()
+        .collect::<Result<_, String>>()?;
+    Ok(Contents {
+        blobs,
+        properties: footer.properties,
+    })
 }
 
 /// `blob`'s bytes uncompressed.
@@ -171,9 +182,13 @@ mod tests {
 
     #[test]
     fn a_written_file_reads_back_each_blob_at_its_place() {
-        let file = write(vec![blob("a", b"first"), blob("b", b"second")]);
+        let named = BTreeMap::from([("k".to_string(), "v".to_string())]);
+        let file = write(vec![blob("a", b"first"), blob("b", b"second")], named);
         assert_eq!(&file.bytes[..4], MAGIC);
         let read = read(&file.bytes).unwrap();
+        assert_eq!(read.properties["k"], "v");
+        assert!(read.properties["created-by"].starts_with("smeltr "));
+        let read = read.blobs;
         assert_eq!(
             read.iter()
                 .map(|b| (b.metadata.offset, b.bytes.as_slice()))
@@ -188,7 +203,7 @@ mod tests {
 
     #[test]
     fn the_footer_holds_the_specs_field_names() {
-        let file = write(vec![blob("apache-datasketches-theta-v1", b"x")]);
+        let file = write(vec![blob("apache-datasketches-theta-v1", b"x")], BTreeMap::new());
         let text = String::from_utf8_lossy(&file.bytes);
         for name in [
             "\"type\":",
@@ -206,7 +221,7 @@ mod tests {
     fn a_compressed_footer_and_compressed_blobs_read_back() {
         let mut zstd_blob = blob("a", &zstd::encode_all(&b"hello"[..], 3).unwrap());
         zstd_blob.metadata.compression_codec = Some("zstd".into());
-        let mut file = write(vec![zstd_blob]).bytes;
+        let mut file = write(vec![zstd_blob], BTreeMap::new()).bytes;
         // Compress the footer with LZ4, as another writer may.
         let end = file.len();
         let length = u32::from_le_bytes(file[end - 12..end - 8].try_into().unwrap()) as usize;
@@ -219,13 +234,13 @@ mod tests {
         file.extend((compressed.len() as u32).to_le_bytes());
         file.extend([FOOTER_COMPRESSED, 0, 0, 0]);
         file.extend(MAGIC);
-        let read = read(&file).unwrap();
+        let read = read(&file).unwrap().blobs;
         assert_eq!(uncompressed(&read[0]).unwrap(), b"hello");
     }
 
     #[test]
     fn a_file_that_is_cut_short_is_an_error() {
-        let file = write(vec![blob("a", b"first")]).bytes;
+        let file = write(vec![blob("a", b"first")], BTreeMap::new()).bytes;
         assert!(read(&file[..file.len() - 1]).is_err());
         assert!(read(&file[4..]).is_err());
         assert!(read(b"PFA1PFA1").is_err());

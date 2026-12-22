@@ -1951,14 +1951,14 @@ fn counted_as_written(
     reached: &mut Vec<String>,
 ) -> Result<(), String> {
     let current = table.current_snapshot().map(|s| s.snapshot_id);
-    let Some(path) = statistics::newest(table, current) else {
+    let Some(path) = statistics::listed(table, current).first().copied() else {
         return Ok(());
     };
     let id = (schema.fields.iter())
         .find(|f| f.name == "id")
         .ok_or("the table has no id column")?
         .id;
-    let blobs = puffin::read(&get(path)?).map_err(|e| format!("{path}: {e}"))?;
+    let blobs = puffin::read(&get(path)?).map_err(|e| format!("{path}: {e}"))?.blobs;
     let Some(blob) = blobs.iter().find(|b| b.metadata.fields == [id]) else {
         return Ok(());
     };
