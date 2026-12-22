@@ -242,7 +242,10 @@ describe('suggestions', () => {
       ...offered,
       objects: [{ kind: 'pipeline' as const, id: 'Order Events', group: 'g1' }],
     };
-    expect(suggestions('order', spaced)[0].value).toBe('pipeline:"Order Events"');
+    const picked = 'pipeline:"Order Events"';
+    for (const typed of ['order', 'pipeline:"Order ', 'refused pipeline:"order ev'])
+      expect(suggestions(typed, spaced).map((s) => s.value)).toEqual([picked]);
+    expect(suggestions(picked, spaced)).toEqual([]);
   });
 
   it('offers everything after a space, except a term already in the box', () => {

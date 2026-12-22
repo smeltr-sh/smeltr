@@ -167,30 +167,18 @@
     return true;
   }
 
-  let debounceHandle: ReturnType<typeof setTimeout> | undefined;
-
-  function clearDebounce() {
-    if (debounceHandle !== undefined) {
-      clearTimeout(debounceHandle);
-      debounceHandle = undefined;
-    }
-  }
-
   // The box applies as it is typed; Enter skips the wait.
   $effect(() => {
     const typed = text;
-    clearDebounce();
     if (typed === untrack(() => toText(filters))) return;
-    debounceHandle = setTimeout(() => go(fromText(typed, filters.levels)), SEARCH_DEBOUNCE_MS);
+    const wait = setTimeout(() => go(fromText(typed, filters.levels)), SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(wait);
   });
 
   function submit(event: SubmitEvent) {
     event.preventDefault();
-    clearDebounce();
     go(fromText(text, filters.levels));
   }
-
-  $effect(() => clearDebounce);
 
   /** Which bound to page toward: `before` reads further into the past,
    * `after` back toward the current head. Only ever one cursor at a time. */
@@ -243,6 +231,7 @@
           label="Search the logs"
           placeholder="Search the messages"
           mono
+          enterSearches
         >
           {#snippet option(s)}
             <span class="visually-hidden">{s.label}</span>

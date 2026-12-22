@@ -16,7 +16,7 @@ import type {
   UnmatchedEdge,
   UnmatchedStreamsDto,
 } from './api';
-import { TERM_FIELDS, termFor, termsFor } from './mapTerms';
+import { TERM_FIELDS, queryWords, termFor, termsFor } from './mapTerms';
 import { store, stored } from './stored';
 
 // -- identity -------------------------------------------------------------
@@ -888,23 +888,6 @@ export function parseQuery(query: string): SearchToken[] {
     // `id:` keeps its case: it is exact (`matchSupported`).
     return { field: named, value: named === 'id' ? value : value.toLowerCase() };
   });
-}
-
-/** Returns each `field:value` and bare word of a search, as typed (`field` is `null` for a bare
- * word). A value in double quotes may hold spaces; `\` escapes a quote or a `\` inside it. */
-export function queryWords(query: string): { field: string | null; value: string }[] {
-  const words: { field: string | null; value: string }[] = [];
-  for (const m of query.matchAll(/(?:([^\s:"]+):)?(?:"((?:[^"\\]|\\.)*)"?|(\S*))/g)) {
-    if (m[0].length === 0) continue;
-    words.push({ field: m[1] ?? null, value: m[2]?.replace(/\\(.)/g, '$1') ?? m[3] });
-  }
-  return words;
-}
-
-/** Returns `value` as one word of a search (`queryWords`): quoted and escaped when it is empty or
- * holds whitespace, a quote or a `\`, so `queryWords` reads the same value back. */
-export function quoted(value: string): string {
-  return /^[^\s"\\]+$/.test(value) ? value : `"${value.replace(/["\\]/g, '\\$&')}"`;
 }
 
 const KNOWN_FIELDS = new Set(['calls', 'id', ...TERM_FIELDS]);

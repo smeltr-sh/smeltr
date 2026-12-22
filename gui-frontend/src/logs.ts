@@ -3,8 +3,7 @@
  * can be tested without one (`logs.test.ts`). */
 
 import type { LogRowDto, MapNodeKind } from './api';
-import { quoted, queryWords } from './map';
-import { MAX_SUGGESTIONS } from './mapTerms';
+import { MAX_SUGGESTIONS, queryWords, quoted, wordBeingTyped } from './mapTerms';
 
 /** The levels a filter may name, most severe first. Mirrors
  * `logs::LEVEL_LABELS`. */
@@ -179,8 +178,8 @@ export type Offered = {
 /** What the box offers for `text` as typed: every term the word being typed is part of, or with
  * nothing being typed, every term, less those already in the text. */
 export function suggestions(text: string, offered: Offered): Suggestion[] {
-  const typing = text.endsWith(' ') ? '' : (text.split(/\s+/).pop() ?? '').toLowerCase();
-  const used = new Set(text.split(/\s+/));
+  const typing = wordBeingTyped(text).toLowerCase();
+  const used = new Set(queryWords(text).map((w) => w.typed));
   const groupName = (id: string) => offered.groups.find((g) => g.id === id)?.name ?? id;
   const term = (
     section: string,

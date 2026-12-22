@@ -671,9 +671,12 @@ test("the map's Logs link shows one pipeline's lines when two share a name", asy
   await expect(lines).toHaveCount(1);
   await lines.getByRole('button', { name: /fields/ }).click();
   await expect(lines).toContainText(/pipeline_id\s*pipeline-2tj1hrww/);
-  await expect(admin.getByRole('combobox', { name: 'Search the logs' })).toHaveValue(
-    'group:default pipeline:"Normalize orders"',
-  );
+  const box = admin.getByRole('combobox', { name: 'Search the logs' });
+  await expect(box).toHaveValue('group:default pipeline:"Normalize orders"');
+
+  // Enter searches for the text in the box, here a name.
+  await box.press('Enter');
+  await expect(lines).toHaveCount(2);
 });
 
 test('a review shows what each test checks, and a failing one says which row and field broke', async ({
