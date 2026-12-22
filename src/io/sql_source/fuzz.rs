@@ -159,8 +159,9 @@ impl Fake {
         match fault {
             Some(Fault::NullPosition) if !db.position.is_empty() => {
                 let at = COLUMNS.iter().position(|c| *c == db.position[0]).unwrap();
-                if let Some(row) = rows.last_mut() {
-                    row[at] = Value::Null;
+                // Every row of the last value: a row whose position is null shares no other row's.
+                if let Some(last) = rows.last().map(|row| row[at].clone()) {
+                    (rows.iter_mut().filter(|row| row[at] == last)).for_each(|row| row[at] = Value::Null);
                 }
             }
             Some(Fault::AsText) => as_text = vec![db.position.first().map_or("t".into(), Clone::clone)],
@@ -242,6 +243,8 @@ struct Case {
     /// Whether the mode reads updates again.
     updates: bool,
     batch: u32,
+    /// The rows of a piece.
+    piece: usize,
     dialect: Dialect,
     last_filter: bool,
     x_type: DataType,
@@ -317,6 +320,7 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
         mode,
         updates,
         batch: *rng.pick(&[1, 2, 3, 5, 8, 20]),
+        piece: *rng.pick(&[1, 2, 5, PIECE.rows]),
         dialect,
         last_filter,
         x_type,
@@ -454,6 +458,9 @@ impl Run<'_> {
         if self.source.running.is_some() {
             self.coverage.reach("a statement outlasts the poll");
         }
+        if self.source.streamed > 0 {
+            self.coverage.reach("a result in pieces");
+        }
         if self.source.wide {
             self.coverage.reach("a wide read");
         }
@@ -521,6 +528,7 @@ impl Run<'_> {
             &MemoryBank::new(0),
             &crate::io::ledger::tests::folder("sql-fuzz"),
         );
+        self.source.piece.rows = self.case.piece;
         let known = self.source.from_known;
         self.source
             .resume(self.kept.clone())
@@ -622,6 +630,7 @@ fn engine_seed(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
         begun,
         case,
     };
+    run.source.piece.rows = run.case.piece;
     for _ in 0..run.rng.below(30) {
         run.change();
     }
@@ -762,6 +771,7 @@ fn every_mode_reads_every_row_it_promises_whatever_the_database_does() {
             "a row updated",
             "a statement outlasts the poll",
             "a poll waits out its backoff",
+            "a result in pieces",
             "a wide read",
             "a failed poll",
             "a record over the bytes alone",
