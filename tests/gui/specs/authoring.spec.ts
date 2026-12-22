@@ -5859,9 +5859,9 @@ test("A10: a parquet file takes the parquet writer's gzip levels, and changing f
   expect(saved.config.destinations[0].compressionLevel).toBeUndefined();
 });
 
-// A10, sources and destinations from a form. Nothing answers at the source's endpoint: holding a listing source
-// is the leader's choice of worker, whether or not its listing succeeds.
-test('A10: the Routes page names the worker that holds a listing source', async ({
+// A10, sources and destinations from a form. Nothing answers at the source's endpoint: the leader assigns a
+// listing source to a worker whether or not its listing succeeds.
+test('A10: the Routes page names the worker a listing source is assigned to', async ({
   admin,
   leader,
   api,
@@ -5889,7 +5889,7 @@ test('A10: the Routes page names the worker that holds a listing source', async 
   await expect(row).toContainText('assigned to w1', { timeout: 60_000 });
   await expect(row).not.toContainText('last heard');
 
-  // A holder gone quiet keeps the source, and the row says how long since it was heard.
+  // An assigned worker gone quiet keeps the source, and the row says how long since it was heard.
   w1.child.kill('SIGSTOP');
   await expect(row).toContainText(/assigned to w1, last heard \d+s ago/, { timeout: 60_000 });
 });
