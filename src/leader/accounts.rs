@@ -300,7 +300,7 @@ fn judge(store: &Store, credential: LocalCredentialRecord, password: &str) -> Re
         Err(e) => {
             tracing::error!(
                 name: "password_hash_unreadable", target: "accounts",
-                subject = %credential.username,
+                subject = %credential.display_name,
                 error = %e,
                 "a stored password hash could not be read, so its account cannot sign in"
             );

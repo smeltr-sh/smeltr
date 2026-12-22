@@ -2178,14 +2178,14 @@ impl Store {
             .query_row(
                 // One statement, so the hash and the generation are the same moment of this account. Read apart,
                 // a reset landing between them verifies the old password against the new generation.
-                "SELECT c.user_id, c.username, c.password_hash, c.must_change, u.generation
+                "SELECT c.user_id, u.display_name, c.password_hash, c.must_change, u.generation
                    FROM local_credentials c JOIN users u ON u.id = c.user_id
                   WHERE c.username = ?1",
                 (username,),
                 |row| {
                     Ok(LocalCredentialRecord {
                         user_id: row.get(0)?,
-                        username: row.get(1)?,
+                        display_name: row.get(1)?,
                         password_hash: row.get(2)?,
                         must_change: row.get::<_, i64>(3)? != 0,
                         generation: row.get(4)?,
