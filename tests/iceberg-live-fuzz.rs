@@ -971,6 +971,14 @@ fn verify(polaris: &Polaris, namespace: &[String], case: &Case, sent: &BTreeMap<
             );
             kept.insert(key_of(&entry.path));
         }
+        // The destination made every snapshot, a compaction's too, so each carries the table's distinct-value counts.
+        let statistics = answer["metadata"]["statistics"].as_array().into_iter().flatten();
+        let entry = statistics.into_iter().find(|entry| entry["snapshot-id"] == id);
+        let file = entry.map(|entry| entry["statistics-path"].as_str().expect("a statistics file's path"));
+        assert!(
+            file.is_some_and(|file| objects.iter().any(|(uri, _)| uri == file)),
+            "snapshot {id} has no statistics file in the bucket: {file:?}"
+        );
     }
     // With no snapshot expired, every data file is one a kept snapshot references.
     let unreferenced: Vec<_> = data.difference(&kept).collect();
