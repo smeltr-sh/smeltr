@@ -56,10 +56,9 @@ const MAX_LOG_FIELDS: usize = 32;
 /// [`LOGS_PER_HEARTBEAT`] bounds logs.
 ///
 /// Sized to make reaching it implausible rather than to fit an exact worst case: an operator running 10,000
-/// reader threads at 10 metrics apiece is still an order of magnitude under this. A request over the limit is
-/// refused with a status code, which [`HeartbeatClient::send`] does not retry -- so a worker that could build
-/// one would rebuild it every beat and never heartbeat again. [`HEARTBEAT_BODY_WARNING`] is the advance notice
-/// for a worker heading toward it.
+/// reader threads at 10 metrics apiece is still an order of magnitude under this. A worker does not send
+/// a request over the limit ([`HeartbeatClient::send`]). It drops the counts, logs and streams that request carried.
+/// [`HEARTBEAT_BODY_WARNING`] is the advance notice for a worker heading toward it.
 pub const HEARTBEAT_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
 /// The share of [`HEARTBEAT_BODY_LIMIT`] a heartbeat may reach before the worker that built it warns about it.
@@ -1951,12 +1950,12 @@ mod client {
         /// Safe because the leader records each window once (`HeartbeatRequest::streams_window`), so a request that
         /// arrives twice counts once. A status code is the leader's answer and is not retried.
         ///
-        /// A request past [`super::HEARTBEAT_BODY_LIMIT`] is refused here. The leader hangs up on one while the rest of
-        /// it is still being sent, and its 413 can be lost with the connection.
+        /// A request past [`super::HEARTBEAT_BODY_LIMIT`] is refused here, before it is sent. The leader closes
+        /// the connection while such a request is still being sent, so its 413 can be lost.
         pub fn send(&self, req: &HeartbeatRequest) -> Result<HeartbeatResponse, HeartbeatError> {
             let json = serde_json::to_vec(req).map_err(|e| HeartbeatError::other(e.to_string()))?;
-            // A window's parts each have their share of the limit. What the beat says of the threads running does not, so
-            // this is the operator's notice of a deployment whose state alone heads toward it.
+            // Each part of a window has its own share of the limit. The state of the running threads has none, so this
+            // warning, which weighs the whole heartbeat, is the only notice that this state is heading toward the limit.
             if super::body_is_large(json.len()) {
                 tracing::warn!(
                     name: "body_large", target: "heartbeats",
