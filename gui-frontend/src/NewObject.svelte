@@ -88,7 +88,7 @@
   {open}
   title={draft ? `new ${heading(typeLabel(typeOf(draft)))}` : `add ${noun}`}
   wide
-  docsPath={draft ? docsOfType(noun, typeOf(draft)) : undefined}
+  docsPath={docsOfType(noun, draft ? typeOf(draft) : '')}
   {oncancel}
   onback={from ? undefined : draft ? () => (draft = null) : kind ? () => (kind = null) : undefined}
   onsubmit={add}

@@ -131,6 +131,10 @@ test("Read more under a setting's help opens its entry, beside the form", async 
   await goto(admin, leader, '#/build/routes');
   await admin.getByRole('button', { name: /Add source/ }).click();
   const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'About Pull, all workers' }).click();
+  await dialog.getByRole('link', { name: 'Read more' }).filter({ visible: true }).click();
+  await expect(title(admin, 'Sources')).toBeVisible();
+
   await dialog.getByRole('button', { name: /^Pull, all workers/ }).click();
   await dialog.getByRole('button', { name: 'Kafka', exact: true }).click();
   await dialog.getByRole('button', { name: 'About topics' }).click();

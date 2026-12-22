@@ -741,10 +741,7 @@
           <span class="fn-head">
             <span class="fn-sig">{fn.signature}</span>
             {#if fn.docs}
-              <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-              <span class="fn-docs" onclick={(e) => e.stopPropagation()}
-                ><DocsLink path={fn.docs} /></span
-              >
+              <span class="fn-docs"><DocsLink path={fn.docs} /></span>
             {/if}
           </span>
           {#if fn.warning}
