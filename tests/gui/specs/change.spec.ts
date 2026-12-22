@@ -677,6 +677,8 @@ test("the map's Logs link shows one pipeline's lines when two share a name", asy
   // Enter searches for the text in the box, here a name.
   await box.press('Enter');
   await expect(lines).toHaveCount(2);
+  await lines.first().getByRole('button', { name: 'Normalize orders' }).click();
+  await expect(lines).toHaveCount(1);
 });
 
 test('a review shows what each test checks, and a failing one says which row and field broke', async ({

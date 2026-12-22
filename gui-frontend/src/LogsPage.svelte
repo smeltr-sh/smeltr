@@ -280,6 +280,9 @@
                     go({
                       ...resetCursor(filters),
                       [o.name]: o.value,
+                      ...(o.name === 'pipeline' && {
+                        pipelineId: detail.find((d) => d.name === 'pipeline_id')?.value,
+                      }),
                     })}
                 >
                   {o.value}

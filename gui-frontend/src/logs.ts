@@ -25,8 +25,8 @@ export type Filters = {
   // a map panel's Logs link sets one of them.
   source?: string;
   pipeline?: string;
-  /** The id of the pipeline meant, among those with that name. The map's Logs link sets it. The search box shows
-   * only the name, so text typed there matches by name again. */
+  /** The id of the pipeline meant, among those with that name. The map's Logs link sets it, and so does clicking
+   * a line's pipeline. The search box shows only the name, so text typed there matches by name again. */
   pipelineId?: string;
   destination?: string;
   q?: string;
