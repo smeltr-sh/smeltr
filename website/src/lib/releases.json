@@ -65,6 +65,10 @@
           {
             "text": "PostgreSQL and MySQL sources that set no `batch`: after the upgrade, a poll reads up to 100,000 rows instead of 5,000. Queries take longer, and keep their transactions open longer. To keep reading 5,000 rows a poll, set `batch` to `5000` and deploy after the upgrade. Set it then, because 1.5.0 does not save a value that equals its default.",
             "prs": [1708]
+          },
+          {
+            "text": "Scripts that send `POST /api/accounts/:id/keys` without `expiresInDays`: the keys they create after the upgrade expire after 90 days. If a script needs keys that never expire, change it before you upgrade to send `expiresInDays` as `null`.",
+            "prs": [1723]
           }
         ]
       },
@@ -201,8 +205,12 @@
             "prs": [1633]
           },
           {
-            "text": "Iceberg and Delta destinations with maintain table on now compact small files. Compaction combines small files in the same partition into fewer, larger files. A file is small when it is under three quarters of the table's target file size. Every hour, the destination checks for partitions whose small files total at least the target. Once a day, it also checks for partitions with at least two small files. The new files leave out deleted rows. When Iceberg row lineage or Delta row tracking is enabled, each row keeps its row ID. Before, small files stayed until another engine compacted them.",
-            "prs": [1640]
+            "text": "Iceberg and Delta destinations with maintain table on now compact small files. Compaction combines small files in the same partition into fewer, larger files. A file is small when it is under three quarters of the table's target file size. Every hour, the destination checks for partitions whose small files total at least the target. Once a day, it also checks for partitions with at least two small files. The new files leave out deleted rows. When Iceberg row lineage or Delta row tracking is enabled, each row keeps its row ID. The destination logs a warning when a table's maintenance takes more than an hour. Before, small files stayed until another engine compacted them.",
+            "prs": [1640, 1693]
+          },
+          {
+            "text": "An Iceberg destination now counts distinct values in up to 100 of the table's top-level columns, in table order. It skips structs, lists, maps, variants, geometries and geographies. Every commit adds its rows to the counts in the table's statistics, where a query engine can read them to plan queries. If a table already holds rows, recompute its statistics once with your query engine. In Trino, run `ANALYZE`. Smeltr logs a warning when a table needs this. To stop counting, turn off count distinct values.",
+            "prs": [1693]
           },
           {
             "text": "A Delta destination with maintain table on now checks every hour for old log entries to delete. Before, it deleted them when it wrote a checkpoint.",
@@ -285,6 +293,14 @@
             "prs": [1585]
           },
           {
+            "text": "A new API key now expires after 90 days by default. When you create a key, you can enter another number of days, or clear the field for a key that never expires. Before, a new key never expired unless you entered a number. Keys you already have are not changed.",
+            "prs": [1723]
+          },
+          {
+            "text": "Issues now warns administrators before an API key expires, in the last tenth of its life. For a 90-day key, that is its last 9 days. A key that has expired shows as a failure until you revoke it. After the upgrade, this includes keys that expired earlier. To send these issues to an alert channel, tick API key expiring for that channel.",
+            "prs": [1730]
+          },
+          {
             "text": "The Map and the Routes page's worker column now say `assigned to w-1` for a source that one worker reads. Before, they said `held by w-1`.",
             "prs": [1648]
           }
@@ -352,6 +368,10 @@
           {
             "text": "The leader, and every source that receives over HTTP, now close a connection if the client sends no request within 30 seconds of connecting. Before, a client that sent nothing could hold its connection open indefinitely. Many such connections could keep workers and people from reaching the leader.",
             "prs": [1721]
+          },
+          {
+            "text": "The leader now refuses a request when its data stops arriving for 30 seconds. A slow upload still finishes, as long as data keeps arriving. Before, a request that stalled partway could hold its connection open indefinitely.",
+            "prs": [1729]
           }
         ]
       }

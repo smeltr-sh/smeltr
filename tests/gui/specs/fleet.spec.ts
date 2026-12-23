@@ -222,6 +222,26 @@ test('a name a warning backticks is drawn as code, on Status and on Issues', asy
   await expect(message).toHaveText('raise batch to send more');
 });
 
+test('an expiring key is named on Issues and links to Accounts', async ({ admin, leader }) => {
+  const warnings = [
+    {
+      condition: 'apiKeyExpiring',
+      subjectKind: 'apiKey',
+      subjectId: 'key_1',
+      subjectName: 'CI',
+      group: null,
+      severity: 'warning',
+      sinceMillis: 0,
+      message: 'key "deploys" of account "CI" expires in 8 days',
+    },
+  ];
+  await admin.route('**/api/warnings*', (r) => r.fulfill({ json: { warnings } }));
+  await goto(admin, leader, '#/status/issues');
+  await expect(admin.getByRole('list', { name: 'API key expiring' })).toBeVisible();
+  await admin.getByRole('link', { name: 'CI', exact: true }).click();
+  await expect(admin).toHaveURL(/#\/admin\/accounts$/);
+});
+
 test("a worker's detail names where each receiver it runs listens", async ({
   admin,
   api,

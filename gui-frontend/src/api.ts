@@ -790,6 +790,8 @@ export type DestinationSettings =
       stallAfterSecs?: number;
       /** Seconds files stay open before they are committed. Within `LIMITS.fileIntervalSecs`. */
       fileIntervalSecs?: number;
+      /** Whether each commit adds its rows to the table's distinct-value counts. Absent is on. */
+      countDistinctValues?: boolean;
     } & OtherKeys &
       TableChanges)
   | (DeltaTable & {
@@ -3025,6 +3027,7 @@ export type WarningCondition =
   | 'acmeRenewalFailing'
   | 'leaderCertificateRunningOut'
   | 'issuedCertificateNotRenewed'
+  | 'apiKeyExpiring'
   | 'alertChannelFailing';
 
 /** *Failed*: the thing is not doing its job. *Warning*: it works and something is off. *Info*: a fact worth
@@ -3045,10 +3048,12 @@ export interface WarningDto {
     | 'enrollmentCode'
     | 'pipeline'
     | 'secret'
-    | 'certificate';
+    | 'certificate'
+    | 'apiKey';
   /** Unique only within `group`, not fleet-wide -- a worker's own id is the exception. */
   subjectId: string;
-  /** What a reader calls the subject, where that is not `subjectId`: a pipeline's name. */
+  /** What a reader calls the subject, where that is not `subjectId`: a pipeline's name, or the
+   * account that holds a key. */
   subjectName?: string;
   /** Which group this is about, or null where there is none to report -- an enrolled worker
    * that never heartbeated has never said which group it belongs to. */
@@ -3153,6 +3158,8 @@ export function conditionLabel(condition: WarningCondition): string {
       return 'Leader certificate running out';
     case 'issuedCertificateNotRenewed':
       return 'Certificate not renewed';
+    case 'apiKeyExpiring':
+      return 'API key expiring';
     case 'alertChannelFailing':
       return 'Alert channel failing';
   }
@@ -5722,6 +5729,9 @@ export interface CreatedKeyDto {
   expiresAt: number | null;
   key: string;
 }
+
+/** How long a key lasts unless whoever makes it says otherwise. The leader's default is the same. */
+export const DEFAULT_KEY_DAYS = 90;
 
 /** `expiresInDays` null makes a key that never expires. */
 export function createKey(

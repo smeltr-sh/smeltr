@@ -59,8 +59,8 @@
       Choose <strong>Manage</strong> on the key account's row, then <strong>+ New key</strong>.
     </li>
     <li>
-      Enter a Label that says where the key is used. To have it stop working on its own, enter how
-      many days it lasts in Expires in (days); leave that empty for a key that never expires.
+      Enter a Label that says where the key is used. In Expires in (days), enter how many days the
+      key works. It starts at 90. Clear it for a key that never expires.
     </li>
     <li>
       Choose <strong>Create key</strong>, and copy the key before dismissing the panel: it is shown
@@ -69,8 +69,14 @@
   </ol>
   <p>
     The Keys table shows when each key was created, when it expires and when it was last used. An
-    expired key is refused. <strong>Revoke</strong> stops a key from its next request. A key account holds
-    any number of keys, so make the new one before you revoke the old.
+    expired key is refused. <strong>Revoke</strong> stops a key from its next request. Make a new key
+    before the old one expires, or before you revoke it. A key account can hold any number of keys.
+  </p>
+  <p>
+    When Status → Issues warns that a key is expiring, create a new key, switch the script to it,
+    then revoke the old one. The warning appears in the last tenth of the key's life. For a 90-day
+    key, that is its last 9 days. Once the key expires, the warning becomes a failure. Revoking the
+    key clears the issue. Only administrators see it.
   </p>
   <h2 id="manage">Find, change, disable, delete or sign out</h2>
   <p>

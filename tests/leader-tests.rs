@@ -147,6 +147,54 @@ fn a_client_that_sends_no_next_request_is_cut_off() {
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
 }
 
+/// A request whose body stops arriving is refused and its connection closed, while one that keeps sending is read to
+/// its end, though it takes longer in all than the 30 seconds a body may pause.
+#[test]
+fn a_request_whose_body_stalls_is_cut_off_and_a_slow_one_is_not() {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+    /// The slow request's pause before each of its pieces: well under the limit, and over it in all.
+    const PAUSE: Duration = Duration::from_secs(16);
+    let url = start_leader();
+    let connect = |header: &str| {
+        let mut client = std::net::TcpStream::connect(url.trim_start_matches("http://")).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(45))).unwrap();
+        client
+            .write_all(
+                format!(
+                    "POST /api/worker/enroll HTTP/1.1\r\nHost: leader\r\nContent-Type: application/json\r\n\
+                  Content-Length: 3\r\n{header}\r\n["
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        client
+    };
+    let answer = |mut client: std::net::TcpStream| {
+        let mut answer = String::new();
+        client
+            .read_to_string(&mut answer)
+            .expect("the leader ends the connection");
+        answer
+    };
+    let mut slow = connect("Connection: close\r\n");
+    let stalled = connect("");
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let answer = answer(stalled);
+            assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+            assert!(answer.contains("not received within"), "{answer}");
+        });
+        for piece in [b" ", b"]"] {
+            std::thread::sleep(PAUSE);
+            slow.write_all(piece).unwrap();
+        }
+        // Read whole, then refused for what it says: an empty list is no enrollment.
+        let answer = answer(slow);
+        assert!(answer.starts_with("HTTP/1.1 422"), "{answer}");
+    });
+}
+
 /// `start_leader` over TLS, with the certificate the leader really serves: one its own authority signed
 /// (`leader::tls`). Returns the base URL and the authority PEM a worker is given.
 fn start_leader_tls() -> (String, Vec<u8>) {

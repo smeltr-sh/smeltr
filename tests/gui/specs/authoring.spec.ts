@@ -18,6 +18,7 @@ import {
 import { DELTA_BUCKET, DELTA_LOCATION, FakeS3, ICEBERG_BUCKETS, ORDERS_FIELDS } from '../buckets';
 import { pasted, recordsOf } from '../samples';
 import { openRowMenu } from '../moves/admin';
+import { drag } from '../moves/docs';
 import { openSettings, pill, pillDests, routeFrom, showExceptions } from '../moves/routes';
 import { REPO } from '../demo';
 import { onScreen } from '../onscreen';
@@ -4970,6 +4971,8 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   const evolve = dialog.getByRole('switch', { name: 'evolve schema' });
   await expect(evolve).toBeChecked();
   await evolve.click();
+  // A Delta table has no counts to keep, so its form has no switch for them.
+  await expect(dialog.getByRole('switch', { name: 'count distinct values' })).toHaveCount(0);
   const maintain = dialog.getByRole('switch', { name: 'maintain table' });
   await expect(maintain).toBeChecked();
   await maintain.click();
@@ -5169,6 +5172,20 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
     'catalog',
   );
   await dialog.getByRole('textbox', { name: /^storage region/ }).fill('eu-west-1');
+  // The counts are a switch of their own, on until the form turns it off.
+  const counts = dialog.getByRole('switch', { name: 'count distinct values' });
+  await expect(counts).toBeChecked();
+  await counts.click();
+  const aboutCounts = dialog.getByRole('button', {
+    name: 'About count distinct values',
+    exact: true,
+  });
+  await aboutCounts.click();
+  await expect(admin.getByText(/help query engines run joins faster/)).toBeVisible();
+  await admin.screenshot({
+    path: test.info().outputPath('iceberg-count-distinct-values-help.png'),
+  });
+  await aboutCounts.click();
   await dialog.screenshot({ path: test.info().outputPath('iceberg-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
@@ -5190,6 +5207,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
       tokenUrl: 'https://auth.example.com/oauth2/token',
       scope: 'PRINCIPAL_ROLE:ALL',
       region: 'eu-west-1',
+      countDistinctValues: false,
     },
   ]);
 });
@@ -6078,6 +6096,7 @@ test("A10: the Pipelines list finds a pipeline by name, marks shared/'s, and ope
   await expect(admin.getByRole('link', { name: 'DNS', exact: true })).toHaveCount(0);
   await admin.getByRole('link', { name: 'Firewall', exact: true }).click();
   await expect(admin).toHaveURL(/#\/build\/pipelines\/fw$/);
+  await expect(admin.getByLabel('pipeline name')).toHaveValue('Firewall');
 
   // shared/'s pipeline's name opens it in shared/, where it is edited.
   await goto(admin, leader, '#/build/pipelines');
@@ -6462,4 +6481,37 @@ test('the scope menu opened while a page loads still picks once it has loaded', 
   await expect(
     admin.getByRole('button', { name: 'Worker group default', exact: true }),
   ).toBeVisible();
+});
+
+test("a pipeline's columns drag, and keep their width", async ({ admin, api, leader }) => {
+  await api.put('/api/areas/shared/pipelines/orders?branch=work', {
+    id: 'orders',
+    name: 'orders',
+    steps: [{ type: 'code', id: 'code-1', filter: 'true', disabled: false, body: 'x = 1;' }],
+  });
+  await goto(admin, leader, '#/build/pipelines/orders');
+  const edge = admin.getByRole('separator', { name: 'Resize the columns' });
+  const at = async () => {
+    const line = (await edge.boundingBox())!;
+    return line.x + line.width / 2;
+  };
+  const half = await at();
+  await drag(admin, edge, half - 200, 400);
+  // The line stands in the gap after the steps, which end where the pointer was.
+  const dragged = await at();
+  expect(Math.abs(dragged - (half - 200))).toBeLessThan(25);
+  await admin.reload();
+  await expect.poll(at).toBe(dragged);
+  await edge.dblclick();
+  expect(await at()).not.toBe(dragged);
+
+  // Dragged wide, they give way to the docs panel rather than run under it.
+  const window = admin.viewportSize()!.width;
+  await drag(admin, edge, window - 300, 400);
+  await admin.getByRole('button', { name: 'Docs', exact: true }).click();
+  const docs = admin.getByRole('separator', { name: 'Resize the docs panel' });
+  await drag(admin, docs, 0, 400);
+  const end = await admin.locator('.columns > .right-col').boundingBox();
+  expect(end!.x + end!.width).toBeLessThanOrEqual(window * 0.4);
+  expect(end!.width).toBeGreaterThanOrEqual(200);
 });
