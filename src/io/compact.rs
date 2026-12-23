@@ -18,12 +18,13 @@ use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema};
 use object_store::path::Path;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::file::metadata::ParquetMetaData;
+use parquet_variant_compute::{VariantArray, unshred_variant};
 use roaring::RoaringTreemap;
 use tokio_util::bytes::Bytes;
 
 use crate::io::files::Upload;
 use crate::io::objects::{self, Objects};
-use crate::io::parquet::FileWriter;
+use crate::io::parquet::{FileWriter, variant_group};
 use crate::io::sort::Sorter;
 use crate::io::table::{self, Batches, Maintenance, ROW_GROUP_BYTES};
 use crate::memory_bank::{MemoryAccount, MemoryGrant};
@@ -179,6 +180,12 @@ pub(crate) fn conform(
         return Ok(array.clone());
     }
     match (array.data_type(), to) {
+        // A file may hold variants shredded, a part of each value in typed columns
+        // (<https://github.com/apache/parquet-format/blob/master/VariantShredding.md>).
+        (Arrow::Struct(_), Arrow::Struct(_)) if *to == variant_group() => {
+            let whole = VariantArray::try_new(array).and_then(|variants| unshred_variant(&variants));
+            cast(&whole.map_err(|e| format!("a variant column: {e}"))?.into(), to)
+        }
         (Arrow::Struct(from), Arrow::Struct(fields)) => {
             let s = array.as_struct();
             // Its values would be lost: no field of `to` matches it.
@@ -546,6 +553,37 @@ mod tests {
     use object_store::ObjectStoreExt;
 
     use super::*;
+
+    #[test]
+    fn variants_another_engine_shredded_are_made_whole() {
+        use parquet_variant::{Variant, VariantBuilderExt};
+        use parquet_variant_compute::{VariantArrayBuilder, shred_variant};
+        let mut variants = VariantArrayBuilder::new(4);
+        // `a` fits its typed column, and `b` stays in the value beside it.
+        (variants.new_object().with_field("a", 1i64).with_field("b", "x")).finish();
+        // `a` does not fit it.
+        variants.new_object().with_field("a", "one").finish();
+        variants.append_variant(Variant::from("no object"));
+        variants.append_null();
+        let variants = variants.build();
+        let a = Arrow::Struct(vec![Field::new("a", Arrow::Int64, true)].into());
+        let shredded: ArrayRef = Arc::new(shred_variant(&variants, &a).unwrap().into_inner());
+        assert!(shredded.as_struct().column_by_name("typed_value").is_some());
+
+        for by in [
+            By::Name {
+                initial: HashMap::new(),
+            },
+            By::FieldId {
+                initial: HashMap::new(),
+            },
+        ] {
+            let whole = by.conform(&shredded, &variant_group()).unwrap();
+            assert_eq!(whole.data_type(), &variant_group());
+            let whole = VariantArray::try_new(&whole).unwrap();
+            assert!(whole.iter().eq(variants.iter()), "{by:?}");
+        }
+    }
 
     #[test]
     fn small_files_are_rewritten_by_partition_hourly_once_they_fill_the_target_and_daily_once_there_are_two() {
