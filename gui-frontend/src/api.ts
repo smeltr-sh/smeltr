@@ -790,6 +790,8 @@ export type DestinationSettings =
       stallAfterSecs?: number;
       /** Seconds files stay open before they are committed. Within `LIMITS.fileIntervalSecs`. */
       fileIntervalSecs?: number;
+      /** Whether each commit adds its rows to the table's distinct-value counts. Absent is on. */
+      countDistinctValues?: boolean;
     } & OtherKeys &
       TableChanges)
   | (DeltaTable & {
@@ -5722,6 +5724,9 @@ export interface CreatedKeyDto {
   expiresAt: number | null;
   key: string;
 }
+
+/** How long a key lasts unless whoever makes it says otherwise. The leader's default is the same. */
+export const DEFAULT_KEY_DAYS = 90;
 
 /** `expiresInDays` null makes a key that never expires. */
 export function createKey(

@@ -447,8 +447,7 @@ pub(crate) fn serve_router(
                 tap,
                 tls: true,
             };
-            let mut server = server.acceptor(acceptor).handle(handle.clone());
-            bound_header_read(server.http_builder());
+            let server = bound_wait(server.acceptor(acceptor).handle(handle.clone()), HEADER_READ);
             runtime.spawn(async move { stopped(server.serve(service).await) }.in_current_span())
         }),
         None => axum_server::from_tcp(listener).map(|server| {
@@ -461,8 +460,7 @@ pub(crate) fn serve_router(
                 tap,
                 tls: false,
             };
-            let mut server = server.acceptor(acceptor).handle(handle.clone());
-            bound_header_read(server.http_builder());
+            let server = bound_wait(server.acceptor(acceptor).handle(handle.clone()), HEADER_READ);
             runtime.spawn(async move { stopped(server.serve(service).await) }.in_current_span())
         }),
     };
@@ -471,18 +469,21 @@ pub(crate) fn serve_router(
         .map_err(|e| IoError::transient(format!("{serving} could not serve {address}: {e}")))
 }
 
-/// How long a client has to send a request's headers: from connecting, and from the end of its previous
-/// request on the same connection, so it bounds an idle keep-alive too.
+/// How long a client has to send its first request's headers after connecting. Over HTTP/1 it also has this long
+/// between requests, which bounds an idle keep-alive.
 pub const HEADER_READ: Duration = Duration::from_secs(30);
 
-/// Bounds how long an HTTP/1 connection waits on its client for a request's headers, from connecting and between
-/// requests, as the leader's are (`leader::listen`). HTTP/2 is not pinged: a ping's answer is a read, so a connection
-/// that answers pings would never idle, and eviction and the idle timeout close an idle one.
-fn bound_header_read(builder: &mut hyper_util::server::conn::auto::Builder<hyper_util::rt::TokioExecutor>) {
-    builder
-        .http1()
-        .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(HEADER_READ);
+/// Gives `server`, which closes a connection that sends no first request within `headers`. It also closes an HTTP/1
+/// connection whose client takes longer than that to send a later request's headers. The first bound is its own because
+/// hyper reads a connection's first bytes, to tell HTTP/1 from HTTP/2, under no timeout. HTTP/2 is not pinged, because a
+/// ping's answer counts as a read, so a connection that answers pings would never be idle. Eviction and the idle timeout
+/// close idle ones.
+pub(crate) fn bound_wait<A>(
+    mut server: axum_server::Server<SocketAddr, A>,
+    headers: Duration,
+) -> axum_server::Server<SocketAddr, A> {
+    server.http_builder().http1().header_read_timeout(headers);
+    server.first_request_timeout(headers)
 }
 
 /// Closes the connections of `open` that have idled for its idle timeout, if it has one, until the server holding
@@ -4344,6 +4345,21 @@ mod tests {
             asks(&mut next, "/slow").await.starts_with("HTTP/1.1 200"),
             "a connection whose request is answered after its idle timeout is kept"
         );
+    }
+
+    /// An HTTP server with no idle timeout still closes a connection that never sends a request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_http_server_closes_a_connection_that_sends_nothing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let limits = ConnectionLimits {
+            max: None,
+            per_sender: None,
+            idle: None,
+        };
+        let _handle = serve_router(listener, None, axum::Router::new(), at, "a test", None, limits).unwrap();
+        let mut silent = tokio::net::TcpStream::connect(at).await.unwrap();
+        assert!(closed(&mut silent, HEADER_READ + Duration::from_secs(10)).await);
     }
 
     #[tokio::test(flavor = "multi_thread")]

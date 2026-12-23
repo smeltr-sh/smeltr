@@ -7,6 +7,7 @@
 <script lang="ts">
   import { docsPage } from './api';
   import CrossButton from './CrossButton.svelte';
+  import Divider from './Divider.svelte';
   import { docs, follow, groupOf, partsOf, settingId, SITE } from './docs.svelte';
   import { reported } from './errors.svelte';
   import Markdown from './Markdown.svelte';
@@ -79,6 +80,12 @@
     docs.focus = false;
   });
 
+  $effect(() => {
+    const root = document.documentElement.style;
+    root.setProperty('--docs-width', docs.width);
+    return () => root.removeProperty('--docs-width');
+  });
+
   /** A section's id here, apart from the GUI's own. */
   function idOf(section: string): string {
     return `docs-${section}`;
@@ -116,6 +123,10 @@
   bind:this={panel}
   onkeydowncapture={onkeydown}
 >
+  <Divider
+    label="Resize the docs panel"
+    onmove={(e) => docs.resize(panel!.getBoundingClientRect().right - e.clientX)}
+  />
   <div class="bar">
     <button
       type="button"
@@ -221,7 +232,8 @@
 
 <style>
   :global(:root:has(.docs-panel)) {
-    --docs-panel: 30rem;
+    /* Wide enough to read, and narrow enough to leave the page room. */
+    --docs-panel: clamp(20rem, var(--docs-width, 30rem), 60vw);
   }
 
   .docs-panel {
@@ -235,9 +247,14 @@
     display: grid;
     grid-template-rows: auto minmax(0, 1fr);
     background: var(--panel);
-    border-left: 1px solid var(--border);
     font-size: var(--text-body);
     outline: none;
+  }
+
+  /* On the panel's edge, half over the page. */
+  .docs-panel > :global(.divider) {
+    position: absolute;
+    left: -5px;
   }
 
   @media (max-width: 64rem) {
@@ -247,6 +264,10 @@
 
     .docs-panel {
       width: 100%;
+    }
+
+    .docs-panel > :global(.divider) {
+      display: none;
     }
   }
 

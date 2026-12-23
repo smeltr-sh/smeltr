@@ -5,9 +5,12 @@ import { destinations, sources } from '../../website/src/lib/docs-nav/connection
 import { docsGroups, pagesOf, type Group } from '../../website/src/lib/docs-nav/nav';
 import type { DocsPageDto, DocsSectionDto } from './api';
 import type { Route } from './nav';
+import { store, stored } from './stored';
 
 /** Where the docs are published. A docs link holds its address there, so it also opens in a tab of its own. */
 export const SITE = 'https://smeltr.sh';
+
+const WIDTH_KEY = 'smeltr-docs-panel-width';
 
 /** A place in the docs: a page, and a section of it by id, or a setting of it by its name in the file. Where the page
  * has no entry for the setting, the place is the section. Coming back to one restores how far it was scrolled, and
@@ -29,6 +32,9 @@ class Docs {
   focus = $state(false);
   /** The open dialogs, the topmost last. */
   dialogs = $state.raw<string[]>([]);
+  /** The width a person dragged the panel to, remembered in this browser, or null before that. The panel keeps it
+   * within limits. */
+  width = $state(stored(WIDTH_KEY));
 
   /** Opens `to`, `/docs/<page>` or `/docs/<page>#<section>`, at its entry for `setting` where it has one. */
   open(to: string, setting?: string) {
@@ -54,6 +60,11 @@ class Docs {
   close() {
     this.trail = [];
     this.show(null);
+  }
+
+  resize(px: number) {
+    this.width = `${px}px`;
+    store(WIDTH_KEY, this.width);
   }
 
   private show(place: Place | null) {
