@@ -172,7 +172,7 @@ const PAGE_DOCS: {
     alerts: '/docs/operations#alerts',
     logging: '/docs/operations#logs',
   },
-  'agent-permissions': '/docs/agent#permissions',
+  'agent-permissions': '/docs/agent#instructions',
   agent: '/docs/agent#ask',
 };
 

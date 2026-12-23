@@ -307,6 +307,14 @@
         "title": "Agent",
         "items": [
           {
+            "text": "Administrators can now write instructions that every person's agent follows, under Admin → System → AI agents. Each person can add their own under My agent in the account menu. Use them for what you would otherwise repeat, such as the steps to onboard a dataset.",
+            "prs": [1748]
+          },
+          {
+            "text": "Agent permissions are now on the My agent page. Open My agent in the account menu and go to Permissions. Before, the account menu had an Agent permissions item.",
+            "prs": [1748]
+          },
+          {
             "text": "The agent now knows which page you ask from. A question about \"this\" means what you have open. On the Agent page, each of your messages shows the page you sent it from.",
             "prs": [1607]
           }

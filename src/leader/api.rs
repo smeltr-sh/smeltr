@@ -234,6 +234,10 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
                 "/api/me/agent-permissions",
                 get(agents::get_permissions).put(agents::put_permissions),
             )
+            .route(
+                "/api/me/agent-instructions",
+                get(agents::get_instructions).put(agents::put_instructions),
+            )
             .route("/api/roles", get(roles::list_roles))
             .route("/api/roles/{name}", put(roles::put_role).delete(roles::delete_role))
             .route(
