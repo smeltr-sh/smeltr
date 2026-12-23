@@ -447,6 +447,7 @@ impl<K: Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>> Rewrite
         // The row group in progress and its codecs, and in the upload the one before it and a part that is not full yet.
         let row_group = writer.row_group_room().min(most_of_row_group(&objects.memory));
         let file_holds = 2 * row_group + writer.most_codec_bytes() + PART_BYTES;
+        // The memory a refused try asked for counts as in use (`Objects::waiting`), so the next try merges fewer files.
         let room = (objects.memory.largest()).saturating_sub(objects.memory.held() + file_holds);
         let write = |batch: RecordBatch| {
             writer.write_batch(batch);
@@ -556,6 +557,7 @@ fn filled(column: &ArrayRef, inherited: &Inherited, from: u64) -> ArrayRef {
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::StringArray;
     use object_store::ObjectStoreExt;
 
     use super::*;
@@ -1333,6 +1335,65 @@ mod tests {
         let live = reading.open::<String>(&objects, &mut |_| Ok(())).unwrap();
         let uncompressed: i64 = columns.iter().map(|c| c.uncompressed_size()).sum();
         assert_eq!(live.batches.decoded_bytes(), uncompressed as usize);
+    }
+
+    #[test]
+    fn a_reads_estimate_counts_nulls_and_repeated_values_in_full() {
+        let objects = objects();
+        let rows = 32 << 10;
+        let mut rng = crate::fuzz::Rng::seeded(1);
+        let sparse = |row: i64| (row % 1000 == 0).then_some(row);
+        let columns: [(&str, ArrayRef); 4] = [
+            ("empty numbers", Arc::new((0..rows).map(sparse).collect::<Int64Array>())),
+            (
+                "empty text",
+                Arc::new(
+                    (0..rows)
+                        .map(|row| sparse(row).map(|n| n.to_string()))
+                        .collect::<StringArray>(),
+                ),
+            ),
+            (
+                "repeated text",
+                Arc::new(
+                    (0..rows)
+                        .map(|row| Some(format!("{:060}", row % 50)))
+                        .collect::<StringArray>(),
+                ),
+            ),
+            (
+                "distinct numbers",
+                Arc::new((0..rows).map(|_| Some(rng.next_u64() as i64)).collect::<Int64Array>()),
+            ),
+        ];
+        for (name, column) in columns {
+            let field = Field::new("c", column.data_type().clone(), true);
+            let schema = Arc::new(ArrowSchema::new(vec![field]));
+            let file = RecordBatch::try_new(schema.clone(), vec![column]).unwrap();
+            let input = put(&objects, "t/file.parquet", &file);
+            let by = By::Name {
+                initial: HashMap::new(),
+            };
+            let reading = Reading {
+                input: &input,
+                schema: &schema,
+                by: &by,
+                rows_per_batch: table::ROWS_PER_BATCH,
+                any_timestamp: false,
+                kept: |_: &RecordBatch| Ok(None),
+            };
+            let mut most_held = 0;
+            let mut hold = |bytes: usize| {
+                most_held = most_held.max(bytes);
+                Ok::<(), String>(())
+            };
+            let mut live = reading.open(&objects, &mut hold).unwrap();
+            while live.next(&mut hold).unwrap().is_some() {}
+            let used = most_held + live.batches.decoded_bytes();
+            let estimated = live.batches.most_bytes();
+            assert!(estimated * 10 >= used * 9, "{name}: estimated {estimated}, used {used}");
+            assert!(estimated <= used * 2, "{name}: estimated {estimated}, used {used}");
+        }
     }
 
     #[test]

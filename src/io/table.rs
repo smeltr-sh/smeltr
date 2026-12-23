@@ -424,7 +424,9 @@ impl<'a> Batches<'a> {
     pub(crate) fn most_bytes(&self) -> usize {
         self.most_of_group(|rows, column| {
             let uncompressed = column.uncompressed_size();
-            let batch = uncompressed * rows.min(self.rows_per_batch as i64) / rows.max(1);
+            // Nulls and repeated values take little space in the file, but their full size in a batch.
+            let in_arrow = uncompressed.max(8 * rows + column.unencoded_byte_array_data_bytes().unwrap_or(0));
+            let batch = in_arrow * rows.min(self.rows_per_batch as i64) / rows.max(1);
             column.compressed_size() + uncompressed.min(DECODED_COLUMN_BYTES) + batch
         })
     }
