@@ -299,7 +299,7 @@ pub async fn withdraw_off_authority(state: &AppState, actor: &Actor) {
         Ok(ids) if ids.is_empty() => {}
         Ok(ids) => tracing::info!(
             name: "codes_withdrawn_on_cutover", target: "enrollment",
-            codes = %ids.join(", "),
+            codes = ids.len(),
             "these enrollment codes named the authority this leader rotated away from, and were withdrawn: a worker \
              given one would pin a root nothing here presents"
         ),

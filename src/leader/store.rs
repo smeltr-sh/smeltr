@@ -320,6 +320,7 @@ pub struct UserRecord {
 /// the work factor leaves every stored hash verifiable and rehashing is a decision taken per login.
 pub struct LocalCredentialRecord {
     pub(crate) user_id: String,
+    pub(crate) display_name: String,
     pub(crate) password_hash: String,
     /// The account's generation as of this hash. Read with it rather than after it, so a verifier and the
     /// generation a session would quote for it cannot come from either side of a reset.
@@ -342,6 +343,8 @@ pub struct SecurityEvent {
     pub action: String,
     /// What it was done to -- a user id, usually. Empty when the action names no object.
     pub target: String,
+    /// The id of a target that `target` describes, for one the store cannot look up, such as a capture.
+    pub(crate) target_id: Option<String>,
     pub outcome: String,
     /// The request this row answers for, which writing it marks as recorded.
     pub(crate) recorded: Recorded,

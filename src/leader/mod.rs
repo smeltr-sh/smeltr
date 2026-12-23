@@ -1244,7 +1244,7 @@ mod secrets_delivery_tests {
             Default::default(),
             Vec::new(),
             capture::Opened {
-                owner: "c1".into(),
+                owner: store::Actor::account("c1", "c1"),
                 config: None,
             },
         );
@@ -1267,7 +1267,7 @@ mod secrets_delivery_tests {
             Default::default(),
             Vec::new(),
             capture::Opened {
-                owner: "c2".into(),
+                owner: store::Actor::account("c2", "c2"),
                 config: None,
             },
         );

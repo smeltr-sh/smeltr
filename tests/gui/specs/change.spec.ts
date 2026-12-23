@@ -547,9 +547,9 @@ test('a deployed commit that fails its own tests is deployed, and flagged on the
 }) => {
   // W11
   const on = '?branch=broken-orders';
-  await api.put(`/api/areas/shared/pipelines/orders${on}`, {
-    id: 'orders',
-    name: 'orders',
+  await api.put(`/api/areas/shared/pipelines/pipeline-2tj1hrww${on}`, {
+    id: 'pipeline-2tj1hrww',
+    name: 'Normalize orders',
     steps: [
       {
         type: 'parser',
@@ -568,7 +568,7 @@ test('a deployed commit that fails its own tests is deployed, and flagged on the
   // Locked over a sample whose order is 2, which then becomes 1, so the test fails at every commit with the changed sample.
   await api.put(`/api/areas/shared/tests/orders-keep-id${on}`, {
     name: 'orders keep their id',
-    pipeline: 'orders',
+    pipeline: 'pipeline-2tj1hrww',
     sample: 'orders-sample',
     fields: ['id'],
     rows: [0],
@@ -585,9 +585,27 @@ test('a deployed commit that fails its own tests is deployed, and flagged on the
   const failing = admin
     .getByRole('list', { name: 'Test failing', exact: true })
     .getByRole('listitem')
-    .filter({ has: admin.getByText('orders', { exact: true }) });
+    .filter({ has: admin.getByRole('link', { name: 'Normalize orders', exact: true }) });
   await expect(failing).toContainText('a test fails at the deployed commit', { timeout: 30_000 });
   await expect(failing).toContainText('"orders keep their id"');
+
+  // The leader writes its own logs into its store about once a second.
+  const began = async () => (await api.get('/api/logs?pipeline=Normalize+orders&q=began')).rows;
+  await expect.poll(began).toHaveLength(1);
+  // The log calls the pipeline what the pages do, so its name finds the line, and its id is a field of its own.
+  await goto(admin, leader, '#/status/logs?pipeline=Normalize+orders');
+  const line = admin.getByRole('row').filter({ hasText: 'an issue began' });
+  await expect(line).toContainText('Normalize orders', { timeout: 30_000 });
+  await line.getByRole('button', { name: /fields/ }).click();
+  await expect(admin.getByText('deployFailsTests')).toBeVisible();
+  await expect(line).toContainText(/pipeline_id\s*pipeline-2tj1hrww/);
+
+  // Clicking its name asks for that pipeline. Pressing Enter asks for the name in the box.
+  await line.getByRole('button', { name: 'Normalize orders' }).click();
+  await expect(admin).toHaveURL(/pipelineId=pipeline-2tj1hrww/);
+  await admin.getByRole('combobox', { name: 'Search the logs' }).press('Enter');
+  await expect(admin).toHaveURL(/pipeline=Normalize\+orders$/);
+  await expect(line).toBeVisible();
 });
 
 test('a review shows what each test checks, and a failing one says which row and field broke', async ({

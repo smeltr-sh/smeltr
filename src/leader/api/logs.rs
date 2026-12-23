@@ -28,8 +28,10 @@ pub(crate) struct LogsQuery {
     source: Option<String>,
     /// The destination whose lines are asked for, by the id its author gave it.
     destination: Option<String>,
-    /// The pipeline whose lines are asked for, by the id its author gave it.
+    /// The pipeline whose lines are asked for, by the name it had when the line was logged.
     pipeline: Option<String>,
+    /// Which pipeline of that name, by its id.
+    pipeline_id: Option<String>,
     /// Matched anywhere in the message.
     q: Option<String>,
     since_millis: Option<i64>,
@@ -137,6 +139,7 @@ pub(crate) async fn get_logs(
                     ("source", &query.source),
                     ("destination", &query.destination),
                     ("pipeline", &query.pipeline),
+                    ("pipeline_id", &query.pipeline_id),
                 ]
                 .into_iter()
                 .filter_map(|(field, id)| Some((field, id.as_deref()?)))
@@ -519,6 +522,27 @@ mod logs_endpoint_tests {
             back.next_after.is_none(),
             "walked back to the head, so there is nothing newer to offer"
         );
+    }
+
+    /// Two pipelines may share a name, and an id tells them apart.
+    #[tokio::test]
+    async fn a_pipelines_id_tells_two_of_one_name_apart() {
+        let state = state();
+        let lines = [(0, "p-1"), (1, "p-2")].map(|(seq, id)| {
+            let mut line = said(seq, "info", ("pipelines", "ran"), id);
+            line.fields = [("pipeline", "Normalize"), ("pipeline_id", id)]
+                .map(|(name, value)| (name.into(), crate::heartbeat::FieldValueDto::Str(value.into())))
+                .into();
+            line
+        });
+        state.registry.record_logs("w-1", 3, None, &lines);
+        let query = LogsQuery {
+            pipeline: Some("Normalize".into()),
+            pipeline_id: Some("p-1".into()),
+            ..Default::default()
+        };
+        let rows = get(&state, query).await.rows;
+        assert_eq!(rows.iter().map(|r| &r.message).collect::<Vec<_>>(), ["p-1"]);
     }
 
     /// The same question at the other end: a filter whose rows number exactly one page has nothing below it,
