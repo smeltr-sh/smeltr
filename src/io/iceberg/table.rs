@@ -1218,7 +1218,7 @@ impl IcebergCommitter {
         self.file_schema(schema)
     }
 
-    /// The properties the table does not set of those that ask for a bloom filter on each of `columns`.
+    /// Of the properties that ask for a bloom filter on each of `columns`, those the table does not set.
     fn missing_filters(&self, columns: &BTreeSet<String>) -> BTreeMap<String, String> {
         let set = &self.fit.metadata.properties;
         (filters_on(columns).into_iter())
