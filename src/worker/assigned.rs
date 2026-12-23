@@ -446,8 +446,8 @@ struct Assignee {
 }
 
 impl DeployedSource {
-    /// A source every worker reads. It is opened here, so a deployment that has started listens on its ports; one that
-    /// cannot be is tried again by the first poll, which reports why.
+    /// A source every worker reads. It is opened here, so a deployment that has started listens on its ports. If it
+    /// cannot be opened, the first poll tries again and reports why.
     pub(crate) fn unassigned(open: Opener) -> DeployedSource {
         let mut source = DeployedSource::new(None, open, Some(Progress::default()));
         let _ = source.open_due();
@@ -519,7 +519,8 @@ impl Source for DeployedSource {
         timeout: Duration,
     ) -> Result<Vec<SourceRecord>, IoError> {
         self.follow();
-        // Opened just now, it is read from the next poll: its reader first asks for its filler and sets its headers.
+        // A source opened just now is read from the next poll: its reader first asks for its filler and sets its
+        // headers.
         if self.open_due()? {
             return Ok(Vec::new());
         }
@@ -592,7 +593,8 @@ impl Source for DeployedSource {
         self.inner.as_ref().map_or(0, |s| s.waiting())
     }
 
-    /// None of it while a single-worker source is not open, so what it held before a revoke does not stand.
+    /// 0 while a single-worker source is not open, so the bytes it held before its assignment was revoked are not still
+    /// reported.
     fn held_bytes(&self) -> Option<u64> {
         let held = self.inner.as_ref().and_then(|s| s.held_bytes());
         held.or(self.assignee.as_ref().map(|_| 0))

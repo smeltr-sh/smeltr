@@ -215,7 +215,7 @@ pub struct Reader {
     /// Asked before each poll: whether the source should copy its records' headers. Never, until
     /// [`Reader::with_headers`] says otherwise.
     wants_headers: Box<dyn Fn() -> bool + Send>,
-    /// The lane transform threads fill this source's batches in, and a batch's most bytes ([`Reader::with_lane`]).
+    /// The lane transform threads fill this source's batches in, and the most bytes in one batch.
     lane: Option<(Arc<Lane>, usize)>,
     /// Where transform threads take room to fill this source's batches, when they fill them.
     /// The reader then polls nothing: it keeps the books and serves the source.
