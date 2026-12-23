@@ -16,6 +16,7 @@ import {
 } from '../moves/admin';
 import { conversationLink, openAgent, openConversation } from '../moves/agent';
 import { fullChain } from '../moves/certificates';
+import { drag } from '../moves/docs';
 import { issuedFor } from '../acme';
 import { openSettings, routeFrom, showExceptions } from '../moves/routes';
 
@@ -743,6 +744,28 @@ test('a field a person tabs to stops above the Save bar riding on the agent pane
   const field = (await exceptions.boundingBox())!;
   const bar = (await admin.locator('.save-bar').boundingBox())!;
   expect(field.y + field.height).toBeLessThan(bar.y + 1);
+});
+
+test('the agent panel drags taller within limits, and keeps its height', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await agentsOn(api);
+  await goto(admin, leader, '#/admin/secrets');
+  await admin.reload();
+  await admin.getByRole('button', { name: 'Agent panel', exact: true }).click();
+  const agent = admin.getByRole('complementary', { name: 'Agent' });
+  const edge = agent.getByRole('separator', { name: 'Resize the agent panel' });
+  const height = async () => Math.round((await agent.boundingBox())!.height);
+  const window = admin.viewportSize()!.height;
+  await drag(admin, edge, 700, 0);
+  expect(await height()).toBe(window * 0.8);
+  await drag(admin, edge, 700, window / 2);
+  expect(await height()).toBe(window / 2);
+  await admin.reload();
+  await expect(agent).toBeVisible();
+  expect(await height()).toBe(window / 2);
 });
 
 test("Single sign-on's Issuer URL says what is wrong once it is left", async ({
