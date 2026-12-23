@@ -1789,7 +1789,8 @@ mod tests {
         pub(super) metadata_files: Option<Arc<InMemory>>,
         /// Whether those files are compressed with gzip.
         pub(super) compressed: bool,
-        /// An update another writer commits after a snapshot's commit was sent, and before it lands.
+        /// An update another writer commits after a snapshot's commit was sent, and before it lands. That snapshot's
+        /// commit takes none of `faults`.
         pub(super) meanwhile: Option<Value>,
     }
 
@@ -1955,12 +1956,13 @@ mod tests {
                     return (503, json!({}));
                 }
                 let adds_snapshot = |body: &Value| body["updates"][0]["action"] == "add-snapshot";
-                if let Some(update) = fake.meanwhile.take_if(|_| adds_snapshot(&body)) {
+                let meanwhile = fake.meanwhile.take_if(|_| adds_snapshot(&body));
+                if let Some(update) = &meanwhile {
                     fake.log_metadata();
-                    apply(fake.table.as_mut().unwrap(), &update, 0);
+                    apply(fake.table.as_mut().unwrap(), update, 0);
                     fake.commits += 1;
                 }
-                let fault = if fake.faults.is_empty() {
+                let fault = if fake.faults.is_empty() || meanwhile.is_some() {
                     None
                 } else {
                     Some(fake.faults.remove(0))
@@ -3020,10 +3022,13 @@ mod tests {
             let snapshot = committer.fit.metadata.current_snapshot().unwrap().snapshot_id;
             fake.lock().compressed = compressed;
             fake.lock().meanwhile = Some(recomputed(&committer, snapshot, 0..1010));
+            // The catalog refuses to set the entry again, then answers that it is unavailable, then sets it.
+            fake.lock().faults = vec![Fault::Refused, Fault::Dropped];
 
             let files = [sketched(file(&committer, &[], 10), 1, 1010..1020)];
             let said = crate::logs::said(|| committer.commit(&files).unwrap());
             assert!(said.iter().all(|(_, _, name, _)| name != "statistics_lost"), "{said:?}");
+            assert!(fake.lock().faults.is_empty(), "the entry was set at the third try");
             // The commit did not read the other writer's file: its entry is listed beside the commit's own.
             assert_eq!((counted(&fake, 1).as_deref(), entries(&fake)), (Some("20"), 2));
 
