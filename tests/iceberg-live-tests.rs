@@ -451,7 +451,7 @@ fn live_twenty_workers_create_a_table_change_it_and_commit_at_once() {
         )])
     };
     let (narrow, wide) = (plan("n: i64;"), plan("n: i64; host: str;"));
-    let open = |plan: &Plan| open(&polaris, writer.clone(), &namespace, "shared", &[], plan);
+    let open = |plan: &Plan| open(&polaris, writer.clone(), &namespace, "shared", &[], 2, plan);
 
     let first = harness::at_once(0..20, |_| open(&narrow));
     let first = harness::at_once(first, |mut d| {
