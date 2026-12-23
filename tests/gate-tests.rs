@@ -2831,12 +2831,8 @@ fn an_account_is_given_roles_that_exist_and_may_share_a_name() {
     );
     assert_eq!(status, 422, "{body}");
     let id = key_account(&leader, &op, serde_json::json!({ "displayName": "importer" }));
-    let (status, body) = leader.patch_as(
-        &op,
-        &format!("/api/accounts/{id}"),
-        serde_json::json!({ "displayName": "renamed", "enabled": false }),
-    );
-    assert_eq!(status, 422, "{body}");
+    let (status, body) = leader.patch_as(&op, &format!("/api/accounts/{id}"), serde_json::json!({}));
+    assert_eq!(status, 422, "a change of nothing: {body}");
     let (_, roster) = leader.get_as(&op.session, "/api/accounts");
     let local = roster["accounts"][0]["id"].as_str().unwrap().to_string();
     let (status, body) = leader.patch_as(
@@ -3013,6 +3009,53 @@ fn every_account_is_renamed_and_disabled_alike() {
     };
     leader.recorded(&op.session, |events| {
         (count(events, "account-rename"), count(events, "account-disable")) == (2, 2)
+    });
+}
+
+/// Several fields in one request change together, or not at all when one is refused, with a security event for each.
+#[test]
+fn an_account_changes_several_fields_together_or_none() {
+    let leader = start("account-several-fields");
+    let op = operator(&leader);
+    let id = key_account(&leader, &op, serde_json::json!({ "displayName": "exporter" }));
+    let (key, _) = key_for(&leader, &op, &id);
+    let (status, changed) = leader.patch_as(
+        &op,
+        &format!("/api/accounts/{id}"),
+        serde_json::json!({ "displayName": "renamed", "roles": ["administrator"], "enabled": false }),
+    );
+    assert_eq!(status, 200, "{changed}");
+    assert_eq!(changed["displayName"], "renamed");
+    assert_eq!(changed["roles"], serde_json::json!(["administrator"]));
+    assert_eq!(changed["enabled"], false);
+    let (status, _) = with_key(&leader, &key, "GET", "/api/accounts", None);
+    assert_eq!(status, 403, "a disabled account's key");
+
+    let account = || leader.get_as(&op.session, "/api/accounts").1["accounts"][0].clone();
+    let before = account();
+    let admin = before["id"].as_str().unwrap().to_string();
+    let (status, body) = leader.patch_as(
+        &op,
+        &format!("/api/accounts/{admin}"),
+        serde_json::json!({ "displayName": "gone", "enabled": false }),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(account(), before, "a refused change left something behind");
+
+    leader.recorded(&op.session, |events| {
+        let outcomes = |subject: &str, action: &str| -> Vec<String> {
+            events
+                .iter()
+                .filter(|e| e["action"] == action && e.get("subject_id").is_some_and(|id| id == subject))
+                .map(|e| e["outcome"].clone())
+                .collect()
+        };
+        ["account-rename", "account-access", "account-disable"]
+            .iter()
+            .all(|action| outcomes(&id, action) == ["ok"])
+            && ["account-rename", "account-disable"]
+                .iter()
+                .all(|action| outcomes(&admin, action) == ["refused"])
     });
 }
 

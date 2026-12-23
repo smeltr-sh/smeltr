@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use crate::leader::access::{Access, Role, given_by};
 use crate::leader::envelope::Envelope;
 use crate::leader::store::{
-    AccountError, Actor, AuthSource, NewLocalUser, Store, StoreError, StoredSettings, UserRecord,
+    AccountChange, AccountError, Actor, AuthSource, NewLocalUser, Store, StoreError, StoredSettings, UserRecord,
 };
 use crate::leader::{accounts, blocking, sessions};
 
@@ -285,11 +285,8 @@ pub struct PatchRequest {
     pub roles: Option<Vec<String>>,
 }
 
-/// `PATCH /api/accounts/{id}`.
-///
-/// One field at a time. Each is its own store write, so a request carrying two could land the first and be
-/// refused on the second -- a caller told `409` while the display name had already changed. A refusal before
-/// anything is written is the honest answer, and no screen asks for two at once.
+/// `PATCH /api/accounts/{id}`: change any of an account's display name, roles and enabled state, all of them or, when
+/// one is refused, none.
 ///
 /// Roles are given to a local or key account. An OIDC account's roles are its provider's groups'.
 pub async fn patch_account(
@@ -298,69 +295,56 @@ pub async fn patch_account(
     Path(id): Path<String>,
     Json(request): Json<PatchRequest>,
 ) -> Response {
-    let named = [
-        request.display_name.is_some(),
-        request.enabled.is_some(),
-        request.roles.is_some(),
-    ];
-    if named.iter().filter(|&&n| n).count() != 1 {
+    let mut changes = Vec::new();
+    if let Some(name) = &request.display_name {
+        match display_name(name) {
+            Ok(name) => changes.push(AccountChange::DisplayName(name)),
+            Err(why) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, why),
+        }
+    }
+    if let Some(roles) = request.roles {
+        match known_roles(&auth, roles).await {
+            Ok(roles) => changes.push(AccountChange::Roles(roles)),
+            Err(response) => return *response,
+        }
+    }
+    changes.extend(request.enabled.map(AccountChange::Enabled));
+    if changes.is_empty() {
         return refuse(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "change one of display name, enabled or roles in each request",
+            "give at least one of displayName, enabled or roles",
         );
     }
 
-    if let Some(roles) = request.roles {
-        let roles = match known_roles(&auth, roles).await {
-            Ok(roles) => roles,
-            Err(response) => return *response,
-        };
-        let event = accounts::event_for(&actor, "account-access", &id, "ok");
-        let store = auth.store.clone();
-        let target = id.clone();
-        match store_call(move || store.change_access(&target, &roles, &event)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                accounts::record_async(auth.store.clone(), &actor, "account-access", &id, "refused").await;
-                return account_error(e);
+    let changes: Vec<_> = changes
+        .into_iter()
+        .map(|change| {
+            let event = accounts::event_for(&actor, change.action(), &id, "ok");
+            (change, event)
+        })
+        .collect();
+    let store = auth.store.clone();
+    let target = id.clone();
+    let outcome = store_call(move || {
+        let outcome = store.change_account(&target, &changes)?;
+        if outcome.is_err() {
+            for (_, mut event) in changes {
+                event.outcome = "refused".to_string();
+                store.record_security_event(&event);
             }
-            Err(response) => return *response,
         }
+        Ok(outcome)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return account_error(e),
+        Err(response) => return *response,
     }
-
-    if let Some(name) = &request.display_name {
-        let name = match display_name(name) {
-            Ok(name) => name,
-            Err(why) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, why),
-        };
-        let event = accounts::event_for(&actor, "account-rename", &id, "ok");
-        let store = auth.store.clone();
-        let target = id.clone();
-        match store_call(move || store.set_display_name(&target, &name, &event)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return account_error(e),
-            Err(response) => return *response,
-        }
-    }
-
-    if let Some(enabled) = request.enabled {
-        let action = if enabled { "account-enable" } else { "account-disable" };
-        let event = accounts::event_for(&actor, action, &id, "ok");
-        let store = auth.store.clone();
-        let target = id.clone();
-        match store_call(move || store.set_user_enabled(&target, enabled, &event)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                accounts::record_async(auth.store.clone(), &actor, action, &id, "refused").await;
-                return account_error(e);
-            }
-            Err(response) => return *response,
-        }
-        // Disabling moved the generation, so no session issued before it is admitted again -- not even after the
-        // account is re-enabled. This frees what the process is still holding for them.
-        if !enabled {
-            auth.sessions.remove_all_for(&id);
-        }
+    // Disabling moved the generation, so no session issued before it is admitted again -- not even after the
+    // account is re-enabled. This frees what the process is still holding for them.
+    if request.enabled == Some(false) {
+        auth.sessions.remove_all_for(&id);
     }
 
     current_account(&auth, &id).await
