@@ -1,0 +1,157 @@
+# Review user-visible text in opened and updated pull requests for clarity and human readability.
+# Requires the `GEMINI_API_KEY` repository secret; skips quietly if it is not configured.
+# Optional repository variable `GEMINI_MODEL` overrides the default model.
+name: Copy review
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: copy-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Review user-visible text with Gemini
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash' }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.request
+
+          api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+          if not api_key:
+              print("::notice::GEMINI_API_KEY secret is not configured; skipping copy review.")
+              sys.exit(0)
+
+          repo = os.environ["REPO"]
+          pr = os.environ["PR_NUMBER"]
+          head_sha = os.environ["HEAD_SHA"]
+          model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+          marker = f"<!-- copy-review:{head_sha} -->"
+
+          # Skip if we already commented on this exact commit.
+          comments_raw = subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/issues/{pr}/comments", "--paginate", "--jq", ".[].body"],
+              text=True,
+          )
+          if marker in comments_raw:
+              print(f"Already reviewed commit {head_sha[:8]}; skipping.")
+              sys.exit(0)
+
+          full_diff = subprocess.check_output(
+              ["gh", "pr", "diff", pr, "-R", repo],
+              text=True,
+              errors="replace",
+          )
+
+          # Keep only diffs for files that can contain user-visible text.
+          prefixes = ("gui-frontend/src/", "src/", "website/", "docs/")
+          skip_parts = (".test.", ".spec.", "__tests__/", "THIRD-PARTY-NOTICES")
+          chunks = []
+          current = []
+          keep = False
+          for line in full_diff.splitlines(keepends=True):
+              if line.startswith("diff --git "):
+                  if keep and current:
+                      chunks.append("".join(current))
+                  current = [line]
+                  parts = line.strip().split()
+                  path = parts[3][2:] if len(parts) >= 4 and parts[3].startswith("b/") else ""
+                  keep = path.startswith(prefixes) and not any(s in path for s in skip_parts)
+              else:
+                  current.append(line)
+          if keep and current:
+              chunks.append("".join(current))
+
+          relevant_diff = "".join(chunks).strip()
+          if not relevant_diff:
+              print("No user-visible text files changed; skipping.")
+              sys.exit(0)
+
+          max_chars = 60_000
+          if len(relevant_diff) > max_chars:
+              relevant_diff = relevant_diff[:max_chars] + "\n\n... (diff truncated)\n"
+
+          prompt = f"""Review ONLY user-visible text added or changed in this pull request diff for clarity and human readability.
+
+          What counts as user-visible text:
+          - GUI strings, labels, tooltips, warnings, empty states (`gui-frontend/src/`)
+          - User-facing errors and CLI/API messages (`src/`)
+          - Release notes (`website/src/lib/releases.json`) and docs/website copy (`website/`, `docs/`)
+
+          Rules:
+          - Judge every changed string by one test: would a smart, busy human understand it on the first read?
+          - Flag awkward phrasing, unnecessary jargon, wordiness, robotic/stilted wording, vague errors that don't tell the user what to do, or ambiguous labels.
+          - Do NOT be pedantic. Do NOT nitpick grammar when a sentence already reads naturally.
+          - Do NOT comment on code logic, architecture, internal comments, tests, line counts, or formatting.
+          - Ignore strings that are unchanged context lines.
+          - Keep suggestions short and actionable: a tight before -> after bullet with the file path and at most a 1-line reason. No preamble, no essays, no "What I checked" section.
+          - If there are no suggestions that genuinely improve clarity, respond with EXACTLY: NO_SUGGESTIONS
+
+          Output format when there are suggestions:
+          Copy suggestions (clarity):
+          - `<file>`: "<before>" → "<after>" (<short reason>)
+
+          Diff:
+          ```diff
+          {relevant_diff}
+          ```"""
+
+          payload = json.dumps({
+              "contents": [{"parts": [{"text": prompt}]}],
+              "generationConfig": {"temperature": 0.2},
+          }).encode("utf-8")
+
+          url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+          req = urllib.request.Request(
+              url,
+              data=payload,
+              headers={
+                  "Content-Type": "application/json",
+                  "x-goog-api-key": api_key,
+              },
+              method="POST",
+          )
+
+          try:
+              with urllib.request.urlopen(req, timeout=90) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+          except urllib.error.HTTPError as e:
+              body = e.read().decode("utf-8", errors="replace")[:500]
+              print(f"::error::Gemini API HTTP {e.code}: {body}")
+              sys.exit(1)
+
+          candidates = data.get("candidates") or []
+          parts = (candidates[0].get("content") or {}).get("parts") or [] if candidates else []
+          text = "".join(p.get("text", "") for p in parts).strip()
+
+          if not text or text == "NO_SUGGESTIONS" or text.strip("` \n") == "NO_SUGGESTIONS":
+              print("No copy suggestions worth posting.")
+              sys.exit(0)
+
+          body = f"{marker}\n{text}\n\n---\n_Generated by Gemini_\n"
+          subprocess.run(
+              ["gh", "pr", "comment", pr, "-R", repo, "--body", body],
+              check=True,
+          )
+          print(f"Posted copy suggestions on PR #{pr}.")
+          PY
