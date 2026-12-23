@@ -58,6 +58,12 @@ test('a search opens the section it matched, and the contents any page', async (
   await search.fill('API settings');
   await expect(first).toContainText('API reference');
   await expect(first.locator('.entry').first()).toContainText('/api/settings/');
+  const hits = panel(admin).locator('.hit');
+  await expect(hits).toHaveCount(10);
+  await panel(admin).getByRole('button', { name: 'Show more' }).click();
+  await expect(hits).toHaveCount(20);
+  await search.fill('settings');
+  await expect(hits).toHaveCount(10);
   await search.fill('!!!');
   await expect(panel(admin).getByText('No results. Try different words')).toBeVisible();
   await search.press('Escape');

@@ -6,6 +6,7 @@
 -->
 <script lang="ts">
   import { docsPage } from './api';
+  import Button from './Button.svelte';
   import CrossButton from './CrossButton.svelte';
   import Divider from './Divider.svelte';
   import { docs, follow, groupOf, partsOf, settingId, SITE } from './docs.svelte';
@@ -22,10 +23,13 @@
   const SETTLE_MS = 150;
   /** The most sections a result shows before the rest are folded. */
   const SHOWN = 3;
+  /** How many pages a search shows at first, and how many each Show more adds. */
+  const PAGES = 10;
 
   let panel = $state<HTMLElement>();
   let body = $state<HTMLElement>();
   let results = $state.raw<Result[] | null>(null);
+  let limit = $state(PAGES);
 
   const at = $derived(docs.at);
   const query = $derived(docs.query.trim());
@@ -43,6 +47,7 @@
 
   $effect(() => {
     const asked = query;
+    limit = PAGES;
     if (!asked) {
       results = null;
       return;
@@ -171,7 +176,7 @@
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
     <div onclick={follow}>
       {#if query}
-        {#each results ?? [] as result (result.url)}
+        {#each results?.slice(0, limit) ?? [] as result (result.url)}
           {@const path = placeOf(result.url)}
           {@const sections = result.sub_results.filter((s) => s.url.includes('#'))}
           <div class="hit">
@@ -197,6 +202,11 @@
         {:else}
           {#if results}<p class="dim">No results. Try different words or browse Contents.</p>{/if}
         {/each}
+        {#if results && results.length > limit}
+          <div class="row">
+            <Button class="compact" onclick={() => (limit += PAGES)}>Show more</Button>
+          </div>
+        {/if}
       {:else if docs.contents}
         {@render entry({ href: '/docs', title: 'Overview' })}
         {#each docsGroups as g (g.title)}
@@ -345,6 +355,12 @@
   .hit {
     padding: 0.6rem 0;
     border-bottom: 1px solid var(--border);
+  }
+
+  .row {
+    display: flex;
+    justify-content: center;
+    padding-top: 0.6rem;
   }
 
   .hit > a:first-child {
