@@ -5172,6 +5172,9 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
     'catalog',
   );
   await dialog.getByRole('textbox', { name: /^storage region/ }).fill('eu-west-1');
+  const version = dialog.getByRole('combobox', { name: /^format version/ });
+  await expect(version).toHaveValue('2');
+  await version.selectOption('3');
   // The counts are a switch of their own, on until the form turns it off.
   const counts = dialog.getByRole('switch', { name: 'count distinct values' });
   await expect(counts).toBeChecked();
@@ -5207,6 +5210,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
       tokenUrl: 'https://auth.example.com/oauth2/token',
       scope: 'PRINCIPAL_ROLE:ALL',
       region: 'eu-west-1',
+      formatVersion: 3,
       countDistinctValues: false,
     },
   ]);

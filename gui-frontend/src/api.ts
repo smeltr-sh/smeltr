@@ -781,6 +781,8 @@ export type DestinationSettings =
       exceptions?: ExceptionsDto;
       /** The partition spec a created table takes: `host`, `day(ts)`, `bucket(16, id)`, `truncate(4, name)`. */
       partitionBy?: string[];
+      /** The format version a created table takes. Absent is 2. */
+      formatVersion?: 2 | 3;
       /** How each Parquet file compresses its columns. Absent is `zstd`. */
       compression?: Compression;
       compressionLevel?: number;

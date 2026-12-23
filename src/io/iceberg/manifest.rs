@@ -20,8 +20,10 @@ use std::collections::{BTreeMap, HashMap};
 use apache_avro::types::Value;
 use apache_avro::{Codec, DeflateSettings, Reader, Schema as AvroSchema, Writer};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use parquet::basic::LogicalType;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::DEFAULT_STATISTICS_TRUNCATE_LENGTH;
+use parquet::schema::types::Type as SchemaType;
 use serde_json::{Value as Json, json};
 
 use crate::io::table::{self, Bound};
@@ -361,8 +363,8 @@ struct FieldSummary {
 }
 
 /// Returns column statistics from a Parquet footer, each column's as `metrics` allows. A leaf without an Iceberg field
-/// id is skipped; a leaf inside a list or a map has sizes and counts but no bounds, and so does a leaf whose row groups
-/// do not all carry min and max.
+/// id is skipped, except a variant's metadata leaf, whose counts are the variant's. A leaf inside a list or a map has
+/// sizes and counts but no bounds, and so does a leaf whose row groups do not all carry min and max.
 pub(crate) fn stats(metadata: &ParquetMetaData, schema: &Schema, metrics: &Metrics) -> Stats {
     let mut types = HashMap::new();
     bounded_types(&schema.fields, &mut types);
@@ -371,10 +373,10 @@ pub(crate) fn stats(metadata: &ParquetMetaData, schema: &Schema, metrics: &Metri
     for column in 0..columns {
         let descr = metadata.file_metadata().schema_descr().column(column);
         let info = descr.self_type().get_basic_info();
-        if !info.has_id() {
+        let variant = variant_id(metadata.file_metadata().schema(), descr.path().parts());
+        let Some(id) = info.has_id().then(|| info.id()).or(variant) else {
             continue;
-        }
-        let id = info.id();
+        };
         let mode = metrics.mode(id);
         if mode == MetricsMode::None {
             continue;
@@ -382,7 +384,10 @@ pub(crate) fn stats(metadata: &ParquetMetaData, schema: &Schema, metrics: &Metri
         let ty = types.get(&id);
         let kind = ty.and_then(Primitive::kind);
         let leaf = table::column_stats(metadata, column, kind.as_ref());
-        stats.column_sizes.insert(id, leaf.size);
+        // A variant is given no column size, as Iceberg's own writer gives it none.
+        if variant.is_none() {
+            stats.column_sizes.insert(id, leaf.size);
+        }
         stats.value_counts.insert(id, leaf.values);
         if let Some(nulls) = leaf.nulls {
             stats.null_value_counts.insert(id, nulls);
@@ -397,6 +402,19 @@ pub(crate) fn stats(metadata: &ParquetMetaData, schema: &Schema, metrics: &Metri
         }
     }
     stats
+}
+
+/// The field id of the variant column whose metadata is the leaf at `path` of `file`. `None` for any other leaf. A
+/// variant's own leaves have no ids, and its metadata is null just where the variant is.
+fn variant_id(file: &SchemaType, path: &[String]) -> Option<i32> {
+    let (leaf, group) = path.split_last()?;
+    let mut node = file;
+    for name in group {
+        node = node.get_fields().iter().find(|field| field.name() == name)?;
+    }
+    let info = node.get_basic_info();
+    let is_variant = matches!(info.logical_type_ref(), Some(LogicalType::Variant(_)));
+    (leaf == "metadata" && is_variant && info.has_id()).then(|| info.id())
 }
 
 /// The primitive columns of `fields`, walked through structs only: what is inside a list or a map has no bounds.
