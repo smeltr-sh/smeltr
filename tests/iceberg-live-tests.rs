@@ -959,10 +959,10 @@ fn live_a_table_gets_the_sort_order_its_rows_name() {
         }
         rows
     };
+    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
     // Each table's batches, with the order each names, and how many files are then of the table's order.
     for (table, first) in [("created", &["source.ip", "host"][..]), ("given", &[])] {
-        let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-        let mut d = open(&polaris, writer, &namespace, table, &[], 2, &plan);
+        let mut d = open(&polaris, writer.clone(), &namespace, table, &[], 2, &plan);
         deliver(d.as_mut(), 1, listing(first, &["c", "a", "b"]));
         deliver(d.as_mut(), 2, listing(&["source.ip", "host"], &["f", "d", "e"]));
 
