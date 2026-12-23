@@ -11,6 +11,7 @@
   import Advanced from './Advanced.svelte';
   import Help from './Help.svelte';
   import Field from './Field.svelte';
+  import { docsOfType, provideDocs } from './docs.svelte';
   import CompressionLevel from './CompressionLevel.svelte';
   import Nested from './Nested.svelte';
   import UrlField from './UrlField.svelte';
@@ -74,6 +75,8 @@
     /** What this leader's build can do with a Kafka client. */
     kafka: KafkaFacts;
   } = $props();
+
+  provideDocs(() => docsOfType('destination', destination.type));
 
   /** Properties set by hand: the security section's own are its business,
    * and Advanced's marker speaks only for what Advanced hides. */
@@ -545,7 +548,7 @@
         />
       </Field>
     {/each}
-    <Field field="deliveredWhen" label="delivered when">
+    <Field field="acknowledgement" label="delivered when">
       {#snippet help()}
         <em>indexed</em> needs the token's indexer acknowledgement on; <em>received</em>
         needs it off. Under <em>received</em>, smeltr does not send a batch again once Splunk
