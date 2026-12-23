@@ -1,0 +1,42 @@
+// The published index covers explicit operator and browser routes, excluding
+// the unknown-path fallback and the separate worker protocol.
+import { readFileSync } from 'node:fs';
+import catalog from '../src/lib/operator-api.json' with { type: 'json' };
+
+const read = (file) => readFileSync(new URL('../../src/leader/' + file, import.meta.url), 'utf8');
+const oidc = read('api/oidc.rs');
+const routed = new Set();
+for (const file of ['api.rs', 'api/certificates.rs', 'api/acme.rs']) {
+  const source = read(file)
+    .split('#[cfg(test)]')[0]
+    .replace(/\/\/[^\n]*/g, '');
+  for (const call of source.split(/\.route\s*\(/).slice(1)) {
+    const match = call.match(/^\s*(?:"([^"]+)"|oidc::(\w+))\s*,/);
+    if (!match) throw Error('Unrecognized route declaration in ' + file);
+    const route =
+      match[1] ?? oidc.match(new RegExp('const ' + match[2] + '[^=]*=\\s*"([^"]+)"'))?.[1];
+    if (!route) throw Error('Unknown path constant ' + match[2]);
+    // axum's {id} and {*path} are the reference's :id and *path.
+    const path = route.replace(/\{(\*?)(\w+)\}/g, (_, rest, name) => (rest || ':') + name);
+    if (!path.startsWith('/api/') || path === '/api/*rest') continue;
+    // Read only the method chain inside this route, including nested layers.
+    let depth = 1,
+      end = match[0].length;
+    for (; end < call.length && depth; end++) {
+      if (call[end] === '(') depth++;
+      if (call[end] === ')') depth--;
+    }
+    const methods = call
+      .slice(match[0].length, end)
+      .match(/\b(get|put|post|patch|delete)(?=\s*\()/g);
+    if (!methods) throw Error('Unrecognized method for ' + path);
+    for (const method of methods) routed.add(method.toUpperCase() + ' ' + path);
+  }
+}
+for (const op of catalog) {
+  const name = op.method + ' ' + op.path;
+  if (!routed.delete(name)) throw Error('Duplicate or stale API entry: ' + name);
+  if (!op.summary || !op.access) throw Error('Missing description or permission: ' + name);
+}
+if (routed.size) throw Error('Undocumented API operations: ' + [...routed].join(', '));
+console.log('Checked ' + catalog.length + ' API operations against the leader router.');
