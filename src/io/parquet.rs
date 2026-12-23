@@ -1690,7 +1690,7 @@ impl FileWriter {
         let held = |column: &ArrayRef| column.to_data().get_slice_memory_size().expect("a type Parquet holds");
         self.row_bytes += batch.columns().iter().map(held).sum::<usize>();
         self.held.push(batch);
-        if self.rows >= self.opening.sampled() {
+        if self.open.is_some() || self.rows >= self.opening.sampled() {
             self.opened();
         }
     }
@@ -1706,7 +1706,8 @@ impl FileWriter {
         open
     }
 
-    /// Bytes of the row group in progress: its pages, compressed, and what is not yet in a page, encoded.
+    /// Bytes of the row group in progress: its pages, compressed, and what is not yet in a page, encoded. Rows still
+    /// in `held` count at their size in Arrow.
     pub(crate) fn in_progress_bytes(&self) -> usize {
         let held: usize = self.held.iter().map(RecordBatch::get_array_memory_size).sum();
         held + self.open.as_ref().map_or(0, |open| open.writer.in_progress_size())
@@ -4695,6 +4696,7 @@ pub(crate) mod tests {
         writer.write_batch(docs(&writer, &[r#"{"a":1}"#]));
         assert!(!writer.take_row_group().is_empty());
         writer.write_batch(docs(&writer, &[r#"{"b":1}"#]));
+        assert!(writer.held.is_empty(), "an open file holds no rows");
         let (_, Written { metadata, .. }) = writer.finish();
         assert_eq!((leaves(&metadata).len(), metadata.num_row_groups()), (4, 2));
 
