@@ -9,10 +9,12 @@
     { id: 'deployment', title: 'Review and deployment' },
     { id: 'preview', title: 'Samples and previews' },
   ];
-  import catalog from '#lib/operator-api.json';
+  import operations from '#lib/operator-api.json';
+  import { listed } from '#lib/openapi.ts';
   import { afterNavigate } from '$app/navigation';
   import { tick } from 'svelte';
 
+  const catalog = operations.map((op) => ({ ...op, ...listed(op.method, op.path) }));
   type Operation = (typeof catalog)[number];
   const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
   const slug = (op: Operation) =>
