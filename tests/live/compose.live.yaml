@@ -440,6 +440,9 @@ services:
 
   mariadb:
     image: mariadb@sha256:1292844148b311e4ed4300022a996d39083f415a963e970cf47cad1b3b18e3a6
+    # The image stops if its first server takes over about 30 seconds to start, as it can with every service here
+    # starting at once. The healthcheck is the limit instead.
+    entrypoint: ["bash", "-c", "sed -i 's/{30..0}/{300..0}/' /usr/local/bin/docker-entrypoint.sh && exec docker-entrypoint.sh \"$$@\"", "--"]
     command: --innodb-buffer-pool-size=1G
     environment:
       MARIADB_ROOT_PASSWORD: smeltr-live-1
