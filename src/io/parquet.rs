@@ -1660,7 +1660,7 @@ impl FileWriter {
         self.sketching.update(&batch);
         self.rows += batch.num_rows() as u64;
         self.held.push(batch);
-        if self.rows >= self.opening.sampled() {
+        if self.open.is_some() || self.rows >= self.opening.sampled() {
             self.opened();
         }
     }
@@ -4625,6 +4625,7 @@ pub(crate) mod tests {
         writer.write_batch(docs(&writer, &[r#"{"a":1}"#]));
         assert!(!writer.take_row_group().is_empty());
         writer.write_batch(docs(&writer, &[r#"{"b":1}"#]));
+        assert!(writer.held.is_empty(), "an open file holds no rows");
         let (_, Written { metadata, .. }) = writer.finish();
         assert_eq!((leaves(&metadata).len(), metadata.num_row_groups()), (4, 2));
 
