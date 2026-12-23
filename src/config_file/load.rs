@@ -983,7 +983,7 @@ fn to_pipeline(
     let body = to_steps(steps, &mut step_ids, &mut held_step_ids, maps).map_err(in_pipeline)?;
     Ok(PipelineConfig {
         id,
-        name: dto.name.clone(),
+        name: dto.shown().to_string(),
         body,
         step_ids,
         lookup_tables: maps

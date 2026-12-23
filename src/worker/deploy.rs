@@ -276,7 +276,7 @@ fn run_reader_loop(
         std::thread::sleep(Duration::from_millis(10));
     }
     if !reader.drained() {
-        tracing::info!(name: "drain_incomplete", target: "pipelines", subject = %reader.source_id, "a source stopped with some in-flight batches uncommitted, so they are read again by the next deployment");
+        tracing::info!(name: "drain_incomplete", target: "pipelines", "a source stopped with some in-flight batches uncommitted, so they are read again by the next deployment");
     }
     reader.report_in_flight();
 }

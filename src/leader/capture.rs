@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::store::Actor;
 use crate::heartbeat::{CaptureBatch, CaptureEnd, CaptureInvitation, CaptureReport, CapturedRow};
 
 /// What bounds a capture, and what a caller may ask for. A request past a ceiling is clamped rather than refused.
@@ -148,8 +149,8 @@ enum WorkerState {
 
 struct Session {
     invitation: CaptureInvitation,
-    /// Who opened it, by `Actor::id`. A person holds one capture at a time.
-    owner: String,
+    /// Who opened it. A person holds one capture at a time.
+    owner: Actor,
     started: Instant,
     /// When it was last read ([`Captures::status`]), which keeps a finished capture held ([`HELD_IDLE`]).
     used: Instant,
@@ -232,7 +233,7 @@ struct Pasted {
 }
 
 impl Session {
-    fn new(invitation: CaptureInvitation, owner: String, config: Option<String>) -> Session {
+    fn new(invitation: CaptureInvitation, owner: Actor, config: Option<String>) -> Session {
         Session {
             stopped: false,
             invitation,
@@ -491,8 +492,8 @@ fn said(
 
 /// Who opened a capture, and the commit the fleet ran then, for a sample saved from it to record.
 pub struct Opened {
-    /// By `Actor::id`. A person holds one capture at a time.
-    pub owner: String,
+    /// A person holds one capture at a time.
+    pub owner: Actor,
     pub config: Option<String>,
 }
 
@@ -500,18 +501,13 @@ pub struct Opened {
 /// the oldest until `bytes` fits.
 fn make_room(
     sessions: &mut HashMap<String, Session>,
-    owner: &str,
+    owner: &Actor,
     held: &Arc<MemoryAccount>,
     bytes: usize,
 ) -> MemoryGrant {
-    let theirs: Vec<String> = sessions
-        .iter()
-        .filter(|(_, s)| s.owner == owner)
-        .map(|(id, _)| id.clone())
-        .collect();
-    for id in theirs {
-        sessions.remove(&id);
-        tracing::info!(name: "dropped_for_next", target: "captures", session = %id, owner, "a capture was dropped for its owner's next one");
+    for (_, dropped) in sessions.extract_if(|_, s| s.owner.id == owner.id) {
+        let _about = dropped.invitation.span().entered();
+        tracing::info!(name: "dropped_for_next", target: "captures", owner = dropped.owner.display_name, owner_id = dropped.owner.id, "Smeltr removed this capture because the same user started another one.");
     }
     sessions.values_mut().for_each(Session::settle);
     loop {
@@ -525,8 +521,9 @@ fn make_room(
         }
         let oldest = (sessions.iter().min_by_key(|(_, s)| s.started).map(|(id, _)| id.clone()))
             .expect("one capture fits what the leader holds of every capture");
-        let dropped = sessions.remove(&oldest).map(|s| s.owner).unwrap_or_default();
-        tracing::info!(name: "dropped_for_room", target: "captures", session = %oldest, owner = %dropped, "the oldest capture was dropped to make room for a new one");
+        let dropped = sessions.remove(&oldest).expect("the oldest was just found among them");
+        let _about = dropped.invitation.span().entered();
+        tracing::info!(name: "dropped_for_room", target: "captures", owner = dropped.owner.display_name, owner_id = dropped.owner.id, "the oldest capture was dropped to make room for a new one");
     }
 }
 
@@ -679,7 +676,7 @@ impl Captures {
     pub fn hold(
         &self,
         id: String,
-        owner: String,
+        owner: Actor,
         group: String,
         source: Option<String>,
         records: Vec<crate::io::RecordObject>,
@@ -852,7 +849,7 @@ impl Captures {
 
     /// Who opened `session`, by `Actor::id`.
     pub fn owner(&self, session: &str) -> Option<String> {
-        self.sessions.lock().get(session).map(|s| s.owner.clone())
+        self.sessions.lock().get(session).map(|s| s.owner.id.clone())
     }
 
     /// The capture `owner` holds, by its session id.
@@ -860,7 +857,7 @@ impl Captures {
         let sessions = self.sessions.lock();
         sessions
             .iter()
-            .find(|(_, s)| s.owner == owner)
+            .find(|(_, s)| s.owner.id == owner)
             .map(|(id, _)| id.clone())
     }
 
@@ -934,6 +931,11 @@ impl Captures {
         Some(s.status(session))
     }
 
+    /// What `session` captures, as its security events say it.
+    pub(crate) fn described(&self, session: &str) -> Option<String> {
+        Some(self.sessions.lock().get(session)?.invitation.to_string())
+    }
+
     /// Forget a session. Called when its records have been saved as a sample, or when whoever started it gave up.
     pub fn close(&self, session: &str) -> Option<CaptureStatus> {
         let mut sessions = self.sessions.lock();
@@ -947,10 +949,11 @@ impl Captures {
         let _pass =
             tracing::trace_span!(target: "captures", "a background pass", task = "drop finished captures").entered();
         let mut sessions = self.sessions.lock();
-        sessions.retain(|id, s| {
+        sessions.retain(|_, s| {
             let keep = (!s.done() || s.used.elapsed() < idle) && s.elapsed() < at_most;
             if !keep {
-                tracing::info!(name: "dropped_unread", target: "captures", session = %id, owner = %s.owner, "a capture nobody read was dropped");
+                let _about = s.invitation.span().entered();
+                tracing::info!(name: "dropped_unread", target: "captures", owner = s.owner.display_name, owner_id = s.owner.id, "a capture nobody read was dropped");
             }
             keep
         });
@@ -987,7 +990,7 @@ mod tests {
             expect(holding),
             Vec::new(),
             Opened {
-                owner: owner.to_string(),
+                owner: Actor::account(owner, owner),
                 config: None,
             },
         )
@@ -1134,7 +1137,7 @@ mod tests {
             Default::default(),
             Vec::new(),
             Opened {
-                owner: "s1".to_string(),
+                owner: Actor::account("s1", "s1"),
                 config: Some("54bf84a1".to_string()),
             },
         );

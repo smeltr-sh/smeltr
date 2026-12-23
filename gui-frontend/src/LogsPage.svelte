@@ -243,6 +243,7 @@
           label="Search the logs"
           placeholder="Search the messages"
           mono
+          enterSearches
         >
           {#snippet option(s)}
             <span class="visually-hidden">{s.label}</span>
@@ -291,6 +292,9 @@
                     go({
                       ...resetCursor(filters),
                       [o.name]: o.value,
+                      ...(o.name === 'pipeline' && {
+                        pipelineId: detail.find((d) => d.name === 'pipeline_id')?.value,
+                      }),
                     })}
                 >
                   {o.value}
