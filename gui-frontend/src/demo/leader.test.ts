@@ -291,19 +291,15 @@ describe('DemoLeader', () => {
     expect(asked).toEqual(['http://service/schemas/standards']);
   });
 
-  it('asks the service what the docs hold, its question in the query as the leader takes it', async () => {
+  it('asks the service for a page of the docs, its path in the query as the leader takes it', async () => {
     const asked: string[] = [];
     vi.stubGlobal('fetch', async (url: string) => {
       asked.push(url);
-      return new Response(JSON.stringify({ ok: true, errors: [], hits: [] }));
+      return new Response(JSON.stringify({ ok: true, errors: [] }));
     });
     const leader = demoLeader(recording(), () => RECORDED);
-    await leader.answer('GET', at('/api/docs?q=roll%20back'), null);
     await leader.answer('GET', at('/api/docs/page?whole=true&path=%2Fdocs'), null);
-    expect(asked).toEqual([
-      'http://service/docs?q=roll%20back',
-      'http://service/docs/page?whole=true&path=%2Fdocs',
-    ]);
+    expect(asked).toEqual(['http://service/docs/page?whole=true&path=%2Fdocs']);
   });
 
   it("asks the service for an object's connections over the groups that run it", async () => {
