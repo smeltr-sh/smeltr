@@ -525,15 +525,14 @@ pub(crate) fn deploy(
         let handle = MetricsHandle::new(registry.clone(), format!("egress-{}", d.id));
         // A paced Kafka producer is sized at build for the most its queue may hold, since librdkafka fixes its
         // queue's bound then; the egress queue holds it to the target from the first send.
-        let mut open: Opener<dyn crate::io::Destination> = {
+        let open: Opener<dyn crate::io::Destination> = {
             let (d, account, handle) = (d.clone(), account.clone(), handle.clone());
             let (secrets, topology) = (secrets.clone(), topology.clone());
             Box::new(move || {
                 crate::io::build_destination(&d, &account, handle.clone(), &secrets, topology.records.get(&d.id))
             })
         };
-        let client = open().map_err(|_| open);
-        let stage = Egress::start_or_open(d.id, &d.name, client, d.stall_after, queue_most, account, handle)
+        let stage = Egress::start_or_open(d.id, &d.name, Err(open), d.stall_after, queue_most, account, handle)
             .with_pool(ready.clone())
             .with_captures(captures.clone())
             .with_refusals(refusals.clone())
@@ -981,15 +980,27 @@ mod tests {
         (taken, port)
     }
 
+    /// A port nothing listens on.
+    fn free_port() -> u16 {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        free.local_addr().unwrap().port()
+    }
+
+    /// Waits until `holds`, and panics with `failed` once a minute has passed.
+    fn eventually(failed: &str, holds: &dyn Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !holds() {
+            assert!(Instant::now() < deadline, "{failed}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// A source that cannot open leaves the rest of its deployment running and says why, and is read once it can open.
     #[test]
     fn a_source_that_cannot_open_is_retried_while_the_others_run() {
         install_crypto_provider();
         let (taken, taken_port) = taken_port();
-        let port = {
-            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            free.local_addr().unwrap().port()
-        };
+        let port = free_port();
         let (es, delivered) = elasticsearch();
         let receiver = |id: &str, port: u16| {
             format!(
@@ -1014,13 +1025,6 @@ mod tests {
         let deployment = crate::worker::supervisor::start_deployment(&spec, &runtime)
             .unwrap_or_else(|e| panic!("a source that cannot open refused the deployment: {e}"));
 
-        let eventually = |what: &str, holds: &dyn Fn() -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while !holds() {
-                assert!(Instant::now() < deadline, "{what}");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        };
         let sent = |port: u16, body: &str| {
             ureq::post(format!("http://127.0.0.1:{port}/"))
                 .header("Authorization", "Bearer T")
@@ -1062,10 +1066,7 @@ mod tests {
     #[test]
     fn a_destination_that_cannot_be_built_is_reported_while_the_others_run() {
         install_crypto_provider();
-        let port = {
-            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            free.local_addr().unwrap().port()
-        };
+        let port = free_port();
         let (es, delivered) = elasticsearch();
         let mut spec = unanswered(
             "destination-cannot-be-built",
@@ -1094,13 +1095,6 @@ mod tests {
         let deployment = crate::worker::supervisor::start_deployment(&spec, &runtime)
             .unwrap_or_else(|e| panic!("a destination that cannot be built refused the deployment: {e}"));
 
-        let eventually = |what: &str, holds: &dyn Fn() -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while !holds() {
-                assert!(Instant::now() < deadline, "{what}");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        };
         let sent = ureq::post(format!("http://127.0.0.1:{port}/"))
             .header("Authorization", "Bearer T")
             .send("beside");
@@ -1116,6 +1110,25 @@ mod tests {
             })
         });
         stop_deployment(deployment);
+    }
+
+    /// A destination that is slow to open does not hold up the start: a Kafka destination waits five seconds for a broker
+    /// that does not answer.
+    #[test]
+    fn a_destination_slow_to_open_does_not_hold_up_the_start() {
+        let spec = unanswered(
+            "destination-slow-to-open",
+            &format!(
+                r#"[{{"id":"m","type":"socketReceiver","framing":"syslog","port":{},"allowFrom":["127.0.0.1"]}}]"#,
+                free_port()
+            ),
+            r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]}]"#,
+        );
+        let began = Instant::now();
+        let deployment = crate::worker::supervisor::start_deployment(&spec, &child::Runtime::default()).unwrap();
+        let took = began.elapsed();
+        stop_deployment(deployment);
+        assert!(took < Duration::from_secs(4), "the start took {took:?}");
     }
 
     /// A thread waiting to try again stops at once, so a source that cannot open does not hold up the next deployment.
