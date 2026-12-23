@@ -124,7 +124,7 @@ pub(crate) fn zstd_bytes(level: i32, block: Option<usize>) -> usize {
 }
 
 /// Bytes of one multipart part. A file that ends within one goes up as a single put.
-const PART_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const PART_BYTES: usize = 8 * 1024 * 1024;
 
 /// Bounds of the wait between retries of a failed commit.
 const BACKOFF_MIN: Duration = Duration::from_millis(200);

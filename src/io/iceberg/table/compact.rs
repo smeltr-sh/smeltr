@@ -39,38 +39,34 @@ impl IcebergMaintainer {
         let (data, deletes): (Vec<Listed>, Vec<Listed>) =
             listed.into_iter().partition(|l| l.entry.content == FileContent::Data);
         let deletes = Deletes::new(deletes, &fit.metadata);
-        let settings = WriteSettings::of(&fit.metadata.properties, &self.config);
-        let target = settings.file_bytes as u64;
+        let target = WriteSettings::of(&fit.metadata.properties, &self.config).file_bytes as u64;
         let small = (data.into_iter())
             .filter(|l| l.spec_id == fit.spec.spec_id)
             .map(|l| ((l.partition(), fit.sorted(&l)), l.entry.file_size_in_bytes as u64, l));
         let groups = compact::rewrites(small, target, maintenance);
-        let columns = with_field_ids(&ArrowSchema::empty(), &fit.schema)?
-            .0
-            .flattened_fields()
-            .len();
-        let most = |group: &[Listed]| {
-            if !fit.sorted(&group[0]) {
-                return group.len();
-            }
-            let largest = group.iter().map(|l| l.entry.file_size_in_bytes as u64).max();
-            let memory = &fit.objects.memory;
-            compact::merged_files(memory, settings.row_groups.bytes, columns, largest.unwrap_or(0))
+        let most = |group: &[Listed]| match fit.sorted(&group[0]) {
+            true => compact::MERGED_FILES,
+            false => group.len(),
         };
-        let groups: Vec<&[Listed]> = (groups.iter())
-            .flat_map(|group| group.chunks(most(group)))
-            // A file left over alone waits for the next run.
-            .filter(|group| group.len() > 1)
-            .collect();
+        let groups: Vec<&[Listed]> = groups.iter().flat_map(|group| group.chunks(most(group))).collect();
         let (mut rewritten, mut failed) = (0, None);
-        for group in groups {
-            let applying = (group.iter())
-                .map(|file| deletes.of(file))
-                .collect::<Result<Vec<_>, _>>();
-            match applying.and_then(|applying| self.rewrite(fit, &read, group, &applying)) {
-                Ok(committed) => rewritten += usize::from(committed),
-                // A group that fails does not stop the others.
-                Err(why) => failed = failed.or(Some(why)),
+        for mut group in groups {
+            // A file left over alone waits for the next run.
+            while group.len() > 1 {
+                let applying = (group.iter())
+                    .map(|file| deletes.of(file))
+                    .collect::<Result<Vec<_>, _>>();
+                match applying.and_then(|applying| self.rewrite(fit, &read, group, &applying)) {
+                    Ok((files, committed)) => {
+                        rewritten += usize::from(committed);
+                        group = &group[files..];
+                    }
+                    // A group that fails does not stop the others.
+                    Err(why) => {
+                        failed = failed.or(Some(why));
+                        break;
+                    }
+                }
             }
         }
         // The listed files are given back only once every group is rewritten or skipped.
@@ -78,15 +74,16 @@ impl IcebergMaintainer {
         failed.map_or(Ok(rewritten), Err)
     }
 
-    /// Rewrites `group`, read in `read`, without the rows `deletes` delete of each, into one file, and commits it in
-    /// their place. Gives whether the commit succeeded: false when another writer changed one of the files first.
+    /// Rewrites the first files of `group`, read in `read`, into one file without the rows that `deletes` delete, and
+    /// commits it in their place. Gives how many files it rewrote ([`Rewritten::inputs`]), and whether the commit
+    /// succeeded: false when another writer changed one of the files first.
     fn rewrite(
         &mut self,
         fit: &mut Fit,
         read: &Snapshot,
         group: &[Listed],
         deletes: &[Vec<&Listed>],
-    ) -> Result<bool, String> {
+    ) -> Result<(usize, bool), String> {
         let lineage = fit.metadata.next_row_id().is_some();
         let (written, _) = with_field_ids(&ArrowSchema::empty(), &fit.schema)?;
         let mut fields: Vec<Field> = written.fields().iter().map(|f| f.as_ref().clone()).collect();
@@ -125,6 +122,7 @@ impl IcebergMaintainer {
             subject: &self.subject,
         };
         let written = rewrite.write(writer)?;
+        let group = &group[..written.inputs];
         let sort_order_id = written.sorted.then_some(fit.order.id);
         let uri = fit.location.at(&written.key);
         let inputs: HashSet<&str> = group.iter().map(|f| f.entry.file_path.as_str()).collect();
@@ -146,16 +144,16 @@ impl IcebergMaintainer {
                 entry
             });
             let Some(snapshot) = fit.replace(snapshot_id, read, &inputs, entry, group)? else {
-                return Ok(false);
+                return Ok((group.len(), false));
             };
             let statistics = fit.statistics(&self.subject, &self.config, &snapshot, &[]);
             match fit.commit_snapshot(&mut self.catalog, &self.subject, &self.config, snapshot, statistics) {
-                Ok(()) => return Ok(true),
+                Ok(()) => return Ok((group.len(), true)),
                 Err(CommitFailure::Conflict) => {}
                 Err(CommitFailure::Unknown(why) | CommitFailure::Failed(why)) => return Err(why),
             }
             let Some(wait) = retry.next(&CommitError::Conflict, Instant::now()) else {
-                return Ok(false);
+                return Ok((group.len(), false));
             };
             std::thread::sleep(wait);
             *fit = self.read()?;
@@ -971,10 +969,16 @@ pub(super) mod tests {
             let table = fake.table.as_mut().unwrap();
             let column = table.schemas[0].fields.iter().find(|f| f.name == "id").unwrap().id;
             declare(table, 1, vec![field(column, "identity")]);
+            let target = ("write.target-file-size-bytes".to_string(), "67108864".to_string());
+            table.properties.extend([target]);
         }
         committer.reopen().unwrap();
-        commit_rows(&mut committer, &store, "a", &[3, 6]);
-        commit_rows(&mut committer, &store, "a", &[4, 5]);
+        // Ids no codec shrinks much, over a MiB of them in each file.
+        let mut rng = crate::fuzz::Rng::seeded(1);
+        let mut ids: Vec<i64> = (0..200_000).map(|_| rng.next_u64() as i64).collect();
+        ids.sort();
+        commit_rows(&mut committer, &store, "a", &ids);
+        commit_rows(&mut committer, &store, "a", &ids);
         let marks = |committer: &IcebergCommitter| {
             let live = live_files(committer);
             let mut marks: Vec<_> = data_of(&live, "a").iter().map(|e| e.sort_order_id).collect();
@@ -982,7 +986,7 @@ pub(super) mod tests {
             marks
         };
 
-        // Two columns of a MiB decoded in each of two files are more than this.
+        // The two sorted files are more than this, and the two unsorted ones are not.
         committer.fit.objects.memory = crate::memory_bank::MemoryBank::new(3 << 20).open(0);
         let said = crate::logs::said(|| committer.maintainer().maintain(Maintenance::Daily));
         let too_large =
