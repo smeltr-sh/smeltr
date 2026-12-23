@@ -158,7 +158,7 @@
   .dock {
     position: fixed;
     left: 0;
-    right: 0;
+    right: var(--docs-panel, 0);
     /* Above the agent panel while it is open. */
     bottom: var(--agent-panel, 0);
     z-index: 15;

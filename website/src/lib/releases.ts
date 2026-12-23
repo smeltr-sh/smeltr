@@ -1,7 +1,7 @@
 import notes from './releases.json';
 import { source } from './release.ts';
 import { categories } from './release-categories.js';
-import type { Group, Link } from './nav.ts';
+import type { Group, Link } from './docs-nav/nav.ts';
 
 /** A release's notes, as `releases.json` holds them. `date` is missing until the release ships. */
 export type Release = {
