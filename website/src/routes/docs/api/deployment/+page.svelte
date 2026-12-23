@@ -103,8 +103,8 @@
   <p>
     To roll back, a Deployer sends <code>POST /api/main/deploy</code> with a JSON object whose
     <code>commit</code>
-    is an earlier commit ID from main. Deploy the current tip of main through the same endpoint to
-    release the hold. Read history again and compare the target with
+    is an earlier commit ID from main. Deploy the current tip of main through the same endpoint to release
+    the hold. Read history again and compare the target with
     <a href="/docs/api/monitoring#health">worker health</a> before declaring recovery.
   </p>
   <p><a href="/docs/api/routes#deployment">Related methods and paths</a></p></GuideLayout
