@@ -191,7 +191,7 @@ impl Transform {
     /// reader hears of it before any of its units.
     fn fill(&self, i: usize) -> Option<Turn> {
         let lane = &self.lanes[i];
-        let filling = lane.fill.as_ref()?;
+        let filling = lane.fill.get()?;
         if !filling.gate.take() {
             return None;
         }

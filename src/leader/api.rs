@@ -58,6 +58,10 @@ pub mod worker_groups;
 /// knows can make it hold this much. Sign-in, enrollment and the worker routes keep axum's default.
 const PEOPLE_BODY_LIMIT: usize = 1 << 30;
 
+/// How long a request's body may pause before the request is refused. The time starts again whenever data arrives, so a
+/// large upload over a slow link finishes.
+const BODY_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Every route the leader serves: the operator routes behind `auth`'s gate, the worker and open routes beside them,
 /// and the GUI for any path that is not an API route. `certificates` is `None` on a leader serving plain HTTP.
 pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certificates::Tls>>) -> Router {
@@ -271,7 +275,7 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         .layer(axum::middleware::from_fn(gate::shape))
         .layer(axum::middleware::from_fn(gate::uncached));
     // Outside `shape`, which reads a refusal's body.
-    compressed(app)
+    with_body_layers(app)
         // Outermost, so every answer carries the browser hardening headers, the assets and the fallback included.
         .layer(axum::middleware::from_fn(gate::harden))
         .layer(axum::middleware::from_fn(gate::traced))
@@ -356,10 +360,7 @@ fn admin_router() -> Router<AppState> {
             "/api/enrollment-codes",
             get(enrollment_codes::list).post(enrollment_codes::mint),
         )
-        .route(
-            "/api/enrollment-codes/{id}",
-            axum::routing::delete(enrollment_codes::withdraw),
-        )
+        .route("/api/enrollment-codes/{id}", delete(enrollment_codes::withdraw))
         .route("/api/workers", get(status::list_workers))
         .route("/api/workers/{worker_id}/revoke", post(forget::revoke_worker))
         .route("/api/workers/{worker_id}/restart", post(directives::restart_worker))
@@ -409,7 +410,7 @@ fn admin_router() -> Router<AppState> {
         .route("/api/secrets/{name}/versions", post(secrets::store_secret_value))
         .route(
             "/api/secrets/{name}/versions/{version}",
-            axum::routing::delete(secrets::forget_secret_version),
+            delete(secrets::forget_secret_version),
         )
         .route("/api/secrets/{name}/verify", post(secrets::verify_secret))
         .route("/api/secrets/{name}/references", post(secrets::point_secret))
@@ -432,7 +433,7 @@ fn compose(state: AppState, admin: Router<AppState>) -> Router {
 /// [`compose`] with no operator gate, for the integration tests. Every request is an administrator's, since the
 /// handlers that answer per area read the caller's access the gate would otherwise have set.
 pub fn ungated_router(state: AppState) -> Router {
-    compressed(compose(
+    with_body_layers(compose(
         state.clone(),
         admin_router().layer(axum::Extension(leader::access::Access::Administrator)),
     ))
@@ -441,11 +442,16 @@ pub fn ungated_router(state: AppState) -> Router {
 /// `app` answering in zstd or gzip to a client that takes either, zstd where it takes both, and taking a request in
 /// zstd, as a worker sends one, or gzip, as the GUI does, on every route. A route's body limit holds the body as
 /// inflated, so a small body cannot become a large one. A zip is already compressed, so it is sent as it is.
-fn compressed(app: Router) -> Router {
+///
+/// A request whose body pauses for [`BODY_IDLE`] is refused. Over HTTP/1 its connection closes too. Over HTTP/2 the
+/// connection stays open for the client's other requests.
+fn with_body_layers(app: Router) -> Router {
     use tower_http::compression::{DefaultPredicate, Predicate, predicate::NotForContentType};
     let zipped = NotForContentType::const_new("application/zip");
     app.layer(tower_http::compression::CompressionLayer::new().compress_when(DefaultPredicate::new().and(zipped)))
         .layer(tower_http::decompression::RequestDecompressionLayer::new())
+        // Outside decompression, so it times the bytes the client sends.
+        .layer(tower_http::timeout::RequestBodyTimeoutLayer::new(BODY_IDLE))
 }
 
 #[cfg(test)]
@@ -457,7 +463,7 @@ mod compressed_tests {
 
     async fn encoding(content_type: &'static str, accept: &str) -> Option<String> {
         let body = "x".repeat(1000);
-        let mut app = compressed(Router::new().route(
+        let mut app = with_body_layers(Router::new().route(
             "/",
             get(move || async move { ([("content-type", content_type)], body) }),
         ));

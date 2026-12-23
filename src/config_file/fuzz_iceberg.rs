@@ -223,6 +223,15 @@ const FILE_INTERVALS: Pool = &[
     ("3601", true),
 ];
 
+const FORMAT_VERSIONS: Pool = &[
+    ("2", false),
+    ("3", false),
+    ("0", true),
+    ("1", true),
+    ("4", true),
+    ("255", true),
+];
+
 /// One generated destination, and what the loader must make of it.
 struct Case {
     dest: Value,
@@ -481,6 +490,7 @@ fn known(rng: &mut Rng) -> Case {
     }
 
     for (key, pool) in [
+        ("formatVersion", FORMAT_VERSIONS),
         ("compression", COMPRESSIONS),
         ("inFlight", IN_FLIGHTS),
         ("maxObjectBytes", OBJECT_BYTES),
@@ -615,6 +625,7 @@ fn garbage(rng: &mut Rng) -> Case {
     let terms: Vec<String> = TERMS.iter().map(|(t, ..)| Value::from(*t).to_string()).collect();
     let density = 1 + rng.below(6);
     let own: Vec<_> = [
+        ("formatVersion", FORMAT_VERSIONS),
         ("compression", COMPRESSIONS),
         ("inFlight", IN_FLIGHTS),
         ("maxObjectBytes", OBJECT_BYTES),
@@ -736,6 +747,10 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     if c.partition_by != terms {
         return Err(format!("built partitionBy {:?}", c.partition_by));
     }
+    let version = case.dest.get("formatVersion").map_or(Some(2), Value::as_u64);
+    if Some(u64::from(c.format_version)) != version {
+        return Err(format!("built format version {}", c.format_version));
+    }
     let counts = case.dest.get("countDistinctValues").and_then(Value::as_bool);
     if c.count_distinct_values != counts.unwrap_or(true) {
         return Err(format!("built countDistinctValues {}", c.count_distinct_values));
@@ -763,12 +778,13 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
 }
 
 /// Every option of an Iceberg destination, by its name in the file.
-const OPTIONS: [&str; 31] = [
+const OPTIONS: [&str; 32] = [
     "catalog",
     "warehouse",
     "namespace",
     "table",
     "partitionBy",
+    "formatVersion",
     "token",
     "clientId",
     "clientSecret",

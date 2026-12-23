@@ -561,7 +561,8 @@ website: need-node
 live-up: need-docker
     # What the universal forwarder reads, made before compose mounts it.
     mkdir -p target/s2s-forwarder
-    docker compose -f tests/live/compose.live.yaml up -d --wait
+    # A container that stops says why only in its own log.
+    docker compose -f tests/live/compose.live.yaml up -d --wait || { docker compose -f tests/live/compose.live.yaml logs --tail 40; exit 1; }
     # Elasticsearch's two nodes would copy every index to both, which `just connector-speed` would then measure.
     curl -sf -XPUT http://localhost:9200/_index_template/smeltr-live-no-replicas -H 'content-type: application/json' -d '{"index_patterns":["*"],"priority":1,"template":{"settings":{"number_of_replicas":0}}}' -o /dev/null
     # The forwarder copies its app into etc only on a fresh etc volume, so a kept one would go on testing an older

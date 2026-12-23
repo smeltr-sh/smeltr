@@ -59,6 +59,11 @@ body before it answers, and parsing JSON holds several times that, so any
 account, a viewer's included, can make the leader hold gigabytes for as long
 as its requests run.
 
+A request on any route is refused once its body pauses for a set time. The
+limit is on each pause, not on the whole body, so a large upload over a slow
+link finishes. The cost is that a client that keeps sending a little at a time
+is not cut off.
+
 ## The answer
 
 Every JSON route of the operator and open families answers
