@@ -385,8 +385,8 @@ pub(crate) fn rewrite(
         let hold = |bytes| objects.resize(&mut read, bytes);
         reading.rows(objects, hold, |batch| {
             writer.write_batch(batch);
-            // A row group also ends once it holds a quarter of the memory, whatever its table asks, because a grant past
-            // what the worker can hold fails the rewrite every time. The upload and the input take the rest.
+            // A row group also ends once it takes a quarter of the memory, whatever the table asks, because asking for
+            // more memory than the worker has would fail the rewrite every time. The upload and the input take the rest.
             if writer.row_group_room() == 0 || writer.in_progress_bytes() >= objects.memory.most() / 4 {
                 let group = writer.take_row_group();
                 size += group.len();
