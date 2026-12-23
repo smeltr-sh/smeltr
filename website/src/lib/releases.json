@@ -43,6 +43,10 @@
             "prs": [1640]
           },
           {
+            "text": "If an Iceberg table sets `write.parquet.shred-variants` to `true`, check before upgrading that every tool that reads the table supports shredded variants. If one does not, set the property to `false`. After the upgrade, the destination shreds variant columns in new data files. A tool that does not support shredded variants may fail to read those columns.",
+            "prs": [1706]
+          },
+          {
             "text": "Upgrade the leader and its workers together if you run S3 listing, GCS listing, Azure Blob listing, SFTP, HTTP API, Okta System Log, PostgreSQL or MySQL sources. A source of these types is not read while it is assigned to a worker whose release differs from the leader's. It is read again once that worker and the leader both run 1.5.1.",
             "prs": [1648]
           },
@@ -195,6 +199,10 @@
           {
             "text": "An Iceberg destination can now create tables in format version 3. Check first that every tool that reads the table supports it. Then set `format version` to `3` under Advanced. The default is still 2. Existing tables keep their own version. In a version 3 table, a new column for a variant has Iceberg's `variant` type. Smeltr now also records value and null counts for variant columns in the metadata of a version 3 table.",
             "prs": [1709]
+          },
+          {
+            "text": "An Iceberg destination now follows the table's `write.parquet.shred-variants` property. Before you set it to `true`, check that every tool that reads the table supports shredded variants. A tool that does not support them may fail to read the column. When the property is `true`, each new data file has typed columns for common keys of a variant column. A tool that supports shredded variants can read one key without reading the whole variant. The destination chooses the keys from the first rows of each file. `write.parquet.variant-inference-buffer-size` sets how many rows. The default is 100. Compaction follows the same properties. Unless `write.parquet.shred-variants` is `true`, compaction writes every variant whole, including those another engine shredded. Before, the destination ignored both properties.",
+            "prs": [1706]
           },
           {
             "text": "Smeltr now checks every hour for old Iceberg snapshots to expire. It follows the table's `history.expire.*` settings. By default, it keeps five days of snapshot history, and always the newest snapshot. Before, snapshots stayed until another engine expired them.",
