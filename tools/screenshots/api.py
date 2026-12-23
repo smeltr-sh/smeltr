@@ -94,6 +94,8 @@ class Client:
         return res
 
     def put(self, what, items, branch, scope):
+        if what in ("sources", "routes"):
+            what, items = "sources-and-routes", {what: items}
         return self.cfg("PUT", f"/{what}", branch, scope, items)
 
     def put_pipeline(self, p, branch, scope):

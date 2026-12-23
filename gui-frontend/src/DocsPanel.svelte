@@ -7,7 +7,7 @@
 <script lang="ts">
   import { docsPage, searchDocs, type DocsHitDto } from './api';
   import CrossButton from './CrossButton.svelte';
-  import { docs, follow, groupOf, sectionText, SITE, snippetText } from './docs.svelte';
+  import { docs, follow, groupOf, partsOf, settingId, SITE, snippetText } from './docs.svelte';
   import { reported } from './errors.svelte';
   import Markdown from './Markdown.svelte';
   import { firstLineText } from './markdown';
@@ -59,8 +59,12 @@
     if (!reading || !page || !at) body.scrollTop = 0;
     else if (at.scroll !== undefined) body.scrollTop = at.scroll;
     else {
-      const section = at.section && document.getElementById(idOf(at.section));
-      if (section) section.scrollIntoView();
+      const section = at.section && `[id="${idOf(at.section)}"]`;
+      const entry = at.setting && `[id="${idOf(settingId(at.setting))}"]`;
+      // A page can list one setting under two sections, so the entry that follows the section to open at comes first.
+      const places = [section && entry && `${section} ~ ${entry}`, entry, section];
+      const place = places.map((p) => p && document.querySelector(p)).find(Boolean);
+      if (place) place.scrollIntoView();
       else body.scrollTop = 0;
     }
   });
@@ -195,8 +199,8 @@
             {/each}
           </details>
         {/if}
-        {#each page.sections as s, i (i)}
-          <section id={s.id && idOf(s.id)}><Markdown text={sectionText(page.path, s)} /></section>
+        {#each partsOf(page) as part, i (i)}
+          <section id={part.id && idOf(part.id)}><Markdown text={part.text} /></section>
         {/each}
       {/if}
     </div>

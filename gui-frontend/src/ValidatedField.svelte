@@ -31,6 +31,7 @@
 -->
 <script lang="ts">
   import { tick } from 'svelte';
+  import DocsLink from './DocsLink.svelte';
   import StateMark from './StateMark.svelte';
   import Clamped from './Clamped.svelte';
   import { float, type Anchor } from './float';
@@ -740,13 +741,7 @@
           <span class="fn-head">
             <span class="fn-sig">{fn.signature}</span>
             {#if fn.docs}
-              <a
-                class="fn-docs"
-                href={fn.docs}
-                target="_blank"
-                rel="noopener"
-                onclick={(e) => e.stopPropagation()}>Docs &nearr;</a
-              >
+              <span class="fn-docs"><DocsLink path={fn.docs} /></span>
             {/if}
           </span>
           {#if fn.warning}
@@ -1098,7 +1093,6 @@
   .fn-docs {
     margin-left: auto;
     flex-shrink: 0;
-    font-size: var(--text-micro);
   }
 
   .fn-desc {

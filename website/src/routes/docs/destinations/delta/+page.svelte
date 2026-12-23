@@ -401,10 +401,11 @@
       a restart, it adds back any column of its records that the other writer dropped. If another
       table is now at its location, it writes to that table.
     </dd>
-    <dt><strong>commit lost to another writer 8 times over</strong></dt>
+    <dt><strong>commit did not land within …: other writers committed first</strong></dt>
     <dd>
-      Other writers took every version the destination tried. Lower how often they commit, or raise
-      <code>fileIntervalSecs</code>.
+      Raise <code>fileIntervalSecs</code>, or make the table's other writers commit less often.
+      Other writers kept committing first for <code>stallAfterSecs</code>. The destination writes
+      the records again by itself.
     </dd>
     <dt><strong>Access denied writing to storage</strong></dt>
     <dd>

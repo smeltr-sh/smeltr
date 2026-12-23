@@ -8,8 +8,9 @@ import { settled } from '../fleet';
 
 const SITE = 'https://smeltr.sh';
 const LINK = `a[href^="${SITE}/docs"]`;
-/** What opens the docs from a page or a dialog: Docs in the top bar, and the link beside each thing the docs cover. */
-const OPENERS = `button.panel-chip:text-is("Docs"), ${LINK}:not([target])`;
+/** What opens the docs from a page or a dialog: Docs in the top bar, the link beside each thing the docs cover, and a
+ * `?`, by way of its Read more. */
+const OPENERS = `button.panel-chip:text-is("Docs"), ${LINK}:not([target]), .ask[role="button"]`;
 
 /** Searched for: words with one hit, many and none, several words, and what a search must not read as a pattern. */
 const QUERIES = ['kafka', 'roll back', 'certificate', 'a', 'qqqq', 'kafka qqqq', '.*(', '  tls  '];
@@ -35,8 +36,16 @@ export async function visitDocs(
       const openers = await usable(OPENERS);
       const i = rng.index(openers.length);
       if (i === undefined) return made;
-      const opener = page.locator(OPENERS).nth(openers[i]);
-      const href = await opener.getAttribute('href');
+      let opener = page.locator(OPENERS).nth(openers[i]);
+      const help = (await opener.innerText()) === '?';
+      if (help) {
+        await opener.click();
+        opener = page.locator('[popover]:popover-open').getByRole('link', { name: 'Read more' });
+      }
+      let href = await opener.getAttribute('href');
+      // Read more opens at the setting's entry where there is one. That entry can be far below the section's heading, so
+      // only the page is checked.
+      if (help) href = href!.split('#')[0];
       await opener.click();
       if (href) await shows(page, panel, href, problems);
       else await settled(page);

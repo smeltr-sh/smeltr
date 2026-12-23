@@ -23,7 +23,7 @@ export interface StdFuncEntry {
   regex?: string;
 }
 
-const REFERENCE = 'https://smeltr.sh/docs/code-reference';
+const REFERENCE = '/docs/code-reference';
 
 /** Functions an Eval assignment or a Code body can call and a condition
  * cannot, since only those expand them (`expr::inline::PRELUDE_FUNCTIONS`;

@@ -90,6 +90,7 @@ export const docsGroups: Group[] = [
       { href: '/docs/certificates', title: 'Certificates & TLS' },
       { href: '/docs/accounts', title: 'Accounts & access' },
       { href: '/docs/secrets', title: 'Secrets & credentials' },
+      { href: '/docs/agent', title: 'AI agent' },
       { href: '/docs/reference', title: 'Administrator settings' },
     ],
   },
@@ -97,6 +98,7 @@ export const docsGroups: Group[] = [
     title: 'Operations',
     links: [
       { href: '/docs/operations', title: 'Operate the fleet' },
+      { href: '/docs/map', title: 'Map' },
       { href: '/docs/upgrade', title: 'Upgrade' },
       { href: '/docs/release-extras', title: 'Release extras' },
       { href: '/docs/logs-metrics', title: 'Logs & metrics' },
