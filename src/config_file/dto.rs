@@ -1725,11 +1725,11 @@ pub(crate) struct TableChangesDto {
     maintain_table: bool,
 }
 
-fn on() -> bool {
+pub(super) fn on() -> bool {
     true
 }
 
-fn is_on(b: &bool) -> bool {
+pub(super) fn is_on(b: &bool) -> bool {
     *b
 }
 

@@ -17,7 +17,8 @@
   <p>
     Use <code>GET /api/accounts</code> to identify the enabled key account. As an administrator,
     send <code>POST /api/accounts/:id/keys</code> with the account ID in the path. Both fields below
-    are optional. Omit <code>expiresInDays</code> for no expiry. Zero is invalid.
+    are optional. Set <code>expiresInDays</code> to the number of days the key works, 1 or more. If
+    you omit it, the key expires after 90 days. Set it to <code>null</code> for a key that never expires.
   </p>
   <pre><code>{'{"label":"nightly health report","expiresInDays":30}'}</code></pre>
   <p>

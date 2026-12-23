@@ -79,6 +79,7 @@ pub mod secrets;
 pub mod senders;
 pub mod settings;
 pub mod sftp;
+pub(crate) mod sketch;
 mod socket_receiver;
 pub mod splunk;
 pub mod sql;

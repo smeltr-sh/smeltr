@@ -1,15 +1,15 @@
 //! What bounds a connection to the leader while it waits on its client.
 //!
 //! A client holds a connection, and with it a task and a descriptor, from its TLS handshake until the server
-//! closes it. The handshake itself is bounded by the acceptor. After it, hyper bounds the wait for a request's
-//! headers only when it is given a timer, and pings an idle HTTP/2 connection only when told how often; given
-//! neither, a client that sends one byte and stops is kept until the leader stops. At the process's descriptor
-//! limit, accepts fail: workers' heartbeats are refused and nobody can sign in.
+//! closes it. The handshake itself is bounded by the acceptor. After it, only the timeouts set here bound the wait for
+//! a request. An idle HTTP/2 connection is pinged only when told how often. Without these, a client that sends nothing
+//! is kept until the leader stops. At the process's descriptor limit, accepts fail: workers' heartbeats are refused and
+//! nobody can sign in.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
-use hyper_util::rt::{TokioExecutor, TokioTimer};
-use hyper_util::server::conn::auto::Builder;
+use axum_server::Server;
 
 /// How often an HTTP/2 connection with nothing in flight is pinged.
 const H2_PING: Duration = Duration::from_secs(30);
@@ -17,16 +17,14 @@ const H2_PING: Duration = Duration::from_secs(30);
 /// How long a ping may go unanswered before its connection is closed.
 const H2_PING_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// `builder`, the HTTP settings of an `axum_server::Server`, bounded so that no connection waits on its client
-/// for longer than `header_read` between requests, over HTTP/1 by that timeout and over HTTP/2 by pings.
-pub fn bound(builder: &mut Builder<TokioExecutor>, header_read: Duration) {
-    builder
-        .http1()
-        .timer(TokioTimer::new())
-        .header_read_timeout(header_read);
-    builder
+/// `server`, bounded so that a client has `headers` to send its first request. Between requests, HTTP/1 has the same
+/// limit, and HTTP/2 pings drop only a client that stops answering.
+pub fn bound<A>(server: Server<SocketAddr, A>, headers: Duration) -> Server<SocketAddr, A> {
+    let mut server = crate::io::receiver::bound_wait(server, headers);
+    server
+        .http_builder()
         .http2()
-        .timer(TokioTimer::new())
         .keep_alive_interval(H2_PING)
         .keep_alive_timeout(H2_PING_TIMEOUT);
+    server
 }

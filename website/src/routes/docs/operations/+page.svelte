@@ -86,6 +86,11 @@
       groups' warnings it sees. Leader warnings require administrator access.
     </li>
     <li>
+      Create a key for that account. If the key expires, scrapes fail and Prometheus gets no
+      warnings. Clear Expires in (days) for a key that never expires, or replace the key before it
+      expires.
+    </li>
+    <li>
       Scrape <code>/api/metrics</code> with the key as a bearer token. A failed scrape is how Prometheus
       notices the leader itself is down.
     </li>

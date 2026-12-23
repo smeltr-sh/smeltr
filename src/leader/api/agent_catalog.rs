@@ -615,7 +615,7 @@ const UNLISTED: &[Route] = &[
         method: "POST",
         path: "/api/accounts/{id}/keys",
         what: "Give a key account a new key. The answer holds the key itself, this once. No query.",
-        body: "{ label?: string, expiresInDays?: number (1 or more; left out, the key never expires) }",
+        body: "{ label?: string, expiresInDays?: number or null (1 or more; left out, 90; null, the key never expires) }",
     },
     Route {
         method: "DELETE",

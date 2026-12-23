@@ -583,6 +583,7 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
         max_object_bytes: case.max_object_bytes,
         file_interval: case.file_interval,
         changes: case.changes,
+        count_distinct_values: true,
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([
@@ -1029,6 +1030,17 @@ fn verify(polaris: &Polaris, namespace: &[String], case: &Case, sent: &BTreeMap<
             kept.insert(key_of(&entry.path));
         }
     }
+    // The destination made every snapshot, a compaction's too: each commit removes the statistics entry it read, so
+    // the current snapshot has the only one.
+    let statistics = answer["metadata"]["statistics"].as_array().expect("statistics");
+    let [entry] = &statistics[..] else {
+        panic!("the table lists {} statistics entries", statistics.len());
+    };
+    assert_eq!(entry["snapshot-id"], answer["metadata"]["current-snapshot-id"]);
+    assert!(
+        objects.iter().any(|(uri, _)| entry["statistics-path"] == uri.as_str()),
+        "the statistics file is not in the bucket: {entry}"
+    );
     // With no snapshot expired, every data file is one a kept snapshot references.
     let unreferenced: Vec<_> = data.difference(&kept).collect();
     assert!(

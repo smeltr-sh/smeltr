@@ -292,7 +292,7 @@ describe('the Accounts tab', () => {
     expect(cells('weekly')).toBe('in 10 days');
   });
 
-  it('makes a key that expires in the days given, or never', async () => {
+  it('makes a key that expires in 90 days, the days given, or never', async () => {
     await accountsTab();
     await manage('exporter');
     button('+ New key')!.click();
@@ -318,7 +318,18 @@ describe('the Accounts tab', () => {
     flushSync();
     button('Create key')!.click();
     await vi.waitFor(() => expect(calls).toHaveLength(2));
-    expect(calls[1].body).toEqual({ label: '', expiresInDays: null });
+    expect(calls[1].body).toEqual({ label: '', expiresInDays: 90 });
+
+    await vi.waitFor(() => expect(button('+ New key')).toBeDefined());
+    button('+ New key')!.click();
+    flushSync();
+    const cleared = form().querySelector<HTMLInputElement>('input[type="number"]')!;
+    cleared.value = '';
+    cleared.dispatchEvent(new Event('input'));
+    flushSync();
+    button('Create key')!.click();
+    await vi.waitFor(() => expect(calls).toHaveLength(3));
+    expect(calls[2].body).toEqual({ label: '', expiresInDays: null });
   });
 
   it('finds an account by its display name, username or provider login', async () => {

@@ -423,6 +423,16 @@
       files.
     </dd>
     <dt>
+      <strong
+        >the table's maintenance ran for more than an hour, so its next run and the other tables'
+        runs on this worker started late</strong
+      >
+    </dt>
+    <dd>
+      You do not need to do anything. The run finished. The assigned worker maintains one table at a
+      time. The other tables it maintains waited for this run.
+    </dd>
+    <dt>
       <strong>names both a location and a unityCatalog table</strong>, or
       <strong>names no table</strong>
     </dt>
