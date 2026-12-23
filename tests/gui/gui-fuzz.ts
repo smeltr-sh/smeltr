@@ -32,7 +32,7 @@ export const ACTIONS = [
 ] as const;
 export type Action = (typeof ACTIONS)[number];
 /** What a `docs` action does, each once, in an order the seed draws (`moves/docs.ts`). */
-export const DOCS_MOVES = ['contents', 'link', 'search', 'back', 'escape'] as const;
+export const DOCS_MOVES = ['contents', 'link', 'search', 'back', 'resize', 'escape'] as const;
 export type DocsMove = (typeof DOCS_MOVES)[number];
 
 /** Seeds a run takes when nothing asks for more: one for each person, which holds every theme and size too. */
