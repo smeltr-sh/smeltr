@@ -468,7 +468,7 @@
     <dt><strong>the table is …, not Delta</strong></dt>
     <dd>The table is in another format. Name a Delta table.</dd>
     <dt>
-      <strong>the table is …; only an external table is written</strong>
+      <strong>the table is …; only an external table is supported</strong>
     </dt>
     <dd>The table is managed, or of another type. Name an external Delta table.</dd>
     <dt><strong>Unity Catalog refused credentials for the table's storage (…): …</strong></dt>

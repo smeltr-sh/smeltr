@@ -544,6 +544,11 @@ impl ChunkRows {
         self.at == self.chunk.len()
     }
 
+    /// Whether `record` is a row of the same chunk.
+    pub(crate) fn are_of(&self, record: &SourceRecord) -> bool {
+        Arc::ptr_eq(&self.chunk, &record.chunk)
+    }
+
     /// What the next row holds.
     pub(crate) fn next_size(&self) -> usize {
         self.chunk.row_size(self.at)

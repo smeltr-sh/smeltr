@@ -34,7 +34,8 @@
   } = $props();
 
   /** A database source with no columns has no record: Run finds them. */
-  const ready = (draft: SourceDto) => !(isSql(draft) && draft.fields.length === 0);
+  const ready = (draft: SourceDto) =>
+    !((isSql(draft) || draft.type === 'delta') && draft.fields.length === 0);
 </script>
 
 <NewObject

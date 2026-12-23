@@ -15,6 +15,7 @@ import {
   type Api,
   type Leader,
 } from '../fleet';
+import { DELTA_FIELDS, DELTA_LOCATION, DELTA_OBJECTS, FakeS3 } from '../buckets';
 import { pasted, recordsOf } from '../samples';
 import { openRowMenu } from '../moves/admin';
 import { openSettings, pill, pillDests, routeFrom, showExceptions } from '../moves/routes';
@@ -4087,6 +4088,75 @@ test('A10: a MySQL source takes its own port, and a Run that cannot connect says
   await dialog.getByRole('button', { name: 'Run', exact: true }).click();
   await expect(dialog.getByRole('alert')).toContainText(/connect|refused/i, { timeout: 90_000 });
   await expect(dialog.getByRole('button', { name: 'Add', exact: true })).toBeDisabled();
+});
+
+// A10, sources and destinations from a form. A Delta source's columns come from its table, which a worker reads.
+test('A10: a Delta source fills its columns from the table and is saved as the leader accepts it', async ({
+  admin,
+  leader,
+  api,
+  fleet,
+}) => {
+  const store = await FakeS3.start(new Map([DELTA_OBJECTS]));
+  try {
+    await fleet.startWorker(leader, api, 'default', 'w1');
+
+    await goto(admin, leader, '#/build/sources');
+    await admin.getByRole('button', { name: '+ Add source' }).click();
+    const dialog = admin.getByRole('dialog');
+    await dialog.getByRole('button', { name: /^Pull, one worker/ }).click();
+    await dialog.getByRole('button', { name: 'Delta', exact: true }).click();
+    await expect(dialog.getByRole('heading', { name: 'new Delta source' })).toBeVisible();
+    await dialog.getByRole('textbox', { name: /^id/ }).fill('lake-orders');
+    await dialog.getByRole('textbox', { name: /^location/ }).fill('s3://lake/nothing');
+    await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+    await dialog.getByRole('textbox', { name: /^endpoint/ }).fill(store.url);
+    await dialog.getByRole('textbox', { name: /^region/ }).fill('us-east-1');
+    const add = dialog.getByRole('button', { name: 'Add', exact: true });
+    await expect(add).toBeDisabled();
+
+    // A location that holds no table says so, and leaves the source with no columns to add.
+    const read = dialog.getByRole('button', { name: 'Read columns' });
+    await read.click();
+    const failed = dialog.getByRole('alert');
+    await expect(failed).toContainText('Read columns failed.', { timeout: 90_000 });
+    await admin.screenshot({ path: test.info().outputPath('delta-source-failed.png') });
+    await expect(add).toBeDisabled();
+
+    await dialog.getByRole('textbox', { name: /^location/ }).fill(DELTA_LOCATION);
+    await read.click();
+    await expect(dialog.getByText(/^3 rows from w1 in /)).toBeVisible({ timeout: 90_000 });
+    await expect(failed).toBeHidden();
+    await expect(dialog.getByRole('cell', { name: 'c1@example.com' })).toBeVisible();
+    await admin.screenshot({ path: test.info().outputPath('delta-source-columns.png') });
+    await dialog.getByRole('combobox', { name: /^start at/ }).selectOption('latest');
+    await dialog.getByRole('combobox', { name: /^rewritten files/ }).selectOption('skip');
+    await add.click();
+    await expect(dialog).toBeHidden();
+    await admin.getByRole('button', { name: 'Save', exact: true }).click();
+    // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
+    await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+    const saved = await api.get(`/api/areas/shared${ON}`);
+    expect(saved.config.sources).toEqual([
+      {
+        id: 'lake-orders',
+        type: 'delta',
+        location: DELTA_LOCATION,
+        endpoint: store.url,
+        region: 'us-east-1',
+        fields: DELTA_FIELDS,
+        start: { type: 'latest' },
+        rewrittenFiles: 'skip',
+      },
+    ]);
+    await admin.reload();
+    await expect(admin.getByRole('button', { name: /^lake-orders\b/ })).toContainText(
+      DELTA_LOCATION,
+    );
+  } finally {
+    await store.stop();
+  }
 });
 
 // A10, sources and destinations from a form. Receivers share one form: a port and tokens. HTTP adds its path and

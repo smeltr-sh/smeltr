@@ -22,7 +22,7 @@
 use crate::core::time::now_millis;
 use crate::sync::Mutex;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ::parquet::file::metadata::ParquetMetaData;
 use arrow_schema::{Field, Schema as ArrowSchema};
@@ -32,7 +32,7 @@ use super::checkpoint;
 use super::identity::{self, Identity, Sequences};
 use super::log::{Action, DomainMetadata, Format, Log, Metadata, Protocol, Snapshot, Txn, commit_name, line, uuid};
 use super::schema::{self, Defaulted, Mapping, StructField, StructType, Type, Variants};
-use super::unity::UnityCatalog;
+use super::unity::{Operation, UnityCatalog};
 use crate::core::column::DataType;
 use crate::heartbeat::TableKey;
 use crate::io::files::{
@@ -87,6 +87,7 @@ const WRITER_FEATURES: [&str; 19] = [
 
 /// The domain that holds a row-tracking table's highest row id.
 mod compact;
+pub(crate) use compact::partition_value;
 
 const ROW_TRACKING: &str = "delta.rowTracking";
 
@@ -114,7 +115,15 @@ pub(crate) fn destination(
     let signed_in = config
         .unity_catalog
         .as_ref()
-        .map(|table| unity_catalog(d, table, secrets))
+        .map(|table| {
+            unity_catalog(
+                table,
+                "the delta destination",
+                Operation::ReadWrite,
+                d.stall_after,
+                secrets,
+            )
+        })
         .transpose()?;
     let default = config
         .unity_catalog
@@ -244,28 +253,32 @@ fn layout(
     Ok(Layout { format, partitioner })
 }
 
-/// A client of the workspace Unity Catalog `table` is in, signed in to as its service principal.
-fn unity_catalog(
-    d: &DestinationConfig,
+/// A client of the workspace Unity Catalog `table` is in, signed in to as its service principal, for `whose` calls. It
+/// asks for credentials to do `operation`, and a table's credentials take at most `stall_after` to arrive.
+pub(crate) fn unity_catalog(
     table: &UnityCatalogTable,
+    whose: &str,
+    operation: Operation,
+    stall_after: Duration,
     secrets: &HeldSecrets,
 ) -> Result<UnityCatalog, IoError> {
-    let secret = crate::io::held(secrets, &table.client_secret, "the delta destination", "client secret")?;
-    // The destination's TLS is for storage: one trusting a private CA would refuse the workspace's certificate.
+    let secret = crate::io::held(secrets, &table.client_secret, whose, "client secret")?;
+    // The connector's TLS is for storage: one trusting a private CA would refuse the workspace's certificate.
     let agent = crate::io::http::agent(crate::io::http::agent_config(None, secrets)?);
     // A sign-in and a call each take at most half a stall, so asking for credentials takes at most one.
     Ok(UnityCatalog::new(
         &table.workspace,
         table.client_id.clone(),
         secret,
+        operation,
         agent,
-        d.stall_after / 2,
+        stall_after / 2,
     ))
 }
 
 /// The root of the Unity Catalog table `table`, and what Unity Catalog vends for its storage, the credentials renewed
 /// before they expire. `catalog` is the provider's own: a put may need fresh credentials at any time.
-fn unity_table(
+pub(crate) fn unity_table(
     mut catalog: UnityCatalog,
     table: &UnityCatalogTable,
 ) -> Result<(String, objects::CatalogGrant), IoError> {
@@ -284,8 +297,8 @@ fn unity_table(
             // The store sends every request to the first grant's access point.
             if grant.access_point != first_access_point {
                 return Err(format!(
-                    "Unity Catalog now vends the table's storage through the access point {:?}, not {:?}, the one this \
-                 destination writes through",
+                    "Unity Catalog now vends the table's storage through the access point {:?}, not {:?}, the \
+                     one in use",
                     grant.access_point, first_access_point
                 ));
             }
@@ -3692,7 +3705,7 @@ mod tests {
 
         let version = committer.snapshot.version;
         let failed = compact(&committer, Maintenance::Daily).unwrap_err();
-        assert!(failed.contains("Timestamp(ns)"), "{failed}");
+        assert!(failed.contains("Timestamp(µs)"), "{failed}");
         assert!(table.commit(version + 1).is_none());
     }
 

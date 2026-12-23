@@ -89,6 +89,7 @@ pub mod sqs;
 pub mod storage_queue;
 mod stored;
 pub mod table;
+mod table_source;
 pub mod trust;
 pub mod values;
 mod vended;
@@ -122,6 +123,7 @@ pub fn build_source(
         SourceKind::Objects(cfg) => object_source::open(cfg, tls, secrets, sources, ledgers),
         SourceKind::Api(cfg) => api::open(cfg, tls, secrets, sources),
         SourceKind::Receiver(cfg) => receiver::open(cfg, tls, secrets, sources),
+        SourceKind::Delta(cfg) => delta::source::open(cfg, tls, secrets, sources, ledgers),
         SourceKind::Sql(cfg) => match &cfg.database {
             crate::io::settings::SqlDatabase::Postgres(connection) => Ok(Box::new(sql_source::SqlSource::new(
                 postgres::PostgresDriver::new(connection.clone(), tls, secrets)?,
@@ -241,7 +243,8 @@ impl Progress {
 
 /// One partition's lag, as a source last sampled it: what the source has yet to finish there (E6 -- lag as an operator
 /// would confirm it, not the in-flight read position). For Kafka, the broker's high-watermark minus the committed
-/// offset; for a queue, every message it holds, as one partition named for the queue.
+/// offset; for a queue, every message it holds, as one partition named for the queue; for a table, every commit not
+/// finished.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartitionLag {
     pub partition: TopicPartition,
@@ -267,6 +270,8 @@ enum IoErrorKind {
     /// The destination examined this record and refused it. Never retried; the destination's answer to `Refused`
     /// decides.
     Rejected,
+    /// What a source reads was replaced. The source is opened again, with no progress.
+    Replaced,
     /// The service refused the credentials the request was sent with. It is a rejection, because the service gives the
     /// same answer until the credentials change, and egress names the secrets the destination signs in with.
     SignInRefused,
@@ -284,6 +289,18 @@ impl IoError {
             message: message.into(),
             kind: IoErrorKind::Transient,
         }
+    }
+
+    /// What a source reads was replaced. So its progress is of no use.
+    pub(crate) fn replaced(message: impl Into<String>) -> IoError {
+        IoError {
+            message: message.into(),
+            kind: IoErrorKind::Replaced,
+        }
+    }
+
+    pub(crate) fn is_replaced(&self) -> bool {
+        self.kind == IoErrorKind::Replaced
     }
 
     /// The destination refused this record and always will.
@@ -497,14 +514,14 @@ pub trait Source: Send {
         None
     }
 
-    /// Whether [`Source::lag`] counts messages rather than records, drained as [`Source::take_finished`] reports them.
-    /// Asked once, when the source starts. The default is records.
+    /// Whether [`Source::lag`] goes down by what [`Source::take_finished`] reports, rather than by the records read.
+    /// Asked once, when the source starts. The default is no.
     fn counts_messages(&self) -> bool {
         false
     }
 
-    /// Messages the source has finished with since the last call, for a source that [counts
-    /// messages](Source::counts_messages): what it drains its lag at. The default is none.
+    /// How much of its lag the source finished since the last call, in messages or a table's commits. The default is
+    /// none.
     fn take_finished(&mut self) -> u64 {
         0
     }
