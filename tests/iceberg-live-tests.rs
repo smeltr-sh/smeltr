@@ -41,6 +41,7 @@ fn open(
         other_keys: Default::default(),
         changes: TableChanges::ALL,
         count_distinct_values: true,
+        bloom_filters: Default::default(),
         table: IcebergTable {
             catalog: polaris.catalog(),
             warehouse: Some(live::POLARIS_CATALOG.to_string()),
@@ -267,6 +268,50 @@ fn live_a_table_it_creates_at_format_version_3_holds_a_variant_that_trino_reads(
         [serde_json::json!(2), serde_json::json!("bob")],
     ];
     assert_eq!(read, want, "the rows Trino reads");
+}
+
+/// A role that only creates and writes tables may give one bloom filters: as it creates the table, and later on a table
+/// already there, for a field inside an object too. Trino finds the rows by them.
+#[test]
+fn live_a_table_carries_the_bloom_filters_its_rows_name() {
+    let name = "live_a_table_carries_the_bloom_filters_its_rows_name";
+    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+        return;
+    };
+    let namespace = harness::unique("smeltr");
+    polaris.make_namespace(std::slice::from_ref(&namespace));
+    let plan = harness::compile_ok(vec![harness::code(
+        0,
+        "host: str; source: {ip: str}; Object.assign($, json(_raw));",
+    )]);
+    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
+    let mut d = open(&polaris, writer, &namespace, "searched", &[], 2, &plan);
+    let mut batch = |batch: u64, filters: &[&str], text: &str| {
+        let mut rows = rows(&plan, &[text]);
+        rows[0].bloom_filters = Some(filters.iter().map(|f| f.to_string()).collect());
+        deliver(d.as_mut(), batch, rows);
+        let table = polaris.table(std::slice::from_ref(&namespace), "searched");
+        let properties = table["metadata"]["properties"].as_object().unwrap().clone();
+        (properties.into_iter())
+            .filter_map(|(key, on)| {
+                let column = key.strip_prefix("write.parquet.bloom-filter-enabled.column.")?;
+                Some((column.to_string(), on))
+            })
+            .collect::<Vec<_>>()
+    };
+    let on = |column: &str| (column.to_string(), serde_json::json!("true"));
+    let first = batch(1, &["host"], r#"{"host":"a","source":{"ip":"10.0.0.1"}}"#);
+    assert_eq!(first, [on("host")]);
+    let second = batch(2, &["source.ip"], r#"{"host":"b","source":{"ip":"10.0.0.2"}}"#);
+    assert_eq!(second, [on("host"), on("source.ip")]);
+
+    let find = |ip: &str| {
+        let sql = format!("SELECT host FROM iceberg.\"{namespace}\".searched WHERE source.ip = '{ip}'");
+        live::trino_query(&trino, &sql).unwrap_or_else(|e| panic!("Trino reads the table: {e}"))
+    };
+    assert_eq!(find("10.0.0.1"), [[serde_json::json!("a")]]);
+    assert_eq!(find("10.0.0.2"), [[serde_json::json!("b")]]);
+    assert!(find("10.0.0.3").is_empty());
 }
 
 /// A table another engine made with columns narrower than the record types them takes the record's rows, each value
