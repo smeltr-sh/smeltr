@@ -1248,8 +1248,8 @@ fn spec_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
 }
 
 /// Another writer gives the table a sort order between batches, twice. No batch is written again: the files after the
-/// commit that read the new order are in it, and every row is in the table once. Once compaction merges the table's files, each file still
-/// is in the order its entry says, and the files of the table's last order are one.
+/// commit that read the new order are in it, and every row is in the table once. Once compaction merges the table's
+/// files, each file still is in the order its entry says, and the files of the table's last order are one.
 fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
     let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
     let config = IcebergDestinationConfig {

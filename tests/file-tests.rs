@@ -1901,11 +1901,11 @@ fn many_of(
             Target::new(layout, None, store, committer, 64 * 1024 * 1024).asking(Box::new({
                 let (added, name) = (asked.listed.clone(), name.to_string());
                 move |listed, format| {
+                    added.lock().push((name.clone(), listed.clone()));
                     // After a commit, the table is asked for nothing, so that the next files follow the table.
                     if *listed == ListedColumns::default() {
                         return;
                     }
-                    added.lock().push((name.clone(), listed.clone()));
                     let mut options = parquet::file::properties::WriterProperties::builder();
                     for column in &listed.bloom_filters {
                         options = options.set_column_bloom_filter_enabled(column.as_str().into(), true);
@@ -1981,14 +1981,18 @@ fn a_table_is_asked_once_for_each_bloom_filter_and_sort_order_its_rows_name() {
     assert!(t.deliver(1, &rows).is_empty());
     assert_eq!(t.completed(1), vec![1]);
     let lists: Vec<ListedColumns> = opened.listed.lock().iter().map(|(_, listed)| listed.clone()).collect();
-    assert_eq!(lists, [listed(&["x", "y"], &["b", "a"]), first.clone(), second]);
+    let after_commit = ListedColumns::default();
+    assert_eq!(
+        lists,
+        [listed(&["x", "y"], &["b", "a"]), first.clone(), second, after_commit]
+    );
     assert!(!filtered("other", 0), "no file has a column x or y");
 
     let rows = named(&["other:a", "other:b"], &[first, listed(&["_raw"], &[])]);
     assert!(matches!(t.d.send(2, &rows), Err(Unsent::Waits)));
     assert!(t.deliver(2, &rows).is_empty());
     assert_eq!(t.completed(1), vec![2]);
-    assert_eq!(opened.listed.lock().len(), 4);
+    assert_eq!(opened.listed.lock().len(), 6, "one new list, and the commit");
     assert!(
         filtered("other", 1),
         "the file opened after `_raw` was added carries its filter"

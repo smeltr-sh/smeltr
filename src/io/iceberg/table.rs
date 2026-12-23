@@ -473,11 +473,7 @@ impl WriteSettings {
         let path = |column: &str| ColumnPath::new(column.split('.').map(str::to_string).collect());
         let codec = match property(CODEC).map(str::to_ascii_lowercase).as_deref() {
             None => config.compression,
-            Some(name) => codec(name, config.compression).unwrap_or_else(|| {
-                tracing::warn!(name: "write", target: "destinations", table = config.table.name, codec = name,
-                    "the table asks for a codec this writer has not, and its files take the destination's");
-                config.compression
-            }),
+            Some(name) => codec(name, config.compression).unwrap_or(config.compression),
         };
         let max_bytes = positive("write.parquet.bloom-filter-max-bytes").unwrap_or(BLOOM_FILTER_MAX_BYTES);
         let row_group_bytes = positive("write.parquet.row-group-size-bytes").unwrap_or(ROW_GROUPS.bytes);
@@ -1155,6 +1151,10 @@ impl IcebergCommitter {
         let format = fit.metadata.properties.get(FORMAT);
         if let Some(format) = format.filter(|f| !f.eq_ignore_ascii_case("parquet")) {
             tracing::warn!(name: "format_not_written", target: "destinations", destination = %d.name, table = %config.table.name, format, "the table's write.format.default asks for a file format Smeltr does not write, so Smeltr writes Parquet files");
+        }
+        let named = fit.metadata.properties.get(CODEC).map(|name| name.to_ascii_lowercase());
+        if let Some(name) = named.filter(|name| codec(name, config.compression).is_none()) {
+            tracing::warn!(name: "write", target: "destinations", table = config.table.name, codec = name, "the table asks for a codec this writer has not, and its files take the destination's");
         }
         let mut committer = IcebergCommitter {
             catalog,
@@ -3020,6 +3020,24 @@ mod tests {
                 assert!(order_of(&fake).is_empty());
             }
         }
+    }
+
+    #[test]
+    fn a_codec_smeltr_lacks_is_warned_about_as_the_table_opens_and_not_after_each_commit() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let config = config(&url, &[]);
+        let record = st(&[("a", DataType::Str)]);
+        let open = || committer(&url, &config, &record, &Arc::new(InMemory::new()));
+        drop(open());
+        let codec = (CODEC.to_string(), "brotli".to_string());
+        fake.lock().table.as_mut().unwrap().properties.extend([codec]);
+        let mut table = None;
+        let said = crate::logs::said(|| table = Some(open()));
+        assert_eq!(said.iter().filter(|(_, _, name, _)| *name == "write").count(), 1);
+        let properties = &table.unwrap().fit.metadata.properties;
+        let said = crate::logs::said(|| drop(WriteSettings::of(properties, &config)));
+        assert!(said.is_empty());
     }
 
     /// The order may come from rows of another record type than the one the table is created for.
