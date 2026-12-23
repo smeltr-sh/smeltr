@@ -1329,6 +1329,7 @@ impl Transform {
                         unfit,
                         placement,
                         doc_id,
+                        bloom_filters: row.bloom_filters.clone(),
                         key: None,
                         salvaged: false,
                         salvage_to,

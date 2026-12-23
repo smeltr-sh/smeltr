@@ -297,7 +297,9 @@ starts where it asks, at the latest unless it names another start; one that
 names another start reads the source itself on every worker, a worker whose
 deployment already reads the source included. For a source, the leader runs the
 transform over them in process, with preview destinations in place of real
-ones. A capture of a receiver may take what arrives **as sent** in place of its
+ones. A capture of an SFTP source that names no host key yet reads the key its
+server offers, on one worker, and hangs up before signing in, so it is lent no
+credential. A capture of a receiver may take what arrives **as sent** in place of its
 records: each read of a sender's connection, after TLS, and each datagram,
 before the receiver frames any of it, with who sent it, how, and why it closed
 a connection unread. It takes no filter, since there is no record yet to read.

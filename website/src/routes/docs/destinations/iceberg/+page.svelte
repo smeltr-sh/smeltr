@@ -12,10 +12,11 @@
     { id: 'example', title: 'Configure the destination' },
     { id: 'verify', title: 'Verify the first write' },
     { id: 'maintenance', title: 'Manage retention, cleanup and compaction' },
+    { id: 'bloom-filters', title: 'Bloom filters' },
     { id: 'distinct-value-counts', title: 'Distinct-value counts' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'settings', title: 'Settings' },
-    { id: 'fields-it-reads', title: 'Choose the target table' },
+    { id: 'fields-it-reads', title: 'Per-record overrides' },
     { id: 'columns', title: 'Schema and partitions' },
     { id: 'how-it-works', title: 'Commits and retries' },
     { id: 'see-also', title: 'See also' },
@@ -82,9 +83,10 @@
       <code>formatVersion</code> sets the format version of the tables Smeltr creates.
     </li>
     <li>
-      <code>evolveSchema</code> adds optional columns for new fields. Turn it off if you approve schema
-      changes separately. With this option off, you must add any missing columns before deploying the
-      route.
+      <code>evolveSchema</code> adds optional columns for new fields, and the
+      <a href="#bloom-filters">bloom filters</a> that your pipelines name. Turn it off if you approve
+      schema changes separately. With this option off, you must add any missing columns before deploying
+      the route.
     </li>
     <li>
       <code>maintainTable</code> expires snapshots, compacts small files and removes orphan files. Turn
@@ -288,6 +290,45 @@
     > after one day. Smeltr uses multipart uploads for files larger than 8 MiB. A worker crash or a timeout
     during an abort can leave an upload unfinished.
   </p>
+  <h2 id="bloom-filters">Bloom filters</h2>
+  <p>
+    Add a bloom filter to a column that people search for one exact value, such as an IP address or
+    a file hash. A query engine can use the filter to skip the parts of a file that do not hold the
+    value.
+  </p>
+  <p>
+    Name the columns in a <a href="/docs/steps/code">Code step</a> of the pipeline that writes the
+    table. Name a nested column by its path, such as <code>source.ip</code>.
+  </p>
+  <pre><code>{@html highlight('__destination.bloomFilters = ["src_ip", "dst_ip"];')}</code></pre>
+  <ul>
+    <li>When Smeltr creates a table, it adds the filters that its first records name.</li>
+    <li>
+      To add a filter to a table that already exists, keep <code>evolveSchema</code> on. Smeltr then adds
+      the filter when a record first names it.
+    </li>
+    <li>
+      Files written before a table got a filter do not have it. If Smeltr maintains the table,
+      <a href="#maintenance">compaction</a> adds it to each new file it writes.
+    </li>
+    <li>
+      If several pipelines write to one table, the table gets the filters that any of them names.
+    </li>
+    <li>
+      Smeltr never removes a filter. To stop writing one, set
+      <code>write.parquet.bloom-filter-enabled.column.&lt;name&gt;</code> to <code>false</code> on the
+      table. Smeltr keeps the value you set.
+    </li>
+    <li>
+      Each filter takes up to 1 MiB in each row group of a file. To change the limit, set
+      <code>write.parquet.bloom-filter-max-bytes</code> on the table.
+    </li>
+    <li>
+      Each filter also uses up to that much of the worker's memory in each file it has open. With
+      several filters and many partitions, a table can get more, smaller files. To avoid that, name
+      fewer columns or lower the limit.
+    </li>
+  </ul>
   <h2 id="distinct-value-counts">Distinct-value counts</h2>
   <p>
     A distinct-value count estimates how many different values a column contains. For example, if
@@ -513,11 +554,12 @@
       >endpoint</code
     >.
   </p>
-  <h2 id="fields-it-reads">Choose the target table</h2>
+  <h2 id="fields-it-reads">Per-record overrides</h2>
 
   <p>
-    Smeltr writes to the configured <code>table</code> unless the record specifies another table in the
-    same namespace.
+    Smeltr writes to the configured <code>table</code> unless the record specifies another table in
+    the same namespace. A <a href="#bloom-filters">bloom filter</a> belongs to the whole table, not only
+    to the record that names it.
   </p>
   <FieldsTable names={kind(DESTINATIONS, 'iceberg').reads ?? []} />
   <h2 id="columns">Schema and partitions</h2>

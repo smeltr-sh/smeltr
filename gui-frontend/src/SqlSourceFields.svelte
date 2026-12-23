@@ -103,7 +103,7 @@
 
   async function startRun() {
     sampled = '';
-    await run.start($state.snapshot(source) as SourceDto, runKey());
+    await run.read($state.snapshot(source) as SourceDto, runKey());
   }
 
   /** Whether the choices that follow from Run are shown: Run has answered, or the source already has them. */

@@ -8,6 +8,7 @@ use crate::io::table_source::{self, SourceTable};
 use crate::io::{DecodedBatch, SourceRecord};
 use crate::plan::fields::SourceMeta;
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::session::{Admitted, Captures, RawAt, RawCapture};
 
@@ -91,6 +92,9 @@ pub fn run_cold_capture(
         admitted,
         config: cold_source_config(source, &session, invitation.start),
     };
+    if let Some(server) = cold.config.kind.keyless_server() {
+        return read_host_key(&cold, server);
+    }
     if cold.config.kind.sql().is_some() {
         return run_sql_capture(&cold, registry, secrets);
     }
@@ -190,6 +194,24 @@ pub fn run_cold_capture(
         }
     };
     drive(&cold, source.as_mut(), &meta, writers, &metrics, None);
+}
+
+/// How long a server is given to offer its key: less than the form that asked waits, so the form hears of a server that
+/// does not answer.
+const KEY_WITHIN: Duration = Duration::from_secs(15);
+
+/// Reports the key `server` offers. It needs no credential, since it hangs up before signing in.
+fn read_host_key(cold: &Cold, server: &crate::config_file::SftpAccessDto) {
+    let read = u16::try_from(server.port)
+        .map_err(|e| e.to_string())
+        .and_then(|port| crate::io::sftp::server_key(server.host.trim(), port, KEY_WITHIN));
+    match read {
+        Ok(key) => {
+            cold.captures.offered_key(cold.admitted, key);
+            cold.end();
+        }
+        Err(why) => cold.fail(why),
+    }
 }
 
 /// Whether a source read once is done: None while it still reads, and Err for what it could not read.
@@ -665,6 +687,47 @@ mod tests {
             Some(CaptureEnd::Failed(reason)) => assert!(reason.contains("topic"), "{reason}"),
             other => panic!("expected Failed to name the reason, got {other:?}"),
         }
+    }
+
+    /// An SFTP source as a form asks for its server's key: where the server is, and nothing to sign in with.
+    fn keyless(port: u16) -> SourceDto {
+        serde_json::from_value(serde_json::json!({
+            "id": "orders", "type": "sftp", "host": "127.0.0.1", "port": port, "username": "", "hostKey": "",
+        }))
+        .unwrap()
+    }
+
+    /// The key is read from the server itself, so a deployment that already reads a source of that name neither
+    /// retires the capture nor fills it.
+    #[test]
+    fn a_capture_of_an_sftp_source_with_no_host_key_reports_the_key_its_server_offers() {
+        let (_runtime, port, _) = crate::io::sftp::tests::ssh_server();
+        let captures = Arc::new(with_room());
+        captures.set_deployed(&deployed(&["orders"]));
+        let mut asked = invitation("s1", 10, 1_000_000, 60);
+        asked.source = Some(keyless(port));
+        let admitted = captures.admit(&[asked]).remove(0);
+        run_cold_capture(&captures, &admitted, &Arc::default(), &Default::default());
+
+        let report = captures.reports("w1").remove(0);
+        assert_eq!(report.finished, Some(CaptureEnd::Matches));
+        let offered = report.host_key.expect("the server's key");
+        assert_eq!(offered.fingerprint, crate::io::sftp::tests::SERVER_FINGERPRINT);
+    }
+
+    #[test]
+    fn a_host_key_that_cannot_be_read_ends_the_capture_with_why() {
+        let (runtime, port, _) = crate::io::sftp::tests::ssh_server();
+        drop(runtime);
+        let captures = Arc::new(with_room());
+        let mut asked = invitation("s1", 10, 1_000_000, 60);
+        asked.source = Some(keyless(port));
+        let admitted = captures.admit(&[asked]).remove(0);
+        run_cold_capture(&captures, &admitted, &Arc::default(), &Default::default());
+
+        let report = captures.reports("w1").remove(0);
+        assert_eq!(report.host_key, None);
+        assert!(matches!(report.finished, Some(CaptureEnd::Failed(why)) if why.starts_with("127.0.0.1:")));
     }
 
     /// A metrics source reads the process the capture runs in, and each capture holds its own cursor: a second

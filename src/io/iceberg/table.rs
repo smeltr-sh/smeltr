@@ -22,7 +22,7 @@
 use crate::core::time::now_millis;
 use crate::format::bytes_text::BytesForm;
 use crate::sync::Mutex;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -56,8 +56,8 @@ use crate::core::column::DataType;
 use crate::heartbeat::TableKey;
 use crate::io::IoError;
 use crate::io::files::{
-    CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, ParquetFormat, Partition, Reopen,
-    Retry, Tables, Target, Writes, wait,
+    AddFilters, CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, ParquetFormat, Partition,
+    Reopen, Retry, Tables, Target, Writes, wait,
 };
 use crate::io::gzip::{Inflating, Wrap};
 use crate::io::objects::{self, Credentials, Location, Objects, RENEW_BEFORE, S3_SCHEMES, Signing, Store};
@@ -128,9 +128,10 @@ pub(crate) fn destination(
             secrets.clone(),
             runtime.clone(),
         );
-        move |table: &str, record: &DataType| {
+        move |table: &str, record: &DataType, bloom_filters: &BTreeSet<String>| {
             let mut config = config.clone();
             config.table.name = table.to_string();
+            config.bloom_filters = bloom_filters.clone();
             target(&config, &d, &account, record, &secrets, &runtime, &signed_in)
         }
     };
@@ -239,9 +240,22 @@ fn assemble(
         layout,
         Some(reopen),
         store,
-        Box::new(committer),
+        Box::new(committer.clone()),
         settings.file_bytes,
-    ))
+    )
+    .filtering(adds_filters(committer, config.clone())))
+}
+
+/// Returns the change that adds bloom filters to `table`. A filter only speeds a reader up, so when one cannot be added,
+/// files are written without it and a warning says so.
+fn adds_filters(table: Arc<Mutex<IcebergCommitter>>, config: IcebergDestinationConfig) -> AddFilters {
+    Box::new(move |columns| {
+        let mut held = table.lock();
+        if let Err(why) = held.add_filters(columns) {
+            tracing::warn!(name: "bloom_filters_not_added", target: "destinations", destination = %held.subject, table = %config.table.name, properties = ?held.missing_filters(columns).keys(), error = %why, "bloom filters could not be added to an Iceberg table, so its new files are written without them; the destination tries again when it next opens the table");
+        }
+        WriteSettings::of(&held.fit.metadata.properties, &config).options
+    })
 }
 
 /// Returns how `record`'s rows become files of the table, as it was last read.
@@ -555,6 +569,13 @@ fn codec(name: &str, destination: Compression) -> Option<Compression> {
         .find(|c| codec_name(*c) == name || c.as_property() == name)
 }
 
+/// Returns the properties that ask for a bloom filter on each of `columns`.
+fn filters_on(columns: &BTreeSet<String>) -> BTreeMap<String, String> {
+    (columns.iter())
+        .map(|column| (format!("{BLOOM_FILTER}{column}"), "true".to_string()))
+        .collect()
+}
+
 /// Creates the table with the record as its schema and `partitionBy` as its spec. A table another writer created
 /// first is loaded instead.
 fn create(
@@ -566,7 +587,8 @@ fn create(
     let refused = |why: String| IoError::rejected(format!("creating the iceberg table {}: {why}", config.table.name));
     let fresh = table_schema(record, &config.other_keys, None, 0, config.format_version).map_err(refused)?;
     let spec = spec_of(&config.partition_by, &fresh.schema).map_err(refused)?;
-    let properties = BTreeMap::from([
+    let mut properties = filters_on(&config.bloom_filters);
+    properties.extend([
         ("format-version".to_string(), config.format_version.to_string()),
         (FORMAT.to_string(), "parquet".to_string()),
         // So that every writer after this one writes as it does.
@@ -1205,6 +1227,48 @@ impl IcebergCommitter {
         fit.metrics = Metrics::of(&fit.metadata.properties, &table, &self.config.table.name);
         fit.schema = table;
         self.file_schema(schema)
+    }
+
+    /// Of the properties that ask for a bloom filter on each of `columns`, those the table does not set.
+    fn missing_filters(&self, columns: &BTreeSet<String>) -> BTreeMap<String, String> {
+        let set = &self.fit.metadata.properties;
+        (filters_on(columns).into_iter())
+            .filter(|(key, _)| !set.contains_key(key))
+            .collect()
+    }
+
+    /// Asks the table for a bloom filter on each of `columns`, when `evolve schema` lets the destination change the
+    /// table. A column whose property the table already sets keeps it, on or off. Err when the table is gone, replaced,
+    /// or no longer fits (`fits`), or the catalog did not take the change.
+    fn add_filters(&mut self, columns: &BTreeSet<String>) -> Result<(), String> {
+        if !self.config.changes.evolve_schema || self.missing_filters(columns).is_empty() {
+            return Ok(());
+        }
+        let mut retry = Retry::new(Instant::now(), self.catalog.stall_after());
+        loop {
+            // Another writer may have set one since the table was last read.
+            self.reload()?;
+            let filters = self.missing_filters(columns);
+            if filters.is_empty() {
+                return Ok(());
+            }
+            let table = &self.config.table;
+            let requirements = [Requirement::TableUuid(self.fit.metadata.table_uuid.clone())];
+            let updates = [Update::SetProperties(filters.clone())];
+            let error = match (self.catalog).commit(&table.namespace, &table.name, &requirements, &updates) {
+                Ok(committed) => {
+                    tracing::info!(name: "bloom_filters_added", target: "destinations", destination = %self.subject, table = %table.name, properties = ?filters.keys(), "an Iceberg table's new files carry the bloom filters its rows name");
+                    self.fit.metadata = committed.metadata;
+                    self.fit.metadata_location = Some(committed.metadata_location);
+                    return Ok(());
+                }
+                Err(CommitFailure::Conflict) => CommitError::Conflict,
+                Err(CommitFailure::Unknown(why)) => CommitError::Unknown(why),
+                Err(CommitFailure::Failed(why)) => return Err(why),
+            };
+            let wait = retry.next(&error, Instant::now()).ok_or_else(|| error.to_string())?;
+            std::thread::sleep(wait);
+        }
     }
 
     /// Whether a lost commit is in the table as last read.
@@ -1901,6 +1965,8 @@ mod tests {
         Dropped,
         /// The answer is a 409, as when another writer's commit came first, and the commit never lands.
         Refused,
+        /// The answer is a 403, and the commit never lands.
+        Denied,
         /// The commit is answered as landed, with the table as it was before.
         Ignored,
     }
@@ -2108,6 +2174,7 @@ mod tests {
                 match fault {
                     Some(Fault::Dropped) => return (503, json!({})),
                     Some(Fault::Refused) => return (409, json!({"error": {"message": "another commit came first"}})),
+                    Some(Fault::Denied) => return (403, json!({"error": {"message": "not allowed"}})),
                     Some(Fault::Ignored) => {
                         return (200, loaded(fake.metadata_location(), fake.table.as_ref().unwrap()));
                     }
@@ -2347,6 +2414,7 @@ mod tests {
             max_object_bytes: 1 << 20,
             file_interval: Duration::from_secs(60),
             count_distinct_values: true,
+            bloom_filters: BTreeSet::new(),
         }
     }
 
@@ -2668,6 +2736,112 @@ mod tests {
             panic!("a column of another type must be refused");
         };
         assert!(e.message.contains('a'), "{e}");
+    }
+
+    /// A created table asks for the bloom filters its first rows name, whether or not its schema may change. A later
+    /// one is added beside them where it may, and a property the table sets is kept, `false` too.
+    #[test]
+    fn a_table_gains_the_bloom_filters_rows_name_and_keeps_what_it_sets() {
+        let record = st(&[
+            ("a", DataType::Str),
+            ("b", DataType::Str),
+            ("c", DataType::Str),
+            ("source", st(&[("ip", DataType::Str)])),
+        ]);
+        let columns = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<BTreeSet<_>>();
+        for evolve_schema in [true, false] {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let url = serve(fake.clone());
+            let store = Arc::new(InMemory::new());
+            let asked = |fake: &Mutex<Fake>| -> Vec<(String, String)> {
+                let properties = fake.lock().table.clone().unwrap().properties;
+                (properties.iter())
+                    .filter_map(|(k, v)| Some((k.strip_prefix(BLOOM_FILTER)?.to_string(), v.clone())))
+                    .collect()
+            };
+            let pairs = |set: &[(&str, &str)]| -> Vec<(String, String)> {
+                set.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+            };
+            let config = IcebergDestinationConfig {
+                bloom_filters: columns(&["a", "source.ip"]),
+                changes: TableChanges {
+                    evolve_schema,
+                    ..TableChanges::ALL
+                },
+                ..config(&url, &[])
+            };
+            let mut open = committer(&url, &config, &record, &store);
+            let created = pairs(&[("a", "true"), ("source.ip", "true")]);
+            assert_eq!(asked(&fake), created);
+
+            // Another writer turns one off after the destination last read the table.
+            let off = (format!("{BLOOM_FILTER}b"), "false".to_string());
+            fake.lock().table.as_mut().unwrap().properties.extend([off]);
+            let commits = fake.lock().commits;
+            open.add_filters(&columns(&["a", "b"])).unwrap();
+            assert_eq!(fake.lock().commits, commits, "nothing to add");
+            open.add_filters(&columns(&["a", "b", "c"])).unwrap();
+            let (now, added) = match evolve_schema {
+                true => (
+                    pairs(&[("a", "true"), ("b", "false"), ("c", "true"), ("source.ip", "true")]),
+                    1,
+                ),
+                false => (pairs(&[("a", "true"), ("b", "false"), ("source.ip", "true")]), 0),
+            };
+            assert_eq!(asked(&fake), now);
+            assert_eq!(fake.lock().commits, commits + added);
+
+            // The table still takes files, and a table already there is not given the list a creation takes.
+            open.commit(&[file(&open, &[], 1)]).unwrap();
+            let config = IcebergDestinationConfig {
+                bloom_filters: columns(&["b"]),
+                ..config
+            };
+            committer(&url, &config, &record, &store);
+            assert_eq!(asked(&fake), now);
+        }
+    }
+
+    #[test]
+    fn bloom_filters_are_added_past_a_conflict_and_rows_are_written_without_ones_the_catalog_denies() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let config = config(&url, &[]);
+        let record = st(&[("a", DataType::Str), ("b", DataType::Str)]);
+        let table = Arc::new(Mutex::new(committer(
+            &url,
+            &config,
+            &record,
+            &Arc::new(InMemory::new()),
+        )));
+        let add = adds_filters(table.clone(), config);
+        let asked = |column: &str| {
+            let mut options = None;
+            // The table sets `a` from the first call on.
+            let columns = BTreeSet::from(["a".to_string(), column.to_string()]);
+            let said = crate::logs::said(|| options = Some(add(&columns)));
+            let filter = options
+                .unwrap()
+                .bloom_filter_properties(&ColumnPath::from(column))
+                .is_some();
+            let named = said.into_iter().map(|(_, _, name, fields)| {
+                let properties = fields.into_iter().find(|(field, _)| field == "properties");
+                (name, properties.unwrap().1)
+            });
+            (filter, named.collect::<Vec<_>>())
+        };
+        let logged = |name: &str, column: &str| vec![(name.to_string(), format!("[\"{BLOOM_FILTER}{column}\"]"))];
+
+        fake.lock().faults = vec![Fault::Refused];
+        assert_eq!(asked("a"), (true, logged("bloom_filters_added", "a")));
+        fake.lock().faults = vec![Fault::Denied];
+        assert_eq!(asked("b"), (false, logged("bloom_filters_not_added", "b")));
+        // With the table gone, a catalog that was asked would answer with a refusal.
+        let gone = fake.lock().table.take();
+        assert_eq!(asked("a"), (true, vec![]), "a filter the table has is not asked for");
+        fake.lock().table = gone;
+        let files = [file(&table.lock(), &[], 1)];
+        table.lock().commit(&files).unwrap();
     }
 
     #[test]

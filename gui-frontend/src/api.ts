@@ -3252,6 +3252,16 @@ export interface CaptureStatusDto {
   sql?: SqlRun;
   /** The fields of the newest Avro writer's schema a worker read with, in its order. */
   avro?: AvroField[];
+  /** The key the server of an SFTP source that names none offered. */
+  hostKey?: HostKey;
+}
+
+/** The key an SFTP server offered (`heartbeat::HostKey`). */
+export interface HostKey {
+  /** As OpenSSH writes it: what an SFTP source's `hostKey` takes. */
+  key: string;
+  /** As `ssh-keygen -l` writes it, `SHA256:…`. */
+  fingerprint: string;
 }
 
 /** One field an Avro writer's schema declares (`heartbeat::AvroField`). */
