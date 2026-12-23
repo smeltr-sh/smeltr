@@ -2327,7 +2327,7 @@ fn time(
     assert_eq!(count(), want, "{run}: records delivered, against records taken");
     if c.ran_out {
         Ran::RanOut {
-            reached: ran_out_at(c.reached, count() as f64 / kept, began.elapsed()),
+            sustained: ran_out_at(c.sustained, count() as f64 / kept, began.elapsed()),
         }
     } else {
         if let Some(swung) = &c.swung {
