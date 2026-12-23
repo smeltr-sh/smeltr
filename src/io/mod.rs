@@ -519,7 +519,7 @@ pub trait Source: Send {
     }
 
     /// Whether [`Source::lag`] goes down by what [`Source::take_finished`] reports, rather than by the records read.
-    /// Asked once, when the source starts. The default is no.
+    /// The default is no.
     fn counts_messages(&self) -> bool {
         false
     }
@@ -587,8 +587,8 @@ pub trait Source: Send {
         None
     }
 
-    /// How transform threads fill this source's batches themselves, in place of its reader polling them. Asked once,
-    /// before the first `poll_batch`. The default is none: its reader polls every batch.
+    /// How transform threads fill this source's batches themselves, in place of its reader polling them. Asked before
+    /// each `poll_batch` until it answers. The default is none: its reader polls every batch.
     fn filler(&self) -> Option<std::sync::Arc<dyn Fill>> {
         None
     }

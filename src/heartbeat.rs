@@ -372,8 +372,9 @@ pub struct Supervising {
     /// refused for is a name and a version, never a value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) failure: Option<String>,
-    /// What every receiver the running deployment reads listens on, which is where its senders send. Empty while
-    /// nothing runs, and from a worker older than this field.
+    /// Where each receiver of the running deployment is set to listen, which is where its senders send. A receiver
+    /// that cannot be opened does not listen there; its source error says why. Empty while nothing runs, and from a
+    /// worker older than this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) listens: Vec<Listening>,
     /// The name this worker's host goes by, which a sender reaches it under when a receiver listens on every

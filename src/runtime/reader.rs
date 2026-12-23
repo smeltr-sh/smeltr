@@ -10,7 +10,7 @@ use crate::runtime::handoff::{Acks, BlockCause, Handed, Handoff, Report};
 
 use super::gate::Gate;
 use super::refusals::{RefusalRing, truncate};
-use super::{MEMBERSHIP_AFTER, Polled, Reader};
+use super::{Filling, Lane, MEMBERSHIP_AFTER, Polled, Reader};
 
 impl Reader {
     /// The reader for one source, which polls it, tracks each batch and commits what is done.
@@ -19,13 +19,6 @@ impl Reader {
         let source_label = source_id.to_string();
         metrics.start("smeltr_rows_polled_total", &[("source", source_label.as_str())]);
         metrics.start("smeltr_bytes_polled_total", &[("source", source_label.as_str())]);
-        // Before the first message is finished too: the leader judges this source's lag in messages once it sees it.
-        if source.counts_messages() {
-            metrics.start(
-                "smeltr_source_messages_finished_total",
-                &[("source", source_label.as_str())],
-            );
-        }
         Reader {
             source_id,
             max_in_flight,
@@ -38,7 +31,7 @@ impl Reader {
             block_reason: None,
             block_cause: None,
             commit_failing: false,
-            poll_failing: None,
+            poll_failure: None,
             pending: None,
             membership_after: MEMBERSHIP_AFTER,
             full_since: None,
@@ -47,15 +40,42 @@ impl Reader {
             unreachable: Default::default(),
             refusals: Arc::new(RefusalRing::default()),
             wants_headers: Box::new(|| false),
+            lane: None,
             gate: None,
         }
     }
 
-    /// Transform threads fill this source's batches, each after taking room at `gate`: the reader polls nothing, and
-    /// gives the gate back the room of each batch it retires.
-    pub(crate) fn with_gate(mut self, gate: Arc<Gate>) -> Reader {
-        self.gate = Some(gate);
+    /// Lets transform threads fill this source's batches in `lane`, at most `batch_bytes` each, when the source has a
+    /// filler ([`Source::filler`]).
+    pub(crate) fn with_lane(mut self, lane: Arc<Lane>, batch_bytes: usize) -> Reader {
+        self.lane = Some((lane, batch_bytes));
         self
+    }
+
+    /// Hands the source's filler to the lane, once the source has one. From then on transform threads fill its
+    /// batches, each after taking room at the gate: the reader polls nothing, and gives the gate back the room of each
+    /// batch it retires.
+    fn hand_over_filler(&mut self) {
+        let Some((lane, batch_bytes)) = self.lane.as_ref().filter(|_| self.gate.is_none()) else {
+            return;
+        };
+        let Some(fill) = self.source.filler() else {
+            return;
+        };
+        let wake = lane.batches.wake().clone();
+        let gate = Arc::new(Gate::new(self.max_in_flight, self.byte_budget, wake.clone()));
+        let _ = lane.fill.set(Filling {
+            fill: fill.clone(),
+            gate: gate.clone(),
+            max_rows: crate::worker::deploy::TICK_MAX_ROWS,
+            max_bytes: *batch_bytes,
+            found: std::sync::atomic::AtomicBool::new(false),
+        });
+        self.gate = Some(gate);
+        let arrived = wake.clone();
+        fill.wake_with(Box::new(move || arrived.wake()));
+        // For what arrived before the source knew what to wake.
+        wake.wake();
     }
 
     /// Its deployment is stopping: the source takes nothing more from outside. Answers whether it still holds what it
@@ -111,21 +131,17 @@ impl Reader {
         })
     }
 
-    /// This reader's source's most recent client-connectivity error as a heartbeat fact (E4), read fresh from the
-    /// source every call -- unlike `block_reason`, nothing on `Reader` remembers it, since the source kind is
-    /// already the thing keeping it (`Source::connection_error`). `None` once a fetch or an assignment proves the
-    /// source reachable again, the same as `blocked_fact` clearing once a block ends.
+    /// Why this reader's source cannot read, as a heartbeat fact (E4): what the source itself says of its client
+    /// (`Source::connection_error`), else why its last poll failed. `None` once a fetch, an assignment or a poll proves
+    /// the source readable again, the same as `blocked_fact` clearing once a block ends.
     pub(crate) fn connection_error_fact(&mut self) -> Option<crate::heartbeat::MetricSampleDto> {
-        let reason = match self.source.connection_error() {
-            Some(reason) => reason,
-            None => {
-                if self.unreachable.clear() {
-                    tracing::info!(name: "source_error_cleared", target: "pipelines", "source error cleared");
-                }
-                return None;
+        let Some(reason) = self.source.connection_error().or_else(|| self.poll_failure.clone()) else {
+            if self.unreachable.clear() {
+                tracing::info!(name: "source_error_cleared", target: "pipelines", "source error cleared");
             }
+            return None;
         };
-        // One line for every source kind that knows its client's health, said once per change and on the interval.
+        // One line for every source kind, said once per change and on the interval.
         if let Some(error) = self.unreachable.fail_due(reason.clone()) {
             tracing::warn!(name: "source_error", target: "pipelines", error, "source error");
         }
@@ -165,6 +181,7 @@ impl Reader {
         timeout: Duration,
     ) -> Result<Polled, IoError> {
         let source_label = self.source_id.to_string();
+        let source = [("source", source_label.as_str())];
         // Every step, ahead of anything that can return early: a blocked or backpressured reader stops polling, which
         // is exactly when lag is worth watching grow (E6). The source measures on its own cadence, off this thread,
         // so most calls answer empty and this costs one iteration over an already-small `Vec`.
@@ -183,11 +200,7 @@ impl Reader {
         // Ahead of the early returns too: a full or blocked reader is when a sender is let go or refused.
         let dropped = self.source.take_dropped();
         if dropped > 0 {
-            self.metrics.incr(
-                "smeltr_source_dropped_total",
-                &[("source", source_label.as_str())],
-                dropped,
-            );
+            self.metrics.incr("smeltr_source_dropped_total", &source, dropped);
             self.dropped_unsaid += dropped;
             if self.losing.fail_due("dropping".to_string()).is_some() {
                 tracing::warn!(
@@ -208,39 +221,34 @@ impl Reader {
                 refused,
             );
         }
-        let full = self.source.take_full();
-        if full > 0 {
-            self.metrics
-                .incr("smeltr_source_full_total", &[("source", source_label.as_str())], full);
-        }
+        self.metrics
+            .incr("smeltr_source_full_total", &source, self.source.take_full());
         // What waits for transform on this lane: the queue, and the batch it refused last.
         let pending = self.pending.iter().flat_map(|b| &b.records).map(SourceRecord::size);
         self.metrics.gauge(
             "smeltr_source_lane_bytes",
-            &[("source", source_label.as_str())],
+            &source,
             (batches.bytes() + pending.sum::<usize>()) as f64,
         );
         if let Some(held) = self.source.held_bytes() {
-            self.metrics.gauge(
-                "smeltr_source_held_bytes",
-                &[("source", source_label.as_str())],
-                held as f64,
-            );
+            self.metrics.gauge("smeltr_source_held_bytes", &source, held as f64);
         }
-        let finished = self.source.take_finished();
-        if finished > 0 {
-            self.metrics.incr(
-                "smeltr_source_messages_finished_total",
-                &[("source", source_label.as_str())],
-                finished,
-            );
+        // Before the first message is finished too: the leader judges this source's lag in messages once it sees it.
+        if self.source.counts_messages() {
+            self.metrics.start("smeltr_source_messages_finished_total", &source);
         }
+        self.metrics.incr(
+            "smeltr_source_messages_finished_total",
+            &source,
+            self.source.take_finished(),
+        );
         // On every step, not only an empty poll: a busy source never polls empty, and acknowledged batches stay
         // outstanding until something retires them.
         self.apply(acks.drain());
         self.retire_and_commit()?;
         // Before the wait below, so a reader parked at its depth reports the depth it is parked at.
         self.report_in_flight();
+        self.hand_over_filler();
         if self.gate.is_some() {
             return self.serve(acks, timeout);
         }
@@ -271,7 +279,7 @@ impl Reader {
         let id = self.commits.next_id();
         let records = match self.source.poll_batch(id, max_rows, max_bytes, timeout) {
             Ok(records) => {
-                self.poll_landed();
+                self.poll_failure = None;
                 records
             }
             Err(e) => {
@@ -279,14 +287,10 @@ impl Reader {
                 return Err(e);
             }
         };
-        self.metrics.incr_seconds(
-            "smeltr_tick_poll_seconds_total",
-            &[("source", source_label.as_str())],
-            t.elapsed().as_secs_f64(),
-        );
+        self.metrics
+            .incr_seconds("smeltr_tick_poll_seconds_total", &source, t.elapsed().as_secs_f64());
         if records.is_empty() {
-            self.metrics
-                .incr("smeltr_tick_idle_polls_total", &[("source", source_label.as_str())], 1);
+            self.metrics.incr("smeltr_tick_idle_polls_total", &source, 1);
             // A blocked source polls empty because it is blocked, so this is the turn that has to notice there is
             // nothing left to wait for.
             self.release_if_idle();
@@ -302,16 +306,9 @@ impl Reader {
             "a source polled a batch"
         );
         self.commits.track(id, bytes);
-        self.metrics.incr(
-            "smeltr_rows_polled_total",
-            &[("source", source_label.as_str())],
-            records.len() as u64,
-        );
-        self.metrics.incr(
-            "smeltr_bytes_polled_total",
-            &[("source", source_label.as_str())],
-            bytes as u64,
-        );
+        self.metrics
+            .incr("smeltr_rows_polled_total", &source, records.len() as u64);
+        self.metrics.incr("smeltr_bytes_polled_total", &source, bytes as u64);
         // A full queue is transform running behind: keep the batch, which the tracker already counts as outstanding.
         match batches.push(Handed { batch: id, records }, timeout) {
             Ok(()) => Ok(Polled::Handed),
@@ -332,7 +329,7 @@ impl Reader {
     fn serve(&mut self, acks: &Acks, timeout: Duration) -> Result<Polled, IoError> {
         self.source.keep_headers((self.wants_headers)());
         match self.source.serve() {
-            Ok(()) => self.poll_landed(),
+            Ok(()) => self.poll_failure = None,
             Err(e) => {
                 self.poll_failed(&e);
                 return Err(e);
@@ -401,8 +398,7 @@ impl Reader {
         Ok(())
     }
 
-    /// Count a failed poll and log it, again every [`crate::logs::RELOG_EVERY`] while polls keep failing, so its
-    /// warning stands as long as the failure does. The caller backs off and polls again.
+    /// Count a failed poll and keep why it failed until one succeeds. The caller backs off and polls again.
     fn poll_failed(&mut self, e: &IoError) {
         let source_label = self.source_id.to_string();
         self.metrics.incr(
@@ -410,27 +406,7 @@ impl Reader {
             &[("source", source_label.as_str())],
             1,
         );
-        if self
-            .poll_failing
-            .is_none_or(|at| at.elapsed() >= crate::logs::RELOG_EVERY)
-        {
-            self.poll_failing = Some(std::time::Instant::now());
-            tracing::warn!(
-                name: "source_poll_failed", target: "pipelines",
-                error = %e,
-                "a source could not be read, and is read again after a wait"
-            );
-        }
-    }
-
-    /// A poll succeeded: say so once if polls had been failing.
-    fn poll_landed(&mut self) {
-        if self.poll_failing.take().is_some() {
-            tracing::info!(
-                name: "source_poll_recovered", target: "pipelines",
-                "a source is being read again"
-            );
-        }
+        self.poll_failure = Some(e.to_string());
     }
 
     /// Nothing it read is outstanding: no batch is tracked, and no transform thread holds a fill it has not reported.
@@ -871,7 +847,8 @@ mod tests {
         }
     }
 
-    /// Every failed poll counts, and one that succeeds ends the failure, so the next is logged at once.
+    /// Every failed poll counts and says why to the leader, though the source's client knows of no error, until one
+    /// succeeds.
     #[test]
     fn a_failed_poll_is_counted_and_a_landed_one_ends_it() {
         let registry = Arc::new(crate::metrics::Metrics::new());
@@ -887,10 +864,8 @@ mod tests {
         let step = |reader: &mut Reader| reader.step(&batches, &acks, 10, 1 << 20, Duration::ZERO);
         assert!(step(&mut reader).is_err());
         assert!(step(&mut reader).is_err());
-        assert!(
-            reader.poll_failing.is_some(),
-            "a failing source is remembered as failing"
-        );
+        let why = reader.connection_error_fact().map(|fact| fact.value);
+        assert!(matches!(why, Some(crate::heartbeat::MetricValueDto::Text(t)) if t.contains("broker unreachable")));
         let failures = |registry: &crate::metrics::Metrics| {
             registry
                 .snapshot()
@@ -905,7 +880,10 @@ mod tests {
 
         reader.source = Box::new(DownSource { down: false });
         assert!(step(&mut reader).is_ok());
-        assert!(reader.poll_failing.is_none(), "a landed poll ends the failure");
+        assert!(
+            reader.connection_error_fact().is_none(),
+            "a landed poll ends the failure"
+        );
         assert_eq!(failures(&registry), Some(2));
     }
 
@@ -952,8 +930,8 @@ mod tests {
         assert_eq!(lane(&registry), Some(size), "the queue gave up one batch");
     }
 
-    /// A source that finishes three messages on every step, and reads nothing.
-    struct FinishingSource;
+    /// A source that finishes the messages it holds on its first step and three on every later one, and reads nothing.
+    struct FinishingSource(u64);
     impl Source for FinishingSource {
         fn poll_batch(
             &mut self,
@@ -971,7 +949,7 @@ mod tests {
             true
         }
         fn take_finished(&mut self) -> u64 {
-            3
+            std::mem::replace(&mut self.0, 3)
         }
     }
 
@@ -980,7 +958,7 @@ mod tests {
         let registry = Arc::new(crate::metrics::Metrics::new());
         let mut reader = Reader::new(
             SourceId::new(7),
-            Box::new(FinishingSource),
+            Box::new(FinishingSource(0)),
             MAX_IN_FLIGHT,
             MetricsHandle::new(registry.clone(), "reader-7"),
         );
@@ -991,13 +969,14 @@ mod tests {
                 .find(|s| s.key.name == "smeltr_source_messages_finished_total")
                 .expect("counted")
         };
+        let (_reports, acks) =
+            crate::runtime::handoff::reports(SourceId::new(0), Arc::new(crate::runtime::handoff::Ready::new()).lane());
+        let batches = Handoff::new();
+        reader.step(&batches, &acks, 10, 1 << 20, Duration::ZERO).unwrap();
         assert!(
             matches!(finished(&registry).value, crate::metrics::MetricValue::Counter(0)),
             "reported before the first message is finished"
         );
-        let (_reports, acks) =
-            crate::runtime::handoff::reports(SourceId::new(0), Arc::new(crate::runtime::handoff::Ready::new()).lane());
-        let batches = Handoff::new();
         for _ in 0..2 {
             reader.step(&batches, &acks, 10, 1 << 20, Duration::ZERO).unwrap();
         }
@@ -1011,7 +990,8 @@ mod tests {
     fn a_filled_batch_is_tracked_and_its_retire_gives_its_room_back() {
         let registry = Arc::new(crate::metrics::Metrics::new());
         let gate = Arc::new(Gate::new(0, 0, Arc::new(crate::runtime::handoff::Ready::new()).lane()));
-        let mut reader = bare_reader(MetricsHandle::new(registry.clone(), "reader-7")).with_gate(gate.clone());
+        let mut reader = bare_reader(MetricsHandle::new(registry.clone(), "reader-7"));
+        reader.gate = Some(gate.clone());
         assert!(gate.take());
         gate.filled(10);
         reader.apply(vec![Report::Filled {
@@ -1039,7 +1019,8 @@ mod tests {
     fn a_stopping_reader_closes_its_gate() {
         let gate = Arc::new(Gate::new(10, 0, Arc::new(crate::runtime::handoff::Ready::new()).lane()));
         let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "reader-7");
-        let mut reader = bare_reader(metrics).with_gate(gate.clone());
+        let mut reader = bare_reader(metrics);
+        reader.gate = Some(gate.clone());
         assert!(!reader.stop_taking(), "the source holds nothing to hand over");
         assert!(!gate.take());
     }
@@ -1062,7 +1043,8 @@ mod tests {
     fn a_fill_not_yet_reported_keeps_a_reader_from_being_drained() {
         let gate = Arc::new(Gate::new(10, 0, Arc::new(crate::runtime::handoff::Ready::new()).lane()));
         let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "reader-7");
-        let mut reader = bare_reader(metrics).with_gate(gate.clone());
+        let mut reader = bare_reader(metrics);
+        reader.gate = Some(gate.clone());
         assert!(reader.drained());
         assert!(gate.take(), "a transform thread takes the source's last records");
         assert!(!reader.stop_taking(), "the source holds nothing more");
@@ -1078,7 +1060,8 @@ mod tests {
         let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "reader-7");
         let holds = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let source = Box::new(HandingSource(holds.clone()));
-        let mut reader = Reader::new(SourceId::new(7), source, 10, metrics).with_gate(gate.clone());
+        let mut reader = Reader::new(SourceId::new(7), source, 10, metrics);
+        reader.gate = Some(gate.clone());
         assert!(reader.stop_taking(), "the source still holds records");
         assert!(gate.take(), "a transform thread fills what it holds");
         gate.give_back();

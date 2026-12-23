@@ -494,6 +494,8 @@ fn fills_stop_at_the_readers_depth_until_a_batch_retires() {
     let dest = AsyncDestination::new();
     let mut w = worker(&src, &dest);
 
+    // The reader's first turn hands transform the source's filler.
+    w.poll(100, usize::MAX, Duration::ZERO).unwrap();
     // The driver's batches hold one record, and its reader takes `MAX_IN_FLIGHT` batches and one more past it.
     for _ in 0..=smeltr::runtime::MAX_IN_FLIGHT {
         assert_eq!(w.transform().step(Duration::ZERO).unwrap(), 1);
