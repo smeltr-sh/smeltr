@@ -78,6 +78,13 @@
     key, that is its last 9 days. Once the key expires, the warning becomes a failure. Revoking the
     key clears the issue. Only administrators see it.
   </p>
+  <p>
+    To find out whether a key you revoked is still in use, open Status → Logs, choose the class <code
+      >accounts</code
+    >
+    and enter <code>key_refused</code> as the type. Each line names the key, its account and the address
+    the request came from. Behind a proxy, that is the proxy's address.
+  </p>
   <h2 id="manage">Find, change, disable, delete or sign out</h2>
   <p>
     Search Accounts by display name, username or the provider's login, or choose
