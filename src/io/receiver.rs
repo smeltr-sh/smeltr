@@ -469,8 +469,8 @@ pub(crate) fn serve_router(
         .map_err(|e| IoError::transient(format!("{serving} could not serve {address}: {e}")))
 }
 
-/// How long a client has to send a request's headers: from connecting, and from the end of its previous
-/// request on the same connection, so it bounds an idle keep-alive too.
+/// How long a client has to send its first request's headers after connecting. Over HTTP/1 it also has this long
+/// between requests, which bounds an idle keep-alive.
 pub const HEADER_READ: Duration = Duration::from_secs(30);
 
 /// Gives `server`, which closes a connection that sends no first request within `headers`. It also closes an HTTP/1
@@ -4351,7 +4351,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_http_server_closes_a_connection_that_sends_nothing() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
         let at = listener.local_addr().unwrap();
         let limits = ConnectionLimits {
             max: None,

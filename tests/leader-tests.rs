@@ -92,11 +92,12 @@ fn start_leader_with_registry(registry: Arc<Registry>) -> (String, std::path::Pa
     (format!("http://127.0.0.1:{port}"), returned)
 }
 
-/// A client that connects and never finishes its first request is cut off, over the plain listener `main` builds the
-/// same way, however far it gets: nothing sent, the first byte of HTTP/2's preface, the whole preface, or part of an
-/// HTTP/1 request's headers. Otherwise it holds its connection, its task and its descriptor until the leader stops.
+/// A client that keeps the leader waiting for a request is cut off, over the plain listener `main` builds the same
+/// way, however far it gets: nothing sent, the first byte of HTTP/2's preface, the whole preface, part of an HTTP/1
+/// request's headers, or one whole HTTP/1 request with no other after it. Otherwise it holds its connection, its task
+/// and its descriptor until the leader stops.
 #[test]
-fn a_client_that_never_finishes_its_first_request_is_cut_off() {
+fn a_client_that_sends_no_next_request_is_cut_off() {
     use std::io::{Read, Write};
     let data_dir = scratch_dir("smeltr-leader-test-slow");
     std::fs::create_dir_all(&data_dir).unwrap();
@@ -120,11 +121,12 @@ fn a_client_that_never_finishes_its_first_request_is_cut_off() {
         });
     });
     let port = rx.recv().expect("the server reports its bound port");
-    let sent: [&[u8]; 4] = [
+    let sent: [&[u8]; 5] = [
         b"",
         b"P",
         b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
         b"GET /api/health HTTP/1.1\r\nHost: leader\r\n",
+        b"GET /api/health HTTP/1.1\r\nHost: leader\r\n\r\n",
     ];
     for sent in sent {
         let sent_text = String::from_utf8_lossy(sent);
