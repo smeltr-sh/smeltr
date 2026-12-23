@@ -3597,16 +3597,16 @@ const setAgentSites: Move = {
   run: async (j) => {
     const { page, leader, rng } = j;
     await goto(page, leader, '#/admin/system/agents');
-    const site = page.getByRole('textbox', { name: /^Sites agents may read\b/ });
-    const remove = page.getByRole('button', { name: /^remove / });
+    const sites = page.getByRole('group', { name: /^Sites agents may read\b/ });
+    const remove = sites.getByRole('button', { name: 'remove' });
     const settings = async () => (await (await j.truth()).get('/api/settings/agent')).settings;
     // An earlier such move may have listed a site.
     const { sites: before } = await settings();
     await expect(remove).toHaveCount(before.length);
     for (let i = 0; i < before.length; i++) await remove.first().click();
     const name = `site-${rng.below(1_000_000)}.example.com`;
-    await site.fill(name);
-    await site.press('Enter');
+    await sites.getByRole('button', { name: '+ site' }).click();
+    await sites.getByRole('textbox', { name: 'site' }).fill(name);
     const save = page.getByRole('button', { name: 'Save', exact: true });
     await save.click();
     await expect(save).toBeDisabled();

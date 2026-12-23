@@ -59,7 +59,7 @@
   <ProductScreenshot
     source="agent-settings"
     width={1664}
-    height={2058}
+    height={2048}
     alt="The AI agents settings: Enabled is on, the provider is Anthropic, and the endpoint, model, context window, API key and Kept for are filled in."
     caption="The settings for Anthropic, ready to save."
   />
@@ -102,9 +102,9 @@
   <ol>
     <li>Open Admin → System → AI agents as an administrator.</li>
     <li>
-      Under <strong>Sites agents may read</strong>, enter a site's name, such as
-      <code>docs.example.com</code>, and press Enter. Its subdomains are included. You can list a
-      site on your own network if the leader can reach it and the leader's host trusts its
+      Under <strong>Sites agents may read</strong>, select <strong>+ site</strong> and enter the
+      site's name, such as <code>docs.example.com</code>. Its subdomains are included. You can list
+      a site on your own network if the leader can reach it and the leader's host trusts its
       certificate.
     </li>
     <li>Select <strong>Save</strong>.</li>

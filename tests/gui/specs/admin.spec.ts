@@ -954,19 +954,26 @@ test('an administrator lists the sites agents may read', async ({ admin, api, le
     await agentsOn(api, model);
     await goto(admin, leader, '#/admin/system/agents');
     await admin.reload();
-    const site = admin.getByPlaceholder('docs.example.com');
+    const sites = admin.getByRole('group', { name: /^Sites agents may read\b/ });
+    const site = sites.getByRole('textbox', { name: 'site' });
     const save = admin.getByRole('button', { name: 'Save', exact: true });
+    await sites.getByRole('button', { name: '+ site' }).click();
     await site.fill('https://docs.example.com/logs');
-    await site.press('Enter');
     await expect(admin.getByText('is not a site name')).toBeVisible();
     await expect(save).toBeDisabled();
-    await admin.getByRole('button', { name: 'remove https://docs.example.com/logs' }).click();
-    await site.fill('Docs.Example.com');
-    await site.press('Enter');
+    await sites.getByRole('button', { name: 'remove' }).click();
+    await expect(site).toHaveCount(0);
+    for (const name of ['Docs.Example.com', 'wiki']) {
+      await sites.getByRole('button', { name: '+ site' }).click();
+      await site.last().fill(name);
+    }
     await save.click();
     await expect(save).toBeDisabled();
-    await expect(admin.getByRole('button', { name: 'rename docs.example.com' })).toBeVisible();
-    expect((await api.get('/api/settings/agent')).settings.sites).toEqual(['docs.example.com']);
+    await expect(site.first()).toHaveValue('docs.example.com');
+    expect((await api.get('/api/settings/agent')).settings.sites).toEqual([
+      'docs.example.com',
+      'wiki',
+    ]);
   } finally {
     await model.stop();
   }

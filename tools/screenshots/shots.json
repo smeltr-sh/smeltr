@@ -44,7 +44,7 @@
     "hash": "#/admin/system/agents",
     "themes": ["light", "dark"],
     "height": 1324,
-    "clip": { "x": 236, "y": 275, "width": 832, "height": 1029 },
+    "clip": { "x": 236, "y": 275, "width": 832, "height": 1024 },
     "wait": "[role=switch]",
     "steps": [
       { "click": "[role=switch]" },

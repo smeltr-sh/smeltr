@@ -77,10 +77,10 @@
   import Field from './Field.svelte';
   import UrlField from './UrlField.svelte';
   import UnitInput from './UnitInput.svelte';
+  import KeyedRows, { shadowed } from './KeyedRows.svelte';
   import InstructionsField, { tooLong } from './InstructionsField.svelte';
   import LeaderSecretField from './LeaderSecretField.svelte';
   import Toggle from './Toggle.svelte';
-  import TokenListInput from './TokenListInput.svelte';
 
   /** A host name: dot-separated labels, with no scheme, port or path. */
   const SITE = /^[a-z\d]([a-z\d-]{0,61}[a-z\d])?(\.[a-z\d]([a-z\d-]{0,61}[a-z\d])?)*$/i;
@@ -98,7 +98,7 @@
   let keepDays = $state(90);
   let contextTokens = $state(200000);
   let instructions = $state('');
-  let sites = $state<string[]>([]);
+  let sites = $state<{ key: string }[]>([]);
 
   function show(next: AgentSettingsDto) {
     enabled = next.enabled;
@@ -111,7 +111,7 @@
     keepDays = next.keepDays;
     contextTokens = next.contextTokens;
     instructions = next.instructions;
-    sites = next.sites;
+    sites = next.sites.map((key) => ({ key }));
   }
 
   $effect(() => {
@@ -129,15 +129,20 @@
     enabled ? missingForAgents({ endpoint, model, keyHeld: apiKey !== '' || keyKept }) : [],
   );
   let endpointError = $state('');
-  /** The first site listed that is not a host name alone, which the leader refuses. */
-  const badSite = $derived(sites.find((site) => !SITE.test(site)));
+  /** Why the leader would refuse row `i` of the sites, or nothing. */
+  function siteRefusal(i: number): string | undefined {
+    const site = sites[i].key.trim();
+    return site === '' || SITE.test(site)
+      ? undefined
+      : `"${site}" is not a site name. Write it like docs.example.com.`;
+  }
   const savable = $derived(
     form.isDirty &&
       !busy.on &&
       endpointError === '' &&
       missing.length === 0 &&
       !tooLong(instructions) &&
-      badSite === undefined,
+      sites.every((_, i) => siteRefusal(i) === undefined),
   );
 
   /** The form as a save sends it: an empty key keeps the stored one. */
@@ -150,7 +155,10 @@
     keepDays,
     contextTokens,
     instructions: instructions.trim(),
-    sites,
+    sites: sites
+      .filter((_, i) => !shadowed(sites, i))
+      .map((s) => s.key.trim())
+      .filter((s) => s !== ''),
   });
 
   async function save(event: SubmitEvent) {
@@ -260,20 +268,23 @@
         <h3>Web pages</h3>
       </div>
       <div class="fields">
-        <Field
-          optional
+        <KeyedRows
+          rows={sites}
+          field="sites"
           label="Sites agents may read"
-          error={badSite === undefined
-            ? null
-            : `"${badSite}" is not a site name. Write it like docs.example.com.`}
+          keyLabel="site"
+          keyPlaceholder="docs.example.com"
+          add="+ site"
+          blank={() => ({ key: '' })}
+          noun="site"
+          refusal={siteRefusal}
         >
           {#snippet help()}
             List only sites you trust, because an agent could send a listed site what it has read in
             Smeltr. Agents can open pages on these sites and their subdomains. With no site listed,
             agents open no web pages.
           {/snippet}
-          <TokenListInput bind:values={sites} placeholder="docs.example.com" />
-        </Field>
+        </KeyedRows>
       </div>
     </div>
 
