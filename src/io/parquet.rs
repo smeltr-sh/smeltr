@@ -56,6 +56,7 @@ use crate::core::variant::{self, Encoded, Value};
 use crate::format::json;
 use crate::format::record::{self, RecordView};
 use crate::format::tag;
+use crate::io::files::TAKE_BYTES;
 use crate::io::parquet_variant;
 use crate::io::settings::Compression;
 use crate::io::sketch::{Sketch, Sketching};
@@ -94,8 +95,18 @@ pub struct Schema {
     native_variants: bool,
     /// How its files hold the variants of the columns a table holds as Parquet's variant; whole when `None`.
     shredding: Option<Shredding>,
+    row_groups: RowGroups,
     /// The field ids of the top-level columns whose distinct values its files sketch.
     sketched: Vec<i32>,
+}
+
+/// Where the row groups of a file end.
+#[derive(Clone, Copy, Debug)]
+pub struct RowGroups {
+    /// Bytes a row group holds before it ends.
+    pub bytes: usize,
+    /// Whether `bytes` counts rows as Arrow holds them, before encoding, rather than compressed.
+    pub uncompressed: bool,
 }
 
 /// How a file's variant columns are shredded: their common keys in typed columns of their own.
@@ -252,6 +263,10 @@ impl Schema {
             variants,
             native_variants: false,
             shredding: None,
+            row_groups: RowGroups {
+                bytes: TAKE_BYTES,
+                uncompressed: false,
+            },
             sketched: Vec::new(),
         })
     }
@@ -362,6 +377,11 @@ impl Schema {
     /// This schema, its files' variant columns shredded as `shredding` says.
     pub(crate) fn with_shredding(self, shredding: Option<Shredding>) -> Schema {
         Schema { shredding, ..self }
+    }
+
+    /// This schema, the row groups of its files ended as `row_groups` says.
+    pub fn with_row_groups(self, row_groups: RowGroups) -> Schema {
+        Schema { row_groups, ..self }
     }
 
     /// This schema, its chunks cut without their variants' own bytes, for a route on which no destination holds a
@@ -1314,6 +1334,8 @@ pub(crate) struct FileWriter {
     schema: Option<Schema>,
     /// The record's columns this file holds null: those of a partition value that is empty.
     nulled: Vec<usize>,
+    /// Bytes of the rows in the row group in progress, as Arrow holds them.
+    row_bytes: usize,
     sketching: Sketching,
 }
 
@@ -1328,10 +1350,11 @@ struct Opening {
     variants: bool,
     /// How the file's variants are shredded; whole when `None`.
     shredding: Option<Shredding>,
+    row_groups: RowGroups,
 }
 
 /// A file whose columns are chosen.
-struct Open {
+pub(crate) struct Open {
     writer: ArrowWriter<Sink>,
     sink: Sink,
     /// For each variant column it names, the type that column is shredded into (`parquet_variant::shape`).
@@ -1565,17 +1588,20 @@ impl FileWriter {
             annotations: schema.annotations.to_vec(),
             variants: schema.native_variants,
             shredding: schema.shredding,
+            row_groups: schema.row_groups,
         };
         FileWriter::new(Some(schema.clone()), opening)
     }
 
     /// A writer of a table's own files, of `schema`, each column whose field id `annotations` names taking its logical
-    /// type, for rows already in that schema (`write_batch`), its variants shredded as `shredding` says.
+    /// type, for rows already in that schema (`write_batch`), its variants shredded as `shredding` says and its
+    /// row groups ended as `row_groups` says.
     pub(crate) fn of_table(
         schema: Arc<ArrowSchema>,
         props: &WriterProperties,
         annotations: &[(i32, LogicalType)],
         shredding: Option<Shredding>,
+        row_groups: RowGroups,
     ) -> FileWriter {
         let opening = Opening {
             file: schema,
@@ -1583,6 +1609,7 @@ impl FileWriter {
             annotations: annotations.to_vec(),
             variants: false,
             shredding,
+            row_groups,
         };
         FileWriter::new(None, opening)
     }
@@ -1598,6 +1625,7 @@ impl FileWriter {
             sketching: Sketching::of(&opening.file, cut.as_ref().map_or(&[][..], |schema| &schema.sketched)),
             schema: cut,
             nulled: Vec::new(),
+            row_bytes: 0,
             opening,
         }
     }
@@ -1671,6 +1699,8 @@ impl FileWriter {
     pub(crate) fn write_batch(&mut self, batch: RecordBatch) {
         self.sketching.update(&batch);
         self.rows += batch.num_rows() as u64;
+        let held = |column: &ArrayRef| column.to_data().get_slice_memory_size().expect("a type Parquet holds");
+        self.row_bytes += batch.columns().iter().map(held).sum::<usize>();
         self.held.push(batch);
         if self.open.is_some() || self.rows >= self.opening.sampled() {
             self.opened();
@@ -1679,7 +1709,7 @@ impl FileWriter {
 
     /// The open file, with every row in `held` written to it. If it is not open yet, those rows choose its columns
     /// first.
-    fn opened(&mut self) -> &mut Open {
+    pub(crate) fn opened(&mut self) -> &mut Open {
         let open = self.open.get_or_insert_with(|| self.opening.open(&self.held));
         for batch in self.held.drain(..) {
             let batch = shredded(batch, &open.shapes);
@@ -1688,10 +1718,20 @@ impl FileWriter {
         open
     }
 
-    /// Bytes of the row group in progress, uncompressed, as Arrow holds them.
+    /// Bytes of the row group in progress: its pages, compressed, and what is not yet in a page, encoded. Rows still
+    /// in `held` count at their size in Arrow.
     pub(crate) fn in_progress_bytes(&self) -> usize {
         let held: usize = self.held.iter().map(RecordBatch::get_array_memory_size).sum();
         held + self.open.as_ref().map_or(0, |open| open.writer.in_progress_size())
+    }
+
+    /// How many more bytes the row group in progress takes before it ends.
+    pub(crate) fn row_group_room(&self) -> usize {
+        let RowGroups { bytes, uncompressed } = self.opening.row_groups;
+        bytes.saturating_sub(match uncompressed {
+            true => self.row_bytes,
+            false => self.in_progress_bytes(),
+        })
     }
 
     /// The memory this file uses besides the bytes it has encoded: its columns' codecs and bloom filters until the row
@@ -1704,6 +1744,7 @@ impl FileWriter {
     /// Ends the row group in progress and hands back every byte written so far and not yet taken. Empty if nothing is
     /// in progress and nothing is pending.
     pub(crate) fn take_row_group(&mut self) -> Vec<u8> {
+        self.row_bytes = 0;
         let Open { writer, sink, .. } = self.opened();
         // Only the file's magic is pending before the first row, and it goes out with the first row group.
         if writer.in_progress_rows() == 0 {
@@ -2636,6 +2677,30 @@ pub(crate) mod tests {
             read_back("two-groups", &file),
             (2, ["a", "b", "c", "a", "b"].map(String::from).to_vec())
         );
+    }
+
+    #[test]
+    fn a_row_group_ends_at_its_bytes_compressed_or_uncompressed_as_asked() {
+        let text = "a".repeat(1000);
+        for uncompressed in [false, true] {
+            let row_groups = RowGroups {
+                bytes: 10_000,
+                uncompressed,
+            };
+            let schema = raw_schema().with_row_groups(row_groups);
+            let mut w = FileWriter::open(&schema, &Compression::Zstd(3).into());
+            assert_eq!(w.row_group_room(), 10_000);
+            w.write(&rows(&schema, &[text.as_str(); 5]));
+            let half = w.row_group_room();
+            w.write(&rows(&schema, &[text.as_str(); 5]));
+            match uncompressed {
+                true => assert!((4_000..5_000).contains(&half) && w.row_group_room() == 0),
+                // A dictionary holds the one text.
+                false => assert!(w.row_group_room() > 8_000, "{} left", w.row_group_room()),
+            }
+            w.take_row_group();
+            assert_eq!(w.row_group_room(), 10_000);
+        }
     }
 
     #[test]
@@ -4604,7 +4669,13 @@ pub(crate) mod tests {
     fn shredding_writer(rows: usize) -> FileWriter {
         let schema = Arc::new(ArrowSchema::new(vec![Field::new("doc", variant_group(), true)]));
         let shredding = Shredding { rows, columns: 10 };
-        FileWriter::of_table(schema, &Compression::Zstd(3).into(), &[], Some(shredding))
+        FileWriter::of_table(
+            schema,
+            &Compression::Zstd(3).into(),
+            &[],
+            Some(shredding),
+            crate::io::table::ROW_GROUPS,
+        )
     }
 
     fn docs(writer: &FileWriter, docs: &[&str]) -> RecordBatch {

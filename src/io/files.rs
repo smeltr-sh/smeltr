@@ -381,8 +381,13 @@ impl CodecBytes {
 pub trait FileEncoder: Send {
     /// Appends `rows`, each admitted by this encoder's format for its partition.
     fn write(&mut self, rows: &[FileRow]);
-    /// Bytes buffered since the last `take`, as rows hold them.
+    /// Bytes buffered since the last `take`: for Parquet as they are encoded, otherwise as rows hold them.
     fn in_progress_bytes(&self) -> usize;
+    /// How many more bytes it buffers before its output goes to the upload: for Parquet, what the row group in progress
+    /// has left. Less when the open files together reach their room (`Shared::files_room`).
+    fn take_room(&self) -> usize {
+        TAKE_BYTES.saturating_sub(self.in_progress_bytes())
+    }
     /// What its codec holds besides the bytes it has encoded: for a stream, for as long as the file is open; for a
     /// codec that compresses each take, until the take in progress is taken.
     fn codec_bytes(&self) -> usize;
@@ -539,6 +544,14 @@ impl FileFormat for ParquetFormat {
 /// A Parquet file being written, and its format's `codec_bytes`; `take` ends a row group.
 struct ParquetEncoder(FileWriter, Arc<AtomicUsize>);
 
+impl ParquetEncoder {
+    /// Shapes the file by the rows it has, before it ends a row group, so that its codecs are counted.
+    fn shape(&mut self) {
+        self.0.opened();
+        self.1.fetch_max(self.0.codec_bytes(), Ordering::Relaxed);
+    }
+}
+
 impl FileEncoder for ParquetEncoder {
     fn write(&mut self, rows: &[FileRow]) {
         self.0.write(rows.iter().map(|row| match row {
@@ -552,11 +565,16 @@ impl FileEncoder for ParquetEncoder {
         self.0.in_progress_bytes()
     }
 
+    fn take_room(&self) -> usize {
+        self.0.row_group_room()
+    }
+
     fn codec_bytes(&self) -> usize {
         self.0.codec_bytes()
     }
 
     fn take(&mut self) -> Vec<u8> {
+        self.shape();
         self.0.take_row_group()
     }
 
@@ -568,7 +586,8 @@ impl FileEncoder for ParquetEncoder {
         self.0.rows()
     }
 
-    fn finish(self: Box<Self>) -> (Vec<u8>, Option<Written>) {
+    fn finish(mut self: Box<Self>) -> (Vec<u8>, Option<Written>) {
+        self.shape();
         let (tail, written) = self.0.finish();
         (tail, Some(written))
     }
@@ -660,22 +679,18 @@ pub struct Target {
     committer: Mutex<Box<dyn Committer>>,
     /// Bytes a data file may reach before it is closed early.
     max_file_bytes: usize,
-    /// Bytes an encoder buffers before its output goes to the upload: for Parquet, a row group's size. Less where
-    /// every open file's together reach their room (`Shared::files_room`).
-    take_bytes: usize,
     /// Whether a batch had rows for the table since the last commit. A table with none is closed then.
     used: AtomicBool,
 }
 
 impl Target {
-    /// The table whose files go to `store`, of `max_file_bytes` at most, taken `take_bytes` at a time.
+    /// The table whose files go to `store`, of `max_file_bytes` at most.
     pub fn new(
         layout: Layout,
         reopen: Option<Reopen>,
         store: Arc<dyn ObjectStore>,
         committer: Box<dyn Committer>,
         max_file_bytes: usize,
-        take_bytes: usize,
     ) -> Target {
         Target {
             layout: RwLock::new(Arc::new(layout)),
@@ -685,7 +700,6 @@ impl Target {
             store,
             committer: Mutex::new(committer),
             max_file_bytes,
-            take_bytes,
             used: AtomicBool::new(true),
         }
     }
@@ -1663,7 +1677,7 @@ impl Encoder {
             let pooled = self.make_room(&partition)?;
             let file = self.open.get_mut(&partition).expect("opened above");
             file.last_written = Instant::now();
-            let room = (target.take_bytes.saturating_sub(file.encoder.in_progress_bytes()))
+            let room = (file.encoder.take_room())
                 .min(pooled)
                 .min(target.max_file_bytes.saturating_sub(file.encoder.bytes_written()));
             let mut end = 1;
@@ -1675,7 +1689,7 @@ impl Encoder {
             let (slice, later) = rest.split_at(end);
             file.encoder.write(slice);
             rest = later;
-            if file.encoder.in_progress_bytes() >= target.take_bytes {
+            if file.encoder.take_room() == 0 {
                 upload_taken(file)?;
             }
             // Within a 64th of its limit a file is full: a slice there would be a few rows at a time.
@@ -2095,12 +2109,8 @@ mod tests {
         use crate::format::tag::{self, Tag};
         use crate::io::parquet::{Shredding, columns_codec_bytes};
         let record = DataType::Struct(vec![("v".into(), DataType::Variant)], false);
-        let shredding = Shredding { rows: 1, columns: 600 };
-        let schema = (Schema::new(&record).unwrap().with_native_variants()).with_shredding(Some(shredding));
+        let schema = Schema::new(&record).unwrap().with_native_variants();
         let options: WriterProperties = Compression::Zstd(3).into();
-        let format = ParquetFormat::new(vec![schema.clone()], options.clone());
-        assert_eq!(format.codec_bytes().file, columns_codec_bytes(2, &options));
-
         let mut pool = crate::core::buffer::BufferPool::default();
         let v = tag::encode_column(&[Some(Tag::Object(vec![("a".into(), Tag::I64(1))]))], &mut pool);
         let view = crate::format::record::RecordView::from_named([("v", &v)]);
@@ -2112,14 +2122,32 @@ mod tests {
         ));
         drop(view);
         v.reclaim(&mut pool);
-        let mut file = format.open(&Partition {
+        let partition = Partition {
             table: None,
             part: 0,
             path: Vec::new(),
             values: Vec::new(),
-        });
-        file.write(&[FileRow::Columns(Columns { chunk, row: 0 })]);
-        assert_eq!(format.codec_bytes().file, columns_codec_bytes(4, &options));
+        };
+        enum Ends {
+            Sample,
+            RowGroup,
+            File,
+        }
+        // The one row is all of a sample of 1. A sample of 2 is cut short when a row group or the file ends.
+        for (rows, ends) in [(1, Ends::Sample), (2, Ends::RowGroup), (2, Ends::File)] {
+            let schema = (schema.clone()).with_shredding(Some(Shredding { rows, columns: 600 }));
+            let format = ParquetFormat::new(vec![schema], options.clone());
+            assert_eq!(format.codec_bytes().file, columns_codec_bytes(2, &options));
+            let mut file = format.open(&partition);
+            let chunk = chunk.clone();
+            file.write(&[FileRow::Columns(Columns { chunk, row: 0 })]);
+            match ends {
+                Ends::Sample => (),
+                Ends::RowGroup => drop(file.take()),
+                Ends::File => drop(file.finish()),
+            }
+            assert_eq!(format.codec_bytes().file, columns_codec_bytes(4, &options));
+        }
     }
 
     /// Under `each`, a row cut to a record other than its part's is refused, by its route's check alone.

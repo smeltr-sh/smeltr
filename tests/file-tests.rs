@@ -25,7 +25,7 @@ use smeltr::io::files::{
     Layout, Opener, ParquetFormat, Partition, Partitioner, Refused, Reopen, TAKE_BYTES, Tables, Target, Unpartitioned,
     Writes,
 };
-use smeltr::io::parquet::{Chunk, Columns, Schema};
+use smeltr::io::parquet::{Chunk, Columns, RowGroups, Schema};
 use smeltr::io::settings::{Compression, RecordOf};
 use smeltr::io::{BatchCompletion, Destination, IoError, OwnedRecord, Rejection, Unsent, held_bytes};
 use smeltr::memory_bank::MemoryBank;
@@ -300,7 +300,6 @@ struct Config {
     layout: Layout,
     reopen: Option<Reopen>,
     max_file_bytes: usize,
-    take_bytes: usize,
 }
 
 impl std::ops::Deref for Config {
@@ -334,7 +333,6 @@ fn config(schema: &Schema, partitioner: Arc<dyn Partitioner>) -> Config {
         },
         reopen: None,
         max_file_bytes: 64 * 1024 * 1024,
-        take_bytes: smeltr::io::files::TAKE_BYTES,
     }
 }
 
@@ -361,9 +359,8 @@ fn sharing(config: Config, answers: &[Answer], share: usize) -> Table {
         layout,
         reopen,
         max_file_bytes,
-        take_bytes,
     } = config;
-    let default = Target::new(layout, reopen, store.clone(), committer, max_file_bytes, take_bytes);
+    let default = Target::new(layout, reopen, store.clone(), committer, max_file_bytes);
     let writes = match others {
         None => Writes::One(default),
         // The default table, `main`, opens once: it stays open.
@@ -738,16 +735,23 @@ fn a_group_larger_than_a_row_group_is_written_in_several_row_groups() {
 }
 
 #[test]
-fn a_row_group_ends_at_the_take_bytes_asked_past_a_files_share_or_short_of_it() {
-    let schema = raw_schema();
+fn a_row_group_ends_at_the_bytes_asked_past_a_files_share_or_short_of_it() {
     // Forty distinct texts of a mebibyte each, uncompressed.
     let texts: Vec<String> = (0..40u8)
         .map(|i| ((b'a' + i) as char).to_string().repeat(1024 * 1024))
         .collect();
-    for (take_bytes, want) in [(2 * TAKE_BYTES, 1..=1), (4 * 1024 * 1024, 10..=14)] {
+    let small = 4 * 1024 * 1024;
+    // A mebibyte of one letter compresses to nearly nothing, so forty fit a small row group counted compressed.
+    for (codec, bytes, uncompressed, want) in [
+        (Compression::None, 2 * TAKE_BYTES, false, 1..=1),
+        (Compression::None, small, false, 10..=14),
+        (Compression::Zstd(3), small, false, 1..=1),
+        (Compression::Zstd(3), small, true, 10..=14),
+    ] {
+        let schema = raw_schema().with_row_groups(RowGroups { bytes, uncompressed });
         let mut c = config(&schema, Arc::new(Unpartitioned));
         c.max_file_bytes = 4 * TAKE_BYTES;
-        c.take_bytes = take_bytes;
+        c.layout.format = Arc::new(ParquetFormat::new(vec![schema.clone()], codec.into()));
         let mut t = sharing(c, &[], 8 * TAKE_BYTES);
         let rows = rows(&schema, &texts.iter().map(String::as_str).collect::<Vec<_>>());
         assert!(t.deliver(1, &rows).is_empty());
@@ -755,7 +759,7 @@ fn a_row_group_ends_at_the_take_bytes_asked_past_a_files_share_or_short_of_it() 
         let commits = t.commits();
         let metadata = commits[0][0].metadata.as_ref().expect("a Parquet file's metadata");
         let groups = metadata.num_row_groups();
-        assert!(want.contains(&groups), "{groups} row groups of {take_bytes} bytes");
+        assert!(want.contains(&groups), "{groups} row groups of {bytes} bytes");
     }
 }
 
@@ -1838,7 +1842,7 @@ fn many_of(
         let store = Arc::new(InMemory::new());
         asked.stores.lock().insert(name.to_string(), store.clone());
         Ok(
-            Target::new(layout, None, store, committer, 64 * 1024 * 1024, TAKE_BYTES).filtering(Box::new({
+            Target::new(layout, None, store, committer, 64 * 1024 * 1024).filtering(Box::new({
                 let (added, name) = (asked.filters.clone(), name.to_string());
                 move |filters| {
                     added.lock().push(note(filters, &name));
