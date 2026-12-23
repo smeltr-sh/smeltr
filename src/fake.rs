@@ -266,12 +266,12 @@ struct DestinationState {
     ready: Vec<BatchCompletion>,
 }
 
-/// How long [`answered`] waits for a destination's completions.
+/// How long [`hand_over`] waits for a destination to take a batch, and [`answered`] for its completions.
 pub const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 
 /// Hands `rows` to `dest` as `batch`, preparing them each time the hand-over would wait, as the egress thread does. Errs
 /// once [`ANSWER_WITHIN`] has passed. Preparing once may not be enough: at each commit, a file destination closes a
-/// named table that took no rows since the last commit.
+/// named table that took no rows since the last commit, and any table it could not open.
 pub fn hand_over(dest: &dyn Destination, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, IoError> {
     let deadline = Instant::now() + ANSWER_WITHIN;
     loop {
