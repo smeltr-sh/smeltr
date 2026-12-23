@@ -11,8 +11,8 @@ targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 # and the date, only when the fix is not yet available.
 ignore = [
     # 2026-11-17: chrono is unmaintained, and humantime with it. Neither has a bug filed, and smeltr uses neither
-    # itself: arrow, parquet, object_store and russh-sftp bring them. Each entry leaves once those move off chrono.
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; arrow, parquet, object_store and russh-sftp need it" },
+    # itself: arrow, parquet and object_store bring them. Each entry leaves once those move off chrono.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; arrow, parquet and object_store need it" },
     { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained with chrono; object_store needs it" },
     # 2026-12-05: paste is unmaintained. Only parquet 58, through iceberg in the tests, brings it; it leaves when
     # iceberg moves to parquet 60.

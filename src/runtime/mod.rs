@@ -194,8 +194,8 @@ pub struct Reader {
     pub block_cause: Option<BlockCause>,
     /// Whether the last offset commit was refused, so the log fires on the transition rather than every turn.
     commit_failing: bool,
-    /// When the failing source was last logged, while its polls fail. `None` once a poll succeeds.
-    poll_failing: Option<std::time::Instant>,
+    /// Why the last poll failed. `None` once a poll succeeds.
+    poll_failure: Option<String>,
     /// A tracked batch the handoff would not take. Offered again before the next poll: it is already the oldest thing
     /// the watermark waits on, so dropping it would block every commit behind it.
     pending: Option<Handed>,
@@ -206,7 +206,7 @@ pub struct Reader {
     /// The source letting senders go, said once per change and on the interval with what it dropped meanwhile.
     losing: crate::logs::Relog,
     dropped_unsaid: u64,
-    /// The source's system unreachable, said once per change and on the interval, with the recovery.
+    /// The source unreadable, said once per change and on the interval, with the recovery.
     unreachable: crate::logs::Relog,
     /// Recent refusals every destination this reader hears from gave, for the heartbeat. Shared with the transform
     /// threads serving the same destinations; a fresh, private ring until [`Reader::with_refusals`] injects a
@@ -215,7 +215,9 @@ pub struct Reader {
     /// Asked before each poll: whether the source should copy its records' headers. Never, until
     /// [`Reader::with_headers`] says otherwise.
     wants_headers: Box<dyn Fn() -> bool + Send>,
-    /// Where transform threads take room to fill this source's batches, when they fill them ([`Reader::with_gate`]).
+    /// The lane transform threads fill this source's batches in, and the most bytes in one batch.
+    lane: Option<(Arc<Lane>, usize)>,
+    /// Where transform threads take room to fill this source's batches, when they fill them.
     /// The reader then polls nothing: it keeps the books and serves the source.
     gate: Option<Arc<gate::Gate>>,
 }
@@ -335,8 +337,9 @@ pub struct Lane {
     /// Where a batch's outcome goes: this source's reader, and no other.
     reports: Reports,
     parked: Mutex<Parked>,
-    /// How transform threads fill this source's batches, when they do ([`crate::io::Source::filler`]).
-    fill: Option<Filling>,
+    /// How transform threads fill this source's batches, when they do ([`crate::io::Source::filler`]). Set by the
+    /// reader once its source is open.
+    fill: std::sync::OnceLock<Filling>,
 }
 
 /// A source's batches as transform threads fill them: the fill, and the room it takes first.
@@ -370,7 +373,7 @@ impl Lane {
             destinations,
             reports,
             parked: Mutex::new(Parked::default()),
-            fill: None,
+            fill: Default::default(),
         }
     }
 
@@ -543,34 +546,18 @@ pub fn lane(
     let (reports, acks) = crate::runtime::handoff::reports(id, wake.clone());
     let max_in_flight = depth.lane + MAX_IN_FLIGHT;
     let byte_budget = depth.lane * depth.batch_bytes + depth.ack;
-    let fill = source.filler().map(|fill| {
-        let arrived = wake.clone();
-        fill.wake_with(Box::new(move || arrived.wake()));
-        Filling {
-            fill,
-            gate: Arc::new(gate::Gate::new(max_in_flight, byte_budget, wake.clone())),
-            max_rows: crate::worker::deploy::TICK_MAX_ROWS,
-            max_bytes: depth.batch_bytes,
-            found: std::sync::atomic::AtomicBool::new(false),
-        }
-    });
-    let gate = fill.as_ref().map(|f| f.gate.clone());
-    let lane = Arc::new(Lane {
-        fill,
-        ..Lane::new(
-            id,
-            name.map(str::to_string),
-            topology.meta_for(id),
-            writers,
-            Handoff::watched(wake, depth.lane * depth.batch_bytes),
-            destinations.clone(),
-            reports,
-        )
-    });
-    let mut reader = Reader::new(id, source, max_in_flight, metrics).with_byte_budget(byte_budget);
-    if let Some(gate) = gate {
-        reader = reader.with_gate(gate);
-    }
+    let lane = Arc::new(Lane::new(
+        id,
+        name.map(str::to_string),
+        topology.meta_for(id),
+        writers,
+        Handoff::watched(wake, depth.lane * depth.batch_bytes),
+        destinations.clone(),
+        reports,
+    ));
+    let reader = Reader::new(id, source, max_in_flight, metrics)
+        .with_byte_budget(byte_budget)
+        .with_lane(lane.clone(), depth.batch_bytes);
     let read = topology.reads(id, "__source.headers");
     let watching = captures.cloned().zip(name.map(str::to_string));
     let reader = reader.with_headers(move || read || watching.as_ref().is_some_and(|(c, name)| c.watching(name)));
