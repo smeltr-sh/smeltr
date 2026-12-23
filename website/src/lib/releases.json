@@ -366,6 +366,10 @@
             "prs": [1721]
           },
           {
+            "text": "The leader now refuses a request when its data stops arriving for 30 seconds. A slow upload still finishes, as long as data keeps arriving. Before, a request that stalled partway could hold its connection open indefinitely.",
+            "prs": [1729]
+          },
+          {
             "text": "When a source can't start on a worker, for example because a receiver's port is taken, the worker now delivers the records its other sources already took. It then goes back to its last working deployment. If a destination isn't accepting records, the worker goes back after 30 seconds. Records it has not delivered by then can be lost. Before, the worker waited up to 30 seconds and did not deliver those records. If a receiver had already told the sender it had them, they were lost.",
             "prs": [1728]
           }
