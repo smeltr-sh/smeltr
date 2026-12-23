@@ -34,6 +34,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 use super::PAYLOAD_RESERVE;
 use super::ledger::{Generation, Ledger, Seen};
@@ -95,12 +96,19 @@ fn read_as_driver(held: &DriverGrant, rows: Rows, end: Result<(), String>) -> Re
         .enable_time()
         .build()
         .unwrap();
-    runtime.block_on(async {
+    let unwanted = held.unwanted();
+    let read = async {
         let mut attempt = held.attempt(rows.columns, rows.as_text).map_err(|e| e.text)?;
         for row in rows.rows {
             attempt.push(row).await.map_err(|e| e.text)?;
         }
         end.map(|()| attempt.answered())
+    };
+    runtime.block_on(async {
+        tokio::select! {
+            read = read => read,
+            () = unwanted.cancelled() => Err("nothing waits for the result".to_string()),
+        }
     })
 }
 
@@ -121,6 +129,8 @@ struct Handed {
     limits: PieceLimits,
     /// An attempt has handed over a piece, so another would hand it over again.
     handed_over: bool,
+    /// Cancelled when the source is gone, and nothing waits for the statement's result.
+    unwanted: CancellationToken,
 }
 
 /// How a statement's rows reach the source while it runs.
@@ -143,7 +153,13 @@ struct Piece {
 }
 
 impl DriverGrant {
-    fn new(grant: MemoryGrant, claim: Option<Claim>, limits: PieceLimits, pieces: Option<Pieces>) -> DriverGrant {
+    fn new(
+        grant: MemoryGrant,
+        claim: Option<Claim>,
+        limits: PieceLimits,
+        pieces: Option<Pieces>,
+        unwanted: CancellationToken,
+    ) -> DriverGrant {
         DriverGrant(Rc::new(RefCell::new(Handed {
             grant: Some(grant),
             claim,
@@ -151,12 +167,18 @@ impl DriverGrant {
             pieces,
             limits,
             handed_over: false,
+            unwanted,
         })))
     }
 
     /// Hands out a new grant of `account`, holding nothing yet: for a driver run alone.
     pub fn of(account: &Arc<MemoryAccount>) -> DriverGrant {
-        DriverGrant::new(account.grant(), None, PIECE, None)
+        DriverGrant::new(account.grant(), None, PIECE, None, CancellationToken::new())
+    }
+
+    /// What a driver's [`Shell::call_until`](super::sql_connection::Shell::call_until) stops the statement on.
+    pub(crate) fn unwanted(&self) -> CancellationToken {
+        self.0.borrow().unwanted.clone()
     }
 
     /// Another handle on the same grant, for a driver's attempts. A driver drops every handle before it returns, so the
@@ -565,6 +587,19 @@ struct Running<D> {
     /// The rows it hands over before it answers. `None` once one of them failed the poll: no later row may be sent.
     pieces: Option<Receiver<Piece>>,
     ran: Receiver<Ran<D>>,
+    unwanted: CancellationToken,
+}
+
+/// The longest a source that goes away waits for the database to cancel its statement.
+const CANCEL_WAIT: Duration = Duration::from_secs(5);
+
+/// Cancels a statement that has not answered. It waits for the cancel, because a runtime exits once its sources are
+/// gone, and the thread that asks the database would end with it.
+impl<D> Drop for Running<D> {
+    fn drop(&mut self) {
+        self.unwanted.cancel();
+        let _ = self.ran.recv_timeout(CANCEL_WAIT);
+    }
 }
 
 pub struct SqlSource<D: Driver> {
@@ -778,8 +813,10 @@ impl<D: Driver + 'static> SqlSource<D> {
         let limits = self.piece;
         let held = self.account.grant();
         let claim = self.claim.take();
+        let unwanted = CancellationToken::new();
+        let stop = unwanted.clone();
         std::thread::spawn(move || {
-            let handed = DriverGrant::new(held, claim, limits, handing);
+            let handed = DriverGrant::new(held, claim, limits, handing, stop);
             // A driver parses what the database sent, so a panic in it is the database's bad answer, reported and
             // retried like any other. The driver is kept: a connection it left broken is opened again on its next run.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -802,6 +839,7 @@ impl<D: Driver + 'static> SqlSource<D> {
         self.running = Some(Running {
             pieces: Some(pieces),
             ran,
+            unwanted,
         });
     }
 
@@ -1432,6 +1470,8 @@ mod tests {
         fail_after_rows: Arc<Mutex<Option<String>>>,
         /// How many statements have ended.
         ended: Arc<Mutex<usize>>,
+        /// What the last run would stop on.
+        unwanted: Arc<Mutex<Option<CancellationToken>>>,
     }
 
     impl Scripted {
@@ -1463,6 +1503,7 @@ mod tests {
 
         fn run(&mut self, statement: &Statement, values: &[Value], held: &DriverGrant) -> Result<Rows, String> {
             self.asked.lock().push((statement.clone(), values.to_vec()));
+            *self.unwanted.lock() = Some(held.unwanted());
             if std::mem::take(&mut *self.panic_next.lock()) {
                 panic!("the wire said nothing a driver expects");
             }
@@ -1804,7 +1845,7 @@ mod tests {
         };
         let wait = Duration::from_secs(3);
         let limits = PieceLimits { rows: 1, wait, ..PIECE };
-        let handed = DriverGrant::new(account.grant(), None, limits, Some(handing));
+        let handed = DriverGrant::new(account.grant(), None, limits, Some(handing), CancellationToken::new());
         // Each piece is taken well within the wait, but all of them together are not.
         let taking = std::thread::spawn(move || {
             let mut taken = 0;
@@ -1897,7 +1938,7 @@ mod tests {
             to,
         };
         let limits = PieceLimits { rows: 1, ..PIECE };
-        let handed = DriverGrant::new(account.grant(), None, limits, Some(handing));
+        let handed = DriverGrant::new(account.grant(), None, limits, Some(handing), CancellationToken::new());
         let mut first = attempt(&handed);
         assert!(first.push(row(1, "a")).await.is_ok());
         assert!(first.push(row(2, "b")).await.is_ok());
@@ -2060,6 +2101,30 @@ mod tests {
         let got = crate::fake::poll(&mut s, 10, usize::MAX, Duration::from_secs(5)).unwrap();
         assert_eq!(ids(&got), [1]);
         assert_eq!(driver.asked.lock().len(), 1, "one statement ran");
+    }
+
+    #[test]
+    fn a_running_statement_is_unwanted_once_its_source_is_gone() {
+        let driver = Scripted::default();
+        let (go, gate) = mpsc::channel();
+        *driver.gate.lock() = Some(gate);
+        let mut s = source(&driver, by_id(), 100);
+        crate::wait::wait_until("the statement to run", Duration::from_secs(5), || {
+            crate::fake::poll(&mut s, 10, usize::MAX, Duration::ZERO).unwrap();
+            driver.unwanted.lock().is_some()
+        });
+        let unwanted = driver.unwanted.lock().clone().unwrap();
+        assert!(!unwanted.is_cancelled(), "its source waits for it");
+        let answering = std::thread::spawn(move || {
+            let stopped = crate::wait::wait_for("the stop", Duration::from_secs(4), || {
+                unwanted.is_cancelled().then_some(())
+            });
+            go.send(()).unwrap();
+            stopped
+        });
+        drop(s);
+        assert_eq!(*driver.ended.lock(), 1, "the source waited for its statement to stop");
+        answering.join().unwrap().unwrap();
     }
 
     #[test]

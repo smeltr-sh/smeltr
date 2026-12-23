@@ -1004,6 +1004,41 @@ fn a_query_its_source_stops_reading_closes_and_no_row_is_lost() {
     owner.run(&format!("DROP TABLE {table}"));
 }
 
+/// The database stops a source's query when the source goes away, rather than running it to its end for no one.
+#[test]
+fn a_query_whose_source_is_gone_is_cancelled() {
+    let Some((host, port)) = live::postgres("a_query_whose_source_is_gone_is_cancelled") else {
+        return;
+    };
+    let owner = Owner::connect(&host, port);
+    let certificate = owner.one("SELECT pg_read_file('server.crt')");
+    for (encrypted, authorities) in [(Encrypted::Disable, None), (Encrypted::Require, Some(certificate))] {
+        let mark = unique("gone");
+        let running = || {
+            owner.one(&format!(
+                "SELECT count(*) FROM pg_stat_activity WHERE usename = '{READER}' AND state = 'active' \
+                 AND query LIKE '%{mark}%'"
+            ))
+        };
+        let query = format!("SELECT 1::bigint AS id, pg_sleep(120)::text AS {mark}");
+        let mut s = SqlSource::new(
+            driver_with(&host, port, READER, encrypted, authorities),
+            config(&query, Mode::EveryPoll, &[("id", DataType::I64)]),
+            &smeltr::memory_bank::MemoryBank::new(0),
+            &crate::harness::ledgers(),
+        );
+        harness::wait_until("the query to run", Duration::from_secs(30), || {
+            let got = fake::poll(&mut s, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
+            assert!(got.is_empty(), "the query is still running");
+            running() == "1"
+        });
+        drop(s);
+        harness::wait_until("the query to be cancelled", Duration::from_secs(10), || {
+            running() == "0"
+        });
+    }
+}
+
 /// A grant for a driver's results, with nothing to borrow above its account's reserve.
 fn held() -> smeltr::io::sql_source::DriverGrant {
     smeltr::io::sql_source::DriverGrant::of(
