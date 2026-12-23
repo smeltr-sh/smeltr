@@ -1236,8 +1236,8 @@ impl IcebergCommitter {
         self.file_schema(schema)
     }
 
-    /// Asks the table for the bloom filters and the sort order that rows list. Both only speed a reader up,
-    /// so when one cannot be added, files are written without it and a warning says so.
+    /// Asks the table for the bloom filters and the sort order that rows list. Both only speed a reader up, so when one
+    /// cannot be added, files are written without it and a warning says so.
     fn ask(&mut self, listed: &ListedColumns) {
         if let Err(why) = self.add_filters(&listed.bloom_filters) {
             let properties = missing_filters(&self.fit.metadata, &listed.bloom_filters);
@@ -1276,7 +1276,7 @@ impl IcebergCommitter {
     }
 
     /// Sorts the table by `columns`, when `evolve schema` lets the destination change the table and it never had a sort
-    /// order. Any other table keeps its own, and a warning says so when it differs.
+    /// order. Any other table stays as it is, and a warning says so when it is not sorted by `columns`.
     fn add_sort_order(&mut self, columns: &[String]) -> Result<(), String> {
         if columns.is_empty() {
             return Ok(());
@@ -1298,7 +1298,7 @@ impl IcebergCommitter {
             )))
         })?;
         if kept {
-            tracing::warn!(name: "sort_order_kept", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?columns, "an Iceberg table keeps its own sort order, which is not the one its rows name");
+            tracing::warn!(name: "sort_order_kept", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?columns, "an Iceberg table was not given the sort order its rows name, because it already had one or evolve schema is off");
         }
         if set {
             tracing::info!(name: "sort_order_set", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?columns, "an Iceberg table's new files are sorted by the columns its rows name");

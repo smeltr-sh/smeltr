@@ -85,9 +85,9 @@
     </li>
     <li>
       <code>evolveSchema</code> adds optional columns for new fields, and the
-      <a href="#bloom-filters">bloom filters</a> that your pipelines name. Turn it off if you approve
-      schema changes separately. With this option off, you must add any missing columns before deploying
-      the route.
+      <a href="#bloom-filters">bloom filters</a> and <a href="#sort-order">sort order</a> that your pipelines
+      name. Turn it off if you approve schema changes separately. With this option off, you must add any
+      missing columns before deploying the route.
     </li>
     <li>
       <code>maintainTable</code> expires snapshots, compacts small files and removes orphan files. Turn
@@ -332,14 +332,30 @@
     which can let a query engine read less of the file.
   </p>
   <p>
-    Set the sort order with your query engine. In Trino, set the table’s
-    <a href="https://trino.io/docs/current/connector/iceberg.html#sorted-tables"
-      ><code>sorted_by</code></a
-    >
-    property. Smeltr follows a new sort order without a restart.
+    Name the columns in a <a href="/docs/steps/code">Code step</a> of the pipeline that writes the
+    table. Put the column that most of your queries filter on first. Name a nested column by its
+    path, such as <code>source.ip</code>.
   </p>
+  <pre><code>{@html highlight('__destination.sortOrder = ["host", "time"];')}</code></pre>
   <ul>
-    <li>Smeltr sorts each new file.</li>
+    <li>When Smeltr creates a table, it sets the first sort order that its first records name.</li>
+    <li>
+      To set the sort order of a table that already exists, keep <code>evolveSchema</code> on. Smeltr
+      then sets the order when a record first names one. It does this only if the table never had a sort
+      order.
+    </li>
+    <li>
+      Smeltr never changes a sort order that a table already has. To change it, use your query
+      engine. In Trino, set the table’s
+      <a href="https://trino.io/docs/current/connector/iceberg.html#sorted-tables"
+        ><code>sorted_by</code></a
+      >
+      property. Smeltr follows a new sort order without a restart.
+    </li>
+    <li>Each column is sorted from low to high, with nulls first.</li>
+  </ul>
+  <p>Before you set a sort order, check what it costs:</p>
+  <ul>
     <li>Sorting uses more worker CPU.</li>
     <li>
       Keep <code>maintainTable</code> on, or have another tool compact the files. Smeltr sorts each
@@ -604,8 +620,9 @@
 
   <p>
     Smeltr writes to the configured <code>table</code> unless the record specifies another table in
-    the same namespace. A <a href="#bloom-filters">bloom filter</a> belongs to the whole table, not only
-    to the record that names it.
+    the same namespace. A <a href="#bloom-filters">bloom filter</a> and a
+    <a href="#sort-order">sort order</a> belong to the whole table, not only to the record that names
+    them.
   </p>
   <FieldsTable names={kind(DESTINATIONS, 'iceberg').reads ?? []} />
   <h2 id="columns">Schema and partitions</h2>
