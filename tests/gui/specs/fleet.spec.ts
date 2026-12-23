@@ -174,6 +174,51 @@ test('the Status page shows every worker of every group, and one that stops repo
   await expect(admin.getByText('No active issues.')).toBeVisible({ timeout: 20_000 });
 });
 
+test('a source that cannot start is an issue, and the rest of its deployment runs', async ({
+  admin,
+  api,
+  fleet,
+  leader,
+  sink,
+}) => {
+  const es = await sink();
+  const taken = net.createServer();
+  await new Promise<void>((listening) => taken.listen(0, listening));
+  const { port } = taken.address() as net.AddressInfo;
+  const metrics = metricsTo(es.url);
+  await deploy(api, 'port-taken', ['east'], {
+    east: {
+      ...metrics,
+      sources: [
+        ...metrics.sources!,
+        {
+          id: 'syslog',
+          type: 'socketReceiver',
+          framing: 'syslog',
+          port,
+          allowFrom: ['127.0.0.1'],
+        },
+      ],
+      routes: [
+        ...metrics.routes!,
+        { ...(metrics.routes![0] as object), id: 'from-syslog', source: 'syslog' },
+      ],
+    },
+  });
+  await fleet.startWorker(leader, api, 'east', 'east-1');
+
+  await goto(admin, leader, '#/status/issues');
+  const failed = issue(admin, 'Source error', 'syslog', 'east');
+  await expect(failed).toContainText('could not listen on', { timeout: 30_000 });
+  await expect(failed).toContainText(String(port));
+  await expect.poll(() => es.indexed, { timeout: 30_000 }).toBeGreaterThan(0);
+
+  await expect(admin.getByRole('button', { name: /^All\s*1$/ })).toBeVisible();
+
+  await new Promise((closed) => taken.close(closed));
+  await expect(admin.getByText('No active issues.')).toBeVisible({ timeout: 40_000 });
+});
+
 test('the issue ribbon names the first three issues and counts the rest', async ({
   admin,
   leader,
