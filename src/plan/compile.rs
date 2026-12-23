@@ -2587,7 +2587,9 @@ impl Compiler<'_> {
             _ => None,
         };
         // A declaration converts its value to the type it names.
-        while let Some(IrKind::Coerce { value, .. }) = kind {
+        while let Some(IrKind::Coerce { to, value, .. }) = kind
+            && *to == DataType::Array(Box::new(DataType::Str))
+        {
             kind = Some(&value.kind);
         }
         let names: Option<Vec<_>> = match kind {
@@ -5068,6 +5070,10 @@ mod tests {
             r#"__destination.bloomFilters = ["a" + b];"#,
             r#"__destination.bloomFilters = ["a", null];"#,
             r#"__destination.bloomFilters = "a";"#,
+            r#"__destination.bloomFilters: array<variant> = ["a"];"#,
+            r#"__destination.bloomFilters = ["a"] as array<variant>;"#,
+            r#"__destination.bloomFilters = ["a"] as array<variant> as array<str>;"#,
+            r#"__destination: { bloomFilters: array<variant> } = { bloomFilters: ["a"] };"#,
             r#"__destination.bloomFilters = a.split(",");"#,
             r#"__destination.bloomFilters = ["a"].concat(a.split(","));"#,
             r#"__destination.bloomFilters = ["a"]; __destination.bloomFilters = __destination.bloomFilters.push(b);"#,
