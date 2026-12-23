@@ -2582,14 +2582,13 @@ impl Compiler<'_> {
         let Some(list) = ColumnList::ALL.into_iter().find(|list| list.field() == name) else {
             return;
         };
+        let texts = DataType::Array(Box::new(DataType::Str));
         let mut kind = match value {
-            Some(Resolved::Ir(ir)) => Some(&ir.kind),
+            Some(Resolved::Ir(ir)) if ir.ty.unify(&texts) == Some(texts) => Some(&ir.kind),
             _ => None,
         };
         // A declaration converts its value to the type it names.
-        while let Some(IrKind::Coerce { to, value, .. }) = kind
-            && *to == DataType::Array(Box::new(DataType::Str))
-        {
+        while let Some(IrKind::Coerce { value, .. }) = kind {
             kind = Some(&value.kind);
         }
         let names: Option<Vec<_>> = match kind {
@@ -5053,6 +5052,7 @@ mod tests {
             r#"__destination.bloomFilters = ["a", "b"];"#,
             r#"__destination.bloomFilters: array<str> = ["a"];"#,
             r#"__destination.bloomFilters: array<str> = [];"#,
+            r#"__destination.bloomFilters = ["a"] as array<variant> as array<str>;"#,
             r#"__destination = { table: "t", bloomFilters: ["a"] };"#,
             r#"if (a == "x") { __destination.bloomFilters = ["a"]; } else { __destination.bloomFilters = ["b"]; }"#,
             r#"if (a == "x") { __destination.bloomFilters = ["a"]; } else if (b == "y") { b = "z"; }"#,
@@ -5072,8 +5072,8 @@ mod tests {
             r#"__destination.bloomFilters = "a";"#,
             r#"__destination.bloomFilters: array<variant> = ["a"];"#,
             r#"__destination.bloomFilters = ["a"] as array<variant>;"#,
-            r#"__destination.bloomFilters = ["a"] as array<variant> as array<str>;"#,
             r#"__destination: { bloomFilters: array<variant> } = { bloomFilters: ["a"] };"#,
+            r#"__destination.bloomFilters: array<variant> = null; if (a == "x") { __destination.bloomFilters = ["a"]; }"#,
             r#"__destination.bloomFilters = a.split(",");"#,
             r#"__destination.bloomFilters = ["a"].concat(a.split(","));"#,
             r#"__destination.bloomFilters = ["a"]; __destination.bloomFilters = __destination.bloomFilters.push(b);"#,
