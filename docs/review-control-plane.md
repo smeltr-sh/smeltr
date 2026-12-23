@@ -174,7 +174,7 @@ source declares it supports, the same way it declares whether it can
 report lag, and is the only way to sample a source nothing consumes yet.
 
 **Reuses:** the compiler and executor a worker runs, over the captured records
-in process. `/api/areas/:area/preview/pipeline` becomes "this branch over this
+in process. `/api/areas/{area}/preview/pipeline` becomes "this branch over this
 session". The leader needs no source or destination credential.
 
 **Worse:** sampled production data reaches the control plane and sits in

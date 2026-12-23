@@ -337,8 +337,8 @@ pub(crate) fn worker_router(state: AppState) -> Router<AppState> {
             )),
         )
         .route("/api/worker/capture-report", post(capture_report))
-        .route("/api/worker/repo/*path", get(git_http).post(git_http))
-        .route("/api/worker/lookup-store/:oid", get(lookup_file))
+        .route("/api/worker/repo/{*path}", get(git_http).post(git_http))
+        .route("/api/worker/lookup-store/{oid}", get(lookup_file))
         .route("/api/worker/ledger", get(ledger))
         .route_layer(axum::middleware::from_fn_with_state(state, require_worker_auth))
 }
