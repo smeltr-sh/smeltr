@@ -444,8 +444,8 @@ async fn end(slot: &Slot, turn: impl Future<Output = Result<Ended, String>>) {
 
 async fn turn(host: &Turned, turns: Vec<Turn>, said: Vec<Said>) -> Result<Ended, String> {
     let (model, asking) = client(host, &turns).await?;
-    let system = agent::system_prompt(CATALOG);
-    agent::run(model.as_ref(), host, CATALOG, &system, turns, said, &asking).await
+    let system = agent::system_prompt(&CATALOG);
+    agent::run(model.as_ref(), host, &CATALOG, &system, turns, said, &asking).await
 }
 
 /// A fresh start kept after `turns`: a summary of them the model writes, or nothing.
@@ -453,7 +453,7 @@ async fn fresh(host: &Turned, turns: Vec<Turn>, summarize: bool) -> Result<Ended
     let fresh = match summarize {
         true => {
             let (model, asking) = client(host, &turns).await?;
-            agent::summarize(model.as_ref(), &agent::system_prompt(CATALOG), turns, &asking).await?
+            agent::summarize(model.as_ref(), &agent::system_prompt(&CATALOG), turns, &asking).await?
         }
         false => Fresh {
             summary: None,

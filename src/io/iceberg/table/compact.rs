@@ -106,7 +106,12 @@ impl IcebergMaintainer {
             false => None,
         };
         let settings = WriteSettings::of(&fit.metadata.properties, &self.config);
-        let writer = FileWriter::of_table(schema.clone(), &settings.options, &parquet_annotations(&fit.schema));
+        let writer = FileWriter::of_table(
+            schema.clone(),
+            &settings.options,
+            &parquet_annotations(&fit.schema),
+            fit.shredding(&settings),
+        );
         let rewrite = Rewrite {
             objects: &fit.objects,
             inputs: &inputs,

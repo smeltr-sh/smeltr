@@ -408,8 +408,9 @@ pub struct ParquetFormat {
     /// (`keys_of_row`). A record type Parquet cannot write has no route schema, and its part refuses its rows.
     widen: Option<(Widen, Vec<Option<Schema>>)>,
     options: WriterProperties,
-    /// What a file of the part whose schema has the most columns holds in its columns' codecs.
-    codec_bytes: AtomicUsize,
+    /// The memory that one file's column codecs hold, for the part whose schema has the most columns. Shredding a file's
+    /// variants raises it as the file gains columns.
+    codec_bytes: Arc<AtomicUsize>,
 }
 
 /// Why a row whose columns are not its part's is refused.
@@ -429,7 +430,7 @@ impl ParquetFormat {
             parts: Parts::fixed(schemas),
             widen: None,
             options,
-            codec_bytes: AtomicUsize::new(codec_bytes),
+            codec_bytes: Arc::new(AtomicUsize::new(codec_bytes)),
         }
     }
 
@@ -437,7 +438,7 @@ impl ParquetFormat {
     /// type `i`'s schema for its record widened. A widening's columns raise the codecs the destination's buffer holds
     /// (`CodecBytes::buffer`).
     pub fn widening(records: &[&DataType], widen: Widen, options: WriterProperties) -> ParquetFormat {
-        let codec_bytes = AtomicUsize::new(0);
+        let codec_bytes = Arc::new(AtomicUsize::new(0));
         let mut at = 0;
         let parts = Parts::new(records, true, |record| {
             let built = widen(at, record).inspect(|s| {
@@ -520,11 +521,8 @@ impl FileFormat for ParquetFormat {
 
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {
         let schema = (self.parts.schema(partition.part)).expect("`admit` let through only parts with a schema");
-        Box::new(ParquetEncoder(FileWriter::of_partition(
-            &schema,
-            &self.options,
-            &partition.values,
-        )))
+        let file = FileWriter::of_partition(&schema, &self.options, &partition.values);
+        Box::new(ParquetEncoder(file, self.codec_bytes.clone()))
     }
 
     fn codec_bytes(&self) -> CodecBytes {
@@ -535,8 +533,8 @@ impl FileFormat for ParquetFormat {
     }
 }
 
-/// A Parquet file being written; `take` ends a row group.
-struct ParquetEncoder(FileWriter);
+/// A Parquet file being written, and its format's `codec_bytes`; `take` ends a row group.
+struct ParquetEncoder(FileWriter, Arc<AtomicUsize>);
 
 impl FileEncoder for ParquetEncoder {
     fn write(&mut self, rows: &[FileRow]) {
@@ -544,6 +542,7 @@ impl FileEncoder for ParquetEncoder {
             FileRow::Columns(c) => c,
             FileRow::Line(_) => unreachable!("ParquetFormat admits only columns"),
         }));
+        self.1.fetch_max(self.0.codec_bytes(), Ordering::Relaxed);
     }
 
     fn in_progress_bytes(&self) -> usize {
@@ -2060,6 +2059,39 @@ mod tests {
         };
         let names: Vec<&str> = o.iter().map(|f| f.name().as_str()).collect();
         assert_eq!(names, [super::super::parquet::OTHER_KEYS, "j"]);
+    }
+
+    /// A destination starts encoders by the columns its files gained when shredded, not by the most they may gain.
+    #[test]
+    fn a_format_counts_the_columns_a_shredded_file_gained() {
+        use crate::format::tag::{self, Tag};
+        use crate::io::parquet::{Shredding, columns_codec_bytes};
+        let record = DataType::Struct(vec![("v".into(), DataType::Variant)], false);
+        let shredding = Shredding { rows: 1, columns: 600 };
+        let schema = (Schema::new(&record).unwrap().with_native_variants()).with_shredding(Some(shredding));
+        let options: WriterProperties = Compression::Zstd(3).into();
+        let format = ParquetFormat::new(vec![schema.clone()], options.clone());
+        assert_eq!(format.codec_bytes().file, columns_codec_bytes(2, &options));
+
+        let mut pool = crate::core::buffer::BufferPool::default();
+        let v = tag::encode_column(&[Some(Tag::Object(vec![("a".into(), Tag::I64(1))]))], &mut pool);
+        let view = crate::format::record::RecordView::from_named([("v", &v)]);
+        let chunk = Arc::new(super::super::parquet::Chunk::cut(
+            &schema,
+            &[(&view, &[0])],
+            0,
+            &mut pool,
+        ));
+        drop(view);
+        v.reclaim(&mut pool);
+        let mut file = format.open(&Partition {
+            table: None,
+            part: 0,
+            path: Vec::new(),
+            values: Vec::new(),
+        });
+        file.write(&[FileRow::Columns(Columns { chunk, row: 0 })]);
+        assert_eq!(format.codec_bytes().file, columns_codec_bytes(4, &options));
     }
 
     /// Under `each`, a row cut to a record other than its part's is refused, by its route's check alone.
