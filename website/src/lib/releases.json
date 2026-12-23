@@ -47,6 +47,14 @@
             "prs": [1648]
           },
           {
+            "text": "Scripts that send JSON to the leader's API: before you upgrade, check that nothing but whitespace follows the JSON in a request body. The leader now refuses a request with anything else there. Before, it ignored the extra text.",
+            "prs": [1714]
+          },
+          {
+            "text": "Scripts that send `POST /api/branches/:name/close` or `POST /api/branches/:name/deploy`: before you upgrade, check what they send as the body. Send either the JSON that the route takes, with the header `Content-Type: application/json`, or no body and no `Content-Type` header. With curl, `curl -X POST` without `-d` sends no body. The leader now refuses any other body. Before, it ignored a body it could not read.",
+            "prs": [1714]
+          },
+          {
             "text": "Scripts that read `GET /api/map/measurements`: a source's `holder` is now `assignedWorker`, and `holderHeardMillis` is now `assignedWorkerHeardMillis`. Read the new keys instead.",
             "prs": [1648]
           },
