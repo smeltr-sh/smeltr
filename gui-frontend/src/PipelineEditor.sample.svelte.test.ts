@@ -12,6 +12,11 @@ let editor: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;
 /** The sample each preview ran over. */
 let ranOver: (string | null)[];
+/** The last preview's config, as it was sent. */
+let ran: string;
+/** Whether the pipeline reaches Iceberg, and the fields each preview suggests bloom filters for. */
+let iceberg: boolean;
+let suggested: string[];
 /** The route, as App hands it to the one editor it keeps across a change of pipeline. */
 const route = $state<{ id: string; sample?: string }>({ id: 'a' });
 
@@ -23,6 +28,8 @@ beforeEach(async () => {
   setBranch('pipeline-sample-test');
   dropAll();
   ranOver = [];
+  iceberg = true;
+  suggested = ['source.ip', 'user.name'];
   const kept = new Map<string, string>();
   vi.stubGlobal('localStorage', {
     getItem: (k: string) => kept.get(k) ?? null,
@@ -60,8 +67,17 @@ beforeEach(async () => {
           sample: { id: sample, name: sample, ...pastedTable([{ _raw: sample }]) },
         };
       } else if (path === '/api/areas/shared/preview/pipeline') {
-        ranOver.push(JSON.parse(init!.body as string).sample ?? null);
-        answer = { ok: true, stage: null, errors: [], rows: [], parsers: [] };
+        const asked = JSON.parse(init!.body as string);
+        ranOver.push(asked.sample ?? null);
+        ran = asked.config;
+        answer = {
+          ok: true,
+          stage: null,
+          errors: [],
+          rows: [],
+          parsers: [],
+          bloom_filters: ran.includes('__destination.bloomFilters') ? undefined : suggested,
+        };
       } else if (path === '/api/areas/shared') {
         answer = { ok: true, config: { pipelines: [], lookupTables: [] }, errors: [] };
       } else if (path === '/api/areas/shared/tests') {
@@ -69,7 +85,15 @@ beforeEach(async () => {
       } else if (path === '/api/worker-groups') {
         answer = { ok: true, groups: [], errors: [] };
       } else if (path.endsWith('/connections')) {
-        answer = { ok: true, errors: [], upstream: [], downstream: [], groups: [], drawnIn: [] };
+        answer = {
+          ok: true,
+          errors: [],
+          upstream: [],
+          downstream: [],
+          groups: [],
+          drawnIn: [],
+          iceberg,
+        };
       } else {
         answer = { ok: false, errors: [] };
       }
@@ -158,5 +182,50 @@ describe('the sample a pipeline opens on', () => {
     target.querySelector<HTMLButtonElement>('[role="option"][aria-selected="true"]')!.click();
     await vi.advanceTimersByTimeAsync(RECOMPUTE_MS * 2);
     expect(chip().textContent).toContain('0 records');
+  });
+});
+
+describe('the bloom filters suggested for the fields people search', () => {
+  const suggestion = () =>
+    [...target.querySelectorAll('[role="status"]')].find((e) =>
+      e.textContent!.includes('Add bloom filters'),
+    );
+
+  async function open() {
+    vi.useFakeTimers();
+    Object.assign(route, { id: 'a', sample: 's1' });
+    editor = mount(PipelineEditor, { target, props: { id: 'a', sample: 's1' } });
+    await lastRan('s1');
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+  }
+
+  it('are written to an eval step by Add, and then suggested no more', async () => {
+    await open();
+    await vi.waitFor(() => expect(suggestion()).toBeDefined());
+    expect(suggestion()!.textContent).toContain('source.ip and user.name');
+    const add = [...suggestion()!.querySelectorAll('button')].find(
+      (b) => b.textContent!.trim() === 'Add',
+    );
+    add!.click();
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+    await vi.waitFor(() => expect(suggestion()).toBeUndefined());
+    expect(JSON.parse(ran).pipelines[0].steps).toMatchObject([
+      {
+        type: 'eval',
+        assignments: [{ target: '__destination.bloomFilters', expr: '["source.ip", "user.name"]' }],
+      },
+    ]);
+  });
+
+  it('are left out where the pipeline reaches no Iceberg destination', async () => {
+    iceberg = false;
+    await open();
+    expect(suggestion()).toBeUndefined();
+  });
+
+  it('are left out where no field is worth one', async () => {
+    suggested = [];
+    await open();
+    expect(suggestion()).toBeUndefined();
   });
 });

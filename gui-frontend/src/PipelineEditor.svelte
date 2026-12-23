@@ -77,6 +77,7 @@
     heldChoice,
     heldSession,
     type CaptureStatus,
+    type ConnectionsResponse,
     proposeOnboard,
     SHARED_SCOPE,
     previewFailure,
@@ -753,6 +754,12 @@
       (m) => m.schema,
     ),
   );
+  /** What the pipeline reaches, or null until the leader has said. */
+  let connections = $state<ConnectionsResponse | null>(null);
+  /** The fields to suggest bloom filters for: only an Iceberg destination writes them. */
+  let bloomFilters = $derived(
+    !readOnly && connections?.iceberg && result?.ok ? (result.bloom_filters ?? []) : [],
+  );
   let running = $state(false);
   let autoRun = $state(true);
   let requestError = $state('');
@@ -1366,9 +1373,9 @@
   let productionRange = $state(lastChartRange().range);
   let selectedSampleName = $derived(choices.name(selectedSample));
 
-  /** Writes `path` in the last open eval step, or in a new one at the end, and opens that step for its value. */
-  function assignField(path: string) {
-    const assignment = { target: path, expr: '' };
+  /** Writes `path` in the last open eval step, or in a new one at the end, and opens that step. */
+  function assignField(path: string, expr = '') {
+    const assignment = { target: path, expr };
     let step = steps.findLast((s) => s.type === 'eval' && loadExpanded(s.id));
     if (step?.type === 'eval') step.assignments.push(assignment);
     else {
@@ -1617,7 +1624,7 @@
       </header>
       <InlineError message={undoError} />
 
-      {#if id !== 'new'}<Connections kind="pipeline" {id} />{/if}
+      {#if id !== 'new'}<Connections kind="pipeline" {id} bind:answer={connections} />{/if}
       <PipelineProduces
         bind:produces
         shared={sharedSchemas}
@@ -1695,6 +1702,12 @@
               schema,
               fields: missing.map((m) => m.path),
             }))}
+            {bloomFilters}
+            onbloomfilters={() =>
+              assignField(
+                '__destination.bloomFilters',
+                `[${bloomFilters.map((f) => JSON.stringify(f)).join(', ')}]`,
+              )}
           />
 
           {#if !readOnly}

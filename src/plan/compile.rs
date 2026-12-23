@@ -759,7 +759,7 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
 
 /// Why no bloom filter can be on `name`, a field of `plan`'s final record with a dot before each field inside an
 /// object. `None` when one can.
-fn bloom_filter_misfit(plan: &Plan, name: &str) -> Option<String> {
+pub(crate) fn bloom_filter_misfit(plan: &Plan, name: &str) -> Option<String> {
     let path = name.split('.').fold(String::new(), |at, key| tree::child(&at, key));
     let why = match plan.tree.without_internal().get(&path) {
         None => "which is not a field of the pipeline's record",
