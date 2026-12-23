@@ -472,6 +472,7 @@
         levels: [],
         group: node.group,
         [node.kind]: node.name,
+        pipelineId: node.kind === 'pipeline' ? node.authorId : undefined,
       })}
       title="Logs of {node.name}"><LogsIcon /></a
     >

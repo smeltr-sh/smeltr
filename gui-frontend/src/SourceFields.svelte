@@ -8,6 +8,7 @@
   import TableSourceFields from './TableSourceFields.svelte';
   import TlsFields from './TlsFields.svelte';
   import Field from './Field.svelte';
+  import { docsOfType, provideDocs } from './docs.svelte';
   import Nested from './Nested.svelte';
   import StartAt from './StartAt.svelte';
   import UrlField from './UrlField.svelte';
@@ -87,6 +88,8 @@
     /** Told the commit a database source's sample was saved at. */
     onsaved?: (commit: string) => void;
   } = $props();
+
+  provideDocs(() => docsOfType('source', typeOf(source)));
 
   /** Properties set by hand: the security section's own are its business,
    * and Advanced's marker speaks only for what Advanced hides. */

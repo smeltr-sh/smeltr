@@ -3,7 +3,7 @@
 import { test, expect } from '@playwright/test';
 import { Coverage, replaying, seeds } from '../fuzz';
 import { reached } from '../run';
-import { ACTIONS, DEFAULT_SEEDS, HELD_IN, THEMES, VIEWPORTS, WHO } from '../gui-fuzz';
+import { ACTIONS, DEFAULT_SEEDS, DOCS_MOVES, HELD_IN, THEMES, VIEWPORTS, WHO } from '../gui-fuzz';
 
 test('the gui fuzzer reached every option', () => {
   test.skip(replaying(), 'one seed replayed is not expected to reach them all');
@@ -16,6 +16,7 @@ test('the gui fuzzer reached every option', () => {
     ...THEMES.map((t) => `theme:${t}`),
     ...Object.keys(VIEWPORTS).map((v) => `viewport:${v}`),
     ...ACTIONS.map((a) => `action:${a}`),
+    ...DOCS_MOVES.map((m) => `docs:${m}`),
   ]);
   for (const run of runs) for (const option of run) coverage.reach(option);
   expect(coverage.missed()).toEqual([]);

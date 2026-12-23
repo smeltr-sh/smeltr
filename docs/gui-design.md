@@ -508,6 +508,23 @@ flowchart LR
 - Only the error components draw an error, and a test holds every page to
   that, so a new page cannot put a failure where nobody looks.
 
+## Docs
+
+The website's docs open in a panel beside the page, so a person reads an
+instruction and follows it on one screen. The panel shows the docs the leader ships
+with. They match its build, and reading them needs no internet access.
+
+- **Docs** in the top bar opens the docs of the page the person is on.
+  **Docs** beside a source's, destination's or step's type opens that type's.
+- **Read more** under a `?`'s text opens the docs of the form or page the `?` is
+  on. A setting's `?` opens them at that setting.
+- The panel stays open as the person moves around the GUI. A dialog
+  draws the panel beside itself, since nothing behind a dialog can be used.
+- Its contents are the website sidebar's, from one list both read
+  (`website/src/lib/docs-nav`). Its search is the agent's, over `/api/docs`.
+- The panel shows no images. Each page links to its copy on the website.
+- On a narrow window the panel covers the page.
+
 ## Connections
 
 Every object's editor but a route's card (Routes) opens with one folded

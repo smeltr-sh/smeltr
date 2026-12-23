@@ -20,6 +20,7 @@
 //!   that type;
 //! - in a table of format version 3, every live file has row ids of its own, none shared and all below the table's
 //!   next row id;
+//! - the files, manifests and snapshots of a table are as the table properties set on it ask;
 //! - every call for the table carries the sign-in drawn.
 //!
 //! It draws from `crate::fuzz`: a failure names its seed, `SMELTR_FUZZ_SEED=n` replays seed `n`, and the run fails
@@ -54,7 +55,7 @@ use crate::io::parquet::{Chunk, Columns};
 use crate::io::parquet_variant::tests::read as read_variant;
 use crate::io::settings::{Compression, DestinationConfig, RecordOf, SecretRef, TableChanges};
 use crate::io::table::{uuid_bytes, uuid_text};
-use crate::io::{Destination, OwnedRecord, Unsent};
+use crate::io::{Destination, OwnedRecord};
 use crate::plan::config::OtherKeys;
 
 /// The seeds a run takes.
@@ -154,9 +155,17 @@ const COVERED: &[&str] = &[
     "orphans removed",
     "old file the table reaches kept",
     "orphans removed after expiry",
+    "table manifests merged at its count",
+    "table manifests past its target size",
+    "table data and metadata paths",
+    "table snapshots kept at its count",
+    "table tag expired",
+    "table tag kept",
+    "orphans removed under the table's own paths",
     "table maintenance off",
     "table not assigned",
     "table bloom filter ndv",
+    "table bloom filter fpp",
     "table bloom filter max bytes",
     "table metrics none",
     "table metrics counts",
@@ -1216,6 +1225,14 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
     };
     let store = &aged.inner;
     let mut other = committer(&config, w.d, w.secrets, w.record, store, w.runtime).map_err(|e| format!("{e:?}"))?;
+    let own_paths = rng.chance(2);
+    if own_paths {
+        let mut fake = fake.lock();
+        let paths = paths_beside(fake.location());
+        fake.table.as_mut().ok_or("no table was made")?.properties.extend(paths);
+        drop(fake);
+        other = committer(&config, w.d, w.secrets, w.record, store, w.runtime).map_err(|e| format!("{e:?}"))?;
+    }
     let expiring = rng.chance(2);
     if expiring {
         let mut fake = fake.lock();
@@ -1256,7 +1273,7 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
     let root = fit.location.key("");
     // Files that are not the table's, aged past `ORPHAN_AGE`. The sweep deletes none.
     let others = [
-        format!("{root}/data2/x.parquet"),
+        format!("{}2/x.parquet", fit.data.key("")),
         format!("{root}2/data/x.parquet"),
         format!("{root}/x.txt"),
     ];
@@ -1363,6 +1380,9 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
         ));
     }
     reached.push("orphans removed".into());
+    if own_paths {
+        reached.push("orphans removed under the table's own paths".into());
+    }
     if kept_old {
         reached.push("old file the table reaches kept".into());
     }
@@ -1474,6 +1494,266 @@ struct Writing<'a> {
     runtime: &'a Arc<tokio::runtime::Runtime>,
 }
 
+/// The properties that keep a table's data files and its metadata in two folders beside its `location`.
+fn paths_beside(location: &str) -> [(String, String); 2] {
+    ["data", "metadata"].map(|kind| (format!("write.{kind}.path"), format!("{location}-files/{kind}")))
+}
+
+/// A table that another engine set properties on, and what a writer then committed to it.
+struct Asked {
+    fake: Arc<Mutex<Fake>>,
+    store: Arc<InMemory>,
+    committer: IcebergCommitter,
+}
+
+impl Asked {
+    /// Makes a table of an id and `columns` at `location`, sets `properties` on it, and writes each of `batches` as a
+    /// commit of its own, dated two hours back. `Err` when the table does not then hold each row once.
+    fn written(
+        w: &Writing,
+        columns: &[(&str, &'static str)],
+        location: &str,
+        properties: &[(&str, String)],
+        batches: &[Vec<Option<BTreeMap<String, Val>>>],
+    ) -> Result<Asked, String> {
+        let mut fake = Fake::default();
+        fake.location = location.to_string();
+        fake.backdate_ms = 2 * 60 * 60 * 1000;
+        let fake = Arc::new(Mutex::new(fake));
+        let store = Arc::new(InMemory::new());
+        let config = IcebergDestinationConfig {
+            catalog: serve(fake.clone()),
+            other_keys: OtherKeys::default(),
+            changes: TableChanges::ALL,
+            partition_by: Vec::new(),
+            // Past any size a table asks for here, so only its properties end a file.
+            max_object_bytes: 64 << 20,
+            file_interval: SHORT_INTERVAL,
+            ..w.config.clone()
+        };
+        let (record, leaves) = (record_of(columns, false), leaves(columns));
+        let open = || committer(&config, w.d, w.secrets, &record, &store, w.runtime).map_err(|e| format!("{e:?}"));
+        open()?;
+        (fake.lock().table.as_mut().ok_or("no table was made")?.properties)
+            .extend(properties.iter().map(|(key, value)| (key.to_string(), value.clone())));
+        let mut dest = writer(&config, w.d, w.secrets, &record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
+        let mut sent = Vec::new();
+        for (batch, rows) in (1..).zip(batches) {
+            let (refused, _) = drive_one(&mut dest, &record, &leaves, batch, rows)?;
+            if !refused.is_empty() {
+                return Err(format!("batch {batch}: rows {refused:?} were refused"));
+            }
+            sent.extend(rows.iter().flatten().filter_map(|row| row.get("id").cloned()));
+        }
+        drop(dest);
+        let held = live_ids(&fake, &store, w.runtime, &leaves)?;
+        if !held.iter().map(|(id, _)| Val::Long(*id)).eq(sent) {
+            return Err(format!("a table of {properties:?} does not hold each row once"));
+        }
+        let committer = open()?;
+        Ok(Asked { fake, store, committer })
+    }
+
+    /// The table's data files and its metadata files, by URI.
+    fn objects(&self, w: &Writing) -> Result<Vec<(String, Vec<u8>)>, String> {
+        objects_in(&self.store, w.runtime, &self.committer.fit.location.at(""))
+    }
+
+    fn table(&self) -> Result<TableMetadata, String> {
+        self.fake.lock().table.clone().ok_or("no table was made".into())
+    }
+}
+
+/// Writes enough rows for the size properties to take effect, and holds the files to the properties the table sets:
+/// - row groups and files end near their target sizes;
+/// - a bloom filter is no larger than its false positive rate and distinct values call for, and no larger than its limit
+///   in bytes;
+/// - a higher compression level makes smaller files of the same rows.
+fn files_as_asked(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
+    use ::parquet::file::metadata::ParquetMetaDataReader;
+    let rows = vec![
+        (1..=4000)
+            .map(|id| {
+                let words: Vec<String> = (0..12).map(|_| format!("word{}", rng.below(1000))).collect();
+                Some(BTreeMap::from([
+                    ("id".to_string(), Val::Long(id)),
+                    ("msg".to_string(), Val::Str(words.join(" "))),
+                ]))
+            })
+            .collect(),
+    ];
+    let location = *rng.pick(LOCATIONS);
+
+    let (group_bytes, file_bytes) = (*rng.pick(&[4096, 8192]), *rng.pick(&[32768, 65536]));
+    let columns = [("msg", "str")];
+    let sized = Asked::written(
+        w,
+        &columns,
+        location,
+        &[
+            ("write.parquet.row-group-size-bytes", group_bytes.to_string()),
+            ("write.target-file-size-bytes", file_bytes.to_string()),
+        ],
+        &rows,
+    )?;
+    let mut files = sized.objects(w)?;
+    files.retain(|(uri, _)| uri.ends_with(".parquet"));
+    if files.len() < 2 {
+        return Err(format!(
+            "the rows are in one file, and the table asks files of {file_bytes} bytes"
+        ));
+    }
+    for (uri, bytes) in &files {
+        // A file's footer is written after it reaches its target, so it adds to the size.
+        if bytes.len() > 2 * file_bytes {
+            return Err(format!(
+                "{uri} is {} bytes, and the table asks {file_bytes}",
+                bytes.len()
+            ));
+        }
+        let footer = ParquetMetaDataReader::new()
+            .parse_and_finish(&tokio_util::bytes::Bytes::copy_from_slice(bytes))
+            .map_err(|e| format!("{uri}'s footer does not read: {e}"))?;
+        for group in footer.row_groups() {
+            if group.total_byte_size() > 2 * group_bytes {
+                return Err(format!(
+                    "{uri} has a row group of {} bytes, and the table asks {group_bytes}",
+                    group.total_byte_size()
+                ));
+            }
+        }
+    }
+    reached.push("table row group size".into());
+    reached.push("table target file size".into());
+
+    // A filter sized for 100 values is half as large at this rate as at Iceberg's default one.
+    let (sizing, bloom) = if rng.chance(2) {
+        let sizing = vec![
+            ("write.parquet.bloom-filter-fpp.column.msg", "0.3".to_string()),
+            ("write.parquet.bloom-filter-ndv.column.msg", "100".to_string()),
+        ];
+        (sizing, "table bloom filter fpp")
+    } else {
+        let max_bytes = rng.pick(&["64", "100", "1024"]).to_string();
+        (
+            vec![("write.parquet.bloom-filter-max-bytes", max_bytes)],
+            "table bloom filter max bytes",
+        )
+    };
+    let codec = *rng.pick(&["gzip", "zstd"]);
+    let mut sizes = Vec::new();
+    for level in ["1", "9"] {
+        let mut properties = sizing.clone();
+        properties.extend([
+            ("write.parquet.bloom-filter-enabled.column.msg", "true".to_string()),
+            (CODEC, codec.to_string()),
+            ("write.parquet.compression-level", level.to_string()),
+        ]);
+        let asked = Asked::written(w, &columns, location, &properties, &rows)?;
+        let mut files = asked.objects(w)?;
+        files.retain(|(uri, _)| uri.ends_with(".parquet"));
+        for (uri, bytes) in &files {
+            written_as_asked(bytes, &asked.table()?.properties).map_err(|e| format!("{uri}: {e}"))?;
+        }
+        sizes.push(files.iter().map(|(_, bytes)| bytes.len()).sum::<usize>());
+    }
+    if sizes[1] >= sizes[0] {
+        return Err(format!("{codec} files at levels 1 and 9 are {sizes:?} bytes"));
+    }
+    reached.push(bloom.into());
+    reached.push("table codec level".into());
+    Ok(())
+}
+
+/// Commits several small batches to a table that keeps its files at paths of its own, then expires its snapshots, and
+/// holds the table to its properties:
+/// - every file is under its path;
+/// - manifests are merged once there are as many as the table asks, and no manifest is merged once each is past the
+///   target size;
+/// - the newest snapshots stay, as many as the table asks, though every one is past its age;
+/// - a tag, and the snapshot it names, go once the tag is past its age, and stay when the table sets no age.
+fn commits_as_asked(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
+    let commits = 4 + rng.below(3);
+    let batches: Vec<_> = (1..=commits as i64)
+        .map(|id| vec![Some(BTreeMap::from([("id".to_string(), Val::Long(id))]))])
+        .collect();
+    let (min_count, kept) = (2 + rng.below(2), 2 + rng.below(2));
+    let (merges, tag_expires) = (rng.chance(2), rng.chance(2));
+    let location = *rng.pick(LOCATIONS);
+    let paths = paths_beside(location);
+    let mut properties: Vec<(&str, String)> = paths.iter().map(|(key, path)| (key.as_str(), path.clone())).collect();
+    properties.extend([
+        ("commit.manifest.min-count-to-merge", min_count.to_string()),
+        ("history.expire.max-snapshot-age-ms", "1".to_string()),
+        ("history.expire.min-snapshots-to-keep", kept.to_string()),
+    ]);
+    if !merges {
+        properties.push(("commit.manifest.target-size-bytes", "1".to_string()));
+    }
+    if tag_expires {
+        properties.push(("history.expire.max-ref-age-ms", "1".to_string()));
+    }
+    let asked = Asked::written(w, &[], location, &properties, &batches)?;
+
+    let objects = asked.objects(w)?;
+    let [data, metadata] = &paths;
+    for (uri, _) in &objects {
+        let (key, path) = if uri.ends_with(".parquet") { data } else { metadata };
+        if !uri.starts_with(&format!("{path}/")) {
+            return Err(format!("{uri} is written, and the table's {key} is {path}"));
+        }
+    }
+    reached.push("table data and metadata paths".into());
+
+    let table = asked.table()?;
+    let list = &table
+        .current_snapshot()
+        .ok_or("the table has no snapshot")?
+        .manifest_list;
+    let (_, bytes) = (objects.iter())
+        .find(|(uri, _)| uri == list)
+        .ok_or(format!("{list} is not in the bucket"))?;
+    let manifests = manifest::read_manifest_list(bytes)?.len();
+    // Each commit first merges the earlier manifests if there are enough of them, then adds its own.
+    let want = (1..commits).fold(1, |held, _| if merges && held >= min_count { 2 } else { held + 1 });
+    if manifests != want {
+        return Err(format!(
+            "{commits} commits left {manifests} manifests, not the {want} that {properties:?} make"
+        ));
+    }
+    reached.push(match merges {
+        true => "table manifests merged at its count".into(),
+        false => "table manifests past its target size".into(),
+    });
+
+    let ids: Vec<i64> = table.snapshots.iter().map(|s| s.snapshot_id).collect();
+    let tag = SnapshotRef {
+        snapshot_id: ids[0],
+        kind: "tag".into(),
+        ..SnapshotRef::default()
+    };
+    (asked.fake.lock().table.as_mut().ok_or("no table was made")?.refs).insert("tagged".into(), tag);
+    let mut maintainer = asked.committer.maintainer();
+    let mut fit = maintainer.read()?;
+    maintainer.expire(&mut fit)?;
+    let left: Vec<i64> = asked.table()?.snapshots.iter().map(|s| s.snapshot_id).collect();
+    let mut want = ids[ids.len() - kept..].to_vec();
+    if !tag_expires {
+        want.insert(0, ids[0]);
+    }
+    if left != want {
+        return Err(format!(
+            "expiry left snapshots {left:?} of {ids:?}, not the {want:?} that {properties:?} keep"
+        ));
+    }
+    reached.push("table snapshots kept at its count".into());
+    reached.push(match tag_expires {
+        true => "table tag expired".into(),
+        false => "table tag kept".into(),
+    });
+    Ok(())
+}
+
 /// Rows naming tables (`__destination.table`), the default among them: each table is opened as its first row comes,
 /// through a catalog of its own, and holds exactly its rows; `gone`, which may not be created, refuses its rows; and a
 /// table with no rows since a commit is closed, and opened again for the next.
@@ -1573,15 +1853,8 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             row.placement = name;
             row.record_of = Some(RecordOf::Route(0));
         }
-        let now = loop {
-            match dest.send(batch, &rows) {
-                Ok(now) => break now,
-                Err(Unsent::Waits) => dest
-                    .prepare(&rows)
-                    .map_err(|e| format!("batch {batch}: not opened: {e:?}"))?,
-                Err(e) => return Err(format!("batch {batch} not delivered: {e:?}")),
-            }
-        };
+        let now =
+            crate::fake::hand_over(&dest, batch, &rows).map_err(|e| format!("batch {batch} not delivered: {e:?}"))?;
         let got: Vec<usize> = now.iter().map(|r| r.doc).collect();
         if got != refused {
             return Err(format!("batch {batch}: refused rows {got:?}, not {refused:?}"));
@@ -2662,15 +2935,12 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             reached.push(format!("table codec {codec}"));
             if rng.chance(2) {
                 set("parquet.compression-level", &(1 + rng.below(9)).to_string());
-                reached.push("table codec level".into());
             }
             if rng.chance(2) {
                 set("parquet.row-group-size-bytes", rng.pick(&["4096", "65536", "1048576"]));
-                reached.push("table row group size".into());
             }
             if rng.chance(3) {
                 set("target-file-size-bytes", rng.pick(&["65536", "1048576"]));
-                reached.push("table target file size".into());
             }
             let leaves: Vec<&str> = (earlier.iter())
                 .filter(|(_, kind)| matches!(*kind, "str" | "i64" | "f64" | "bool" | "datetime" | "bytes"))
@@ -2688,7 +2958,6 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 }
                 if rng.chance(2) {
                     set("parquet.bloom-filter-max-bytes", rng.pick(&["64", "100", "4096"]));
-                    reached.push("table bloom filter max bytes".into());
                 }
                 reached.push("table bloom filter".into());
             }
@@ -2985,6 +3254,10 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     }
     if rng.chance(4) {
         orphans_removed(&mut rng, &w, reached)?;
+    }
+    if seed.is_multiple_of(4) {
+        files_as_asked(&mut apart, &w, reached)?;
+        commits_as_asked(&mut apart, &w, reached)?;
     }
     let fake = fake.lock();
     if let Some(wrong) = fake.signed.iter().find(|s| *s != signed_as) {

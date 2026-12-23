@@ -19,6 +19,8 @@
 
 <script lang="ts">
   import Button from './Button.svelte';
+  import DocsLink from './DocsLink.svelte';
+  import { provideDocs } from './docs.svelte';
   import type { AskAt, DictionaryOut } from './api';
   import InlineError from './InlineError.svelte';
   import StepList from './StepList.svelte';
@@ -153,6 +155,11 @@
 
   const readOnly = !editable();
   let step = $derived(steps[index]);
+  provideDocs(() => {
+    const format =
+      step.type === 'parser' ? `#${step.kind.type.replace('keyValue', 'key-value')}` : '';
+    return `/docs/steps/${step.type}${format}`;
+  });
   const { moves } = stepMoves(() => steps);
   /** Holding the step's head picks it up, to drag it elsewhere. */
   const handle = moves.holds(() => (readOnly ? null : step));
@@ -456,7 +463,7 @@
         <Toggle disabled={readOnly} bind:checked={obj.open} ariaLabel="open" />
         <span class="field-name">
           open
-          <Help label="open">
+          <Help label="open" field="declared">
             Closed, an object holds only the fields above and the parse drops every other key. Open,
             the other keys stay in the output.
           </Help>
@@ -590,6 +597,7 @@
 
 {#snippet controls()}
   <div class="controls">
+    <DocsLink path="/docs/steps/{step.type}" />
     {#if !readOnly && step.type !== 'if' && step.type !== 'comment'}
       <button
         type="button"
@@ -862,7 +870,12 @@
               />
             </Field>
           {:else if step.type === 'drop'}
-            <Field optional label="drop when this is true" help="Leave it blank to drop nothing.">
+            <Field
+              optional
+              field="condition"
+              label="drop when this is true"
+              help="Leave it blank to drop nothing."
+            >
               <ValidatedField
                 placeholder="e.g. status == 500"
                 bind:value={step.condition}
@@ -1011,12 +1024,12 @@
                 <span class="field-name"
                   >{isCsv ? 'columns' : isGrok ? 'fields' : 'declared fields'}
                   {#if isCsv}
-                    <Help label="columns">
+                    <Help label="columns" field="declared">
                       One row per column, in the record's order. To leave a column out, set its type
                       to skip; removing it would shift every column after it.
                     </Help>
                   {:else if !isGrok}
-                    <Help label="declared fields">
+                    <Help label="declared fields" field="declared">
                       Declare a field to read it by name in a later step. Keys you do not declare
                       still pass through to the output.{#if parserKind.type === 'keyValue'}
                         A key declared with type skip makes no field.{/if}
@@ -1132,6 +1145,7 @@
               </Field>
               <Field
                 required
+                field="into"
                 label="write into"
                 help="The object the parsed fields go under, such as app. Leave it as $ to put them at the top level of the record."
               >
@@ -1159,7 +1173,7 @@
                     pattern definitions
                   {/snippet}
                   {#snippet actions()}
-                    <Help label="pattern definitions">
+                    <Help label="pattern definitions" field="customPatterns">
                       Your own named patterns, for when no built-in grok pattern fits. A pattern
                       uses one as <code>%{'{'}NAME{'}'}</code>.
                     </Help>
@@ -1214,6 +1228,7 @@
                 {@const kvKind = parserKind}
                 <Field
                   optional
+                  field="quote"
                   label="quote char"
                   help="Wraps a value that contains the pair separator: it runs from this character to the next one. Leave it empty if values are never quoted."
                 >
@@ -1233,7 +1248,7 @@
                   />
                   <span class="field-name">
                     values run to the next key
-                    <Help label="values run to the next key">
+                    <Help label="values run to the next key" field="nextKey">
                       On by default, <code>level=info debug x=1</code> produces<br />
                       <code>{'{'}"level": "info debug", "x": "1"{'}'}</code>.<br />
                       Off, it produces<br />
@@ -1250,7 +1265,7 @@
                 />
                 <span class="field-name">
                   split keys at dots
-                  <Help label="split keys at dots">
+                  <Help label="split keys at dots" field="splitDots">
                     {#if parserKind.type === 'json'}
                       Off by default for JSON: the key <code>geo.city</code> is one key,
                       <code>{'{'}"geo.city": …{'}'}</code>. On, it splits into a path,
@@ -1293,7 +1308,7 @@
                   />
                   <span class="field-name">
                     rebuild the line
-                    <Help label="rebuild the line">
+                    <Help label="rebuild the line" field="rebuild">
                       {#if isCsv}
                         Rebuilds the field it reads from the columns above, in their order, with
                         each skipped column left empty, so every column after it keeps its place.
@@ -1389,7 +1404,7 @@
               {/if}
             {/if}
 
-            <Field label="write into">
+            <Field field="into" label="write into">
               {#snippet help()}
                 Where ticked values are written: inside this object, each at its path in the file.
                 With
@@ -1434,7 +1449,7 @@
               />
               <span class="field-name">
                 keep the parent record's fields on every element
-                <Help label="keep the parent record's fields">
+                <Help label="keep the parent record's fields" field="keepParentFields">
                   On, every other field, <code>_raw</code> included, is copied onto each row the array
                   fans out into, so memory grows with the square of the array's length.
                 </Help>
@@ -1658,8 +1673,13 @@
   /* Each control's box is the 24px target, so the boxes touch and the glyphs keep their spacing without a gap. */
   .controls {
     display: flex;
+    align-items: center;
     gap: 0;
     flex-shrink: 0;
+  }
+
+  .controls > :global(a) {
+    margin-right: 0.5rem;
   }
 
   /* Controls arrive when wanted: on the head's hover or keyboard focus,
@@ -1687,7 +1707,7 @@
     .card:not(.open, .if-card)
       > .card-head:is(:hover, :has(:focus-visible, [aria-expanded='true']))
       > .counts {
-      margin-right: 8.7rem;
+      margin-right: 11.3rem;
     }
 
     .card:not(.open, .if-card) > .card-head > .controls {

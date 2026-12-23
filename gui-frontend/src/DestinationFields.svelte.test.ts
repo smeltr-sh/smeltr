@@ -249,6 +249,7 @@ it.each([
         .find((n) => n.querySelector('span')?.textContent === label)
         ?.querySelector('.pop')
         ?.textContent?.replace(/\s+/g, ' ')
+        .replace(/ ?Read more$/, '')
         .trim();
     expect(help(key)).toBe(`Optional. ${explained}`);
     // A `?` on every one of the four, whatever the endpoint.

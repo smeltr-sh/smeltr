@@ -4,7 +4,7 @@
   import ConnectorIndex from '#lib/components/ConnectorIndex.svelte';
   import SettingsTable from '#lib/components/SettingsTable.svelte';
   import FieldsTable from '#lib/components/FieldsTable.svelte';
-  import { sourceGroups, sources } from '#lib/connections.ts';
+  import { sourceGroups, sources } from '#lib/docs-nav/connections.ts';
   import { SOURCES } from '#lib/connector-reference.ts';
   const sections = [
     { id: 'kinds', title: 'Choose a source' },

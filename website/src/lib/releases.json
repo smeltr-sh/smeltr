@@ -195,6 +195,27 @@
           {
             "text": "You can now use `__destination.index` to set the Splunk HEC index for each record on both the raw and event endpoints. Previously, Smeltr rejected records that overrode the destination’s index on the raw endpoint.",
             "prs": [1645]
+          },
+          {
+            "text": "You can now upgrade an Iceberg table to format version 3 while a destination is writing to it. The first commit after the upgrade may fail. The destination then reads the table again and retries. Before, its commits could keep failing until the worker restarted.",
+            "prs": [1705]
+          }
+        ]
+      },
+      {
+        "title": "Docs",
+        "items": [
+          {
+            "text": "You can now read these docs in the GUI, without internet access. Choose Docs in the top bar to open the page about what is on your screen. Choose Docs beside a source's, destination's or step's type to open the page about that type. The panel stays open as you work, and you can search the docs in it.",
+            "prs": [1689]
+          },
+          {
+            "text": "Choose Read more in a ? popup to open the docs beside your form or page. A setting's popup opens them at that setting.",
+            "prs": [1692]
+          },
+          {
+            "text": "The docs now have pages about the Map and the AI agent.",
+            "prs": [1702]
           }
         ]
       },
