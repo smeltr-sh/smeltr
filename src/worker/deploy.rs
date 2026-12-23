@@ -169,7 +169,13 @@ impl Deployment {
 
 /// Signals stop, waits for the buffers to drain, commit to the source, and the threads to shut down.
 pub(crate) fn stop_deployment(mut deployment: Deployment) {
-    let drain_by = Instant::now() + DRAIN_TIMEOUT;
+    // Without a transform thread, as when a source fails to start, nothing the readers handed over will land.
+    let drain = if deployment.pool.is_empty() {
+        Duration::ZERO
+    } else {
+        DRAIN_TIMEOUT
+    };
+    let drain_by = Instant::now() + drain;
     // Before the readers wait on their commits: a destination that finishes on an interval would not commit inside
     // the drain otherwise.
     for e in &deployment.egress {
@@ -628,18 +634,11 @@ pub(crate) fn deploy(
     if !lanes.is_empty() {
         for i in 0..thread_limit {
             let thread_id = format!("transform-{i}");
-            let destinations = match pool_targets(system, &wanted, &deployment.egress) {
-                Ok(t) => t,
-                Err(e) => {
-                    stop_deployment(deployment);
-                    return Err(e);
-                }
-            };
             let transform = Transform::new(
                 lanes.clone(),
                 ready.clone(),
                 topology.clone(),
-                destinations,
+                pool_targets(system, &deployment.egress),
                 memory.clone(),
                 MetricsHandle::new(deployment.registry.clone(), &thread_id),
             )
@@ -746,25 +745,17 @@ pub(crate) fn delivered(
 
 /// Every destination this worker delivers to, as handles onto the shared egress threads. One transform thread gets one
 /// set: what a delivery unit comes to goes to its lane, whichever thread handed it over.
-fn pool_targets(
-    system: &LoadedSystem,
-    wanted: &[crate::core::id::DestId],
-    egress: &[Egress],
-) -> Result<Vec<DestinationTarget>, String> {
-    let mut targets = Vec::new();
-    for d in system.topology.destinations.iter().filter(|d| wanted.contains(&d.id)) {
-        let Some(e) = egress.iter().find(|e| e.id() == d.id) else {
-            return Err(format!("destination {:?} has no egress thread", d.name));
-        };
-        targets.push(DestinationTarget {
+fn pool_targets(system: &LoadedSystem, egress: &[Egress]) -> Vec<DestinationTarget> {
+    (system.topology.destinations.iter())
+        .filter_map(|d| Some((d, egress.iter().find(|e| e.id() == d.id)?)))
+        .map(|(d, e)| DestinationTarget {
             id: d.id,
             name: d.name.clone(),
             destination: e.handle(),
             on_reject: d.on_reject.clone(),
             placement: d.kind.placement(),
-        });
-    }
-    Ok(targets)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -964,8 +955,8 @@ mod tests {
         );
     }
 
-    /// A reader that fails to start stops the readers started before it: none keeps running, so none still holds the
-    /// runtime's registry.
+    /// A reader that fails to start stops the readers started before it, without waiting for what they read to land: none
+    /// keeps running, so none still holds the runtime's registry.
     #[test]
     fn a_reader_that_fails_to_start_stops_those_started_before_it() {
         // Held where the receiver listens: Windows binds an address beside a socket that holds its port on 0.0.0.0.
@@ -987,9 +978,15 @@ mod tests {
         );
         let runtime = child::Runtime::default();
 
+        let starting = Instant::now();
         let refused = crate::worker::supervisor::start_deployment(&spec, &runtime).err();
+        let took = starting.elapsed();
 
         let refused = refused.expect("a port already taken refuses the deployment");
+        assert!(
+            took < DRAIN_TIMEOUT,
+            "the refusal took {took:?}: it waited for records no transform thread was there to take"
+        );
         assert!(
             refused.contains("the reader for source \"s\" did not start"),
             "{refused}"
