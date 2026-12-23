@@ -87,7 +87,7 @@ pub(crate) struct PostgresTable {
     record: Option<DataType>,
     other_keys: OtherKeys,
     /// Reads the table's columns.
-    catalog: Mutex<Result<Shell<Client>, String>>,
+    catalog: Mutex<Shell<Client>>,
     shape: Known,
     pool: Pool<Writer>,
     /// Batches with nothing to send, answered at the next poll.
@@ -113,7 +113,7 @@ pub(crate) fn destination(
     let make = {
         let (opening, shape) = (opening.clone(), shape.clone());
         move || Writer {
-            shell: Shell::new(opening.clone()).map_err(|e| e.to_string()),
+            shell: Shell::new(opening.clone()),
             shape: shape.clone(),
         }
     };
@@ -121,7 +121,7 @@ pub(crate) fn destination(
         table: config.table.clone(),
         record: records.and_then(|r| r.values().next()).cloned(),
         other_keys: config.other_keys.clone(),
-        catalog: Mutex::new(Shell::new(opening).map_err(|e| e.to_string())),
+        catalog: Mutex::new(Shell::new(opening)),
         shape,
         pool: Pool::made(crate::io::settings::MAX_SENDERS, make, config.in_flight)
             .charging(account.clone(), crate::worker::SENDER_BYTES),
@@ -133,9 +133,8 @@ impl PostgresTable {
     /// Reads the table's columns, and the record's shape against them.
     fn read(&self, record: &DataType) -> Result<Result<Shape, String>, IoError> {
         let mut catalog = self.catalog.lock();
-        let shell = catalog.as_mut().map_err(|e| IoError::transient(e.clone()))?;
         let table = self.table.as_str();
-        let read = shell.call(|client| {
+        let read = catalog.call(|client| {
             let table = table.to_string();
             Box::pin(async move {
                 let look = async {
@@ -375,7 +374,7 @@ struct Job {
 
 /// One sender: a connection of its own, and the shape it drops when the table has changed under it.
 struct Writer {
-    shell: Result<Shell<Client>, String>,
+    shell: Shell<Client>,
     shape: Known,
 }
 
@@ -383,10 +382,7 @@ impl Sender for Writer {
     type Job = Job;
 
     fn send_one(&mut self, job: Job) -> Delivered {
-        let answer = match &mut self.shell {
-            Err(why) => Err(why.clone()),
-            Ok(shell) => shell.call(|client| Box::pin(deliver(client, job.shape.clone(), job.rows.clone()))),
-        };
+        let answer = (self.shell).call(|client| Box::pin(deliver(client, job.shape.clone(), job.rows.clone())));
         let failed = |why: String| Delivered {
             rejections: Vec::new(),
             throttled: false,

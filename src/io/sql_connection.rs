@@ -1,11 +1,9 @@
 //! How every SQL driver holds its database connection. A driver implements [`Connection`]; a [`Shell`] holds one,
-//! with the runtime the Shell drives it on, opens it on first use, and opens it again after it breaks.
+//! with the runtime it runs on, opens it on first use, and opens it again after it breaks.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
-
-use super::IoError;
 
 /// The innermost cause beneath `e`: what a driver's own wrappers hide when the server sent no message, such as which
 /// certificate check failed under "error performing TLS handshake".
@@ -28,7 +26,8 @@ pub enum Encrypted {
 /// The longest a driver waits for the server to accept its connection.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// The longest a [`Shell`] waits on one open, and on one call's work. A poll's statement is bounded by its batch, so
-/// work past this is a database that has stopped answering, and the connection is dropped rather than waited on.
+/// work past this is a database that has stopped answering, or a whole result its source has no room for. The
+/// connection is dropped rather than waited on.
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// How much sooner than [`CALL_TIMEOUT`] the server stops a statement.
 pub(crate) const STATEMENT_MARGIN: Duration = Duration::from_secs(10);
@@ -37,6 +36,7 @@ pub(crate) const STATEMENT_MARGIN: Duration = Duration::from_secs(10);
 type Work<'c, T> = Pin<Box<dyn Future<Output = Result<T, Failure>> + 'c>>;
 
 /// Why a call's work failed, and whether the connection went with it.
+#[derive(Debug)]
 pub(crate) struct Failure {
     pub(crate) text: String,
     /// The connection is gone, or in a state not worth finding out: the next call opens another.
@@ -71,27 +71,38 @@ pub(crate) trait Connection: Sized {
     }
 }
 
-/// A driver's connection and the runtime it runs on. The client libraries are async, so the shell owns a small
-/// runtime and waits on it. The connection is opened on first use and opened again on the call after it breaks.
+/// A driver's connection, opened on first use and opened again on the call after it breaks.
 pub(crate) struct Shell<C: Connection> {
     opening: C::Opening,
-    runtime: tokio::runtime::Runtime,
-    connection: Option<C>,
+    opened: Option<Opened<C>>,
 }
 
-impl<C: Connection> Shell<C> {
-    /// Connects lazily, on the first call.
-    pub(crate) fn new(opening: C::Opening) -> Result<Shell<C>, IoError> {
+/// A connection and the runtime it runs on: the client libraries are async, and a call waits on the runtime. A client
+/// may run its socket as a task there, so the socket closes only once the runtime is dropped too.
+struct Opened<C> {
+    connection: C,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl<C: Connection> Opened<C> {
+    fn open(opening: C::Opening) -> Result<Opened<C>, Failure> {
         // Current-thread is enough: every call is a `block_on`, and the connection is driven while one runs.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|e| IoError::transient(format!("{}: cannot start a runtime: {e}", C::NAME)))?;
-        Ok(Shell {
-            opening,
-            runtime,
-            connection: None,
-        })
+            .map_err(|e| format!("{}: cannot start a runtime: {e}", C::NAME))?;
+        // The timer is made inside `block_on`, where the runtime's clock is.
+        let connection = runtime
+            .block_on(async { tokio::time::timeout(CALL_TIMEOUT, C::open(opening)).await })
+            .map_err(|_| unanswered::<C>())??;
+        Ok(Opened { connection, runtime })
+    }
+}
+
+impl<C: Connection> Shell<C> {
+    /// Connects lazily, on the first call.
+    pub(crate) fn new(opening: C::Opening) -> Shell<C> {
+        Shell { opening, opened: None }
     }
 
     /// Runs `work` on the connection, opening it first when there is none or it broke. A connection that closed
@@ -99,7 +110,7 @@ impl<C: Connection> Shell<C> {
     /// connection may also have taken `work` before it closed, so a write run again may be written twice: a destination
     /// that writes through a shell delivers at least once.
     pub(crate) fn call<T>(&mut self, work: impl for<'c> Fn(&'c mut C) -> Work<'c, T>) -> Result<T, String> {
-        let reused = self.connection.as_ref().is_some_and(|c| !c.closed());
+        let reused = self.opened.as_ref().is_some_and(|o| !o.connection.closed());
         match self.attempt(&work) {
             Err(failure) if reused && failure.found_closed => self.attempt(&work),
             result => result,
@@ -108,32 +119,19 @@ impl<C: Connection> Shell<C> {
     }
 
     fn attempt<T>(&mut self, work: &impl for<'c> Fn(&'c mut C) -> Work<'c, T>) -> Result<T, Failure> {
-        if self.connection.as_ref().is_none_or(C::closed) {
-            self.connection = None;
-            let opening = self.opening.clone();
-            let connection = self
-                .runtime
-                .block_on(async { tokio::time::timeout(CALL_TIMEOUT, C::open(opening)).await })
-                .map_err(|_| unanswered::<C>())??;
-            self.connection = Some(connection);
-        }
-        let connection = self.connection.as_mut().expect("connected above");
-        // The timer is made inside `block_on`, where the runtime's clock is.
-        match self
-            .runtime
+        let mut opened = match self.opened.take().filter(|o| !o.connection.closed()) {
+            Some(opened) => opened,
+            None => Opened::open(self.opening.clone())?,
+        };
+        let connection = &mut opened.connection;
+        let result = (opened.runtime)
             .block_on(async { tokio::time::timeout(CALL_TIMEOUT, work(connection)).await })
-        {
-            Ok(Err(failure)) if failure.broken => {
-                self.connection = None;
-                Err(failure)
-            }
-            Ok(result) => result,
-            Err(_) => {
-                // The call stopped mid-way, perhaps inside a transaction; the connection's state is unknown.
-                self.connection = None;
-                Err(unanswered::<C>().into())
-            }
+            // The call stopped mid-way, perhaps inside a transaction; the connection's state is unknown.
+            .map_err(|_| unanswered::<C>())?;
+        if !result.as_ref().is_err_and(|failure| failure.broken) {
+            self.opened = Some(opened);
         }
+        result
     }
 }
 

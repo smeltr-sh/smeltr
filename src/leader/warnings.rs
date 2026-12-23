@@ -2310,12 +2310,12 @@ fn lag_climbing(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
             continue; // climbing, but by less than a minute of what this source reads
         }
         out.push(Warning::new(Condition::LagClimbing, SubjectKind::Source, source_id.to_string(), Some(group.to_string()), Severity::Warning, Some(since_millis), format!(
-                "source {source_id} {} in worker group {group:?} has lag climbing, {first_lag} to {last_lag} over the last \
-                 {}, {}; add reader capacity or reduce what is published to it",
+                "source {source_id}{} in worker group {group:?} has lag climbing, {first_lag} to {last_lag} over the last \
+                 {}, {}; add workers if every worker reads this source, or reduce what is written to it",
                 if queue {
-                    format!("queue {topic}")
+                    String::new()
                 } else {
-                    format!("partition {partition} of topic {topic}")
+                    format!(" partition {partition} of topic {topic}")
                 },
                 humanize_secs((span_ms / 1000) as u64),
                 if behind.is_finite() {
@@ -6814,7 +6814,7 @@ mod tests {
         let warnings = lag_climbing(Some(&store), NOW);
         assert_eq!(warnings.len(), 1, "one message a second, 600 behind");
         let msg = &warnings[0].message;
-        assert!(msg.contains("source 7 queue orders"), "{msg}");
+        assert!(msg.contains("source 7 in worker group"), "{msg}");
         assert!(msg.contains("about 10 minutes behind"), "{msg}");
 
         let store = store_with_lag(&[24.0, 27.0, 30.0, 33.0, 36.0, 39.0]);
@@ -6902,7 +6902,7 @@ mod tests {
         assert!(msg.contains("partition 0"), "{msg}");
         assert!(msg.contains("orders"), "{msg}");
         assert!(msg.contains("\"g\""), "{msg}");
-        assert!(msg.contains("reader capacity") || msg.contains("reduce"), "{msg}");
+        assert!(msg.contains("add workers if every worker reads this source"), "{msg}");
     }
 
     /// Two groups running a source of the same id keep a lag series each, so a climb in one is told from a climb in

@@ -407,6 +407,16 @@ const SQL_FIELDS: &[(&str, DataType)] = &[
     ("__source.database", DataType::Str),
 ];
 
+/// A table source's record names the table, as its author named it, the data file in it, and the row in that file. Its
+/// record is the fields its source declares, so it has no payload for `__source.bytes`.
+const TABLE_FIELDS: &[(&str, DataType)] = &[
+    ("__source.name", DataType::Str),
+    ("__source.type", DataType::Str),
+    ("__source.bucket", DataType::Str),
+    ("__source.key", DataType::Str),
+    ("__source.offset", DataType::I64),
+];
+
 impl SourceMeta {
     /// This meta, its payloads decoded as `format`.
     const fn formatted(mut self, format: Format) -> SourceMeta {
@@ -471,6 +481,9 @@ impl SourceMeta {
     /// What a MySQL or MariaDB source's record carries before it declares its fields, which every one does.
     pub(crate) const MYSQL: SourceMeta = SourceMeta::new("mysql", PAYLOAD_RECORD, SQL_FIELDS);
 
+    /// What a Delta source's record carries before it declares its fields, which every one does.
+    pub(crate) const DELTA: SourceMeta = SourceMeta::new("delta", PAYLOAD_RECORD, TABLE_FIELDS);
+
     /// What an HTTP receiver's record carries: the address of the sender that delivered it.
     pub const HTTP_RECEIVER: SourceMeta = SourceMeta::new("httpReceiver", PAYLOAD_RECORD, RECEIVER_FIELDS);
 
@@ -532,6 +545,7 @@ impl SourceMeta {
             SourceMeta::OKTA_LOGS,
             SourceMeta::POSTGRES,
             SourceMeta::MYSQL,
+            SourceMeta::DELTA,
             SourceMeta::HTTP_RECEIVER,
             SourceMeta::HEC_RECEIVER,
             SourceMeta::S2S_RECEIVER,

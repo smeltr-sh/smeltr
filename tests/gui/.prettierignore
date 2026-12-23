@@ -2,3 +2,4 @@ node_modules/
 results/
 report/
 package-lock.json
+fixtures

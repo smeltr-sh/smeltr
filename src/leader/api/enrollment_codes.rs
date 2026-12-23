@@ -271,7 +271,7 @@ fn dto(code: EnrollmentCodeRecord, minted_by: String, presenting: &Presenting) -
     }
 }
 
-/// `DELETE /api/enrollment-codes/:id`: stop it bringing in anybody else.
+/// `DELETE /api/enrollment-codes/{id}`: stop it bringing in anybody else.
 pub(crate) async fn withdraw(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,

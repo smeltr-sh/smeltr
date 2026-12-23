@@ -109,7 +109,9 @@ fn one_client(a: &SourceConfig, b: &SourceConfig) -> bool {
 fn source_part(source: &SourceConfig) -> Option<Part> {
     match &source.kind {
         // The objects fetched ahead of the one being read, in a bank of their own.
-        SourceKind::Objects(_) => Some(Part::source(source, "fetches", crate::io::object_source::ROOM as usize)),
+        SourceKind::Objects(_) | SourceKind::Delta(_) => {
+            Some(Part::source(source, "fetches", crate::io::object_source::ROOM as usize))
+        }
         // What the rest hold is their memory account: its reserve here, and what it borrows of the sources' bank.
         SourceKind::Receiver(_) | SourceKind::Api(_) | SourceKind::Sql(_) => None,
         // What a Kafka source holds is its queue in its client (`source_parts`).
@@ -130,6 +132,10 @@ pub(super) fn source_reserve(kind: &SourceKind) -> Option<usize> {
         SourceKind::Receiver(r) => Some(crate::io::receiver::reserve(r)),
         // A reserve fits in `usize` wherever a record of it could be held.
         SourceKind::Objects(_) => usize::try_from(crate::io::object_source::reading(crate::io::PAYLOAD_RESERVE)).ok(),
+        // What reads a file, and what reads the table's log.
+        SourceKind::Delta(_) => usize::try_from(crate::io::object_source::reading(crate::io::PAYLOAD_RESERVE))
+            .ok()
+            .map(|reading| reading + crate::io::delta::source::RESERVE),
         // The whole answer is held while it is framed into records, and a record as large as the answer is copied once
         // more as it is handed over to the reader.
         SourceKind::Api(_) => usize::try_from(crate::io::api::RESERVE).ok(),
@@ -147,6 +153,7 @@ fn keeps_ledger(kind: &SourceKind) -> bool {
             crate::io::settings::ObjectQueue::List { after_commit, .. } if after_commit.keeps_ledger()
         ),
         SourceKind::Sql(s) => s.source.mode.keeps_ledger(),
+        SourceKind::Delta(_) => true,
         _ => false,
     }
 }

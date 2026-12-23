@@ -69,6 +69,10 @@ const ROWS_PER_CHUNK: usize = 1024;
 /// How long one GET may take before the object counts as unreadable.
 const GET_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How many times a queue that keeps its own list hands out one object, or one version of it, before it counts as
+/// unreadable.
+pub(crate) const MAX_LAPSES: u32 = 5;
+
 /// The most messages one receive asks for. SQS's own limit.
 const RECEIVE_MAX: usize = 10;
 
@@ -146,9 +150,15 @@ pub trait Queue: Send + Sync {
     fn stop(&self) {}
 
     /// This queue's lag (E6): every message it holds, those hidden while held among them, as one partition named for
-    /// the queue. None for a queue that cannot count them, [`Unread`] for one that did not this time. A call to the
-    /// queue's service, so it is made off the reader's thread.
+    /// the queue. A table's queue counts the commits not finished instead. None for a queue that cannot count them,
+    /// [`Unread`] for one that did not this time. A call to the queue's service, so it is made off the reader's thread.
     fn depth(&self) -> Option<Result<PartitionLag, Unread>> {
+        None
+    }
+
+    /// How much of what [`Queue::depth`] counts was finished since the last call. None for a queue whose depth
+    /// is in messages, as the source counts the finished ones itself.
+    fn take_finished(&self) -> Option<u64> {
         None
     }
 }
@@ -365,6 +375,7 @@ impl Held {
 
 /// The object being read now.
 struct Current {
+    object: ObjectRef,
     fetched: Fetched,
     /// The rows of the chunk its fetch sent last.
     rows: Option<ChunkRows>,
@@ -402,7 +413,7 @@ type Deleted = (usize, Vec<(String, String)>);
 type HeldMap = Arc<Mutex<HashMap<u64, Held>>>;
 
 /// A table's data file, as its table reads it. The queue that announced the file gives this.
-pub struct TableFile {
+pub(crate) struct TableFile {
     /// The record's fields, each read from the column at its place in `schema`.
     pub(crate) fields: Arc<[(String, DataType)]>,
     /// The columns of `fields`, each of its type in `schema`, named at every depth as the table names them.
@@ -413,6 +424,8 @@ pub struct TableFile {
     pub(crate) input: Input,
     /// Which rows of a batch of `schema` to keep of those `input` does not delete, or None for all of them.
     pub(crate) kept: Kept,
+    /// Counts the positions of the deleted rows in `input`.
+    pub(crate) _held: MemoryGrant,
 }
 
 type Kept = Box<dyn Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>>;
@@ -420,7 +433,7 @@ type Kept = Box<dyn Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>>;
 /// Answers how its table reads each data file a queue announces. Called on the file's fetch, so it may read the store.
 /// Asked again when a read that was refused room starts over, and must then give the same rows, since those already
 /// sent are skipped by count.
-pub type TableFiles = Arc<dyn Fn(&ObjectRef) -> Result<TableFile, String> + Send + Sync>;
+pub(crate) type TableFiles = Arc<dyn Fn(&ObjectRef) -> Result<TableFile, String> + Send + Sync>;
 
 /// What an [`ObjectSource`] reads each object as.
 pub struct Contents(Kind);
@@ -450,7 +463,7 @@ impl Contents {
     }
 
     /// A table's data file, as `files` answers for it.
-    pub fn table(files: TableFiles) -> Contents {
+    pub(crate) fn table(files: TableFiles) -> Contents {
         Contents(Kind::Table(files))
     }
 }
@@ -494,6 +507,10 @@ pub struct ObjectSource {
     unreadable: u64,
     /// Why the last receive failed, until one succeeds.
     receive_error: Option<String>,
+    /// Whether the last receive answered no message.
+    received_none: bool,
+    /// Why the last object given up could not be read.
+    gave_up: Option<String>,
     /// The one receive waiting on the queue. It waits on a thread of its own so an idle source asks rarely, while
     /// the reader keeps polling at its own pace.
     receiving: Option<Call<Result<Vec<Message>, IoError>>>,
@@ -553,11 +570,19 @@ impl ObjectSource {
             blocked: false,
             unreadable: 0,
             receive_error: None,
+            received_none: false,
+            gave_up: None,
             receiving: None,
             deleting: None,
             receive_failing: Relog::default(),
             delete_failing: Relog::default(),
         })
+    }
+
+    /// Answers once it has handed out every record of what its queue held. Err names an object it could not read.
+    pub(crate) fn read_once(&self) -> Option<Result<(), String>> {
+        let read = self.received_none && self.current.is_none() && self.waiting.is_empty() && self.ahead.is_empty();
+        read.then(|| self.gave_up.clone().map_or(Ok(()), Err))
     }
 
     /// Takes a receive that answered meanwhile, and deletes what is finished.
@@ -647,6 +672,7 @@ impl ObjectSource {
             }
         };
         self.receive_error = None;
+        self.received_none = messages.is_empty();
         for message in messages {
             let objects = match message.objects {
                 Ok(objects) => objects,
@@ -695,7 +721,7 @@ impl ObjectSource {
             }
             match self.start_fetch(&object) {
                 Ok(fetched) => self.ahead.push_back((message, object, fetched)),
-                Err(why) => self.give_up(message, &object.bucket, &object.key, &why),
+                Err(why) => self.give_up(message, &object, &why),
             }
         }
     }
@@ -718,7 +744,11 @@ impl ObjectSource {
             }
             fetched.shared.make_current();
             (self.reads).open(Arc::from(format!("{}/{}", object.bucket, object.key)), message);
-            self.current = Some(Current { fetched, rows: None });
+            self.current = Some(Current {
+                object,
+                fetched,
+                rows: None,
+            });
             return true;
         }
         false
@@ -734,7 +764,6 @@ impl ObjectSource {
                 store
             }
         };
-        let path = Path::parse(&object.key).map_err(|e| format!("the key is no path the store can read: {e}"))?;
         let longest = longest_record(self.account.largest() as u64);
         let cutting = match &mut self.contents.0 {
             Kind::Frames(framing) => Cutting::Frames(framing.clone(), usize::try_from(longest).unwrap_or(usize::MAX)),
@@ -750,22 +779,23 @@ impl ObjectSource {
         let (runtime, object, counted) = (self.runtime.clone(), object.clone(), shared.clone());
         std::thread::Builder::new()
             .name("object-source-fetch".to_string())
-            .spawn(move || fetch(store, runtime, path, &object, cutting, &tx, counted))
+            .spawn(move || fetch(store, runtime, &object, cutting, &tx, counted))
             .map_err(|e| format!("could not start its fetch: {e}"))?;
         Ok(Fetched { blocks, shared })
     }
 
-    /// Reports `bucket/key` unreadable and lets its message go back to the queue: no longer extended, never deleted.
-    fn give_up(&mut self, message: u64, bucket: &str, key: &str, why: &str) {
+    /// Reports `object` unreadable and lets its message go back to the queue: no longer extended, never deleted.
+    fn give_up(&mut self, message: u64, object: &ObjectRef, why: &str) {
         self.unreadable += 1;
         tracing::warn!(
             name: "object_unreadable", target: "sources",
-            bucket,
-            key,
+            bucket = object.bucket,
+            key = object.key,
             error = why,
             unreadable = self.unreadable,
             "an object could not be read; its message is left on the queue"
         );
+        self.gave_up = Some(format!("{} could not be read: {why}", object.key));
         self.held.lock().remove(&message);
     }
 
@@ -965,16 +995,19 @@ impl Source for ObjectSource {
                     if !records.is_empty() && bytes + size > max_bytes {
                         break;
                     }
+                    // A batch of typed records is decoded from the one chunk they are all in.
+                    if matches!(self.contents.0, Kind::Table(_)) && records.last().is_some_and(|r| !rows.are_of(r)) {
+                        break;
+                    }
                     self.reads.hand_out(batch);
                     records.push(rows.take());
                     bytes += size;
                 }
                 Ok(false) => self.end_current(),
                 Err(why) => {
-                    self.current = None;
-                    let (topic, message) = self.reads.remove_newest();
-                    let (bucket, key) = topic.split_once('/').unwrap_or((&topic, ""));
-                    self.give_up(message, bucket, key, &why);
+                    let Current { object, .. } = self.current.take().expect("current");
+                    let (_, message) = self.reads.remove_newest();
+                    self.give_up(message, &object, &why);
                 }
             }
         }
@@ -1033,7 +1066,8 @@ impl Source for ObjectSource {
     }
 
     fn take_finished(&mut self) -> u64 {
-        std::mem::take(&mut self.messages_finished)
+        let messages = std::mem::take(&mut self.messages_finished);
+        self.queue.take_finished().unwrap_or(messages)
     }
 
     fn take_progress(&mut self) -> Option<Progress> {
@@ -1116,14 +1150,13 @@ impl std::fmt::Display for Stop {
 
 impl std::error::Error for Stop {}
 
-/// Reads `object`, at `path` in its store, to its end, decompressed, frames it as `cutting` says and sends it into
-/// `tx`, each record with its bucket, key and place in the object, counting in `shared` the bytes sent and not yet
-/// taken, whether it waited for the reader, and what it holds besides. An error, after the records before it, says why
-/// it is unreadable. Ends early once the receiver of `tx` is dropped.
+/// Reads `object` to its end, decompressed, frames it as `cutting` says and sends it into `tx`, each record with its
+/// bucket, key and place in the object, counting in `shared` the bytes sent and not yet taken, whether it waited for
+/// the reader, and what it holds besides. An error, after the records before it, says why it is unreadable. Ends early
+/// once the receiver of `tx` is dropped.
 fn fetch(
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
-    path: Path,
     object: &ObjectRef,
     cutting: Cutting,
     tx: &Sender<Result<Fetch, String>>,
@@ -1160,8 +1193,9 @@ fn fetch(
     let mut e_tag = None;
     let cut = loop {
         let mut lines = || {
+            let path = Path::parse(&object.key).map_err(|e| format!("the key is no path the store can read: {e}"))?;
             hold(CHUNK)?;
-            let (store, path, version) = (store.clone(), path.clone(), object.version.clone());
+            let (store, version) = (store.clone(), object.version.clone());
             open_object(store, runtime.clone(), path, version, &mut e_tag, hold.clone())
         };
         let cut = match &cutting {
@@ -1363,6 +1397,7 @@ fn rows(
         schema: &file.schema,
         by: &file.by,
         rows_per_batch: ROWS_PER_CHUNK,
+        any_timestamp: true,
         kept: &file.kept,
     };
     reading.rows(&objects, hold, |batch| {
@@ -2074,8 +2109,8 @@ mod tests {
         }
     }
 
-    /// Rows `0..rows` of a table: `id`, the row, `body`, that number as text, padded to `width`, and `ids`, a list of it
-    /// alone.
+    /// Rows `0..rows` of a table: `id`, the row, `body`, that number as text, padded to `width`, and `ids`, a list of
+    /// it alone.
     fn table_rows(rows: i64, width: usize) -> RecordBatch {
         use arrow_array::types::Int64Type;
         let lists = (0..rows).map(|id| Some([Some(id)]));
@@ -2113,8 +2148,8 @@ mod tests {
         arrow_array::ListArray::new(element, offsets, values, nulls)
     }
 
-    /// A store that holds `files`, each its key and its rows, the runtime it is read on, and how a table reads them: the
-    /// rows whose `id` is 1 are deleted, and those whose `id` is 2 are not kept.
+    /// A store that holds `files`, each its key and its rows, the runtime it is read on, and how a table reads them:
+    /// the rows whose `id` is 1 are deleted, and those whose `id` is 2 are not kept.
     fn table(files: &[(&str, RecordBatch)]) -> (Arc<dyn ObjectStore>, Arc<tokio::runtime::Runtime>, TableFiles) {
         use object_store::ObjectStoreExt;
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
@@ -2152,6 +2187,7 @@ mod tests {
                     let ids = batch.column(0).as_primitive::<arrow_array::types::Int64Type>();
                     Ok(Some(ids.iter().map(|id| Some(id != Some(2))).collect()))
                 }),
+                _held: MemoryBank::new(0).open(0).grant(),
             })
         };
         (store, runtime, Arc::new(table))
@@ -2194,6 +2230,7 @@ mod tests {
             assert!(Instant::now() < deadline, "{} of {rows} rows came", read.len());
             let batch = crate::fake::poll(source, 1000, 1 << 20, Duration::from_millis(50)).unwrap();
             for r in &batch.records {
+                assert!(Arc::ptr_eq(&r.chunk, &batch.records[0].chunk), "a poll is of one chunk");
                 let row = r.row as usize;
                 let id = r.chunk.column(0).i64().unwrap().values[row];
                 let ids = r.chunk.column(2).list().unwrap();
@@ -2259,8 +2296,8 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (mut records, mut untaken, mut refused) = (Vec::new(), 0, false);
         std::thread::scope(|threads| {
-            let (path, shared_by) = (Path::from(object.key.as_str()), shared.clone());
-            threads.spawn(move || fetch(store.clone(), runtime.clone(), path, object, cutting, &tx, shared_by));
+            let shared_by = shared.clone();
+            threads.spawn(move || fetch(store.clone(), runtime.clone(), object, cutting, &tx, shared_by));
             loop {
                 match rx.recv_timeout(QUIET) {
                     Ok(Ok(Fetch::Rows(chunk, size))) => {
@@ -2798,7 +2835,7 @@ mod tests {
                 key: "object".into(),
                 version: None,
             };
-            std::thread::spawn(move || fetch(store, runtime, path, &object, cutting, &tx, second))
+            std::thread::spawn(move || fetch(store, runtime, &object, cutting, &tx, second))
         };
         let deadline = Instant::now() + REACH;
         while second.waiting().held() <= before {

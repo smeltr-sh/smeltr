@@ -89,6 +89,27 @@ export const SYSTEM_LABELS: Record<MapSystem, string> = {
   delta: 'Delta',
 };
 
+/** `help` says what a lag in this `unit` counts. */
+export type LagCounts = { unit: string; help: string };
+
+const RECORDS: LagCounts = { unit: 'record', help: 'Records this source has not read.' };
+const MESSAGES: LagCounts = {
+  unit: 'message',
+  help: 'Messages on the queue, including those a worker is still working on.',
+};
+
+/** What a source's lag counts, by its system. A source of any other system reports no lag. */
+export const LAG_COUNTS: Partial<Record<MapSystem, LagCounts>> = {
+  kafka: RECORDS,
+  eventHubs: RECORDS,
+  s3Sqs: MESSAGES,
+  azureBlobQueue: MESSAGES,
+  delta: {
+    unit: 'commit',
+    help: 'Commits this source has not finished. The rows already in the table count as one commit.',
+  },
+};
+
 /** A pipeline: the block a process is drawn as. */
 export const PIPELINE_GLYPH: Glyph = {
   d: 'M18 8 H46 A10 10 0 0 1 56 18 V46 A10 10 0 0 1 46 56 H18 A10 10 0 0 1 8 46 V18 A10 10 0 0 1 18 8 Z',
