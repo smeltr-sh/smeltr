@@ -7,8 +7,7 @@
 //! - A `src/` file picks its module's unit tests, the integration modules that name its module or share a word of
 //!   its name (`src/io/kafka.rs` picks `kafka_tests`), and the tests whose source names its path. One under
 //!   `src/bin/` picks the binaries' tests and the tests that launch the binary; one of `leader::api` picks the tests
-//!   that launch the binary too, and the site's checks, which hold its API reference to the leader's routes; one of
-//!   `worker` picks `worker_tests`.
+//!   that launch the binary too, and the site's checks, which hold its API reference to the leader's routes.
 //! - A `tests/` file picks its integration module or its own test target. One the targets share picks all of them.
 //! - The GUI and its Playwright tests under `tests/gui/` pick the GUI's checks. The site picks its own, the tests
 //!   that hold it to the engine and the tests whose source names the file; a site path the GUI or
@@ -387,8 +386,7 @@ impl Tree {
         if segs.len() == 1 {
             names.push(format!("smeltr::{module}"));
         }
-        // `worker_tests` launches a leader and its workers, so it tests every part of `worker`.
-        let words: Vec<String> = segs[if segs.len() == 1 || segs[0] == "worker" { 0 } else { 1 }..]
+        let words: Vec<String> = segs
             .iter()
             .filter(|s| !matches!(**s, "mod" | "tests" | "fuzz"))
             .map(|s| format!("{s}_"))
@@ -690,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn any_part_of_the_worker_picks_the_tests_that_launch_one() {
+    fn a_file_picks_the_tests_named_for_the_first_word_of_its_module() {
         let worker = "binary_id(=smeltr::integration) & test(/^worker_tests::/)";
         assert!(plan(&["src/worker/supervisor.rs"]).tests.contains(worker));
         assert!(!plan(&["src/io/kafka.rs"]).tests.contains(worker));
