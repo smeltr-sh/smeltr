@@ -2,6 +2,7 @@
 // from a dialog, over the docs the leader ships with.
 import { test, expect, goto } from '../fleet';
 import { source } from '../moves/certificates';
+import { drag } from '../moves/docs';
 import type { Page } from '@playwright/test';
 
 function panel(page: Page) {
@@ -113,6 +114,55 @@ test("a new source's docs open beside its dialog, which keeps its draft", async 
     await expect(panel(admin)).toHaveCount(0);
     await expect(id).toHaveValue('orders');
   }
+});
+
+test('the docs drag wider and narrower within limits, and keep their width', async ({
+  admin,
+  leader,
+}) => {
+  await goto(admin, leader, '#/admin/secrets');
+  const open = admin.getByRole('button', { name: 'Docs', exact: true });
+  await open.click();
+  const edge = panel(admin).getByRole('separator', { name: 'Resize the docs panel' });
+  const width = async () => Math.round((await panel(admin).boundingBox())!.width);
+  const window = admin.viewportSize()!.width;
+  const untouched = await width();
+  await edge.hover();
+  await admin.mouse.move(400, 300);
+  expect(await width()).toBe(untouched);
+
+  await drag(admin, edge, 0, 300);
+  expect(await width()).toBe(window * 0.6);
+  await drag(admin, edge, window - 10, 300);
+  expect(await width()).toBe(320);
+  await drag(admin, edge, window - 700, 300);
+  expect(await width()).toBe(700);
+  // The page makes room.
+  const page = (await admin.locator('main').boundingBox())!;
+  expect(page.x + page.width).toBeLessThanOrEqual(window - 700);
+
+  await admin.reload();
+  await open.click();
+  expect(await width()).toBe(700);
+
+  // A dialog draws the panel afresh, at that width, and leaves the dialog as much room.
+  await goto(admin, leader, '#/build/routes');
+  await admin.getByRole('button', { name: /Add source/ }).click();
+  const dialog = admin.getByRole('dialog');
+  await expect(dialog).toBeVisible();
+  expect(await width()).toBe(700);
+  await drag(admin, edge, window - 500, 300);
+  expect(await width()).toBe(500);
+  const form = (await dialog.boundingBox())!;
+  expect(form.x + form.width).toBeLessThanOrEqual(window - 500);
+
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(await width()).toBe(500);
+
+  await admin.setViewportSize({ width: 800, height: 900 });
+  await expect(edge).toBeHidden();
+  expect(await width()).toBe(800);
 });
 
 test("a step's docs open from its header", async ({ admin, api, leader }) => {

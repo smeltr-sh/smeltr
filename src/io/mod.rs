@@ -79,6 +79,7 @@ pub mod secrets;
 pub mod senders;
 pub mod settings;
 pub mod sftp;
+pub(crate) mod sketch;
 mod socket_receiver;
 pub mod splunk;
 pub mod sql;
@@ -88,7 +89,7 @@ pub mod sqs;
 pub mod storage_queue;
 mod stored;
 pub mod table;
-mod table_source;
+pub(crate) mod table_source;
 pub mod trust;
 pub mod values;
 mod vended;
@@ -122,7 +123,10 @@ pub fn build_source(
         SourceKind::Objects(cfg) => object_source::open(cfg, tls, secrets, sources, ledgers),
         SourceKind::Api(cfg) => api::open(cfg, tls, secrets, sources),
         SourceKind::Receiver(cfg) => receiver::open(cfg, tls, secrets, sources),
-        SourceKind::Delta(cfg) => delta::source::open(cfg, tls, secrets, sources, ledgers),
+        SourceKind::Delta(cfg) => table_source::open::<delta::source::DeltaLog>(cfg, tls, secrets, sources, ledgers),
+        SourceKind::Iceberg(cfg) => {
+            table_source::open::<iceberg::source::IcebergLog>(cfg, tls, secrets, sources, ledgers)
+        }
         SourceKind::Sql(cfg) => match &cfg.database {
             crate::io::settings::SqlDatabase::Postgres(connection) => Ok(Box::new(sql_source::SqlSource::new(
                 postgres::PostgresDriver::new(connection.clone(), tls, secrets)?,

@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use ::parquet::file::metadata::ParquetMetaData;
 use arrow_schema::{Field, Schema as ArrowSchema};
+use object_store::ObjectStore;
 use serde_json::{Map, Value, json};
 
 use super::checkpoint;
@@ -41,7 +42,9 @@ use crate::io::files::{
 };
 use crate::io::objects::Location;
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{DeltaDestinationConfig, DestinationConfig, Records, TableChanges, UnityCatalogTable};
+use crate::io::settings::{
+    DeltaDestinationConfig, DeltaTable, DestinationConfig, Records, TableChanges, Tls, UnityCatalogTable,
+};
 use crate::io::table::{
     Kind, Listed, Literal, Maintain, Maintenance, NOT_CREATED, ROW_GROUP_BYTES, column_at, column_stats, in_chunk,
     iso_date, not_evolved, read, url_encode,
@@ -112,23 +115,14 @@ pub(crate) fn destination(
 ) -> Result<FileDestination, IoError> {
     let runtime = objects::runtime()?;
     // One sign-in for every table the destination opens.
-    let signed_in = config
-        .unity_catalog
-        .as_ref()
-        .map(|table| {
-            unity_catalog(
-                table,
-                "the delta destination",
-                Operation::ReadWrite,
-                d.stall_after,
-                secrets,
-            )
-        })
-        .transpose()?;
-    let default = config
-        .unity_catalog
-        .as_ref()
-        .map_or(&config.location, |unity| &unity.table);
+    let signed_in = signed_in(
+        &config.table,
+        "the delta destination",
+        Operation::ReadWrite,
+        d.stall_after,
+        secrets,
+    )?;
+    let default = config.table.name().to_string();
     let open = {
         let (config, d, account, secrets, runtime) = (
             config.clone(),
@@ -138,18 +132,15 @@ pub(crate) fn destination(
             runtime.clone(),
         );
         move |table: &str, record: &DataType| {
-            let config = DeltaDestinationConfig {
-                unity_catalog: config.unity_catalog.clone().map(|unity| UnityCatalogTable {
-                    table: table.to_string(),
-                    ..unity
-                }),
-                ..config.clone()
-            };
+            let mut config = config.clone();
+            if let Some(unity) = &mut config.table.unity_catalog {
+                unity.table = table.to_string();
+            }
             target(&config, &d, &account, record, &secrets, &runtime, signed_in.as_ref())
         }
     };
     let tables = Tables {
-        default: default.clone(),
+        default,
         records: records.cloned().unwrap_or_default(),
         open: Box::new(open),
     };
@@ -176,17 +167,16 @@ fn target(
     runtime: &Arc<tokio::runtime::Runtime>,
     signed_in: Option<&UnityCatalog>,
 ) -> Result<Target, IoError> {
-    let (location, grant) = match config.unity_catalog.as_ref().zip(signed_in) {
-        None => (config.location.clone(), None),
-        Some((table, signed_in)) => {
-            let (location, grant) = unity_table(signed_in.clone(), table)
-                .map_err(|e| e.prefixed(&format!("delta table {}", table.table)))?;
-            (location, Some(grant))
-        }
-    };
-    let refused = |why: String| IoError::rejected(format!("delta table {location}: {why}"));
-    let root = Location::parse(&location).map_err(refused)?;
-    let store = root.open(&config.storage, grant, d.tls.as_ref(), d.stall_after, secrets, runtime)?;
+    let name = config.table.name();
+    let refused = |why: String| IoError::rejected(format!("delta table {name}: {why}"));
+    let (root, store) = opened(
+        &config.table,
+        signed_in,
+        d.tls.as_ref(),
+        d.stall_after,
+        secrets,
+        runtime,
+    )?;
     let objects = objects::Objects {
         store: store.clone(),
         runtime: runtime.clone(),
@@ -203,7 +193,7 @@ fn target(
         &config.other_keys,
         config.changes,
     )
-    .map_err(|e| e.prefixed(&format!("delta table {location}")))?;
+    .map_err(|e| e.prefixed(&format!("delta table {name}")))?;
     // The protocol names no codec and no row group's size; a table names its files' size.
     let file_bytes = (committer.snapshot.metadata.property("delta.targetFileSize"))
         .and_then(size_bytes)
@@ -253,32 +243,58 @@ fn layout(
     Ok(Layout { format, partitioner })
 }
 
-/// A client of the workspace Unity Catalog `table` is in, signed in to as its service principal, for `whose` calls. It
-/// asks for credentials to do `operation`, and a table's credentials take at most `stall_after` to arrive.
-pub(crate) fn unity_catalog(
-    table: &UnityCatalogTable,
+/// The location of `table`, found through `signed_in` when Unity Catalog holds it, and the store it is in.
+pub(super) fn opened(
+    table: &DeltaTable,
+    signed_in: Option<&UnityCatalog>,
+    tls: Option<&Tls>,
+    stall_after: Duration,
+    secrets: &HeldSecrets,
+    runtime: &Arc<tokio::runtime::Runtime>,
+) -> Result<(Location, Arc<dyn ObjectStore>), IoError> {
+    let what = format!("delta table {}", table.name());
+    let (location, grant) = match table.unity_catalog.as_ref().zip(signed_in) {
+        None => (table.location.clone(), None),
+        Some((unity, signed_in)) => {
+            let (location, grant) = unity_table(signed_in.clone(), unity).map_err(|e| e.prefixed(&what))?;
+            (location, Some(grant))
+        }
+    };
+    let root = Location::parse(&location).map_err(|why| IoError::rejected(format!("{what}: {why}")))?;
+    let store = root.open(&table.storage, grant, tls, stall_after, secrets, runtime)?;
+    Ok((root, store))
+}
+
+/// A client of the workspace `table` is in, signed in to as its service principal, for `whose` calls. `None` when Unity
+/// Catalog does not hold it. It asks for credentials to do `operation`, and a table's credentials take at most
+/// `stall_after` to arrive.
+pub(super) fn signed_in(
+    table: &DeltaTable,
     whose: &str,
     operation: Operation,
     stall_after: Duration,
     secrets: &HeldSecrets,
-) -> Result<UnityCatalog, IoError> {
+) -> Result<Option<UnityCatalog>, IoError> {
+    let Some(table) = &table.unity_catalog else {
+        return Ok(None);
+    };
     let secret = crate::io::held(secrets, &table.client_secret, whose, "client secret")?;
     // The connector's TLS is for storage: one trusting a private CA would refuse the workspace's certificate.
     let agent = crate::io::http::agent(crate::io::http::agent_config(None, secrets)?);
     // A sign-in and a call each take at most half a stall, so asking for credentials takes at most one.
-    Ok(UnityCatalog::new(
+    Ok(Some(UnityCatalog::new(
         &table.workspace,
         table.client_id.clone(),
         secret,
         operation,
         agent,
         stall_after / 2,
-    ))
+    )))
 }
 
 /// The root of the Unity Catalog table `table`, and what Unity Catalog vends for its storage, the credentials renewed
 /// before they expire. `catalog` is the provider's own: a put may need fresh credentials at any time.
-pub(crate) fn unity_table(
+fn unity_table(
     mut catalog: UnityCatalog,
     table: &UnityCatalogTable,
 ) -> Result<(String, objects::CatalogGrant), IoError> {
@@ -803,7 +819,7 @@ impl DeltaMaintainer {
 }
 
 impl Maintain for DeltaMaintainer {
-    fn maintain(&mut self, maintenance: Maintenance, until: Instant) {
+    fn maintain(&mut self, maintenance: Maintenance) {
         let (subject, objects) = (self.log.subject().to_string(), self.log.objects().clone());
         let mut fit = match objects.waiting(|| self.read()) {
             Ok(fit) => fit,
@@ -820,7 +836,7 @@ impl Maintain for DeltaMaintainer {
         {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = subject, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
         }
-        if let Err(why) = objects.waiting(|| self.compact(&mut fit, maintenance, until)) {
+        if let Err(why) = objects.waiting(|| self.compact(&mut fit, maintenance)) {
             tracing::warn!(name: "files_not_compacted", target: "destinations", destination = subject, error = %why, "the table's small files could not all be rewritten: the worker tries again in an hour");
         }
     }
@@ -1828,6 +1844,7 @@ mod tests {
             size_bytes: 100,
             record_count: 2,
             metadata,
+            sketches: Vec::new(),
         }
     }
 
@@ -2365,7 +2382,7 @@ mod tests {
 
         // The data commit reads the reservation first. Plenty is left, so it reserves no more, and its stats count the
         // column.
-        let mut data = file(&committer, &[], &[], Some(Arc::new(footer)));
+        let mut data = file(&committer, &[], &[], Some(Arc::new(footer.metadata)));
         data.record_count = 3;
         let files = [data];
         committer.commit(&files).unwrap();
@@ -2561,7 +2578,7 @@ mod tests {
         assert_eq!(p.iter().collect::<Vec<_>>(), [Some("x"); 3]);
 
         // Its stats are the file's own.
-        let mut data = file(&committer, &["p=x"], &[("p", "x")], Some(Arc::new(footer)));
+        let mut data = file(&committer, &["p=x"], &[("p", "x")], Some(Arc::new(footer.metadata)));
         data.record_count = 3;
         committer.commit(&[data]).unwrap();
         let actions = table.commit(1).unwrap();
@@ -2763,10 +2780,12 @@ mod tests {
         meta["schemaString"] = json!(schema);
         table.put(1, &[json!({"metaData": meta})]);
         let config = DeltaDestinationConfig {
-            location: String::new(),
-            unity_catalog: None,
+            table: DeltaTable {
+                location: String::new(),
+                unity_catalog: None,
+                storage: crate::io::settings::S3Access::default(),
+            },
             partition_by: Vec::new(),
-            storage: crate::io::settings::S3Access::default(),
             compression: crate::io::settings::Compression::None,
             in_flight: 1,
             max_object_bytes: 1024,
@@ -3211,7 +3230,7 @@ mod tests {
             .block_on(table.store.inner.put(&orphan, vec![0].into()))
             .unwrap();
 
-        maintainer(&committer).maintain(Maintenance::Daily, an_hour());
+        maintainer(&committer).maintain(Maintenance::Daily);
 
         assert!(
             table.runtime.block_on(table.store.inner.head(&orphan)).is_ok(),
@@ -3269,9 +3288,9 @@ mod tests {
 
     /// The table's small files rewritten as a run of `committer`'s maintenance rewrites them, on the table as it is
     /// now.
-    fn compact(committer: &DeltaCommitter, maintenance: Maintenance, until: Instant) -> Result<usize, String> {
+    fn compact(committer: &DeltaCommitter, maintenance: Maintenance) -> Result<usize, String> {
         let maintainer = maintainer(committer);
-        maintainer.compact(&mut maintainer.read()?, maintenance, until)
+        maintainer.compact(&mut maintainer.read()?, maintenance)
     }
 
     /// The maintainer `committer` lists.
@@ -3286,11 +3305,6 @@ mod tests {
     /// `file`'s add action, as `committer` commits it.
     fn add(committer: &DeltaCommitter, file: &DataFile, now: i64) -> Result<Value, String> {
         add_action(&committer.root, &committer.snapshot, &committer.schema, file, now)
-    }
-
-    /// A deadline an hour from now, which no test reaches.
-    fn an_hour() -> Instant {
-        Instant::now() + Duration::from_secs(60 * 60)
     }
 
     /// A data file of `values` in column `a` under the table's root, as `committer` commits it.
@@ -3379,16 +3393,11 @@ mod tests {
             .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
 
         assert_eq!(
-            compact(&committer, Maintenance::Hourly, an_hour()),
+            compact(&committer, Maintenance::Hourly),
             Ok(0),
             "three small files short of the target"
         );
-        assert_eq!(
-            compact(&committer, Maintenance::Daily, Instant::now()),
-            Ok(0),
-            "past its deadline"
-        );
-        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
         let actions = table.commit(version + 2).unwrap();
         let removed: Vec<&Value> = actions.iter().filter_map(|a| a.get("remove")).collect();
         assert_eq!(removed.len(), 3);
@@ -3463,7 +3472,7 @@ mod tests {
             .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
 
         let version = committer.snapshot.version;
-        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
         let actions = table.commit(version + 1).unwrap();
         assert_eq!(actions.iter().filter(|a| a.get("remove").is_some()).count(), 2);
         assert!(adds(&actions).is_empty(), "{actions:?}");
@@ -3535,7 +3544,7 @@ mod tests {
             .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
 
         let version = committer.snapshot.version;
-        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
         let actions = table.commit(version + 1).unwrap();
         let path = Path::from(format!("tbl/{}", adds(&actions)[0]["path"].as_str().unwrap()));
         let bytes = table
@@ -3578,7 +3587,7 @@ mod tests {
             .snapshot
             .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
 
-        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
         let actions = table.commit(3).unwrap();
         let path = Path::from(format!("tbl/{}", adds(&actions)[0]["path"].as_str().unwrap()));
         let bytes = table
@@ -3645,7 +3654,7 @@ mod tests {
             .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
 
         let version = committer.snapshot.version;
-        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
         let actions = table.commit(version + 1).unwrap();
         let path = Path::from(format!("tbl/{}", adds(&actions)[0]["path"].as_str().unwrap()));
         let bytes = table
@@ -3713,7 +3722,7 @@ mod tests {
             .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
 
         let version = committer.snapshot.version;
-        let failed = compact(&committer, Maintenance::Daily, an_hour()).unwrap_err();
+        let failed = compact(&committer, Maintenance::Daily).unwrap_err();
         assert!(failed.contains("Timestamp(µs)"), "{failed}");
         assert!(table.commit(version + 1).is_none());
     }
@@ -3743,7 +3752,7 @@ mod tests {
             .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
 
         let version = committer.snapshot.version;
-        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
         let actions = table.commit(version + 1).unwrap();
         let path = Path::from(format!("tbl/{}", adds(&actions)[0]["path"].as_str().unwrap()));
         let bytes = table
@@ -3793,7 +3802,7 @@ mod tests {
             .snapshot
             .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
         let version = committer.snapshot.version;
-        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
         let actions = table.commit(version + 1).unwrap();
         // The first commit took ids 10 and 11 at version 1, the second 12 at version 2; the rewrite takes fresh ones.
         assert_eq!(adds(&actions)[0]["baseRowId"], json!(13));
@@ -3845,7 +3854,7 @@ mod tests {
         table.runtime.block_on(table.store.inner.delete(&gone)).unwrap();
         let version = committer.snapshot.version;
 
-        let failed = compact(&committer, Maintenance::Daily, an_hour()).unwrap_err();
+        let failed = compact(&committer, Maintenance::Daily).unwrap_err();
 
         assert!(failed.contains(gone.as_ref()), "{failed}");
         let actions = table
@@ -3887,7 +3896,7 @@ mod tests {
             version + 1,
             &[json!({"remove": {"path": add["path"], "dataChange": true, "deletionTimestamp": 1}})],
         );
-        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(0));
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(0));
         assert_eq!(table.commit(version + 2), None);
     }
 

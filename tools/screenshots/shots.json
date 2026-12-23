@@ -688,6 +688,45 @@
     ]
   },
   {
+    "name": "12u3-source-iceberg-form",
+    "site": "iceberg-source-form",
+    "hash": "#/build/routes",
+    "scope": "apps",
+    "branch": "work",
+    "themes": ["light", "dark"],
+    "height": 1000,
+    "steps": [
+      { "delay": 2500 },
+      { "text": "+ Add source" },
+      { "click": "button:has-text('Pull, one worker')" },
+      { "click": "button.tile:has-text('Iceberg')" },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "access-rows"] },
+      {
+        "fill": [
+          "dialog label:has(> .name :text-matches('^catalog(?! sign)')) input",
+          "https://polaris.example.com/api/catalog"
+        ]
+      },
+      { "fill": ["dialog label:has(> .name :text-matches('^warehouse')) input", "analytics"] },
+      {
+        "fill": ["dialog label:has(> .name :text-matches('^namespace')) input", "analytics.web"]
+      },
+      {
+        "fill": ["dialog label:has(> .name :text-matches('^table')) input", "access_log"]
+      },
+      {
+        "select": ["dialog label:has(> .name :text-matches('^catalog sign-in')) select", "client"]
+      },
+      {
+        "fill": ["dialog label:has(> .name :text-matches('^client id')) input", "smeltr"]
+      },
+      {
+        "fill": ["dialog label:has(> .name :text-matches('^scope')) input", "PRINCIPAL_ROLE:ALL"]
+      },
+      { "blur": true }
+    ]
+  },
+  {
     "name": "12v-source-mysql-form",
     "site": "mysql-source-form",
     "hash": "#/build/routes",

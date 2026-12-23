@@ -211,16 +211,16 @@ that data could do. A conversation is its person's alone.
   agent permissions ┘
 ```
 
-A key account is an account for a script outside the leader that calls its
-API. A person signs in with a password or through a provider and holds a
-session; a key account calls with one of its **keys**, sent as a Bearer token
-on every request, and holds no session. It needs no Origin or CSRF check, since
-no browser sends a key on its own. Only an administrator makes a key, and only
-a key account holds one. The leader keeps a key's hash and returns the key
-once, when it is made, as it does a worker's token. A key may be made to expire
-after a number of days. A key account holds any number of keys, so one is
-replaced without a gap. A revoked or expired key is refused, and disabling a
-key account revokes every key it holds.
+A key account is an account for a script outside the leader that calls its API.
+A person signs in with a password or through a provider and holds a session; a
+key account calls with one of its **keys**, sent as a Bearer token on every
+request, and holds no session. It needs no Origin or CSRF check, since no
+browser sends a key on its own. Only an administrator makes a key, and only a
+key account holds one. The leader keeps a key's hash and returns the key once,
+when it is made, as it does a worker's token. A key expires after a number of
+days, unless an administrator makes one that never does. A key account holds
+any number of keys, so one is replaced without a gap. A revoked or expired key
+is refused, and disabling a key account revokes every key it holds.
 
 What a key reaches is what its account holds, as a session reaches what
 its person holds. What a key account does is recorded as its own: by its id in

@@ -49,7 +49,9 @@ pub enum SourceKind {
     /// The rows a query returns from a database, on a timer.
     Sql(SqlConfig),
     /// The rows of a Delta table, each new commit's found on a timer.
-    Delta(DeltaSourceConfig),
+    Delta(TableSourceConfig<DeltaTable>),
+    /// The rows of an Iceberg table, found as a Delta table's are.
+    Iceberg(TableSourceConfig<IcebergTable>),
 }
 
 impl SourceKind {
@@ -88,6 +90,7 @@ impl SourceKind {
             },
             SourceKind::Sql(s) => s.meta.clone(),
             SourceKind::Delta(d) => d.meta.clone(),
+            SourceKind::Iceberg(i) => i.meta.clone(),
             SourceKind::Receiver(r) => match r.receiver {
                 Receiver::Http(_) => SourceMeta::HTTP_RECEIVER,
                 Receiver::Hec(_) => SourceMeta::HEC_RECEIVER,
@@ -122,10 +125,15 @@ impl SourceKind {
             }),
             SourceKind::Sql(s) => Some(s.place.clone()),
             // The same table name in another workspace is another table.
-            SourceKind::Delta(d) => Some(match &d.unity_catalog {
+            SourceKind::Delta(d) => Some(match &d.table.unity_catalog {
                 Some(unity) => format!("delta:{}/{}", unity.workspace.trim_end_matches('/'), unity.table),
-                None => format!("delta:{}", d.location),
+                None => format!("delta:{}", d.table.location),
             }),
+            SourceKind::Iceberg(i) => {
+                let (table, warehouse) = (&i.table, i.table.warehouse.as_deref().unwrap_or_default());
+                let catalog = table.catalog.trim_end_matches('/');
+                Some(format!("iceberg:{catalog}/{warehouse}/{}", table.full_name()))
+            }
             SourceKind::Kafka(_)
             | SourceKind::Metrics(_)
             | SourceKind::Logs(_)
@@ -468,7 +476,7 @@ impl DestinationKind {
             DestinationKind::Elasticsearch(_) | DestinationKind::SplunkHec(_) => Some(Placement::Index),
             DestinationKind::Objects(_) => Some(Placement::Prefix),
             DestinationKind::Iceberg(_) => Some(Placement::Table),
-            DestinationKind::Delta(c) => c.unity_catalog.as_ref().map(|_| Placement::Table),
+            DestinationKind::Delta(c) => c.table.unity_catalog.as_ref().map(|_| Placement::Table),
             DestinationKind::Http(_)
             | DestinationKind::Prometheus(_)
             | DestinationKind::LogAnalytics(_)
@@ -673,9 +681,9 @@ impl SplunkHecDestinationConfig {
     }
 }
 
-/// An Iceberg table in a REST catalog. The route's record is the table's schema.
+/// Where an Iceberg table is: its REST catalog, its name there, and how its storage is reached.
 #[derive(Clone, Debug)]
-pub struct IcebergDestinationConfig {
+pub struct IcebergTable {
     /// The catalog's base address, before `/v1`.
     pub catalog: String,
     /// The warehouse the catalog serves this table from. `None` is the catalog's default.
@@ -683,12 +691,25 @@ pub struct IcebergDestinationConfig {
     pub sign_in: CatalogSignIn,
     /// The table's namespace, level by level.
     pub namespace: Vec<String>,
-    pub table: String,
+    pub name: String,
+    /// Storage credentials of its own. `None` uses what the catalog vends.
+    pub storage: Option<S3Access>,
+}
+
+impl IcebergTable {
+    /// The table's namespace and name, joined by dots.
+    pub(crate) fn full_name(&self) -> String {
+        format!("{}.{}", self.namespace.join("."), self.name)
+    }
+}
+
+/// An Iceberg table in a REST catalog. The route's record is the table's schema.
+#[derive(Clone, Debug)]
+pub struct IcebergDestinationConfig {
+    pub table: IcebergTable,
     /// The partition spec a created table takes, each a transform of a column: `day(ts)`, `bucket(16, id)`,
     /// `host`. An existing table's own spec is followed.
     pub partition_by: Vec<String>,
-    /// Storage credentials of its own. `None` uses what the catalog vends.
-    pub storage: Option<S3Access>,
     pub compression: Compression,
     /// Parts of one file uploading at once.
     pub in_flight: usize,
@@ -699,6 +720,8 @@ pub struct IcebergDestinationConfig {
     /// What the table holds of an object's other keys.
     pub other_keys: OtherKeys,
     pub changes: TableChanges,
+    /// Whether each data commit adds its rows to the table's distinct-value counts.
+    pub count_distinct_values: bool,
 }
 
 /// What a table destination may change of its table. When the table needs a change the destination may not make, the
@@ -727,17 +750,10 @@ impl TableChanges {
 /// route's record is the table's schema.
 #[derive(Clone, Debug)]
 pub struct DeltaDestinationConfig {
-    /// The table's root, `s3://bucket/path`. Empty when the table is reached through `unity_catalog`, which gives its
-    /// root.
-    pub location: String,
-    /// The Unity Catalog table this writes, whose root and storage credentials the catalog gives. `None` writes the
-    /// table at `location`.
-    pub unity_catalog: Option<UnityCatalogTable>,
+    pub table: DeltaTable,
     /// The columns a created table is partitioned by, each a top-level column of the record. An existing table's own
     /// are followed.
     pub partition_by: Vec<String>,
-    /// How the bucket is reached and signed for.
-    pub storage: S3Access,
     pub compression: Compression,
     /// Parts of one file uploading at once.
     pub in_flight: usize,
@@ -750,14 +766,10 @@ pub struct DeltaDestinationConfig {
     pub changes: TableChanges,
 }
 
-/// A Delta source: the rows of a table, and then of each commit to it.
+/// A table source: the rows of the table `T` says, and then of each commit to it.
 #[derive(Clone, Debug)]
-pub struct DeltaSourceConfig {
-    /// The table's root. Empty when the table is reached through `unity_catalog`, which gives its root.
-    pub location: String,
-    pub unity_catalog: Option<UnityCatalogTable>,
-    /// How the bucket is reached and signed for.
-    pub storage: S3Access,
+pub struct TableSourceConfig<T> {
+    pub table: T,
     /// The record's fields, each read from the table's column of its name.
     pub fields: std::sync::Arc<[(String, DataType)]>,
     /// What its records carry: `fields`, and where each row came from.
@@ -768,7 +780,20 @@ pub struct DeltaSourceConfig {
     pub poll_interval: std::time::Duration,
 }
 
-impl DeltaSourceConfig {
+/// Where a Delta table is.
+#[derive(Clone, Debug)]
+pub struct DeltaTable {
+    /// The table's root, `s3://bucket/path`. Empty when the table is reached through `unity_catalog`, which gives its
+    /// root.
+    pub location: String,
+    /// Where the table is in Unity Catalog, which gives its root and storage credentials. `None` means the table is at
+    /// `location`.
+    pub unity_catalog: Option<UnityCatalogTable>,
+    /// How the bucket is reached and signed for.
+    pub storage: S3Access,
+}
+
+impl DeltaTable {
     /// The table as its author named it.
     pub(crate) fn name(&self) -> &str {
         self.unity_catalog.as_ref().map_or(&self.location, |unity| &unity.table)
