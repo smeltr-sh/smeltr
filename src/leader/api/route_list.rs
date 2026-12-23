@@ -124,8 +124,13 @@ described!(A B C D);
 
 /// One route on the list.
 pub(crate) struct Listed {
-    method: Method,
     path: &'static str,
+    operation: Operation,
+}
+
+/// What a path does for one HTTP method.
+struct Operation {
+    method: Method,
     /// What it does, in a sentence or two. The AI agent reads it.
     what: &'static str,
     shapes: fn(&mut Types) -> Shapes,
@@ -134,7 +139,7 @@ pub(crate) struct Listed {
 /// The methods of one path, as axum's own `MethodRouter`, each with what it does.
 pub(crate) struct Methods<S> {
     router: MethodRouter<S>,
-    list: Vec<Listed>,
+    list: Vec<Operation>,
 }
 
 pub(crate) fn get<S, H, T, A>(what: &'static str, handler: H) -> Methods<S>
@@ -167,9 +172,8 @@ impl<S: Clone + Send + Sync + 'static> Methods<S> {
     ) -> Self {
         let filter = MethodFilter::try_from(method.clone()).expect("axum routes this method");
         self.router = self.router.on(filter, handler);
-        self.list.push(Listed {
+        self.list.push(Operation {
             method,
-            path: "",
             what,
             shapes: H::shapes,
         });
@@ -193,7 +197,8 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
 
     pub(crate) fn route(mut self, path: &'static str, methods: Methods<S>) -> Self {
         self.router = self.router.route(path, methods.router);
-        (self.list).extend(methods.list.into_iter().map(|listed| Listed { path, ..listed }));
+        let listed = methods.list.into_iter();
+        self.list.extend(listed.map(|operation| Listed { path, operation }));
         self
     }
 }
@@ -203,8 +208,8 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
 pub(crate) fn for_agent(list: &[Listed]) -> Vec<agent::Route> {
     let mut types = Types::new();
     let mut described = Vec::new();
-    for listed in list {
-        let shapes = (listed.shapes)(&mut types);
+    for Listed { path, operation } in list {
+        let shapes = (operation.shapes)(&mut types);
         let query = match shapes
             .query
             .as_ref()
@@ -215,9 +220,9 @@ pub(crate) fn for_agent(list: &[Listed]) -> Vec<agent::Route> {
         };
         let body = shapes.body.map(|b| b.as_value().to_string()).unwrap_or_default();
         described.push(agent::Route {
-            method: listed.method.as_str().to_string().leak(),
-            path: listed.path,
-            what: format!("{} {query}", listed.what).leak(),
+            method: operation.method.as_str().to_string().leak(),
+            path,
+            what: format!("{} {query}", operation.what).leak(),
             body: body.leak(),
         });
     }
@@ -229,12 +234,12 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
     let mut types = Types::new();
     let mut paths = Map::new();
     let error = types.answers.subschema_for::<ApiError>();
-    for listed in list {
-        let shapes = (listed.shapes)(&mut types);
+    for Listed { path, operation } in list {
+        let shapes = (operation.shapes)(&mut types);
         // axum's `{*path}` takes the rest of a path, and OpenAPI has only `{path}`.
-        let path = listed.path.replace("{*", "{");
+        let named_path = path.replace("{*", "{");
         let named = |part: &str| Some(part.strip_prefix('{')?.strip_suffix('}')?.to_string());
-        let mut parameters: Vec<Value> = (path.split('/').filter_map(named))
+        let mut parameters: Vec<Value> = (named_path.split('/').filter_map(named))
             .map(|name| json!({ "name": name, "in": "path", "required": true, "schema": { "type": "string" } }))
             .collect();
         for (name, schema) in shapes.query.iter().flat_map(fields) {
@@ -247,13 +252,13 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
             let schema = shapes.answer.as_ref().map(|answer| enveloped(answer, &error, ok));
             json!({ "application/json": { "schema": schema } })
         };
-        let session = match listed.method.is_safe() {
+        let session = match operation.method.is_safe() {
             true => json!({ "session": [] }),
             false => json!({ "session": [], "csrf": [] }),
         };
-        let mut operation = json!({
-            "description": listed.what,
-            "x-smeltr-access": access(&listed.method, listed.path),
+        let mut described = json!({
+            "description": operation.what,
+            "x-smeltr-access": access(&operation.method, path),
             "security": [{ "key": [] }, session],
             "parameters": parameters,
             "responses": {
@@ -262,11 +267,11 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
             },
         });
         if let Some(body) = shapes.body {
-            operation["requestBody"] =
+            described["requestBody"] =
                 json!({ "required": true, "content": { "application/json": { "schema": body } } });
         }
-        let methods = paths.entry(path).or_insert_with(|| json!({}));
-        methods[listed.method.as_str().to_lowercase()] = operation;
+        let methods = paths.entry(named_path).or_insert_with(|| json!({}));
+        methods[operation.method.as_str().to_lowercase()] = described;
     }
     let mut schemas = types.requests.take_definitions(true);
     let answers = types.answers.take_definitions(true);
