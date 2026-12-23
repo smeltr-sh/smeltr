@@ -348,6 +348,10 @@
           {
             "text": "A worker no longer sends a heartbeat of over 64 MiB. It drops most of what that heartbeat reported, including its metrics and logs. Before, the leader could refuse the same heartbeat again and again, and the \"Worker silent\" warning appeared until the worker restarted.",
             "prs": [1700]
+          },
+          {
+            "text": "When a source can't start on a worker, for example because a receiver's port is taken, the worker now delivers the records its other sources already took. It then goes back to its last working deployment. If a destination isn't accepting records, the worker goes back after 30 seconds. Records it has not delivered by then can be lost. Before, the worker waited up to 30 seconds and did not deliver those records. If a receiver had already told the sender it had them, they were lost.",
+            "prs": [1728]
           }
         ]
       }
