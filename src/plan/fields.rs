@@ -102,6 +102,10 @@ pub const SOURCE_BYTES: &str = "__source.bytes";
 /// The `__destination` field a pipeline sets to give a row its document ID.
 pub(crate) const DOC_ID: &str = "__destination.id";
 
+/// The `__destination` field a pipeline sets to the fields it asks a table's data files to carry a bloom filter on: a
+/// list written out in the code, so every name is known, and checked, as the pipeline compiles.
+pub(crate) const BLOOM_FILTERS: &str = "__destination.bloomFilters";
+
 /// The `__source` fields that read a record's topic, each under the name its kind gives it.
 pub(crate) const TOPIC_FIELDS: [&str; 4] = ["__source.topic", "__source.url", "__source.remote", "__source.database"];
 

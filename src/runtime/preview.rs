@@ -298,7 +298,10 @@ pub(crate) fn preview_routes_at(
                                 .map(Placement::name)
                                 .into_iter()
                                 .zip(doc.placements)
-                                .chain([("id", doc.doc_id_by_dest.into_iter().find_map(|(_, v)| v).or(doc.doc_id))])
+                                .chain([
+                                    ("id", doc.doc_id_by_dest.into_iter().find_map(|(_, v)| v).or(doc.doc_id)),
+                                    ("bloomFilters", doc.bloom_filters.map(|names| names.join(", "))),
+                                ])
                                 .filter_map(|(name, value)| Some((name, value?)))
                                 .collect(),
                         })

@@ -3,7 +3,7 @@
 //! partitioner by the row's text.
 
 use smeltr::sync::Mutex;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -369,9 +369,9 @@ fn sharing(config: Config, answers: &[Answer], share: usize) -> Table {
             Writes::Tables(Tables {
                 default: "main".into(),
                 records: (0..).zip(ROUTE_RECORDS).map(|(r, t)| (RecordOf::Route(r), t)).collect(),
-                open: Box::new(move |name, record| match name {
+                open: Box::new(move |name, record, filters| match name {
                     "main" => Ok(main.lock().take().expect("main opens once")),
-                    _ => others(name, record),
+                    _ => others(name, record, filters),
                 }),
             })
         }
@@ -1790,7 +1790,12 @@ struct Opened {
     records: Mutex<HashMap<String, Record>>,
     stores: Mutex<HashMap<String, Arc<InMemory>>>,
     asked: Mutex<Vec<(String, DataType)>>,
+    /// The bloom filters each table was opened with, by name, then each list it was asked to add.
+    filters: Arc<Mutex<Vec<Filters>>>,
 }
+
+/// A table's name, and the columns it was asked for bloom filters on.
+type Filters = (String, Vec<String>);
 
 impl Opened {
     fn commits(&self, table: &str) -> Vec<Vec<DataFile>> {
@@ -1819,7 +1824,9 @@ fn many_of(
 ) -> (Table, Arc<Opened>) {
     let opened = Arc::new(Opened::default());
     let asked = opened.clone();
-    c.others = Some(Box::new(move |name, record| {
+    c.others = Some(Box::new(move |name, record, filters| {
+        let note = |filters: &BTreeSet<String>, name: &str| (name.to_string(), filters.iter().cloned().collect());
+        asked.filters.lock().push(note(filters, name));
         asked.asked.lock().push((name.to_string(), record.clone()));
         let answers = open(name)?;
         let record = Record::default();
@@ -1834,7 +1841,19 @@ fn many_of(
         });
         let store = Arc::new(InMemory::new());
         asked.stores.lock().insert(name.to_string(), store.clone());
-        Ok(Target::new(layout, None, store, committer, 64 * 1024 * 1024))
+        Ok(
+            Target::new(layout, None, store, committer, 64 * 1024 * 1024).filtering(Box::new({
+                let (added, name) = (asked.filters.clone(), name.to_string());
+                move |filters| {
+                    added.lock().push(note(filters, &name));
+                    let mut options = parquet::file::properties::WriterProperties::builder();
+                    for column in filters {
+                        options = options.set_column_bloom_filter_enabled(column.as_str().into(), true);
+                    }
+                    options.build()
+                }
+            })),
+        )
     }));
     let t = table(c, answers);
     opened.records.lock().insert("main".into(), t.record.clone());
@@ -1867,6 +1886,49 @@ fn a_batch_naming_a_table_not_open_waits_until_prepare_opens_it_and_each_table_c
     assert_eq!(t.completed(1), vec![1]);
     assert_eq!(rows_in(&opened.commits("main")), 2);
     assert_eq!(rows_in(&opened.commits("other")), 2);
+}
+
+/// A table is asked once for each bloom filter its rows name, those of the rows it is opened for first. A batch naming
+/// one it was not asked for waits until `prepare` adds it, and the files opened from then on carry it.
+#[test]
+fn a_table_is_asked_for_each_bloom_filter_its_rows_name_once() {
+    let (mut t, opened) = many(&[], |_| Ok(Vec::new()));
+    let named = |texts: &[&str], filters: &[&[&str]]| {
+        let mut rows = naming(texts);
+        for (row, filters) in rows.iter_mut().zip(filters) {
+            row.bloom_filters = Some(filters.iter().map(|f| f.to_string()).collect());
+        }
+        rows
+    };
+    let filtered = |t: &str, batch: usize| {
+        let commit = &opened.commits(t)[batch];
+        let metadata = commit[0].metadata.as_ref().expect("a Parquet file's metadata");
+        metadata.row_group(0).column(0).bloom_filter_offset().is_some()
+    };
+
+    // `main` takes no bloom filters, so a row for it that names one waits for nothing.
+    let rows = named(&["other:a", "other:b", "c"], &[&["x"], &["y"], &["z"]]);
+    assert!(t.deliver(1, &rows).is_empty());
+    assert_eq!(t.completed(1), vec![1]);
+    let both = ("other".to_string(), vec!["x".to_string(), "y".to_string()]);
+    assert_eq!(*opened.filters.lock(), [both.clone(), both.clone()], "as it opens");
+    assert!(!filtered("other", 0), "no file has a column x or y");
+
+    let rows = named(&["other:a", "other:b"], &[&["x"], &["_raw"]]);
+    assert!(matches!(t.d.send(2, &rows), Err(Unsent::Waits)));
+    assert!(t.deliver(2, &rows).is_empty());
+    assert_eq!(t.completed(1), vec![2]);
+    assert_eq!(opened.filters.lock().len(), 3);
+    assert!(
+        filtered("other", 1),
+        "the file opened after `_raw` was added carries its filter"
+    );
+
+    assert!(
+        t.d.send(3, &rows).unwrap().is_empty(),
+        "every filter is there, so nothing waits"
+    );
+    assert_eq!(t.completed(1), vec![3]);
 }
 
 #[test]
