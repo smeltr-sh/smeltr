@@ -71,9 +71,9 @@ const LAG_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// What smeltr calls itself to a broker.
 const CLIENT_ID: &str = "smeltr";
 
-/// Budget for the question a destination asks its broker before its producer is built (`message_ceiling`). A broker
-/// that cannot answer in this time gets librdkafka's defaults and a deployment that goes ahead. Destinations are built
-/// one after another, so an unreachable broker costs a deployment this much per destination.
+/// Budget for the question a destination asks its broker before its producer is built (`message_ceiling`). For a broker
+/// that cannot answer in this time, the destination uses librdkafka's defaults. Each destination asks on its own egress
+/// thread, so an unreachable broker delays only that destination.
 const MESSAGE_CEILING_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// librdkafka's own `batch.size` and `message.max.bytes`. A producer keeps this batch unless its broker takes less.

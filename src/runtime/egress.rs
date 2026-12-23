@@ -519,10 +519,10 @@ fn stall_log_due(stalled: Option<Instant>) -> bool {
     stalled.is_none_or(|at| at.elapsed() >= crate::logs::RELOG_EVERY)
 }
 
-/// Tries `opener` until the destination opens or the queue closes, reporting each failure as a stall.
+/// Tries `opener` until the destination opens or the deployment stops, reporting each failure as a stall.
 fn open(queue: &Queue, mut opener: Opener<dyn Destination>, metrics: &MetricsHandle, id: DestId, name: &str) {
     let (mut stalled, mut backoff) = (None, RETRY_MIN);
-    while !queue.is_closed() {
+    while !queue.is_closed() && !queue.finishing.load(Ordering::Relaxed) {
         match opener() {
             Ok(destination) => {
                 clear_stall(metrics, id, name, &mut stalled, &mut backoff);
@@ -544,7 +544,7 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
     if let Some(opener) = unopened {
         open(queue, opener, metrics, id, name);
     }
-    // The queue closed first.
+    // The deployment stopped first.
     let Some(Opened { destination, .. }) = queue.opened.get() else {
         return;
     };

@@ -337,6 +337,33 @@ fn a_stop_ends_the_wait_for_a_destination_that_cannot_open() {
     assert!(h.egress.send(1, rows.to_vec(), room, &h.reports).is_err());
 }
 
+/// A stopping deployment does not try again to open a destination, so a try that takes long delays the stop once.
+#[test]
+fn a_finishing_destination_that_has_not_opened_is_not_tried_again() {
+    let tries = Arc::new(AtomicUsize::new(0));
+    let egress = Egress::start_or_open(
+        DestId::new(0),
+        "d",
+        Err(Box::new({
+            let tries = tries.clone();
+            move || {
+                tries.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(SETTLED);
+                Err(IoError::transient("no ticket"))
+            }
+        })),
+        timeout(),
+        BUDGET,
+        crate::harness::account(BUDGET),
+        metrics(),
+    );
+    wait_until("the first try", timeout(), || tries.load(Ordering::Relaxed) >= 1);
+    egress.finish();
+    // Without the stop, the waits before the next three tries are under half a second.
+    std::thread::sleep(SETTLED * 10);
+    assert_eq!(tries.load(Ordering::Relaxed), 1);
+}
+
 /// A delivery failure is re-sent from here, not re-run upstream.
 #[test]
 fn a_transient_failure_is_re_sent_from_here_not_re_run_upstream() {
