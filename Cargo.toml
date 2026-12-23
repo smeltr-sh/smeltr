@@ -233,7 +233,7 @@ arrow-cast = "60"
 arrow-schema = "60"
 arrow-buffer = "60"
 arrow-select = "60"
-# Compaction reassembles a variant that another engine shredded across typed columns.
+# A table's files may hold its variants shredded, across typed columns, which this writes and reassembles.
 parquet-variant-compute = "60"
 # Delta's deletion vectors and Iceberg's, read when compaction leaves their rows out. Already in the graph.
 roaring = "0.11"

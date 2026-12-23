@@ -83,7 +83,12 @@ impl IcebergMaintainer {
             .collect::<Result<_, String>>()?;
         let kept = |at: usize, batch: &RecordBatch| equality[at].kept(batch);
         let settings = WriteSettings::of(&fit.metadata.properties, &self.config);
-        let writer = FileWriter::of_table(schema.clone(), &settings.options, &parquet_annotations(&fit.schema));
+        let writer = FileWriter::of_table(
+            schema.clone(),
+            &settings.options,
+            &parquet_annotations(&fit.schema),
+            fit.shredding(&settings),
+        );
         let written = compact::rewrite(&fit.objects, &inputs, &schema, &by, kept, writer, &self.subject)?;
         let uri = fit.location.at(&written.key);
         let inputs: HashSet<&str> = group.iter().map(|f| f.entry.file_path.as_str()).collect();
