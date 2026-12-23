@@ -898,14 +898,14 @@ pub(crate) struct RuntimeInbox {
     pub(crate) exited: AtomicBool,
 }
 
-/// This executable, for spawning a runtime from.
+/// This executable, for spawning a runtime from, or the process that reads a web page (`leader::web`).
 ///
 /// Resolved once and kept. An upgrade that replaces the file in place leaves `current_exe` answering the original
 /// path with ` (deleted)` appended, which is not a path anything can spawn -- so a supervisor that never resolved
 /// it before the replacement would refuse every deployment for the rest of its life, having already stopped what
 /// was running. Holding the first answer covers a supervisor that started before the replacement; dropping the
 /// suffix covers one that started after, since the replacement is at the name without it.
-fn runtime_binary() -> std::io::Result<std::path::PathBuf> {
+pub(crate) fn runtime_binary() -> std::io::Result<std::path::PathBuf> {
     static RESOLVED: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     if let Some(held) = RESOLVED.get() {
         return Ok(held.clone());

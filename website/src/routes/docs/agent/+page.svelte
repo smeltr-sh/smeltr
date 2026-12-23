@@ -105,7 +105,8 @@
       Under <strong>Sites agents may read</strong>, select <strong>+ site</strong> and enter the
       site's name, such as <code>docs.example.com</code>. Its subdomains are included. You can list
       a site on your own network if the leader can reach it. If the site uses HTTPS, the leader's
-      host must trust its certificate.
+      host must trust its certificate. Over <code>http://</code>, someone on your network can change
+      what the agent reads.
     </li>
     <li>Select <strong>Save</strong>.</li>
   </ol>
@@ -118,6 +119,7 @@
     <li>sign in to a site</li>
     <li>read text that a page adds with JavaScript</li>
     <li>read a PDF or another file that is not text</li>
+    <li>read a page larger than 2 MiB</li>
   </ul>
   <h2 id="permissions">Choose what your agent may do</h2>
   <p>

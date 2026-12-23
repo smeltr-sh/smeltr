@@ -969,6 +969,11 @@ fn main() {
 }
 
 fn start() {
+    // It needs none of what follows, and runs no role.
+    if std::env::var_os(smeltr::leader::web::PAGE_ENV).is_some() {
+        smeltr::leader::web::run_page_child();
+    }
+
     // AWS-LC is the only backend this build carries, and installing it is still what makes it the one in use:
     // `ureq` and `axum-server` are both given rustls without a provider of their own, and curl's own rustls takes
     // an installed default over the one its features name, so each reaches for this when it opens its first

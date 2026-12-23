@@ -6,22 +6,32 @@
 //!   A[the address] -->|on no listed site| X[refused]
 //!   A -->|on a listed site| F[fetched]
 //!   F -->|redirect| R[refused, naming where it leads]
-//!   F -->|HTML| T[turned into text]
+//!   F -->|HTML| T[turned into text, in a process of its own]
 //!   F -->|other text| P[as it is]
 //! ```
 
-use std::time::Duration;
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use reqwest::Url;
 use reqwest::header::{CONTENT_TYPE, LOCATION, USER_AGENT};
 
 use super::{blocking, outbound};
+use crate::core::buffer::allocated_bytes;
+use crate::worker::child::runtime_binary;
 
 /// How long a site has to send a whole page.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The most of a page that is read, as the site sends it.
 const MAX_PAGE: usize = 2 * 1024 * 1024;
+
+/// The most memory turning a page into text may take. A 1.8 MiB page of long tables took 192 MiB.
+const MAX_MEMORY: usize = 256 * 1024 * 1024;
+
+/// Set for the process that turns a page into text ([`run_page_child`]).
+pub const PAGE_ENV: &str = "SMELTR_WEB_PAGE_CHILD";
 
 /// The most characters on a line of a page's text before it wraps, wide enough to keep a table's row on one line.
 const WIDTH: usize = 200;
@@ -84,13 +94,45 @@ pub(crate) async fn read(url: Url) -> Result<String, String> {
     if !html {
         return Ok(String::from_utf8_lossy(&body).into_owned());
     }
-    blocking(move || {
-        html2text::config::plain()
-            .no_table_borders()
-            .string_from_read(&body[..], WIDTH)
-            .map_err(|e| format!("could not read {url} as text: {e}"))
-    })
-    .await
+    blocking(move || text_apart(&body).map_err(|e| format!("could not read {url} as text: {e}"))).await
+}
+
+/// `html` as text, from a process of its own: a small page can be written to take more memory or time than the leader
+/// has, and only a separate process can be stopped when it does.
+fn text_apart(html: &[u8]) -> std::io::Result<String> {
+    let mut child = Command::new(runtime_binary()?)
+        .env(PAGE_ENV, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // A child that ends early leaves this unwritten, and its status says so.
+    let _ = child.stdin.take().map(|mut stdin| stdin.write_all(html));
+    let answer = child.wait_with_output()?;
+    if !answer.status.success() {
+        return Err(std::io::Error::other("it takes too much memory or time"));
+    }
+    Ok(String::from_utf8_lossy(&answer.stdout).into_owned())
+}
+
+/// The process [`text_apart`] starts: writes the HTML on its input to its output as text, and ends itself once that
+/// takes more than [`MAX_MEMORY`] or [`TIMEOUT`].
+pub fn run_page_child() -> ! {
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        while allocated_bytes() < MAX_MEMORY && started.elapsed() < TIMEOUT {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::process::exit(1)
+    });
+    let written = text(std::io::stdin().lock()).map(|text| std::io::stdout().write_all(text.as_bytes()));
+    std::process::exit(i32::from(!matches!(written, Ok(Ok(())))))
+}
+
+fn text(html: impl std::io::Read) -> Result<String, html2text::Error> {
+    html2text::config::plain()
+        .no_table_borders()
+        .string_from_read(html, WIDTH)
 }
 
 #[cfg(test)]
@@ -98,7 +140,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_https_pages_on_a_listed_site_or_its_subdomains_are_permitted() {
+    fn only_pages_on_a_listed_site_or_its_subdomains_are_permitted() {
         let sites = ["example.com".to_string(), "wiki".to_string()];
         for url in [
             "https://example.com/",
@@ -147,18 +189,14 @@ mod tests {
         (read(url.parse().unwrap()).await, served.await.unwrap())
     }
 
-    #[tokio::test]
-    async fn a_page_is_read_as_text_with_its_tables_and_links() {
-        let (page, asked) = read_from(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\
-             <head><title>Logs</title><style>p{}</style></head><script>run()</script><h1>Traffic log</h1>\
-             <table><tr><th>Field</th><th>Holds</th></tr><tr><th>src</th><td>The source address</td></tr></table>\
-             <p>See <a href='/threat'>threat logs</a>.</p>",
+    #[test]
+    fn html_is_read_as_text_with_its_tables_and_links() {
+        let page = text(
+            &b"<head><title>Logs</title><style>p{}</style></head><script>run()</script><h1>Traffic log</h1>\
+               <table><tr><th>Field</th><th>Holds</th></tr><tr><th>src</th><td>The source address</td></tr></table>\
+               <p>See <a href='/threat'>threat logs</a>.</p>"[..],
         )
-        .await;
-        let page = page.unwrap();
-        assert!(asked.starts_with("GET /logs?v=2 HTTP/1.1\r\n"), "{asked}");
-        assert!(asked.contains("user-agent: smeltr\r\n"), "{asked}");
+        .unwrap();
         assert!(page.contains("Traffic log"), "{page}");
         let row = page.lines().find(|l| l.starts_with("src")).expect(&page);
         assert!(row.contains("The source address"), "{page}");
@@ -175,10 +213,12 @@ mod tests {
 
     #[tokio::test]
     async fn text_that_is_not_html_is_read_as_it_is() {
-        let (page, _) =
+        let (page, asked) =
             read_from("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"a\": \"<b>\"}")
                 .await;
         assert_eq!(page.unwrap(), "{\"a\": \"<b>\"}");
+        assert!(asked.starts_with("GET /logs?v=2 HTTP/1.1\r\n"), "{asked}");
+        assert!(asked.contains("user-agent: smeltr\r\n"), "{asked}");
     }
 
     #[tokio::test]
