@@ -46,8 +46,8 @@ use crate::core::column::DataType;
 use crate::heartbeat::TableKey;
 use crate::io::IoError;
 use crate::io::files::{
-    CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, MAX_CONFLICT_RETRIES, ParquetFormat,
-    Partition, Reopen, Tables, Target, Writes, wait,
+    CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, ParquetFormat, Partition, Reopen,
+    Retry, Tables, Target, Writes, wait,
 };
 use crate::io::objects::{self, Credentials, Location, Objects, RENEW_BEFORE, S3_SCHEMES, Signing, Store};
 use crate::io::parquet;
@@ -279,8 +279,7 @@ fn catalog(
         config.warehouse.clone(),
         auth,
         agent,
-        // A call that times out leaves room in the commit's budget to try again, and to look for a lost one.
-        d.stall_after / 2,
+        d.stall_after,
     ))
 }
 
@@ -555,7 +554,8 @@ fn evolve(
 ) -> Result<(Loaded, Schema), IoError> {
     let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table));
     let failed = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
-    for _ in 0..=MAX_CONFLICT_RETRIES {
+    let mut retry = Retry::new(Instant::now(), catalog.stall_after());
+    loop {
         let table = &loaded.metadata;
         let current = table.schema();
         let mut evolution = table_schema(
@@ -593,27 +593,28 @@ fn evolve(
             Update::SetCurrentSchema(-1),
         ];
         updates.extend(mapping.map(|m| Update::SetProperties(BTreeMap::from([(NAME_MAPPING.to_string(), m)]))));
-        match catalog.commit(&config.namespace, &config.table, &requirements, &updates) {
+        let error = match catalog.commit(&config.namespace, &config.table, &requirements, &updates) {
             Ok(committed) => {
                 tracing::info!(name: "schema_evolved", target: "destinations", destination = subject, table = %config.table, schema_id = committed.metadata.current_schema_id, "an Iceberg table's schema changed to take the route's record");
                 loaded.metadata = committed.metadata;
                 loaded.metadata_location = Some(committed.metadata_location);
+                continue;
             }
-            // Another writer changed the table, or the change's answer was lost: the table as it is now says which.
-            Err(CommitFailure::Conflict | CommitFailure::Unknown(_)) => {
-                loaded = catalog
-                    .load_table(&config.namespace, &config.table)?
-                    .ok_or_else(|| failed("the table was dropped while its schema was changed".into()))?;
-            }
+            Err(CommitFailure::Conflict) => CommitError::Conflict,
+            Err(CommitFailure::Unknown(why)) => CommitError::Unknown(why),
             Err(CommitFailure::Failed(why)) => {
                 return Err(failed(format!("changing the schema for the record: {why}")));
             }
-        }
+        };
+        let Some(wait) = retry.next(&error, Instant::now()) else {
+            return Err(failed(format!("changing the schema for the record: {error}")));
+        };
+        std::thread::sleep(wait);
+        // Another writer changed the table, or the change's answer was lost: the table as it is now says which.
+        loaded = catalog
+            .load_table(&config.namespace, &config.table)?
+            .ok_or_else(|| failed("the table was dropped while its schema was changed".into()))?;
     }
-    Err(failed(format!(
-        "its schema kept changing under {} attempts to change it for the record",
-        MAX_CONFLICT_RETRIES + 1
-    )))
 }
 
 /// The type of each partition field's values, and its transform, in the spec's order. A `void` field's source may
@@ -2466,6 +2467,28 @@ mod tests {
             .collect();
         ranges.sort();
         assert_eq!(ranges, [(100, 104), (104, 109), (109, 112), (112, 118)]);
+    }
+
+    #[test]
+    fn a_new_column_that_other_writers_keep_beating_is_tried_until_the_stall_timeout() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let config = config(&url, &[]);
+        open(&mut client(&url), "d", &config, &st(&[("a", DataType::Str)])).unwrap();
+        fake.lock().faults = vec![Fault::Refused; 10_000];
+        let stall_after = Duration::from_secs(1);
+        let agent = ureq::Agent::config_builder().proxy(None).build().new_agent();
+        let mut catalog = Catalog::new(url, None, Auth::None, agent, stall_after);
+
+        let started = Instant::now();
+        let wider = st(&[("a", DataType::Str), ("b", DataType::Str)]);
+        let Err(e) = open(&mut catalog, "d", &config, &wider) else {
+            panic!("no change of the table's schema was let through");
+        };
+
+        assert!(started.elapsed() >= stall_after, "{:?}", started.elapsed());
+        assert!(e.message.contains("other writers committed first"), "{e}");
+        assert!(!e.is_rejection(), "{e}");
     }
 
     #[test]
