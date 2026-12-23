@@ -243,7 +243,7 @@ pub(crate) struct SealedRows<'a> {
     pub(crate) rows: VarLen<'a>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct List<'a> {
     pub offsets: &'a [u32],
     pub child: &'a Column,

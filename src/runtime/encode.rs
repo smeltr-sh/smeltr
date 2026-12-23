@@ -519,24 +519,28 @@ pub(crate) fn run_and_encode(
         let set = placed.set(&dests, &egress);
         let encoder = tag_or_not(&tagged, &plain, &marked, row);
         let Reached { reads, id_fields } = &placed.reached[set as usize];
-        let [bloom_filters, sort_order] = (plan.column_list_slots)
-            .map(|slot| slot.and_then(|slot| read_texts(&batch, slot, row)).unwrap_or_default());
-        let listed = ListedColumns {
-            bloom_filters,
-            sort_order,
-        };
+        let lists = plan.column_list_slots.map(|slot| read_texts(&batch, slot, row));
+        let listed = lists.iter().any(|list| list.clone().next().is_some()).then(|| {
+            let held = listings.iter().find(|held| {
+                ([&held.bloom_filters, &held.sort_order].into_iter().zip(&lists))
+                    .all(|(held, list)| held.iter().map(String::as_str).eq(list.clone()))
+            });
+            held.cloned().unwrap_or_else(|| {
+                let [bloom_filters, sort_order] = lists.map(|list| list.map(str::to_string).collect());
+                let listed = Arc::new(ListedColumns {
+                    bloom_filters,
+                    sort_order,
+                });
+                listings.push_mut(listed).clone()
+            })
+        });
         let mut out = EncodedRecord {
             set,
             placements: plan
                 .placement_slots
                 .map(|slot| slot.and_then(|slot| read_text(&batch, slot, row))),
             doc_id: plan.id_out_slot.and_then(|slot| read_text(&batch, slot, row)),
-            listed: (listed != ListedColumns::default()).then(|| {
-                match listings.iter().find(|held| ***held == listed) {
-                    Some(held) => held.clone(),
-                    None => listings.push_mut(listed.into()).clone(),
-                }
-            }),
+            listed,
             doc_id_by_dest: (id_fields.iter())
                 .map(|(dest, name)| (*dest, encoder.text(name, row)))
                 .collect(),

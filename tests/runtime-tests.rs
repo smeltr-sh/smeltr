@@ -1038,8 +1038,9 @@ fn the_columns_a_pipeline_lists_reach_the_destination_with_each_row() {
     let body = r#"
         a = _raw; b = _raw;
         if (_raw == "both") { __destination.bloomFilters = ["a", "b"]; __destination.sortOrder = ["b", "a"]; }
-        else if (_raw == "one") { __destination.sortOrder = ["b"]; }"#;
-    let texts = ["both", "none", "one", "both"];
+        else if (_raw == "one") { __destination.sortOrder = ["b"]; }
+        else if (_raw == "mixed") { __destination.bloomFilters = ["a", "b"]; __destination.sortOrder = ["b"]; }"#;
+    let texts = ["both", "none", "one", "mixed", "both"];
     let src = FakeSource::new((0..).zip(texts).map(|(offset, text)| record(text, offset, 0)));
     let mut w = worker(plain_route(), vec![pipeline(0, vec![code(0, body)])], &src);
     let dest = FakeDestination::new();
@@ -1058,9 +1059,13 @@ fn the_columns_a_pipeline_lists_reach_the_destination_with_each_row() {
         bloom_filters: Vec::new(),
         sort_order: list(&["b"]),
     });
-    assert_eq!(listed, [both.clone(), None, one, both]);
+    let mixed = Some(ListedColumns {
+        bloom_filters: list(&["a", "b"]),
+        sort_order: list(&["b"]),
+    });
+    assert_eq!(listed, [both.clone(), None, one, mixed, both]);
     assert!(
-        std::sync::Arc::ptr_eq(sent[0].listed.as_ref().unwrap(), sent[3].listed.as_ref().unwrap()),
+        std::sync::Arc::ptr_eq(sent[0].listed.as_ref().unwrap(), sent[4].listed.as_ref().unwrap()),
         "one copy for both rows"
     );
     assert!(
