@@ -147,6 +147,38 @@ impl Repeat {
     }
 }
 
+/// When each of many like things was last logged, so that each is logged at most once a minute.
+#[derive(Debug, Default)]
+pub(crate) struct PerMinute<K>(Mutex<HashMap<K, (Instant, u32)>>);
+
+impl<K: std::hash::Hash + Eq> PerMinute<K> {
+    /// A key may contain what a caller sent, so every key is forgotten once there are this many.
+    const HELD: usize = 1024;
+
+    /// `None` when `key` was logged less than a minute before `now`. Otherwise it is due, and counts as logged: the
+    /// answer is how many times it was not due since it was last logged, or `None` for a key it has not seen.
+    pub(crate) fn due(&self, key: K, now: Instant) -> Option<Option<u32>> {
+        let mut held = self.0.lock();
+        match held.get_mut(&key) {
+            Some((logged, repeats)) if now.duration_since(*logged) < Duration::from_secs(60) => {
+                *repeats += 1;
+                None
+            }
+            Some((logged, repeats)) => {
+                *logged = now;
+                Some(Some(std::mem::take(repeats)))
+            }
+            None => {
+                if held.len() >= Self::HELD {
+                    held.clear();
+                }
+                held.insert(key, (now, 0));
+                Some(None)
+            }
+        }
+    }
+}
+
 /// A fault that lasts, and when to log it: when it begins, when its message changes, and again every
 /// [`RELOG_EVERY`] while it lasts, so its warning stands as long as the fault does. The log line itself stays with
 /// the caller, which knows what to say.
@@ -829,6 +861,18 @@ pub(crate) fn taps_open() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The number of keys stays bounded, however many are sent.
+    #[test]
+    fn the_keys_logged_once_a_minute_are_bounded() {
+        let logged = PerMinute::default();
+        let now = Instant::now();
+        for key in 0..3000 {
+            assert_eq!(logged.due(key, now), Some(None));
+        }
+        assert_eq!(logged.due(2999, now), None);
+        assert!(logged.0.lock().len() <= PerMinute::<i32>::HELD);
+    }
 
     fn queue_len(tap: &Tap) -> usize {
         LOGS.lock()

@@ -223,7 +223,10 @@ any number of keys, so one is replaced without a gap. The leader warns
 administrators in the last part of a key's life, by the same rule as for a
 certificate, and raises a failure once the key expires, until it is revoked. A
 revoked or expired key is refused, and disabling a key account revokes every key
-it holds.
+it holds. A revoked or expired key that a caller sends is logged as a warning,
+with the key, its account and the address the request came from. The warning
+repeats while the key is still being sent. Deleting an account deletes its keys,
+so a key of a deleted account is refused without that warning.
 
 What a key reaches is what its account holds, as a session reaches what
 its person holds. What a key account does is recorded as its own: by its id in
