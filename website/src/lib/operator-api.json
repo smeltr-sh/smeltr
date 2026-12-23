@@ -222,6 +222,30 @@
   {
     "group": "access",
     "method": "GET",
+    "path": "/api/me/agent-instructions",
+    "summary": "Read the instructions your agent follows",
+    "access": "Signed-in account",
+    "result": {
+      "instructions": "Answer in French.",
+      "administratorInstructions": "Map every new source to ECS."
+    },
+    "note": "administratorInstructions are the ones an administrator wrote for every agent."
+  },
+  {
+    "group": "access",
+    "method": "PUT",
+    "path": "/api/me/agent-instructions",
+    "summary": "Set the instructions your agent follows",
+    "access": "Signed-in account",
+    "body": {
+      "instructions": "Answer in French."
+    },
+    "note": "Your agent follows them from your next message. Send an empty string to remove them. The most is 16 KiB. An agent cannot send this request.",
+    "schema": "instructions: string"
+  },
+  {
+    "group": "access",
+    "method": "GET",
     "path": "/api/roles",
     "summary": "List built-in and custom roles",
     "access": "Administrator",
@@ -412,8 +436,8 @@
         "enabled": true
       }
     },
-    "note": "Send apiKey the first time you turn agents on, and when you change the provider or endpoint. Otherwise omit it to keep the stored key. Omit keepDays or contextTokens to keep the stored value. When agents are on and the endpoint reports the model's context size, the leader saves that size in place of contextTokens.",
-    "schema": "enabled: boolean, provider: string, endpoint: string, model: string, apiKey?: string, keepDays?: integer, contextTokens?: integer"
+    "note": "Send apiKey the first time you turn agents on, and when you change the provider or endpoint. Otherwise omit it to keep the stored key. Omit keepDays, contextTokens or instructions to keep the stored value. The instructions field, at most 16 KiB, is what every person's agent follows. An agent cannot send that field. When agents are on and the endpoint reports the model's context size, the leader saves that size in place of contextTokens.",
+    "schema": "enabled: boolean, provider: string, endpoint: string, model: string, apiKey?: string, keepDays?: integer, contextTokens?: integer, instructions?: string"
   },
   {
     "group": "admin",

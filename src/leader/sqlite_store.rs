@@ -544,6 +544,13 @@ pub(crate) const STEPS: &[&str] = &[
     // 24 -- the type of key each issued certificate's versions take (`tls::KeyType`). A certificate issued before
     // this step takes P-384 from its next version on.
     "ALTER TABLE issued_certificates ADD COLUMN key_type TEXT NOT NULL DEFAULT 'p384';",
+    // 25 -- what each person tells their own agent to do in every conversation (`leader::agent::Instructions`). A
+    // person with no row has written none. Additive: an older build's agents do not read it. No foreign key, which
+    // would make the step breaking: deleting an account deletes its row in the same transaction.
+    "CREATE TABLE agent_instructions (
+         user_id      TEXT PRIMARY KEY,
+         instructions TEXT NOT NULL
+     );",
 ];
 
 fn conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationRecord> {
@@ -2345,6 +2352,7 @@ impl Store {
         for table in [
             "agent_conversations",
             "agent_permissions",
+            "agent_instructions",
             "account_roles",
             "api_keys",
             "oidc_identities",
@@ -2639,16 +2647,58 @@ impl Store {
     ) -> Result<Result<(), AccountError>, StoreError> {
         let encoded = serde_json::to_string(permissions)
             .map_err(|e| StoreError::failed(format!("encoding agent permissions: {e}")))?;
+        self.put_for_agent(
+            "INSERT INTO agent_permissions (user_id, permissions) VALUES (?1, ?2)
+             ON CONFLICT(user_id) DO UPDATE SET permissions = excluded.permissions",
+            user_id,
+            &encoded,
+            event,
+        )
+    }
+
+    /// What `user_id` tells their own agent to do in every conversation: empty until they have said.
+    pub fn agent_instructions_of(&self, user_id: &str) -> Result<String, StoreError> {
+        let conn = self.conn();
+        let instructions = conn
+            .query_row(
+                "SELECT instructions FROM agent_instructions WHERE user_id = ?1",
+                (user_id,),
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(instructions.unwrap_or_default())
+    }
+
+    /// Replace what `user_id` tells their own agent to do, with `event` written in the same transaction.
+    pub fn put_agent_instructions(
+        &self,
+        user_id: &str,
+        instructions: &str,
+        event: &SecurityEvent,
+    ) -> Result<Result<(), AccountError>, StoreError> {
+        self.put_for_agent(
+            "INSERT INTO agent_instructions (user_id, instructions) VALUES (?1, ?2)
+             ON CONFLICT(user_id) DO UPDATE SET instructions = excluded.instructions",
+            user_id,
+            instructions,
+            event,
+        )
+    }
+
+    /// Run `upsert`, which keeps `value` for `user_id`, with `event` written in the same transaction.
+    fn put_for_agent(
+        &self,
+        upsert: &str,
+        user_id: &str,
+        value: &str,
+        event: &SecurityEvent,
+    ) -> Result<Result<(), AccountError>, StoreError> {
         let mut conn = self.conn();
         let mut tx = Audited(conn.transaction()?, Vec::new());
         if !user_exists(&tx, user_id)? {
             return Ok(Err(AccountError::NoSuchUser));
         }
-        tx.execute(
-            "INSERT INTO agent_permissions (user_id, permissions) VALUES (?1, ?2)
-             ON CONFLICT(user_id) DO UPDATE SET permissions = excluded.permissions",
-            (user_id, &encoded),
-        )?;
+        tx.execute(upsert, (user_id, value))?;
         tx.note(event);
         tx.commit()?;
         Ok(Ok(()))
@@ -6460,6 +6510,33 @@ mod tests {
                 .unwrap(),
             Err(AccountError::NoSuchUser)
         );
+    }
+
+    #[test]
+    fn a_persons_agent_instructions_are_kept_until_their_account_is_deleted() {
+        let s = store();
+        s.bootstrap_administrator(new_user("u_admin", "admin")).unwrap();
+        s.create_local_user(new_user("u_ann", "ann"), &[], &role_event("create", "u_ann"))
+            .unwrap()
+            .unwrap();
+        let put = |id: &str, text: &str| {
+            s.put_agent_instructions(id, text, &role_event("agent-instructions-put", id))
+                .unwrap()
+        };
+        assert_eq!(s.agent_instructions_of("u_ann").unwrap(), "");
+        put("u_ann", "Map to ECS.").unwrap();
+        put("u_ann", "Map to OCSF.").unwrap();
+        assert_eq!(s.agent_instructions_of("u_ann").unwrap(), "Map to OCSF.");
+        assert_eq!(put("u_none", "Map to ECS."), Err(AccountError::NoSuchUser));
+        change(&s, "u_ann", AccountChange::Enabled(false)).unwrap();
+        s.delete_user("u_ann", &role_event("delete", "u_ann")).unwrap().unwrap();
+        assert_eq!(s.agent_instructions_of("u_ann").unwrap(), "");
+    }
+
+    /// Older builds can open a file that holds instructions their agents do not read.
+    #[test]
+    fn the_agent_instructions_step_is_additive() {
+        assert!(super::super::steps::is_additive(STEPS[24]));
     }
 
     // -- single-worker sources -------------------------------------------------

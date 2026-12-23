@@ -191,6 +191,14 @@ its person sets them. An administrator's agent is an administrator only when
 its permissions name the administrator role; for anyone else, naming it gives
 nothing. What it does is recorded as its person's
 agent's, in the audit and in git.
+An agent also follows **instructions**: the administrator's, for every person's
+agent, and its person's own. Both are part of what the model is told before a
+conversation begins, and the model is told to follow the administrator's where
+the two disagree. Instructions guide an agent and grant it nothing: its
+permissions are the only limit on what it can do. No agent changes either set,
+whatever its permissions, so nothing it reads can instruct another agent. Each
+person can read the administrator's instructions, since their agent could repeat
+them anyway.
 None of this acts until an administrator turns AI agents on and names the
 model endpoint they think with: until then no agent permissions are set, and
 what was set before is kept. Turning them on asks the endpoint for a short answer with its key, so a

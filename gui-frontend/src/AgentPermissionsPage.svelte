@@ -1,5 +1,5 @@
 <!--
-  What the person signed in lets their own agent use: up to a level in every area and another in the areas they
+  A person's own agent: the instructions it follows (`AgentInstructions.svelte`), and what they let it use: up to a level in every area and another in the areas they
   name, and, for an administrator, the administrator role. The leader holds the agent to the lower of this and what
   the person holds, so each area shows what they hold beside it.
 -->
@@ -7,6 +7,9 @@
   import { Busy } from './busy.svelte';
   import Button, { BUSY } from './Button.svelte';
   import { reported } from './errors.svelte';
+  import AgentInstructions from './AgentInstructions.svelte';
+  import Panel from './Panel.svelte';
+  import Help from './Help.svelte';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
   import Field from './Field.svelte';
@@ -105,86 +108,84 @@
 </script>
 
 <SectionShell>
-  <PageHeader title="Agent permissions">
-    {#snippet help()}
-      <p>
-        What your agent may do when it acts for you at your prompt. It never holds more than you do:
-        in each area it holds the lower of your level and the one you give it here.
-      </p>
-    {/snippet}
-  </PageHeader>
+  <PageHeader title="My agent" />
 
   {#if loading}
     <p>Reading your agent permissions…</p>
   {:else}
-    <form class="panel" onsubmit={save}>
-      {#if isAdministrator()}
-        <Field label="Administrator" group>
-          {#snippet help()}
-            With this, your agent holds the administrator role with you, and so everything. Without
-            it, it holds what the levels below give.
-          {/snippet}
-          <label class="check"
-            ><input type="checkbox" bind:checked={administrator} /> Your agent is an administrator</label
-          >
-        </Field>
-      {/if}
-      {#if !administers}
-        <Field label="Every area">
-          <select bind:value={everyArea}>
-            {#each LEVELS as level (level)}<option value={level}>{level}</option>{/each}
-          </select>
-        </Field>
-        <Field label="By area" group>
-          {#snippet help()}
-            An area set here takes its own level instead of the one every area gets.
-          {/snippet}
-          <div class="levels">
-            {#each areas as area (area.id)}
-              <span class="area-name"
-                ><span
-                  class="dot"
-                  class:hued={area.hue !== null}
-                  style:--h={area.hue}
-                  aria-hidden="true"
-                ></span>{area.id}</span
-              >
-              <span class="dim">you hold {held(area.id) ?? 'nothing'}</span>
-              <!-- The saved permissions leave out an area with no level of its own. Its value is then
+    <div class="cards">
+      <AgentInstructions />
+      <Panel onsubmit={save}>
+        {#snippet title()}
+          Permissions
+          <Help label="Permissions">
+            What your agent may do when it acts for you at your prompt. It never holds more than you
+            do: in each area it holds the lower of your level and the one you give it here.
+          </Help>
+        {/snippet}
+        {#if isAdministrator()}
+          <Field label="Administrator" group>
+            {#snippet help()}
+              With this, your agent holds the administrator role with you, and so everything.
+              Without it, it holds what the levels below give.
+            {/snippet}
+            <label class="check"
+              ><input type="checkbox" bind:checked={administrator} /> Your agent is an administrator</label
+            >
+          </Field>
+        {/if}
+        {#if !administers}
+          <Field label="Every area">
+            <select bind:value={everyArea}>
+              {#each LEVELS as level (level)}<option value={level}>{level}</option>{/each}
+            </select>
+          </Field>
+          <Field label="By area" group>
+            {#snippet help()}
+              An area set here takes its own level instead of the one every area gets.
+            {/snippet}
+            <div class="levels">
+              {#each areas as area (area.id)}
+                <span class="area-name"
+                  ><span
+                    class="dot"
+                    class:hued={area.hue !== null}
+                    style:--h={area.hue}
+                    aria-hidden="true"
+                  ></span>{area.id}</span
+                >
+                <span class="dim">you hold {held(area.id) ?? 'nothing'}</span>
+                <!-- The saved permissions leave out an area with no level of its own. Its value is then
                    undefined, which no option matches, so the select would show nothing; read it as '', the
                    option "as every area". -->
-              <select
-                aria-label="{area.id} level"
-                bind:value={() => byArea[area.id] ?? '', (v) => (byArea[area.id] = v)}
-              >
-                <option value="">as every area</option>
-                {#each LEVELS as level (level)}<option value={level}>{level}</option>{/each}
-              </select>
-            {/each}
-          </div>
-        </Field>
-      {/if}
-      {#if message}<p class="message" role="status">{message}</p>{/if}
-      <div class="actions">
-        <Button class="primary" type="submit" disabled={busy.on ? BUSY : ''}>Save</Button>
-      </div>
-    </form>
+                <select
+                  aria-label="{area.id} level"
+                  bind:value={() => byArea[area.id] ?? '', (v) => (byArea[area.id] = v)}
+                >
+                  <option value="">as every area</option>
+                  {#each LEVELS as level (level)}<option value={level}>{level}</option>{/each}
+                </select>
+              {/each}
+            </div>
+          </Field>
+        {/if}
+        {#if message}<p class="message" role="status">{message}</p>{/if}
+        <div class="actions">
+          <Button class="primary" type="submit" disabled={busy.on ? BUSY : ''}>Save</Button>
+        </div>
+      </Panel>
+    </div>
   {/if}
 </SectionShell>
 
 <style>
-  .panel {
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-card);
-    padding: 1rem;
-    max-width: 34rem;
+  .cards {
     display: grid;
-    gap: 0.8rem;
-    justify-items: start;
+    gap: 1rem;
+    max-width: 46rem;
   }
 
-  .panel p {
+  p {
     margin: 0;
   }
 

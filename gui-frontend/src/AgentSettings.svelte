@@ -77,6 +77,7 @@
   import Field from './Field.svelte';
   import UrlField from './UrlField.svelte';
   import UnitInput from './UnitInput.svelte';
+  import InstructionsField, { tooLong } from './InstructionsField.svelte';
   import LeaderSecretField from './LeaderSecretField.svelte';
   import Toggle from './Toggle.svelte';
 
@@ -92,6 +93,7 @@
   let replacingKey = $state(false);
   let keepDays = $state(90);
   let contextTokens = $state(200000);
+  let instructions = $state('');
 
   function show(next: AgentSettingsDto) {
     enabled = next.enabled;
@@ -103,6 +105,7 @@
     replacingKey = false;
     keepDays = next.keepDays;
     contextTokens = next.contextTokens;
+    instructions = next.instructions;
   }
 
   $effect(() => {
@@ -121,7 +124,11 @@
   );
   let endpointError = $state('');
   const savable = $derived(
-    form.isDirty && !busy.on && endpointError === '' && missing.length === 0,
+    form.isDirty &&
+      !busy.on &&
+      endpointError === '' &&
+      missing.length === 0 &&
+      !tooLong(instructions),
   );
 
   /** The form as a save sends it: an empty key keeps the stored one. */
@@ -133,6 +140,7 @@
     apiKey: apiKey === '' ? undefined : apiKey,
     keepDays,
     contextTokens,
+    instructions: instructions.trim(),
   });
 
   async function save(event: SubmitEvent) {
@@ -218,6 +226,21 @@
             required
           />
         </Field>
+      </div>
+    </div>
+
+    <div class="setting">
+      <div>
+        <h3>Instructions</h3>
+      </div>
+      <div class="fields">
+        <InstructionsField label="For every agent" bind:value={instructions}>
+          {#snippet help()}
+            Leave out passwords and keys: these instructions are sent to the model provider. Write
+            what your team would otherwise repeat, such as the steps to onboard a dataset, the
+            schema to use or the addresses of your systems. Every person’s agent follows them.
+          {/snippet}
+        </InstructionsField>
       </div>
     </div>
 

@@ -37,6 +37,9 @@ async function open(permissions: unknown, administrator = false) {
         }
         return json(stored);
       }
+      if (url === '/api/me/agent-instructions') {
+        return json({ instructions: '', administratorInstructions: '' });
+      }
       if (url.startsWith('/api/worker-groups')) {
         return json({
           ok: true,
@@ -57,7 +60,7 @@ async function open(permissions: unknown, administrator = false) {
 }
 
 function button(text: string): HTMLButtonElement {
-  return [...target.querySelectorAll('button')].find((b) => b.textContent?.trim() === text)!;
+  return [...target.querySelectorAll('button')].findLast((b) => b.textContent?.trim() === text)!;
 }
 
 /** Picks a level the way a reader does. Svelte reads a select's choice back with `:checked`, which happy-dom does
