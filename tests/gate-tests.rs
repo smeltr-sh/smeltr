@@ -2232,6 +2232,9 @@ fn a_refused_sign_in_records_a_bounded_subject() {
         "the recorded subject grew with the name that was sent"
     );
     assert!(subject < long.len() / 10, "a {subject}-byte subject was recorded");
+
+    let refused = leader.logged(&op.session, "accounts", "sign_in_refused", |lines| lines.len() == 2);
+    assert!(refused.iter().all(|line| line["address"] == "127.0.0.1"), "{refused:?}");
 }
 
 /// An origin carrying a path or a query can never equal what a browser sends, so accepting it would leave every

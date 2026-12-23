@@ -19,9 +19,8 @@
 //! on its own, so a key needs neither protection. A key names its account, and the account decides, as any
 //! account does.
 
-use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
@@ -37,10 +36,10 @@ use crate::leader::blocking;
 use crate::leader::envelope::{Reason, Refusal, log_refused};
 use crate::leader::sessions::{Refused, Sessions};
 use crate::leader::store::{Actor, AuthSource, PresentedKey, Recorded, Store, StoreError, UserRecord};
-use crate::leader::throttle::LoginThrottle;
+use crate::leader::throttle::{LoginThrottle, client};
 
 use crate::leader::api::policy;
-use crate::logs::Repeat;
+use crate::logs::PerMinute;
 
 /// The header an unsafe request echoes its session's CSRF value in.
 pub(crate) const CSRF_HEADER: &str = "x-smeltr-csrf";
@@ -69,7 +68,6 @@ pub struct Auth {
     pub(crate) oidc: Arc<crate::leader::api::oidc::Oidc>,
     /// The turns people's agents are running, and the router their calls go through.
     pub chats: Arc<crate::leader::api::chat::Chats>,
-    refused_keys: Arc<RefusedKeys>,
 }
 
 impl Auth {
@@ -85,7 +83,6 @@ impl Auth {
             origin: Arc::new(origin),
             oidc: Arc::new(crate::leader::api::oidc::Oidc::default()),
             chats: Arc::new(crate::leader::api::chat::Chats::default()),
-            refused_keys: Arc::default(),
         }
     }
 }
@@ -388,7 +385,6 @@ async fn key_account_of(
     address: Option<IpAddr>,
 ) -> Result<(Actor, Access), Box<Response>> {
     let store = auth.store.clone();
-    let refused_keys = auth.refused_keys.clone();
     let now = now_millis();
     let looked_up = blocking(move || {
         let Some(presented) = store.api_key_by_hash(&hash_secret(&key))? else {
@@ -405,7 +401,7 @@ async fn key_account_of(
             }
             _ => None,
         };
-        if access.is_none() && refused_keys.due(&presented.id, address) {
+        if access.is_none() {
             log_refused_key(&store, &presented, address);
         }
         // A minute at most behind, which is all a roster that asks whether a key is in use needs. Its failing to be
@@ -439,31 +435,17 @@ async fn key_account_of(
     }
 }
 
-/// When each revoked or expired key was last logged as refused, by its id and the address it came from, so that a
-/// script that keeps sending one does not log every request.
-#[derive(Default)]
-struct RefusedKeys(crate::sync::Mutex<HashMap<(String, Option<IpAddr>), Repeat>>);
-
-impl RefusedKeys {
-    /// Anyone with an old key can send it from any number of addresses, so everything is forgotten once there are
-    /// this many entries.
-    const HELD: usize = 1024;
-
-    /// Whether to log the key `id`, sent from `address`, now. A yes counts it as logged.
-    fn due(&self, id: &str, address: Option<IpAddr>) -> bool {
-        let mut said = self.0.lock();
-        if said.len() >= RefusedKeys::HELD {
-            said.clear();
-        }
-        said.entry((id.to_string(), address)).or_default().due()
-    }
-}
-
-/// Say that a revoked or expired key was sent, from `address`.
+/// Logs that a revoked or expired key was sent from `address`: at most once a minute for each key and client, so that
+/// a script that keeps sending one does not log every request.
 fn log_refused_key(store: &Store, key: &PresentedKey, address: Option<IpAddr>) {
+    static LOGGED: LazyLock<PerMinute<(String, Option<String>)>> = LazyLock::new(Default::default);
+    let sent = (key.id.clone(), address.map(client));
+    let Some(repeats) = LOGGED.due(sent, Instant::now()) else {
+        return;
+    };
     let (subject, subject_id) = store.shown(&key.id);
     let reason = if key.revoked { "revoked" } else { "expired" };
-    tracing::warn!(name: "key_refused", target: "accounts", subject, subject_id, address = address.map(tracing::field::display), reason, "a revoked or expired API key was refused");
+    tracing::warn!(name: "key_refused", target: "accounts", subject, subject_id, address = address.map(tracing::field::display), reason, repeats, "a revoked or expired API key was refused");
 }
 
 /// What every answer carries for the browser, GUI and API alike: a served body is never sniffed into a script, no
@@ -1289,16 +1271,22 @@ mod tests {
             assert_eq!(ask_with_key(direct, &current, "GET", "/api/accounts").await, 200);
         }
 
-        /// The warning names the key, its account, the address it came from and why it was refused.
-        #[test]
-        fn a_refused_key_is_logged_by_name() {
-            let store = store();
+        /// Makes the key account `u_int`, called exporter.
+        fn exporter(store: &Store) -> crate::leader::store::SecurityEvent {
             let event = accounts::event_for(&Actor::system(), "account-create", "u_int", "ok");
             let account = NewKeyAccount {
                 id: "u_int",
                 display_name: "exporter",
             };
             store.create_key_account(account, &[], &event).unwrap();
+            event
+        }
+
+        /// The warning names the key, its account, the address it came from and why it was refused.
+        #[test]
+        fn a_refused_key_is_logged_by_name() {
+            let store = store();
+            let event = exporter(&store);
             let key = key_of(store.as_ref(), "u_int", "key_1", Some(1));
             let presented = || store.api_key_by_hash(&hash_secret(&key)).unwrap().unwrap();
             let said = crate::logs::said(|| {
@@ -1319,18 +1307,22 @@ mod tests {
             assert_eq!((field(1, "address"), field(1, "reason")), (None, Some("revoked")));
         }
 
-        /// A key is logged once for each address it comes from, and the number of entries stays bounded.
+        /// An IPv6 client is its /64, so it cannot have a line for each of its addresses.
         #[test]
-        fn a_refused_key_is_due_once_for_each_address() {
-            let refused = RefusedKeys::default();
-            let at = |n: u32| Some(IpAddr::from(n.to_be_bytes()));
-            assert!(refused.due("key_1", at(1)));
-            assert!(!refused.due("key_1", at(1)));
-            assert!(refused.due("key_1", at(2)) && refused.due("key_2", at(1)));
-            for n in 0..3000 {
-                refused.due("key_1", at(n));
-            }
-            assert!(refused.0.lock().len() <= RefusedKeys::HELD);
+        fn a_refused_key_is_logged_once_for_each_client() {
+            let store = store();
+            exporter(&store);
+            let key = key_of(store.as_ref(), "u_int", "key_clients", Some(1));
+            let presented = store.api_key_by_hash(&hash_secret(&key)).unwrap().unwrap();
+            let lines = |address: &str| {
+                crate::logs::said(|| log_refused_key(&store, &presented, Some(address.parse().unwrap()))).len()
+            };
+            assert_eq!(lines("192.0.2.1"), 1);
+            assert_eq!(lines("192.0.2.1"), 0);
+            assert_eq!(lines("192.0.2.2"), 1);
+            assert_eq!(lines("2001:db8::1"), 1);
+            assert_eq!(lines("2001:db8::2"), 0);
+            assert_eq!(lines("2001:db8:0:1::1"), 1);
         }
 
         /// An administrator's agent is no administrator until its permissions name the administrator role.
