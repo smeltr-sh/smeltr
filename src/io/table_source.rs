@@ -84,8 +84,8 @@ pub(crate) trait TableLog: Send + Sync {
     fn start(&self) -> Result<Option<Read>, String>;
 
     /// Calls `each` with every file `read` is of that holds rows to send, and the path that names the file in the
-    /// table. Answers the table's id, or None when the log has no such commit yet. Err when the log no longer holds what
-    /// `read` needs.
+    /// table. Answers the table's id, or None when the log has no such commit yet. Err when the log no longer holds
+    /// what `read` needs.
     fn files(&self, read: Read, each: &mut dyn FnMut(&str, Self::File)) -> Result<Option<String>, String>;
 
     /// How the table reads `file`.
