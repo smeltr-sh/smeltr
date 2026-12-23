@@ -460,8 +460,8 @@
     <dd>
       If the error ends with <code>bytes this worker can hold for it</code>, give the worker more
       memory. Merging sorted files needs memory for part of at least two of them at once. Until the
-      worker has that much, Smeltr leaves those files as they are. For any other error, check that the
-      destination can read and write the table’s data files.
+      worker has that much, Smeltr leaves those files as they are. For any other error, check that
+      the destination can read and write the table’s data files.
     </dd>
     <dt>
       <strong
