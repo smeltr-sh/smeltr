@@ -92,3 +92,9 @@ it('says no worker answered when the time is up and none did', async () => {
   expect(button.disabled).toBe(false);
   expect(alert()).toContain('No worker in the group answered.');
 });
+
+it('says no row came, not that no worker answered, when the worker is still connecting', async () => {
+  const button = await read(cutShort({ sql: undefined }));
+  expect(button.disabled).toBe(false);
+  expect(alert()).toContain('No row came within 30 s (worker w-a)');
+});

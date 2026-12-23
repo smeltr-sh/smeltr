@@ -51,7 +51,8 @@ export class WorkerRead {
       if (failed) {
         this.error = failed.failed.trim();
         this.failed = on;
-      } else if (!found) this.error = 'No worker in the group answered.';
+      } else if (!found && status.workers.every((w) => w.state === 'waiting'))
+        this.error = 'No worker in the group answered.';
       else if (ends.length === 0 && status.records.length === 0) {
         this.error = `No row came within ${READ_SECS} s`;
         this.failed = on;
