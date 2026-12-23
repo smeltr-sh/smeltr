@@ -40,6 +40,18 @@ export async function screen(page: Page): Promise<'sign-in' | 'choose-password' 
   return 'other';
 }
 
+/** What holds every control a person can reach on `page` now: the docs panel where it covers a narrow window, else an
+ * open dialog or popover, else null for the page itself. */
+export function topLayer(page: Page) {
+  return page.evaluateHandle(
+    () =>
+      [...document.querySelectorAll('.docs-panel')].find((p) => p.clientWidth >= innerWidth - 1) ??
+      document.querySelector('dialog[open]') ??
+      [...document.querySelectorAll('[popover]')].find((p) => p.matches(':popover-open')) ??
+      null,
+  );
+}
+
 /** What is wrong with what `page` shows once it has settled. `mayLock` is whether the person may find sections
  * locked here: a viewer may, in the app. The page must be watched (`watchRequests`). */
 export async function onScreen(page: Page, mayLock: boolean): Promise<string[]> {
@@ -50,77 +62,81 @@ export async function onScreen(page: Page, mayLock: boolean): Promise<string[]> 
   if (locked > 0 && !mayLock)
     problems.push(`${locked} locked section(s) on the ${await screen(page)} screen`);
 
-  const covered = await page.evaluate((selector) => {
-    const name = (el: Element) => {
-      const text = (el.getAttribute('aria-label') ?? el.textContent ?? '').trim().slice(0, 40);
-      return `<${el.tagName.toLowerCase()}${el.className ? ` class="${el.className}"` : ''}> "${text}"`;
-    };
-    const layer =
-      document.querySelector('dialog[open]') ??
-      [...document.querySelectorAll('[popover]')].find((p) => p.matches(':popover-open'));
-    const menuOpen = document.querySelector('[aria-expanded="true"]') !== null;
-    const found: string[] = [];
-    for (const el of document.querySelectorAll(selector)) {
-      const e = el as HTMLElement & { disabled?: boolean };
-      if (layer && !layer.contains(e)) continue;
-      if (e.disabled || e.matches(':disabled') || e.closest('[inert]')) continue;
-      // What a closed <details> holds is laid out but not drawn, so it is neither covered nor clickable.
-      if (e.closest('details:not([open]) > :not(summary)')) continue;
-      const style = getComputedStyle(e);
-      if (style.visibility !== 'visible' || style.pointerEvents === 'none') continue;
-      // A link that wraps has a box per line, and the middle of the box round them all may fall in neither.
-      const r = [...e.getClientRects()].find((b) => b.width >= 2 && b.height >= 2);
-      if (!r) continue;
-      const x = r.left + r.width / 2;
-      const y = r.top + r.height / 2;
-      if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue;
-      // Past the edge of a box that clips it. One that scrolls has scrolled it away, and a person scrolls to it, past
-      // any box round that one; one that does not has cut it off, where no one reaches it. The clip is the box's
-      // padding edge, inside its border.
-      const scrolls = (overflow: string) => overflow === 'auto' || overflow === 'scroll';
-      let [scrolledX, scrolledY] = [false, false];
-      let cut: Element | undefined;
-      for (let a = e.parentElement; a && !cut; a = a.parentElement) {
-        const o = getComputedStyle(a);
-        if (o.overflowX === 'visible' && o.overflowY === 'visible') continue;
-        const b = a.getBoundingClientRect();
-        const left = b.left + a.clientLeft;
-        const top = b.top + a.clientTop;
-        const outX = !scrolledX && (x < left || x > left + a.clientWidth);
-        const outY = !scrolledY && (y < top || y > top + a.clientHeight);
-        if ((outX && !scrolls(o.overflowX)) || (outY && !scrolls(o.overflowY))) cut = a;
-        scrolledX ||= outX;
-        scrolledY ||= outY;
-      }
-      if (cut) {
-        found.push(`cut off: ${name(e)} is past the edge of ${name(cut)}`);
-        continue;
-      }
-      if (scrolledX || scrolledY) continue;
-      const labels = (e as HTMLInputElement).labels;
-      const reaches = (hit: Element) =>
-        e === hit || e.contains(hit) || [...(labels ?? [])].some((l) => l.contains(hit));
-      let hit = document.elementFromPoint(x, y);
-      if (!hit || reaches(hit)) continue;
-      // Scrolled under something pinned -- a header, a footer, a dialog's actions -- a person scrolls to it first.
-      e.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-      const moved = [...e.getClientRects()].find((b) => b.width >= 2 && b.height >= 2);
-      if (moved)
-        hit = document.elementFromPoint(moved.left + moved.width / 2, moved.top + moved.height / 2);
-      if (!hit || reaches(hit)) continue;
-      // Under a menu the person opened, which floats over the page until they close it.
-      if (menuOpen) {
-        let floating = false;
-        for (let a: Element | null = hit; a; a = a.parentElement) {
-          const st = getComputedStyle(a);
-          if (st.position === 'absolute' && st.zIndex !== 'auto' && !a.contains(e)) floating = true;
+  const covered = await page.evaluate(
+    ({ selector, layer }) => {
+      const name = (el: Element) => {
+        const text = (el.getAttribute('aria-label') ?? el.textContent ?? '').trim().slice(0, 40);
+        return `<${el.tagName.toLowerCase()}${el.className ? ` class="${el.className}"` : ''}> "${text}"`;
+      };
+      const menuOpen = document.querySelector('[aria-expanded="true"]') !== null;
+      const found: string[] = [];
+      for (const el of document.querySelectorAll(selector)) {
+        const e = el as HTMLElement & { disabled?: boolean };
+        if (layer && !layer.contains(e)) continue;
+        if (e.disabled || e.matches(':disabled') || e.closest('[inert]')) continue;
+        // What a closed <details> holds is laid out but not drawn, so it is neither covered nor clickable.
+        if (e.closest('details:not([open]) > :not(summary)')) continue;
+        const style = getComputedStyle(e);
+        if (style.visibility !== 'visible' || style.pointerEvents === 'none') continue;
+        // A link that wraps has a box per line, and the middle of the box round them all may fall in neither.
+        const r = [...e.getClientRects()].find((b) => b.width >= 2 && b.height >= 2);
+        if (!r) continue;
+        const x = r.left + r.width / 2;
+        const y = r.top + r.height / 2;
+        if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue;
+        // Past the edge of a box that clips it. One that scrolls has scrolled it away, and a person scrolls to it, past
+        // any box round that one; one that does not has cut it off, where no one reaches it. The clip is the box's
+        // padding edge, inside its border.
+        const scrolls = (overflow: string) => overflow === 'auto' || overflow === 'scroll';
+        let [scrolledX, scrolledY] = [false, false];
+        let cut: Element | undefined;
+        for (let a = e.parentElement; a && !cut; a = a.parentElement) {
+          const o = getComputedStyle(a);
+          if (o.overflowX === 'visible' && o.overflowY === 'visible') continue;
+          const b = a.getBoundingClientRect();
+          const left = b.left + a.clientLeft;
+          const top = b.top + a.clientTop;
+          const outX = !scrolledX && (x < left || x > left + a.clientWidth);
+          const outY = !scrolledY && (y < top || y > top + a.clientHeight);
+          if ((outX && !scrolls(o.overflowX)) || (outY && !scrolls(o.overflowY))) cut = a;
+          scrolledX ||= outX;
+          scrolledY ||= outY;
         }
-        if (floating) continue;
+        if (cut) {
+          found.push(`cut off: ${name(e)} is past the edge of ${name(cut)}`);
+          continue;
+        }
+        if (scrolledX || scrolledY) continue;
+        const labels = (e as HTMLInputElement).labels;
+        const reaches = (hit: Element) =>
+          e === hit || e.contains(hit) || [...(labels ?? [])].some((l) => l.contains(hit));
+        let hit = document.elementFromPoint(x, y);
+        if (!hit || reaches(hit)) continue;
+        // Scrolled under something pinned -- a header, a footer, a dialog's actions -- a person scrolls to it first.
+        e.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        const moved = [...e.getClientRects()].find((b) => b.width >= 2 && b.height >= 2);
+        if (moved)
+          hit = document.elementFromPoint(
+            moved.left + moved.width / 2,
+            moved.top + moved.height / 2,
+          );
+        if (!hit || reaches(hit)) continue;
+        // Under a menu the person opened, which floats over the page until they close it.
+        if (menuOpen) {
+          let floating = false;
+          for (let a: Element | null = hit; a; a = a.parentElement) {
+            const st = getComputedStyle(a);
+            if (st.position === 'absolute' && st.zIndex !== 'auto' && !a.contains(e))
+              floating = true;
+          }
+          if (floating) continue;
+        }
+        found.push(`covered: ${name(e)} is under ${name(hit)}`);
       }
-      found.push(`covered: ${name(e)} is under ${name(hit)}`);
-    }
-    return found;
-  }, `${CLICKABLE}, ${TYPEABLE}, select`);
+      return found;
+    },
+    { selector: `${CLICKABLE}, ${TYPEABLE}, select`, layer: await topLayer(page) },
+  );
   problems.push(...covered);
   // A choice whose only option is its blank label does nothing when chosen.
   const empty = await page

@@ -24,16 +24,16 @@
     <h1>Smeltr documentation</h1>
   </header>
 
-  <section id="what-is-smeltr">
-    <h2>What is Smeltr?</h2>
+  <section>
+    <h2 id="what-is-smeltr">What is Smeltr?</h2>
     <p>
       Smeltr is data engineering pipeline telemetry software written in Rust for Linux and Windows.
     </p>
     <p><a href="/docs/what-is-smeltr">What is Smeltr?</a></p>
   </section>
 
-  <section id="start" aria-labelledby="start-heading">
-    <h2 id="start-heading">Get started</h2>
+  <section>
+    <h2 id="start">Get started</h2>
     <ul class="topics">
       <li>
         <a href="/docs/getting-started">Set up Smeltr</a>
@@ -48,8 +48,8 @@
     </ul>
   </section>
 
-  <section id="workflow">
-    <h2>Build and deploy pipelines</h2>
+  <section>
+    <h2 id="workflow">Build and deploy pipelines</h2>
     <ol class="topics">
       <li>
         <a href="/docs/capture-sample">Capture records</a>
@@ -74,8 +74,8 @@
     </p>
   </section>
 
-  <section id="api">
-    <h2>API</h2>
+  <section>
+    <h2 id="api">API</h2>
     <ul class="topics">
       <li>
         <a href="/docs/api">Make your first request</a>
@@ -91,8 +91,9 @@
       </li>
     </ul>
   </section>
-  <section id="manual">
-    <h2>Operate Smeltr</h2>
+
+  <section>
+    <h2 id="manual">Operate Smeltr</h2>
     <ul class="topics">
       <li>
         <a href="/docs/troubleshooting">Troubleshoot a problem</a>
@@ -121,8 +122,8 @@
     </p>
   </section>
 
-  <section id="reference">
-    <h2>Reference</h2>
+  <section>
+    <h2 id="reference">Reference</h2>
     <ul class="topics">
       <li><a href="/docs/sources">Sources</a> for reading or receiving records</li>
       <li id="steps"><a href="/docs/steps">Pipeline steps</a> for transforming records</li>

@@ -8,6 +8,7 @@
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import type { Snippet } from 'svelte';
   import Dialog from './Dialog.svelte';
+  import { docsOfType } from './docs.svelte';
   import TypeCatalog, { type CatalogKind, type CatalogType } from './TypeCatalog.svelte';
   import Field from './Field.svelte';
   import { untrack } from 'svelte';
@@ -87,6 +88,7 @@
   {open}
   title={draft ? `new ${heading(typeLabel(typeOf(draft)))}` : `add ${noun}`}
   wide
+  docsPath={docsOfType(noun, draft ? typeOf(draft) : '')}
   {oncancel}
   onback={from ? undefined : draft ? () => (draft = null) : kind ? () => (kind = null) : undefined}
   onsubmit={add}

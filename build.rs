@@ -1,4 +1,4 @@
-//! Bakes the frontend builds into the binary, so one file copied to a host serves the GUI and its AI agent's docs.
+//! Bakes the frontend builds into the binary, so one file copied to a host serves the GUI and the docs.
 //!
 //! A generated table rather than `rust-embed`: each build's output is absent on a fresh clone, and deliberately not a
 //! dependency of the Rust build, so a missing one is handled here. A missing GUI becomes one `index.html` that says

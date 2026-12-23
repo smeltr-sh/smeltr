@@ -11,132 +11,7 @@
   import DocsSearchForm from './DocsSearchForm.svelte';
   import NavGroups from './NavGroups.svelte';
   import { copyButtons } from '#lib/copy-buttons.ts';
-  import type { Entry, Group } from '#lib/nav.ts';
-  import { stepPages } from '#lib/step-pages.ts';
-  import {
-    byCategory,
-    destinations,
-    sourceGroups,
-    sources,
-    type Connection,
-  } from '#lib/connections.ts';
-
-  const groups: Group[] = [
-    {
-      title: 'Getting started',
-      links: [
-        { href: '/docs/what-is-smeltr', title: 'What is Smeltr?' },
-        { href: '/docs/getting-started', title: 'Set up Smeltr' },
-        {
-          title: 'Install a leader',
-          links: [
-            { href: '/docs/install-leader/binary', title: 'Binary' },
-            { href: '/docs/install-leader/container', title: 'Container' },
-            { href: '/docs/install-leader/kubernetes', title: 'Kubernetes' },
-          ],
-        },
-        { href: '/docs/first-login', title: 'First login' },
-        { href: '/docs/https', title: 'HTTPS' },
-        {
-          title: 'Enroll a worker',
-          links: [
-            { href: '/docs/enroll-worker/host', title: 'On a host' },
-            { href: '/docs/enroll-worker/kubernetes', title: 'On Kubernetes' },
-            { href: '/docs/enroll-worker/sizing', title: 'Size a worker' },
-          ],
-        },
-      ],
-    },
-    {
-      title: 'Build and deploy',
-      links: [
-        { href: '/docs/first-pipeline', title: 'Build your first pipeline' },
-        { href: '/docs/review', title: 'Review & deploy' },
-        { href: '/docs/move-pipeline', title: 'Move a pipeline' },
-        {
-          title: 'Git & configuration',
-          links: [
-            { href: '/docs/git/configuration', title: 'How Git is used' },
-            { href: '/docs/git/external-host', title: 'External Git host' },
-          ],
-        },
-        { href: '/docs/capture-sample', title: 'Capture a sample' },
-        { href: '/docs/schemas', title: 'Schemas' },
-        {
-          title: 'Routing',
-          links: [
-            { href: '/docs/routing/records', title: 'Routing records' },
-            { href: '/docs/routing/exceptions', title: 'Exceptions' },
-          ],
-        },
-      ],
-    },
-    {
-      title: 'Administration',
-      links: [
-        { href: '/docs/certificates', title: 'Certificates & TLS' },
-        { href: '/docs/accounts', title: 'Accounts & access' },
-        { href: '/docs/secrets', title: 'Secrets & credentials' },
-        { href: '/docs/reference', title: 'Administrator settings' },
-      ],
-    },
-    {
-      title: 'API',
-      links: [
-        { href: '/docs/api', title: 'Get started' },
-        { href: '/docs/api/access', title: 'Authentication and errors' },
-        { href: '/docs/api/configuration', title: 'Areas and pipelines' },
-        { href: '/docs/api/preview', title: 'Captures and previews' },
-        { href: '/docs/api/deployment', title: 'Review and deployment' },
-        { href: '/docs/api/monitoring', title: 'Workers, logs and metrics' },
-        { href: '/docs/api/admin', title: 'Keys, secrets and enrollment' },
-        { href: '/docs/api/docs', title: 'Documentation and agents' },
-        { href: '/docs/api/routes', title: 'API reference' },
-      ],
-    },
-    {
-      title: 'Operations',
-      links: [
-        { href: '/docs/operations', title: 'Operate the fleet' },
-        { href: '/docs/upgrade', title: 'Upgrade' },
-        { href: '/docs/release-extras', title: 'Release extras' },
-        { href: '/docs/logs-metrics', title: 'Logs & metrics' },
-        { href: '/docs/delivery', title: 'Delivery' },
-        { href: '/docs/backup-recovery', title: 'Backup & recovery' },
-        { href: '/docs/troubleshooting', title: 'Troubleshooting' },
-      ],
-    },
-  ];
-  function categoryLinks(kinds: Connection[], order?: string[]): Entry[] {
-    return byCategory(kinds, order).map(({ category, kinds }) => ({
-      title: category,
-      links: kinds.map(({ href, name }) => ({ href, title: name })),
-    }));
-  }
-  groups.push(
-    {
-      title: 'Smeltr language',
-      links: [{ href: '/docs/code-reference', title: 'Language reference' }],
-    },
-    {
-      title: 'Pipeline steps',
-      links: [{ href: '/docs/steps', title: 'Overview' }, ...stepPages],
-    },
-    {
-      title: 'Sources',
-      links: [
-        { href: '/docs/sources', title: 'Overview' },
-        ...categoryLinks(
-          sources,
-          sourceGroups.map((g) => g.category),
-        ),
-      ],
-    },
-    {
-      title: 'Destinations',
-      links: [{ href: '/docs/destinations', title: 'Overview' }, ...categoryLinks(destinations)],
-    },
-  );
+  import { docsGroups } from '#lib/docs-nav/nav.ts';
 
   let {
     sections,
@@ -233,7 +108,7 @@
       label="Documentation"
       id="docs-navigation"
       links={[{ href: '/docs', title: 'Overview' }]}
-      {groups}
+      groups={docsGroups}
     />
   </aside>
   <div
