@@ -510,11 +510,9 @@ pub(crate) async fn shape(req: axum::extract::Request, next: axum::middleware::N
     // A rejection's text is a line. Anything longer is not one, and is answered by its status alone. A worker
     // route's answer is read only when its length says it is a line, and goes out as the bytes it was: its family
     // carries no envelope, and a body this did not read is not one it may answer for.
-    let line = response
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|l| l.to_str().ok()?.parse::<usize>().ok())
-        .is_some_and(|l| l <= LINE_AT_MOST);
+    let line = http_body::Body::size_hint(response.body())
+        .exact()
+        .is_some_and(|l| l <= LINE_AT_MOST as u64);
     if !enveloped && !line {
         log_refused(&method, &path, status, status.canonical_reason().unwrap_or_default());
         return response;
@@ -845,6 +843,27 @@ mod tests {
         assert_eq!(body["errors"][0]["message"], line);
     }
 
+    /// A worker route's refusal is logged with the line the handler wrote.
+    #[test]
+    fn a_worker_routes_refusal_is_logged_with_its_reason() {
+        use tower_service::Service;
+
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let seen = crate::logs::said(|| {
+            let mut app = axum::Router::new()
+                .route(
+                    "/api/worker/refused",
+                    axum::routing::get(|| async { (StatusCode::CONFLICT, "another worker holds this name") }),
+                )
+                .layer(axum::middleware::from_fn(shape));
+            let request = axum::http::Request::get("/api/worker/refused");
+            let answered = app.call(request.body(axum::body::Body::empty()).unwrap());
+            assert_eq!(runtime.block_on(answered).unwrap().status(), StatusCode::CONFLICT);
+        });
+        let error = seen.iter().flat_map(|s| &s.3).find(|(name, _)| name == "error");
+        assert_eq!(error.map(|(_, v)| v.as_str()), Some("another worker holds this name"));
+    }
+
     /// The gate over real routes and a real store, with roles: what an OIDC account holds is what it may do.
     mod access {
         use super::*;
@@ -919,8 +938,8 @@ mod tests {
 
         fn router(auth: Auth) -> Router {
             Router::new()
-                .route("/api/areas/:area", get(reached))
-                .route("/api/areas/:area/sources-and-routes", put(reached))
+                .route("/api/areas/{area}", get(reached))
+                .route("/api/areas/{area}/sources-and-routes", put(reached))
                 .route("/api/accounts", get(reached))
                 .route_layer(axum::middleware::from_fn_with_state(auth, require_principal))
         }

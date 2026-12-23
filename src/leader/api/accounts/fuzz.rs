@@ -311,25 +311,25 @@ async fn reached() -> &'static str {
 
 fn routes(auth: Auth) -> Router {
     Router::new()
-        .route("/api/areas/:area", get(reached))
-        .route("/api/areas/:area/sources-and-routes", put(reached))
+        .route("/api/areas/{area}", get(reached))
+        .route("/api/areas/{area}/sources-and-routes", put(reached))
         .route(
             "/api/accounts",
             get(api::accounts::list_accounts).post(api::accounts::create_account),
         )
         .route(
-            "/api/accounts/:id",
+            "/api/accounts/{id}",
             patch(api::accounts::patch_account).delete(api::accounts::delete_account),
         )
-        .route("/api/accounts/:id/reset-password", post(api::accounts::reset_password))
+        .route("/api/accounts/{id}/reset-password", post(api::accounts::reset_password))
         .route(
-            "/api/accounts/:id/revoke-sessions",
+            "/api/accounts/{id}/revoke-sessions",
             post(api::accounts::revoke_sessions),
         )
-        .route("/api/accounts/:id/keys", post(api::key_accounts::create_key))
-        .route("/api/accounts/:id/keys/:key", delete(api::key_accounts::revoke_key))
+        .route("/api/accounts/{id}/keys", post(api::key_accounts::create_key))
+        .route("/api/accounts/{id}/keys/{key}", delete(api::key_accounts::revoke_key))
         .route(
-            "/api/roles/:name",
+            "/api/roles/{name}",
             put(api::roles::put_role).delete(api::roles::delete_role),
         )
         .with_state(auth.clone())

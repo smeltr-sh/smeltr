@@ -165,8 +165,8 @@
     </dd>
     <dt><strong>More rows share one position value than twice the batch</strong></dt>
     <dd>
-      Add a field to <code>position</code> that tells those rows apart, such as an id, or raise
-      <code>batch</code>.
+      Add a field to <code>position</code> that tells those rows apart, such as an id. If you set
+      <code>batch</code> below 100,000, you can raise it instead.
     </dd>
     <dt><strong>Two rows have the key …</strong></dt>
     <dd>
@@ -175,11 +175,26 @@
     </dd>
     <dt><strong>Every poll reads at most … rows</strong></dt>
     <dd>
-      In Every poll, the result holds more rows than <code>batch</code>. Raise <code>batch</code>,
-      up to 100,000, or choose another mode.
+      In Every poll, the result holds more rows than <code>batch</code>. If you set
+      <code>batch</code> below 100,000, raise it. Otherwise, choose another mode.
     </dd>
-    <dt><strong>This poll's result holds more than 256 MiB</strong></dt>
-    <dd>Lower <code>batch</code>, or read fewer or narrower fields.</dd>
+    <dt><strong>This poll's result is too large</strong></dt>
+    <dd>
+      One poll returned more data than the worker has memory for. Give the worker more memory, or
+      make each poll smaller:
+      <ul>
+        <li>
+          <strong>Incrementing or Updated at</strong>: make sure the last field in
+          <code>position</code>
+          is a unique id, then lower <code>batch</code>. Without a unique id, the source can skip
+          rows.
+        </li>
+        <li>
+          <strong>Comparing or Every poll</strong>: change the query to return fewer rows or fewer
+          columns.
+        </li>
+      </ul>
+    </dd>
     <dt><strong>The position's first column is of a type smeltr reads only as text</strong></dt>
     <dd>
       Cast the column in the query to a type in the table under
@@ -251,10 +266,21 @@
     <code>:last.&lt;field&gt;</code>.
   </p>
   <p>
-    A poll's result may hold up to 256 MiB. The source has the database stop a statement after 290
-    seconds, or sooner if the database's own limit is shorter, and drops a connection that has not
-    answered in 300. After a failure, the source asks again after one second, then waits twice as
-    long each time, up to five minutes. It opens a new connection after one breaks.
+    In Incrementing and Updated at, the source sends rows while the database is still returning
+    them. If the destination falls behind, the source waits for room, for at most 10 seconds in
+    total during one statement. After that, it stops the statement. A slow destination therefore
+    cannot keep a transaction open for long. Once it has room, the source continues after the last
+    row it sent.
+  </p>
+  <p>
+    In Comparing and Every poll, the source reads a poll's whole result before it sends any of it.
+    The worker's memory limits how large that result can be.
+  </p>
+  <p>
+    In every mode, the source has the database stop a statement after 290 seconds, or sooner if the
+    database's own limit is shorter, and drops a connection that has not answered in 300. After a
+    failure, the source asks again after one second, then waits twice as long each time, up to five
+    minutes. It opens a new connection after one breaks.
   </p>
 
   <h2 id="see-also">See also</h2>

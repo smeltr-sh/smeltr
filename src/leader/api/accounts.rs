@@ -286,7 +286,7 @@ pub struct PatchRequest {
     pub roles: Option<Vec<String>>,
 }
 
-/// `PATCH /api/accounts/:id`.
+/// `PATCH /api/accounts/{id}`.
 ///
 /// One field at a time. Each is its own store write, so a request carrying two could land the first and be
 /// refused on the second -- a caller told `409` while the display name had already changed. A refusal before
@@ -387,7 +387,7 @@ pub async fn current_account(auth: &Auth, id: &str) -> Response {
     }
 }
 
-/// `POST /api/accounts/:id/reset-password`: give an account a temporary password and end every session it holds.
+/// `POST /api/accounts/{id}/reset-password`: give an account a temporary password and end every session it holds.
 pub async fn reset_password(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
@@ -429,7 +429,7 @@ pub async fn reset_password(
     .into_response()
 }
 
-/// `POST /api/accounts/:id/revoke-sessions`: end every session an account holds, without touching its password.
+/// `POST /api/accounts/{id}/revoke-sessions`: end every session an account holds, without touching its password.
 pub async fn revoke_sessions(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
@@ -447,7 +447,7 @@ pub async fn revoke_sessions(
     Envelope::ok(serde_json::json!({ "ended": ended })).into_response()
 }
 
-/// `DELETE /api/accounts/:id`: delete a disabled account for good (`Store::delete_user`).
+/// `DELETE /api/accounts/{id}`: delete a disabled account for good (`Store::delete_user`).
 pub async fn delete_account(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,

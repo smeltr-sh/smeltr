@@ -24,7 +24,7 @@ flowchart LR
 
 **Open.** `/api/worker/enroll`, `/api/worker/authority`, `/api/auth/login`,
 `/api/auth/oidc/*`, `/api/docs*` and the ACME challenge,
-`/.well-known/acme-challenge/:token`. Each is how a caller gets a credential or
+`/.well-known/acme-challenge/{token}`. Each is how a caller gets a credential or
 what it needs to trust one, and each holds nothing a stranger may not see.
 
 **Worker.** Every other route under `/api/worker/`, judged by the worker's
@@ -96,7 +96,7 @@ error, with the method, the path, the status and what was said.
 ## Names
 
 A resource is a plural noun with its id in the path. An area's resources live
-under `/api/areas/:area/`. A branch is `?branch=` and a commit `?at=`: both
+under `/api/areas/{area}/`. A branch is `?branch=` and a commit `?at=`: both
 modify what a route reads or writes rather than name a resource of their own.
 Fields are camelCase.
 
@@ -108,7 +108,7 @@ Fields are camelCase.
 | DELETE | removes |
 | POST | creates, acts, or reads with a body |
 
-An action that is none of these is `POST /resource/:id/<verb>`. A list that
+An action that is none of these is `POST /resource/{id}/<verb>`. A list that
 grows without bound takes `limit` and a cursor.
 
 ## Compatibility

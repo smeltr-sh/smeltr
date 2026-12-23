@@ -855,7 +855,7 @@ fn client(config: &IcebergDestinationConfig, d: &DestinationConfig, secrets: &He
         config.warehouse.clone(),
         auth,
         agent,
-        d.stall_after / 2,
+        d.stall_after,
     )
 }
 

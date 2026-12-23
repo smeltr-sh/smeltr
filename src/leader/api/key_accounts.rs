@@ -112,7 +112,7 @@ pub struct CreateKeyRequest {
     pub identity: Option<TrustedIdentity>,
 }
 
-/// `POST /api/accounts/:id/keys`: a new key for an enabled key account, answered this once.
+/// `POST /api/accounts/{id}/keys`: a new key for an enabled key account, answered this once.
 pub async fn create_key(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
@@ -186,7 +186,7 @@ pub async fn create_key(
         .into_response()
 }
 
-/// `DELETE /api/accounts/:id/keys/:key`: the key stops letting anyone in from the next request.
+/// `DELETE /api/accounts/{id}/keys/{key}`: the key stops letting anyone in from the next request.
 pub async fn revoke_key(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,

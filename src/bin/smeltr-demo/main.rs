@@ -406,7 +406,7 @@ async fn map(State(service): State<Service>, Json(fleet): Json<Fleet>) -> Envelo
         .await
 }
 
-/// One object of a branch: the leader's `/api/areas/:area/:section/:id/connections` question, over the groups that
+/// One object of a branch: the leader's `/api/areas/{area}/{section}/{id}/connections` question, over the groups that
 /// run it.
 #[derive(serde::Deserialize)]
 struct ConnectionsBody {
@@ -416,7 +416,7 @@ struct ConnectionsBody {
     id: String,
 }
 
-/// What a change to one object reaches, as the leader's `/api/areas/:area/:section/:id/connections` answers it.
+/// What a change to one object reaches, as the leader's `/api/areas/{area}/{section}/{id}/connections` answers it.
 async fn connections(
     State(service): State<Service>,
     Json(body): Json<ConnectionsBody>,
@@ -565,7 +565,7 @@ struct SchemaFindings {
     findings: Vec<SchemaFindingOut>,
 }
 
-/// One finding, as the leader's `/api/branches/:name/schema-findings` writes it but for its group, which the demo's
+/// One finding, as the leader's `/api/branches/{name}/schema-findings` writes it but for its group, which the demo's
 /// leader adds.
 #[derive(serde::Serialize)]
 struct SchemaFindingOut {
@@ -669,7 +669,7 @@ struct DiffBody {
     path: Option<String>,
 }
 
-/// What a branch changed since it left `main`, as the leader's `/api/branches/:name/diff` answers it.
+/// What a branch changed since it left `main`, as the leader's `/api/branches/{name}/diff` answers it.
 async fn diff(State(service): State<Service>, Json(body): Json<DiffBody>) -> Envelope<git::Diff> {
     let configs = body.base.values().chain(body.branch.values()).map(|s| &s.config);
     let samples = body.base.values().chain(body.branch.values()).flat_map(|s| &s.samples);
