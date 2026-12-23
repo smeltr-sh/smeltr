@@ -590,8 +590,8 @@ const UNLISTED: &[Route] = &[
     Route {
         method: "PATCH",
         path: "/api/accounts/{id}",
-        what: "Change one account's display name or enabled state, or a local or key account's roles, one field per request. Disabling an account revokes every key it holds. No query.",
-        body: "{ displayName?: string, enabled?: boolean, roles?: string[] } (exactly one)",
+        what: "Change any of one account's display name, enabled state and, for a local or key account, roles; when one is refused, none changes. Disabling an account revokes every key it holds. No query.",
+        body: "{ displayName?: string, enabled?: boolean, roles?: string[] } (at least one)",
     },
     Route {
         method: "DELETE",

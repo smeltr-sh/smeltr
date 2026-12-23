@@ -104,7 +104,8 @@ to one of them. The leader keeps each assignment where it is, and spreads new
 ones across the group's workers. The assigned worker reads; the others read
 nothing. The source's progress is what every destination has acknowledged: a **cursor**, one position, where the source's
 own protocol orders what it holds, or a **ledger**, the items it has read,
-where nothing does. The assigned worker reports progress on its next
+where nothing does. A table source has both: its cursor is the oldest commit it has not finished, and its
+ledger the data files it has read of that commit and later ones. The assigned worker reports progress on its next
 heartbeat, and the leader keeps it, taking it only from the assigned worker:
 the cursor in `leader.db`, and the ledger in `ledgers.db`, a store of its own,
 so a heartbeat's ledger never makes anything in `leader.db` wait. A ledger is
@@ -139,7 +140,9 @@ commit's, `main`'s head's, or one a worker still runs, and while a worker it
 hears lists the source. Once neither is true, the leader forgets the
 assignment and its progress, so its store holds what is deployed rather than
 all that ever was. A source that comes back afterwards, by a new deploy or a
-rollback, starts afresh, and one that keeps what it reads reads it all again.
+rollback, starts afresh, and one that keeps what it reads reads it all again. A
+Delta table deleted and created again at the same place is a new table, and its
+source starts afresh.
 
 A table a destination maintains is assigned the same way, by the destination
 and the table's location. Every worker writing it lists it while it has the

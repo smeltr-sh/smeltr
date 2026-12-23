@@ -69,16 +69,19 @@ impl Docs {
 
     /// The sections whose text holds every word of `query`, ignoring case, at most [`MAX_HITS`]. Pages whose title
     /// holds the query come first, then sections whose heading holds it, then the other sections of those titled pages,
-    /// then every other section.
+    /// then every other section. The API pages come after all of those, in the same order, because their many
+    /// headings would otherwise fill the hits. A query with the word "API" ranks them with the rest.
     pub fn search(&self, query: &str) -> Vec<Hit> {
         let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         if words.is_empty() {
             return Vec::new();
         }
+        let asks_for_api = words.iter().any(|w| w == "api");
         let holds = |text: &str| words.iter().all(|w| text.contains(w.as_str()));
         let mut found = Vec::new();
         for page in self.pages() {
             let titled = holds(&page.title.to_lowercase());
+            let last = !asks_for_api && page.path.starts_with("/docs/api");
             let mut id = "";
             for section in &page.sections {
                 if !section.id.is_empty() {
@@ -92,7 +95,7 @@ impl Docs {
                         (true, _) => 2,
                         (false, _) => 3,
                     };
-                    found.push((rank, page, id, section, text));
+                    found.push(((last, rank), page, id, section, text));
                 }
             }
         }
@@ -256,6 +259,27 @@ mod tests {
                 at("/a", "")
             ]
         );
+    }
+
+    #[test]
+    fn a_search_puts_the_api_pages_last_unless_it_asks_for_the_api() {
+        let page = |path: &str, text: &str| Page {
+            path: path.into(),
+            title: text.into(),
+            sections: vec![Section {
+                id: String::new(),
+                level: 1,
+                heading: text.into(),
+                text: text.into(),
+            }],
+        };
+        let docs = Docs(vec![
+            page("/docs/api/routes", "API settings"),
+            page("/docs/sources/http-api", "HTTP API settings"),
+        ]);
+        let found = |q: &str| -> Vec<String> { docs.search(q).into_iter().map(|h| h.path).collect() };
+        assert_eq!(found("settings"), ["/docs/sources/http-api", "/docs/api/routes"]);
+        assert_eq!(found("settings API"), ["/docs/api/routes", "/docs/sources/http-api"]);
     }
 
     #[test]

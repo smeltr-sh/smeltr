@@ -852,9 +852,9 @@
         >
       </div>
       <p>
-        A destination's card shows its busiest worker's buffer; a source's shows its Kafka lag, or
-        the worker it is assigned to and its ledger's entries. Readings refresh every bucket; the
-        layout changes only when you ask.
+        A destination's card shows its busiest worker's buffer; a source's shows its lag, or the
+        worker it is assigned to and its ledger's entries. Readings refresh every bucket; the layout
+        changes only when you ask.
       </p>
     {/snippet}
     <span class="dim age">

@@ -40,7 +40,7 @@
     "result": {
       "displayName": "Daily report"
     },
-    "note": "Send only fields to change. enabled is Boolean and roles replaces the role name array.",
+    "note": "Send one or more fields to change. If one change is refused, none is saved. enabled is Boolean and roles replaces the role name array.",
     "schema": "displayName?: string, enabled?: boolean, roles?: string[]"
   },
   {
@@ -404,14 +404,15 @@
       "enabled": true,
       "provider": "openai",
       "endpoint": "https://api.openai.com",
-      "model": "MODEL"
+      "model": "MODEL",
+      "apiKey": "REDACTED"
     },
     "result": {
       "settings": {
         "enabled": true
       }
     },
-    "note": "Optional apiKey, keepDays and contextTokens. Omit apiKey to preserve it for an unchanged provider and endpoint.",
+    "note": "Send apiKey the first time you turn agents on, and when you change the provider or endpoint. Otherwise omit it to keep the stored key. Omit keepDays or contextTokens to keep the stored value. When agents are on and the endpoint reports the model's context size, the leader saves that size in place of contextTokens.",
     "schema": "enabled: boolean, provider: string, endpoint: string, model: string, apiKey?: string, keepDays?: integer, contextTokens?: integer"
   },
   {
@@ -614,14 +615,15 @@
     "body": {
       "enabled": true,
       "issuer": "https://id.example.org",
-      "clientId": "smeltr"
+      "clientId": "smeltr",
+      "clientSecret": "REDACTED"
     },
     "result": {
       "settings": {
         "enabled": true
       }
     },
-    "note": "Optional clientSecret and groupsClaim. Keep a working local administrator while testing.",
+    "note": "Send clientSecret the first time you enable single sign-on, and when you change the issuer or client ID. Otherwise omit it to keep the stored secret. Send groupsClaim every time if yours is not the default. If you omit it, the leader goes back to the default. Keep a working local administrator while testing.",
     "schema": "enabled: boolean, issuer: string, clientId: string, clientSecret?: string, groupsClaim?: string"
   },
   {
@@ -1061,7 +1063,8 @@
       "credentials": [],
       "commit": "REV"
     },
-    "note": "Preview the same file first. Include decisions in a JSON answers part with taken, secrets, certificates and leftOut as needed."
+    "note": "Preview the same file first. The answers part is required. Send {} if the preview lists nothing to decide. Otherwise send your decisions in taken, secrets, certificates and leftOut.",
+    "answers": true
   },
   {
     "group": "configuration",
@@ -1290,7 +1293,7 @@
     "summary": "Run a pipeline over a sample or capture",
     "access": "Viewer in this area",
     "body": {
-      "config": "{\"pipelines\":[{\"id\":\"parse\",\"name\":\"Parse\",\"steps\":[]}]}",
+      "config": "{\"version\":6,\"pipelines\":[{\"id\":\"parse\",\"name\":\"Parse\",\"steps\":[]}]}",
       "pipeline": "parse",
       "sample": "example"
     },
@@ -1398,7 +1401,7 @@
       "columns": [
         {
           "name": "message",
-          "type": "string"
+          "type": "str"
         }
       ],
       "rows": [
@@ -1680,13 +1683,14 @@
     "save": true,
     "query": "branch=rename-logs",
     "body": {
-      "path": "pipelines/parse.json"
+      "section": "pipelines",
+      "id": "parse"
     },
     "result": {
       "commit": "REV"
     },
-    "note": "Alternatively send section and id for an object. Use a file path relative to the area.",
-    "schema": "path: string"
+    "note": "To undo one object, send its section and id. The sections are sources, destinations, routes, lookupTables, grokPatterns, schemas and pipelines. To undo a sample, a test, a lookup file or a file that does not load, send only its path within the area.",
+    "schema": "section?: string, id?: string, path?: string"
   },
   {
     "group": "configuration",
@@ -1698,7 +1702,7 @@
       "files": [],
       "commit": "REV"
     },
-    "note": "Use the returned paths with the file repair endpoints. Optional branch selects a work branch. Use at for a specific commit."
+    "note": "Each path starts with shared/ or groups/ID/. The file's area is shared or that ID. To read or repair the file, use that area and the rest of the path. Optional branch selects a work branch. Use at for a specific commit."
   },
   {
     "group": "configuration",
@@ -2012,7 +2016,7 @@
     "method": "DELETE",
     "path": "/api/branches/:name",
     "summary": "Delete a work branch and discard its changes",
-    "access": "Editor in at least one area",
+    "access": "Editor in affected areas",
     "note": "Close the review instead if you need to preserve the commits. main is protected."
   },
   {
@@ -2020,7 +2024,7 @@
     "method": "PATCH",
     "path": "/api/branches/:name",
     "summary": "Edit the title and description of a change",
-    "access": "Editor in at least one area",
+    "access": "Editor in affected areas",
     "body": {
       "title": "Rename logs",
       "description": "Clarify the label"
@@ -2033,7 +2037,7 @@
     "method": "POST",
     "path": "/api/branches/:name/bring-current",
     "summary": "Merge current main into the work branch",
-    "access": "Editor in at least one area",
+    "access": "Editor in affected areas",
     "body": {},
     "note": "Inspect conflicts before retrying with choices. No commit is written when a decision is required.",
     "schema": "choices?: object"
@@ -2043,7 +2047,7 @@
     "method": "POST",
     "path": "/api/branches/:name/close",
     "summary": "Close a review without deleting its branch",
-    "access": "Editor in at least one area",
+    "access": "Editor in affected areas",
     "body": {
       "reason": "Superseded"
     },
@@ -2055,7 +2059,7 @@
     "method": "POST",
     "path": "/api/branches/:name/comments",
     "summary": "Comment on a change or reply in a thread",
-    "access": "Viewer in at least one area",
+    "access": "Viewer in affected areas",
     "body": {
       "body": "Please check the sample."
     },
@@ -2077,7 +2081,7 @@
     "method": "GET",
     "path": "/api/branches/:name/diff",
     "summary": "Compare a branch with its base",
-    "access": "Viewer in at least one area",
+    "access": "Viewer in affected areas",
     "query": "path=shared%2Fpipelines%2Fparse.json",
     "result": {
       "files": [],
@@ -2090,7 +2094,7 @@
     "method": "POST",
     "path": "/api/branches/:name/open",
     "summary": "Open a branch for review",
-    "access": "Editor in at least one area",
+    "access": "Editor in affected areas",
     "body": {
       "title": "Rename logs"
     },
@@ -2128,7 +2132,7 @@
     "method": "GET",
     "path": "/api/branches/:name/schema-findings",
     "summary": "Read schema findings for a change",
-    "access": "Viewer in at least one area",
+    "access": "Viewer in affected areas",
     "result": {
       "findings": []
     }
@@ -2163,7 +2167,7 @@
     "method": "POST",
     "path": "/api/branches/:name/threads/:id",
     "summary": "Resolve or reopen a comment thread",
-    "access": "Viewer in at least one area",
+    "access": "Viewer in affected areas",
     "body": {
       "resolved": true
     },
@@ -2175,7 +2179,7 @@
     "method": "GET",
     "path": "/api/branches/:name/timeline",
     "summary": "Read review events and discussion history",
-    "access": "Viewer in at least one area",
+    "access": "Viewer in affected areas",
     "result": {
       "events": []
     }
@@ -2197,7 +2201,7 @@
     "method": "GET",
     "path": "/api/main/diff",
     "summary": "Compare two commits on main",
-    "access": "Viewer in at least one area",
+    "access": "Viewer in affected areas",
     "query": "from=OLD_REV&to=NEW_REV",
     "result": {
       "files": [],
@@ -2357,9 +2361,9 @@
     "summary": "Validate a record boundary pattern",
     "access": "Viewer in at least one area",
     "body": {
-      "pattern": "^START"
+      "pattern": "([\\r\\n]+)START"
     },
-    "note": "Review validation messages before applying the pattern to a source.",
+    "note": "Put what separates two records in the pattern's first capture group. Smeltr drops the text that group matches. Review validation messages before applying the pattern to a source.",
     "schema": "pattern: string"
   },
   {
@@ -2411,7 +2415,7 @@
     "body": {
       "format": "json-schema",
       "id": "events",
-      "text": "{}"
+      "text": "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}}}"
     },
     "result": {
       "schema": {

@@ -2222,27 +2222,6 @@ fn a_refused_sign_in_records_a_bounded_subject() {
     assert!(subject < long.len() / 10, "a {subject}-byte subject was recorded");
 }
 
-/// A rename and an enable are separate writes, so a request carrying both could land one and be refused on the
-/// other. Refusing before anything is written is the answer that cannot half-apply.
-#[test]
-fn a_patch_changing_two_things_at_once_is_refused_before_anything_changes() {
-    let leader = start("patch-atomic");
-    let op = operator(&leader);
-    let (_, users) = leader.get_as(&op.session, "/api/accounts");
-    let id = users["accounts"][0]["id"].as_str().unwrap().to_string();
-    let was = users["accounts"][0]["displayName"].as_str().unwrap().to_string();
-
-    let (status, _) = leader.patch_as(
-        &op,
-        &format!("/api/accounts/{id}"),
-        serde_json::json!({ "displayName": "Renamed", "enabled": false }),
-    );
-    assert_eq!(status, 422);
-
-    let (_, after) = leader.get_as(&op.session, "/api/accounts");
-    assert_eq!(after["accounts"][0]["displayName"], was, "the rename landed anyway");
-}
-
 /// An origin carrying a path or a query can never equal what a browser sends, so accepting it would leave every
 /// login refused with nothing saying why.
 #[test]
@@ -2997,12 +2976,8 @@ fn an_account_is_given_roles_that_exist_and_may_share_a_name() {
     );
     assert_eq!(status, 422, "{body}");
     let id = key_account(&leader, &op, serde_json::json!({ "displayName": "importer" }));
-    let (status, body) = leader.patch_as(
-        &op,
-        &format!("/api/accounts/{id}"),
-        serde_json::json!({ "displayName": "renamed", "enabled": false }),
-    );
-    assert_eq!(status, 422, "{body}");
+    let (status, body) = leader.patch_as(&op, &format!("/api/accounts/{id}"), serde_json::json!({}));
+    assert_eq!(status, 422, "a change of nothing: {body}");
     let (_, roster) = leader.get_as(&op.session, "/api/accounts");
     let local = roster["accounts"][0]["id"].as_str().unwrap().to_string();
     let (status, body) = leader.patch_as(
@@ -3179,6 +3154,53 @@ fn every_account_is_renamed_and_disabled_alike() {
     };
     leader.recorded(&op.session, |events| {
         (count(events, "account-rename"), count(events, "account-disable")) == (2, 2)
+    });
+}
+
+/// Several fields in one request change together, or not at all when one is refused, with a security event for each.
+#[test]
+fn an_account_changes_several_fields_together_or_none() {
+    let leader = start("account-several-fields");
+    let op = operator(&leader);
+    let id = key_account(&leader, &op, serde_json::json!({ "displayName": "exporter" }));
+    let (key, _) = key_for(&leader, &op, &id);
+    let (status, changed) = leader.patch_as(
+        &op,
+        &format!("/api/accounts/{id}"),
+        serde_json::json!({ "displayName": "renamed", "roles": ["administrator"], "enabled": false }),
+    );
+    assert_eq!(status, 200, "{changed}");
+    assert_eq!(changed["displayName"], "renamed");
+    assert_eq!(changed["roles"], serde_json::json!(["administrator"]));
+    assert_eq!(changed["enabled"], false);
+    let (status, _) = with_key(&leader, &key, "GET", "/api/accounts", None);
+    assert_eq!(status, 403, "a disabled account's key");
+
+    let account = || leader.get_as(&op.session, "/api/accounts").1["accounts"][0].clone();
+    let before = account();
+    let admin = before["id"].as_str().unwrap().to_string();
+    let (status, body) = leader.patch_as(
+        &op,
+        &format!("/api/accounts/{admin}"),
+        serde_json::json!({ "displayName": "gone", "enabled": false }),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(account(), before, "a refused change left something behind");
+
+    leader.recorded(&op.session, |events| {
+        let outcomes = |subject: &str, action: &str| -> Vec<String> {
+            events
+                .iter()
+                .filter(|e| e["action"] == action && e.get("subject_id").is_some_and(|id| id == subject))
+                .map(|e| e["outcome"].clone())
+                .collect()
+        };
+        ["account-rename", "account-access", "account-disable"]
+            .iter()
+            .all(|action| outcomes(&id, action) == ["ok"])
+            && ["account-rename", "account-disable"]
+                .iter()
+                .all(|action| outcomes(&admin, action) == ["refused"])
     });
 }
 
@@ -4514,4 +4536,66 @@ fn the_references_sample_is_one_a_leader_saves() {
     sample["columns"].as_array_mut().unwrap().insert(0, host.clone());
     sample["rows"] = serde_json::json!([{ "values": ["one"] }, { "values": ["two"] }]);
     assert_eq!(kept(sample), (host, vec!["one".into(), "two".into()]));
+}
+
+/// The API reference's example bodies the test below leaves out: they make the leader call another system.
+const CALLS_OUT: [&str; 3] = [
+    "/api/settings/alerts/test",
+    "/api/settings/git-remote",
+    "/api/settings/tls/acme",
+];
+
+/// The leader understands every example body the API reference prints, but those for signing in, those that call
+/// another system and those that hold an uppercase placeholder.
+#[test]
+fn a_leader_understands_the_references_examples() {
+    let leader = start("reference-examples");
+    let op = operator(&leader);
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/operator-api.json");
+    let mut operations: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    // What the other examples name is made first, and moved to another area last.
+    let made_first = ["branches", "worker-groups", "pipelines/:id", "samples/:id", "tests/:id"];
+    operations.sort_by_key(|operation| {
+        let path = operation["path"].as_str().unwrap();
+        let made = made_first.iter().position(|end| path.ends_with(end));
+        (path.ends_with("/moves"), made.unwrap_or(made_first.len()))
+    });
+    let placeholder = regex::Regex::new(r#""[A-Z][A-Z_]+""#).unwrap();
+    let mut refused = Vec::new();
+    for operation in operations {
+        let path = operation["path"].as_str().unwrap();
+        let body = &operation["body"];
+        if body.is_null()
+            || path.starts_with("/api/auth/")
+            || CALLS_OUT.contains(&path)
+            || placeholder.is_match(&body.to_string())
+        {
+            continue;
+        }
+        let id = match path.rsplit('/').nth(1) {
+            Some("worker-groups") => "east",
+            Some("samples") => "example",
+            Some("tests") => "parse-test",
+            Some("threads") => "0123abc",
+            _ => "parse",
+        };
+        let name = if path.contains("/branches/") {
+            "rename-logs"
+        } else {
+            "archive"
+        };
+        let at = path.replace(":area", "east").replace(":id", id).replace(":name", name);
+        let query = operation["query"].as_str().unwrap_or("branch=rename-logs");
+        let at = format!("{at}?{query}");
+        let (status, answer) = match operation["method"].as_str().unwrap() {
+            "POST" => leader.post_as(&op, &at, body.clone()),
+            "PUT" => leader.put_as(&op, &at, body.clone()),
+            "PATCH" => leader.patch_as(&op, &at, body.clone()),
+            other => panic!("{other} {path} has a body"),
+        };
+        if matches!(status, 400 | 415 | 422) {
+            refused.push(format!("{status} {path}: {}", answer["errors"][0]["message"]));
+        }
+    }
+    assert!(refused.is_empty(), "{refused:#?}");
 }

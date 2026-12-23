@@ -101,7 +101,6 @@
           Start with a symptom such as missing output, an offline worker, or a certificate error.
         </p>
       </li>
-
       <li>
         <a href="/docs/operations">Monitor workers and manage rollbacks</a>
         <p>Read fleet status, set up alerts, and verify a rollback.</p>

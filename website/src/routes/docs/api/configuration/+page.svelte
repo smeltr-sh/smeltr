@@ -24,7 +24,7 @@
     has an <code>id</code> for URLs, a display <code>name</code> and a <code>deployed</code> flag.
     Use <code>?branch=</code> to include work on a branch. A group created there can have
     <code>deployed</code>
-    set to false. The common area is always named <code>shared</code> and sits outside that list.
+    set to false. The shared area is always named <code>shared</code> and sits outside that list.
   </p>
   <pre><code
       >{'smeltr "$leader/api/worker-groups" | jq \'.groups[] | [.id, .name, .deployed]\'\nsmeltr "$leader/api/areas/shared" | jq \'{commit, pipelines: [.config.pipelines[].id]}\' '}</code
@@ -93,10 +93,12 @@ jq -e '.pipeline | select(. != null) | .name = "Application logs"' current.json 
   </p>
   <h2 id="files">Read a file that failed to load</h2>
   <p>
-    Start with <code>GET /api/areas/:area/unreadable</code>. For a file within the area,
-    <code>GET /api/areas/:area/files/*path</code>
-    returns <code>path</code>, <code>text</code> and the commit read. Keep the directory separators
-    in the relative path. To repair it on a branch, PUT a JSON object with the corrected
+    Start with <code>GET /api/areas/:area/unreadable</code>. Each path it returns starts with
+    <code>shared/</code> or <code>groups/ID/</code>. The file’s area is <code>shared</code> or that
+    ID. Use that area and the rest of the path in <code>GET /api/areas/:area/files/*path</code>,
+    which returns
+    <code>path</code>, <code>text</code> and the commit read. Keep the directory separators in the
+    relative path. To repair it on a branch, PUT a JSON object with the corrected
     <code>text</code>
     string to the same path with <code>?branch=</code> and the base header. Read the area again to check
     that it loads.
