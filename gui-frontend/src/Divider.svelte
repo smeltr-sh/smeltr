@@ -1,6 +1,6 @@
 <!--
   A line that a person drags to resize what is on either side of it. `onmove` gets each move of the pointer while the
-  line is held. The line is upright, unless `level`.
+  line is held. The line is upright, unless `level`. `grip` marks the line with a ↔.
 -->
 <script lang="ts">
   import type { HTMLAttributes } from 'svelte/elements';
@@ -8,11 +8,13 @@
   let {
     label,
     level = false,
+    grip = false,
     onmove,
     ...rest
   }: {
     label: string;
     level?: boolean;
+    grip?: boolean;
     onmove: (e: PointerEvent & { currentTarget: HTMLElement }) => void;
   } & HTMLAttributes<HTMLElement> = $props();
 </script>
@@ -30,7 +32,7 @@
   }}
   {...rest}
 >
-  {#if !level}<span class="grip" aria-hidden="true">&#8596;</span>{/if}
+  {#if grip}<span class="grip" aria-hidden="true">&#8596;</span>{/if}
 </div>
 
 <style>

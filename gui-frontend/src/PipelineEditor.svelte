@@ -1723,6 +1723,7 @@
         </section>
 
         <Divider
+          grip
           label="Resize the columns"
           onmove={(e) => {
             const left = e.currentTarget.parentElement?.getBoundingClientRect().left ?? 0;
