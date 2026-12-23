@@ -625,8 +625,9 @@ pub(crate) fn deploy(
         }
     }
 
-    // The transform threads start even when a source failed to: the drain then delivers what the other sources took, which
-    // a receiver may already have acknowledged. With no lanes, no source started, and a pool over no lanes would spin.
+    // The transform threads start even when a source failed to: the drain then delivers what the other sources took,
+    // which a receiver may already have acknowledged. With no lanes, no source started, and a pool over no lanes would
+    // spin.
     if !lanes.is_empty() {
         for i in 0..thread_limit {
             let thread_id = format!("transform-{i}");
