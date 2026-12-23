@@ -6,7 +6,6 @@
 -->
 <script lang="ts">
   import { docsPage } from './api';
-  import Button from './Button.svelte';
   import CrossButton from './CrossButton.svelte';
   import Divider from './Divider.svelte';
   import { docs, follow, groupOf, partsOf, settingId, SITE } from './docs.svelte';
@@ -66,7 +65,8 @@
 
   $effect(() => {
     if (!body) return;
-    if (!reading || !page || !at) body.scrollTop = 0;
+    // It reads the query itself, and not only `reading`, so that each new search starts at its best match.
+    if (query || docs.contents || !page || !at) body.scrollTop = 0;
     else if (at.scroll !== undefined) body.scrollTop = at.scroll;
     else {
       const section = at.section && `[id="${idOf(at.section)}"]`;
@@ -204,7 +204,14 @@
         {/each}
         {#if results && results.length > limit}
           <div class="row">
-            <Button class="compact" onclick={() => (limit += PAGES)}>Show more</Button>
+            <button
+              type="button"
+              class="compact"
+              onclick={() => {
+                limit += PAGES;
+                docs.focus = limit >= results!.length;
+              }}>Show more</button
+            >
           </div>
         {/if}
       {:else if docs.contents}
