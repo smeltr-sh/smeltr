@@ -22,8 +22,6 @@ mod export;
 #[cfg(test)]
 mod fuzz_delta;
 #[cfg(test)]
-mod fuzz_delta_source;
-#[cfg(test)]
 mod fuzz_event_hubs;
 #[cfg(test)]
 mod fuzz_hec_receiver;
@@ -31,6 +29,8 @@ mod fuzz_hec_receiver;
 mod fuzz_iceberg;
 #[cfg(test)]
 mod fuzz_loader;
+#[cfg(test)]
+mod fuzz_table_source;
 mod impact;
 mod import;
 mod links;
@@ -77,7 +77,7 @@ pub use load::{
     validation_errors_at,
 };
 pub(crate) use load::{
-    RESERVED_KAFKA_PROPS, TLS_KAFKA_PROPS, delta_table, line_breaker_refusal, plain_off_this_host, web_url,
+    RESERVED_KAFKA_PROPS, TLS_KAFKA_PROPS, line_breaker_refusal, plain_off_this_host, source_kind, web_url,
 };
 pub(crate) use merge::{
     SectionMerge, Side, is_object_file, is_section_file, merge_section, text_merge_keeps_each_side,

@@ -26,27 +26,18 @@ use super::table::partition_value;
 use super::unity::Operation;
 use super::{checkpoint, table};
 use crate::core::column::DataType;
+use crate::io::IoError;
 use crate::io::arrow_values;
 use crate::io::compact::{By, Inherited};
-use crate::io::object_source::{Contents, ObjectSource, TableFile};
-use crate::io::objects::{self, Location, Objects};
+use crate::io::object_source::TableFile;
+use crate::io::objects::{Location, Objects};
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{DeltaSourceConfig, RewrittenFiles, StartPosition, Tls};
+use crate::io::settings::{DeltaTable, RewrittenFiles, StartPosition, TableSourceConfig, Tls};
 use crate::io::sql_source::Described;
-use crate::io::table_source::{Read, TableLog, TableQueue};
-use crate::io::{IoError, PAYLOAD_RESERVE, Source};
+use crate::io::table_source::{self, RESERVE, Read, STALL_AFTER, SourceTable, TableLog};
 use crate::memory_bank::MemoryBank;
+use crate::plan::fields::SourceMeta;
 use crate::sync::Mutex;
-
-/// What the source always has of the sources' bank to read the table's log and the deletion vectors of the files being
-/// read. It borrows what a large checkpoint or commit needs past it.
-pub(crate) const RESERVE: usize = 16 * 1024 * 1024;
-
-/// How long one call to the table's store, or to Unity Catalog, may take.
-const STALL_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// How long a file is hidden once handed out, extended while its rows are in flight.
-const VISIBILITY: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// The reader features the source supports.
 const READER_FEATURES: [&str; 7] = [
@@ -59,46 +50,11 @@ const READER_FEATURES: [&str; 7] = [
     "variantType",
 ];
 
-/// Opens `config` as a live source, its clients speaking `tls`, its memory held of `sources` and its ledger kept in
-/// `ledgers`.
-pub(crate) fn open(
-    config: &DeltaSourceConfig,
-    tls: Option<&Tls>,
-    secrets: &HeldSecrets,
-    sources: &Arc<MemoryBank>,
-    ledgers: &std::path::Path,
-) -> Result<Box<dyn Source>, IoError> {
-    let runtime = objects::runtime()?;
-    let log = DeltaLog::open(config, tls, secrets, sources, runtime)?;
-    Ok(Box::new(source(log, sources, ledgers)?))
-}
-
-/// The source that reads `log`'s table.
-pub(crate) fn source(
-    log: DeltaLog,
-    sources: &Arc<MemoryBank>,
-    ledgers: &std::path::Path,
-) -> Result<ObjectSource, IoError> {
-    let objects = log.log.objects().clone();
-    let (name, poll_interval) = (log.config.name().to_string(), log.config.poll_interval);
-    let queue = Arc::new(TableQueue::new(&name, log, poll_interval, sources, ledgers));
-    let files = queue.clone();
-    ObjectSource::new(
-        queue,
-        Box::new(move |_| Ok(objects.store.clone())),
-        objects.runtime,
-        Contents::table(Arc::new(move |object| files.file(object))),
-        VISIBILITY,
-        sources,
-        PAYLOAD_RESERVE,
-    )
-}
-
 /// A Delta table's log, read for the source `config` describes.
 pub(crate) struct DeltaLog {
     log: Log,
     root: Location,
-    config: DeltaSourceConfig,
+    config: TableSourceConfig<DeltaTable>,
     /// The table as the log was last read. Taken only by a read of the log.
     table: Mutex<Option<Table>>,
 }
@@ -133,36 +89,8 @@ pub(crate) struct File {
 }
 
 impl DeltaLog {
-    /// Opens the table `config` names.
-    pub(crate) fn open(
-        config: &DeltaSourceConfig,
-        tls: Option<&Tls>,
-        secrets: &HeldSecrets,
-        sources: &Arc<MemoryBank>,
-        runtime: Arc<tokio::runtime::Runtime>,
-    ) -> Result<DeltaLog, IoError> {
-        let (location, grant) = match &config.unity_catalog {
-            None => (config.location.clone(), None),
-            Some(table) => {
-                let catalog = table::unity_catalog(table, "the delta source", Operation::Read, STALL_AFTER, secrets)?;
-                let (location, grant) = table::unity_table(catalog, table)?;
-                (location, Some(grant))
-            }
-        };
-        let root = Location::parse(&location).map_err(IoError::rejected)?;
-        let store = root.open(&config.storage, grant, tls, STALL_AFTER, secrets, &runtime)?;
-        let objects = Objects {
-            store,
-            runtime,
-            stall_after: STALL_AFTER,
-            memory: sources.open(RESERVE),
-            room: None,
-        };
-        Ok(DeltaLog::new(config.clone(), objects, root))
-    }
-
     /// The log of the table at `root`, in `objects`.
-    fn new(config: DeltaSourceConfig, objects: Objects, root: Location) -> DeltaLog {
+    fn new(config: TableSourceConfig<DeltaTable>, objects: Objects, root: Location) -> DeltaLog {
         DeltaLog {
             log: Log::new(objects, &root.key),
             root,
@@ -171,33 +99,10 @@ impl DeltaLog {
         }
     }
 
-    /// The table's columns as they are now, each suggested as the type that holds its values.
-    pub(crate) fn describe(&self) -> Result<Vec<Described>, String> {
-        let now = self.snapshot(i64::MAX)?;
-        reads(&now.protocol, &now.metadata)?;
-        (StructType::parse(&now.metadata.schema_string)?.fields.iter())
-            .map(|column| {
-                Ok(Described {
-                    name: column.name.clone(),
-                    database_type: column.data_type.name().to_string(),
-                    suggested: Some(arrow_values::suggested(&file_field(column)?)),
-                    table: None,
-                    unique: false,
-                })
-            })
-            .collect()
-    }
-
-    /// Reads `fields` of the table's rows, each from the column of its name.
-    pub(crate) fn reading(mut self, fields: Arc<[(String, DataType)]>) -> DeltaLog {
-        self.config.fields = fields;
-        self
-    }
-
     /// The table no later than version `through`.
     fn snapshot(&self, through: i64) -> Result<Snapshot, String> {
         Snapshot::load_at(&self.log, "", through)?
-            .ok_or_else(|| format!("there is no Delta table at {}", self.config.name()))
+            .ok_or_else(|| format!("there is no Delta table at {}", self.config.table.name()))
     }
 
     fn table(&self, snapshot: Snapshot) -> Result<Table, String> {
@@ -384,6 +289,60 @@ fn expired(version: i64) -> String {
     )
 }
 
+impl SourceTable for DeltaLog {
+    type At = DeltaTable;
+    const META: SourceMeta = SourceMeta::DELTA;
+
+    fn connect(
+        config: &TableSourceConfig<DeltaTable>,
+        tls: Option<&Tls>,
+        secrets: &HeldSecrets,
+        sources: &Arc<MemoryBank>,
+        runtime: Arc<tokio::runtime::Runtime>,
+    ) -> Result<DeltaLog, IoError> {
+        let table = &config.table;
+        let signed_in = table::signed_in(table, "the delta source", Operation::Read, STALL_AFTER, secrets)?;
+        let (root, store) = table::opened(table, signed_in.as_ref(), tls, STALL_AFTER, secrets, &runtime)?;
+        let objects = Objects {
+            store,
+            runtime,
+            stall_after: STALL_AFTER,
+            memory: sources.open(RESERVE),
+            room: None,
+        };
+        Ok(DeltaLog::new(config.clone(), objects, root))
+    }
+
+    fn name(&self) -> String {
+        self.config.table.name().to_string()
+    }
+
+    fn objects(&self) -> &Objects {
+        self.log.objects()
+    }
+
+    fn describe(&self) -> Result<Vec<Described>, String> {
+        let now = self.snapshot(i64::MAX)?;
+        reads(&now.protocol, &now.metadata)?;
+        (StructType::parse(&now.metadata.schema_string)?.fields.iter())
+            .map(|column| {
+                Ok(Described {
+                    name: column.name.clone(),
+                    database_type: column.data_type.name().to_string(),
+                    suggested: Some(arrow_values::suggested(&file_field(column)?)),
+                    table: None,
+                    unique: false,
+                })
+            })
+            .collect()
+    }
+
+    fn reading(mut self, fields: Arc<[(String, DataType)]>) -> DeltaLog {
+        self.config.fields = fields;
+        self
+    }
+}
+
 impl TableLog for DeltaLog {
     type File = File;
 
@@ -471,12 +430,8 @@ impl TableLog for DeltaLog {
         let data = checkpoint::object(&self.root, &file.live.path).ok();
         let vector =
             (file.live.deletion_vector.as_ref()).and_then(|dv| checkpoint::dv_file(&self.root, dv).ok().flatten());
-        for path in data.iter().chain(&vector) {
-            if self.log.objects().head(path)?.is_none() {
-                return Ok(Some(path.to_string()));
-            }
-        }
-        Ok(None)
+        let paths: Vec<_> = data.into_iter().chain(vector).collect();
+        table_source::missing(self.log.objects(), &paths)
     }
 
     fn commits_from(&self, from: i64) -> Result<usize, String> {
@@ -528,7 +483,7 @@ fn reads(protocol: &Protocol, metadata: &Metadata) -> Result<(), String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
     use object_store::ObjectStoreExt;
@@ -538,16 +493,10 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::io::Progress;
-    use crate::io::object_source::Queue;
-    use crate::io::table_source::tests::lapsing;
-    use crate::plan::fields::SourceMeta;
-
-    /// How long a test waits for rows it expects.
-    const DEADLINE: Duration = Duration::from_secs(30);
-
-    /// How long a test polls to show that no more rows come.
-    const QUIET: Duration = Duration::from_millis(300);
+    use crate::io::object_source::ObjectSource;
+    use crate::io::objects;
+    use crate::io::table_source::tests::{POLL, at_commit, keep, lapsing, read, replaced, stopped};
+    use crate::io::{Progress, Source};
 
     /// A Delta table in memory, whose log and files a test writes.
     pub(crate) struct Lake {
@@ -646,7 +595,7 @@ pub(crate) mod tests {
             add
         }
 
-        pub(crate) fn log(&self, config: DeltaSourceConfig) -> DeltaLog {
+        pub(crate) fn log(&self, config: TableSourceConfig<DeltaTable>) -> DeltaLog {
             let objects = Objects {
                 store: self.store.clone(),
                 runtime: self.runtime.clone(),
@@ -657,9 +606,9 @@ pub(crate) mod tests {
             DeltaLog::new(config, objects, Location::parse("s3://b/t").unwrap())
         }
 
-        fn source(&self, config: DeltaSourceConfig) -> ObjectSource {
+        fn source(&self, config: TableSourceConfig<DeltaTable>) -> ObjectSource {
             let ledgers = crate::io::ledger::tests::folder("delta-source");
-            source(self.log(config), &MemoryBank::new(1 << 28), &ledgers).unwrap()
+            table_source::source(self.log(config), POLL, &MemoryBank::new(1 << 28), &ledgers).unwrap()
         }
     }
 
@@ -685,49 +634,20 @@ pub(crate) mod tests {
     }
 
     /// Reads `id` and `body` from the start position `start`.
-    fn config(start: StartPosition) -> DeltaSourceConfig {
+    fn config(start: StartPosition) -> TableSourceConfig<DeltaTable> {
         let fields = vec![("id".to_string(), DataType::I64), ("body".to_string(), DataType::Str)];
-        DeltaSourceConfig {
-            location: "s3://b/t".to_string(),
-            unity_catalog: None,
-            storage: crate::io::settings::S3Access::default(),
+        TableSourceConfig {
+            table: DeltaTable {
+                location: "s3://b/t".to_string(),
+                unity_catalog: None,
+                storage: crate::io::settings::S3Access::default(),
+            },
             meta: SourceMeta::DELTA.declaring(fields.clone()).unwrap(),
             fields: fields.into(),
             start,
             rewritten_files: RewrittenFiles::Read,
-            poll_interval: Duration::from_millis(20),
+            poll_interval: POLL,
         }
-    }
-
-    /// The ids of the next `rows` records `source` hands over, sorted, each committed and its body checked, and that
-    /// no more come.
-    fn read(source: &mut ObjectSource, rows: usize) -> Vec<i64> {
-        let (deadline, mut quiet) = (Instant::now() + DEADLINE, None);
-        let mut ids = Vec::new();
-        while quiet.is_none_or(|until| Instant::now() < until) {
-            assert!(Instant::now() < deadline, "{} of {rows} rows came: {ids:?}", ids.len());
-            let batch = crate::fake::poll(source, 1000, 1 << 20, Duration::from_millis(20)).unwrap();
-            for r in &batch.records {
-                let id = r.chunk.column(0).i64().unwrap().values[r.row as usize];
-                let body = r.chunk.column(1).var().unwrap().get(r.row as usize).to_vec();
-                assert_eq!(String::from_utf8(body).unwrap(), format!("row {id}"));
-                ids.push(id);
-            }
-            source.commit(&batch.ids).unwrap();
-            if ids.len() >= rows {
-                quiet.get_or_insert(Instant::now() + QUIET);
-            }
-        }
-        ids.sort_unstable();
-        ids
-    }
-
-    /// Adds what `change` holds to `progress`, as the leader does.
-    fn keep(progress: &mut Progress, change: Option<Progress>) {
-        let Some(change) = change else { return };
-        progress.cursor = change.cursor.or(progress.cursor.take());
-        progress.added.retain(|e| !change.removed.contains(&e.item));
-        progress.added.extend(change.added);
     }
 
     #[test]
@@ -834,7 +754,7 @@ pub(crate) mod tests {
             let mut lake = Lake::new(json!({}), &[]);
             let a = lake.rows("a.parquet", &[1, 2, 3]);
             lake.commit(std::slice::from_ref(&a));
-            let mut source = lake.source(DeltaSourceConfig {
+            let mut source = lake.source(TableSourceConfig {
                 rewritten_files,
                 ..config(StartPosition::Latest)
             });
@@ -854,7 +774,7 @@ pub(crate) mod tests {
         let mut a = lake.rows("a.parquet", &[1, 2, 3]);
         a["add"]["defaultRowCommitVersion"] = json!(1);
         lake.commit(std::slice::from_ref(&a));
-        let mut source = lake.source(DeltaSourceConfig {
+        let mut source = lake.source(TableSourceConfig {
             rewritten_files: RewrittenFiles::Skip,
             ..config(StartPosition::Earliest)
         });
@@ -919,28 +839,6 @@ pub(crate) mod tests {
         checkpoint_and_clean(&lake, 3);
         let mut source = lake.source(config(StartPosition::Timestamp(1500)));
         assert_eq!(read(&mut source, 3), [1, 2, 3]);
-    }
-
-    /// Reads the log until `source` cannot, and gives why.
-    fn stopped(log: DeltaLog, from: Progress) -> String {
-        let ledgers = crate::io::ledger::tests::folder("delta-stopped");
-        let queue = TableQueue::new("t", log, Duration::from_millis(20), &MemoryBank::new(1 << 28), &ledgers);
-        queue.resume(from).unwrap();
-        let deadline = Instant::now() + DEADLINE;
-        loop {
-            assert!(Instant::now() < deadline, "the source never stopped");
-            // Each message lapses at once.
-            if let Err(why) = queue.receive(10, Duration::from_millis(10), Duration::ZERO) {
-                return why.message;
-            }
-        }
-    }
-
-    fn at_commit(version: i64) -> Progress {
-        Progress {
-            cursor: Some(json!({"commit": version, "id": "t"}).to_string()),
-            ..Progress::default()
-        }
     }
 
     #[test]
@@ -1014,15 +912,7 @@ pub(crate) mod tests {
                 source.resume(progress).unwrap();
                 assert_eq!(read(&mut source, rows.len()), rows);
                 recreate(&mut lake, &new);
-                let deadline = Instant::now() + DEADLINE;
-                let why = loop {
-                    assert!(Instant::now() < deadline, "the source never noticed, of {new:?}");
-                    match crate::fake::poll(&mut source, 10, 1 << 20, Duration::from_millis(20)) {
-                        Ok(batch) => assert!(batch.records.is_empty(), "{new:?}"),
-                        Err(why) => break why,
-                    }
-                };
-                assert!(why.is_replaced(), "{new:?}: {}", why.message);
+                replaced(&mut source);
             }
         }
     }

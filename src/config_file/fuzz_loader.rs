@@ -297,7 +297,7 @@ fn check_refusals<C: Fuzzed>(errors: &[ValidationError]) -> Result<(), String> {
 /// besides the fields it was refused at, which are marked here.
 pub(crate) fn run<C: Fuzzed>(
     seeds: Range<u64>,
-    generate: fn(&mut Rng) -> C,
+    generate: impl Fn(&mut Rng) -> C,
     options: &[&str],
     expected: Vec<String>,
     bundle: impl Fn(&C) -> String,

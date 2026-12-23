@@ -2627,12 +2627,12 @@ fn a_minimal_iceberg_destination_loads_with_the_defaults() {
         .compile_topology()
         .unwrap_or_else(|e| panic!("{}", join_errors(&e)));
     let c = iceberg(&system);
-    assert_eq!(c.catalog, "https://catalog.example/api");
-    assert_eq!(c.warehouse, None);
-    assert!(matches!(c.sign_in, CatalogSignIn::None));
-    assert_eq!(c.namespace, vec!["logs".to_string(), "web".to_string()]);
-    assert_eq!(c.table, "access");
-    assert!(c.partition_by.is_empty() && c.storage.is_none());
+    assert_eq!(c.table.catalog, "https://catalog.example/api");
+    assert_eq!(c.table.warehouse, None);
+    assert!(matches!(c.table.sign_in, CatalogSignIn::None));
+    assert_eq!(c.table.namespace, vec!["logs".to_string(), "web".to_string()]);
+    assert_eq!(c.table.name, "access");
+    assert!(c.partition_by.is_empty() && c.table.storage.is_none());
     assert!(system.topology.destinations[0].tls.is_none());
     assert_eq!(c.compression, Compression::Zstd(1));
     assert_eq!(c.in_flight, 4);
@@ -2666,7 +2666,7 @@ fn an_iceberg_destination_loads_with_every_field() {
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
     let c = iceberg(&system);
-    assert_eq!(c.warehouse.as_deref(), Some("lake"));
+    assert_eq!(c.table.warehouse.as_deref(), Some("lake"));
     assert_eq!(
         c.partition_by,
         vec!["day(ts)".to_string(), "bucket(16, host)".to_string()]
@@ -2675,7 +2675,7 @@ fn an_iceberg_destination_loads_with_every_field() {
         name: "catalog".into(),
         version: 2,
     };
-    match &c.sign_in {
+    match &c.table.sign_in {
         CatalogSignIn::ClientCredentials {
             token_url,
             client_id,
@@ -2689,7 +2689,7 @@ fn an_iceberg_destination_loads_with_every_field() {
         }
         other => panic!("expected client credentials, got {other:?}"),
     }
-    let storage = c.storage.as_ref().expect("storage of its own");
+    let storage = c.table.storage.as_ref().expect("storage of its own");
     assert_eq!(storage.region.as_deref(), Some("eu-west-1"));
     let key = storage.access_key().expect("an access key");
     assert_eq!(key.id, SecretRef::WorkerLocal("AWS_KEY".into()));
@@ -2706,11 +2706,11 @@ fn an_iceberg_destination_loads_with_every_field() {
 
     let bearer = iceberg_config(r#","token":{"secret":"catalog","version":2}"#);
     let system = load_str(&bearer).expect("must load");
-    assert!(matches!(&iceberg(&system).sign_in, CatalogSignIn::Bearer(r) if *r == secret));
+    assert!(matches!(&iceberg(&system).table.sign_in, CatalogSignIn::Bearer(r) if *r == secret));
 
     let signed = iceberg_config(r#","signingName":"glue","region":"us-gov-west-1""#);
     let system = load_str(&signed).expect("must load");
-    assert!(matches!(&iceberg(&system).sign_in, CatalogSignIn::SigV4 { signing_name } if signing_name == "glue"));
+    assert!(matches!(&iceberg(&system).table.sign_in, CatalogSignIn::SigV4 { signing_name } if signing_name == "glue"));
 }
 
 /// A save writes back what was read, and leaves the defaults out.

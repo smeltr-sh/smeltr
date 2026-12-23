@@ -145,6 +145,10 @@
             "prs": [1698]
           },
           {
+            "text": "Smeltr can now read an Iceberg table through its REST catalog. Add an Iceberg source, and it sends the rows in the table, then the rows each new commit adds. By default, it starts with every row already in the table. Start it at `latest` to skip them, or at an ingest timestamp to read only rows committed since then. If the table no longer keeps its history back to that time, it reads every row already in the table. The table must use Iceberg format version 2 or 3.",
+            "prs": [1710]
+          },
+          {
             "text": "Smeltr can now write to an existing PostgreSQL table. It matches fields to columns by name. If a row violates a constraint, Smeltr refuses that record and writes the other valid rows in the batch.",
             "prs": [1649]
           },
@@ -171,6 +175,10 @@
           {
             "text": "An Iceberg destination now follows six more of the table's properties: `write.parquet.page-size-bytes`, `write.parquet.page-row-limit`, `write.parquet.page-version`, `write.parquet.dict-size-bytes`, `write.parquet.dict-encoding-enabled.column.<name>` and `write.parquet.stats-enabled.column.<name>`. Before, it ignored them. A table that does not set `write.parquet.dict-size-bytes` now gets dictionaries of up to 2 MiB. Before, they were up to 1 MiB.",
             "prs": [1697]
+          },
+          {
+            "text": "An Iceberg destination now follows the table's `write.object-storage.enabled` property. When it is `true`, each new data file goes into folders named by a hash, under the table's data location. The partition's folders come after the hash folders. To leave out the partition's folders, set `write.object-storage.partitioned-paths` to `false`. Compaction does not add a hash. Its new file goes into the folder of the first file it replaces. Before, the destination ignored both properties.",
+            "prs": [1701]
           },
           {
             "text": "Smeltr now checks every hour for old Iceberg snapshots to expire. It follows the table's `history.expire.*` settings. By default, it keeps five days of snapshot history, and always the newest snapshot. Before, snapshots stayed until another engine expired them.",
@@ -232,6 +240,10 @@
           {
             "text": "The docs now have pages about the Map and the AI agent.",
             "prs": [1702]
+          },
+          {
+            "text": "To write a script that calls the leader's API, start with the new API pages in the docs. The API reference lists every request a script can send. For each request, it shows the access it needs and an example.",
+            "prs": [1703]
           }
         ]
       },
