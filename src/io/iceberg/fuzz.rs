@@ -185,6 +185,7 @@ const COVERED: &[&str] = &[
     "table metrics column",
     "evolution refused",
     "format version 3",
+    "created at format version 3",
     "row ids assigned",
     "lacked str",
     "lacked decimal",
@@ -2124,7 +2125,23 @@ fn metrics_as_asked(
                 return Err(format!("{leaf} has statistics, and its mode is none"));
             }
             "none" => continue,
-            _ if !sized || !counted => return Err(format!("{leaf} has no counts, and its mode is {mode}")),
+            _ if !counted => return Err(format!("{leaf} has no counts, and its mode is {mode}")),
+            _ if field.field_type.is_variant() => {
+                let nulls = rows.iter().filter(|row| row.get(leaf) == Some(&Val::Null)).count();
+                let want = (Some(&(rows.len() as u64)), Some(&(nulls as u64)));
+                let got = (
+                    file.value_counts().get(&field.id),
+                    file.null_value_counts().get(&field.id),
+                );
+                // Iceberg's own writer gives a variant no size.
+                if sized || bounded || got != want {
+                    return Err(format!(
+                        "{leaf} counts {got:?} values and nulls, not {want:?}, or has a size or bounds"
+                    ));
+                }
+                continue;
+            }
+            _ if !sized => return Err(format!("{leaf} has no size, and its mode is {mode}")),
             "counts" if bounded => return Err(format!("{leaf} has bounds, and its mode is counts")),
             "counts" => continue,
             "full" => usize::MAX,
@@ -2741,6 +2758,8 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             storage: None,
         },
         partition_by: partition_by.clone(),
+        // Picked by the seed's number rather than drawn, so it shifts no other draw.
+        format_version: if seed.is_multiple_of(4) { 3 } else { 2 },
         compression,
         in_flight,
         max_object_bytes,
@@ -2776,7 +2795,10 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut required: Vec<String> = Vec::new();
     // The ids of the columns the earlier table has and the record lacks, and whether each has a write default.
     let mut lacked: Vec<(i32, Held)> = Vec::new();
-    let mut version_3 = false;
+    let mut version_3 = config.format_version == 3;
+    if version_3 {
+        reached.push("created at format version 3".into());
+    }
     // Under `each` an earlier table is drawn more often: it may hold a column the record lacks, which a row's key
     // fills.
     let existing = rng.chance(3) || (each && rng.chance(2));

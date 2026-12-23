@@ -78,8 +78,8 @@
   </p>
   <ul>
     <li>
-      <code>autoCreate</code> creates missing tables in format version 2. Turn it off to require an existing
-      table.
+      <code>autoCreate</code> creates missing tables. Turn it off to require an existing table.
+      <code>formatVersion</code> sets the format version of the tables Smeltr creates.
     </li>
     <li>
       <code>evolveSchema</code> adds optional columns for new fields. Turn it off if you approve schema
@@ -576,7 +576,8 @@
         <tr><th scope="row"><code>str</code></th><td><code>string</code></td></tr>
         <tr
           ><th scope="row"><code>variant</code></th><td
-            >JSON <code>string</code> or native <code>variant</code></td
+            ><code>variant</code> in a table of format version 3, JSON <code>string</code> in version
+            2</td
           ></tr
         >
         <tr><th scope="row"><code>datetime</code></th><td><code>timestamptz</code></td></tr>
