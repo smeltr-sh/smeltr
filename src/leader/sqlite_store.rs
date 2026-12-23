@@ -15,7 +15,7 @@ use super::access::{ADMINISTRATOR, AgentPermissions, Level, Role};
 use super::ledgers::Ledgers;
 use super::secrets::{self, EncryptionKey, Sealed, Secret};
 use super::store::{
-    AccountError, AlertTold, ApiKeyRecord, AssignedSource, AuthSource, ConversationRecord, Custody,
+    AccountChange, AccountError, AlertTold, ApiKeyRecord, AssignedSource, AuthSource, ConversationRecord, Custody,
     EnrollmentCodeRecord, Issued, Kept, KeyStanding, KeyState, LocalCredentialRecord, NewApiKey, NewEnrollmentCode,
     NewKeyAccount, NewLocalUser, OidcIdentityRecord, OidcSignIn, PresentedKey, SecretFormat, SecretRecord,
     SecurityEvent, SourceAssignment, Spend, StoreError, StoredValue, Unopenable, UsableEnrollmentCode, UserRecord,
@@ -2110,14 +2110,16 @@ impl Store {
         given_roles_in(&conn, user_id)
     }
 
-    /// Replace the roles an administrator gives a local or key account, `event` in the same transaction. Refused
-    /// for an OIDC account, and when taking the administrator role from a local account would leave none who can
-    /// sign in.
-    pub fn change_access(
+    /// Make every change in `changes` to an account, each with its security event, or none of them when one is refused.
+    ///
+    /// Roles are refused for an OIDC account. Taking the administrator role or disabling is refused when it would
+    /// leave no enabled administrator holding a password. Display names may repeat: the id tells accounts apart.
+    /// Disabling ends every session and revokes every key the account holds, so enabling it again brings back none
+    /// of them.
+    pub fn change_account(
         &self,
         user_id: &str,
-        roles: &[String],
-        event: &SecurityEvent,
+        changes: &[(AccountChange, SecurityEvent)],
     ) -> Result<Result<(), AccountError>, StoreError> {
         let mut conn = self.conn();
         let mut tx = Audited(conn.transaction()?, Vec::new());
@@ -2126,21 +2128,44 @@ impl Store {
                 row.get(0)
             })
             .optional()?;
-        let source = match source.as_deref().map(AuthSource::parse) {
-            None => return Ok(Err(AccountError::NoSuchUser)),
-            Some(Some(AuthSource::Oidc)) | Some(None) => return Ok(Err(AccountError::HeldByProvider)),
-            Some(Some(source)) => source,
+        let Some(source) = source else {
+            return Ok(Err(AccountError::NoSuchUser));
         };
-        // Counted inside the transaction and excluding this account, as a disable is.
-        if !roles.iter().any(|role| role == ADMINISTRATOR) && others_who_can_sign_in(&tx, user_id)? == 0 {
-            return Ok(Err(AccountError::LastAdministrator));
+        for (change, event) in changes {
+            // Counted inside the transaction and excluding this account, so two changes running at once serialize
+            // and the second sees the first's effect rather than the roster they both started from.
+            if change.ends_administering() && others_who_can_sign_in(&tx, user_id)? == 0 {
+                return Ok(Err(AccountError::LastAdministrator));
+            }
+            match change {
+                AccountChange::DisplayName(name) => {
+                    tx.execute("UPDATE users SET display_name = ?2 WHERE id = ?1", (user_id, name))?;
+                }
+                AccountChange::Roles(roles) => {
+                    let source = match AuthSource::parse(&source) {
+                        Some(AuthSource::Oidc) | None => return Ok(Err(AccountError::HeldByProvider)),
+                        Some(source) => source,
+                    };
+                    give_roles(&tx, user_id, source, roles)?;
+                }
+                AccountChange::Enabled(enabled) => {
+                    tx.execute("UPDATE users SET enabled = ?2 WHERE id = ?1", (user_id, enabled))?;
+                    // Disabling moves the generation in the same transaction. Ending the in-memory sessions is a
+                    // separate step, so a login that passed verification just before the disable could issue one
+                    // afterward: refused while the account is disabled, and valid again the moment it is re-enabled.
+                    // Moving the generation is what makes re-enabling revive nothing.
+                    if !enabled {
+                        bump_generation(&tx, user_id)?;
+                        tx.execute(
+                            "UPDATE api_keys SET revoked_at = ?2 WHERE user_id = ?1 AND revoked_at IS NULL",
+                            (user_id, event.at),
+                        )?;
+                    }
+                }
+            }
+            tx.execute("UPDATE users SET updated_at = ?2 WHERE id = ?1", (user_id, event.at))?;
+            tx.note(event);
         }
-        give_roles(&tx, user_id, source, roles)?;
-        tx.execute(
-            "UPDATE users SET updated_at = ?2 WHERE id = ?1",
-            rusqlite::params![user_id, event.at],
-        )?;
-        tx.note(event);
         tx.commit()?;
         Ok(Ok(()))
     }
@@ -2277,46 +2302,6 @@ impl Store {
         Ok(Ok(()))
     }
 
-    /// Enable or disable an account. Disabling is refused when it would leave no enabled administrator holding a
-    /// password -- checked inside the transaction, so two concurrent disables cannot remove the last one between
-    /// them -- and moves the generation, so no session issued before it survives being re-enabled. It also revokes
-    /// every key the account holds, so enabling it again brings back none of them.
-    pub fn set_user_enabled(
-        &self,
-        user_id: &str,
-        enabled: bool,
-        event: &SecurityEvent,
-    ) -> Result<Result<(), AccountError>, StoreError> {
-        let mut conn = self.conn();
-        let mut tx = Audited(conn.transaction()?, Vec::new());
-        if !user_exists(&tx, user_id)? {
-            return Ok(Err(AccountError::NoSuchUser));
-        }
-        // Counted inside the transaction and excluding this account, so two disables running at once serialize
-        // and the second sees the first's effect rather than the roster they both started from.
-        if !enabled && others_who_can_sign_in(&tx, user_id)? == 0 {
-            return Ok(Err(AccountError::LastAdministrator));
-        }
-        tx.execute(
-            "UPDATE users SET enabled = ?2, updated_at = ?3 WHERE id = ?1",
-            rusqlite::params![user_id, enabled as i64, now_millis()],
-        )?;
-        // Disabling moves the generation in the same transaction. Ending the in-memory sessions is a separate
-        // step, so a login that passed verification just before the disable could issue one afterward: refused
-        // while the account is disabled, and valid again the moment it is re-enabled. Moving the generation is
-        // what makes re-enabling revive nothing.
-        if !enabled {
-            bump_generation(&tx, user_id)?;
-            tx.execute(
-                "UPDATE api_keys SET revoked_at = ?2 WHERE user_id = ?1 AND revoked_at IS NULL",
-                rusqlite::params![user_id, event.at],
-            )?;
-        }
-        tx.note(event);
-        tx.commit()?;
-        Ok(Ok(()))
-    }
-
     /// Delete a disabled account for good. Its password, provider identity, roles, keys and conversations go with
     /// it, so its username and provider identity are free for a new account, which gets a new id and reaches
     /// nothing this one held. What stays is its id and name in `deleted_accounts`, beside the security events that
@@ -2368,27 +2353,6 @@ impl Store {
             tx.execute(&format!("DELETE FROM {table} WHERE user_id = ?1"), (user_id,))?;
         }
         tx.execute("DELETE FROM users WHERE id = ?1", (user_id,))?;
-        tx.note(event);
-        tx.commit()?;
-        Ok(Ok(()))
-    }
-
-    /// Rename an account, saying `event` once it lands. Display names may repeat: the id tells accounts apart.
-    pub fn set_display_name(
-        &self,
-        user_id: &str,
-        display_name: &str,
-        event: &SecurityEvent,
-    ) -> Result<Result<(), AccountError>, StoreError> {
-        let mut conn = self.conn();
-        let mut tx = Audited(conn.transaction()?, Vec::new());
-        let renamed = tx.execute(
-            "UPDATE users SET display_name = ?2, updated_at = ?3 WHERE id = ?1",
-            rusqlite::params![user_id, display_name, now_millis()],
-        )? > 0;
-        if !renamed {
-            return Ok(Err(AccountError::NoSuchUser));
-        }
         tx.note(event);
         tx.commit()?;
         Ok(Ok(()))
@@ -3243,6 +3207,22 @@ mod tests {
 
     fn store() -> Store {
         store_with_key(&temp_key())
+    }
+
+    /// Makes `change` to the account `id`, saying it as [`patch_account`](crate::leader::api::accounts) does.
+    fn change(s: &Store, id: &str, change: AccountChange) -> Result<(), AccountError> {
+        changes(s, id, [change])
+    }
+
+    fn changes(s: &Store, id: &str, changes: impl IntoIterator<Item = AccountChange>) -> Result<(), AccountError> {
+        let system = crate::leader::store::Actor::system();
+        let changes: Vec<_> = (changes.into_iter())
+            .map(|change| {
+                let event = crate::leader::accounts::event_for(&system, change.action(), id, "ok");
+                (change, event)
+            })
+            .collect();
+        s.change_account(id, &changes).unwrap()
     }
 
     /// What `f` gives, and each security event it said, in order, as its action, subject and outcome.
@@ -4679,13 +4659,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        s.set_user_enabled(
-            "u_2",
-            false,
-            &crate::leader::accounts::event_for(&crate::leader::store::Actor::system(), "account-disable", "", "ok"),
-        )
-        .unwrap()
-        .unwrap();
+        change(&s, "u_2", AccountChange::Enabled(false)).unwrap();
         assert_eq!(
             s.create_local_user(
                 new_user("u_3", "bob"),
@@ -4806,25 +4780,9 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        s.set_user_enabled(
-            "u_1",
-            false,
-            &crate::leader::accounts::event_for(&crate::leader::store::Actor::system(), "account-disable", "", "ok"),
-        )
-        .unwrap()
-        .unwrap();
+        change(&s, "u_1", AccountChange::Enabled(false)).unwrap();
         assert_eq!(
-            s.set_user_enabled(
-                "u_2",
-                false,
-                &crate::leader::accounts::event_for(
-                    &crate::leader::store::Actor::system(),
-                    "account-disable",
-                    "",
-                    "ok"
-                )
-            )
-            .unwrap(),
+            change(&s, "u_2", AccountChange::Enabled(false)),
             Err(AccountError::LastAdministrator)
         );
     }
@@ -4916,21 +4874,11 @@ mod tests {
             Err(AccountError::NoSuchUser)
         );
         assert_eq!(
-            s.set_display_name("nobody", "x", &ev("account-rename")).unwrap(),
+            change(&s, "nobody", AccountChange::DisplayName("x".into())),
             Err(AccountError::NoSuchUser)
         );
         assert_eq!(
-            s.set_user_enabled(
-                "nobody",
-                true,
-                &crate::leader::accounts::event_for(
-                    &crate::leader::store::Actor::system(),
-                    "account-disable",
-                    "",
-                    "ok"
-                )
-            )
-            .unwrap(),
+            change(&s, "nobody", AccountChange::Enabled(true)),
             Err(AccountError::NoSuchUser)
         );
         assert_eq!(
@@ -4956,20 +4904,8 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        s.change_access(
-            "u_1",
-            &[],
-            &crate::leader::accounts::event_for(&crate::leader::store::Actor::system(), "account-access", "", "ok"),
-        )
-        .unwrap()
-        .unwrap();
-        s.set_user_enabled(
-            "u_1",
-            false,
-            &crate::leader::accounts::event_for(&crate::leader::store::Actor::system(), "account-disable", "", "ok"),
-        )
-        .unwrap()
-        .unwrap();
+        change(&s, "u_1", AccountChange::Roles(Vec::new())).unwrap();
+        change(&s, "u_1", AccountChange::Enabled(false)).unwrap();
         let before = s.get_user("u_1").unwrap().unwrap().generation;
 
         let id = s
@@ -5130,13 +5066,7 @@ mod tests {
         s.bootstrap_administrator(new_user("u_1", "admin")).unwrap();
         s.oidc_sign_in(sign_in("https://idp", "sub", &[], "u_a", NOW), &created("u_a"))
             .unwrap();
-        s.set_user_enabled(
-            "u_a",
-            false,
-            &crate::leader::accounts::event_for(&crate::leader::store::Actor::system(), "account-disable", "u_a", "ok"),
-        )
-        .unwrap()
-        .unwrap();
+        change(&s, "u_a", AccountChange::Enabled(false)).unwrap();
         let back = s
             .oidc_sign_in(sign_in("https://idp", "sub", &[], "u_b", NOW + 1), &created("u_b"))
             .unwrap();
@@ -5162,17 +5092,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            s.set_user_enabled(
-                "u_1",
-                false,
-                &crate::leader::accounts::event_for(
-                    &crate::leader::store::Actor::system(),
-                    "account-disable",
-                    "u_1",
-                    "ok"
-                )
-            )
-            .unwrap(),
+            change(&s, "u_1", AccountChange::Enabled(false)),
             Err(AccountError::LastAdministrator)
         );
     }
@@ -5215,19 +5135,7 @@ mod tests {
     fn a_refused_write_says_nothing() {
         let s = store();
         s.bootstrap_administrator(new_user("u_1", "admin")).unwrap();
-        let (refused, events) = recording(|| {
-            s.set_user_enabled(
-                "u_1",
-                false,
-                &crate::leader::accounts::event_for(
-                    &crate::leader::store::Actor::system(),
-                    "account-disable",
-                    "u_1",
-                    "ok",
-                ),
-            )
-            .unwrap()
-        });
+        let (refused, events) = recording(|| change(&s, "u_1", AccountChange::Enabled(false)));
         assert_eq!(refused, Err(AccountError::LastAdministrator));
         assert_eq!(events, [], "a refused disable was said");
     }
@@ -5303,9 +5211,7 @@ mod tests {
                 };
                 s.create_enrollment_code_recorded(&code, &event(id)).unwrap();
             }
-            s.set_display_name("u_key", "shipper", &event("u_key"))
-                .unwrap()
-                .unwrap();
+            change(&s, "u_key", AccountChange::DisplayName("shipper".into())).unwrap();
         });
         let field = |fields: &[(String, String)], key: &str| {
             let found = fields.iter().find(|(k, _)| k == key);
@@ -6121,9 +6027,7 @@ mod tests {
         both.push(ADMINISTRATOR.to_string());
         let ((), events) = recording(|| {
             for (id, roles) in [("u_1", &both), ("k_1", &writers), ("k_1", &both)] {
-                s.change_access(id, roles, &key_account_event("account-access"))
-                    .unwrap()
-                    .unwrap();
+                change(&s, id, AccountChange::Roles(roles.clone())).unwrap();
                 assert_eq!(&s.given_roles(id).unwrap(), roles, "{id}");
             }
             let oidc = s
@@ -6134,14 +6038,12 @@ mod tests {
                 .unwrap();
             for roles in [writers.clone(), administrator()] {
                 assert_eq!(
-                    s.change_access(&oidc.id, &roles, &key_account_event("account-access"))
-                        .unwrap(),
+                    change(&s, &oidc.id, AccountChange::Roles(roles.clone())),
                     Err(AccountError::HeldByProvider)
                 );
             }
             assert_eq!(
-                s.change_access("nobody", &administrator(), &key_account_event("account-access"))
-                    .unwrap(),
+                change(&s, "nobody", AccountChange::Roles(administrator())),
                 Err(AccountError::NoSuchUser)
             );
         });
@@ -6156,8 +6058,7 @@ mod tests {
         s.bootstrap_administrator(new_user("u_1", "admin")).unwrap();
         new_key_account(&s, "k_1", &administrator());
         assert_eq!(
-            s.change_access("u_1", &[], &key_account_event("account-access"))
-                .unwrap(),
+            change(&s, "u_1", AccountChange::Roles(Vec::new())),
             Err(AccountError::LastAdministrator),
             "a key administrator stood in for a local one"
         );
@@ -6168,9 +6069,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        s.change_access("u_1", &[], &key_account_event("account-access"))
-            .unwrap()
-            .unwrap();
+        change(&s, "u_1", AccountChange::Roles(Vec::new())).unwrap();
         assert!(s.given_roles("u_1").unwrap().is_empty());
     }
 
@@ -6185,9 +6084,7 @@ mod tests {
         let listed: Vec<_> = s.list_users().unwrap().into_iter().map(|u| u.id).collect();
         assert_eq!(listed, ["u_1", "k_1", "k_2"]);
         for id in ["u_1", "k_1", "k_2"] {
-            s.set_display_name(id, "same", &key_account_event("account-rename"))
-                .unwrap()
-                .unwrap();
+            change(&s, id, AccountChange::DisplayName("same".into())).unwrap();
             s.put_agent_permissions(
                 id,
                 &AgentPermissions {
@@ -6202,9 +6099,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
         }
-        s.set_user_enabled("k_1", false, &key_account_event("account-disable"))
-            .unwrap()
-            .unwrap();
+        change(&s, "k_1", AccountChange::Enabled(false)).unwrap();
         assert!(!s.get_user("k_1").unwrap().unwrap().enabled);
         assert!(s.list_users().unwrap().iter().all(|u| u.display_name == "same"));
     }
@@ -6278,9 +6173,7 @@ mod tests {
         s.create_api_key("i_1", new_key("k_2", "hash-2", None), &key_account_event("key-create"))
             .unwrap()
             .unwrap();
-        s.set_user_enabled("i_1", false, &key_account_event("account-disable"))
-            .unwrap()
-            .unwrap();
+        change(&s, "i_1", AccountChange::Enabled(false)).unwrap();
         assert!(s.api_key_by_hash("hash-1").unwrap().unwrap().revoked);
         assert!(s.api_key_by_hash("hash-2").unwrap().unwrap().revoked);
         assert_eq!(
@@ -6288,9 +6181,7 @@ mod tests {
                 .unwrap(),
             Err(AccountError::Disabled)
         );
-        s.set_user_enabled("i_1", true, &key_account_event("account-enable"))
-            .unwrap()
-            .unwrap();
+        change(&s, "i_1", AccountChange::Enabled(true)).unwrap();
         assert!(s.get_user("i_1").unwrap().unwrap().enabled);
         assert!(s.api_keys_of("i_1").unwrap().is_empty());
         assert!(s.api_key_by_hash("hash-1").unwrap().unwrap().revoked);
@@ -6307,14 +6198,56 @@ mod tests {
     fn a_rename_is_said_and_a_refused_one_is_not() {
         let s = store();
         s.bootstrap_administrator(new_user("u_1", "admin")).unwrap();
-        let (renamed, events) = recording(|| s.set_display_name("u_1", "Ada", &ev("account-rename")).unwrap());
+        let (renamed, events) = recording(|| change(&s, "u_1", AccountChange::DisplayName("Ada".into())));
         assert_eq!(renamed, Ok(()));
         assert_eq!(s.get_user("u_1").unwrap().unwrap().display_name, "Ada");
         assert_eq!(actions(&events), ["account-rename"]);
 
-        let (renamed, events) = recording(|| s.set_display_name("nobody", "x", &ev("account-rename")).unwrap());
+        let (renamed, events) = recording(|| change(&s, "nobody", AccountChange::DisplayName("x".into())));
         assert_eq!(renamed, Err(AccountError::NoSuchUser));
         assert_eq!(events, [], "a rename of nobody was said");
+    }
+
+    /// Changes made together all land, each said, or none of them does and nothing is said.
+    #[test]
+    fn changes_to_an_account_land_together_or_not_at_all() {
+        let s = store();
+        s.bootstrap_administrator(new_user("u_1", "admin")).unwrap();
+        s.create_local_user(new_user("u_2", "bob"), &administrator(), &ev("account-create"))
+            .unwrap()
+            .unwrap();
+        let all = |name: &str| {
+            [
+                AccountChange::DisplayName(name.into()),
+                AccountChange::Roles(vec!["readers".into()]),
+                AccountChange::Enabled(false),
+            ]
+        };
+        let (changed, events) = recording(|| changes(&s, "u_2", all("Bo")));
+        assert_eq!(changed, Ok(()));
+        let bo = s.get_user("u_2").unwrap().unwrap();
+        assert_eq!((bo.display_name.as_str(), bo.enabled), ("Bo", false));
+        assert_eq!(s.given_roles("u_2").unwrap(), ["readers"]);
+        assert_eq!(
+            actions(&events),
+            ["account-rename", "account-access", "account-disable"]
+        );
+
+        let standing = || {
+            let user = s.get_user("u_1").unwrap().unwrap();
+            (user.display_name, user.enabled, user.generation, user.updated_at)
+        };
+        let before = standing();
+        let promoted = [
+            AccountChange::DisplayName("Ada".into()),
+            AccountChange::Roles(vec![ADMINISTRATOR.into(), "readers".into()]),
+            AccountChange::Enabled(false),
+        ];
+        let (refused, events) = recording(|| changes(&s, "u_1", promoted));
+        assert_eq!(refused, Err(AccountError::LastAdministrator));
+        assert_eq!(standing(), before);
+        assert_eq!(s.given_roles("u_1").unwrap(), administrator());
+        assert_eq!(events, [], "a change that was undone was said");
     }
 
     /// A deleted account frees its username and its provider identity, and whoever takes either is a new account
@@ -6333,7 +6266,7 @@ mod tests {
         s.oidc_sign_in(sign_in("https://idp", "sub", &[], "u_a", NOW), &created("u_a"))
             .unwrap();
         for id in ["u_2", "u_a"] {
-            s.set_user_enabled(id, false, &ev("account-disable")).unwrap().unwrap();
+            change(&s, id, AccountChange::Enabled(false)).unwrap();
             s.delete_user(id, &ev("account-delete")).unwrap().unwrap();
             assert!(s.get_user(id).unwrap().is_none());
         }
@@ -6375,9 +6308,7 @@ mod tests {
         s.create_api_key("i_1", new_key("k_1", "hash-1", None), &key_account_event("key-create"))
             .unwrap()
             .unwrap();
-        s.set_user_enabled("i_1", false, &key_account_event("account-disable"))
-            .unwrap()
-            .unwrap();
+        change(&s, "i_1", AccountChange::Enabled(false)).unwrap();
         s.delete_user("i_1", &ev("account-delete")).unwrap().unwrap();
         assert!(s.api_key_by_hash("hash-1").unwrap().is_none());
     }
@@ -6397,9 +6328,7 @@ mod tests {
             s.delete_user("u_2", &ev("account-delete")).unwrap(),
             Err(AccountError::Enabled)
         );
-        s.set_user_enabled("u_1", false, &ev("account-disable"))
-            .unwrap()
-            .unwrap();
+        change(&s, "u_1", AccountChange::Enabled(false)).unwrap();
         assert_eq!(
             s.delete_user("u_1", &ev("account-delete")).unwrap(),
             Err(AccountError::Recovery)
