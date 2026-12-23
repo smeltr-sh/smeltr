@@ -240,7 +240,7 @@
     "body": {
       "instructions": "Answer in French."
     },
-    "note": "Your agent follows them from your next message. Send an empty string to remove them. The most is 16 KiB. An agent cannot send this request.",
+    "note": "Your agent follows them from your next message. They can be at most 16 KiB. Send an empty string to remove them. An agent cannot send this request.",
     "schema": "instructions: string"
   },
   {

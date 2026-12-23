@@ -72,14 +72,14 @@
   </p>
   <h2 id="instructions">Tell your agent how you work</h2>
   <p>
-    Leave passwords and keys out of instructions, because they are sent to the model provider. Use
-    instructions for what you would otherwise repeat in each conversation. For example, describe
-    your steps to onboard a dataset under the heading "Standard flow". Then ask your agent to
-    onboard a dataset using the standard flow.
+    Write instructions for what you would otherwise repeat in each conversation. Leave out passwords
+    and keys, because instructions are sent to the model provider. For example, describe your steps
+    to onboard a dataset under the heading "Standard flow". Then ask your agent to onboard a dataset
+    using the standard flow.
   </p>
   <ul>
     <li>
-      As an administrator, open Admin → System → AI agents to instruct every person's agent. Write
+      To instruct every person's agent, open Admin → System → AI agents as an administrator. Write
       under <strong>For every agent</strong> and select <strong>Save</strong>. Everyone who signs in
       can read what you write there.
     </li>
