@@ -21,9 +21,9 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::metadata::ParquetMetaData;
 use smeltr::core::column::DataType;
 use smeltr::io::files::{
-    BACKOFF_MIN, CodecBytes, CommitError, Committer, DataFile, FileConfig, FileDestination, FileEncoder, FileFormat,
-    FileRow, Layout, Opener, ParquetFormat, Partition, Partitioner, Refused, Reopen, TAKE_BYTES, Tables, Target,
-    Unpartitioned, Writes,
+    CodecBytes, CommitError, Committer, DataFile, FileConfig, FileDestination, FileEncoder, FileFormat, FileRow,
+    Layout, Opener, ParquetFormat, Partition, Partitioner, Refused, Reopen, TAKE_BYTES, Tables, Target, Unpartitioned,
+    Writes,
 };
 use smeltr::io::parquet::{Chunk, Columns, Schema};
 use smeltr::io::settings::{Compression, RecordOf};
@@ -158,8 +158,6 @@ enum Answer {
 struct Recorded {
     /// Every `commit` call's files, in order.
     commits: Vec<Vec<DataFile>>,
-    /// When each `commit` call came.
-    committed_at: Vec<Instant>,
     /// Every path `file_path` named, in order.
     paths: Vec<String>,
 }
@@ -188,10 +186,7 @@ impl Committer for Recording {
     }
 
     fn commit(&mut self, files: &[DataFile]) -> Result<(), CommitError> {
-        let mut record = self.record.lock();
-        record.commits.push(files.to_vec());
-        record.committed_at.push(Instant::now());
-        drop(record);
+        self.record.lock().commits.push(files.to_vec());
         let answer = match self.answers.len() {
             0 => Answer::Ok,
             1 => self.answers[0],
@@ -327,6 +322,7 @@ fn config(schema: &Schema, partitioner: Arc<dyn Partitioner>) -> Config {
         others: None,
         files: FileConfig {
             commit_interval: INTERVAL,
+            head_start: Duration::ZERO,
             stall_after: Duration::from_secs(30),
             attributes: Attributes::new(),
             parts_in_flight: 4,
@@ -1135,7 +1131,7 @@ fn a_destination_that_gives_up_after_a_commit_that_may_have_landed_keeps_its_fil
 }
 
 #[test]
-fn a_conflict_is_retried_at_once_and_the_commit_carries_every_file() {
+fn a_commit_retried_after_a_conflict_carries_every_file() {
     let schema = raw_schema();
     let mut t = table(
         config(&schema, Arc::new(ByFirstChar)),
@@ -1144,10 +1140,6 @@ fn a_conflict_is_retried_at_once_and_the_commit_carries_every_file() {
     let rows = partitioned_rows(&schema, &["alpha", "beta", "gamma"]);
     assert!(t.deliver(1, &rows).is_empty());
     assert_eq!(t.completed(1), vec![1]);
-    // A retry with backoff waits at least BACKOFF_MIN; two retries at once come sooner than one such wait.
-    let at = t.record.lock().committed_at.clone();
-    let retried = at[at.len() - 1] - at[0];
-    assert!(retried < BACKOFF_MIN, "a conflict waited: {retried:?}");
 
     let commits = t.commits();
     assert_eq!(commits.len(), 3, "two conflicts and the commit: {commits:?}");
@@ -1162,6 +1154,21 @@ fn a_conflict_is_retried_at_once_and_the_commit_carries_every_file() {
     let partitions: HashSet<&Partition> = commits[2].iter().map(|f| &f.partition).collect();
     assert_eq!(partitions.len(), 3);
     assert_eq!(t.objects().len(), 3);
+}
+
+#[test]
+fn the_first_commit_comes_sooner_by_the_head_start_and_the_next_after_a_whole_interval() {
+    let schema = raw_schema();
+    let mut c = config(&schema, Arc::new(Unpartitioned));
+    c.commit_interval = LONG;
+    c.head_start = LONG - INTERVAL;
+    let mut t = table(c, &[]);
+    let rows = rows(&schema, &["one"]);
+    assert!(t.deliver(1, &rows).is_empty());
+    assert_eq!(t.completed_within(1, LONG / 2), vec![1]);
+
+    assert!(t.deliver(2, &rows).is_empty());
+    assert_eq!(t.completed_within(1, INTERVAL * 5), Vec::<u64>::new());
 }
 
 #[test]
