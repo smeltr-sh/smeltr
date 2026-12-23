@@ -352,6 +352,10 @@
           {
             "text": "A worker no longer sends a heartbeat of over 64 MiB. It drops most of what that heartbeat reported, including its metrics and logs. Before, the leader could refuse the same heartbeat again and again, and the \"Worker silent\" warning appeared until the worker restarted.",
             "prs": [1700]
+          },
+          {
+            "text": "The leader, and every source that receives over HTTP, now close a connection if the client sends no request within 30 seconds of connecting. Before, a client that sent nothing could hold its connection open indefinitely. Many such connections could keep workers and people from reaching the leader.",
+            "prs": [1721]
           }
         ]
       }
