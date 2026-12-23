@@ -14,7 +14,7 @@ use parquet::arrow::arrow_reader::{
 };
 use parquet::basic::{LogicalType, TimeUnit as ParquetTimeUnit, Type as PhysicalType};
 use parquet::errors::ParquetError;
-use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
+use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::ColumnDescPtr;
@@ -38,7 +38,7 @@ use crate::plan::config::OtherKeys;
 pub(crate) const ROWS_PER_BATCH: usize = 8192;
 
 /// The most memory that one decoded page and one decoded dictionary of a column are assumed to use.
-const DECODED_COLUMN_BYTES: usize = 1024 * 1024;
+const DECODED_COLUMN_BYTES: i64 = 1024 * 1024;
 
 /// Bytes read from a Parquet file's end in the hope of its whole footer.
 const FOOTER_GUESS: u64 = 64 * 1024;
@@ -416,19 +416,32 @@ impl<'a> Batches<'a> {
     /// An estimate of the most memory its decoded pages and dictionaries use at once: one of each for every column read,
     /// and never more than the column takes uncompressed.
     pub(crate) fn decoded_bytes(&self) -> usize {
+        self.most_of_group(|_, column| column.uncompressed_size().min(DECODED_COLUMN_BYTES))
+    }
+
+    /// An estimate of the most memory the read uses at once: a row group's columns as fetched, what is decoded of them
+    /// ([`Batches::decoded_bytes`]), and a batch.
+    pub(crate) fn most_bytes(&self) -> usize {
+        self.most_of_group(|rows, column| {
+            let uncompressed = column.uncompressed_size();
+            let batch = uncompressed * rows.min(self.rows_per_batch as i64) / rows.max(1);
+            column.compressed_size() + uncompressed.min(DECODED_COLUMN_BYTES) + batch
+        })
+    }
+
+    /// The largest sum, over all row groups, of `bytes` for each column read. `bytes` is given the group's row count and
+    /// the column's metadata.
+    fn most_of_group(&self, bytes: impl Fn(i64, &ColumnChunkMetaData) -> i64) -> usize {
         let metadata = self.metadata.metadata();
         let columns = metadata.file_metadata().schema_descr();
-        let decoded = |group: &RowGroupMetaData| {
+        let of_group = |group: &RowGroupMetaData| {
             (group.columns().iter().enumerate())
                 .filter(|(c, _)| self.picked.contains(&columns.get_column_root_idx(*c)))
-                .map(|(_, column)| {
-                    usize::try_from(column.uncompressed_size())
-                        .unwrap_or(0)
-                        .min(DECODED_COLUMN_BYTES)
-                })
-                .sum()
+                .map(|(_, column)| bytes(group.num_rows(), column))
+                .sum::<i64>()
         };
-        metadata.row_groups().iter().map(decoded).max().unwrap_or(0)
+        let most = metadata.row_groups().iter().map(of_group).max();
+        most.map_or(0, |most| usize::try_from(most).unwrap_or(0))
     }
 
     /// The next rows, or None after the file's last.

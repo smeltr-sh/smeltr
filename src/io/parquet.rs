@@ -1527,14 +1527,18 @@ fn file_schema(schema: &Schema) -> Arc<ArrowSchema> {
     Arc::new(ArrowSchema::new_with_metadata(fields, own.metadata().clone()))
 }
 
+/// The Parquet columns of `file`, written with `props`.
+fn columns_of(file: &ArrowSchema, props: &WriterProperties) -> SchemaDescriptor {
+    (ArrowSchemaConverter::new().with_coerce_types(props.coerce_types()))
+        .convert(file)
+        .expect("a writable schema")
+}
+
 /// The memory that a file of `schema` uses for its column codecs and bloom filters while a row group is in progress,
 /// and for its sketches while the file is open.
 pub(crate) fn codec_bytes(schema: &Schema, props: &WriterProperties) -> usize {
     let file = file_schema(schema);
-    let converted = (ArrowSchemaConverter::new().with_coerce_types(props.coerce_types()))
-        .convert(&file)
-        .expect("a writable schema");
-    columns_bytes(&converted, props) + Sketching::of(&file, &schema.sketched).bytes()
+    columns_bytes(&columns_of(&file, props), props) + Sketching::of(&file, &schema.sketched).bytes()
 }
 
 /// The columns of `file` that hold a table's variants (`variant_group`).
@@ -1584,9 +1588,7 @@ impl Opening {
         let file = shredded(RecordBatch::new_empty(self.file.clone()), &shapes).schema();
         let sink = Sink::default();
         let mut options = ArrowWriterOptions::new();
-        let converted = (ArrowSchemaConverter::new().with_coerce_types(self.props.coerce_types()))
-            .convert(&file)
-            .expect("a writable schema");
+        let converted = columns_of(&file, &self.props);
         let codec_bytes = columns_bytes(&converted, &self.props);
         if !self.annotations.is_empty() || self.variants {
             let root = annotate(&converted.root_schema_ptr(), &self.annotations, self.variants);
@@ -1793,11 +1795,8 @@ impl FileWriter {
     /// the most columns allowed.
     pub(crate) fn most_codec_bytes(&self) -> usize {
         let Opening { file, props, .. } = &self.opening;
-        let converted = (ArrowSchemaConverter::new().with_coerce_types(props.coerce_types()))
-            .convert(file)
-            .expect("a writable schema");
         let shredded = self.opening.shredding.map_or(0, |shredding| shredding.columns);
-        columns_bytes(&converted, props) + columns_codec_bytes(shredded, props) + self.sketching.bytes()
+        columns_bytes(&columns_of(file, props), props) + columns_codec_bytes(shredded, props) + self.sketching.bytes()
     }
 
     /// Ends the row group in progress and hands back every byte written so far and not yet taken. Empty if nothing is
