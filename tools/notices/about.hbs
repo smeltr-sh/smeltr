@@ -153,10 +153,12 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 ```
 
-## Bundled JavaScript
+## Bundled JavaScript and WebAssembly
 
 The GUI renders the agent's Markdown with markdown-it, bundled into
-`gui-frontend/dist` with the packages it uses.
+`gui-frontend/dist` with the packages it uses. Its docs panel searches with
+Pagefind, in `website/leader-docs/pagefind`. The Rust crates in the
+table below are compiled into Pagefind's WebAssembly.
 
 | package | license |
 | --- | --- |
@@ -166,6 +168,10 @@ The GUI renders the agent's Markdown with markdown-it, bundled into
 | `uc.micro` | MIT |
 | `punycode.js` | MIT |
 | `entities` | BSD-2-Clause |
+| `pagefind` | MIT |
+| `pagefind_stem`, `hifijson` (Rust) | MIT |
+| `bit-set`, `bit-vec`, `write-json`, `wasm-bindgen` (Rust) | MIT OR Apache-2.0 |
+| `minicbor` (Rust) | BlueOak-1.0.0, <https://blueoakcouncil.org/license/1.0.0> |
 
 The MIT packages carry the same license text, reproduced once below, under
 their copyright notices:
@@ -177,6 +183,12 @@ their copyright notices:
 > Copyright (c) 2015 Vitaly Puzrin. (linkify-it)
 
 > Copyright Mathias Bynens <https://mathiasbynens.be/> (uc.micro, punycode.js)
+
+> Copyright (c) Pagefind (pagefind)
+
+> Copyright (c) 2023 The Rust Project Developers (bit-set, bit-vec)
+
+> Copyright (c) 2014 Alex Crichton (wasm-bindgen)
 
 ```
 Permission is hereby granted, free of charge, to any person
