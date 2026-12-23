@@ -269,6 +269,8 @@ enum IoErrorKind {
     /// The destination examined this record and refused it. Never retried; the destination's answer to `Refused`
     /// decides.
     Rejected,
+    /// Another took the place of what a source reads. The source is opened again, with no progress.
+    Replaced,
     /// The service refused the credentials the request was sent with. It is a rejection, because the service gives the
     /// same answer until the credentials change, and egress names the secrets the destination signs in with.
     SignInRefused,
@@ -286,6 +288,18 @@ impl IoError {
             message: message.into(),
             kind: IoErrorKind::Transient,
         }
+    }
+
+    /// Another took the place of what the source reads, so its progress is of no use.
+    pub(crate) fn replaced(message: impl Into<String>) -> IoError {
+        IoError {
+            message: message.into(),
+            kind: IoErrorKind::Replaced,
+        }
+    }
+
+    pub(crate) fn is_replaced(&self) -> bool {
+        self.kind == IoErrorKind::Replaced
     }
 
     /// The destination refused this record and always will.

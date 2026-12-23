@@ -149,10 +149,6 @@
         >delta.deletedFileRetentionDuration</code
       > on the table.
     </dd>
-    <dt><strong>another table replaced it</strong></dt>
-    <dd>
-      A different table is now at the location. Add a new source to read it and remove this one.
-    </dd>
     <dt><strong>the table has no column …, which the source declares</strong></dt>
     <dd>
       The column was dropped or renamed. Open the source, click <strong>Read columns</strong> again and
@@ -273,6 +269,10 @@
     The source's progress belongs to its id and to its table. Give the source another id or another
     table, and it starts again from <code>start</code>. Changing any other setting keeps its
     progress.
+  </p>
+  <p>
+    If the table is deleted and created again, the source reads the new table from <code>start</code
+    >, as a new source does.
   </p>
   <p>
     Once you remove the source and deploy, the leader forgets its progress. If you bring the source

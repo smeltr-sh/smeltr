@@ -113,6 +113,8 @@ struct Table {
     columns: Arc<Columns>,
     /// While the table is read whole, what its files are listed from.
     whole: Option<Snapshot>,
+    /// When the commit the source read last was written, by which another table's log is told from this one.
+    made: Option<i64>,
 }
 
 /// How the source's fields are read from the table's files.
@@ -211,6 +213,19 @@ impl DeltaLog {
             protocol: snapshot.protocol.clone(),
             metadata: snapshot.metadata.clone(),
             whole: Some(snapshot),
+            made: None,
+        })
+    }
+
+    /// When the commit `version` was written, in milliseconds since the epoch, or None when the log does not hold it.
+    fn made(&self, version: i64) -> Result<Option<i64>, String> {
+        let (objects, path) = (self.log.objects(), self.log.path(&commit_name(version))?);
+        wait(&objects.runtime, objects.stall_after, async {
+            match objects.store.head(&path).await {
+                Ok(found) => Ok(Some(found.last_modified.timestamp_millis())),
+                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                Err(e) => Err(e),
+            }
         })
     }
 
@@ -306,6 +321,13 @@ impl DeltaLog {
         };
         let table = held.insert(table);
         table.whole = None;
+        // Another table's log at the same place may already hold this version.
+        if table.made.is_some() && self.made(version - 1)? != table.made {
+            if self.snapshot(i64::MAX)?.metadata.id != table.metadata.id {
+                return Err("another table replaced it".to_string());
+            }
+            table.made = None;
+        }
         let (mut protocol, mut metadata) = (None, None);
         let (mut adds, mut removed, mut files_held) = (Vec::<FileAction>::new(), HashSet::new(), self.log.grant());
         let there = self.log.lines(&commit_name(version), |line| {
@@ -371,9 +393,6 @@ impl TableLog for DeltaLog {
     type File = File;
 
     fn id(&self) -> Result<String, String> {
-        if let Some(table) = &*self.table.lock() {
-            return Ok(table.metadata.id.clone());
-        }
         Ok(self.snapshot(i64::MAX)?.metadata.id)
     }
 
@@ -391,11 +410,17 @@ impl TableLog for DeltaLog {
         }
     }
 
-    fn files(&self, read: Read, each: &mut dyn FnMut(&str, File)) -> Result<bool, String> {
-        match read {
+    fn files(&self, read: Read, each: &mut dyn FnMut(&str, File)) -> Result<Option<String>, String> {
+        let there = match read {
             Read::Table(version) => self.whole(version, each).map(|()| true),
             Read::Commit(version) => self.commit(version, each),
-        }
+        }?;
+        let mut held = self.table.lock();
+        let Some(table) = held.as_mut().filter(|_| there) else {
+            return Ok(None);
+        };
+        table.made = self.made(read.version())?;
+        Ok(Some(table.metadata.id.clone()))
     }
 
     fn open(&self, file: &File) -> Result<TableFile, String> {
@@ -909,9 +934,7 @@ pub(crate) mod tests {
     fn stopped(log: DeltaLog, from: Progress) -> String {
         let ledgers = crate::io::ledger::tests::folder("delta-stopped");
         let queue = TableQueue::new("t", log, Duration::from_millis(20), &MemoryBank::new(1 << 28), &ledgers);
-        if let Err(why) = queue.resume(from) {
-            return why.message;
-        }
+        queue.resume(from).unwrap();
         let deadline = Instant::now() + DEADLINE;
         loop {
             assert!(Instant::now() < deadline, "the source never stopped");
@@ -958,18 +981,51 @@ pub(crate) mod tests {
         renewed
     }
 
-    #[test]
-    fn a_source_stops_when_another_table_took_its_tables_place_meanwhile() {
-        let mut lake = Lake::new(json!({}), &[]);
+    /// Deletes `lake`'s table and creates another in its place, of a commit for each of `ids`.
+    fn recreate(lake: &mut Lake, ids: &[i64]) {
+        for version in 0..lake.next {
+            lake.delete(&format!("_delta_log/{}", commit_name(version)));
+        }
         lake.next = 0;
         let protocol = json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}});
         lake.commit(&[protocol, renewed("another")]);
-        for id in 1..=3 {
-            let add = lake.rows(&format!("{id}.parquet"), &[id]);
+        for id in ids {
+            let add = lake.rows(&format!("new-{id}.parquet"), &[*id]);
             lake.commit(&[add]);
         }
-        let why = stopped(lake.log(config(StartPosition::Earliest)), at_commit(2));
-        assert!(why.contains("another table replaced it"), "{why}");
+    }
+
+    #[test]
+    fn a_table_recreated_while_its_source_is_off_is_read_as_a_new_one() {
+        let mut lake = Lake::new(json!({}), &[]);
+        recreate(&mut lake, &[7, 8, 9]);
+        let mut source = lake.source(config(StartPosition::Earliest));
+        source.resume(at_commit(2)).unwrap();
+        assert_eq!(read(&mut source, 3), [7, 8, 9]);
+    }
+
+    /// The new table has fewer commits than the source has read, as many, or more.
+    #[test]
+    fn a_source_is_opened_again_when_its_table_is_recreated_while_it_reads() {
+        for new in [vec![7], vec![7, 8], vec![7, 8, 9, 10]] {
+            let mut lake = Lake::new(json!({}), &[]);
+            for id in 1..=2 {
+                let add = lake.rows(&format!("{id}.parquet"), &[id]);
+                lake.commit(&[add]);
+            }
+            let mut source = lake.source(config(StartPosition::Earliest));
+            assert_eq!(read(&mut source, 2), [1, 2]);
+            recreate(&mut lake, &new);
+            let deadline = Instant::now() + DEADLINE;
+            let why = loop {
+                assert!(Instant::now() < deadline, "the source never noticed, of {new:?}");
+                match crate::fake::poll(&mut source, 10, 1 << 20, Duration::from_millis(20)) {
+                    Ok(batch) => assert!(batch.records.is_empty(), "{new:?}"),
+                    Err(why) => break why,
+                }
+            };
+            assert!(why.is_replaced(), "{new:?}: {}", why.message);
+        }
     }
 
     #[test]
