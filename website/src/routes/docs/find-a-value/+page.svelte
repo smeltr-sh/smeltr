@@ -88,8 +88,8 @@
   <p>
     Then add an <a href="/docs/destinations/elasticsearch">Elasticsearch destination</a>. Keep its
     action set to <code>create</code>, the default. Set its default index to
-    <code>find-value-no-time</code>. Values from records with no time go there, with a new document
-    each time.
+    <code>find-value-no-time</code>. Values from records with no time go there. Each one adds a new
+    document.
   </p>
 
   <h2 id="pipeline">Write the search pipeline</h2>
@@ -178,10 +178,9 @@
       >. The result lists tables and days.
     </li>
     <li>
-      Query each table in the result for the value, on the days listed. The table holds the record
-      as it arrived, so search it for every spelling the address can have, such as <code
-        >2001:DB8::1</code
-      >.
+      Query each table in the result for the value, on the days listed. If a result has no day,
+      query the whole table. The table holds each record as it arrived. Search it for every spelling
+      the address can have, such as <code>2001:DB8::1</code>.
     </li>
   </ol>
   <p>
