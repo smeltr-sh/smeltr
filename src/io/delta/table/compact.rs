@@ -172,6 +172,10 @@ impl DeltaMaintainer {
         for name in [&row_id, &row_version].into_iter().flatten() {
             fields.push(Field::new(name, Arrow::Int64, true));
         }
+        // A Parquet file of no columns holds no rows, so the group's rows would be lost.
+        if fields.is_empty() {
+            return Ok(false);
+        }
         let schema = Arc::new(ArrowSchema::new(fields));
         let at = |name: &Option<String>| name.as_ref().and_then(|n| schema.index_of(n).ok());
         let (id_at, version_at) = (at(&row_id), at(&row_version));

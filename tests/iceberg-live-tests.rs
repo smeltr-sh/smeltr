@@ -400,7 +400,8 @@ fn live_a_table_it_may_not_create_is_written_once_it_may() {
 }
 
 /// Twenty workers start on a table that is not there yet, and later a configuration that adds a column reaches ten
-/// more while ten of the first still commit. A table takes one commit at a time, so each worker's lands after others' do.
+/// more while ten of the first still commit. A table takes one commit at a time, so each worker's lands after others'
+/// do.
 #[test]
 fn live_twenty_workers_create_a_table_change_it_and_commit_at_once() {
     let name = "live_twenty_workers_create_a_table_change_it_and_commit_at_once";

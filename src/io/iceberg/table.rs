@@ -911,15 +911,17 @@ impl Committer for IcebergCommitter {
             return Ok(());
         }
         let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-        if self.lost.same_files(&paths) {
-            self.reload().map_err(CommitError::Transient)?;
-            if self.landed() {
-                return Ok(());
-            }
+        self.lost.forget_others(&paths);
+        // Judged before the table is read again: a table holds files of its earlier specs, so files of a spec that was
+        // just replaced still commit. Rows written after the table is reopened go by its current default spec.
+        let respecified = self.fit.metadata.default_spec_id != self.fit.spec.spec_id;
+        // Other writers may have committed since the table was last read, and a commit lands only on its newest snapshot.
+        self.reload().map_err(CommitError::Transient)?;
+        if self.landed() {
+            tracing::debug!(name: "commit_found", target: "destinations", destination = %self.subject, table = %self.config.table, "a commit whose answer was lost had landed");
+            return Ok(());
         }
-        // Files written under an earlier spec stay valid in the table; rows written after the table is reopened go by
-        // its current default spec.
-        if self.fit.metadata.default_spec_id != self.fit.spec.spec_id {
+        if respecified {
             return Err(CommitError::Unfit(
                 "another writer changed the table's partition spec".into(),
             ));
@@ -931,15 +933,7 @@ impl Committer for IcebergCommitter {
                 self.lost.clear();
                 Ok(())
             }
-            Err(CommitFailure::Conflict) => {
-                self.reload().map_err(CommitError::Transient)?;
-                // The conflict may be a lost commit of these files that landed late.
-                if self.landed() {
-                    tracing::debug!(name: "commit_found", target: "destinations", destination = %self.subject, table = %self.config.table, "a commit whose answer was lost had landed");
-                    return Ok(());
-                }
-                Err(CommitError::Conflict)
-            }
+            Err(CommitFailure::Conflict) => Err(CommitError::Conflict),
             Err(CommitFailure::Unknown(why)) => {
                 self.lost.note(&paths, id);
                 if self.reload().is_ok() && self.landed() {
@@ -2944,10 +2938,12 @@ mod tests {
         let record = st(&[("a", DataType::Str)]);
         let mut loser = committer(&url, &config, &record, &store);
         let mut winner = committer(&url, &config, &record, &store);
-        winner.commit(&[file(&winner, &[], 1)]).unwrap();
 
         let files = [file(&loser, &[], 2)];
+        fake.lock().faults.push(Fault::Refused);
         assert_eq!(loser.commit(&files), Err(CommitError::Conflict));
+        // The winner commits while the loser waits to try again.
+        winner.commit(&[file(&winner, &[], 1)]).unwrap();
         loser.commit(&files).unwrap();
         let table = fake.lock().table.clone().unwrap();
         assert_eq!(
@@ -2993,7 +2989,9 @@ mod tests {
         fake.lock().faults.push(Fault::Late);
 
         assert!(matches!(committer.commit(&files), Err(CommitError::Unknown(_))));
-        // The retry's own commit meets the late one: a conflict, which the reload shows is these files.
+        // The retry's own commit meets the late one: a conflict. The next finds that the late one holds these
+        // files.
+        assert_eq!(committer.commit(&files), Err(CommitError::Conflict));
         committer.commit(&files).unwrap();
         let fake = fake.lock();
         assert_eq!(fake.commits, 1);
@@ -3028,20 +3026,10 @@ mod tests {
         let store = Arc::new(InMemory::new());
         let config = config(&url, &[]);
         let mut committer = committer(&url, &config, &st(&[("a", DataType::Str)]), &store);
-        committer
-            .fit
-            .metadata
-            .properties
-            .insert("commit.manifest.min-count-to-merge".into(), "3".into());
+        let to_merge = ("commit.manifest.min-count-to-merge".to_string(), "3".to_string());
+        (fake.lock().table.as_mut().unwrap().properties).extend([to_merge]);
         for rows in 1..=4 {
-            let files = [file(&committer, &[], rows)];
-            committer.commit(&files).unwrap();
-            // The fake keeps no properties of a commit's; the committer reads its own copy.
-            committer
-                .fit
-                .metadata
-                .properties
-                .insert("commit.manifest.min-count-to-merge".into(), "3".into());
+            committer.commit(&[file(&committer, &[], rows)]).unwrap();
         }
         let snapshot = committer.fit.metadata.current_snapshot().unwrap().clone();
         let list = manifest::read_manifest_list(

@@ -28,7 +28,8 @@
 //!
 //! Every open file closes at the commit, so the batches a commit completes are exactly the ones delivered before it
 //! began. The commit happens when the interval has passed since the last one, when the bytes held since the last one
-//! reach [`commit_at`] of the egress budget, or once the destination is told to finish.
+//! reach [`commit_at`] of the egress budget, or once the destination is told to finish. The first interval is shorter by
+//! [`FileConfig::head_start`].
 
 use crate::io::settings::{Compression, DestinationConfig, GzipLevel};
 use crate::memory_bank::MemoryAccount;
@@ -207,8 +208,7 @@ pub struct DataFile {
 /// Why a commit did not land.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommitError {
-    /// Another writer committed first; the committer has reloaded the table, and the same files may be committed
-    /// again.
+    /// Another writer committed first. The same files may be committed again.
     Conflict,
     /// Anything else that may pass.
     Transient(String),
@@ -235,13 +235,12 @@ impl<Id> Lost<Id> {
         Lost { held: None }
     }
 
-    /// Whether lost commits of `paths` are held. Held commits of other files are forgotten first: those failed the
-    /// destination, and their batches come again in files of their own.
-    pub(crate) fn same_files(&mut self, paths: &[&str]) -> bool {
+    /// Forgets lost commits of files other than `paths`: those failed the destination, and their batches come again in
+    /// files of their own.
+    pub(crate) fn forget_others(&mut self, paths: &[&str]) {
         if self.held.as_ref().is_some_and(|(held, _)| held != paths) {
             self.held = None;
         }
-        self.held.is_some()
     }
 
     /// Holds the commit `id` of `paths`, whose answer was lost.
