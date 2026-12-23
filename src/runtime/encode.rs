@@ -12,7 +12,7 @@ use crate::core::time::DateTime;
 use crate::format::record::RecordView;
 use crate::io::forms::Forms;
 use crate::io::parquet::{self, Chunk, Columns};
-use crate::io::{RecordOf, RowSchemas, SourceRecord};
+use crate::io::{ListedColumns, RecordOf, RowSchemas, SourceRecord};
 use crate::metrics::MetricsHandle;
 use crate::plan::compile::Plan;
 use crate::plan::config::{Answer, Payload};
@@ -91,8 +91,8 @@ pub(crate) struct EncodedRecord {
     pub(crate) placements: [Option<String>; Placement::ALL.len()],
     /// The pipeline's `__destination.id`, if set.
     pub(crate) doc_id: Option<String>,
-    /// The pipeline's `__destination.bloomFilters`, if set: one copy for all the batch's rows with the same list.
-    pub(crate) bloom_filters: Option<Arc<[String]>>,
+    /// The columns it lists for its table, if any: one copy for all the batch's rows that list the same.
+    pub(crate) listed: Option<Arc<ListedColumns>>,
     /// Each interested destination that names its own `id_field`, and that field's value on this row. Per destination
     /// because the field name is per-destination config.
     pub(crate) doc_id_by_dest: Vec<(DestId, Option<String>)>,
@@ -491,8 +491,8 @@ pub(crate) fn run_and_encode(
     let schemas = egress.columns.and_then(|c| c.rows).map(|rows| &**rows);
     let mut plain_forms = Forms::new(&plain, rows, schemas, now.as_micros());
     let mut tagged_forms = None;
-    // The lists of bloom filters the batch's rows name, each once.
-    let mut bloom_filters: Vec<Arc<[String]>> = Vec::new();
+    // What the batch's rows list for their tables, each once.
+    let mut listings: Vec<Arc<ListedColumns>> = Vec::new();
     for row in 0..rows {
         if !is_live(row) || answers[row] == Answer::Drop {
             continue;
@@ -519,18 +519,21 @@ pub(crate) fn run_and_encode(
         let set = placed.set(&dests, &egress);
         let encoder = tag_or_not(&tagged, &plain, &marked, row);
         let Reached { reads, id_fields } = &placed.reached[set as usize];
+        let [bloom_filters, sort_order] =
+            (plan.column_list_slots).map(|slot| slot.and_then(|slot| read_texts(&batch, slot, row)).unwrap_or_default());
+        let listed = ListedColumns { bloom_filters, sort_order };
         let mut out = EncodedRecord {
             set,
             placements: plan
                 .placement_slots
                 .map(|slot| slot.and_then(|slot| read_text(&batch, slot, row))),
             doc_id: plan.id_out_slot.and_then(|slot| read_text(&batch, slot, row)),
-            bloom_filters: (plan.bloom_filters_slot)
-                .and_then(|slot| read_texts(&batch, slot, row))
-                .map(|names| match bloom_filters.iter().find(|held| ***held == *names) {
+            listed: (listed != ListedColumns::default()).then(|| {
+                match listings.iter().find(|held| ***held == listed) {
                     Some(held) => held.clone(),
-                    None => bloom_filters.push_mut(names.into()).clone(),
-                }),
+                    None => listings.push_mut(listed.into()).clone(),
+                }
+            }),
             doc_id_by_dest: (id_fields.iter())
                 .map(|(dest, name)| (*dest, encoder.text(name, row)))
                 .collect(),

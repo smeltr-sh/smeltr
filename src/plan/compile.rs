@@ -25,7 +25,7 @@ use crate::plan::config::{
     CompileError, DeclaredField, FunctionKind, GrokPatterns, LookupOutput, LookupSource, LookupTable, MatchKind,
     Multiplicity, ParserKind, PipelineConfig, Step, TimeSource,
 };
-use crate::plan::fields::{BLOOM_FILTERS, Placement, SourceMeta};
+use crate::plan::fields::{ColumnList, Placement, SourceMeta};
 use crate::plan::lower;
 use crate::plan::parse_call::{ParseCall, matcher_keys};
 use crate::plan::resolve::{
@@ -374,8 +374,8 @@ pub struct Plan {
     pub placement_slots: [Option<SlotId>; Placement::ALL.len()],
     /// `__destination.id`'s final slot, if the pipeline binds it.
     pub id_out_slot: Option<SlotId>,
-    /// `__destination.bloomFilters`' final slot, if the pipeline binds it.
-    pub bloom_filters_slot: Option<SlotId>,
+    /// Each `ColumnList`'s final slot, in `ColumnList::ALL` order, if the pipeline binds it.
+    pub column_list_slots: [Option<SlotId>; ColumnList::ALL.len()],
     /// Whether any instruction reads the source's metadata field `i`; the runtime skips building that column otherwise.
     /// Indices line up with the `SourceMeta` this plan was compiled against.
     pub(crate) reads_meta: Vec<bool>,
@@ -495,8 +495,8 @@ struct Compiler<'p> {
     probe: Option<std::rc::Rc<Probe>>,
     /// The fields the grok step being compiled has a chosen type for; its parse warns of any that no pattern captures.
     chosen: Vec<String>,
-    /// Each name a write of `__destination.bloomFilters` lists, with the step that writes it.
-    bloom_filters: BTreeSet<(FunctionId, String)>,
+    /// Each name a write of a `ColumnList` lists, with the step that writes it.
+    listed_columns: BTreeSet<(FunctionId, ColumnList, String)>,
 }
 
 /// A vectorized loop being compiled: its accumulators, each one's write with the type it binds once compiled, and
@@ -608,7 +608,7 @@ impl<'p> Compiler<'p> {
             produces: &p.produces,
             ingest: ingest.iter().map(|(n, _)| n.to_string()).collect(),
             tries: 0,
-            bloom_filters: BTreeSet::new(),
+            listed_columns: BTreeSet::new(),
             regions: vec![Region::Pipeline],
             untyped: None,
             folding: Vec::new(),
@@ -714,7 +714,7 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
         id_label: p.id.to_string(),
         placement_slots: Placement::ALL.map(|p| c.syms.lookup(p.field())),
         id_out_slot: c.syms.lookup(crate::plan::fields::DOC_ID),
-        bloom_filters_slot: c.syms.lookup(BLOOM_FILTERS),
+        column_list_slots: ColumnList::ALL.map(|list| c.syms.lookup(list.field())),
         slot_layout: c.syms.layout,
         instrs: c.instrs,
         provenance: c.syms.origins,
@@ -726,8 +726,8 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
         ingest_slots: ingest.len(),
         compiled_patterns,
     };
-    let misfits: Vec<CompileError> = (c.bloom_filters.iter())
-        .filter_map(|(step, name)| Some(CompileError::new(Some(*step), bloom_filter_misfit(&plan, name)?)))
+    let misfits: Vec<CompileError> = (c.listed_columns.iter())
+        .filter_map(|(step, list, name)| Some(CompileError::new(Some(*step), column_misfit(&plan, *list, name)?)))
         .collect();
     if !misfits.is_empty() {
         return Err(misfits);
@@ -757,28 +757,24 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
     Ok(plan)
 }
 
-/// Why no bloom filter can be on `name`, a field of `plan`'s final record with a dot before each field inside an
-/// object. `None` when one can.
-fn bloom_filter_misfit(plan: &Plan, name: &str) -> Option<String> {
+/// Why `list` cannot name `name`, a field of `plan`'s final record with a dot before each field inside an object. `None`
+/// when it can.
+fn column_misfit(plan: &Plan, list: ColumnList, name: &str) -> Option<String> {
     let path = name.split('.').fold(String::new(), |at, key| tree::child(&at, key));
-    let why = match plan.tree.without_internal().get(&path) {
-        None => "which is not a field of the pipeline's record",
-        Some(Node::Leaf(slot))
-            if matches!(
-                plan.slot_layout[*slot],
-                DataType::Str
-                    | DataType::Bytes
-                    | DataType::I64
-                    | DataType::F64
-                    | DataType::DateTime
-                    | DataType::Duration
-            ) =>
-        {
+    let found = plan.tree.without_internal().get(&path).map(|node| match node {
+        Node::Leaf(slot) => Some(&plan.slot_layout[*slot]),
+        _ => None,
+    });
+    use DataType::{Bool, Bytes, DateTime, Duration, F64, I64, Str};
+    let why = match (list, found) {
+        (_, None) => "which is not a field of the pipeline's record",
+        (_, Some(Some(Str | Bytes | I64 | F64 | DateTime | Duration))) | (ColumnList::SortOrder, Some(Some(Bool))) => {
             return None;
         }
-        Some(_) => "which is not text, a number, a time or bytes",
+        (ColumnList::BloomFilters, _) => "which is not text, a number, a time or bytes",
+        (ColumnList::SortOrder, _) => "which is not text, a number, a time, bytes or true or false",
     };
-    Some(format!("`{BLOOM_FILTERS}` names `{name}`, {why}"))
+    Some(format!("`{}` names `{name}`, {why}", list.field()))
 }
 
 /// What a `while`'s condition is called where it is not a `bool`.
@@ -2580,12 +2576,12 @@ impl Compiler<'_> {
         Some(resolved)
     }
 
-    /// Notes the names `value` lists where `name`, which it is written to, is `__destination.bloomFilters`, and refuses
-    /// any value but a list written out in the code. `None` is a value only a row knows.
-    fn note_bloom_filters(&mut self, name: &str, value: Option<&Resolved>, id: FunctionId) {
-        if name != BLOOM_FILTERS {
+    /// Notes the names `value` lists where `name`, which it is written to, is a `ColumnList`, and refuses any value but a
+    /// list written out in the code. `None` is a value only a row knows.
+    fn note_listed_columns(&mut self, name: &str, value: Option<&Resolved>, id: FunctionId) {
+        let Some(list) = ColumnList::ALL.into_iter().find(|list| list.field() == name) else {
             return;
-        }
+        };
         let mut kind = match value {
             Some(Resolved::Ir(ir)) => Some(&ir.kind),
             _ => None,
@@ -2598,18 +2594,18 @@ impl Compiler<'_> {
             Some(IrKind::Literal(Value::Null)) => Some(Vec::new()),
             Some(IrKind::Array(items)) => (items.iter())
                 .map(|item| match &item.kind {
-                    IrKind::Literal(Value::Str(name)) => Some((id, name.clone())),
+                    IrKind::Literal(Value::Str(name)) => Some((id, list, name.clone())),
                     _ => None,
                 })
                 .collect(),
             _ => None,
         };
         match names {
-            Some(names) => self.bloom_filters.extend(names),
+            Some(names) => self.listed_columns.extend(names),
             None => self.err(
                 Some(id),
                 format!(
-                    "`{BLOOM_FILTERS}` takes a list of field names written in quotes, such as `[\"src_ip\", \"dst_ip\"]`"
+                    "`{name}` takes a list of field names written in quotes, such as `[\"src_ip\", \"dst_ip\"]`"
                 ),
             ),
         }
@@ -2653,7 +2649,7 @@ impl Compiler<'_> {
         let blended = guard.is_some() || self.in_loop();
         let mut writes = self.split_objects(writes, here);
         for (place, value) in &writes {
-            self.note_bloom_filters(place.name(), Some(value), id);
+            self.note_listed_columns(place.name(), Some(value), id);
         }
         // `null` over an object nulls its leaves and unclaimed fields, and the name stays the object it was, each leaf
         // at its type, so a later read of the whole object still has one.
@@ -4292,7 +4288,7 @@ impl Compiler<'_> {
         let mut folds = Vec::new();
         let mut first = None;
         for (name, mut fold, ty) in folding.writes {
-            self.note_bloom_filters(&name, None, id);
+            self.note_listed_columns(&name, None, id);
             fold.out = self.bind(&name, ty.clone(), Origin::Function(id), id);
             first.get_or_insert((fold.out, ty));
             folds.push(fold);

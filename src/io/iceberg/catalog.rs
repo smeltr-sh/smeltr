@@ -129,6 +129,7 @@ pub(crate) enum Requirement {
     },
     CurrentSchemaId(i32),
     LastAssignedFieldId(i32),
+    DefaultSortOrderId(i32),
 }
 
 impl Serialize for Requirement {
@@ -145,6 +146,9 @@ impl Serialize for Requirement {
             Requirement::LastAssignedFieldId(id) => {
                 json!({"type": "assert-last-assigned-field-id", "last-assigned-field-id": id})
             }
+            Requirement::DefaultSortOrderId(id) => {
+                json!({"type": "assert-default-sort-order-id", "default-sort-order-id": id})
+            }
         }
         .serialize(serializer)
     }
@@ -159,6 +163,9 @@ pub(crate) enum Update {
     },
     /// The schema to make current; -1 is the one last added in this commit.
     SetCurrentSchema(i32),
+    AddSortOrder(Value),
+    /// The sort order to make the default; -1 is the one last added in this commit.
+    SetDefaultSortOrder(i32),
     AddSnapshot(Snapshot),
     /// Sets each of these table properties, leaving the others.
     SetProperties(BTreeMap<String, String>),
@@ -183,6 +190,8 @@ impl Serialize for Update {
                 json!({"action": "add-schema", "schema": schema, "last-column-id": last_column_id})
             }
             Update::SetCurrentSchema(id) => json!({"action": "set-current-schema", "schema-id": id}),
+            Update::AddSortOrder(order) => json!({"action": "add-sort-order", "sort-order": order}),
+            Update::SetDefaultSortOrder(id) => json!({"action": "set-default-sort-order", "sort-order-id": id}),
             Update::AddSnapshot(snapshot) => json!({"action": "add-snapshot", "snapshot": snapshot}),
             Update::SetProperties(updates) => json!({"action": "set-properties", "updates": updates}),
             Update::RemoveSnapshots(ids) => json!({"action": "remove-snapshots", "snapshot-ids": ids}),
@@ -392,7 +401,7 @@ impl Catalog {
         }
     }
 
-    /// Creates the table with `schema` and `spec`, whose source ids are `schema`'s field ids. The catalog may assign
+    /// Creates the table with `schema`, and `spec` and the sort order `order`, whose source ids are `schema`'s field ids. The catalog may assign
     /// ids of its own: the answer's metadata is the table. A table another writer created first is loaded instead.
     pub(crate) fn create_table(
         &mut self,
@@ -400,6 +409,7 @@ impl Catalog {
         table: &str,
         schema: &Schema,
         spec: &PartitionSpec,
+        order: Option<&Value>,
         properties: &BTreeMap<String, String>,
     ) -> Result<Loaded, IoError> {
         if let Some(field) = spec.fields.iter().find(|f| schema.field(f.source_id).is_none()) {
@@ -409,13 +419,16 @@ impl Catalog {
             )));
         }
         let url = format!("{}/tables", self.namespace_url(namespace)?);
-        let body = json!({
+        let mut body = json!({
             "name": table,
             "schema": schema,
             "partition-spec": spec,
             "stage-create": false,
             "properties": properties,
         });
+        if let Some(order) = order {
+            body["write-order"] = order.clone();
+        }
         let reply = self
             .call(Method::Post, &url, Some(&body), true)
             .map_err(Unanswered::into_error)?;
@@ -1118,7 +1131,7 @@ mod tests {
         let (url, seen) = serve(vec![config(""), (409, "{}".into()), table()]);
         let properties = BTreeMap::from([("write.format.default".to_string(), "parquet".to_string())]);
         let loaded = catalog_of(&url)
-            .create_table(&ns(), "logs", &schema(), &spec(1), &properties)
+            .create_table(&ns(), "logs", &schema(), &spec(1), None, &properties)
             .unwrap();
         assert_eq!(
             loaded.metadata_location.as_deref(),
@@ -1147,7 +1160,7 @@ mod tests {
     fn a_spec_naming_a_column_the_schema_lacks_is_not_sent() {
         let (url, seen) = serve(vec![]);
         let error = catalog_of(&url)
-            .create_table(&ns(), "logs", &schema(), &spec(7), &BTreeMap::new())
+            .create_table(&ns(), "logs", &schema(), &spec(7), None, &BTreeMap::new())
             .unwrap_err();
         assert!(error.to_string().contains("ts_day"), "{error}");
         assert!(lines(&seen).is_empty());

@@ -21,7 +21,6 @@
 
 use crate::core::time::now_millis;
 use crate::sync::Mutex;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -51,7 +50,7 @@ use crate::io::table::{
     iso_date, not_evolved, read, url_encode,
 };
 use crate::io::vended::vended;
-use crate::io::{IoError, OwnedRecord, objects, parquet};
+use crate::io::{IoError, ListedColumns, OwnedRecord, objects, parquet};
 use crate::ops::civil::MICROS_PER_DAY;
 use crate::plan::config::OtherKeys;
 use compact::Rewrites;
@@ -132,7 +131,7 @@ pub(crate) fn destination(
             secrets.clone(),
             runtime.clone(),
         );
-        move |table: &str, record: &DataType, _: &BTreeSet<String>| {
+        move |table: &str, record: &DataType, _: &ListedColumns| {
             let mut config = config.clone();
             if let Some(unity) = &mut config.table.unity_catalog {
                 unity.table = table.to_string();

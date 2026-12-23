@@ -22,7 +22,7 @@
 use crate::core::time::now_millis;
 use crate::format::bytes_text::BytesForm;
 use crate::sync::Mutex;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -53,9 +53,9 @@ use super::statistics;
 use super::transform::{TablePartitioner, literal_of, murmur3_x86_32, partition_name, partition_term, result_type};
 use crate::core::column::DataType;
 use crate::heartbeat::TableKey;
-use crate::io::IoError;
+use crate::io::{IoError, ListedColumns};
 use crate::io::files::{
-    AddFilters, CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, ParquetFormat, Partition,
+    Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, ParquetFormat, Partition,
     Reopen, Retry, Tables, Target, Writes, wait,
 };
 use crate::io::gzip::{Inflating, Wrap};
@@ -128,10 +128,10 @@ pub(crate) fn destination(
             secrets.clone(),
             runtime.clone(),
         );
-        move |table: &str, record: &DataType, bloom_filters: &BTreeSet<String>| {
+        move |table: &str, record: &DataType, listed: &ListedColumns| {
             let mut config = config.clone();
             config.table.name = table.to_string();
-            config.bloom_filters = bloom_filters.clone();
+            config.listed = listed.clone();
             target(&config, &d, &account, record, &secrets, &runtime, &signed_in)
         }
     };
@@ -175,7 +175,7 @@ fn target(
         secrets,
         runtime,
     )?;
-    let committer = IcebergCommitter::new(
+    let mut committer = IcebergCommitter::new(
         catalog,
         d,
         config,
@@ -191,6 +191,11 @@ fn target(
         },
     )
     .map_err(refused)?;
+    // Before any file is written, so none has to be written again for a sort order the table gets here.
+    committer.ask(&config.listed);
+    if committer.is_reordered() {
+        committer.reopen().map_err(IoError::transient)?;
+    }
     assemble(config, record, committer, store)
 }
 
@@ -235,12 +240,12 @@ fn assemble(
             layout(&table, &record, &config)
         }
     });
-    let add_filters: AddFilters = Box::new({
+    let ask: Ask = Box::new({
         let (table, config) = (committer.clone(), config.clone());
-        move |columns| {
+        move |listed| {
             let mut held = table.lock();
-            held.add_filters(columns).map_err(IoError::transient)?;
-            Ok(WriteSettings::of(&held.fit.metadata.properties, &config).options)
+            held.ask(listed);
+            WriteSettings::of(&held.fit.metadata.properties, &config).options
         }
     });
     let layout = layout(&committer, record, config).map_err(refused)?;
@@ -252,7 +257,7 @@ fn assemble(
         settings.file_bytes,
         settings.row_group_bytes,
     )
-    .filtering(add_filters))
+    .asking(ask))
 }
 
 /// Returns how `record`'s rows become files of the table, as it was last read.
@@ -550,7 +555,7 @@ fn codec(name: &str, destination: Compression) -> Option<Compression> {
 }
 
 /// Returns the properties that ask for a bloom filter on each of `columns`.
-fn filters_on(columns: &BTreeSet<String>) -> BTreeMap<String, String> {
+fn filters_on(columns: &[String]) -> BTreeMap<String, String> {
     (columns.iter())
         .map(|column| (format!("{BLOOM_FILTER}{column}"), "true".to_string()))
         .collect()
@@ -567,7 +572,12 @@ fn create(
     let refused = |why: String| IoError::rejected(format!("creating the iceberg table {}: {why}", config.table.name));
     let fresh = table_schema(record, &config.other_keys, None, 0, config.format_version).map_err(refused)?;
     let spec = spec_of(&config.partition_by, &fresh.schema).map_err(refused)?;
-    let mut properties = filters_on(&config.bloom_filters);
+    let sorted_by = &config.listed.sort_order;
+    let order = (!sorted_by.is_empty())
+        .then(|| sort::ascending(sorted_by, &fresh.schema))
+        .transpose()
+        .map_err(refused)?;
+    let mut properties = filters_on(&config.listed.bloom_filters);
     properties.extend([
         ("format-version".to_string(), config.format_version.to_string()),
         ("write.format.default".to_string(), "parquet".to_string()),
@@ -581,6 +591,7 @@ fn create(
         &config.table.name,
         &fresh.schema,
         &spec,
+        order.as_ref(),
         &properties,
     )?;
     tracing::info!(name: "table_created", target: "destinations", destination = subject, table = %config.table.name, partition_by = config.partition_by.len(), "an Iceberg table was created with the pipeline's record as its schema");
@@ -625,7 +636,7 @@ fn spec_of(terms: &[String], schema: &Schema) -> Result<PartitionSpec, String> {
 }
 
 /// The id of the column at `path` among `fields`, through structs.
-fn column_id(fields: &[NestedField], path: &[String]) -> Option<i32> {
+pub(super) fn column_id(fields: &[NestedField], path: &[String]) -> Option<i32> {
     let (first, rest) = path.split_first()?;
     let field = fields.iter().find(|f| &f.name == first)?;
     match (rest.is_empty(), &field.field_type) {
@@ -1045,7 +1056,7 @@ impl Committer for IcebergCommitter {
         // Judged before the table is read again: a table holds files of its earlier specs, so files of a spec that was
         // just replaced still commit. Rows written after the table is reopened go by its current default spec.
         let respecified = self.fit.metadata.default_spec_id != self.fit.spec.spec_id;
-        let reordered = sort::default_id(&self.fit.metadata) != self.fit.order.id;
+        let reordered = self.is_reordered();
         // Other writers may have committed since the table was last read, and a commit lands only on its newest
         // snapshot.
         self.reload().map_err(CommitError::Transient)?;
@@ -1211,35 +1222,94 @@ impl IcebergCommitter {
         self.file_schema(schema)
     }
 
-    /// Asks the table for a bloom filter on each of `columns`, when `evolve schema` lets the destination change the
-    /// table. A column whose property the table already sets keeps it, on or off. Err when the table is gone, replaced,
-    /// or no longer fits (`fits`), or the catalog did not take the change.
-    fn add_filters(&mut self, columns: &BTreeSet<String>) -> Result<(), String> {
-        if !self.config.changes.evolve_schema {
+    /// Asks the table for the bloom filters and the sort order that rows list. Both only speed a reader up,
+    /// so when one cannot be added, files are written without it and a warning says so.
+    fn ask(&mut self, listed: &ListedColumns) {
+        if let Err(why) = self.add_filters(&listed.bloom_filters) {
+            tracing::warn!(name: "bloom_filters_not_added", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?listed.bloom_filters, error = %why, "bloom filters could not be added to an Iceberg table, so its new files are written without them; the destination tries again when it next opens the table");
+        }
+        if let Err(why) = self.add_sort_order(&listed.sort_order) {
+            tracing::warn!(name: "sort_order_not_set", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?listed.sort_order, error = %why, "an Iceberg table could not be given a sort order, so its new files are written unsorted; the destination tries again when it next opens the table");
+        }
+    }
+
+    /// Whether the table has another sort order than the one its files are written in.
+    fn is_reordered(&self) -> bool {
+        sort::default_id(&self.fit.metadata) != self.fit.order.id
+    }
+
+    /// Adds a bloom filter on each of `columns`, when `evolve schema` lets the destination change the table. A column
+    /// whose property the table already sets keeps it, on or off.
+    fn add_filters(&mut self, columns: &[String]) -> Result<(), String> {
+        if columns.is_empty() || !self.config.changes.evolve_schema {
             return Ok(());
         }
-        // Another writer may have set one since the table was last read.
-        self.reload()?;
-        let mut filters = filters_on(columns);
-        filters.retain(|key, _| !self.fit.metadata.properties.contains_key(key));
-        if filters.is_empty() {
-            return Ok(());
+        let added = self.change(|table| {
+            let mut filters = filters_on(columns);
+            filters.retain(|key, _| !table.properties.contains_key(key));
+            Ok((!filters.is_empty()).then(|| (Vec::new(), vec![Update::SetProperties(filters)])))
+        })?;
+        if added {
+            tracing::info!(name: "bloom_filters_added", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?columns, "an Iceberg table's new files carry the bloom filters its rows name");
         }
-        let table = &self.config.table;
-        let requirements = [Requirement::TableUuid(self.fit.metadata.table_uuid.clone())];
-        let updates = [Update::SetProperties(filters)];
-        let committed = (self
-            .catalog
-            .commit(&table.namespace, &table.name, &requirements, &updates))
-        .map_err(|failure| match failure {
-            CommitFailure::Conflict => "another writer changed the table first".to_string(),
-            CommitFailure::Unknown(why) | CommitFailure::Failed(why) => why,
-        })
-        .map_err(|why| format!("iceberg table {}: adding bloom filters: {why}", table.name))?;
-        tracing::info!(name: "bloom_filters_added", target: "destinations", destination = %self.subject, table = %table.name, "an Iceberg table's new files carry the bloom filters its rows name");
-        self.fit.metadata = committed.metadata;
-        self.fit.metadata_location = Some(committed.metadata_location);
         Ok(())
+    }
+
+    /// Sorts the table by `columns`, when `evolve schema` lets the destination change the table and it never had a sort
+    /// order. Any other table keeps its own, and a warning says so when it differs.
+    fn add_sort_order(&mut self, columns: &[String]) -> Result<(), String> {
+        if columns.is_empty() {
+            return Ok(());
+        }
+        let evolves = self.config.changes.evolve_schema;
+        let mut kept = false;
+        let set = self.change(|table| {
+            let order = sort::ascending(columns, table.schema().ok_or("the table has no current schema")?)?;
+            kept = !sort::is_default(table, &order) && (sort::was_given(table) || !evolves);
+            if kept || sort::is_default(table, &order) {
+                return Ok(None);
+            }
+            // So that of two workers that give the table an order, the first to commit does.
+            let first = vec![Requirement::DefaultSortOrderId(sort::default_id(table))];
+            Ok(Some((first, vec![Update::AddSortOrder(order), Update::SetDefaultSortOrder(-1)])))
+        })?;
+        if kept {
+            tracing::warn!(name: "sort_order_kept", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?columns, "an Iceberg table keeps its own sort order, which is not the one its rows name");
+        }
+        if set {
+            tracing::info!(name: "sort_order_set", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?columns, "an Iceberg table's new files are sorted by the columns its rows name");
+        }
+        Ok(())
+    }
+
+    /// Commits the updates that `needed` returns for the table as it is now, with what they require of it. Returns
+    /// whether it did: false when `needed` returns none.
+    fn change(
+        &mut self,
+        mut needed: impl FnMut(&TableMetadata) -> Result<Option<(Vec<Requirement>, Vec<Update>)>, String>,
+    ) -> Result<bool, String> {
+        let mut retry = Retry::new(Instant::now(), self.catalog.stall_after());
+        loop {
+            // Another writer may have changed the table since it was last read, or an answer was lost.
+            self.reload()?;
+            let Some((mut requirements, updates)) = needed(&self.fit.metadata)? else {
+                return Ok(false);
+            };
+            requirements.push(Requirement::TableUuid(self.fit.metadata.table_uuid.clone()));
+            let table = &self.config.table;
+            let error = match (self.catalog).commit(&table.namespace, &table.name, &requirements, &updates) {
+                Ok(committed) => {
+                    self.fit.metadata = committed.metadata;
+                    self.fit.metadata_location = Some(committed.metadata_location);
+                    return Ok(true);
+                }
+                Err(CommitFailure::Failed(why)) => return Err(why),
+                Err(CommitFailure::Conflict) => CommitError::Conflict,
+                Err(CommitFailure::Unknown(why)) => CommitError::Unknown(why),
+            };
+            let wait = retry.next(&error, Instant::now()).ok_or_else(|| error.to_string())?;
+            std::thread::sleep(wait);
+        }
     }
 
     /// Whether a lost commit is in the table as last read.

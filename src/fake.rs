@@ -248,7 +248,7 @@ pub struct SentRecord {
     pub payload: Payload,
     pub placement: Option<String>,
     pub doc_id: Option<String>,
-    pub bloom_filters: Option<Arc<[String]>>,
+    pub listed: Option<Arc<crate::io::ListedColumns>>,
     pub kept: Vec<(Payload, Arc<[u8]>)>,
     pub columns: Option<Columns>,
 }
@@ -584,7 +584,7 @@ impl Destination for FakeDestination {
                     payload: row.payload.clone(),
                     placement: row.placement.clone(),
                     doc_id: row.doc_id.clone(),
-                    bloom_filters: row.bloom_filters.clone(),
+                    listed: row.listed.clone(),
                     kept: row.kept.clone(),
                     columns: row.columns.clone(),
                 });

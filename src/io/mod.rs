@@ -632,8 +632,8 @@ pub struct OutgoingRecord<'a> {
     pub placement: Option<&'a str>,
     /// `__destination.id`, for a destination that can key a document on one.
     doc_id: Option<&'a str>,
-    /// `__destination.bloomFilters`, for a destination whose files carry bloom filters.
-    bloom_filters: Option<&'a Arc<[String]>>,
+    /// The columns it lists for the table it goes to, for a destination that writes tables.
+    listed: Option<&'a Arc<ListedColumns>>,
     /// The partition key. Nothing in the pipeline sets it yet.
     pub key: Option<&'a [u8]>,
     /// A record another destination refused, on its way to a DLQ. The DLQ's own answer to `Refused` answers if it
@@ -650,6 +650,25 @@ pub struct OutgoingRecord<'a> {
     /// The record as Parquet columns, for a destination that writes them (`io::parquet`). Cut at egress for a row
     /// whose destinations, or the DLQs down their chains, write columns.
     columns: Option<&'a Columns>,
+}
+
+/// The columns a record lists for the table it goes to, each list empty where the record has none.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ListedColumns {
+    /// `__destination.bloomFilters`.
+    pub bloom_filters: Vec<String>,
+    /// `__destination.sortOrder`.
+    pub sort_order: Vec<String>,
+}
+
+impl ListedColumns {
+    /// What the records of `lists` together list for one table: every bloom filter, and the first sort order.
+    pub(crate) fn joined(lists: &[Arc<ListedColumns>]) -> ListedColumns {
+        ListedColumns {
+            bloom_filters: lists.iter().flat_map(|l| l.bloom_filters.iter().cloned()).collect(),
+            sort_order: (lists.iter().map(|l| &l.sort_order).find(|order| !order.is_empty())).cloned().unwrap_or_default(),
+        }
+    }
 }
 
 /// One DLQ a refused record may be sent to, as worked out while the row's fields were still at hand.
@@ -673,7 +692,7 @@ impl<'a> OutgoingRecord<'a> {
             unfit: None,
             placement: None,
             doc_id: None,
-            bloom_filters: None,
+            listed: None,
             key: None,
             salvaged: false,
             salvage_to: None,
@@ -709,7 +728,7 @@ impl<'a> OutgoingRecord<'a> {
     }
 
     /// What this record holds once owned, less what it shares with other records -- the chunk its columns point into,
-    /// its list of bloom filters and the source forms it kept -- which [`held_bytes`] counts: an identity, a placement or a salvage plan is
+    /// its listed columns and the source forms it kept -- which [`held_bytes`] counts: an identity, a placement or a salvage plan is
     /// held as long as the record is. A plan names every DLQ down the chain, so a long chain can outweigh a small
     /// record.
     fn bytes(&self) -> usize {
@@ -736,7 +755,7 @@ pub struct OwnedRecord {
     pub unfit: Option<String>,
     pub placement: Option<String>,
     pub doc_id: Option<String>,
-    pub bloom_filters: Option<Arc<[String]>>,
+    pub listed: Option<Arc<ListedColumns>>,
     pub key: Option<Vec<u8>>,
     pub salvaged: bool,
     pub salvage_to: Option<Vec<SalvageTarget>>,
@@ -761,7 +780,7 @@ impl OwnedRecord {
             unfit: r.unfit.as_deref().map(str::to_string),
             placement: r.placement.map(str::to_string),
             doc_id: r.doc_id.map(str::to_string),
-            bloom_filters: r.bloom_filters.cloned(),
+            listed: r.listed.cloned(),
             key: r.key.map(<[u8]>::to_vec),
             salvaged: r.salvaged,
             salvage_to: r.salvage_to.map(<[_]>::to_vec),
@@ -779,7 +798,7 @@ impl OwnedRecord {
             unfit: self.unfit.as_deref().map(Cow::Borrowed),
             placement: self.placement.as_deref(),
             doc_id: self.doc_id.as_deref(),
-            bloom_filters: self.bloom_filters.as_ref(),
+            listed: self.listed.as_ref(),
             key: self.key.as_deref(),
             salvaged: self.salvaged,
             salvage_to: self.salvage_to.as_deref(),
@@ -810,7 +829,7 @@ impl OwnedRecord {
             unfit,
             placement,
             doc_id,
-            bloom_filters: self.bloom_filters.as_ref(),
+            listed: self.listed.as_ref(),
             key: self.key.as_deref(),
             salvaged: true,
             salvage_to: self.salvage_to.as_deref(),

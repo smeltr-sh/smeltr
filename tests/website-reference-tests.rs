@@ -266,7 +266,8 @@ fn the_record_fields_table_matches_the_engine() {
                 && plan
                     .placement_slots
                     .into_iter()
-                    .chain([plan.id_out_slot, plan.bloom_filters_slot])
+                    .chain([plan.id_out_slot])
+                    .chain(plan.column_list_slots)
                     .any(|s| s == slot),
             "no destination reads `{}`",
             f.name

@@ -31,11 +31,12 @@
 //! reach [`commit_at`] of the egress budget, or once the destination is told to finish. The first interval is shorter
 //! by [`FileConfig::head_start`].
 
+use crate::io::ListedColumns;
 use crate::io::settings::{Compression, DestinationConfig, GzipLevel};
 use crate::memory_bank::MemoryAccount;
 use crate::sync::{Mutex, RwLock};
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
@@ -619,8 +620,9 @@ impl FileConfig {
 /// Reads the table again and returns how rows become files of it now.
 pub type Reopen = Box<dyn Fn() -> Result<Layout, String> + Send + Sync>;
 
-/// Asks the table for a bloom filter on each column of a list, and returns how its files are written from then on.
-pub type AddFilters = Box<dyn Fn(&BTreeSet<String>) -> Result<WriterProperties, IoError> + Send + Sync>;
+/// Asks the table for the bloom filters and the sort order that rows list, and returns the options its files are written
+/// with from then on.
+pub type Ask = Box<dyn Fn(&ListedColumns) -> WriterProperties + Send + Sync>;
 
 /// How rows become files: their format, and the partition each goes to.
 pub struct Layout {
@@ -648,10 +650,10 @@ pub struct Tables {
     pub open: Opener,
 }
 
-/// Opens the table with this name for rows of a record type. A table it creates has a bloom filter on each column of the
-/// list (`__destination.bloomFilters`). A rejection refuses the table's rows until the next commit; any other error
-/// holds their batch, which egress hands over again.
-pub type Opener = Box<dyn Fn(&str, &DataType, &BTreeSet<String>) -> Result<Target, IoError> + Send + Sync>;
+/// Opens the table with this name for rows of a record type. It is asked for the bloom
+/// filters and the sort order listed before any file is written. A rejection refuses the table's rows until the next
+/// commit; any other error holds their batch, which egress hands over again.
+pub type Opener = Box<dyn Fn(&str, &DataType, &ListedColumns) -> Result<Target, IoError> + Send + Sync>;
 
 /// One table the destination writes: how its rows become files, where the files go, and how they are committed.
 pub struct Target {
@@ -660,10 +662,10 @@ pub struct Target {
     /// Reads the table again after another writer changed it (`CommitError::Unfit`) and returns how rows become files
     /// of it now; None for a destination with no Delta table to read.
     reopen: Option<Reopen>,
-    /// None for a destination whose files carry no bloom filter a row names.
-    add_filters: Option<AddFilters>,
-    /// The columns `add_filters` has taken.
-    filtered: RwLock<BTreeSet<String>>,
+    /// None for a destination whose tables take nothing a row lists.
+    ask: Option<Ask>,
+    /// What `ask` was asked for. A pipeline writes its lists out, so they are few.
+    asked: RwLock<HashSet<ListedColumns>>,
     store: Arc<dyn ObjectStore>,
     /// Names each file as an encoder opens it. The writer commits the files through it, while every encoder is idle.
     committer: Mutex<Box<dyn Committer>>,
@@ -689,8 +691,8 @@ impl Target {
         Target {
             layout: RwLock::new(Arc::new(layout)),
             reopen,
-            add_filters: None,
-            filtered: RwLock::default(),
+            ask: None,
+            asked: RwLock::default(),
             store,
             committer: Mutex::new(committer),
             max_file_bytes,
@@ -699,9 +701,9 @@ impl Target {
         }
     }
 
-    /// The table, adding a bloom filter on each column a row names through `add_filters`.
-    pub fn filtering(mut self, add_filters: AddFilters) -> Target {
-        self.add_filters = Some(add_filters);
+    /// The table, asked through `ask` for what its rows list.
+    pub fn asking(mut self, ask: Ask) -> Target {
+        self.ask = Some(ask);
         self
     }
 
@@ -709,22 +711,23 @@ impl Target {
         self.layout.read().clone()
     }
 
-    /// Whether there is no bloom filter left to ask the table for: it was asked for each one `row` names, or it takes
-    /// none.
-    fn filters(&self, row: &OwnedRecord) -> bool {
-        let named = row.bloom_filters.iter().flat_map(|names| names.iter());
-        self.add_filters.is_none() || named.into_iter().all(|column| self.filtered.read().contains(column))
+    /// Whether the table was asked for all that `row` lists, or takes nothing a row lists.
+    fn was_asked(&self, row: &OwnedRecord) -> bool {
+        let Some(listed) = &row.listed else { return true };
+        self.ask.is_none() || self.asked.read().contains(&**listed)
     }
 
-    /// Asks the table for a bloom filter on each of `columns` it was not asked for yet.
-    fn add_filters(&self, columns: BTreeSet<String>) -> Result<(), IoError> {
-        if let Some(add_filters) = &self.add_filters
-            && !columns.is_subset(&self.filtered.read())
-        {
-            self.layout().format.set_options(add_filters(&columns)?);
-            self.filtered.write().extend(columns);
+    /// Asks the table for each of `lists` it was not asked for yet.
+    fn ask(&self, lists: &[Arc<ListedColumns>]) {
+        let Some(ask) = &self.ask else { return };
+        for listed in lists {
+            // Read apart, so the lock is free while a catalog is asked.
+            let asked = self.asked.read().contains(&**listed);
+            if !asked {
+                self.layout().format.set_options(ask(listed));
+                self.asked.write().insert((**listed).clone());
+            }
         }
-        Ok(())
     }
 }
 
@@ -871,8 +874,8 @@ struct Polled {
 
 impl Destination for FileDestination {
     /// Admits each row and hands the batch to the writer thread by partition. A batch with no row admitted is
-    /// answered at the next poll. A batch with rows for a table that is not open, or that name a bloom filter the table
-    /// was not asked for, waits for `prepare`.
+    /// answered at the next poll. A batch with rows for a table that is not open, or that list what the table was not
+    /// asked for, waits for `prepare`.
     fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> {
         let mut refused = Vec::new();
         let mut groups: Vec<Group> = Vec::new();
@@ -905,7 +908,7 @@ impl Destination for FileDestination {
                     }
                 }
             };
-            if !target.filters(row) {
+            if !target.was_asked(row) {
                 return Err(Unsent::Waits);
             }
             let mut partition = match layout.partitioner.partition(row) {
@@ -959,7 +962,7 @@ impl Destination for FileDestination {
     }
 
     /// Opens the tables `records` write that are not open, each for the record type of the first row for it, and asks
-    /// each for the bloom filters its rows name.
+    /// each for what its rows list.
     fn prepare(&self, records: &[OwnedRecord]) -> Result<(), IoError> {
         let Some(tables) = &self.tables else {
             return Ok(());
@@ -970,28 +973,34 @@ impl Destination for FileDestination {
         let mut named = HashMap::new();
         for row in records {
             let record = row.record_of.and_then(|of| tables.records.get(&of));
-            let (first, filters) = named.entry(self.table(row)).or_insert((record, BTreeSet::new()));
+            let (first, lists) = named.entry(self.table(row)).or_insert((record, Vec::new()));
             *first = first.or(record);
-            filters.extend(row.bloom_filters.iter().flat_map(|names| names.iter().cloned()));
+            if let Some(listed) = &row.listed
+                && !lists.contains(listed)
+            {
+                lists.push(listed.clone());
+            }
         }
-        for (table, (record, filters)) in named {
+        for (table, (record, lists)) in named {
             let name = table.map(Arc::from);
             // Read apart, so the lock is free while a catalog is asked: a commit takes it with the table's own held.
             let opened = self.targets.read().get(&name).cloned();
             if let Some(opened) = opened {
-                opened.map_or(Ok(()), |target| target.add_filters(filters))?;
+                if let Ok(target) = opened {
+                    target.ask(&lists);
+                }
                 continue;
             }
             let record = record.ok_or_else(|| IoError::rejected(UNKNOWN_RECORD));
-            let opened =
-                match record.and_then(|record| (tables.open)(table.unwrap_or(&tables.default), record, &filters)) {
-                    Ok(target) => {
-                        target.add_filters(filters)?;
-                        Ok(Arc::new(target))
-                    }
-                    Err(e) if e.is_rejection() => Err(e.to_string()),
-                    Err(e) => return Err(e),
-                };
+            let listed = ListedColumns::joined(&lists);
+            let opened = match record.and_then(|record| (tables.open)(table.unwrap_or(&tables.default), record, &listed)) {
+                Ok(target) => {
+                    target.ask(&lists);
+                    Ok(Arc::new(target))
+                }
+                Err(e) if e.is_rejection() => Err(e.to_string()),
+                Err(e) => return Err(e),
+            };
             self.targets.write().insert(name, opened);
         }
         Ok(())
