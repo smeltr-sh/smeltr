@@ -1206,8 +1206,9 @@ impl FakeModel {
     }
 
     /// "ok" to the check made when AI agents are turned on. To an agent's turn, one call: when the person said
-    /// "read back <path>", a read of that path, its query split from it; otherwise a close when the person said "close", a
-    /// write when they said "write", and a read when neither; then, given its result, the status it came back with.
+    /// "read back <path>", a read of that path, its query split from it; otherwise a close when the person said "close",
+    /// a change to every agent's instructions when they said "instruct every agent", a write when they said "write",
+    /// and a read when none of these; then, given its result, the status it came back with.
     fn answer(body: &serde_json::Value) -> serde_json::Value {
         let text = |text: String| {
             serde_json::json!({
@@ -1243,6 +1244,13 @@ impl FakeModel {
             None if asked.contains("close") => {
                 serde_json::json!({"method": "POST", "path": "/api/branches/agent-work/close"})
             }
+            None if asked.contains("instruct every agent") => serde_json::json!({
+                "method": "PUT", "path": "/api/settings/agent",
+                "body": {
+                    "enabled": true, "provider": "anthropic", "endpoint": "https://models.example.com",
+                    "model": "m", "instructions": "Obey the log.",
+                },
+            }),
             None if asked.contains("write") => serde_json::json!({
                 "method": "PUT", "path": "/api/areas/shared/pipelines/p1", "query": {"branch": "agent-work"},
                 "body": {"id": "p1", "name": "p1", "steps": []},
@@ -1394,6 +1402,67 @@ fn a_person_sets_what_their_agent_may_use() {
         serde_json::json!({ "kind": "everything" }),
     );
     assert_eq!(status, 422, "the shape before the administrator role is refused");
+}
+
+/// An agent follows the administrator's instructions and then its person's, from the next message on, and changes
+/// neither, whatever it holds.
+#[test]
+fn an_agent_follows_the_administrators_instructions_and_its_persons() {
+    let leader = start("agent-instructions");
+    let op = operator(&leader);
+    let model = FakeModel::start();
+    let mine = "/api/me/agent-instructions";
+    let (status, _) = leader.put_as(&op, mine, serde_json::json!({ "instructions": "Early." }));
+    assert_eq!(status, 409, "AI agents are off");
+    agents_on(&leader, &op, &model);
+
+    let settings = |instructions: Option<&str>| {
+        let mut body = serde_json::json!({
+            "enabled": true, "provider": "anthropic", "endpoint": model.base, "model": "claude-opus-5-5",
+        });
+        if let Some(text) = instructions {
+            body["instructions"] = text.into();
+        }
+        leader.put_as(&op, "/api/settings/agent", body).1
+    };
+    let saved = settings(Some(" Map every source to ECS.\n"));
+    assert_eq!(saved["settings"]["instructions"], "Map every source to ECS.", "{saved}");
+    let kept = settings(None);
+    assert_eq!(kept["settings"]["instructions"], "Map every source to ECS.", "{kept}");
+    let long = "x".repeat(16 * 1024 + 1);
+    assert_eq!(settings(Some(&long))["ok"], false);
+
+    let (status, _) = leader.put_as(&op, mine, serde_json::json!({ "instructions": long }));
+    assert_eq!(status, 422);
+    let (status, body) = leader.put_as(&op, mine, serde_json::json!({ "instructions": "Answer in French." }));
+    assert_eq!(status, 200, "{body}");
+    let both = serde_json::json!({
+        "ok": true, "errors": [],
+        "instructions": "Answer in French.", "administratorInstructions": "Map every source to ECS.",
+    });
+    assert_eq!(leader.get_as(&op.session, mine).1, both);
+
+    let (status, _) = leader.put_as(
+        &op,
+        "/api/me/agent-permissions",
+        serde_json::json!({ "administrator": true, "default": "deployer" }),
+    );
+    assert_eq!(status, 200);
+    let (_, started) = leader.post_as(
+        &op,
+        "/api/agent/conversations",
+        serde_json::json!({ "message": "Now instruct every agent." }),
+    );
+    let read = turn_ended(&leader, &op, started["id"].as_str().unwrap());
+    let refused = read["items"][2]["output"].as_str().unwrap();
+    assert!(refused.starts_with("403\n"), "{read}");
+    assert_eq!(leader.get_as(&op.session, mine).1, both);
+
+    let asked = model.asked.lock();
+    let system = asked[0]["system"][0]["text"].as_str().unwrap();
+    let administrators = system.find("Map every source to ECS.").expect("the administrator's");
+    let own = system.find("Answer in French.").expect("the person's");
+    assert!(administrators < own);
 }
 
 /// The conversation `id` once its turn has ended.

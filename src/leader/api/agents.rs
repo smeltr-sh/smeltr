@@ -1,6 +1,8 @@
-//! The agent permissions each person gives their own agent out of what they hold, and the settings AI agents run by.
+//! The agent permissions each person gives their own agent out of what they hold, the instructions agents follow, and
+//! the settings AI agents run by.
 //!
-//! A person's agent permissions are theirs alone to set. No agent changes its own permissions, whatever it holds.
+//! A person's agent permissions and instructions are theirs alone to set. No agent changes its own permissions, nor
+//! any instructions, whatever it holds: what it reads could otherwise tell it to instruct every agent.
 //!
 //! None of this acts until an administrator turns AI agents on and names the model endpoint they think with
 //! (`model::Settings`). What was set while they were on is kept while they are off.
@@ -23,6 +25,17 @@ use crate::leader::api::gate::{Auth, refuse};
 
 /// Why an agent is refused a change to what it may do: only a person sets that.
 const OWN_PERMISSIONS: &str = "an agent cannot change its own permissions";
+
+/// Why an agent is refused a change to anyone's instructions.
+const NO_AGENT_INSTRUCTS: &str = "an agent cannot change the instructions agents follow";
+
+/// The most KiB of instructions an administrator or a person may write: every request to the model carries both.
+const MOST_INSTRUCTIONS: usize = 16;
+
+/// Why `instructions` cannot be kept, or `None` when they can.
+fn too_long(instructions: &str) -> Option<String> {
+    (instructions.len() > MOST_INSTRUCTIONS * 1024).then(|| format!("instructions are at most {MOST_INSTRUCTIONS} KiB"))
+}
 
 /// The refusal of a change to what agents may do while AI agents are off, or `None` while they are on.
 pub async fn refused_while_off(auth: &Auth) -> Option<Response> {
@@ -76,6 +89,61 @@ pub async fn put_permissions(
     }
 }
 
+/// What a person's agent is told to do in every conversation.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstructionsDto {
+    instructions: String,
+    /// What the administrator tells every person's agent, for the person to read.
+    administrator_instructions: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutInstructions {
+    instructions: String,
+}
+
+/// `GET /api/me/agent-instructions`: what the caller tells their own agent, and what the administrator tells everyone's.
+pub async fn get_instructions(State(auth): State<Auth>, actor: Extension<Actor>) -> Response {
+    let store = auth.store.clone();
+    let read = store_call(move || {
+        Ok(InstructionsDto {
+            instructions: store.agent_instructions_of(&actor.id)?,
+            administrator_instructions: Settings::read(&store)?.instructions,
+        })
+    });
+    match read.await {
+        Ok(instructions) => Envelope::ok(instructions).into_response(),
+        Err(response) => *response,
+    }
+}
+
+/// `PUT /api/me/agent-instructions`: replace what the caller tells their own agent. Refused to their agent.
+pub async fn put_instructions(
+    State(auth): State<Auth>,
+    actor: Extension<Actor>,
+    by_agent: Option<Extension<ByAgent>>,
+    Json(PutInstructions { instructions }): Json<PutInstructions>,
+) -> Response {
+    if by_agent.is_some() {
+        return refuse(StatusCode::FORBIDDEN, NO_AGENT_INSTRUCTS);
+    }
+    if let Some(refused) = refused_while_off(&auth).await {
+        return refused;
+    }
+    if let Some(why) = too_long(&instructions) {
+        return refuse(StatusCode::UNPROCESSABLE_ENTITY, &why);
+    }
+    let event = accounts::event_for(&actor, "agent-instructions-put", &actor.id, "ok");
+    let store = auth.store.clone();
+    match store_call(move || store.put_agent_instructions(&actor.id, instructions.trim(), &event)).await {
+        Ok(Ok(())) => Envelope::done().into_response(),
+        Ok(Err(e)) => refuse(StatusCode::NOT_FOUND, &e.to_string()),
+        Err(response) => *response,
+    }
+}
+
 // -- settings -----------------------------------------------------------------
 
 #[derive(serde::Serialize)]
@@ -102,6 +170,8 @@ pub struct PutSettings {
     keep_days: Option<u32>,
     /// `None` keeps the tokens set. For Anthropic, what its Models API says the model holds is set instead.
     context_tokens: Option<u64>,
+    /// `None` keeps the instructions set. Refused to an agent.
+    instructions: Option<String>,
 }
 
 /// The most a model's name may be. Far beyond any provider's, and short enough to show.
@@ -137,8 +207,12 @@ pub async fn get_settings(State(auth): State<Auth>) -> Envelope<AgentSettings> {
 pub async fn put_settings(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
+    by_agent: Option<Extension<ByAgent>>,
     Json(request): Json<PutSettings>,
 ) -> Response {
+    if by_agent.is_some() && request.instructions.is_some() {
+        return refuse(StatusCode::FORBIDDEN, NO_AGENT_INSTRUCTS);
+    }
     write_settings(&auth, &actor, request).await.into_response()
 }
 
@@ -173,6 +247,9 @@ async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), R
             model::CONTEXT_RANGE.end()
         ));
     }
+    if let Some(why) = request.instructions.as_deref().and_then(too_long) {
+        return invalid(&why);
+    }
 
     let _one_at_a_time = auth.settings_writes.lock().await;
     let store = auth.store.clone();
@@ -182,6 +259,9 @@ async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), R
         request.provider != was.provider || endpoint != was.endpoint,
     );
     let keep_days = request.keep_days.unwrap_or(was.keep_days);
+    let instructions = request
+        .instructions
+        .map_or_else(|| was.instructions.clone(), |text| text.trim().to_string());
     let mut context = request.context_tokens.unwrap_or(was.context);
     let will_hold = key.held(was.api_key.as_ref());
     if request.enabled {
@@ -218,6 +298,7 @@ async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), R
         (key.changes(was.api_key.as_ref()), "API key"),
         (keep_days != was.keep_days, "days conversations are kept"),
         (context != was.context, "context window"),
+        (instructions != was.instructions, "instructions"),
     ]);
     let event = accounts::event_for(actor, "agents-change", &what, "ok");
     let store = auth.store.clone();
@@ -230,6 +311,7 @@ async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), R
             api_key: None,
             keep_days,
             context,
+            instructions,
         };
         let mut entries = vec![settings.entry()];
         entries.extend(key.entry(store.as_ref(), model::API_KEY_KEY)?);

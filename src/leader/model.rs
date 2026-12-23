@@ -110,6 +110,8 @@ pub struct Settings {
     /// The tokens the model's context holds.
     #[serde(rename = "contextTokens")]
     pub context: u64,
+    /// What the administrator tells every person's agent to do.
+    pub instructions: String,
 }
 
 impl Default for Settings {
@@ -122,6 +124,7 @@ impl Default for Settings {
             api_key: None,
             keep_days: DEFAULT_KEEP_DAYS,
             context: DEFAULT_CONTEXT,
+            instructions: String::new(),
         }
     }
 }

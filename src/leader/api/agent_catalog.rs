@@ -783,7 +783,7 @@ const UNLISTED: &[Route] = &[
     Route {
         method: "PUT",
         path: "/api/settings/agent",
-        what: "Set AI agent provider settings; turning on probes the endpoint. No query.",
+        what: "Set AI agent provider settings; turning on probes the endpoint. Only a person sets the instructions agents follow. No query.",
         body: "{ enabled: boolean, provider: 'anthropic'|'openai'|'openai-compatible', endpoint: string, model: string, apiKey?: string (absent keeps, '' removes) }",
     },
     Route {
@@ -995,7 +995,8 @@ const UNLISTED: &[Route] = &[
 
 #[cfg(test)]
 /// Gated paths the agent cannot call: its person's conversations, except reading the one it works in; a file upload
-/// that is no JSON request; and what a person sets for their own agent, which no agent changes.
+/// that is no JSON request; what a person sets for their own agent, which no agent changes; and the instructions its
+/// system prompt already holds.
 pub const LEFT_OUT: &[(&str, &str)] = &[
     ("POST", "/api/agent/conversations"),
     ("GET", "/api/agent/conversations"),
@@ -1007,6 +1008,8 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
     ("POST", "/api/areas/{area}/imports"),
     ("POST", "/api/areas/{area}/preview/imports"),
     ("PUT", "/api/me/agent-permissions"),
+    ("GET", "/api/me/agent-instructions"),
+    ("PUT", "/api/me/agent-instructions"),
 ];
 
 // The routes the sources register, and the ungated list, which `tests/gate-tests.rs` also holds the gate to, here to
