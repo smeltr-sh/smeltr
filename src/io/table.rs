@@ -14,7 +14,7 @@ use parquet::arrow::arrow_reader::{
 };
 use parquet::basic::{LogicalType, TimeUnit as ParquetTimeUnit, Type as PhysicalType};
 use parquet::errors::ParquetError;
-use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
+use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::ColumnDescPtr;
@@ -36,6 +36,9 @@ use crate::plan::config::OtherKeys;
 
 /// Rows read or converted at a time.
 pub(crate) const ROWS_PER_BATCH: usize = 8192;
+
+/// The most memory that one decoded page and one decoded dictionary of a column are assumed to use.
+const DECODED_COLUMN_BYTES: usize = 1024 * 1024;
 
 /// Bytes read from a Parquet file's end in the hope of its whole footer.
 const FOOTER_GUESS: u64 = 64 * 1024;
@@ -408,6 +411,24 @@ impl<'a> Batches<'a> {
             rows: None,
             held: 0,
         })
+    }
+
+    /// An estimate of the most memory its decoded pages and dictionaries use at once: one of each for every column read,
+    /// and never more than the column takes uncompressed.
+    pub(crate) fn decoded_bytes(&self) -> usize {
+        let metadata = self.metadata.metadata();
+        let columns = metadata.file_metadata().schema_descr();
+        let decoded = |group: &RowGroupMetaData| {
+            (group.columns().iter().enumerate())
+                .filter(|(c, _)| self.picked.contains(&columns.get_column_root_idx(*c)))
+                .map(|(_, column)| {
+                    usize::try_from(column.uncompressed_size())
+                        .unwrap_or(0)
+                        .min(DECODED_COLUMN_BYTES)
+                })
+                .sum()
+        };
+        metadata.row_groups().iter().map(decoded).max().unwrap_or(0)
     }
 
     /// The next rows, or None after the file's last.

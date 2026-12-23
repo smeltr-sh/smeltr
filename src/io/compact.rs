@@ -21,7 +21,7 @@ use parquet::file::metadata::ParquetMetaData;
 use roaring::RoaringTreemap;
 use tokio_util::bytes::Bytes;
 
-use crate::io::files::Upload;
+use crate::io::files::{PART_BYTES, Upload};
 use crate::io::objects::{self, Objects};
 use crate::io::parquet::{FileWriter, variant_group};
 use crate::io::parquet_variant;
@@ -392,33 +392,21 @@ pub(crate) struct Rewritten {
     pub(crate) key: String,
     pub(crate) size: u64,
     pub(crate) rows: u64,
+    /// How many of [`Rewrite::inputs`], from the first, it has the rows of: all of them, or, for sorted ones, as many as
+    /// fit in memory beside the file being written, and at least two.
+    pub(crate) inputs: usize,
     /// Whether its rows are in the order of [`Rewrite::sorter`].
     pub(crate) sorted: bool,
     pub(crate) metadata: ParquetMetaData,
 }
 
 /// The most sorted files one rewrite merges.
-const MERGED_FILES: usize = 32;
-
-/// An estimate of the memory that reading a file uses for each column, nested ones included, besides what it fetched:
-/// one decoded page and one decoded dictionary.
-const DECODED_COLUMN_BYTES: usize = 1024 * 1024;
+pub(crate) const MERGED_FILES: usize = 32;
 
 /// The most memory a rewrite's row group uses before it ends, even if the table sets a larger row group size. A rewrite
 /// that asked for more memory than the worker has would fail every time. The upload and the inputs use the rest.
 fn most_of_row_group(memory: &MemoryAccount) -> usize {
     memory.most() / 4
-}
-
-/// How many sorted files of `columns` columns and at most `largest` bytes one rewrite merges: as many as fit in
-/// `memory` beside the file being written, whose row groups end at `row_group_bytes`, from two to [`MERGED_FILES`].
-pub(crate) fn merged_files(memory: &MemoryAccount, row_group_bytes: usize, columns: usize, largest: u64) -> usize {
-    let row_group = row_group_bytes.min(most_of_row_group(memory));
-    let room = memory.largest().saturating_sub(2 * row_group);
-    let each = usize::try_from(largest)
-        .unwrap_or(usize::MAX)
-        .saturating_add(columns * DECODED_COLUMN_BYTES);
-    (room / each).clamp(2, MERGED_FILES)
 }
 
 /// A rewrite of `inputs` into one file: their live rows, as rows of `schema` matched by `by`, without each row `kept`
@@ -456,6 +444,8 @@ impl<K: Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>> Rewrite
         )?;
         let mut held = objects.memory.grant();
         let mut size = 0;
+        // The row group in progress, and in the upload the one before it and a part that is not full yet.
+        let file_holds = 2 * writer.row_group_room().min(most_of_row_group(&objects.memory)) + PART_BYTES;
         let write = |batch: RecordBatch| {
             writer.write_batch(batch);
             if writer.row_group_room() == 0 || writer.in_progress_bytes() >= most_of_row_group(&objects.memory) {
@@ -466,9 +456,9 @@ impl<K: Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>> Rewrite
             let holds = writer.in_progress_bytes() + writer.codec_bytes() + upload.pending();
             objects.resize(&mut held, holds)
         };
-        let sorted = match self.sorter {
-            Some(sorter) => self.merge(sorter, write)?,
-            None => self.append(write).map(|()| false)?,
+        let (inputs, sorted) = match self.sorter {
+            Some(sorter) => self.merge(sorter, objects.memory.largest().saturating_sub(file_holds), write)?,
+            None => self.append(write).map(|()| (self.inputs.len(), false))?,
         };
         let rows = writer.rows();
         let (tail, written) = writer.finish();
@@ -482,6 +472,7 @@ impl<K: Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>> Rewrite
             key,
             size: size as u64,
             rows,
+            inputs,
             sorted,
             metadata: written.metadata,
         })
@@ -514,27 +505,40 @@ impl<K: Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>> Rewrite
         Ok(())
     }
 
-    /// Gives `write` the inputs' rows merged in `sorter`'s order, and returns whether they came out sorted
-    /// ([`Sorter::merge`]). It holds a part of each input at once.
-    fn merge(&self, sorter: &Sorter, write: impl FnMut(RecordBatch) -> Result<(), String>) -> Result<bool, String> {
+    /// Gives `write` the rows of the first inputs merged in `sorter`'s order. Returns how many inputs it merged, as many
+    /// as fit in `room` bytes with a part of each in memory at once, and whether their rows came out sorted
+    /// ([`Sorter::merge`]).
+    fn merge(
+        &self,
+        sorter: &Sorter,
+        mut room: usize,
+        write: impl FnMut(RecordBatch) -> Result<(), String>,
+    ) -> Result<(usize, bool), String> {
         let rows_per_batch = (8 * table::ROWS_PER_BATCH / self.inputs.len()).min(table::ROWS_PER_BATCH);
         let readings: Vec<_> = (0..self.inputs.len())
             .map(|at| self.reading(at, rows_per_batch))
             .collect();
-        let decoded = self.schema.flattened_fields().len() * DECODED_COLUMN_BYTES;
-        let hold = |read: &mut MemoryGrant, bytes: usize| self.objects.resize(read, bytes + decoded);
-        let mut inputs = (readings.iter())
-            .map(|reading| {
-                let mut read = self.objects.memory.grant();
-                let live = reading.open(self.objects, &mut |bytes| hold(&mut read, bytes))?;
-                Ok((live, read))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+        let mut inputs = Vec::new();
+        for reading in &readings {
+            let mut read = self.objects.memory.grant();
+            let mut live = reading.open(self.objects, &mut |bytes| self.objects.resize(&mut read, bytes))?;
+            let decoded = live.batches.decoded_bytes();
+            let first = live.next(&mut |bytes| self.objects.resize(&mut read, bytes + decoded))?;
+            if inputs.len() >= 2 && read.bytes() > room {
+                break;
+            }
+            room = room.saturating_sub(read.bytes());
+            inputs.push((live, read, decoded, first));
+        }
+        let merged = inputs.len();
         let next = |at: usize| {
-            let (live, read) = &mut inputs[at];
-            live.next(&mut |bytes| hold(read, bytes))
+            let (live, read, decoded, first) = &mut inputs[at];
+            match first.take() {
+                Some(first) => Ok(Some(first)),
+                None => live.next(&mut |bytes| self.objects.resize(read, bytes + *decoded)),
+            }
         };
-        sorter.merge(readings.len(), next, write)
+        Ok((merged, sorter.merge(merged, next, write)?))
     }
 }
 
@@ -1240,20 +1244,84 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_with_less_memory_merges_fewer_files_at_a_time() {
-        let most = |bytes, row_group_bytes, columns, largest| {
-            let memory = crate::memory_bank::MemoryBank::new(bytes).open(0);
-            merged_files(&memory, row_group_bytes, columns, largest)
+    fn a_worker_merges_as_many_sorted_files_as_its_memory_holds_two_at_the_least() {
+        /// How many of six files of `columns` columns, each over a MiB, a worker with `mib` MiB merges into row groups
+        /// of `row_group` MiB.
+        fn merged(mib: usize, row_group: usize, columns: usize) -> usize {
+            let memory = crate::memory_bank::MemoryBank::new(mib << 20).open(0);
+            let objects = Objects { memory, ..objects() };
+            let fields: Vec<Field> = (0..columns).map(|c| longs(&format!("c{c}"))).collect();
+            let schema = Arc::new(ArrowSchema::new(fields));
+            let mut rng = crate::fuzz::Rng::seeded(1);
+            let mut column = |c: usize| {
+                let mut values: Vec<i64> = (0..160 << 10).map(|_| rng.next_u64() as i64).collect();
+                if c == 0 {
+                    values.sort();
+                }
+                Arc::new(Int64Array::from(values)) as ArrayRef
+            };
+            let file = RecordBatch::try_new(schema.clone(), (0..columns).map(&mut column).collect()).unwrap();
+            let inputs = [0, 1, 2, 3, 4, 5].map(|file_at| put(&objects, &format!("t/{file_at}.parquet"), &file));
+            let sorter = Sorter::new(&crate::io::sort::tests::ascending(1, &["c0"]), &schema).unwrap();
+            let rewrite = Rewrite {
+                objects: &objects,
+                inputs: &inputs,
+                schema: &schema,
+                by: &By::Name {
+                    initial: HashMap::new(),
+                },
+                kept: |_, _: &RecordBatch| Ok(None),
+                sorter: Some(&sorter),
+                subject: "lake",
+            };
+            let row_groups = RowGroups {
+                bytes: row_group << 20,
+                uncompressed: false,
+            };
+            let codec = &crate::io::settings::Compression::Snappy.into();
+            let written = rewrite
+                .write(FileWriter::of_table(schema.clone(), codec, &[], None, row_groups))
+                .unwrap();
+            assert!(written.sorted);
+            assert_eq!(written.rows, written.inputs as u64 * (160 << 10));
+            written.inputs
+        }
+        let found = [(64, 128, 4), (64, 1, 4), (64, 128, 1)].map(|(mib, group, columns)| merged(mib, group, columns));
+        assert_eq!(
+            found,
+            [2, 5, 6],
+            "smaller row groups or fewer columns leave room for more files"
+        );
+    }
+
+    #[test]
+    fn a_read_counts_the_columns_a_variant_is_shredded_into() {
+        let objects = objects();
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new("doc", variant_group(), true)]));
+        let docs = parquet_variant::tests::docs(&[r#"{"a":"one","b":"two"}"#, r#"{"a":"three","b":"four"}"#]);
+        let batch = RecordBatch::try_new(schema.clone(), vec![parquet_variant::whole(&docs).unwrap()]).unwrap();
+        let shredding = crate::io::parquet::Shredding { rows: 1, columns: 10 };
+        let codec = &crate::io::settings::Compression::Snappy.into();
+        let mut writer = FileWriter::of_table(schema.clone(), codec, &[], Some(shredding), ROW_GROUPS);
+        writer.write_batch(batch);
+        let (bytes, written) = writer.finish();
+        let columns = written.metadata.row_group(0).columns();
+        assert_eq!(columns.len(), 6, "metadata, value, and two for each key");
+        let input = put_bytes(&objects, "t/shredded.parquet", bytes);
+        let by = By::Name {
+            initial: HashMap::new(),
         };
-        let room_for_ten = (2 * 32 + 10 * 16) << 20;
-        // A file takes its own size and a MiB for each column.
-        assert_eq!(most(room_for_ten, 32 << 20, 4, 12 << 20), 10);
-        assert_eq!(most(room_for_ten, 32 << 20, 20, 12 << 20), 5);
-        assert_eq!(most(room_for_ten, 32 << 20, 4, 28 << 20), 5);
-        assert_eq!(most(room_for_ten, 32 << 20, 4, 1 << 30), 2);
-        // A row group ends at a quarter of the memory, and the file being written takes two.
-        assert_eq!(most(320 << 20, 1 << 30, 4, 12 << 20), 10);
-        assert_eq!(most(8 << 30, 128 << 20, 1, 0), MERGED_FILES);
+        let reading = Reading {
+            input: &input,
+            schema: &schema,
+            by: &by,
+            rows_per_batch: 1,
+            any_timestamp: false,
+            kept: |_: &RecordBatch| Ok(None),
+        };
+        let live = reading.open::<String>(&objects, &mut |_| Ok(())).unwrap();
+        let uncompressed: i64 = columns.iter().map(|c| c.uncompressed_size()).sum();
+        assert_eq!(live.batches.decoded_bytes(), uncompressed as usize);
     }
 
     #[test]
