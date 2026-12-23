@@ -10,14 +10,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow_array::temporal_conversions::timestamp_us_to_datetime;
-use arrow_array::{ArrayRef, StructArray};
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, ArrayRef, BooleanArray, StructArray};
 use arrow_schema::{ArrowError, DataType as Arrow, Field, Fields, TimeUnit};
 use parquet_variant::Variant;
 use parquet_variant_compute::{VariantArray, shred_variant, unshred_variant};
 
 use crate::core::variant::{self, Encoded, Value};
-use crate::ops::datetime::write_iso8601_micros_bare;
 
 /// The encoding's version this writes.
 const VERSION: u8 = 1;
@@ -59,19 +58,59 @@ pub(crate) fn encode(b: Encoded) -> (Vec<u8>, Vec<u8>) {
 /// hold them shredded, a part of each value in typed columns
 /// (<https://github.com/apache/parquet-format/blob/master/VariantShredding.md>).
 pub(crate) fn whole(group: &ArrayRef, fields: &Fields) -> Result<ArrayRef, ArrowError> {
-    let variants = unshred_variant(&VariantArray::try_new(group)?)?;
-    let parts = [variants.metadata_column(), variants.value_column()]
-        .into_iter()
-        .map(|part| arrow_cast::cast(part, &Arrow::Binary))
-        .collect::<Result<Vec<_>, _>>()?;
+    let variants = converted(group, |variants| unshred_variant(variants))?;
     let nulls = variants.nulls().cloned();
-    Ok(Arc::new(StructArray::try_new(fields.clone(), parts, nulls)?))
+    Ok(Arc::new(StructArray::try_new(
+        fields.clone(),
+        parts(&variants)?.to_vec(),
+        nulls,
+    )?))
+}
+
+/// The metadata and value of `group`, a variant group.
+fn parts(group: &StructArray) -> Result<[ArrayRef; 2], ArrowError> {
+    let part = |name| {
+        let part = group.column_by_name(name);
+        part.map_or_else(
+            || Ok(arrow_array::new_null_array(&Arrow::Binary, group.len())),
+            |part| arrow_cast::cast(part, &Arrow::Binary),
+        )
+    };
+    Ok([part("metadata")?, part("value")?])
+}
+
+/// The variants of `group` as `convert` makes them, but for each the library cannot read, which stays whole. The
+/// library panics on a time past the year 262142, which Parquet and smeltr hold.
+fn converted(
+    group: &ArrayRef,
+    convert: impl Fn(&VariantArray) -> Result<VariantArray, ArrowError>,
+) -> Result<StructArray, ArrowError> {
+    let [metadata, value] = parts(group.as_struct())?;
+    let (keys, values) = (metadata.as_binary::<i32>(), value.as_binary::<i32>());
+    let unread: Vec<bool> = (0..group.len())
+        .map(|row| {
+            group.is_valid(row) && values.is_valid(row) && Variant::try_new(keys.value(row), values.value(row)).is_err()
+        })
+        .collect();
+    let unread = BooleanArray::from(unread);
+    let read = VariantArray::try_new(&arrow_select::nullif::nullif(group, &unread)?)?;
+    if (read.typed_value_column())
+        .is_some_and(|typed| (0..typed.len()).any(|row| unread.value(row) && typed.is_valid(row)))
+    {
+        return Err(ArrowError::NotYetImplemented(
+            "part of a shredded variant does not read".into(),
+        ));
+    }
+    let (fields, mut columns, _) = convert(&read)?.into_inner().into_parts();
+    let (at, field) = fields.find("value").expect("a variant group's value");
+    let whole = arrow_cast::cast(&value, field.data_type())?;
+    columns[at] = arrow_select::zip::zip(&unread, &whole, &columns[at])?;
+    StructArray::try_new(fields, columns, group.nulls().cloned())
 }
 
 /// The variants of `group`, a whole variant group, shredded: the parts of each that fit `shape` in typed columns.
 pub(crate) fn shredded(group: &ArrayRef, shape: &Arrow) -> ArrayRef {
-    let variants = VariantArray::try_new(group).expect("a variant group");
-    Arc::new((shred_variant(&variants, shape).expect("a shape of `shape`'s")).into_inner())
+    Arc::new(converted(group, |variants| shred_variant(variants, shape)).expect("a shape of `shape`'s"))
 }
 
 /// The type to shred variants like the first `rows` of `groups`, whole variant groups, into; `None` when they are best
@@ -82,9 +121,15 @@ pub(crate) fn shape<'a>(groups: impl Iterator<Item = &'a ArrayRef>, rows: usize,
     let mut seen = Seen::default();
     let mut left = rows;
     for group in groups {
-        let variants = VariantArray::try_new(group).expect("a variant group");
-        variants.iter().take(left).flatten().for_each(|v| seen.add(&v));
-        left = left.saturating_sub(variants.len());
+        let [metadata, value] = parts(group.as_struct()).expect("a variant group");
+        let (metadata, value) = (metadata.as_binary::<i32>(), value.as_binary::<i32>());
+        for row in (0..left.min(group.len())).filter(|&row| group.is_valid(row)) {
+            // One the library cannot read stays whole (`converted`).
+            if let Ok(v) = Variant::try_new(metadata.value(row), value.value(row)) {
+                seen.add(&v);
+            }
+        }
+        left = left.saturating_sub(group.len());
     }
     seen.shape(seen.values.div_ceil(10), columns)
 }
@@ -227,13 +272,6 @@ fn put_value(b: Encoded, keys: &BTreeMap<&str, u32>, out: &mut Vec<u8>) {
             primitive(out, DOUBLE);
             out.extend_from_slice(&v.to_le_bytes());
         }
-        // The library that shreds a variant, and reads it back for compaction, panics on a time this late or early.
-        Value::DateTime(v) if timestamp_us_to_datetime(v).is_none() => {
-            let mut text = Vec::new();
-            write_iso8601_micros_bare(v, &mut text);
-            out.push((text.len() as u8) << 2 | SHORT_STRING);
-            out.extend_from_slice(&text);
-        }
         Value::DateTime(v) => {
             primitive(out, TIMESTAMP_MICROS);
             out.extend_from_slice(&v.to_le_bytes());
@@ -327,7 +365,11 @@ pub(crate) mod tests {
         use parquet_variant::VariantMetadata;
         let dictionary = VariantMetadata::try_new(metadata).expect("valid metadata");
         assert!(dictionary.is_sorted(), "the dictionary is sorted, as its header says");
-        let v = Variant::try_new(metadata, value).expect("a valid variant");
+        let v = match Variant::try_new(metadata, value) {
+            // A time past the year 262142, which the reader does not hold: the bytes stand for the variant.
+            Err(ArrowError::CastError(_)) => return format!("unread {value:?}"),
+            v => v.expect("a valid variant"),
+        };
 
         fn text(v: &Variant<'_, '_>) -> String {
             match v {
@@ -365,11 +407,6 @@ pub(crate) mod tests {
         assert_eq!(encoded(&own(|o| variant::put_f64(o, 1.5))), "1.5");
         assert_eq!(encoded(&own(|o| variant::put_datetime(o, 1_000_001))), "ts:1000001");
         assert_eq!(encoded(&own(|o| variant::put_duration(o, 90))), "90");
-        // A time outside the years its reader holds is text.
-        for (micros, year) in [(i64::MIN, "-290308"), (i64::MAX, "294247")] {
-            let text = encoded(&own(|o| variant::put_datetime(o, micros)));
-            assert!(text.starts_with(&format!("\"{year}-")), "{text}");
-        }
         assert_eq!(encoded(&own(|o| variant::put_bytes(o, &[0, 1]))), "bin:[0, 1]");
         assert_eq!(encoded(&own(|o| variant::put_str(o, "hi"))), "\"hi\"");
         let long = "x".repeat(64);
@@ -482,6 +519,60 @@ pub(crate) mod tests {
             assert_eq!(taken, keys.map(|keys| keys.into_iter().map(String::from).collect()));
             assert_eq!(columns, if most == 2 { 2 } else { 0 });
         }
+    }
+
+    #[test]
+    fn a_variant_the_library_cannot_read_stays_whole() {
+        let object = |a: i64, time: i64| {
+            own(|o| {
+                let object = variant::begin_object(o);
+                variant::put_key(o, "a");
+                variant::put_i64(o, a);
+                variant::put_key(o, "t");
+                variant::put_datetime(o, time);
+                variant::end(o, object, 2);
+            })
+        };
+        // The year 294247 is past the last the library's time holds, and Parquet holds it.
+        let rows = [object(1, 0), object(2, i64::MAX), object(3, i64::MIN)];
+        let encoded: Vec<_> = rows.iter().map(|b| encode(Encoded::check(b))).collect();
+        let column = |part: fn(&(Vec<u8>, Vec<u8>)) -> &[u8]| -> ArrayRef {
+            Arc::new(arrow_array::BinaryArray::from_iter(
+                encoded.iter().map(|e| Some(part(e))).chain([None]),
+            ))
+        };
+        let Arrow::Struct(fields) = crate::io::parquet::variant_group() else {
+            unreachable!("a variant group is a struct")
+        };
+        let nullable: Fields = fields.iter().map(|f| f.as_ref().clone().with_nullable(true)).collect();
+        let group: ArrayRef = Arc::new(StructArray::new(
+            nullable,
+            vec![column(|e| &e.0), column(|e| &e.1)],
+            Some(vec![true, true, true, false].into()),
+        ));
+        let shape = shape([&group].into_iter(), 4, &mut 100).expect("the shape of the row that reads");
+        let shredded = shredded(&group, &shape);
+        let parts = shredded.as_struct();
+        let typed = parts.column_by_name("typed_value").unwrap();
+        let value = parts.column_by_name("value").unwrap();
+        assert_eq!(
+            (0..4).map(|row| typed.is_valid(row)).collect::<Vec<_>>(),
+            [true, false, false, false]
+        );
+        assert_eq!(
+            (0..4).map(|row| value.is_valid(row)).collect::<Vec<_>>(),
+            [false, true, true, false]
+        );
+
+        let whole = whole(&shredded, &fields).unwrap();
+        let (metadata, value) = (
+            whole.as_struct().column(0).as_binary::<i32>(),
+            whole.as_struct().column(1).as_binary::<i32>(),
+        );
+        for (row, (m, v)) in encoded.iter().enumerate() {
+            assert_eq!(read(metadata.value(row), value.value(row)), read(m, v));
+        }
+        assert!(whole.is_null(3));
     }
 
     fn shape_of(sample: ArrayRef) -> Option<Arrow> {

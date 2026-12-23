@@ -653,17 +653,16 @@ fn variant_tag(rng: &mut Rng, depth: usize) -> Tag<'static> {
 
 /// The variant `b` as `parquet_variant`'s reader writes what it reads of it: the type the spec holds each value in.
 fn spec_text(b: variant::Encoded) -> String {
+    let (metadata, value) = crate::io::parquet_variant::encode(b);
+    if parquet_variant::Variant::try_new(&metadata, &value).is_err() {
+        return read_variant(&metadata, &value);
+    }
     match variant::read(b) {
         Value::Null => "null".into(),
         Value::Bool(v) => v.to_string(),
         Value::I64(v) | Value::Duration(v) => v.to_string(),
         Value::F64(v) => format!("{v:?}"),
         Value::Str(s) => format!("{s:?}"),
-        Value::DateTime(v) if [i64::MIN, i64::MAX].contains(&v) => {
-            let mut text = Vec::new();
-            crate::ops::datetime::write_iso8601_micros_bare(v, &mut text);
-            format!("{:?}", String::from_utf8(text).unwrap())
-        }
         Value::DateTime(v) => format!("ts:{v}"),
         Value::Bytes(b) => format!("bin:{b:?}"),
         Value::Array(items) => format!("[{}]", items.map(spec_text).collect::<Vec<_>>().join(",")),
@@ -1222,7 +1221,7 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
 /// Another engine shreds the variants of that file in the shape of one of its values, and adds the file to the table.
 /// Once compaction rewrites the table's files, the table holds each variant as it was.
 fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
-    use parquet_variant_compute::{VariantArray, shred_variant, unshred_variant};
+    use parquet_variant_compute::VariantArray;
     let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
     let config = IcebergDestinationConfig {
         catalog: serve(fake.clone()),
@@ -1313,19 +1312,27 @@ fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> 
         let how = if shred { "shredded" } else { "written whole" };
         reached.push(format!("variants {how} as asked"));
     }
-    let variants = VariantArray::try_new(batch.column(at))
-        .and_then(|variants| unshred_variant(&variants))
-        .map_err(|e| e.to_string())?;
-    let present: Vec<usize> = (0..variants.len()).filter(|&row| variants.is_valid(row)).collect();
+    let Arrow::Struct(parts) = parquet::variant_group() else {
+        unreachable!("a variant group is a struct")
+    };
+    let whole = crate::io::parquet_variant::whole(batch.column(at), &parts).map_err(|e| e.to_string())?;
+    let variants = VariantArray::try_new(&whole).map_err(|e| e.to_string())?;
+    let bytes = |part: usize, row| whole.as_struct().column(part).as_binary::<i32>().value(row);
+    // Those the library reads: it panics on a time past the year 262142.
+    let present: Vec<usize> = (0..variants.len())
+        .filter(|&row| {
+            variants.is_valid(row) && parquet_variant::Variant::try_new(bytes(0, row), bytes(1, row)).is_ok()
+        })
+        .collect();
     let shape = match present.is_empty() {
         true => Arrow::Int64,
         false => shape_of(&variants.value(*rng.pick(&present))),
     };
-    let shredded = shred_variant(&variants, &shape).map_err(|e| format!("shredding as {shape}: {e}"))?;
+    let shredded = crate::io::parquet_variant::shredded(&whole, &shape);
     let mut fields = batch.schema().fields().to_vec();
     fields[at] = Arc::new((*fields[at]).clone().with_data_type(shredded.data_type().clone()));
     let mut arrays = batch.columns().to_vec();
-    arrays[at] = Arc::new(shredded.into_inner());
+    arrays[at] = shredded;
     let schema = Arc::new(ArrowSchema::new(fields));
     let batch = RecordBatch::try_new(schema.clone(), arrays).map_err(|e| e.to_string())?;
     let mut file = parquet::FileWriter::of_table(
