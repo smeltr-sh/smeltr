@@ -1024,7 +1024,7 @@ mod tests {
                     lake.roll_back(version);
                     reached.push("rollback");
                 }
-                (7, _) => {
+                (7, _) if worker.is_none() || expected.is_empty() => {
                     lake.replace(&format!("another {next}"));
                     if let Some(mut source) = worker.take() {
                         replaced(&mut source);
