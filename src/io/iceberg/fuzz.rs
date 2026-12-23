@@ -33,8 +33,8 @@ use std::time::Instant;
 use ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Date32Type, Float32Type, Float64Type, Int32Type, Int64Type, TimestampMicrosecondType};
-use arrow_array::{Array, RecordBatch, StructArray};
-use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
+use arrow_array::{Array, StructArray};
+use arrow_schema::DataType as Arrow;
 use futures_util::TryStreamExt;
 use iceberg::spec::PrimitiveLiteral;
 use object_store::memory::InMemory;
@@ -55,7 +55,7 @@ use crate::io::iceberg::metadata::{
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::parquet_variant::tests::read as read_variant;
 use crate::io::settings::{Compression, DestinationConfig, RecordOf, SecretRef, TableChanges};
-use crate::io::table::{ROW_GROUPS, uuid_bytes, uuid_text};
+use crate::io::table::{uuid_bytes, uuid_text};
 use crate::io::{Destination, OwnedRecord};
 use crate::plan::config::OtherKeys;
 
@@ -154,6 +154,7 @@ const COVERED: &[&str] = &[
     "table gc off",
     "snapshots expired",
     "files compacted",
+    "distinct values counted",
     "compacted after a deletion vector",
     "compacted after a position delete file",
     "compacted after an equality delete",
@@ -859,7 +860,7 @@ fn drive(
 
 /// A catalog client signed in as `config` says, with no proxy: the environment's would carry a loopback call away.
 fn client(config: &IcebergDestinationConfig, d: &DestinationConfig, secrets: &HeldSecrets) -> Catalog {
-    let auth = match &config.sign_in {
+    let auth = match &config.table.sign_in {
         CatalogSignIn::None => Auth::None,
         CatalogSignIn::Bearer(token) => Auth::Bearer(secrets.value(token).unwrap()),
         CatalogSignIn::ClientCredentials {
@@ -877,8 +878,8 @@ fn client(config: &IcebergDestinationConfig, d: &DestinationConfig, secrets: &He
     };
     let agent = ureq::Agent::config_builder().proxy(None).build().new_agent();
     Catalog::new(
-        config.catalog.clone(),
-        config.warehouse.clone(),
+        config.table.catalog.clone(),
+        config.table.warehouse.clone(),
         auth,
         agent,
         d.stall_after,
@@ -957,7 +958,7 @@ fn committer(
 ) -> Result<IcebergCommitter, IoError> {
     let mut catalog = client(config, d, secrets);
     let (loaded, schema) = open(&mut catalog, "d", config, record)?;
-    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
+    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table.name));
     // An open record's other keys are a column of the table under the setting's name, or none.
     let names: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
     let column = match (record, &config.other_keys) {
@@ -1054,7 +1055,10 @@ fn key_arrives(
 fn spec_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
     let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
     let config = IcebergDestinationConfig {
-        catalog: serve(fake.clone()),
+        table: IcebergTable {
+            catalog: serve(fake.clone()),
+            ..w.config.table.clone()
+        },
         file_interval: SHORT_INTERVAL,
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
@@ -1122,7 +1126,10 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
     use crate::io::iceberg::manifest::FileContent;
     let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
     let config = IcebergDestinationConfig {
-        catalog: serve(fake.clone()),
+        table: IcebergTable {
+            catalog: serve(fake.clone()),
+            ..w.config.table.clone()
+        },
         file_interval: SHORT_INTERVAL,
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
@@ -1203,7 +1210,7 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
     };
     commit_deletes(&mut other, &store, vec![delete]);
 
-    let rewritten = super::tests::compaction(&mut other, Maintenance::Daily, Instant::now() + Duration::from_secs(60))?;
+    let rewritten = super::tests::compaction(&mut other, Maintenance::Daily)?;
     if rewritten == 0 {
         return Err(format!("no files were compacted after {how}"));
     }
@@ -1220,15 +1227,16 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
     Ok(())
 }
 
-/// smeltr writes a file of variants, shredded when the table asks, by the keys of its first rows, as many as the table
-/// sets.
-/// Another engine shreds the variants of that file in the shape of one of its values, and adds the file to the table.
-/// Once compaction rewrites the table's files, the table holds each variant as it was.
+/// smeltr writes two files of variants, each shredded if the table asks for it at the time, by the keys of its first
+/// rows, as many as the table sets. Compaction makes them one, shredded if the table asks by then, and the table holds
+/// each variant as it was taken.
 fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
-    use parquet_variant_compute::VariantArray;
     let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
     let config = IcebergDestinationConfig {
-        catalog: serve(fake.clone()),
+        table: IcebergTable {
+            catalog: serve(fake.clone()),
+            ..w.config.table.clone()
+        },
         file_interval: SHORT_INTERVAL,
         other_keys: OtherKeys::default(),
         changes: TableChanges::ALL,
@@ -1239,181 +1247,106 @@ fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> 
     let (record, leaves) = (record_of(&columns, false), leaves(&columns));
     let open = || committer(&config, w.d, w.secrets, &record, &store, w.runtime).map_err(|e| format!("{e:?}"));
     open()?;
-    let (shred, sampled) = (rng.chance(2), 1 + rng.below(4));
+    // In a third of the seeds, one key is in each sampled row and another in each row after them. In another third,
+    // each row is an array.
+    let (kind, sampled) = (rng.below(3), 1 + rng.below(4) as i64);
+    let ask = |key: &str, value: String| {
+        let mut fake = fake.lock();
+        let table = fake.table.as_mut().expect("the table is made");
+        table.properties.insert(format!("write.parquet.{key}"), value);
+    };
+    ask("variant-inference-buffer-size", sampled.to_string());
     {
         let mut fake = fake.lock();
         let table = fake.table.as_mut().ok_or("no table was made")?;
-        (table.properties).insert("write.parquet.shred-variants".into(), shred.to_string());
-        (table.properties).insert(
-            "write.parquet.variant-inference-buffer-size".into(),
-            sampled.to_string(),
-        );
         table.format_version = 3;
         table.next_row_id = Some(0);
         let doc = table.schemas[0].fields.iter_mut().find(|f| f.name == "doc");
         doc.ok_or("the table has no doc")?.field_type = Type::Primitive(Primitive::Other("variant".into()));
     }
-    let mut dest = writer(&config, w.d, w.secrets, &record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
-    // In a third of the seeds, one key is in each sampled row and another in each row after them. In another third,
-    // each row is an array.
-    let kind = rng.below(3);
-    let keyed = kind == 0;
-    let rows: Vec<_> = (1..=1 + rng.below(12) as i64)
-        .map(|id| {
-            let doc = match kind {
-                0 => {
-                    let key = if id <= sampled as i64 { "sampled" } else { "later" };
-                    let fields = [(key, Tag::I64(id)), ("value", variant_tag(rng, 2))];
-                    encoded(&Tag::Object(fields.map(|(k, v)| (Cow::Borrowed(k), v)).into()))
-                }
-                1 => encoded(&Tag::Array(vec![Some(variant_tag(rng, 1))])),
-                _ if rng.chance(6) => Val::Null,
-                _ => value(rng, "variant"),
-            };
-            Some(BTreeMap::from([
-                ("id".to_string(), Val::Long(id)),
-                ("doc".to_string(), doc),
-            ]))
-        })
-        .collect();
-    let (refused, _) = drive_one(&mut dest, &record, &leaves, 1, &rows)?;
-    if !refused.is_empty() {
-        return Err(format!("rows {refused:?} were refused"));
-    }
-    drop(dest);
-
-    let mut other = open()?;
-    let held = |other: &IcebergCommitter| -> Result<Vec<(String, Vec<u8>)>, String> {
-        (super::tests::live_files(other).into_iter())
+    // For each file, the types of the typed columns that hold `doc`. `asked` says whether the table asked for that file
+    // to be shredded.
+    let shapes = |asked: &[bool]| -> Result<Vec<Arrow>, String> {
+        let reads = open()?;
+        let shapes = (super::tests::live_files(&reads).iter())
             .map(|entry| {
-                let key = other.fit.location.key_of(&entry.file_path)?;
-                let bytes = (w.runtime)
+                let key = reads.fit.location.key_of(&entry.file_path)?;
+                let file = (w.runtime)
                     .block_on(async { store.get(&key).await?.bytes().await })
                     .map_err(|e| format!("{}: {e}", entry.file_path))?;
-                Ok((entry.file_path, bytes.to_vec()))
+                let reader = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| e.to_string())?;
+                let Arrow::Struct(parts) = reader.schema().field_with_name("doc").unwrap().data_type().clone() else {
+                    return Err("doc is no variant group".to_string());
+                };
+                Ok(parts.find("typed_value").map(|(_, typed)| typed.data_type().clone()))
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        let typed: Vec<_> = shapes.iter().flatten().cloned().collect();
+        let shredded = asked.iter().filter(|&&shred| shred).count();
+        let keyed = |ty: &Arrow| format!("{ty}").contains("\"sampled\"") && !format!("{ty}").contains("\"later\"");
+        if shapes.len() != asked.len()
+            || typed.len() > shredded
+            || kind == 0 && (typed.len() != shredded || !typed.iter().all(keyed))
+        {
+            return Err(format!(
+                "by {sampled} rows, shredded {asked:?}, the files hold {shapes:?}"
+            ));
+        }
+        Ok(typed)
     };
-    let (_, whole) = held(&other)?.pop().ok_or("the table has no file")?;
-    let mut expected = file_rows(whole.clone(), &leaves)?;
-    expected.extend(expected.clone());
-    let batch = ParquetRecordBatchReaderBuilder::try_new(tokio_util::bytes::Bytes::from(whole))
-        .and_then(|reader| reader.build())
-        .map_err(|e| e.to_string())?
-        .next()
-        .ok_or("the file has no row")?
-        .map_err(|e| e.to_string())?;
-    let at = batch.schema().index_of("doc").map_err(|e| e.to_string())?;
-    let shredded = format!("{:?}", batch.column(at).data_type());
-    if shredded.contains("typed_value") && !shred
-        || keyed && (shredded.contains("\"sampled\"") != shred || shredded.contains("\"later\""))
-    {
-        return Err(format!(
-            "variants are written as {shredded}, shredded {shred} by {sampled} rows"
-        ));
-    }
-    if keyed {
-        let how = if shred { "shredded" } else { "written whole" };
-        reached.push(format!("variants {how} as asked"));
-    }
-    let Arrow::Struct(parts) = parquet::variant_group() else {
-        unreachable!("a variant group is a struct")
-    };
-    let whole = crate::io::parquet_variant::whole(batch.column(at), &parts).map_err(|e| e.to_string())?;
-    let variants = VariantArray::try_new(&whole).map_err(|e| e.to_string())?;
-    let bytes = |part: usize, row| whole.as_struct().column(part).as_binary::<i32>().value(row);
-    // Those the library reads: it panics on a time past the year 262142.
-    let present: Vec<usize> = (0..variants.len())
-        .filter(|&row| {
-            variants.is_valid(row) && parquet_variant::Variant::try_new(bytes(0, row), bytes(1, row)).is_ok()
-        })
-        .collect();
-    let shape = match present.is_empty() {
-        true => Arrow::Int64,
-        false => shape_of(&variants.value(*rng.pick(&present))),
-    };
-    let shredded = crate::io::parquet_variant::shredded(&whole, &shape);
-    let mut fields = batch.schema().fields().to_vec();
-    fields[at] = Arc::new((*fields[at]).clone().with_data_type(shredded.data_type().clone()));
-    let mut arrays = batch.columns().to_vec();
-    arrays[at] = shredded;
-    let schema = Arc::new(ArrowSchema::new(fields));
-    let batch = RecordBatch::try_new(schema.clone(), arrays).map_err(|e| e.to_string())?;
-    let mut file = parquet::FileWriter::of_table(
-        schema,
-        &w.config.compression.into(),
-        &parquet_annotations(&other.fit.schema),
-        None,
-        ROW_GROUPS,
-    );
-    file.write_batch(batch.clone());
-    let (bytes, _) = file.finish();
-    let partition = Partition {
-        table: None,
-        part: 0,
-        path: Vec::new(),
-        values: Vec::new(),
-    };
-    let path = other.file_path(&partition, &objects::object_id());
-    let added = DataFile {
-        path: path.clone(),
-        partition,
-        size_bytes: bytes.len() as u64,
-        record_count: batch.num_rows() as u64,
-        metadata: None,
-    };
-    super::compact::tests::put(&store, &path, bytes);
-    other.commit(&[added]).map_err(|e| format!("{e:?}"))?;
 
-    let rewritten = super::tests::compaction(&mut other, Maintenance::Daily, Instant::now() + Duration::from_secs(60))?;
+    let asked = [rng.chance(2), rng.chance(2)];
+    let mut taken = BTreeMap::new();
+    for (file, shred) in asked.iter().enumerate() {
+        ask("shred-variants", shred.to_string());
+        let rows: Vec<_> = (1..=1 + rng.below(12) as i64)
+            .map(|row| {
+                let doc = match kind {
+                    0 => {
+                        let key = if row <= sampled { "sampled" } else { "later" };
+                        let fields = [(key, Tag::I64(row)), ("value", variant_tag(rng, 2))];
+                        encoded(&Tag::Object(fields.map(|(k, v)| (Cow::Borrowed(k), v)).into()))
+                    }
+                    1 => encoded(&Tag::Array(vec![Some(variant_tag(rng, 1))])),
+                    _ if rng.chance(6) => Val::Null,
+                    _ => value(rng, "variant"),
+                };
+                let id = file as i64 * 100 + row;
+                let row = BTreeMap::from([("id".to_string(), Val::Long(id)), ("doc".to_string(), doc)]);
+                taken.insert(id, row.clone());
+                Some(row)
+            })
+            .collect();
+        let mut dest = writer(&config, w.d, w.secrets, &record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
+        let (refused, _) = drive_one(&mut dest, &record, &leaves, 1, &rows)?;
+        if !refused.is_empty() {
+            return Err(format!("rows {refused:?} were refused"));
+        }
+    }
+    let written = shapes(&asked)?;
+
+    let rewritten = super::tests::compaction(&mut open()?, Maintenance::Daily)?;
     if rewritten != 1 {
         return Err(format!(
-            "{rewritten} groups were compacted, of a file shredded as {shape}"
+            "{rewritten} groups were compacted, of files shredded as {written:?}"
         ));
     }
-    let mut kept = Vec::new();
-    for (_, bytes) in held(&other)? {
-        kept.extend(file_rows(bytes, &leaves)?);
+    shapes(&asked[1..])?;
+    check_table(&fake, &store, w.runtime, &leaves, &[], &taken, reached)
+        .map_err(|e| format!("after compaction of files shredded as {written:?}: {e}"))?;
+    if kind == 0 {
+        let how = if asked[1] { "shredded" } else { "written whole" };
+        reached.push(format!("variants {how} as asked"));
     }
-    let by_text = |row: &BTreeMap<String, Val>| format!("{row:?}");
-    kept.sort_by_key(by_text);
-    expected.sort_by_key(by_text);
-    if kept != expected {
-        return Err(format!(
-            "after compaction of a file shredded as {shape}, the table holds {kept:?}, not {expected:?}"
-        ));
-    }
-    reached.push(format!(
-        "compacted variants shredded as {}",
-        match shape {
+    reached.extend(written.iter().map(|shape| {
+        let shape = match shape {
             Arrow::Struct(_) => "an object",
             Arrow::List(_) => "an array",
             _ => "a scalar",
-        }
-    ));
+        };
+        format!("compacted variants shredded as {shape}")
+    }));
     Ok(())
-}
-
-/// The type whose columns hold all of `v`, for shredding variants like it.
-fn shape_of(v: &parquet_variant::Variant) -> Arrow {
-    use parquet_variant::Variant;
-    match v {
-        Variant::BooleanTrue | Variant::BooleanFalse => Arrow::Boolean,
-        Variant::Double(_) => Arrow::Float64,
-        Variant::TimestampMicros(_) => Arrow::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("UTC".into())),
-        Variant::Binary(_) => Arrow::Binary,
-        Variant::String(_) | Variant::ShortString(_) => Arrow::Utf8,
-        Variant::List(items) if !items.is_empty() => {
-            Arrow::List(Arc::new(Field::new("element", shape_of(&items.get(0).unwrap()), true)))
-        }
-        Variant::Object(fields) if !fields.is_empty() => Arrow::Struct(
-            fields
-                .iter()
-                .map(|(key, v)| Field::new(key, shape_of(&v), true))
-                .collect(),
-        ),
-        _ => Arrow::Int64,
-    }
 }
 
 /// Ages the table's files as the seed draws, plants files that are not the table's (under a sibling of its data path,
@@ -1430,7 +1363,10 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
         Arc::new(crate::io::delta::Aged::default()),
     );
     let config = IcebergDestinationConfig {
-        catalog: serve(fake.clone()),
+        table: IcebergTable {
+            catalog: serve(fake.clone()),
+            ..w.config.table.clone()
+        },
         file_interval: SHORT_INTERVAL,
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
@@ -1479,7 +1415,7 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
     other.fit.objects.store = aged.clone();
     // After compaction, only older snapshots reference the files it replaced.
     if rng.chance(2) {
-        super::tests::compaction(&mut other, Maintenance::Daily, Instant::now() + Duration::from_secs(60))?;
+        super::tests::compaction(&mut other, Maintenance::Daily)?;
     }
 
     let fit = &other.fit;
@@ -1531,9 +1467,7 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
     let ages = aged.aged.lock().clone();
     let kept_old = (listed.iter()).any(|key| !unreached.iter().any(|(k, _)| k == key) && ages[key] >= 3);
 
-    other
-        .maintainer()
-        .maintain(Maintenance::Daily, Instant::now() + Duration::from_secs(60));
+    other.maintainer().maintain(Maintenance::Daily);
 
     let after: Vec<String> = (w.runtime.block_on(store.list(None).try_collect::<Vec<_>>()))
         .map_err(|e| e.to_string())?
@@ -1737,7 +1671,10 @@ impl Asked {
         let fake = Arc::new(Mutex::new(fake));
         let store = Arc::new(InMemory::new());
         let config = IcebergDestinationConfig {
-            catalog: serve(fake.clone()),
+            table: IcebergTable {
+                catalog: serve(fake.clone()),
+                ..w.config.table.clone()
+            },
             other_keys: OtherKeys::default(),
             changes: TableChanges::ALL,
             partition_by: partition_by.iter().map(|term| term.to_string()).collect(),
@@ -2098,8 +2035,11 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                 .or_insert_with(|| (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new())))
                 .clone();
             let config = IcebergDestinationConfig {
-                table: table.to_string(),
-                catalog: serve(fake),
+                table: IcebergTable {
+                    name: table.to_string(),
+                    catalog: serve(fake),
+                    ..config.table.clone()
+                },
                 changes: TableChanges {
                     auto_create: table != "gone",
                     ..config.changes
@@ -2111,7 +2051,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
         }
     };
     let tables = Tables {
-        default: config.table.clone(),
+        default: config.table.name.clone(),
         records: Records::from([(RecordOf::Route(0), record.clone())]),
         open: Box::new(open),
     };
@@ -2129,7 +2069,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
     let mut next_id = 1i64;
     // The third batch names `two` again after a batch that did not, which closed it. The first names each table.
     let plans: [&[Option<&str>]; 3] = [
-        &[None, Some(&config.table), Some("two"), Some("three"), Some("gone")],
+        &[None, Some(&config.table.name), Some("two"), Some("three"), Some("gone")],
         &[None, Some("three")],
         &[Some("two")],
     ];
@@ -2146,7 +2086,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             if name == Some("gone") {
                 refused.push(i);
             } else {
-                let table = taken.entry(name.unwrap_or(&config.table).to_string()).or_default();
+                let table = taken.entry(name.unwrap_or(&config.table.name).to_string()).or_default();
                 table.insert(next_id, row.clone());
             }
             next_id += 1;
@@ -2184,7 +2124,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             "`two`, closed after a batch without it, was not opened again: {asked:?}"
         ));
     }
-    if asked.iter().filter(|t| **t == config.table).count() != 1 {
+    if asked.iter().filter(|t| **t == config.table.name).count() != 1 {
         return Err(format!("a row naming the default table opened it again: {asked:?}"));
     }
     for (table, rows) in &taken {
@@ -2276,11 +2216,8 @@ fn read_cell(columns: &StructArray, path: &str, kind: &str, mut row: usize) -> R
         // As `spec_text`, where the table holds a variant; else as a string.
         "variant" => match array.as_struct_opt() {
             Some(_) => {
-                let Arrow::Struct(parts) = parquet::variant_group() else {
-                    unreachable!("a variant group is a struct")
-                };
-                let whole = crate::io::parquet_variant::whole(&array.slice(0, array.len()), &parts)
-                    .map_err(|e| e.to_string())?;
+                let whole =
+                    crate::io::parquet_variant::whole(&array.slice(0, array.len())).map_err(|e| e.to_string())?;
                 let v = whole.as_struct();
                 let (metadata, value) = (v.column(0).as_binary::<i32>(), v.column(1).as_binary::<i32>());
                 Val::Str(read_variant(metadata.value(row), value.value(row)))
@@ -2344,7 +2281,8 @@ fn metrics_as_asked(
     };
     // A map's own id names no column of a file: its key's and its value's do.
     for (leaf, kind) in leaves.iter().filter(|(_, kind)| *kind != "map") {
-        let Some(field) = schema.field_by_name(leaf) else {
+        // The columns a variant is written in have no ids to keep statistics by.
+        let Some(field) = schema.field_by_name(leaf).filter(|f| !f.field_type.is_variant()) else {
             continue;
         };
         let mode = (property(&format!("column.{leaf}")).or(property("default"))).unwrap_or(
@@ -2642,6 +2580,38 @@ fn mapped<F: std::borrow::Borrow<iceberg::spec::MappedField>>(
     Ok(())
 }
 
+/// Checks that the newest statistics count `rows` distinct values in `id`. Every row written has a different `id`, so
+/// each commit added its rows' sketch to the counts before it.
+fn counted_as_written(
+    table: &TableMetadata,
+    schema: &Schema,
+    get: &impl Fn(&str) -> Result<Vec<u8>, String>,
+    rows: usize,
+    reached: &mut Vec<String>,
+) -> Result<(), String> {
+    let current = table.current_snapshot().map(|s| s.snapshot_id);
+    let listed = statistics::listed(table, current);
+    let Some(path) = listed.first().map(|entry| entry.path.as_str()) else {
+        return Ok(());
+    };
+    let id = (schema.fields.iter())
+        .find(|f| f.name == "id")
+        .ok_or("the table has no id column")?
+        .id;
+    let blobs = puffin::read(&get(path)?).map_err(|e| format!("{path}: {e}"))?;
+    let blob = (blobs.iter().find(|b| b.metadata.fields == [id])).ok_or(format!("{path}: no sketch of id"))?;
+    let ndv: f64 = (blob.metadata.properties.get("ndv").and_then(|n| n.parse().ok()))
+        .ok_or(format!("{path}: the sketch of id has no ndv"))?;
+    // A sketch is exact up to its 4096 entries, and within a few percent past them.
+    if (ndv - rows as f64).abs() > rows as f64 * 0.05 {
+        return Err(format!(
+            "the table's statistics count {ndv} distinct ids, and {rows} rows were written"
+        ));
+    }
+    reached.push("distinct values counted".into());
+    Ok(())
+}
+
 fn check_table(
     fake: &Arc<Mutex<Fake>>,
     store: &Arc<InMemory>,
@@ -2701,6 +2671,7 @@ fn check_table(
             .map(|b| b.to_vec())
             .map_err(|e| format!("{uri}: {e}"))
     };
+    counted_as_written(&table, schema, &get, taken.len(), reached)?;
     let mut seen: BTreeMap<i64, usize> = BTreeMap::new();
     // Each live file's row ids, where the table tracks row lineage: [first, end).
     let mut row_ids: Vec<(i64, i64, String)> = Vec::new();
@@ -2994,13 +2965,15 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let each = matches!(other_keys, OtherKeys::Each);
     let mut config = IcebergDestinationConfig {
         other_keys,
-        catalog: url.clone(),
-        warehouse,
-        sign_in,
-        namespace,
-        table: rng.pick(&["web", "t", "Web Logs", "ünï", "x+y"]).to_string(),
+        table: IcebergTable {
+            catalog: url.clone(),
+            warehouse,
+            sign_in,
+            namespace,
+            name: rng.pick(&["web", "t", "Web Logs", "ünï", "x+y"]).to_string(),
+            storage: None,
+        },
         partition_by: partition_by.clone(),
-        storage: None,
         compression,
         in_flight,
         max_object_bytes,
@@ -3014,6 +2987,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             // snapshot.
             maintain_table: seed % 10 != 6,
         },
+        count_distinct_values: seed % 9 != 4,
     };
     let mut d = DestinationConfig {
         id: crate::core::id::DestId::new(0),
@@ -3640,6 +3614,23 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         .map(|(leaf, kind)| (leaf.clone(), narrow.get(leaf).copied().unwrap_or(kind)))
         .collect();
     check_table(&fake, &store, &runtime, &read, &lacked, &taken, reached)?;
+    if config.count_distinct_values && !taken.is_empty() {
+        let fake = fake.lock();
+        let table = fake.table.as_ref().ok_or("no table was made")?;
+        // Every snapshot the destination commits has an entry, a compaction's too, and its commit removes the entry
+        // it read.
+        let current = table.current_snapshot().map(|s| s.snapshot_id);
+        let entries = table.other.get("statistics").and_then(serde_json::Value::as_array);
+        let on: Vec<Option<i64>> = (entries.into_iter().flatten())
+            .map(|entry| entry["snapshot-id"].as_i64())
+            .collect();
+        if on != [current] {
+            return Err(format!(
+                "the table's statistics entries are on the snapshots {on:?}, and only the current one, {current:?}, \
+                 should have one"
+            ));
+        }
+    }
     if !config.changes.maintain_table || !assigned {
         let fake = fake.lock();
         let table = fake.table.as_ref().ok_or("no table was made")?;
@@ -3709,7 +3700,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         }
         reached.push("scope".into());
     }
-    if let Some(warehouse) = &config.warehouse {
+    if let Some(warehouse) = &config.table.warehouse {
         if !fake
             .configs
             .iter()

@@ -97,6 +97,7 @@ const OPTIONS: &[&str] = &[
     "identity-reused",
     "key-never-expires",
     "key-expires",
+    "key-expires-by-default",
     "key-zero-days-refused",
     "key-not-key-account-refused",
     "key-disabled-account-refused",
@@ -941,8 +942,17 @@ async fn key(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Covera
     }
 
     let (by, credential) = actor(leader, model, rng, cov);
-    let days: Option<u32> = *rng.pick(&[None, Some(0), Some(1), Some(30)]);
-    let body = json!({ "label": "fuzz", "expiresInDays": days });
+    let (mut body, days): (Value, Option<u32>) = rng
+        .pick(&[
+            // Left out, it is the leader's default, 90.
+            (json!({}), Some(90)),
+            (json!({ "expiresInDays": null }), None),
+            (json!({ "expiresInDays": 0 }), Some(0)),
+            (json!({ "expiresInDays": 1 }), Some(1)),
+            (json!({ "expiresInDays": 30 }), Some(30)),
+        ])
+        .clone();
+    body["label"] = "fuzz".into();
     let target = format!("/api/accounts/{id}/keys");
     let (status, answer) = leader.send(false, &credential, "POST", &target, Some(&body)).await;
     let account = &mut model.accounts[i];
@@ -968,7 +978,9 @@ async fn key(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Covera
             "a key for {days:?} days expires at {expires_at:?}, not {want:?}"
         ));
     }
-    cov.reach(if days.is_some() {
+    cov.reach(if days == Some(90) {
+        "key-expires-by-default"
+    } else if days.is_some() {
         "key-expires"
     } else {
         "key-never-expires"

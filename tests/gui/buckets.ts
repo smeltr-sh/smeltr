@@ -5,7 +5,7 @@ import type net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-/** A fake S3 on loopback that answers what a source that lists a bucket or reads a Delta table asks: ListObjectsV2
+/** A fake S3 on loopback that answers what a source that lists a bucket or reads a table asks: ListObjectsV2
  * and GetObject, path style, over `objects`. It checks no signature, but a worker signs with something: the keys
  * `start` leaves in this process's environment for the workers started after it, rather than the host's instance
  * metadata, which is not here to answer. */
@@ -90,21 +90,42 @@ const escape = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').rep
 const error = (code: string) =>
   `<?xml version="1.0" encoding="UTF-8"?><Error><Code>${code}</Code></Error>`;
 
-/** The bucket `DELTA_OBJECTS` holds, and its Delta table's location. */
-export const DELTA_LOCATION = 's3://lake/orders';
-
-/** A Delta table of three orders that Trino wrote in two commits (`fixtures/delta-orders`), as a bucket's objects. */
-export const DELTA_OBJECTS: [string, Map<string, Buffer>] = (() => {
-  const root = fileURLToPath(new URL('./fixtures/delta-orders', import.meta.url));
+/** The files under `fixtures/<fixture>`, as a bucket's objects under `prefix`. */
+const objects = (fixture: string, prefix: string) => {
+  const root = fileURLToPath(new URL(`./fixtures/${fixture}`, import.meta.url));
   const files = (fs.readdirSync(root, { recursive: true }) as string[])
     .map((f) => [f, path.join(root, f)])
     .filter(([, at]) => fs.statSync(at).isFile())
-    .map(([f, at]) => [`orders/${f.split(path.sep).join('/')}`, fs.readFileSync(at)] as const);
-  return ['lake', new Map(files)];
-})();
+    .map(([f, at]) => [`${prefix}/${f.split(path.sep).join('/')}`, fs.readFileSync(at)] as const);
+  return new Map(files);
+};
 
-/** The fields Read columns fills from that table. */
-export const DELTA_FIELDS = [
+/** The location of the Delta table that `DELTA_BUCKET` holds. */
+export const DELTA_LOCATION = 's3://lake/orders';
+
+/** A Delta table of three orders that Trino wrote in two commits. */
+export const DELTA_BUCKET: [string, Map<string, Buffer>] = [
+  'lake',
+  objects('delta-orders', 'orders'),
+];
+
+const ICEBERG = objects('iceberg-orders', 'gui_shop/orders');
+
+/** An Iceberg table of the same orders that Trino wrote in two commits, in the bucket its metadata names, and the REST
+ * catalog that serves it as `shop.orders`: each answer an object of the bucket `catalog`, by its path. */
+export const ICEBERG_BUCKETS: [string, Map<string, Buffer>][] = [
+  ['iceberg-live', ICEBERG],
+  [
+    'catalog',
+    new Map([
+      ['v1/config', Buffer.from('{"defaults":{},"overrides":{}}')],
+      ['v1/namespaces/shop/tables/orders', ICEBERG.get('gui_shop/orders/table.json')!],
+    ]),
+  ],
+];
+
+/** The fields Read columns fills from either table. */
+export const ORDERS_FIELDS = [
   { name: 'order_id', type: 'i64' },
   { name: 'placed_at', type: 'datetime' },
   { name: 'customer', type: 'variant' },

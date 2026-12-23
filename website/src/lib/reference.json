@@ -3502,7 +3502,7 @@
       "name": "__source.bucket",
       "type": "str",
       "setBy": "source",
-      "what": "The bucket, or Azure container, the record's object is in. For a table source, the table: its location, or its Unity Catalog name."
+      "what": "The bucket, or Azure container, the record's object is in. For a table source, the table: a Delta table's location or Unity Catalog name, or an Iceberg table's namespace and name."
     },
     {
       "name": "__source.key",

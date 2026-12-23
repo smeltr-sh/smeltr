@@ -82,7 +82,10 @@ impl Expiry {
 
 /// Returns the snapshot `from` and its ancestors, newest first, as far as the table holds them. A parent seen before
 /// ends the line, so metadata that loops cannot make the writer loop.
-fn ancestors<'a>(by_id: &'a HashMap<i64, &'a Snapshot>, from: i64) -> impl Iterator<Item = &'a Snapshot> + 'a {
+pub(super) fn ancestors<'a>(
+    by_id: &'a HashMap<i64, &'a Snapshot>,
+    from: i64,
+) -> impl Iterator<Item = &'a Snapshot> + 'a {
     let mut seen = HashSet::new();
     std::iter::successors(by_id.get(&from).copied(), |s| {
         s.parent_snapshot_id.and_then(|p| by_id.get(&p).copied())

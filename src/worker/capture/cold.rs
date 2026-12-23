@@ -1,6 +1,10 @@
 use crate::core::buffer::BufferPool;
 use crate::core::column::DataType;
+use crate::io::delta::source::DeltaLog;
+use crate::io::iceberg::source::IcebergLog;
+use crate::io::settings::{SourceKind, TableSourceConfig};
 use crate::io::sql_source::Described;
+use crate::io::table_source::{self, SourceTable};
 use crate::io::{DecodedBatch, SourceRecord};
 use crate::plan::fields::SourceMeta;
 use std::sync::Arc;
@@ -90,8 +94,10 @@ pub fn run_cold_capture(
     if cold.config.kind.sql().is_some() {
         return run_sql_capture(&cold, registry, secrets);
     }
-    if let Some(table) = crate::config_file::delta_table(&cold.config) {
-        return run_table_capture(&cold, registry, secrets, table);
+    match crate::config_file::source_kind(&cold.config) {
+        SourceKind::Delta(table) => return run_table_capture::<DeltaLog>(&cold, registry, secrets, table),
+        SourceKind::Iceberg(table) => return run_table_capture::<IcebergLog>(&cold, registry, secrets, table),
+        _ => {}
     }
 
     let loaded = match source_config_of(cold.config.clone()) {
@@ -419,60 +425,60 @@ fn every_field(described: &[Described]) -> Vec<(String, DataType)> {
         .collect()
 }
 
-/// Read columns: the capture of a source that reads a table, `table` as its author has it now.
-fn run_table_capture(
+/// Read columns: the capture of a source that reads a table, `config` as its author has it now.
+fn run_table_capture<T: SourceTable>(
     cold: &Cold,
     registry: &Arc<crate::metrics::Metrics>,
     secrets: &crate::io::secrets::HeldSecrets,
-    table: crate::io::settings::DeltaSourceConfig,
+    config: TableSourceConfig<T::At>,
 ) {
-    use crate::io::delta::source::DeltaLog;
     let mut secrets = secrets.clone();
     secrets.take(cold.admitted.invitation.secrets.clone());
-    let table = crate::io::settings::DeltaSourceConfig {
+    let config = TableSourceConfig {
         start: crate::io::settings::StartPosition::Earliest,
         // It ends once a look finds nothing more, which a receive answers after waiting this long for the next look.
         poll_interval: POLL_TIMEOUT,
-        ..table
+        ..config
     };
     // A capture's source holds only its reserve.
     let bank = crate::memory_bank::MemoryBank::new(0);
     let opened = crate::io::objects::runtime()
-        .and_then(|runtime| DeltaLog::open(&table, cold.config.loaded_tls().as_ref(), &secrets, &bank, runtime));
+        .and_then(|runtime| T::connect(&config, cold.config.loaded_tls().as_ref(), &secrets, &bank, runtime));
     match opened {
-        Ok(log) => run_table_capture_on(cold, registry, log, table, &bank),
+        Ok(table) => run_table_capture_on(cold, registry, table, config, &bank),
         Err(e) => cold.fail(format!("opening the source failed: {e}")),
     }
 }
 
-/// `run_table_capture` once `table`'s log is open. It reports the table's columns beside its first rows, and reads
+/// `run_table_capture` once `table` is open. It reports the table's columns beside its first rows, and reads
 /// every column when the source declares no fields yet.
-fn run_table_capture_on(
+fn run_table_capture_on<T: SourceTable>(
     cold: &Cold,
     registry: &Arc<crate::metrics::Metrics>,
-    log: crate::io::delta::source::DeltaLog,
-    table: crate::io::settings::DeltaSourceConfig,
+    table: T,
+    config: TableSourceConfig<T::At>,
     bank: &Arc<crate::memory_bank::MemoryBank>,
 ) {
-    let described = match log.describe() {
+    let described = match table.describe() {
         Ok(described) => described,
         Err(why) => return cold.fail(why),
     };
-    let declares_none = declares_none(table.fields.iter().map(|(name, _)| name.as_str()), &described);
+    let declares_none = declares_none(config.fields.iter().map(|(name, _)| name.as_str()), &described);
     let (fields, meta) = if declares_none {
         let fields = every_field(&described);
-        match SourceMeta::DELTA.declaring(fields.clone()) {
+        match T::META.declaring(fields.clone()) {
             Ok(meta) => (fields.into(), meta),
             Err(why) => return cold.fail(format!("the table's columns cannot be fields: {why}")),
         }
     } else {
-        (table.fields, table.meta)
+        (config.fields, config.meta)
     };
     // A capture commits nothing, so its source keeps no ledger.
-    let mut source = match crate::io::delta::source::source(log.reading(fields), bank, &std::env::temp_dir()) {
-        Ok(source) => source,
-        Err(e) => return cold.fail(format!("opening the source failed: {e}")),
-    };
+    let mut source =
+        match table_source::source(table.reading(fields), config.poll_interval, bank, &std::env::temp_dir()) {
+            Ok(source) => source,
+            Err(e) => return cold.fail(format!("opening the source failed: {e}")),
+        };
     cold.describe(&described, None, declares_none.then(|| meta.clone()));
     let metrics = crate::metrics::MetricsHandle::new(registry.clone(), CAPTURE_LABEL);
     let read_once = crate::io::object_source::ObjectSource::read_once;
@@ -889,9 +895,12 @@ mod tests {
             "id": "log", "type": "delta", "location": "s3://b/t", "fields": fields
         }))
         .unwrap();
-        let table = crate::io::settings::DeltaSourceConfig {
+        let SourceKind::Delta(table) = crate::config_file::source_kind(&source) else {
+            panic!("a Delta source reads a Delta table");
+        };
+        let table = TableSourceConfig {
             poll_interval: Duration::ZERO,
-            ..crate::config_file::delta_table(&source).unwrap()
+            ..table
         };
         let captures = Arc::new(with_room());
         let read = CaptureInvitation {

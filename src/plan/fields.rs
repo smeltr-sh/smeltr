@@ -484,6 +484,9 @@ impl SourceMeta {
     /// What a Delta source's record carries before it declares its fields, which every one does.
     pub(crate) const DELTA: SourceMeta = SourceMeta::new("delta", PAYLOAD_RECORD, TABLE_FIELDS);
 
+    /// What an Iceberg source's record carries: the same.
+    pub(crate) const ICEBERG: SourceMeta = SourceMeta::new("iceberg", PAYLOAD_RECORD, TABLE_FIELDS);
+
     /// What an HTTP receiver's record carries: the address of the sender that delivered it.
     pub const HTTP_RECEIVER: SourceMeta = SourceMeta::new("httpReceiver", PAYLOAD_RECORD, RECEIVER_FIELDS);
 
@@ -546,6 +549,7 @@ impl SourceMeta {
             SourceMeta::POSTGRES,
             SourceMeta::MYSQL,
             SourceMeta::DELTA,
+            SourceMeta::ICEBERG,
             SourceMeta::HTTP_RECEIVER,
             SourceMeta::HEC_RECEIVER,
             SourceMeta::S2S_RECEIVER,

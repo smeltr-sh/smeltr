@@ -11,12 +11,16 @@
 //! - every live data file in the bucket, and every data file in the bucket live;
 //! - a current snapshot whose summary counts every row.
 //!
+//! Unless the case expires snapshots, an Iceberg source reads the table from its first commit on, beside the writers
+//! and the maintenance. It must send each delivered row once, with the values it was delivered with.
+//!
 //! Point it at `POLARIS_TEST_URL` and `SEAWEEDFS_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a missing one
 //! fails rather than skips.
 
 use crate::harness;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::iceberg_read_back;
+use crate::harness::table_source;
 use crate::live;
 use smeltr::io::settings::GzipLevel;
 
@@ -33,8 +37,8 @@ use smeltr::io::iceberg::transform::{partition_name, partition_term};
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    AccessKey, AwsSignIn, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, S3Access, SecretRef,
-    TableChanges,
+    AccessKey, AwsSignIn, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, IcebergTable,
+    S3Access, SecretRef, TableChanges,
 };
 use smeltr::io::table::Maintenance;
 use smeltr::io::{Destination, OwnedRecord};
@@ -490,6 +494,7 @@ fn live_generated_tables_hold_every_row_once() {
             "table maintained",
             "files compacted",
             "snapshots expired",
+            "read by a source",
         ]
         .map(String::from),
     );
@@ -521,6 +526,9 @@ fn live_generated_tables_hold_every_row_once() {
         if seen.compacted {
             coverage.reach("files compacted");
         }
+        if !case.expire {
+            coverage.reach("read by a source");
+        }
         if seen.expired {
             coverage.reach("snapshots expired");
         }
@@ -548,31 +556,34 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
 
     let config = IcebergDestinationConfig {
         other_keys: Default::default(),
-        catalog: polaris.catalog(),
-        warehouse: Some(live::POLARIS_CATALOG.to_string()),
-        sign_in: CatalogSignIn::ClientCredentials {
-            token_url: None,
-            client_id: principal.0.clone(),
-            client_secret: stored("client-secret"),
-            scope: Some(live::POLARIS_SCOPE.to_string()),
-        },
-        namespace: namespace.clone(),
-        table: case.table.clone(),
-        partition_by: case.partition_by.clone(),
-        storage: case.names_keys.then(|| S3Access {
-            region: Some("us-east-1".to_string()),
-            endpoint: Some(s3.to_string()),
-            auth_endpoint: None,
-            sign_in: AwsSignIn::Key(AccessKey {
-                id: stored("key-id"),
-                secret: stored("key"),
+        table: IcebergTable {
+            catalog: polaris.catalog(),
+            warehouse: Some(live::POLARIS_CATALOG.to_string()),
+            sign_in: CatalogSignIn::ClientCredentials {
+                token_url: None,
+                client_id: principal.0.clone(),
+                client_secret: stored("client-secret"),
+                scope: Some(live::POLARIS_SCOPE.to_string()),
+            },
+            namespace: namespace.clone(),
+            name: case.table.clone(),
+            storage: case.names_keys.then(|| S3Access {
+                region: Some("us-east-1".to_string()),
+                endpoint: Some(s3.to_string()),
+                auth_endpoint: None,
+                sign_in: AwsSignIn::Key(AccessKey {
+                    id: stored("key-id"),
+                    secret: stored("key"),
+                }),
             }),
-        }),
+        },
+        partition_by: case.partition_by.clone(),
         compression: case.compression,
         in_flight: case.in_flight,
         max_object_bytes: case.max_object_bytes,
         file_interval: case.file_interval,
         changes: case.changes,
+        count_distinct_values: true,
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([
@@ -622,6 +633,9 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
         drive(d.as_mut(), &plan, has_tags(columns), std::slice::from_ref(batch));
         sent.extend(batch.rows.iter().map(|r| (id_of(r), r.clone())));
     }
+    for batch in case.writers.iter().flatten() {
+        sent.extend(batch.rows.iter().map(|r| (id_of(r), r.clone())));
+    }
     let mut writers: Vec<_> = case.writers.iter().map(|_| build(&config, &case.columns)).collect();
     let written = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -645,7 +659,20 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
             }
             retention_set || keep_two_snapshots(polaris, &namespace, &case.table)
         });
-        let drove: Vec<_> = driving.into_iter().map(|d| d.join()).collect();
+        // A source stops when a snapshot it has yet to read has expired.
+        let reading = (!case.expire).then(|| {
+            let table = polaris.source(&principal.0, &namespace, &case.table);
+            let table = if case.names_keys {
+                table_source::with_keys(s3, table)
+            } else {
+                table
+            };
+            let sent = &sent;
+            scope.spawn(move || read_by_source(table, &principal.1, &case.columns, sent))
+        });
+        let drove: Vec<_> = (driving.into_iter().map(|d| d.join()))
+            .chain(reading.map(|r| r.join()))
+            .collect();
         // Set before a writer's failure is raised, since the scope waits for maintenance to end.
         written.store(true, std::sync::atomic::Ordering::Release);
         for result in drove {
@@ -653,9 +680,6 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
         }
         assert!(maintaining.join().expect("maintained"), "the table's retention was set");
     });
-    for batch in case.writers.iter().flatten() {
-        sent.extend(batch.rows.iter().map(|r| (id_of(r), r.clone())));
-    }
     // With the writers still open, so the table is listed: every file is days younger than orphan removal's margin, so
     // nothing in the bucket may go, the table's or not.
     let root = table_root(polaris, &namespace, &case.table);
@@ -722,6 +746,43 @@ fn read_by_trino(trino: &str, namespace: &[String], table: &str, sent: &BTreeMap
     ids.sort();
     let want: Vec<i64> = sent.keys().copied().collect();
     assert_eq!(ids, want, "the rows Trino reads");
+}
+
+/// Reads the table that a source's file names as `table`, which writers are filling, and checks that the source sends
+/// each row of `sent` once.
+fn read_by_source(
+    table: Value,
+    client_secret: &str,
+    columns: &[(&str, &str)],
+    sent: &BTreeMap<i64, BTreeMap<String, Val>>,
+) {
+    let fields: Vec<(&str, &str)> = std::iter::once(("id", "i64"))
+        .chain((columns.iter()).map(|(name, kind)| match *kind {
+            "str" | "i64" | "f64" | "bool" | "datetime" => (*name, *kind),
+            _ => (*name, "variant"),
+        }))
+        .collect();
+    let mut source = table_source::open(table, &fields, "earliest", client_secret);
+    let mut rows = table_source::read(source.as_mut(), &fields, sent.len(), REACH_DESTINATION);
+    rows.sort_by_key(|row| row[0].as_i64());
+    let ids: Vec<i64> = rows.iter().map(|row| row[0].as_i64().expect("an id")).collect();
+    assert_eq!(
+        ids,
+        sent.keys().copied().collect::<Vec<_>>(),
+        "the rows the source sent"
+    );
+    for (row, sent) in rows.iter().zip(sent.values()) {
+        for (value, (name, kind)) in row.iter().zip(&fields) {
+            let sent = match sent.get(*name) {
+                Some(Val::Micros(us)) => json!(us),
+                Some(sent) => sent.json(),
+                None => Value::Null,
+            };
+            if !["f64", "variant"].contains(kind) {
+                assert_eq!(*value, sent, "{name} of row {}", row[0]);
+            }
+        }
+    }
 }
 
 fn has_tags(columns: &[(&str, &str)]) -> bool {
@@ -969,6 +1030,17 @@ fn verify(polaris: &Polaris, namespace: &[String], case: &Case, sent: &BTreeMap<
             kept.insert(key_of(&entry.path));
         }
     }
+    // The destination made every snapshot, a compaction's too: each commit removes the statistics entry it read, so
+    // the current snapshot has the only one.
+    let statistics = answer["metadata"]["statistics"].as_array().expect("statistics");
+    let [entry] = &statistics[..] else {
+        panic!("the table lists {} statistics entries", statistics.len());
+    };
+    assert_eq!(entry["snapshot-id"], answer["metadata"]["current-snapshot-id"]);
+    assert!(
+        objects.iter().any(|(uri, _)| entry["statistics-path"] == uri.as_str()),
+        "the statistics file is not in the bucket: {entry}"
+    );
     // With no snapshot expired, every data file is one a kept snapshot references.
     let unreferenced: Vec<_> = data.difference(&kept).collect();
     assert!(

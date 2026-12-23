@@ -62,6 +62,7 @@ export const SOURCE_KIND: Record<SourceType, SourceKind> = {
   oktaLogs: 'pullOne',
   postgres: 'pullOne',
   mysql: 'pullOne',
+  iceberg: 'pullOne',
   delta: 'pullOne',
   httpReceiver: 'push',
   hecReceiver: 'push',
