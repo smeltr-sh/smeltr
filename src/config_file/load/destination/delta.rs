@@ -3,9 +3,10 @@ use super::super::shared::*;
 use super::DestinationSpec;
 use serde::{Deserialize, Serialize};
 
+/// Where a Delta table is. How its storage is reached is flattened beside it (see `NoUnknownKeys`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DeltaDestinationDto {
+pub struct DeltaTableDto {
     /// The table's root, `s3://bucket/path`, `gs://bucket/path` or
     /// `abfss://container@account.dfs.core.windows.net/path`. Exactly one of `location` and `unityCatalog`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -13,12 +14,67 @@ pub struct DeltaDestinationDto {
     /// A Unity Catalog external table, whose root and storage credentials the catalog gives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) unity_catalog: Option<UnityCatalogDto>,
+}
+
+impl DeltaTableDto {
+    /// Checks the table's name and `access`, how its storage is reached.
+    pub(in super::super) fn check(&self, access: &S3AccessDto, what: &str, errors: &mut ItemErrors<'_>) {
+        let Self {
+            location,
+            unity_catalog,
+        } = self;
+        access.check(what, errors);
+        match (location, unity_catalog) {
+            (Some(_), Some(_)) => errors.at("location").push(format!(
+                "{what} names both `location` and `unityCatalog`. Name the table by one of them"
+            )),
+            (None, None) => errors.at("location").push(format!(
+                "{what} names no table. Set `location`, as s3://bucket/path, or `unityCatalog`"
+            )),
+            (Some(location), None) => {
+                if let Err(why) = crate::io::objects::Location::parse(location.trim()) {
+                    errors.at("location").push(format!("{what}: {why}"));
+                }
+            }
+            (None, Some(uc)) => check_unity_catalog(uc, access, what, errors),
+        }
+    }
+
+    pub(in super::super) fn unity_catalog(&self) -> Option<UnityCatalogTable> {
+        self.unity_catalog.as_ref().map(|u| UnityCatalogTable {
+            workspace: u.workspace.trim().to_string(),
+            table: u.table.trim().to_string(),
+            client_id: u.client_id.trim().to_string(),
+            client_secret: to_secret_ref(&u.client_secret),
+        })
+    }
+
+    /// The table's root, empty when Unity Catalog gives it.
+    pub(in super::super) fn location(&self) -> String {
+        // Naming both, or neither, is refused where the fields are checked.
+        self.location.as_deref().map(str::trim).unwrap_or_default().to_string()
+    }
+
+    pub(in super::super) fn secret(&self) -> Option<(&'static str, &SecretRefDto)> {
+        (self.unity_catalog.as_ref()).map(|u| ("unityCatalog.clientSecret", &u.client_secret))
+    }
+
+    pub(in super::super) fn secret_mut(&mut self) -> Option<&mut SecretRefDto> {
+        self.unity_catalog.as_mut().map(|u| &mut u.client_secret)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeltaDestinationDto {
+    #[serde(flatten)]
+    table: DeltaTableDto,
     /// The columns a created table is partitioned by, each a top-level column of the record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     partition_by: Vec<String>,
-    /// How the bucket is reached and signed for. None of its fields set takes the host's.
+    /// With none of its fields set, it takes the host's.
     #[serde(flatten)]
-    access: S3AccessDto,
+    pub(crate) access: S3AccessDto,
     #[serde(flatten)]
     tls: TlsDto,
     /// Absent is zstd.
@@ -56,8 +112,7 @@ impl DestinationSpec for DeltaDestinationDto {
     fn check(&self, d: &DestinationDto, errors: &mut ItemErrors<'_>) {
         let Self {
             unknown: _,
-            location,
-            unity_catalog,
+            table,
             partition_by,
             access,
             tls,
@@ -94,21 +149,7 @@ impl DestinationSpec for DeltaDestinationDto {
         );
         check_file_limits(id, *in_flight, errors);
         let what = format!("destination {id:?}");
-        access.check(&what, errors);
-        match (location, unity_catalog) {
-            (Some(_), Some(_)) => errors.at("location").push(format!(
-                "{what} names both `location` and `unityCatalog`. Name the table by one of them"
-            )),
-            (None, None) => errors.at("location").push(format!(
-                "{what} names no table. Set `location`, as s3://bucket/path, or `unityCatalog`"
-            )),
-            (Some(location), None) => {
-                if let Err(why) = crate::io::objects::Location::parse(location.trim()) {
-                    errors.at("location").push(format!("{what}: {why}"));
-                }
-            }
-            (None, Some(uc)) => check_unity_catalog(uc, access, &what, errors),
-        }
+        table.check(access, &what, errors);
         // Delta partitions by top-level columns, by their values, so a term is a column's name and nothing more.
         let mut seen = HashSet::new();
         for column in partition_by {
@@ -130,8 +171,7 @@ impl DestinationSpec for DeltaDestinationDto {
     fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
-            location,
-            unity_catalog,
+            table,
             partition_by,
             access,
             tls: _,
@@ -146,14 +186,8 @@ impl DestinationSpec for DeltaDestinationDto {
             changes,
         } = self;
         DestinationKind::Delta(DeltaDestinationConfig {
-            // Naming both, or neither, is refused where the fields are checked.
-            location: location.as_deref().map(str::trim).unwrap_or_default().to_string(),
-            unity_catalog: unity_catalog.as_ref().map(|u| UnityCatalogTable {
-                workspace: u.workspace.trim().to_string(),
-                table: u.table.trim().to_string(),
-                client_id: u.client_id.trim().to_string(),
-                client_secret: to_secret_ref(&u.client_secret),
-            }),
+            location: table.location(),
+            unity_catalog: table.unity_catalog(),
             partition_by: partition_by.clone(),
             storage: to_s3_access(access),
             compression: compression.to_plan(*compression_level, Compressor::Parquet),
@@ -171,22 +205,12 @@ impl DestinationSpec for DeltaDestinationDto {
     }
 
     fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)> {
-        let Self {
-            unity_catalog, access, ..
-        } = self;
-        (unity_catalog
-            .iter()
-            .map(|u| ("unityCatalog.clientSecret", &u.client_secret)))
-        .chain(access.secrets())
-        .collect()
+        (self.table.secret().into_iter()).chain(self.access.secrets()).collect()
     }
 
     fn secrets_mut(&mut self) -> Vec<&mut SecretRefDto> {
-        let Self {
-            unity_catalog, access, ..
-        } = self;
-        (unity_catalog.iter_mut().map(|u| &mut u.client_secret))
-            .chain(access.secrets_mut())
+        (self.table.secret_mut().into_iter())
+            .chain(self.access.secrets_mut())
             .collect()
     }
 

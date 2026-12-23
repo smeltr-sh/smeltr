@@ -8,5 +8,6 @@ mod default;
 mod identity;
 pub mod log;
 pub(crate) mod schema;
+pub(crate) mod source;
 pub(crate) mod table;
 mod unity;

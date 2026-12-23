@@ -717,7 +717,7 @@ impl Proving {
         let tokens = self.tokens.clone();
         let app = axum::Router::new()
             .route(
-                "/.well-known/acme-challenge/:token",
+                "/.well-known/acme-challenge/{token}",
                 axum::routing::get(
                     |axum::extract::State(tokens): axum::extract::State<
                         Arc<Mutex<std::collections::HashMap<String, String>>>,

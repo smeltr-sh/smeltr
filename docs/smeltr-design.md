@@ -91,7 +91,7 @@ Sources: Kafka and Azure Event Hubs through its Kafka endpoint, their payloads a
 Grid announces on an Azure Storage queue, the objects Cloud Storage announces
 on a Pub/Sub subscription, the objects under a prefix of an S3 bucket, a Cloud
 Storage bucket, an Azure container or a directory on an SFTP server found by listing it, what an API answers a GET
-or a POST of a fixed body with, asked on a timer, an Okta org's System Log, what senders POST to a port every worker of a group listens on, what Splunk HEC clients send to one, what
+or a POST of a fixed body with, asked on a timer, an Okta org's System Log, the rows of a Delta table and of each commit to it, what senders POST to a port every worker of a group listens on, what Splunk HEC clients send to one, what
 Prometheus sends over remote_write to one, what
 Elasticsearch clients send to one's Bulk API, smeltr metrics and smeltr logs; an object source's objects as lines, events, whole objects or Avro container files. Destinations:
 Kafka and Azure Event Hubs through its Kafka endpoint, writing Avro under a schema registry's schema or as other destinations write; Elasticsearch via the Bulk API and Splunk via its HTTP Event

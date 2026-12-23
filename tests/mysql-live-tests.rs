@@ -8,7 +8,10 @@
 //! Point it at `MYSQL_TEST_HOST` and `MARIADB_TEST_HOST`. Under `SMELTR_LIVE_TESTS=required` a missing one fails
 //! rather than skips.
 
-use crate::harness::fake::{self, Batches};
+use crate::harness::{
+    self,
+    fake::{self, Batches},
+};
 use crate::live;
 
 use std::sync::Arc;
@@ -976,6 +979,56 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
             "{}",
             server.name
         );
+    }
+}
+
+/// A source that takes no more rows holds its query open only for a while, and reads on after the last it took.
+#[test]
+fn a_query_its_source_stops_reading_closes_and_no_row_is_lost() {
+    /// Rows and their width: more than the connection's buffers hold, so the database waits to send the rest.
+    const ROWS: usize = 40_000;
+    const WIDTH: usize = 5_000;
+    for server in servers("a_query_its_source_stops_reading_closes_and_no_row_is_lost") {
+        let mut owner = Owner::connect(&server);
+        let table = unique("streamed");
+        owner.table(&table, "id bigint PRIMARY KEY, line text");
+        // Doubled until there are enough.
+        owner.run(&format!("INSERT INTO {table} VALUES (1, repeat('x', {WIDTH}))"));
+        let mut held = 1;
+        while held < ROWS {
+            owner.run(&format!(
+                "INSERT INTO {table} SELECT id + {held}, line FROM {table} WHERE id <= {ROWS} - {held}"
+            ));
+            held *= 2;
+        }
+        // A user may see its own connections.
+        let mut reader = Owner::sign_in(&server, READER);
+        let mut open = || {
+            reader.one(&format!(
+                "SELECT CAST(count(*) AS CHAR) FROM information_schema.processlist \
+                 WHERE info LIKE '%{table}%' AND id <> CONNECTION_ID()"
+            ))
+        };
+        let fields = [("id", DataType::I64), ("line", DataType::Str)];
+        let mode = Mode::Incrementing(Position {
+            columns: vec!["id".to_string()],
+            settle_secs: None,
+            start: Start::Beginning,
+        });
+        let mut config = config(&format!("SELECT id, line FROM {table}"), mode, &fields);
+        config.batch = 100_000;
+        let mut s = source(&server, config);
+        let mut read = ids(&objects(&fields, &records(&mut s)));
+        assert_eq!(open(), "1", "the query waits on its source");
+        harness::wait_for("the query to close", Duration::from_secs(30), || {
+            (open() == "0").then_some(())
+        })
+        .unwrap();
+        while read.len() < ROWS {
+            read.extend(ids(&objects(&fields, &records(&mut s))));
+        }
+        assert!(read.iter().copied().eq(1..=ROWS as i64), "each row once, in order");
+        owner.run(&format!("DROP TABLE {table}"));
     }
 }
 

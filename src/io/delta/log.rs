@@ -398,6 +398,8 @@ pub struct FileAction {
     pub(crate) key: String,
     /// When a remove's file was removed, in milliseconds since the epoch.
     pub(crate) deleted: Option<i64>,
+    /// Whether its commit changed the table's rows, and not only which files hold them.
+    pub(crate) data_change: bool,
     pub(crate) json: Box<RawValue>,
 }
 
@@ -411,15 +413,44 @@ impl FileAction {
             deletion_vector: Option<DeletionVector>,
             #[serde(default)]
             deletion_timestamp: Option<i64>,
+            #[serde(default)]
+            data_change: Option<bool>,
         }
         let fields: Fields = serde_json::from_str(json.get()).map_err(|e| format!("a file action in the log: {e}"))?;
         Ok(FileAction {
             add,
             key: file_key(&fields.path, fields.deletion_vector.as_ref()),
             deleted: fields.deletion_timestamp,
+            data_change: fields.data_change.unwrap_or(true),
             json,
         })
     }
+
+    /// The file it adds.
+    pub(crate) fn live(&self) -> Result<Live, String> {
+        serde_json::from_str(self.json.get()).map_err(|e| format!("an add action in the log: {e}"))
+    }
+
+    /// The path of the file it adds or removes.
+    pub(crate) fn path(&self) -> &str {
+        self.key.split('\0').next().unwrap_or_default()
+    }
+}
+
+/// A live data file, as its add action has it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Live {
+    pub(crate) path: String,
+    #[serde(default)]
+    pub(crate) partition_values: BTreeMap<String, Option<String>>,
+    pub(crate) size: u64,
+    #[serde(default)]
+    pub(crate) deletion_vector: Option<DeletionVector>,
+    #[serde(default)]
+    pub(crate) base_row_id: Option<i64>,
+    #[serde(default)]
+    pub(crate) default_row_commit_version: Option<i64>,
 }
 
 /// A file action's deletion vector, as far as its id.
@@ -646,11 +677,16 @@ impl Snapshot {
     /// The table as the log has it now, its commits read from the last checkpoint on; None when it has no commit.
     /// Commits carrying `app_id`'s transaction are taken as this writer's.
     pub(crate) fn load(log: &Log, app_id: &str) -> Result<Option<Snapshot>, String> {
-        let hint = last_checkpoint(log);
-        let mut found = latest(log, hint)?;
+        Snapshot::load_at(log, app_id, i64::MAX)
+    }
+
+    /// The table as [`Snapshot::load`] gives it, but no later than version `through`.
+    pub(crate) fn load_at(log: &Log, app_id: &str, through: i64) -> Result<Option<Snapshot>, String> {
+        let hint = last_checkpoint(log).filter(|&version| version <= through);
+        let mut found = latest(log, hint, through)?;
         if hint.is_some() && found.as_ref().is_none_or(|f| f.checkpoint.is_none()) {
             // `_last_checkpoint` names one cleanup has since deleted: the log is read from its start.
-            found = latest(log, None)?;
+            found = latest(log, None, through)?;
         }
         let Some(found) = found else {
             return Ok(None);
@@ -701,12 +737,7 @@ impl Snapshot {
                 .is_some_and(|c| c.version == snapshot.version)
         {
             // A checkpoint keeps no commitInfo: the next commit's timestamp follows the commit's own.
-            log.lines(&commit_name(snapshot.version), |line| {
-                if let Action::CommitInfo(c) = Action::parse(line)? {
-                    snapshot.in_commit_timestamp = c.in_commit_timestamp;
-                }
-                Ok(())
-            })?;
+            snapshot.in_commit_timestamp = in_commit_timestamp(log, snapshot.version)?;
         }
         Ok(Some(snapshot))
     }
@@ -942,6 +973,44 @@ impl State {
     }
 }
 
+/// The `inCommitTimestamp` of commit `version`; None when it has none.
+pub(crate) fn in_commit_timestamp(log: &Log, version: i64) -> Result<Option<i64>, String> {
+    let mut timestamp = None;
+    log.lines(&commit_name(version), |line| {
+        if let Action::CommitInfo(c) = Action::parse(line)? {
+            timestamp = c.in_commit_timestamp;
+        }
+        Ok(())
+    })?;
+    Ok(timestamp)
+}
+
+/// Whether the log holds a version after `version`.
+pub(crate) fn passed(log: &Log, version: i64) -> Result<bool, String> {
+    let mut passed = false;
+    // `n` sorts before every name of version n.
+    log.list(Some(&format!("{:020}", version + 1)), |entry| {
+        passed = Name::of(&entry.name).version().is_some();
+        // `_last_checkpoint` and `_sidecars/` sort after every version.
+        !passed && !entry.name.starts_with('_')
+    })?;
+    Ok(passed)
+}
+
+/// The commits of version `from` or later the log still holds, in order, each with its version.
+pub(crate) fn commits(log: &Log, from: i64) -> Result<Vec<(i64, Entry)>, String> {
+    let mut commits = Vec::new();
+    // `n` sorts before every name of version n.
+    log.list(Some(&format!("{from:020}")), |entry| {
+        let more = !entry.name.starts_with('_');
+        if let Name::Commit(version) = Name::of(&entry.name) {
+            commits.push((version, entry));
+        }
+        more
+    })?;
+    Ok(commits)
+}
+
 /// The version `_last_checkpoint` names, if it can be read. It is a hint: the listing is the truth.
 pub(crate) fn last_checkpoint(log: &Log) -> Option<i64> {
     #[derive(Deserialize)]
@@ -967,15 +1036,16 @@ struct Found {
     latest: i64,
 }
 
-/// The newest checkpoint and the commits after it, listing from version `from` on. None when nothing is listed.
-/// Err when the commits after the checkpoint have a gap.
-fn latest(log: &Log, from: Option<i64>) -> Result<Option<Found>, String> {
+/// The newest checkpoint and the commits after it, listing from version `from` through `through`. None when nothing is
+/// listed. Err when the commits after the checkpoint have a gap.
+fn latest(log: &Log, from: Option<i64>, through: i64) -> Result<Option<Found>, String> {
     let mut checkpoints = Vec::new();
     let mut commits: Vec<i64> = Vec::new();
     // The offset is exclusive, and `n` sorts before every name of version n.
     let after = from.map(|v| format!("{v:020}"));
     log.list(after.as_deref(), |entry| {
         match Name::of(&entry.name) {
+            name if name.version().is_some_and(|v| v > through) => return false,
             Name::Commit(v) => commits.push(v),
             name @ (Name::Checkpoint(_) | Name::Part(_)) => checkpoints.push((name, entry)),
             // `_last_checkpoint` and `_sidecars/` sort after every version.

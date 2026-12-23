@@ -55,7 +55,7 @@ toml = "1"
 # Lookup files are mapped, so a host holds one copy of each in its page cache however many plans name it.
 memmap2 = "0.9"
 # The leader's HTTP stack. The data plane never enters an async runtime.
-axum = { version = "0.7", features = ["multipart"] }
+axum = { version = "0.8", features = ["multipart"] }
 # A body's frames, which axum does not re-export: a gRPC answer ends in trailers, which only a frame carries. Already
 # in the build under hyper.
 http-body = "1"
