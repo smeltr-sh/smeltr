@@ -797,8 +797,20 @@ impl Leader {
     /// The security events this leader has logged, oldest first, each its fields by name, once `enough` holds of
     /// them. A leader writes its own logs into its store about once a second, so this waits for them.
     fn recorded(&self, session: &Session, enough: impl Fn(&[Recorded]) -> bool) -> Vec<Recorded> {
+        self.logged(session, "api", "recorded", enough)
+    }
+
+    /// The lines of `class` and `kind` this leader has logged, as [`Leader::recorded`] reads its own.
+    fn logged(
+        &self,
+        session: &Session,
+        class: &str,
+        kind: &str,
+        enough: impl Fn(&[Recorded]) -> bool,
+    ) -> Vec<Recorded> {
         let read = || {
-            let (_, page) = self.get_as(session, "/api/logs?class=api&type=recorded&typeExact=true&limit=1000");
+            let query = format!("/api/logs?class={class}&type={kind}&typeExact=true&limit=1000");
+            let (_, page) = self.get_as(session, &query);
             let mut events: Vec<Recorded> = page["rows"]
                 .as_array()
                 .map(|rows| rows.iter().map(recorded_fields).collect())
@@ -806,7 +818,7 @@ impl Leader {
             events.reverse();
             events
         };
-        match crate::harness::wait_for("the security events", std::time::Duration::from_secs(15), || {
+        match crate::harness::wait_for(&format!("the {kind} lines"), std::time::Duration::from_secs(15), || {
             Some(read()).filter(|events| enough(events))
         }) {
             Ok(events) => events,
@@ -2289,6 +2301,9 @@ fn a_refused_sign_in_records_a_bounded_subject() {
         "the recorded subject grew with the name that was sent"
     );
     assert!(subject < long.len() / 10, "a {subject}-byte subject was recorded");
+
+    let refused = leader.logged(&op.session, "accounts", "sign_in_refused", |lines| lines.len() == 2);
+    assert!(refused.iter().all(|line| line["address"] == "127.0.0.1"), "{refused:?}");
 }
 
 /// An origin carrying a path or a query can never equal what a browser sends, so accepting it would leave every
@@ -2536,10 +2551,30 @@ fn with_key(
     path: &str,
     body: Option<serde_json::Value>,
 ) -> (u16, serde_json::Value) {
-    let request = ureq::http::Request::builder()
+    with_headers(
+        leader,
+        &[("authorization", &format!("Bearer {key}"))],
+        method,
+        path,
+        body,
+    )
+}
+
+/// `method path` with `headers`, and a JSON body's content type.
+fn with_headers(
+    leader: &Leader,
+    headers: &[(&str, &str)],
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let mut request = ureq::http::Request::builder()
         .method(method)
-        .uri(format!("{}{path}", leader.base))
-        .header("authorization", format!("Bearer {key}"))
+        .uri(format!("{}{path}", leader.base));
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let request = request
         .header("content-type", "application/json")
         .body(body.map(|b| b.to_string()).unwrap_or_default())
         .unwrap();
@@ -2572,6 +2607,9 @@ fn key_for(leader: &Leader, op: &Operator, id: &str) -> (String, String) {
         serde_json::json!({ "label": "ci" }),
     );
     assert_eq!(status, 201, "{created}");
+    // The pattern the Accounts page gives a secret scanner.
+    let documented = regex::Regex::new("^smeltr_[0-9a-f]{64}$").unwrap();
+    assert!(documented.is_match(created["key"].as_str().unwrap()), "{created}");
     (
         created["key"].as_str().unwrap().to_string(),
         created["id"].as_str().unwrap().to_string(),
@@ -2598,6 +2636,152 @@ fn a_key_scrapes_the_warnings_as_prometheus_reads_them() {
         response.headers().get("content-type").and_then(|v| v.to_str().ok()),
         Some("text/plain; version=0.0.4; charset=utf-8")
     );
+}
+
+/// The operations `website/src/lib/openapi.json` describes, held to what a leader answers.
+struct Contract {
+    document: serde_json::Value,
+    /// Each operation called, by its place in the document.
+    called: std::collections::BTreeSet<String>,
+}
+
+impl Contract {
+    /// Whether `value` fits the schema at `place` in the document.
+    fn fits(&self, place: &str, value: &serde_json::Value) -> Result<(), String> {
+        let schema = self.document.pointer(place);
+        let mut schema = schema.unwrap_or_else(|| panic!("the document has no {place}")).clone();
+        // Where its references lead.
+        schema["components"] = self.document["components"].clone();
+        let validator = jsonschema::validator_for(&schema).expect("the document's schemas are valid");
+        let errors: Vec<String> = validator
+            .iter_errors(value)
+            .map(|e| format!("{}: {e}", e.instance_path()))
+            .collect();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    /// Sends `body` to `path`, an address of the document's `route`, and holds the answer to its schema.
+    fn call(
+        &mut self,
+        leader: &Leader,
+        headers: &[(&str, &str)],
+        (method, route, path): (&str, &str, &str),
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let operation = format!("/paths/{}/{}", route.replace('/', "~1"), method.to_lowercase());
+        let content = "content/application~1json/schema";
+        let takes = (body.as_ref()).map(|body| self.fits(&format!("{operation}/requestBody/{content}"), body));
+        let (status, answer) = with_headers(leader, headers, method, path, body);
+        let refused = if status == 200 { "200" } else { "default" };
+        if let Err(why) = self.fits(&format!("{operation}/responses/{refused}/{content}"), &answer) {
+            panic!("{method} {path} answered {status} {answer}, which is not what the document says: {why}");
+        }
+        if let Some(takes) = takes {
+            assert_eq!(
+                takes.is_err(),
+                status == 422,
+                "{method} {path}: {takes:?}, and {answer}"
+            );
+        }
+        self.called.insert(operation);
+        (status, answer)
+    }
+}
+
+/// Every operation the API reference's OpenAPI file describes takes and answers what the file says, when it is done
+/// and when it is refused.
+#[test]
+fn the_openapi_file_is_what_a_leader_answers() {
+    let leader = start("openapi");
+    let op = operator(&leader);
+    let key = |name: &str, level: &str| {
+        let role = serde_json::json!({ "areas": { "shared": level } });
+        assert_eq!(leader.put_as(&op, &format!("/api/roles/{name}"), role).0, 200);
+        let account = serde_json::json!({ "displayName": name, "roles": [name] });
+        format!(
+            "Bearer {}",
+            key_for(&leader, &op, &key_account(&leader, &op, account)).0
+        )
+    };
+    let (viewer, editor) = (key("reads", "viewer"), key("edits", "editor"));
+    let (viewer, editor) = (("authorization", viewer.as_str()), ("authorization", editor.as_str()));
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/openapi.json");
+    let mut contract = Contract {
+        document: serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap(),
+        called: Default::default(),
+    };
+
+    let (listing, creating) = (
+        ("GET", "/api/branches", "/api/branches"),
+        ("POST", "/api/branches", "/api/branches"),
+    );
+    let (status, listed) = contract.call(&leader, &[viewer], listing, None);
+    assert_eq!((status, &listed["branches"]), (200, &serde_json::json!([])));
+    assert_eq!(
+        contract
+            .call(&leader, &[("authorization", "Bearer no")], listing, None)
+            .0,
+        401
+    );
+    let named = || Some(serde_json::json!({ "name": "rename-logs" }));
+    assert_eq!(contract.call(&leader, &[viewer], creating, named()).0, 403);
+    let (status, created) = contract.call(&leader, &[editor], creating, named());
+    assert_eq!(status, 200, "{created}");
+    assert_eq!(contract.call(&leader, &[editor], creating, named()).0, 409);
+    let nameless = Some(serde_json::json!({}));
+    assert_eq!(contract.call(&leader, &[editor], creating, nameless).0, 422);
+
+    let (route, path) = (
+        "/api/areas/{area}/pipelines/{id}",
+        "/api/areas/shared/pipelines/parse?branch=rename-logs",
+    );
+    let (reading, saving) = (("GET", route, path), ("PUT", route, path));
+    let pipeline = |name: &str| {
+        serde_json::json!({
+            "id": "parse",
+            "name": name,
+            "steps": [
+                { "type": "parser", "id": "s1", "input": "_raw", "kind": { "type": "json" }, "declared": [
+                    { "name": "status", "type": "i64" },
+                    { "name": "at", "type": { "type": "datetime", "format": "%Y" } },
+                ] },
+                { "type": "if", "id": "s2", "condition": "status > 1", "then": [
+                    { "type": "drop", "id": "s3", "condition": "true" },
+                ] },
+            ],
+        })
+    };
+    assert_eq!(contract.call(&leader, &[viewer], reading, None).0, 404);
+    let head = created["head"].as_str().unwrap();
+    let first = ("x-smeltr-base-commit", head);
+    let (status, saved) = contract.call(&leader, &[editor, first], saving, Some(pipeline("One")));
+    assert_eq!(status, 200, "{saved}");
+    let second = ("x-smeltr-base-commit", saved["commit"].as_str().unwrap());
+    assert_eq!(
+        contract
+            .call(&leader, &[editor, second], saving, Some(pipeline("Two")))
+            .0,
+        200
+    );
+    let (status, stale) = contract.call(&leader, &[editor, second], saving, Some(pipeline("Three")));
+    assert_eq!((status, &stale["conflict"]["base"]), (409, &saved["commit"]), "{stale}");
+    let (_, read) = contract.call(&leader, &[viewer], reading, None);
+    assert_eq!(read["pipeline"]["name"], "Two", "the newer edit survived");
+    let unknown = Some(serde_json::json!({ "id": "parse", "name": "One", "stages": [] }));
+    assert_eq!(contract.call(&leader, &[editor], saving, unknown).0, 422);
+    let (_, listed) = contract.call(&leader, &[viewer], listing, None);
+    assert_eq!(listed["branches"][0]["name"], "rename-logs");
+
+    let described = contract.document["paths"].as_object().unwrap();
+    let described: usize = described
+        .values()
+        .map(|methods| methods.as_object().unwrap().len())
+        .sum();
+    assert_eq!(contract.called.len(), described, "called only {:?}", contract.called);
 }
 
 /// A key whose last use cannot be written still works, and the failure is logged under `accounts`, with the other sign-in lines.
@@ -2755,7 +2939,7 @@ fn a_revoked_key_and_a_disabled_accounts_keys_are_refused() {
         serde_json::json!({ "displayName": "exporter", "roles": ["administrator"] }),
     );
     let (first, first_id) = key_for(&leader, &op, &id);
-    let (second, _) = key_for(&leader, &op, &id);
+    let (second, second_id) = key_for(&leader, &op, &id);
 
     let (status, _) = with_key(&leader, &"0".repeat(64), "GET", "/api/accounts", None);
     assert_eq!(status, 401, "a key never made");
@@ -2768,8 +2952,10 @@ fn a_revoked_key_and_a_disabled_accounts_keys_are_refused() {
         leader.delete_as(&op, &format!("/api/accounts/{id}/keys/{first_id}")),
         404
     );
-    let (status, _) = with_key(&leader, &first, "GET", "/api/accounts", None);
-    assert_eq!(status, 403, "a revoked key");
+    for _ in 0..2 {
+        let (status, _) = with_key(&leader, &first, "GET", "/api/accounts", None);
+        assert_eq!(status, 403, "a revoked key");
+    }
     let (status, _) = with_key(&leader, &second, "GET", "/api/accounts", None);
     assert_eq!(status, 200, "revoking one key revoked another");
 
@@ -2806,6 +2992,15 @@ fn a_revoked_key_and_a_disabled_accounts_keys_are_refused() {
         !format!("{events:?}").contains(&second),
         "a security event carried a key"
     );
+    // The second key's line is the later one, so once it is there the first key's are too: one for its two requests.
+    let of = |lines: &[Recorded], id: &str| lines.iter().filter(|l| l["subject_id"] == id).count();
+    let refused = leader.logged(&op.session, "accounts", "key_refused", |lines| {
+        of(lines, &second_id) > 0
+    });
+    assert_eq!(of(&refused, &first_id), 1, "{refused:?}");
+    assert_eq!(refused[0]["subject"], "key \"ci\" of exporter");
+    assert_eq!(refused[0]["address"], "127.0.0.1");
+    assert_eq!(refused[0]["reason"], "revoked");
 }
 
 /// A key is a sign-in like a password or a provider's: what it reaches is what its account holds, accounts and

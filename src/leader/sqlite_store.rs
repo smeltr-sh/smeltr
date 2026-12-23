@@ -2612,6 +2612,11 @@ impl Store {
             .optional()?)
     }
 
+    /// What a log line calls `id`, and `id` beside it.
+    pub(crate) fn shown(&self, id: &str) -> (String, Option<String>) {
+        shown(&self.conn(), id)
+    }
+
     /// Record that the key `key_id` let a request in at `at`.
     pub fn mark_api_key_used(&self, key_id: &str, at: i64) -> Result<(), StoreError> {
         self.conn().execute(

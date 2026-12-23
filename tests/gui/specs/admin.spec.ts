@@ -848,6 +848,11 @@ test('a key account made under Accounts calls with its key until the key is revo
   const handover = admin.locator('section.handover');
   await expect(handover.getByText('Copy the key below now: it is shown only once.')).toBeVisible();
   const key = (await handover.locator('.secret code').innerText()).trim();
+  const wide = admin.viewportSize()!;
+  await admin.setViewportSize({ width: 390, height: 844 });
+  const overrun = await handover.evaluate((panel) => panel.scrollWidth - panel.clientWidth);
+  expect(overrun).toBe(0);
+  await admin.setViewportSize(wide);
   await handover.getByRole('button', { name: 'Done' }).click();
   await expect(handover).toHaveCount(0);
 

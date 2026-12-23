@@ -30,6 +30,7 @@ use crate::config_file::{
     self, DestinationDto, FileConfig, FileSet, LookupSourceDto, LookupTableDto, PipelineDto, RawBundle, RouteDto,
     SourceDto,
 };
+use crate::leader::api::route_list::{Shaped, Shapes, Types};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::store::Actor;
 use crate::leader::tree::TreeFiles;
@@ -47,7 +48,7 @@ pub(crate) const UNNAMED_BRANCH: &str = git::MAIN_BRANCH;
 /// scripted caller both behave, and both skip the staleness check.
 const BASE_COMMIT_HEADER: &str = "x-smeltr-base-commit";
 
-#[derive(serde::Deserialize, Default)]
+#[derive(serde::Deserialize, Default, schemars::JsonSchema)]
 pub(crate) struct BranchQuery {
     branch: Option<String>,
 }
@@ -117,6 +118,13 @@ impl<S: Send + Sync> FromRequestParts<S> for Addressed {
             branch: q.name().to_string(),
             base: base_commit(&parts.headers),
         })
+    }
+}
+
+impl Shaped for Addressed {
+    fn shape(types: &mut Types, shapes: &mut Shapes) {
+        Query::<BranchQuery>::shape(types, shapes);
+        shapes.header = Some(BASE_COMMIT_HEADER);
     }
 }
 
@@ -318,7 +326,7 @@ pub(crate) struct Writing {
 /// A branch that is not where the writer read it, said as two commits rather than as a sentence. The editor holds
 /// the only copy of the change, so it has to be able to offer to carry it somewhere -- which means knowing what it
 /// has and what the branch became, without reading the message.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Conflict {
     /// The commit the editor read and saved against.
@@ -586,7 +594,7 @@ pub fn startup_validate(reading: &Reading) {
 }
 
 /// What a save answers with.
-#[derive(Debug, Default, serde::Serialize)]
+#[derive(Debug, Default, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Save {
     /// The commit this save produced, so the editor can send it as its base on the next one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1204,7 +1212,7 @@ fn open_for_read(branch: &str, scope: &str) -> Result<Reading, Refusal> {
     Reading::open(branch, scope)
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct ConfigQuery {
     #[serde(flatten)]
     branch: BranchQuery,
@@ -1804,7 +1812,7 @@ fn pipelines_in(data_dir: &Path, area: &str, q: &ConfigQuery) -> Envelope<Pipeli
     Envelope::with(body, read.status, read.errors)
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Pipeline {
     pipeline: Option<PipelineDto>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -115,6 +115,15 @@ Fields are camelCase.
 An action that is none of these is `POST /resource/{id}/<verb>`. A list that
 grows without bound takes `limit` and a cursor.
 
+## The route list
+
+An operator route is one entry on the route list: its method and path, what it
+does, and its handler. The router, the AI agent's catalog and the website's API
+reference are all made from that entry. What the route takes and answers is
+read from its handler's types, and who may call it from the gate's table. A
+test calls every listed route on a running leader and checks what it takes and
+answers against that description.
+
 ## Compatibility
 
 The GUI and the agent ship in the binary and meet no other build, so they move

@@ -127,7 +127,8 @@ pub async fn create_key(
             "a key expires in one day or more, or never",
         );
     }
-    let key = tokens::generate_secret();
+    // A fixed start, so that a person or a secret scanner can recognize a leaked key.
+    let key = format!("smeltr_{}", tokens::generate_secret());
     let key_id = format!("key_{}", &tokens::generate_secret()[..24]);
     let created_at = now_millis();
     let expires_at = request

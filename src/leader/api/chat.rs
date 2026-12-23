@@ -444,7 +444,7 @@ async fn end(slot: &Slot, turn: impl Future<Output = Result<Ended, String>>) {
 
 async fn turn(host: &Turned, turns: Vec<Turn>, said: Vec<Said>) -> Result<Ended, String> {
     let (model, system, asking) = client(host, &turns).await?;
-    agent::run(model.as_ref(), host, CATALOG, &system, turns, said, &asking).await
+    agent::run(model.as_ref(), host, &CATALOG, &system, turns, said, &asking).await
 }
 
 /// A fresh start kept after `turns`: a summary of them the model writes, or nothing.
@@ -490,7 +490,7 @@ async fn client(host: &Turned, turns: &[Turn]) -> Result<(Box<dyn model::Model>,
         cache_key: Some(host.conversation.clone()),
         person: Some(crate::leader::auth::hash_secret(&host.account)),
     };
-    let system = agent::system_prompt(CATALOG, &instructions);
+    let system = agent::system_prompt(&CATALOG, &instructions);
     Ok((model::model(endpoint)?, system, asking))
 }
 

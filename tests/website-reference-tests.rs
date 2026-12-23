@@ -277,21 +277,39 @@ fn the_record_fields_table_matches_the_engine() {
 /// rewrites the file.
 #[test]
 fn the_signatures_file_matches_the_engine() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/signatures.json");
-    let want = serde_json::to_string_pretty(&engine_signatures()).unwrap() + "\n";
-    if std::env::var_os("SMELTR_WRITE_SIGNATURES").is_some() {
-        std::fs::write(&path, &want).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    matches_the_code(
+        "signatures.json",
+        engine_signatures(),
+        "SMELTR_WRITE_SIGNATURES",
+        "just signatures",
+    );
+}
+
+/// The API reference reads what the route list says of each route. `just openapi` rewrites the file.
+#[test]
+fn the_openapi_file_matches_the_route_list() {
+    matches_the_code(
+        "openapi.json",
+        smeltr::leader::api::openapi(),
+        "SMELTR_WRITE_OPENAPI",
+        "just openapi",
+    );
+}
+
+/// `file` of the website holds `want`, or with `write` set in the environment, is written to.
+fn matches_the_code(file: &str, want: serde_json::Value, write: &str, recipe: &str) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("website/src/lib")
+        .join(file);
+    if std::env::var_os(write).is_some() {
+        let text = serde_json::to_string_pretty(&want).unwrap() + "\n";
+        std::fs::write(&path, text).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
         return;
     }
     let have = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     // Values, not bytes: a Windows checkout has CRLF line endings.
     let have: serde_json::Value = serde_json::from_str(&have).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    assert_eq!(
-        have,
-        engine_signatures(),
-        "{} is stale; run `just signatures`",
-        path.display()
-    );
+    assert_eq!(have, want, "{} is stale; run `{recipe}`", path.display());
 }
 
 fn functions(r: &Reference) -> impl Iterator<Item = &Function> {
