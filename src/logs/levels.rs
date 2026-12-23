@@ -242,6 +242,7 @@ mod tests {
             "senders",
             "settings",
             "sketch",
+            "sort",
             "stored",
             "table",
             "trust",
