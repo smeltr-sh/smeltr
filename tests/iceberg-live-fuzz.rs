@@ -607,8 +607,7 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
         };
         let (d, plan) = build(&uncreated, &case.columns);
         let rows = handed(&plan, has_tags(&case.columns), &case.writers[0][0]);
-        d.prepare(&rows).expect("prepared");
-        let refused = d.send(0, &rows).expect("answered");
+        let refused = harness::fake::hand_over(&*d, 0, &rows).expect("answered");
         assert!(
             refused.len() == rows.len() && refused.iter().all(|r| r.reason.contains("`auto-create` is off")),
             "a missing table is refused with auto-create off: {refused:?}"
@@ -786,8 +785,7 @@ fn drive(d: &mut dyn Destination, plan: &smeltr::plan::compile::Plan, tags: bool
     };
     for batch in batches {
         let rows = handed(plan, tags, batch);
-        d.prepare(&rows).expect("opened");
-        let refused = d.send(batch.id, &rows).expect("delivered");
+        let refused = harness::fake::hand_over(d, batch.id, &rows).expect("delivered");
         assert!(refused.is_empty(), "{refused:?}");
         waiting.insert(batch.id);
         take(d, &mut waiting);
