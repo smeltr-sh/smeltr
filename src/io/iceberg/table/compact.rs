@@ -246,7 +246,7 @@ impl IcebergMaintainer {
                 return Ok(false);
             };
             let statistics = fit.statistics(&self.subject, &self.config, &snapshot, &[]);
-            match fit.commit_snapshot(&mut self.catalog, &self.config, snapshot, statistics) {
+            match fit.commit_snapshot(&mut self.catalog, &self.subject, &self.config, snapshot, statistics) {
                 Ok(()) => return Ok(true),
                 Err(CommitFailure::Conflict) => *fit = self.read()?,
                 Err(CommitFailure::Unknown(why) | CommitFailure::Failed(why)) => return Err(why),
@@ -577,7 +577,7 @@ pub(super) mod tests {
         manifests.extend(committer.fit.carried(&parent, id).unwrap());
         let snapshot = committer.fit.snapshot_of(id, manifests, BTreeMap::new()).unwrap();
         (committer.fit)
-            .commit_snapshot(&mut committer.catalog, &committer.config, snapshot, None)
+            .commit_snapshot(&mut committer.catalog, "d", &committer.config, snapshot, None)
             .unwrap();
     }
 

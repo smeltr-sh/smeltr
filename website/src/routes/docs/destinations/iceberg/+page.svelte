@@ -309,8 +309,12 @@
     <li>Counts are estimates. Deleted rows stay counted until you recompute the statistics.</li>
     <li>If another tool adds rows without updating the statistics, recompute the statistics.</li>
     <li>
-      Each commit writes a new statistics file. If Smeltr maintains the table, orphan removal
-      deletes a statistics file after its snapshot expires.
+      If you roll the table back to an older snapshot, recompute the statistics. Only the current
+      snapshot has counts.
+    </li>
+    <li>
+      Each commit replaces the table’s statistics file. If Smeltr maintains the table,
+      <a href="#maintenance">orphan removal</a> deletes the replaced file.
     </li>
   </ul>
   <h2 id="troubleshooting">Troubleshooting</h2>
@@ -441,6 +445,17 @@
     <dd>
       The rows are written. Check that the destination can read and write the table’s metadata path.
       Then recompute the table’s statistics, because the counts do not include that commit’s rows.
+    </dd>
+    <dt>
+      <strong
+        >if the table's statistics were recomputed at about the time of this warning, recompute them
+        again: this commit may have removed them</strong
+      >
+    </dt>
+    <dd>
+      The rows are written. If the table’s statistics were recomputed at about the time of this
+      warning, recompute them again. Smeltr’s commit may have removed them, and Smeltr could not
+      restore them. Otherwise, you don’t need to do anything.
     </dd>
   </dl>
   <h2 id="settings">Settings</h2>

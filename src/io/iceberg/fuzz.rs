@@ -1951,14 +1951,15 @@ fn counted_as_written(
     reached: &mut Vec<String>,
 ) -> Result<(), String> {
     let current = table.current_snapshot().map(|s| s.snapshot_id);
-    let Some(path) = statistics::listed(table, current).first().copied() else {
+    let listed = statistics::listed(table, current);
+    let Some(path) = listed.first().map(|entry| entry.path.as_str()) else {
         return Ok(());
     };
     let id = (schema.fields.iter())
         .find(|f| f.name == "id")
         .ok_or("the table has no id column")?
         .id;
-    let blobs = puffin::read(&get(path)?).map_err(|e| format!("{path}: {e}"))?.blobs;
+    let blobs = puffin::read(&get(path)?).map_err(|e| format!("{path}: {e}"))?;
     let Some(blob) = blobs.iter().find(|b| b.metadata.fields == [id]) else {
         return Ok(());
     };
@@ -2968,14 +2969,17 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     if config.count_distinct_values && !taken.is_empty() {
         let fake = fake.lock();
         let table = fake.table.as_ref().ok_or("no table was made")?;
-        // Every snapshot the destination commits carries the counts, a compaction's too. The current one is never
-        // expired, so the counts outlive every snapshot before it.
+        // Every snapshot the destination commits has an entry, a compaction's too, and its commit removes the entry
+        // it read.
         let current = table.current_snapshot().map(|s| s.snapshot_id);
         let entries = table.other.get("statistics").and_then(serde_json::Value::as_array);
-        if !entries.is_some_and(|entries| entries.iter().any(|e| e["snapshot-id"].as_i64() == current)) {
+        let on: Vec<Option<i64>> = (entries.into_iter().flatten())
+            .map(|entry| entry["snapshot-id"].as_i64())
+            .collect();
+        if on != [current] {
             return Err(format!(
-                "{} rows were written, and the current snapshot has no statistics",
-                taken.len()
+                "the table's statistics entries are on the snapshots {on:?}, and only the current one, {current:?}, \
+                 should have one"
             ));
         }
     }

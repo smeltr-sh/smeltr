@@ -1,25 +1,26 @@
 //! A table's distinct-value counts: one theta sketch per column, kept in the Puffin file of a snapshot's statistics
 //! entry (https://iceberg.apache.org/spec/#table-statistics). A reader goes by the newest entry alone: the first it
-//! finds from the current snapshot back through its ancestors. So each snapshot the destination commits, a data
-//! commit's or a compaction's, has an entry whose file covers the rows the snapshot adds and every row a file with an
-//! entry on an ancestor covers, whoever wrote that file and whenever its entry was set. A snapshot has no entry when
-//! `countDistinctValues` is off or its file could not be written.
+//! finds from the current snapshot back through its ancestors.
 //!
-//! Each file written here names, in its covered set, the files it covers, so a commit finds what is not yet covered
-//! from the table's metadata alone and keeps nothing between commits.
+//! A listed entry is one still to be counted. Each snapshot the destination commits, a data commit's or a
+//! compaction's, has an entry whose file unions the snapshot's rows with every file listed, whoever wrote it, and the
+//! same commit removes the entries it read. So one entry is listed, however many workers commit, and nothing is kept
+//! between commits. A snapshot has no entry when `countDistinctValues` is off or its file could not be written.
+//!
+//! The catalog removes an entry by its snapshot, whatever file it names by then. A query engine may set a recomputed
+//! file on that snapshot after the destination read the table, so the commit then checks what it replaced.
 //!
 //! ```mermaid
 //! flowchart LR
-//!   entries[the entries on the snapshot's ancestors] --> base[the newest file that has a covered set]
-//!   entries --> rest[each file that set does not name]
-//!   files[the commit's files' sketches] --> union
-//!   base --> union
-//!   rest --> union
-//!   union --> puffin[a Puffin file for the new snapshot, its covered set naming every entry's file]
-//!   puffin --> commit[set-statistics, with the snapshot]
+//!   listed[every listed entry's file] --> union
+//!   files[the snapshot's files' sketches] --> union
+//!   union --> puffin[a Puffin file for the new snapshot]
+//!   puffin --> commit[set its entry and remove the ones read, with the snapshot]
+//!   commit --> check{is the metadata the commit replaced the metadata read?}
+//!   check -- no --> restore[set again each entry removed unread, for the next commit]
 //! ```
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use datasketches::theta::{CompactThetaSketch, ThetaUnionBuilder};
 use serde_json::{Value, json};
@@ -36,31 +37,51 @@ const THETA: &str = "apache-datasketches-theta-v1";
 /// The blob property that holds the sketch's estimate, which a reader takes without opening the sketch.
 const NDV: &str = "ndv";
 
-/// The footer property that holds a file's covered set: the files it covers, each as the 16 hex digits of its path's
-/// hash (`hashed`). It is stored, so neither its name nor the hash may change.
-const COVERED: &str = "smeltr-covered";
-
-/// The hash a covered set names the statistics file at `path` by.
-fn hashed(path: &str) -> u64 {
-    twox_hash::XxHash64::oneshot(0, path.as_bytes())
+/// One of a table's statistics entries: the snapshot it is set on, and where its file is.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Entry {
+    pub(crate) snapshot_id: i64,
+    pub(crate) path: String,
 }
 
-/// Where the statistics files of snapshot `from` and its ancestors are, the newest first.
-pub(crate) fn listed(metadata: &TableMetadata, from: Option<i64>) -> Vec<&str> {
+impl Entry {
+    fn of(entry: &Value) -> Option<Entry> {
+        Some(Entry {
+            snapshot_id: entry.get("snapshot-id")?.as_i64()?,
+            path: entry.get("statistics-path")?.as_str()?.to_string(),
+        })
+    }
+}
+
+fn entries(metadata: &TableMetadata) -> impl Iterator<Item = &Value> {
     let entries = metadata.other.get("statistics").and_then(Value::as_array);
-    let path_of = |id: i64| {
-        (entries?.iter())
-            .find(|e| e.get("snapshot-id").and_then(Value::as_i64) == Some(id))?
-            .get("statistics-path")?
-            .as_str()
-    };
-    let mut paths = Vec::new();
+    entries.into_iter().flatten()
+}
+
+/// The entries of snapshot `from` and its ancestors, the newest first.
+pub(crate) fn listed(metadata: &TableMetadata, from: Option<i64>) -> Vec<Entry> {
+    let mut by_snapshot: HashMap<i64, Entry> = (entries(metadata).filter_map(Entry::of))
+        .map(|entry| (entry.snapshot_id, entry))
+        .collect();
+    let mut listed = Vec::new();
     let mut at = from;
     while let Some(snapshot) = at.and_then(|id| metadata.snapshots.iter().find(|s| s.snapshot_id == id)) {
-        paths.extend(path_of(snapshot.snapshot_id));
+        listed.extend(by_snapshot.remove(&snapshot.snapshot_id));
         at = snapshot.parent_snapshot_id;
     }
-    paths
+    listed
+}
+
+/// The entries of `replaced`, the metadata a commit replaced, that the commit removed without reading: each on the
+/// snapshot of an entry in `read`, and naming another file.
+pub(crate) fn unread<'a>(replaced: &'a TableMetadata, read: &[Entry]) -> Vec<&'a Value> {
+    entries(replaced)
+        .filter(|entry| {
+            Entry::of(entry).is_some_and(|now| {
+                (read.iter()).any(|read| read.snapshot_id == now.snapshot_id && read.path != now.path)
+            })
+        })
+        .collect()
 }
 
 /// One sketch per column of the sketches `files` carry.
@@ -104,45 +125,34 @@ fn sketch_of(blob: &Blob) -> Result<CompactThetaSketch, String> {
 /// A snapshot's statistics file, before it is written.
 pub(crate) struct Next {
     pub(crate) blobs: Vec<Blob>,
-    /// The file's footer properties: its covered set.
-    pub(crate) properties: BTreeMap<String, String>,
-    /// How many statistics files the blobs were unioned from. None means the table's counts begin with this commit.
-    pub(crate) unioned: usize,
+    /// The entries whose files the blobs were unioned from, which the snapshot's commit removes. Empty means the
+    /// table's counts begin with this commit.
+    pub(crate) read: Vec<Entry>,
 }
 
 /// The statistics file of snapshot `snapshot_id`, whose parent is `parent`: for each column, the union of `sketches`,
-/// the commit's own, and the column's sketch in each statistics file the newest covered set does not name, each
-/// read with `read`. Every other blob of the newest file read is kept as it is.
+/// the commit's own, and the column's sketch in each listed file, each read with `read`. Every other blob is kept as
+/// it is, the newest where two describe the same columns.
 pub(crate) fn next(
     metadata: &TableMetadata,
     parent: Option<i64>,
-    mut read: impl FnMut(&str) -> Result<puffin::Contents, String>,
+    mut read: impl FnMut(&str) -> Result<Vec<Blob>, String>,
     sketches: Vec<Sketch>,
     (snapshot_id, sequence_number): (i64, i64),
 ) -> Result<Next, String> {
     let listed = listed(metadata, parent);
-    // The newest file that has a covered set says which older files need no reading. Every file before it is read,
-    // as nothing says what covers it.
-    let mut covered: Option<HashSet<u64>> = None;
-    let mut files = Vec::new();
-    for path in &listed {
-        if covered.as_ref().is_some_and(|covered| covered.contains(&hashed(path))) {
-            continue;
-        }
-        let file = read(path).map_err(|why| format!("{path}: {why}"))?;
-        if covered.is_none() {
-            covered = file.properties.get(COVERED).map(|set| {
-                (set.as_bytes().chunks(16))
-                    .filter_map(|digits| u64::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok())
-                    .collect()
-            });
-        }
-        files.push(file.blobs);
-    }
+    let files = (listed.iter())
+        .map(|entry| read(&entry.path).map_err(|why| format!("{}: {why}", entry.path)))
+        .collect::<Result<Vec<_>, String>>()?;
     let mut columns: BTreeMap<i32, Vec<CompactThetaSketch>> = BTreeMap::new();
-    for blob in files.iter().flatten() {
-        if let Some(field_id) = column(blob) {
-            columns.entry(field_id).or_default().push(sketch_of(blob)?);
+    let mut others: Vec<Blob> = Vec::new();
+    for blob in files.into_iter().flatten() {
+        let same =
+            |other: &Blob| other.metadata.kind == blob.metadata.kind && other.metadata.fields == blob.metadata.fields;
+        match column(&blob) {
+            Some(field_id) => columns.entry(field_id).or_default().push(sketch_of(&blob)?),
+            None if others.iter().any(same) => {}
+            None => others.push(blob),
         }
     }
     for Sketch { field_id, theta } in sketches {
@@ -168,14 +178,8 @@ pub(crate) fn next(
             }
         })
         .collect();
-    let newest = files.first().into_iter().flatten();
-    blobs.extend(newest.filter(|blob| column(blob).is_none()).cloned());
-    let covered: String = listed.iter().map(|path| format!("{:016x}", hashed(path))).collect();
-    Ok(Next {
-        blobs,
-        properties: BTreeMap::from([(COVERED.to_string(), covered)]),
-        unioned: files.len(),
-    })
+    blobs.extend(others);
+    Ok(Next { blobs, read: listed })
 }
 
 /// The table's statistics entry for the Puffin `file`, written at `path`, of snapshot `snapshot_id`.
@@ -235,13 +239,12 @@ mod tests {
     }
 
     /// A table as its catalog and its store hold it: its snapshots, oldest first, each with its parent, the path of
-    /// each snapshot's statistics file, and the files. `reads` counts the statistics files read.
+    /// each snapshot's statistics file, and the files.
     #[derive(Default)]
     pub(super) struct Table {
         pub(super) snapshots: Vec<(i64, Option<i64>)>,
         pub(super) entries: BTreeMap<i64, String>,
         pub(super) files: HashMap<String, Vec<u8>>,
-        pub(super) reads: usize,
     }
 
     impl Table {
@@ -276,38 +279,52 @@ mod tests {
 
         /// The blobs of snapshot `id`'s statistics file.
         pub(super) fn blobs(&self, id: i64) -> Vec<Blob> {
-            puffin::read(&self.files[&self.entries[&id]]).unwrap().blobs
+            puffin::read(&self.files[&self.entries[&id]]).unwrap()
         }
 
-        /// Sets the entry of snapshot `id` to a new file of `blobs` with `properties`, as any writer may.
-        pub(super) fn set(&mut self, id: i64, blobs: Vec<Blob>, properties: BTreeMap<String, String>) -> String {
+        /// Sets the entry of snapshot `id` to a new file of `blobs`, as any writer may.
+        pub(super) fn set(&mut self, id: i64, blobs: Vec<Blob>) -> String {
             let path = format!("s3://b/t/metadata/{}-{id}.stats", self.files.len());
-            self.files.insert(path.clone(), puffin::write(blobs, properties).bytes);
+            self.files.insert(path.clone(), puffin::write(blobs).bytes);
             self.entries.insert(id, path.clone());
             path
         }
 
-        /// A data commit of `sketches` as snapshot `id` on the current one, with the statistics file `next` gives.
+        /// A data commit of `sketches` as snapshot `id` on the current one, with the statistics file `next` gives in
+        /// the place of the entries it read.
         pub(super) fn commit(&mut self, id: i64, sketches: Vec<Sketch>) -> Result<Next, String> {
-            let (metadata, parent) = (self.metadata(), self.current());
-            let (files, mut reads) = (&self.files, 0);
-            let read = |path: &str| {
-                reads += 1;
-                puffin::read(&files[path])
-            };
-            let next = next(&metadata, parent, read, sketches, (id, id))?;
-            self.reads += reads;
+            self.commit_while(id, sketches, |_| {})
+        }
+
+        /// The same, made from the table as it was before `meanwhile`.
+        pub(super) fn commit_while(
+            &mut self,
+            id: i64,
+            sketches: Vec<Sketch>,
+            meanwhile: impl FnOnce(&mut Table),
+        ) -> Result<Next, String> {
+            let read = |path: &str| puffin::read(&self.files[path]);
+            let next = next(&self.metadata(), self.current(), read, sketches, (id, id))?;
+            meanwhile(self);
+            let replaced = self.metadata();
             self.snapshot(id);
-            self.set(id, next.blobs.clone(), next.properties.clone());
+            self.set(id, next.blobs.clone());
+            for entry in &next.read {
+                self.entries.remove(&entry.snapshot_id);
+            }
+            for entry in unread(&replaced, &next.read) {
+                let Entry { snapshot_id, path } = Entry::of(entry).unwrap();
+                self.entries.insert(snapshot_id, path);
+            }
             Ok(next)
         }
 
-        /// A statistics file of `sketches` alone, with no covered set, set on snapshot `id`: what another engine
-        /// writes when it recomputes the statistics of a snapshot.
+        /// A statistics file of `sketches` alone, set on snapshot `id`: what another engine writes when it recomputes
+        /// the statistics of a snapshot.
         pub(super) fn recompute(&mut self, id: i64, sketches: Vec<Sketch>) -> String {
             let unread = |_: &str| unreachable!("a table with no snapshot lists no file");
             let alone = next(&Table::default().metadata(), None, unread, sketches, (id, id)).unwrap();
-            self.set(id, alone.blobs, BTreeMap::new())
+            self.set(id, alone.blobs)
         }
     }
 
@@ -327,50 +344,51 @@ mod tests {
         let mut table = Table::default();
         let first = table.commit(7, vec![sketch(1, 0..10), sketch(2, 0..5)]).unwrap();
         assert_eq!(
-            (ndv(&first.blobs, 1), ndv(&first.blobs, 2), first.unioned),
+            (ndv(&first.blobs, 1), ndv(&first.blobs, 2), first.read.len()),
             (Some("10"), Some("5"), 0)
         );
         let second = table.commit(8, vec![sketch(1, 5..30)]).unwrap();
         // Column 1 counts both commits; column 2, which this commit did not sketch, keeps its count.
         assert_eq!(
-            (ndv(&second.blobs, 1), ndv(&second.blobs, 2), second.unioned),
+            (ndv(&second.blobs, 1), ndv(&second.blobs, 2), second.read.len()),
             (Some("30"), Some("5"), 1)
         );
         assert!(second.blobs.iter().all(|b| b.metadata.snapshot_id == 8));
     }
 
     #[test]
-    fn statistics_recomputed_on_an_older_snapshot_are_unioned_once() {
+    fn a_commit_takes_the_place_of_every_entry_it_reads() {
         let mut table = Table::default();
         table.commit(1, vec![sketch(1, 1000..1010)]).unwrap();
         table.commit(2, vec![sketch(1, 1010..1020)]).unwrap();
-        table.commit(3, vec![sketch(1, 1020..1030)]).unwrap();
-        // Another engine counts what the table held at snapshot 1, after two commits built on that snapshot's file.
+        assert_eq!(table.entries.keys().collect::<Vec<_>>(), [&2]);
+        // Another engine counts what the table held at snapshot 1, after a commit built on that snapshot's file.
         table.recompute(1, vec![sketch(1, 0..1010), sketch(9, 0..4)]);
-        let after = table.commit(4, vec![sketch(1, 1030..1040)]).unwrap();
-        // The commit reads its parent's file and the recomputed one, which no covered set names. It counts every
-        // column either holds, one this destination does not sketch among them.
+        let after = table.commit(3, vec![sketch(1, 1020..1030)]).unwrap();
+        // It counts every column either file holds, one this destination does not sketch among them.
         assert_eq!(
-            (ndv(&after.blobs, 1), ndv(&after.blobs, 9), after.unioned),
-            (Some("1040"), Some("4"), 2)
+            (ndv(&after.blobs, 1), ndv(&after.blobs, 9), after.read.len()),
+            (Some("1030"), Some("4"), 2)
         );
-        table.reads = 0;
-        let later = table.commit(5, vec![sketch(1, 1040..1050)]).unwrap();
-        assert_eq!((ndv(&later.blobs, 1), later.unioned, table.reads), (Some("1050"), 1, 1));
-        // Recomputed again, the snapshot's entry names a new file, which is read in its turn.
-        table.recompute(1, vec![sketch(1, 0..2000)]);
-        assert_eq!(ndv(&table.commit(6, Vec::new()).unwrap().blobs, 1), Some("2000"));
+        assert_eq!(table.entries.keys().collect::<Vec<_>>(), [&3]);
     }
 
     #[test]
-    fn a_newest_file_without_a_covered_set_is_read_with_the_one_behind_it() {
+    fn an_entry_set_since_the_table_was_read_is_unread() {
         let mut table = Table::default();
-        table.commit(1, vec![sketch(1, 0..10)]).unwrap();
-        // Another engine's commit: a snapshot whose file counts only its own rows and names nothing.
-        table.snapshot(2);
-        table.recompute(2, vec![sketch(1, 10..15)]);
-        let next = table.commit(3, vec![sketch(1, 15..20)]).unwrap();
-        assert_eq!((ndv(&next.blobs, 1), next.unioned), (Some("20"), 2));
+        table.snapshot(1);
+        table.commit(2, vec![sketch(1, 0..10)]).unwrap();
+        let (mut one, mut other) = (String::new(), String::new());
+        // Two entries are set while the commit is made: one in the place of the entry it read, and one beside it.
+        table
+            .commit_while(3, vec![sketch(1, 10..20)], |table| {
+                one = table.recompute(2, vec![sketch(1, 0..50)]);
+                other = table.recompute(1, vec![sketch(1, 50..60)]);
+            })
+            .unwrap();
+        assert_eq!((&table.entries[&2], &table.entries[&1]), (&one, &other));
+        assert_eq!(ndv(&table.commit(4, Vec::new()).unwrap().blobs, 1), Some("60"));
+        assert_eq!(table.entries.keys().collect::<Vec<_>>(), [&4]);
     }
 
     #[test]
@@ -379,7 +397,7 @@ mod tests {
         table.commit(1, vec![sketch(1, 0..10)]).unwrap();
         table.snapshot(2);
         let next = table.commit(3, vec![sketch(1, 10..20)]).unwrap();
-        assert_eq!((ndv(&next.blobs, 1), next.unioned), (Some("20"), 1));
+        assert_eq!((ndv(&next.blobs, 1), next.read.len()), (Some("20"), 1));
     }
 
     #[test]
@@ -389,7 +407,7 @@ mod tests {
         let mut blobs = table.blobs(7);
         blobs[0].bytes = zstd::encode_all(&blobs[0].bytes[..], 3).unwrap();
         blobs[0].metadata.compression_codec = Some("zstd".into());
-        table.set(7, blobs, BTreeMap::new());
+        table.set(7, blobs);
         assert_eq!(
             ndv(&table.commit(8, vec![sketch(1, 10..15)]).unwrap().blobs, 1),
             Some("15")
@@ -397,19 +415,30 @@ mod tests {
     }
 
     #[test]
-    fn a_blob_of_another_kind_in_the_newest_file_is_kept_as_it_is() {
+    fn the_newest_blob_of_each_other_kind_and_column_is_kept_as_it_is() {
         let mut table = Table::default();
+        table.snapshot(6);
         table.commit(7, vec![sketch(1, 0..10)]).unwrap();
         let mut blobs = table.blobs(7);
         let mut other = blobs[0].clone();
-        other.metadata.kind = "deletion-vector-v1".into();
+        other.metadata.kind = "another-kind".into();
+        let mut older = other.clone();
+        older.bytes = b"older".to_vec();
+        let mut elsewhere = older.clone();
+        elsewhere.metadata.fields = vec![2];
         blobs.push(other.clone());
-        table.set(7, blobs, BTreeMap::new());
+        table.set(6, vec![older, elsewhere.clone()]);
+        table.set(7, blobs);
         let next = table.commit(8, vec![sketch(1, 10..15)]).unwrap();
-        assert_eq!(next.blobs.len(), 2);
+        let kept: Vec<_> = (next.blobs[1..].iter())
+            .map(|b| (&b.metadata.fields, &b.bytes))
+            .collect();
         assert_eq!(
-            (&next.blobs[1].metadata.kind, &next.blobs[1].bytes),
-            (&other.metadata.kind, &other.bytes)
+            kept,
+            [
+                (&other.metadata.fields, &other.bytes),
+                (&elsewhere.metadata.fields, &elsewhere.bytes)
+            ]
         );
     }
 
@@ -419,7 +448,7 @@ mod tests {
         table.commit(7, vec![sketch(1, 0..10)]).unwrap();
         let mut blobs = table.blobs(7);
         blobs[0].bytes = b"no sketch".to_vec();
-        table.set(7, blobs, BTreeMap::new());
+        table.set(7, blobs);
         assert!(table.commit(8, vec![sketch(1, 10..15)]).is_err());
         let path = table.entries[&7].clone();
         table.files.insert(path.clone(), b"no file".to_vec());
@@ -438,29 +467,20 @@ mod tests {
             table.entries.insert(id, format!("s3://b/t/{id}.stats"));
         }
         let metadata = table.metadata();
-        assert_eq!(listed(&metadata, Some(4)), ["s3://b/t/2.stats", "s3://b/t/1.stats"]);
-        assert_eq!(listed(&metadata, Some(9)), ["s3://b/t/9.stats", "s3://b/t/1.stats"]);
+        let paths = |from: i64| -> Vec<String> {
+            let listed = listed(&metadata, Some(from));
+            listed.into_iter().map(|entry| entry.path).collect()
+        };
+        assert_eq!(paths(4), ["s3://b/t/2.stats", "s3://b/t/1.stats"]);
+        assert_eq!(paths(9), ["s3://b/t/9.stats", "s3://b/t/1.stats"]);
         assert!(listed(&metadata, None).is_empty());
-    }
-
-    #[test]
-    fn a_covered_set_names_each_listed_file_by_a_hash_that_is_stored() {
-        let mut table = Table::default();
-        table.commit(1, vec![sketch(1, 0..1)]).unwrap();
-        let second = table.commit(2, vec![sketch(1, 1..2)]).unwrap();
-        assert_eq!(
-            second.properties[COVERED],
-            format!("{:016x}", hashed(&table.entries[&1]))
-        );
-        // The hash is in files other releases read, so it must stay what it is.
-        assert_eq!(hashed("s3://b/t/metadata/x.stats"), 0x5e13_71d8_93a4_b931);
     }
 
     #[test]
     fn an_entry_names_each_blob_as_the_spec_does() {
         let mut table = Table::default();
         let blobs = table.commit(7, vec![sketch(3, 0..4)]).unwrap().blobs;
-        let written = puffin::write(blobs, BTreeMap::new());
+        let written = puffin::write(blobs);
         let entry = entry(7, "s3://b/t/metadata/x.stats", &written);
         assert_eq!(
             entry,
@@ -474,100 +494,114 @@ mod tests {
             })
         );
     }
-
-    /// The rule the module keeps, checked over random orders of what happens to a table's statistics: after each
-    /// data commit, the newest file covers the commit's rows and every row a listed file covers.
+    /// The rule the module keeps, checked over random orders of what happens to a table's statistics: after each data
+    /// commit, the current snapshot's file covers the commit's rows and every file the commit read, and every file it
+    /// did not read is still listed.
     mod fuzz {
         use super::*;
         use crate::fuzz::{self, Coverage, Rng};
 
-        /// The values of column 1 that the newest listed file counts, exact while they are fewer than a sketch holds.
-        fn counted(table: &Table) -> usize {
-            let metadata = table.metadata();
-            let Some(newest) = listed(&metadata, table.current()).first().copied() else {
-                return 0;
-            };
-            let blobs = puffin::read(&table.files[newest]).unwrap().blobs;
+        /// How many values of column 1 the file at `path` counts, exact while they are fewer than a sketch holds.
+        fn counted(table: &Table, path: &str) -> usize {
+            let blobs = puffin::read(&table.files[path]).unwrap();
             ndv(&blobs, 1).map_or(0, |n| n.parse().unwrap())
+        }
+
+        fn paths(table: &Table) -> Vec<String> {
+            let listed = listed(&table.metadata(), table.current());
+            listed.into_iter().map(|entry| entry.path).collect()
+        }
+
+        /// What each statistics file covers, and what each snapshot holds.
+        #[derive(Default)]
+        struct Truth {
+            covers: HashMap<String, BTreeSet<u64>>,
+            holds: BTreeMap<i64, BTreeSet<u64>>,
+        }
+
+        /// Another engine recomputes the statistics of one of the table's snapshots, once it has one.
+        fn recompute(table: &mut Table, rng: &mut Rng, truth: &mut Truth, reached: &mut Vec<&'static str>) {
+            if table.snapshots.is_empty() {
+                return;
+            }
+            let (on, _) = table.snapshots[rng.below(table.snapshots.len())];
+            let held = truth.holds[&on].clone();
+            let path = table.recompute(on, vec![sketch(1, held.iter().copied())]);
+            truth.covers.insert(path, held);
+            reached.push(if Some(on) == table.current() {
+                "the current snapshot recomputed"
+            } else {
+                "an older snapshot recomputed"
+            });
         }
 
         fn check(seed: u64, reached: &mut Vec<&'static str>) -> Result<(), String> {
             let mut rng = Rng::seeded(seed);
             let mut table = Table::default();
-            // What each statistics file covers, and what each snapshot holds.
-            let mut covers: HashMap<String, BTreeSet<u64>> = HashMap::new();
-            let mut holds: BTreeMap<i64, BTreeSet<u64>> = BTreeMap::new();
+            let mut truth = Truth::default();
             let mut value = 0..;
             for id in 1..=40 {
-                let parent = table.current();
-                let held = parent.map(|p| holds[&p].clone()).unwrap_or_default();
+                let mut held = table
+                    .current()
+                    .map_or_else(BTreeSet::new, |id| truth.holds[&id].clone());
                 let rows: BTreeSet<u64> = value.by_ref().take(1 + rng.below(20)).collect();
-                let listed_now = |table: &Table| -> Vec<String> {
-                    let metadata = table.metadata();
-                    (listed(&metadata, table.current()).iter())
-                        .map(|p| p.to_string())
-                        .collect()
-                };
                 match rng.below(6) {
-                    // This destination's data commit, from any worker: none keeps anything between commits.
+                    // This destination's commit, from any worker: none keeps anything between commits. Another engine
+                    // may recompute statistics after the table was read for it.
                     0..=2 => {
+                        let read = paths(&table);
                         let mut expected = rows.clone();
-                        for path in listed_now(&table) {
-                            expected.extend(&covers[&path]);
+                        read.iter().for_each(|path| expected.extend(&truth.covers[path]));
+                        let mut unread = Vec::new();
+                        let next = table.commit_while(id, vec![sketch(1, rows.iter().copied())], |table| {
+                            if rng.chance(3) {
+                                recompute(table, &mut rng, &mut truth, reached);
+                            }
+                            unread = paths(table);
+                            unread.retain(|path| !read.contains(path));
+                        })?;
+                        if !unread.is_empty() {
+                            reached.push("recomputed while a commit was made");
                         }
-                        table.reads = 0;
-                        let next = table.commit(id, vec![sketch(1, rows.iter().copied())])?;
-                        covers.insert(table.entries[&id].clone(), expected.clone());
-                        if counted(&table) != expected.len() {
-                            return Err(format!(
-                                "snapshot {id}'s file counts {} values, and the listed files and its rows hold {}",
-                                counted(&table),
-                                expected.len()
-                            ));
+                        let own = table.entries[&id].clone();
+                        let counts = counted(&table, &own);
+                        if counts != expected.len() {
+                            let should = expected.len();
+                            return Err(format!("snapshot {id}'s file counts {counts} values, not {should}"));
                         }
-                        if table.reads != next.unioned {
-                            return Err(format!("{} files read, {} unioned", table.reads, next.unioned));
+                        let (now, left) = (paths(&table), [vec![own.clone()], unread].concat());
+                        if now != left {
+                            return Err(format!("after snapshot {id} {now:?} are listed, not {left:?}"));
                         }
-                        reached.push(match next.unioned {
+                        reached.push(match next.read.len() {
                             0 => "counts begun",
                             1 => "one file read",
                             _ => "several files read",
                         });
-                        holds.insert(id, held.union(&rows).copied().collect());
+                        truth.covers.insert(own, expected);
+                        held.extend(&rows);
+                        truth.holds.insert(id, held);
                     }
-                    // Another engine's insert: its file is its parent's newest unioned with its own rows.
+                    // Another engine's insert: its file is the newest one unioned with its own rows.
                     3 => {
-                        let before = listed_now(&table)
-                            .first()
-                            .map(|p| covers[p].clone())
-                            .unwrap_or_default();
-                        let covered: BTreeSet<u64> = before.union(&rows).copied().collect();
+                        let newest = paths(&table).first().map(|path| truth.covers[path].clone());
+                        let mut covered = newest.unwrap_or_default();
+                        covered.extend(&rows);
                         table.snapshot(id);
                         let path = table.recompute(id, vec![sketch(1, covered.iter().copied())]);
-                        covers.insert(path, covered);
-                        holds.insert(id, held.union(&rows).copied().collect());
+                        truth.covers.insert(path, covered);
+                        held.extend(&rows);
+                        truth.holds.insert(id, held);
                         reached.push("another engine's insert");
                     }
                     // Another engine's rows in a snapshot without statistics, which only recomputing counts.
                     4 => {
                         table.snapshot(id);
-                        holds.insert(id, held.union(&rows).copied().collect());
+                        held.extend(&rows);
+                        truth.holds.insert(id, held);
                         reached.push("a snapshot without statistics");
                     }
-                    // Another engine recomputes the statistics of a snapshot, the current one or an older.
-                    _ => {
-                        let ids: Vec<i64> = table.snapshots.iter().map(|(id, _)| *id).collect();
-                        let Some(on) = rng.index(ids.len()).map(|at| ids[at]) else {
-                            continue;
-                        };
-                        let path = table.recompute(on, vec![sketch(1, holds[&on].iter().copied())]);
-                        covers.insert(path, holds[&on].clone());
-                        reached.push(if Some(on) == table.current() {
-                            "the current snapshot recomputed"
-                        } else {
-                            "an older snapshot recomputed"
-                        });
-                    }
+                    _ => recompute(&mut table, &mut rng, &mut truth, reached),
                 }
                 // Expiry removes the oldest snapshot and its entry, as a catalog does.
                 if table.snapshots.len() > 2 && rng.chance(8) {
@@ -581,11 +615,12 @@ mod tests {
         }
 
         #[test]
-        fn statistics_fuzz_the_newest_file_covers_what_every_listed_file_covers() {
+        fn statistics_fuzz_a_commit_counts_every_file_it_removes() {
             let mut coverage = Coverage::new([
                 "counts begun",
                 "one file read",
                 "several files read",
+                "recomputed while a commit was made",
                 "another engine's insert",
                 "a snapshot without statistics",
                 "the current snapshot recomputed",

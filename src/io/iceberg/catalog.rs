@@ -172,6 +172,8 @@ pub(crate) enum Update {
     RemoveSnapshotRef(String),
     /// Sets the statistics file of the snapshot this entry names (`statistics::entry`), replacing the one it has.
     SetStatistics(serde_json::Value),
+    /// Removes the statistics entry of this snapshot, whichever file it names.
+    RemoveStatistics(i64),
 }
 
 impl Serialize for Update {
@@ -186,6 +188,7 @@ impl Serialize for Update {
             Update::RemoveSnapshots(ids) => json!({"action": "remove-snapshots", "snapshot-ids": ids}),
             Update::RemoveSnapshotRef(name) => json!({"action": "remove-snapshot-ref", "ref-name": name}),
             Update::SetStatistics(entry) => json!({"action": "set-statistics", "statistics": entry}),
+            Update::RemoveStatistics(id) => json!({"action": "remove-statistics", "snapshot-id": id}),
             Update::SetSnapshotRef { name, reference } => {
                 #[derive(Serialize)]
                 #[serde(rename_all = "kebab-case")]
