@@ -507,7 +507,7 @@
                 location.hash = TAB_HOME.me;
               }}
             >
-              <span>Agent permissions</span>
+              <span>My agent</span>
             </button>
           {/if}
           <button

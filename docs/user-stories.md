@@ -369,6 +369,11 @@ own, to look into or change something for them. They see each request it
 made of the leader and what it was answered, can stop it, and can delete a
 conversation. Nobody else sees their conversations.
 
+**P10 — Instruct my agent.** An administrator writes instructions that every
+person's agent follows, such as the steps to onboard a dataset and the
+addresses of known systems. A person adds their own, for their agent alone.
+Nobody repeats them in each conversation, and no agent changes them.
+
 ## Open questions
 
 - **Access within one worker group.** A group is the smallest area, so

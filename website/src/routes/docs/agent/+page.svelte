@@ -3,6 +3,7 @@
   import ProductScreenshot from '#lib/components/ProductScreenshot.svelte';
   const sections = [
     { id: 'turn-on', title: 'Turn on AI agents' },
+    { id: 'instructions', title: 'Tell your agent how you work' },
     { id: 'permissions', title: 'Choose what your agent may do' },
     { id: 'ask', title: 'Ask your agent' },
     { id: 'long', title: 'Continue a long conversation' },
@@ -56,8 +57,8 @@
   </ol>
   <ProductScreenshot
     source="agent-settings"
-    height={1740}
-    crop={{ x: 440, y: 280, width: 1728, height: 1410 }}
+    width={1664}
+    height={1890}
     alt="The AI agents settings: Enabled is on, the provider is Anthropic, and the endpoint, model, context window, API key and Kept for are filled in."
     caption="The settings for Anthropic, ready to save."
   />
@@ -69,11 +70,34 @@
     To stop every agent, turn off <strong>Enabled</strong> and save. Agent permissions are kept for when
     you turn agents on again.
   </p>
+  <h2 id="instructions">Tell your agent how you work</h2>
+  <p>
+    Write instructions for what you would otherwise repeat in each conversation. Leave out passwords
+    and keys, because instructions are sent to the model provider. For example, describe your steps
+    to onboard a dataset under the heading "Standard flow". Then ask your agent to onboard a dataset
+    using the standard flow.
+  </p>
+  <ul>
+    <li>
+      To instruct every person's agent, open Admin → System → AI agents as an administrator. Write
+      under <strong>For every agent</strong> and select <strong>Save</strong>. Everyone who signs in
+      can read what you write there.
+    </li>
+    <li>
+      To instruct only your own agent, open <strong>My agent</strong> from the account menu at the
+      top right. Write under <strong>Yours</strong> and select <strong>Save</strong>.
+    </li>
+  </ul>
+  <p>
+    Your agent follows new instructions from your next message. If yours disagree with your
+    administrator's, your agent is told to follow your administrator's. Instructions do not change
+    what your agent may do. To let it make changes, set its permissions.
+  </p>
   <h2 id="permissions">Choose what your agent may do</h2>
   <p>
     At first, your agent has the <strong>viewer</strong> level in every area you hold. It can read
-    there but not change anything. To change that, open <strong>Agent permissions</strong> from the account
-    menu at the top right. Only you can change them.
+    there but not change anything. To change that, open <strong>My agent</strong> from the account
+    menu at the top right and go to <strong>Permissions</strong>. Only you can change them.
   </p>
   <ol>
     <li>
@@ -94,9 +118,9 @@
   </ol>
   <ProductScreenshot
     source="agent-permissions"
-    height={1400}
-    crop={{ x: 20, y: 170, width: 1160, height: 720 }}
-    alt="The Agent permissions form: Administrator is not ticked, Every area is viewer, and the network area is editor."
+    width={1472}
+    height={898}
+    alt="The Permissions form under My agent: Administrator is not ticked, Every area is viewer, and the network area is editor."
     caption="This agent can save changes on a branch in the network worker group, and only read elsewhere."
   />
   <p>
