@@ -89,6 +89,18 @@ pub(crate) fn read_text(batch: &Batch, slot: SlotId, row: usize) -> Option<Strin
     }
 }
 
+/// One row's texts from a slot of a list of `Str`, or `None` where null.
+pub(crate) fn read_texts(batch: &Batch, slot: SlotId, row: usize) -> Option<Vec<String>> {
+    let list = batch
+        .peek(slot)
+        .list()
+        .ok()
+        .filter(|list| list.validity.is_valid(row))?;
+    (list.offsets[row]..list.offsets[row + 1])
+        .map(|item| scalar_text(list.child, item as usize))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

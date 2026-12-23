@@ -1215,10 +1215,12 @@ impl CaptureInvitation {
     }
 
     /// Whether this capture reads its source itself on a worker whose deployment already reads it, rather than
-    /// tapping what the deployment reads: an SQL source's Run or a table source's Read columns, or a capture that
-    /// starts somewhere other than the latest.
+    /// tapping what the deployment reads: an SQL source's Run, a table source's Read columns, a read of an SFTP
+    /// server's host key, or a capture that starts somewhere other than the latest.
     pub(crate) fn reads_source_itself(&self) -> bool {
-        self.start.is_some() || self.source.as_ref().is_some_and(|s| s.kind.describes_its_columns())
+        self.start.is_some()
+            || (self.source.as_ref())
+                .is_some_and(|s| s.kind.describes_its_columns() || s.kind.keyless_server().is_some())
     }
 
     /// The source a deployment reading it serves this capture from, by tapping its records. None for a capture that
@@ -1300,6 +1302,19 @@ pub struct CaptureReport {
     /// not, in its order. Empty from a source that reads no Avro, or before one has read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avro: Vec<AvroField>,
+    /// The key the server of an SFTP source that names none offered. `None` from any other source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<HostKey>,
+}
+
+/// The key an SFTP server offered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostKey {
+    /// As OpenSSH writes it, `ssh-ed25519 AAAA…`: what `hostKey` takes.
+    pub(crate) key: String,
+    /// As `ssh-keygen -l` writes it, `SHA256:…`, for a person to compare.
+    pub(crate) fingerprint: String,
 }
 
 /// One field an Avro writer's schema declares: a leaf, a nested record's named with dots.

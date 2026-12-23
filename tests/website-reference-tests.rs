@@ -253,7 +253,8 @@ fn the_record_fields_table_matches_the_engine() {
         assert_eq!(row(field).set_by, "pipeline", "{field}");
     }
     for f in r.record_fields.iter().filter(|f| f.set_by == "pipeline") {
-        let plan = compile(&out_is(&format!("{} = \"x\";\n", f.name), "1"), &SourceMeta::KAFKA)
+        let value = if f.ty == "str" { r#""x""# } else { r#"["out"]"# };
+        let plan = compile(&out_is(&format!("{} = {value};\n", f.name), "1"), &SourceMeta::KAFKA)
             .unwrap_or_else(|_| panic!("`{}` cannot be written", f.name));
         let slot = plan
             .slot_names()
@@ -265,7 +266,7 @@ fn the_record_fields_table_matches_the_engine() {
                 && plan
                     .placement_slots
                     .into_iter()
-                    .chain([plan.id_out_slot])
+                    .chain([plan.id_out_slot, plan.bloom_filters_slot])
                     .any(|s| s == slot),
             "no destination reads `{}`",
             f.name

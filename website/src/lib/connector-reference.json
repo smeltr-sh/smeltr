@@ -1942,7 +1942,7 @@
               "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID3o82ivVxzYDbjz/HQTXSvCvoEb7fBpGzXPVbqK+q63",
               "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBPT4vL5z8JYqEGtjsJtSoSPB1y5safkYlshfGequONZMPCxZoMdIKSdDTRHCSEUHpd/7wzV9jILPtC9O+qHxbZc="
             ],
-            "what": "The server's public key as OpenSSH writes it, `ssh-ed25519 AAAA…`, without a host name: it connects to that server and no other. Copy it from the server's `/etc/ssh/ssh_host_ed25519_key.pub`, or from `ssh-keyscan -t ed25519 sftp.example.com`, dropping the host name it starts with; keyscan trusts the network it asks over, so check its answer against the server's file."
+            "what": "The server's public key as OpenSSH writes it, `ssh-ed25519 AAAA…`, without a host name. Smeltr connects only to a server that has this key. Get key in the form reads it from the server. Before you save, check its fingerprint with the server's administrator. Without the form, copy a key from one of the server's `/etc/ssh/ssh_host_*_key.pub` files."
           },
           {
             "name": "directory",
@@ -7578,7 +7578,7 @@
             "examples": [
               "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID3o82ivVxzYDbjz/HQTXSvCvoEb7fBpGzXPVbqK+q63"
             ],
-            "what": "The server's public key as OpenSSH writes it, `ssh-ed25519 AAAA…`, without a host name: it connects to that server and no other. Copy it from the server's `/etc/ssh/ssh_host_ed25519_key.pub`, or from `ssh-keyscan -t ed25519 sftp.example.com`, dropping the host name it starts with; keyscan trusts the network it asks over, so check its answer against the server's file."
+            "what": "The server's public key as OpenSSH writes it, `ssh-ed25519 AAAA…`, without a host name. Smeltr connects only to a server that has this key. Get key in the form reads it from the server. Before you save, check its fingerprint with the server's administrator. Without the form, copy a key from one of the server's `/etc/ssh/ssh_host_*_key.pub` files."
           },
           {
             "name": "directory",
@@ -7715,7 +7715,7 @@
             "type": "bool",
             "default": true,
             "examples": [false],
-            "what": "Whether a column is added to the table for each field of the record that the table lacks. With `false`, the destination never changes the table's columns: it refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for."
+            "what": "Whether a column is added to the table for each field of the record that the table lacks. With `false`, the destination never changes the table's columns: it refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for. When on, it also adds the [bloom filters](/docs/destinations/iceberg#bloom-filters) that records name to an existing Iceberg table."
           },
           {
             "name": "maintainTable",
@@ -7965,7 +7965,7 @@
             "what": "The longest time records wait before they are committed to the table, in seconds. Each commit is a snapshot the table keeps until it is expired; records are acknowledged only once committed, so a source is held open up to this long. 5 to 3600."
           }
         ],
-        "reads": ["__destination.table"],
+        "reads": ["__destination.table", "__destination.bloomFilters"],
         "form": [
           {
             "settings": [

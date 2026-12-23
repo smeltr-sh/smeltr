@@ -1,0 +1,70 @@
+// What a form asks a worker in its group to read of a system before anything is deployed: an SQL source's Run, a table
+// source's Read columns, or an SFTP server's host key. It is a capture of a source as the form has it now.
+
+import { onDestroy } from 'svelte';
+import { settled } from './capture';
+import { CaptureSession, groupToAsk } from './captureSession.svelte';
+import type { CaptureStatus, SourceDto } from './api';
+
+/** How long it waits for a worker before it gives up. */
+const READ_SECS = 30;
+
+/** Which worker a read ran on, and for how long. */
+export interface ReadOn {
+  worker: string;
+  ms: number;
+}
+
+/** Made as its component is, which it asks for its group and ends with. */
+export class WorkerRead {
+  group = $state('');
+  error = $state('');
+  /** Where a read that failed ran. */
+  failed = $state<ReadOn | null>(null);
+  /** The last read's capture, kept until the next. */
+  readonly capture = new CaptureSession((e) => (this.error = e));
+  running = $derived(
+    this.capture.session !== '' && !(this.capture.status && settled(this.capture.status)),
+  );
+  #started = 0;
+  /** The session whose answer was read: a status polled again is not read twice. */
+  #read = '';
+
+  /** The read as its button names it. */
+  #name: string;
+
+  /** `took` takes what a read found, and answers whether it found anything. */
+  constructor(name: string, took: (status: CaptureStatus, on: ReadOn) => boolean) {
+    this.#name = name;
+    groupToAsk((g) => (this.group = g));
+    onDestroy(() => this.capture.destroy());
+    $effect(() => {
+      const status = this.capture.status;
+      if (!status || !settled(status) || this.#read === this.capture.session) return;
+      this.#read = this.capture.session;
+      const on = {
+        worker: status.workers[0]?.worker ?? '',
+        ms: performance.now() - this.#started,
+      };
+      const failed = status.ended.map(([, end]) => end).find((end) => typeof end !== 'string');
+      if (failed) {
+        this.error = failed.failed.trim();
+        this.failed = on;
+      }
+      if (!took(status, on) && !failed) this.error = 'No worker in the group answered.';
+    });
+  }
+
+  /** Reads `source`, at most `maxMatches` records of it. */
+  async start(source: SourceDto, maxMatches: number) {
+    this.error = '';
+    this.failed = null;
+    await this.capture.discard();
+    if (!this.group) {
+      this.error = `${this.#name} asks a worker in a worker group, and there is none.`;
+      return;
+    }
+    this.#started = performance.now();
+    await this.capture.start({ group: this.group, source, maxMatches, deadlineSecs: READ_SECS });
+  }
+}

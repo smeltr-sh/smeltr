@@ -356,11 +356,12 @@
 <script lang="ts">
   import CertificatePicker from './CertificatePicker.svelte';
   import Field from './Field.svelte';
+  import HostKeyField from './HostKeyField.svelte';
   import Nested from './Nested.svelte';
   import UrlField from './UrlField.svelte';
   import SecretRefInput from './SecretRefInput.svelte';
   import LimitedInput from './LimitedInput.svelte';
-  import type { SecretRef } from './api';
+  import type { SecretRef, SftpAccess } from './api';
 
   let {
     store,
@@ -384,14 +385,13 @@
 </script>
 
 <!-- One required text field of an SFTP server's. -->
-{#snippet serverField(key: string, label: string, about: string, placeholder = '')}
+{#snippet serverField(key: string, label: string, about: string)}
   <Field required field={key} {label}>
     {#snippet help()}{about}{/snippet}
     <input
       type="text"
       value={(fields(value)[key] as string | undefined) ?? ''}
       oninput={(e) => setField(store, value, key, e.currentTarget.value)}
-      {placeholder}
     />
   </Field>
 {/snippet}
@@ -505,12 +505,7 @@
     </Nested>
   {/if}
   {#if store === 'sftp'}
-    {@render serverField(
-      'hostKey',
-      'host key',
-      "The server's public key as OpenSSH writes it, without a host name: it connects to that server and no other. Copy it from the server's /etc/ssh/ssh_host_ed25519_key.pub, or from ssh-keyscan, dropping the host name it starts with.",
-      'ssh-ed25519 AAAA…',
-    )}
+    <HostKeyField value={value as SftpAccess} />
   {/if}
 {:else}
   {#each ACCESS_FIELDS[store] as f (f.key)}

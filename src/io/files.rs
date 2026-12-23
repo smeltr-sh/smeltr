@@ -35,7 +35,7 @@ use crate::io::settings::{Compression, DestinationConfig, GzipLevel};
 use crate::memory_bank::MemoryAccount;
 use crate::sync::{Mutex, RwLock};
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
@@ -349,6 +349,8 @@ pub trait FileFormat: Send + Sync + 'static {
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder>;
     /// What its codecs hold besides the bytes they encode.
     fn codec_bytes(&self) -> CodecBytes;
+    /// Takes how each file opened from now on is written. A format that is not Parquet has no such options.
+    fn set_options(&self, _options: WriterProperties) {}
 }
 
 /// What a format's codecs hold besides the bytes they encode.
@@ -412,9 +414,10 @@ pub struct ParquetFormat {
     /// the route schema of each record type. A row is cut to its route schema, and its other keys are read by it
     /// (`keys_of_row`). A record type Parquet cannot write has no route schema, and its part refuses its rows.
     widen: Option<(Widen, Vec<Option<Schema>>)>,
-    options: WriterProperties,
-    /// The memory that one file's column codecs hold, for the part whose schema has the most columns. Shredding a file's
-    /// variants raises it as the file gains columns.
+    options: RwLock<WriterProperties>,
+    /// The memory that one file's column codecs and bloom filters use, taken from the record type whose files use the
+    /// most. It rises when shredding a file's variants gives the file more columns, and when the table gains a bloom
+    /// filter.
     codec_bytes: Arc<AtomicUsize>,
 }
 
@@ -434,7 +437,7 @@ impl ParquetFormat {
         ParquetFormat {
             parts: Parts::fixed(schemas),
             widen: None,
-            options,
+            options: RwLock::new(options),
             codec_bytes: Arc::new(AtomicUsize::new(codec_bytes)),
         }
     }
@@ -455,7 +458,7 @@ impl ParquetFormat {
         ParquetFormat {
             parts,
             widen: Some((widen, records.iter().map(|r| Schema::route(r).ok()).collect())),
-            options,
+            options: RwLock::new(options),
             codec_bytes,
         }
     }
@@ -500,7 +503,8 @@ impl FileFormat for ParquetFormat {
                 let keys = route.map_or_else(Vec::new, |r| super::parquet::keys_of_row(r, columns));
                 self.parts.place(record, &keys, |widened| {
                     widen(record, widened).inspect(|s| {
-                        (self.codec_bytes).fetch_max(super::parquet::codec_bytes(s, &self.options), Ordering::Relaxed);
+                        (self.codec_bytes)
+                            .fetch_max(super::parquet::codec_bytes(s, &self.options.read()), Ordering::Relaxed);
                     })
                 })?
             }
@@ -526,7 +530,7 @@ impl FileFormat for ParquetFormat {
 
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {
         let schema = (self.parts.schema(partition.part)).expect("`admit` let through only parts with a schema");
-        let file = FileWriter::of_partition(&schema, &self.options, &partition.values);
+        let file = FileWriter::of_partition(&schema, &self.options.read(), &partition.values);
         Box::new(ParquetEncoder(file, self.codec_bytes.clone()))
     }
 
@@ -535,6 +539,10 @@ impl FileFormat for ParquetFormat {
             file: self.codec_bytes.load(Ordering::Relaxed),
             encoder: 0,
         }
+    }
+
+    fn set_options(&self, options: WriterProperties) {
+        *self.options.write() = options;
     }
 }
 
@@ -630,6 +638,9 @@ impl FileConfig {
 /// Reads the table again and returns how rows become files of it now.
 pub type Reopen = Box<dyn Fn() -> Result<Layout, String> + Send + Sync>;
 
+/// Asks the table for a bloom filter on each column of a list, and returns how its files are written from then on.
+pub type AddFilters = Box<dyn Fn(&BTreeSet<String>) -> WriterProperties + Send + Sync>;
+
 /// How rows become files: their format, and the partition each goes to.
 pub struct Layout {
     pub format: Arc<dyn FileFormat>,
@@ -656,9 +667,10 @@ pub struct Tables {
     pub open: Opener,
 }
 
-/// Opens the table of a name for rows of a record type. A rejection refuses the table's rows until the next commit;
-/// any other error holds their batch, which egress hands over again.
-pub type Opener = Box<dyn Fn(&str, &DataType) -> Result<Target, IoError> + Send + Sync>;
+/// Opens the table with this name for rows of a record type. A table it creates has a bloom filter on each column of the
+/// list (`__destination.bloomFilters`). A rejection refuses the table's rows until the next commit; any other error
+/// holds their batch, which egress hands over again.
+pub type Opener = Box<dyn Fn(&str, &DataType, &BTreeSet<String>) -> Result<Target, IoError> + Send + Sync>;
 
 /// One table the destination writes: how its rows become files, where the files go, and how they are committed.
 pub struct Target {
@@ -667,6 +679,10 @@ pub struct Target {
     /// Reads the table again after another writer changed it (`CommitError::Unfit`) and returns how rows become files
     /// of it now; None for a destination with no Delta table to read.
     reopen: Option<Reopen>,
+    /// None for a destination whose files carry no bloom filter a row names.
+    add_filters: Option<AddFilters>,
+    /// The columns `add_filters` was asked for.
+    filtered: RwLock<BTreeSet<String>>,
     store: Arc<dyn ObjectStore>,
     /// Names each file as an encoder opens it. The writer commits the files through it, while every encoder is idle.
     committer: Mutex<Box<dyn Committer>>,
@@ -688,6 +704,8 @@ impl Target {
         Target {
             layout: RwLock::new(Arc::new(layout)),
             reopen,
+            add_filters: None,
+            filtered: RwLock::default(),
             store,
             committer: Mutex::new(committer),
             max_file_bytes,
@@ -695,8 +713,31 @@ impl Target {
         }
     }
 
+    /// The table, adding a bloom filter on each column a row names through `add_filters`.
+    pub fn filtering(mut self, add_filters: AddFilters) -> Target {
+        self.add_filters = Some(add_filters);
+        self
+    }
+
     fn layout(&self) -> Arc<Layout> {
         self.layout.read().clone()
+    }
+
+    /// Whether there is no bloom filter left to ask the table for: it was asked for each one `row` names, or it takes
+    /// none.
+    fn filters(&self, row: &OwnedRecord) -> bool {
+        let named = row.bloom_filters.iter().flat_map(|names| names.iter());
+        self.add_filters.is_none() || named.into_iter().all(|column| self.filtered.read().contains(column))
+    }
+
+    /// Asks the table for a bloom filter on each of `columns` it was not asked for yet.
+    fn add_filters(&self, columns: BTreeSet<String>) {
+        if let Some(add_filters) = &self.add_filters
+            && !columns.is_subset(&self.filtered.read())
+        {
+            self.layout().format.set_options(add_filters(&columns));
+            self.filtered.write().extend(columns);
+        }
     }
 }
 
@@ -843,7 +884,8 @@ struct Polled {
 
 impl Destination for FileDestination {
     /// Admits each row and hands the batch to the writer thread by partition. A batch with no row admitted is
-    /// answered at the next poll. A batch with rows for a table that is not open waits for `prepare` to open it.
+    /// answered at the next poll. A batch with rows for a table that is not open, or that name a bloom filter the table
+    /// was not asked for, waits for `prepare`.
     fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> {
         let mut refused = Vec::new();
         let mut groups: Vec<Group> = Vec::new();
@@ -876,6 +918,9 @@ impl Destination for FileDestination {
                     }
                 }
             };
+            if !target.filters(row) {
+                return Err(Unsent::Waits);
+            }
             let mut partition = match layout.partitioner.partition(row) {
                 Ok(p) => p,
                 Err(why) => {
@@ -926,7 +971,8 @@ impl Destination for FileDestination {
         Ok(refused)
     }
 
-    /// Opens the tables `records` write that are not open, each for the record type of the first row for it.
+    /// Opens the tables `records` write that are not open, each for the record type of the first row for it, and asks
+    /// each for the bloom filters its rows name.
     fn prepare(&self, records: &[OwnedRecord]) -> Result<(), IoError> {
         let Some(tables) = &self.tables else {
             return Ok(());
@@ -937,20 +983,30 @@ impl Destination for FileDestination {
         let mut named = HashMap::new();
         for row in records {
             let record = row.record_of.and_then(|of| tables.records.get(&of));
-            let first = named.entry(self.table(row)).or_insert(record);
+            let (first, filters) = named.entry(self.table(row)).or_insert((record, BTreeSet::new()));
             *first = first.or(record);
+            filters.extend(row.bloom_filters.iter().flat_map(|names| names.iter().cloned()));
         }
-        for (table, record) in named {
+        for (table, (record, filters)) in named {
             let name = table.map(Arc::from);
-            if self.targets.read().contains_key(&name) {
+            // Read apart, so the lock is free while a catalog is asked: a commit takes it with the table's own held.
+            let opened = self.targets.read().get(&name).cloned();
+            if let Some(opened) = opened {
+                if let Ok(target) = opened {
+                    target.add_filters(filters);
+                }
                 continue;
             }
             let record = record.ok_or_else(|| IoError::rejected(UNKNOWN_RECORD));
-            let opened = match record.and_then(|record| (tables.open)(table.unwrap_or(&tables.default), record)) {
-                Ok(target) => Ok(Arc::new(target)),
-                Err(e) if e.is_rejection() => Err(e.to_string()),
-                Err(e) => return Err(e),
-            };
+            let opened =
+                match record.and_then(|record| (tables.open)(table.unwrap_or(&tables.default), record, &filters)) {
+                    Ok(target) => {
+                        target.add_filters(filters);
+                        Ok(Arc::new(target))
+                    }
+                    Err(e) if e.is_rejection() => Err(e.to_string()),
+                    Err(e) => return Err(e),
+                };
             self.targets.write().insert(name, opened);
         }
         Ok(())

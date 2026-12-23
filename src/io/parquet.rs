@@ -45,6 +45,7 @@ use arrow_schema::{DataType as Arrow, Field, FieldRef, Fields, Schema as ArrowSc
 use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::arrow::{ArrowSchemaConverter, ArrowWriter};
 use parquet::basic::{Compression as Codec, LogicalType};
+use parquet::bloom_filter::{BITSET_MIN_LENGTH, Sbbf};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder};
 use parquet::schema::types::{ColumnPath, SchemaDescriptor, Type as ParquetType, TypePtr};
@@ -1378,7 +1379,8 @@ pub(crate) struct Open {
     sink: Sink,
     /// For each variant column it names, the type that column is shredded into (`parquet_variant::shape`).
     shapes: Vec<(usize, Arrow)>,
-    /// What its columns' codecs hold while a row group is in progress; each row group's codecs are its own.
+    /// The memory its columns' codecs and bloom filters use while a row group is in progress. Each row group has its
+    /// own.
     codec_bytes: usize,
 }
 
@@ -1518,20 +1520,30 @@ fn file_schema(schema: &Schema) -> Arc<ArrowSchema> {
     Arc::new(ArrowSchema::new_with_metadata(fields, own.metadata().clone()))
 }
 
-/// The memory that the column codecs of a file of `schema` hold while a row group is in progress, and that its
-/// sketches hold while the file is open.
+/// The memory that a file of `schema` uses for its column codecs and bloom filters while a row group is in progress,
+/// and for its sketches while the file is open.
 pub(crate) fn codec_bytes(schema: &Schema, props: &WriterProperties) -> usize {
     let file = file_schema(schema);
     let converted = (ArrowSchemaConverter::new().with_coerce_types(props.coerce_types()))
         .convert(&file)
         .expect("a writable schema");
-    columns_codec_bytes(converted.num_columns(), props) + Sketching::of(&file, &schema.sketched).bytes()
+    columns_bytes(&converted, props) + Sketching::of(&file, &schema.sketched).bytes()
 }
 
 /// The columns of `file` that hold a table's variants (`variant_group`).
 fn variant_columns(file: &ArrowSchema) -> impl Iterator<Item = usize> {
     let group = variant_group();
     (0..file.fields().len()).filter(move |&c| *file.field(c).data_type() == group)
+}
+
+/// The memory that the codecs and bloom filters of `file`'s columns, written with `props`, use while a row group is in
+/// progress. The writer allocates each filter whole when the row group starts.
+fn columns_bytes(file: &SchemaDescriptor, props: &WriterProperties) -> usize {
+    let filters = (file.columns().iter())
+        .filter_map(|column| props.bloom_filter_properties(column.path()))
+        .filter_map(|filter| Sbbf::new_with_ndv_fpp(filter.ndv(), filter.fpp()).ok())
+        .map(|filter| filter.num_blocks() * BITSET_MIN_LENGTH);
+    columns_codec_bytes(file.num_columns(), props) + filters.sum::<usize>()
 }
 
 /// What the codecs of `columns`, written with `props`, hold while a row group is in progress. Each column compresses its
@@ -1568,7 +1580,7 @@ impl Opening {
         let converted = (ArrowSchemaConverter::new().with_coerce_types(self.props.coerce_types()))
             .convert(&file)
             .expect("a writable schema");
-        let codec_bytes = columns_codec_bytes(converted.num_columns(), &self.props);
+        let codec_bytes = columns_bytes(&converted, &self.props);
         if !self.annotations.is_empty() || self.variants {
             let root = annotate(&converted.root_schema_ptr(), &self.annotations, self.variants);
             options = options.with_parquet_schema(SchemaDescriptor::new(root));
@@ -1763,11 +1775,22 @@ impl FileWriter {
         })
     }
 
-    /// What its columns' codecs hold, besides the bytes they have encoded, until the row group in progress is taken,
-    /// and what its sketches hold until the file is finished.
+    /// The memory this file uses besides the bytes it has encoded: its columns' codecs and bloom filters until the row
+    /// group in progress is taken, and its sketches until the file is finished.
     pub fn codec_bytes(&self) -> usize {
         let open = self.open.as_ref().filter(|_| self.in_progress_bytes() > 0);
         open.map_or(0, |open| open.codec_bytes) + self.sketching.bytes()
+    }
+
+    /// The most that [`FileWriter::codec_bytes`] returns for this file: what it returns when its variants are shredded into
+    /// the most columns allowed.
+    pub(crate) fn most_codec_bytes(&self) -> usize {
+        let Opening { file, props, .. } = &self.opening;
+        let converted = (ArrowSchemaConverter::new().with_coerce_types(props.coerce_types()))
+            .convert(file)
+            .expect("a writable schema");
+        let shredded = self.opening.shredding.map_or(0, |shredding| shredding.columns);
+        columns_bytes(&converted, props) + columns_codec_bytes(shredded, props) + self.sketching.bytes()
     }
 
     /// Ends the row group in progress and hands back every byte written so far and not yet taken. Empty if nothing is
@@ -2653,6 +2676,29 @@ pub(crate) mod tests {
         );
         gzip.write(&rows(&schema, &["a"]));
         assert_eq!(gzip.codec_bytes(), 0, "gzip keeps nothing between pages");
+    }
+
+    /// Each bloom filter is held whole while a row group is in progress, and given up when it is taken.
+    #[test]
+    fn a_row_groups_bloom_filters_count_until_it_is_taken() {
+        let schema = raw_schema();
+        let column = ArrowSchemaConverter::new().convert(&file_schema(&schema)).unwrap();
+        let options = properties(Compression::None, None)
+            .set_column_bloom_filter_enabled(column.column(0).path().clone(), true)
+            .set_column_bloom_filter_fpp(column.column(0).path().clone(), 0.01)
+            .set_column_bloom_filter_max_ndv(column.column(0).path().clone(), 800_000)
+            .build();
+        let mut w = FileWriter::open(&schema, &options);
+        w.write(&rows(&schema, &["a"]));
+        let filter = 1 << 20;
+        assert_eq!(w.codec_bytes(), filter);
+        assert_eq!(w.most_codec_bytes(), filter);
+        assert_eq!(codec_bytes(&schema, &options), filter, "counted before a file opens");
+        let held = w.open.as_ref().unwrap().writer.memory_size();
+        assert!(held >= filter, "the writer holds {held}");
+        assert!(w.in_progress_bytes() < filter, "and leaves it out of the encoded size");
+        w.take_row_group();
+        assert_eq!(w.codec_bytes(), 0);
     }
 
     #[test]
@@ -4772,6 +4818,8 @@ pub(crate) mod tests {
         };
         writer.write_batch(batch(&[3], &[r#"{"a":"three"}"#]));
         assert_eq!(writer.codec_bytes(), 0, "its columns are not chosen yet");
+        let most = columns_codec_bytes(3 + 10, &Compression::Zstd(3).into());
+        assert_eq!(writer.most_codec_bytes(), most);
         writer.write_batch(batch(&[1], &[r#"{"a":"one"}"#]));
         let codecs = columns_codec_bytes(5, &Compression::Zstd(3).into());
         assert_eq!(
