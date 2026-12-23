@@ -515,6 +515,12 @@ mod tests {
             .to_string()
     }
 
+    fn disable(store: &Store, id: &str) {
+        let event = event_for(&Actor::system(), "account-disable", id, "ok");
+        let changes = [(super::super::store::AccountChange::Enabled(false), event)];
+        store.change_account(id, &changes).unwrap().unwrap();
+    }
+
     /// Two accounts choosing one password must not produce one hash: a stolen database would otherwise say which
     /// of them to attack once.
     #[test]
@@ -676,10 +682,7 @@ mod tests {
             .unwrap();
         // Standing in for the concurrent disable: what matters is that it lands between the verifier being read
         // and the account being judged, and the second read is what makes the order come out this way.
-        store
-            .set_user_enabled("u_1", false, &event_for(&Actor::system(), "account-disable", "", "ok"))
-            .unwrap()
-            .unwrap();
+        disable(&store, "u_1");
         assert!(matches!(
             authenticate(&store, "admin", GOOD).unwrap(),
             Authenticated::Refused
@@ -911,8 +914,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let credential = disabled.local_credential_by_username("admin").unwrap().unwrap();
-        let event = event_for(&Actor::system(), "account-disable", "u_1", "ok");
-        disabled.set_user_enabled("u_1", false, &event).unwrap().unwrap();
+        disable(&disabled, "u_1");
         assert!(matches!(
             judge(&disabled, credential, GOOD).unwrap(),
             Authenticated::Refused

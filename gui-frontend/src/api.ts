@@ -5629,8 +5629,7 @@ export function createKeyAccount(
   return accountCall('/api/accounts', json('POST', { authSource: 'key', displayName, roles }));
 }
 
-/** One change to an account: the leader takes one field per request, and roles only for a local or
- * key account. */
+/** One change to an account. Roles are only for a local or key account. */
 export type AccountChange = { displayName: string } | { enabled: boolean } | { roles: string[] };
 
 export function changeAccount(

@@ -2,7 +2,7 @@
 //!
 //! A key account holds what an administrator gives it, as a local account does. A key is answered once, when it is
 //! made, and kept only as its hash, and may be made to expire. Disabling the account revokes every key it holds
-//! (`Store::set_user_enabled`), so enabling it again brings none of them back.
+//! (`Store::change_account`), so enabling it again brings none of them back.
 //!
 //! Reached through `/api/accounts` (`api::accounts`), behind the gate and needing an administrator.
 

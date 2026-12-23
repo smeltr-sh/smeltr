@@ -173,6 +173,10 @@
             "prs": [1606]
           },
           {
+            "text": "An Iceberg destination now follows six more of the table's properties: `write.parquet.page-size-bytes`, `write.parquet.page-row-limit`, `write.parquet.page-version`, `write.parquet.dict-size-bytes`, `write.parquet.dict-encoding-enabled.column.<name>` and `write.parquet.stats-enabled.column.<name>`. Before, it ignored them. A table that does not set `write.parquet.dict-size-bytes` now gets dictionaries of up to 2 MiB. Before, they were up to 1 MiB.",
+            "prs": [1697]
+          },
+          {
             "text": "Smeltr now checks every hour for old Iceberg snapshots to expire. It follows the table's `history.expire.*` settings. By default, it keeps five days of snapshot history, and always the newest snapshot. Before, snapshots stayed until another engine expired them.",
             "prs": [1618]
           },
