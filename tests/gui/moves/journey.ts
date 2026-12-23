@@ -32,9 +32,10 @@ import { conversationLink, openAgent, openConversation, pickModel } from './agen
 import {
   avro,
   avroFile,
-  DELTA_FIELDS,
+  ORDERS_FIELDS,
   DELTA_LOCATION,
-  DELTA_OBJECTS,
+  DELTA_BUCKET,
+  ICEBERG_BUCKETS,
   type FakeS3,
 } from '../buckets';
 import {
@@ -711,9 +712,10 @@ const order = (id: number) =>
     avro.array([avro.string('gift')]),
     avro.boolean(id % 2 === 0),
   ]);
-/** Each bucket of the journey's fake S3: `AVRO_BUCKET`, and a Delta table's. */
+/** Each bucket of the journey's fake S3: `AVRO_BUCKET`, and those of a Delta and an Iceberg table. */
 export const BUCKETS = new Map([
-  DELTA_OBJECTS,
+  DELTA_BUCKET,
+  ...ICEBERG_BUCKETS,
   [AVRO_BUCKET, new Map([['2026/orders.avro', avroFile(ORDER_SCHEMA, [order(1), order(2)])]])],
 ]);
 /** The fields a fill declares from `ORDER_SCHEMA`, nested ones named with dots. */
@@ -786,28 +788,35 @@ const fillAvro: Move = {
   },
 };
 
-const readColumns: Move = {
-  name: 'read-columns',
+const readColumns = (type: 'Delta' | 'Iceberg'): Move => ({
+  name: `read-${type.toLowerCase()}-columns`,
   leadsTo: ['broken-route'],
   weight: (w) =>
-    heartbeating(w, 'default').length && !w.editing.sources.some((s) => s.startsWith('delta-'))
+    heartbeating(w, 'default').length &&
+    !w.editing.sources.some((s) => s.startsWith(type.toLowerCase()))
       ? 1
       : 0,
   run: async (j) => {
     const { page, leader, rng, world, bucket } = j;
-    const id = `delta-${world.made++}`;
+    const id = `${type.toLowerCase()}-${world.made++}`;
     await goto(page, leader, '#/build/sources');
     await page.getByRole('button', { name: '+ Add source' }).click();
     await page.getByRole('button', { name: /^Pull, one worker/ }).click();
-    await page.getByRole('button', { name: 'Delta', exact: true }).click();
-    const form = page.getByRole('dialog', { name: /new Delta source/ });
+    await page.getByRole('button', { name: type, exact: true }).click();
+    const form = page.getByRole('dialog', { name: new RegExp(`new ${type} source`) });
     await form.getByRole('textbox', { name: /^id/ }).fill(id);
-    await form.getByRole('textbox', { name: /^location/ }).fill(DELTA_LOCATION);
+    if (type === 'Delta') {
+      await form.getByRole('textbox', { name: /^location/ }).fill(DELTA_LOCATION);
+    } else {
+      await form.getByRole('textbox', { name: /^catalog/ }).fill(`${bucket.url}/catalog`);
+      await form.getByRole('textbox', { name: /^namespace/ }).fill('shop');
+      await form.getByRole('textbox', { name: /^table/ }).fill('orders');
+    }
     const start = rng.pick(['earliest', 'latest']);
     await form.getByRole('combobox', { name: /^start at/ }).selectOption(start);
     await form.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
-    await form.getByRole('textbox', { name: /^endpoint/ }).fill(bucket.url);
-    await form.getByRole('textbox', { name: /^region/ }).fill('us-east-1');
+    await form.getByRole('textbox', { name: /endpoint/ }).fill(bucket.url);
+    await form.getByRole('textbox', { name: /region/ }).fill('us-east-1');
 
     await form.getByRole('button', { name: 'Read columns' }).click();
     await expect(form.getByText(/^3 rows from \S+ in /)).toBeVisible({ timeout: 60_000 });
@@ -818,10 +827,10 @@ const readColumns: Move = {
     world.editing.sources.push(id);
     await editingIsSaved(j);
     const saved = await savedOn(j, 'sources', id);
-    expect(saved.fields, `${id} declares the table's columns`).toEqual(DELTA_FIELDS);
-    return `add Delta source ${id} from the ${start}, its columns read from the table`;
+    expect(saved.fields, `${id} declares the table's columns`).toEqual(ORDERS_FIELDS);
+    return `add ${type} source ${id} from the ${start}, its columns read from the table`;
   },
-};
+});
 
 /** Fills the add-destination dialog, opened at its type catalog, as an Elasticsearch destination at the sink,
  * and presses Add. */
@@ -838,7 +847,7 @@ async function addElasticsearch(j: Journey, id: string, index: string) {
 }
 
 /** Whether `source` reads declared fields, so its records have no `_raw`. */
-const declares = (source: string) => /^(avro|delta)-/.test(source);
+const declares = (source: string) => /^(avro|delta|iceberg)-/.test(source);
 
 /** The pipelines that compile for `source`. A pipeline with a Parser of `_raw` needs a source with a `_raw` field, and
  * the leader refuses the save of a route from one without. */
@@ -1205,9 +1214,7 @@ const brokenRoute: Move = {
     const card = await startRoute(j, source, pipeline);
     // The save lands, and the leader says what it broke.
     await save(j, unsaved(page));
-    await expect(
-      page.getByRole('alert').filter({ hasText: '_raw is not a field this source declares' }),
-    ).toBeVisible();
+    await expect(page.getByRole('alert').filter({ hasText: '_raw is not a field' })).toBeVisible();
     const fix = rng.pick(pipelinesFor(world, source));
     await pick(card.getByRole('combobox', { name: 'pipeline' }).last(), { label: fix });
     await save(j, unsaved(page));
@@ -4117,7 +4124,8 @@ export const MOVES: readonly Move[] = [
   routeStream,
   refusedSource,
   fillAvro,
-  readColumns,
+  readColumns('Delta'),
+  readColumns('Iceberg'),
   addDestination,
   duplicateDestination,
   moveSource,

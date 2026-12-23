@@ -92,11 +92,12 @@ fn start_leader_with_registry(registry: Arc<Registry>) -> (String, std::path::Pa
     (format!("http://127.0.0.1:{port}"), returned)
 }
 
-/// A client that connects and never finishes its request's headers is cut off, over the plain listener `main`
-/// builds the same way. Without the timer the leader hands hyper, hyper's own header timeout is no timeout, and
-/// such a client holds its connection, its task and its descriptor until the leader stops.
+/// A client that keeps the leader waiting for a request is cut off, over the plain listener `main` builds the same
+/// way, however far it gets: nothing sent, the first byte of HTTP/2's preface, the whole preface, part of an HTTP/1
+/// request's headers, or one whole HTTP/1 request with no other after it. Otherwise it holds its connection, its task
+/// and its descriptor until the leader stops.
 #[test]
-fn a_client_that_never_finishes_its_headers_is_cut_off() {
+fn a_client_that_sends_no_next_request_is_cut_off() {
     use std::io::{Read, Write};
     let data_dir = scratch_dir("smeltr-leader-test-slow");
     std::fs::create_dir_all(&data_dir).unwrap();
@@ -112,27 +113,30 @@ fn a_client_that_never_finishes_its_headers_is_cut_off() {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             tx.send(listener.local_addr().unwrap().port()).unwrap();
-            let mut server = axum_server::from_tcp(listener).unwrap();
-            smeltr::leader::listen::bound(server.http_builder(), std::time::Duration::from_secs(1));
-            server
+            let server = axum_server::from_tcp(listener).unwrap();
+            smeltr::leader::listen::bound(server, std::time::Duration::from_secs(1))
                 .serve(ungated_router(app_state(store, data_dir)).into_make_service())
                 .await
                 .unwrap();
         });
     });
     let port = rx.recv().expect("the server reports its bound port");
-    let mut slow = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    slow.write_all(b"GET /api/health HTTP/1.1\r\nHost: leader\r\n").unwrap();
-    slow.set_read_timeout(Some(std::time::Duration::from_secs(15))).unwrap();
-    let started = std::time::Instant::now();
-    let mut answer = Vec::new();
-    // The server either closes the connection or answers that it timed out, then closes it.
-    slow.read_to_end(&mut answer).expect("the server ends the connection");
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(10),
-        "cut off only after {:?}",
-        started.elapsed()
-    );
+    let sent: [&[u8]; 5] = [
+        b"",
+        b"P",
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+        b"GET /api/health HTTP/1.1\r\nHost: leader\r\n",
+        b"GET /api/health HTTP/1.1\r\nHost: leader\r\n\r\n",
+    ];
+    for sent in sent {
+        let sent_text = String::from_utf8_lossy(sent);
+        let mut slow = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        slow.write_all(sent).unwrap();
+        slow.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        // The server either closes the connection or answers that it timed out, then closes it.
+        slow.read_to_end(&mut Vec::new())
+            .unwrap_or_else(|e| panic!("the server ends a connection that sent {sent_text:?}: {e}"));
+    }
     // The listener still serves a client that finishes.
     let mut quick = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     quick

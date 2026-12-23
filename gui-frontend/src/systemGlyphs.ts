@@ -98,16 +98,19 @@ const MESSAGES: LagCounts = {
   help: 'Messages on the queue, including those a worker is still working on.',
 };
 
+const COMMITS: LagCounts = {
+  unit: 'commit',
+  help: 'Commits this source has not finished. The rows already in the table count as one commit.',
+};
+
 /** What a source's lag counts, by its system. A source of any other system reports no lag. */
 export const LAG_COUNTS: Partial<Record<MapSystem, LagCounts>> = {
   kafka: RECORDS,
   eventHubs: RECORDS,
   s3Sqs: MESSAGES,
   azureBlobQueue: MESSAGES,
-  delta: {
-    unit: 'commit',
-    help: 'Commits this source has not finished. The rows already in the table count as one commit.',
-  },
+  delta: COMMITS,
+  iceberg: COMMITS,
 };
 
 /** A pipeline: the block a process is drawn as. */

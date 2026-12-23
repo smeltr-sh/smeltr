@@ -15751,7 +15751,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [axum-server 0.8.0](https://github.com/programatik29/axum-server)
+- [axum-server 0.9.2](https://github.com/programatik29/axum-server)
 
 ```
 Copyright 2021 Axum Server Contributors
