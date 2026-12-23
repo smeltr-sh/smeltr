@@ -17,6 +17,7 @@ use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema};
 use object_store::path::Path;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::file::metadata::ParquetMetaData;
+use parquet_variant_compute::{VariantArray, unshred_variant};
 use roaring::RoaringTreemap;
 use tokio_util::bytes::Bytes;
 
@@ -177,8 +178,11 @@ pub(crate) fn conform(
         return Ok(array.clone());
     }
     match (array.data_type(), to) {
-        (Arrow::Struct(_), Arrow::Struct(fields)) if *to == variant_group() => {
-            crate::io::parquet_variant::whole(array, fields).map_err(|e| format!("a variant column: {e}"))
+        // A file may hold variants shredded, a part of each value in typed columns
+        // (<https://github.com/apache/parquet-format/blob/master/VariantShredding.md>).
+        (Arrow::Struct(_), Arrow::Struct(_)) if *to == variant_group() => {
+            let whole = VariantArray::try_new(array).and_then(|variants| unshred_variant(&variants));
+            cast(&whole.map_err(|e| format!("a variant column: {e}"))?.into(), to)
         }
         (Arrow::Struct(from), Arrow::Struct(fields)) => {
             let s = array.as_struct();
@@ -453,7 +457,7 @@ mod tests {
     #[test]
     fn variants_another_engine_shredded_are_made_whole() {
         use parquet_variant::{Variant, VariantBuilderExt};
-        use parquet_variant_compute::{VariantArray, VariantArrayBuilder, shred_variant};
+        use parquet_variant_compute::{VariantArrayBuilder, shred_variant};
         let mut variants = VariantArrayBuilder::new(4);
         // `a` fits its typed column, and `b` stays in the value beside it.
         (variants.new_object().with_field("a", 1i64).with_field("b", "x")).finish();
