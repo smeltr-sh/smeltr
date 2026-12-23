@@ -123,7 +123,7 @@ pub(crate) struct Message {
     pub page: Option<Page>,
 }
 
-/// `POST /api/agent/conversations/:id/context`: whether the model's reading begins again from a summary of the
+/// `POST /api/agent/conversations/{id}/context`: whether the model's reading begins again from a summary of the
 /// conversation, or from nothing.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -288,7 +288,7 @@ pub(crate) async fn start(
     (StatusCode::ACCEPTED, Envelope::ok(json!({"id": conversation.id}))).into_response()
 }
 
-/// `POST /api/agent/conversations/:id/messages`: say something more, once the turn before has ended.
+/// `POST /api/agent/conversations/{id}/messages`: say something more, once the turn before has ended.
 pub(crate) async fn add_message(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
@@ -314,7 +314,7 @@ pub(crate) async fn add_message(
     (StatusCode::ACCEPTED, Envelope::done()).into_response()
 }
 
-/// `POST /api/agent/conversations/:id/context`: begin the model's reading of the conversation again, from a summary
+/// `POST /api/agent/conversations/{id}/context`: begin the model's reading of the conversation again, from a summary
 /// of it or from nothing. The conversation is still shown whole; a summary is written in the background, like a turn.
 pub(crate) async fn context(
     State(auth): State<Auth>,
@@ -587,11 +587,16 @@ impl Host for Turned {
                 .collect();
             uri = format!("{uri}?{}", query.join("&"));
         }
-        let body = match &call.body {
-            Some(body) => Body::from(body.to_string()),
-            None => Body::empty(),
-        };
         let request = axum::http::Request::builder().method(call.method.as_str()).uri(uri);
+        // A call with no body names no content type. A route with an optional body would read an empty body whose type
+        // is named, and refuse it.
+        let (request, body) = match &call.body {
+            Some(body) => (
+                request.header(header::CONTENT_TYPE, "application/json"),
+                Body::from(body.to_string()),
+            ),
+            None => (request, Body::empty()),
+        };
         let request = match &self.credential {
             Credential::Session(token) => {
                 // An expired session sends no CSRF value, and the gate refuses it as it would the GUI's.
@@ -609,7 +614,6 @@ impl Host for Turned {
             Credential::Key(key) => request.header(header::AUTHORIZATION, format!("Bearer {key}")),
         };
         let request = request
-            .header(header::CONTENT_TYPE, "application/json")
             .extension(ByAgent {
                 conversation: self.conversation.clone(),
             })
@@ -689,7 +693,7 @@ pub(crate) async fn models(State(auth): State<Auth>) -> Response {
     }
 }
 
-/// `GET /api/agent/conversations/:id?from=&to=&q=`: some of a conversation's turns, as its agent reads them back
+/// `GET /api/agent/conversations/{id}?from=&to=&q=`: some of a conversation's turns, as its agent reads them back
 /// once it outgrows the model's context. `?since=` is the GUI's: the turns after those it holds.
 #[derive(Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -718,7 +722,7 @@ impl Reading {
     }
 }
 
-/// `GET /api/agent/conversations/:id`: one conversation, as what was said, asked and answered in order. Its agent
+/// `GET /api/agent/conversations/{id}`: one conversation, as what was said, asked and answered in order. Its agent
 /// reads the one conversation it works in, by a range of turns or a search; the GUI reads the turns after those it
 /// holds. Only the turns read are loaded, and the model, effort and context answered are those of the last answer
 /// among them.
@@ -879,7 +883,7 @@ fn items(stored: &str) -> Vec<Value> {
     }
 }
 
-/// `POST /api/agent/conversations/:id/stop`: stop the running turn before its next step.
+/// `POST /api/agent/conversations/{id}/stop`: stop the running turn before its next step.
 pub(crate) async fn stop(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
@@ -899,7 +903,7 @@ pub(crate) async fn stop(
     Envelope::done().into_response()
 }
 
-/// `DELETE /api/agent/conversations/:id`: delete a conversation and its turns, stopping one that runs.
+/// `DELETE /api/agent/conversations/{id}`: delete a conversation and its turns, stopping one that runs.
 pub(crate) async fn delete(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
