@@ -10,6 +10,7 @@ import TurndownService from 'turndown';
 
 const BUILD = new URL('../build/', import.meta.url);
 const LEADER = new URL('../leader-docs/', import.meta.url);
+const GUI = new URL('../../gui-frontend/src/', import.meta.url);
 
 const turndown = new TurndownService({
   headingStyle: 'atx',
@@ -160,6 +161,8 @@ function pages() {
         description,
         markdown,
         headings,
+        // What the leader's docs panel can open at: each heading and each startup setting.
+        places: [...body.querySelectorAll('h1, h2, h3, h4, h5, h6, .setting')].map((e) => e.id),
       };
     })
     .filter(Boolean)
@@ -195,6 +198,21 @@ function sections(page) {
 }
 
 const all = pages();
+// The texts whose links to a place in the docs are checked, each with its name: each docs page, and each file of the
+// GUI's source. In the GUI's source, only a link written out in full is found.
+const texts = [
+  ...all.map((p) => [p.path, p.markdown]),
+  ...readdirSync(GUI, { recursive: true })
+    .filter((file) => /(?<!\.test)\.(svelte|ts)$/.test(file))
+    .map((file) => [file, readFileSync(new URL(file, GUI), 'utf8')]),
+];
+const LINK = /(?:\]\(|['"}](?=\/docs))(\/docs[^)'"#]*)?#([^)'"]+)/g;
+for (const [from, text] of texts) {
+  for (const [, path = from, place] of text.matchAll(LINK)) {
+    if (!all.find((p) => p.path === path)?.places.includes(place))
+      throw new Error(`${from} links to ${path}#${place}, not a heading or a startup setting`);
+  }
+}
 for (const page of all)
   writeFileSync(new URL(page.file.replace(/\.html$/, '.md'), BUILD), page.markdown);
 writeFileSync(

@@ -38,6 +38,15 @@ test('the docs of a tab open at its section', async ({ admin, leader }) => {
   await expect(title(admin, 'Accounts and access')).not.toBeInViewport();
 });
 
+test('a docs link opens at the startup setting it names', async ({ admin, leader }) => {
+  await goto(admin, leader, '#/admin/certificates');
+  await admin.getByRole('button', { name: 'Docs', exact: true }).click();
+  await panel(admin).getByRole('link', { name: 'worker.leader.url', exact: true }).click();
+  await expect(title(admin, 'Startup configuration reference')).toBeAttached();
+  await expect(admin.locator('[id="docs-worker.leader.url"]')).toBeInViewport();
+  await expect(title(admin, 'Startup configuration reference')).not.toBeInViewport();
+});
+
 test('a search opens the section it matched, and the contents any page', async ({
   admin,
   leader,

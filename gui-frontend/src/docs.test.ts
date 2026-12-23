@@ -109,6 +109,18 @@ it('partsOf gives each setting a part of its own', () => {
   expect(partsOf(page)[2].text).toContain('The oldest.');
 });
 
+it("partsOf gives a startup setting its name as its part's id, as on the site", () => {
+  const text =
+    '### Worker\n\n`worker.enabled` env `SMELTR_WORKER_ENABLED`  default `false`\n\nRuns one.\n\n`worker.leader.url` env `SMELTR_LEADER_URL`  default unset\n\nThe address.';
+  const page = {
+    path: '/docs/reference',
+    title: 'Startup configuration reference',
+    sections: [{ id: 'worker', level: 3, heading: 'Worker', text }],
+  };
+  expect(partsOf(page).map((p) => p.id)).toEqual(['worker', 'worker.enabled', 'worker.leader.url']);
+  expect(partsOf(page)[2].text).toContain('The address.');
+});
+
 it('every setting a form names has its entry in the docs', () => {
   const documented = new Set(
     [...JSON.stringify([connectors, steps]).matchAll(/"name":"([^"]+)"/g)].map((m) =>
