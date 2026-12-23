@@ -16,10 +16,10 @@
 //! A statement runs on a thread of its own, which holds the driver until it answers, so a poll that outlasts the
 //! reader's timeout leaves the reader free and is picked up by a later call.
 //!
-//! With a position that has a column other than text, the statement's rows reach the source in pieces while the
-//! statement still runs, so they are handed out while the database sends the rest. A statement that ends early loses
-//! nothing: the next one starts after the last row handed out. Any other statement that ends early must be run again
-//! from its start, so its rows reach the source as one piece, once it has them all.
+//! With a position that has an integer or a time, the statement's rows reach the source in pieces while the statement
+//! still runs, so they are handed out while the database sends the rest. A statement that ends early loses nothing: the
+//! next one starts after the last row handed out. Any other statement that ends early must be run again from its start,
+//! so its rows reach the source as one piece, once it has them all.
 //!
 //! When a poll comes back full, the next starts at once, so the database reads the next rows while this poll's last
 //! rows are handed out.
@@ -126,8 +126,8 @@ struct Handed {
 /// How a statement's rows reach the source while it runs.
 #[derive(Clone)]
 struct Pieces {
-    /// The columns of the source's position. A piece ends only where one that is not text changes, so the next
-    /// statement, which starts after a piece's last row, skips no row that the database treats as at the same
+    /// The columns of the source's position. A piece ends only where an integer or a time among them changes, so the
+    /// next statement, which starts after a piece's last row, skips no row that the database treats as at the same
     /// position.
     position: Vec<String>,
     /// One permit: a piece keeps it until the source takes the piece.
@@ -263,8 +263,9 @@ impl Attempt {
             return Ok(());
         };
         let bytes = self.grant.bytes() - self.base;
-        // The database may treat two different texts as equal, such as `a` and `A`, so a change of text proves nothing.
-        let moved = |i: &usize| !matches!(next[*i], Value::Str(_)) && last[*i] != next[*i];
+        // The database may treat two values as equal that smeltr treats as different, such as the texts `a` and `A`.
+        // It never does this with two integers or two times.
+        let moved = |i: &usize| matches!(last[*i], Value::Int(_) | Value::Time(_)) && last[*i] != next[*i];
         if (self.read.rows.len() < self.limits.rows && bytes < self.limits.bytes) || !self.position.iter().any(moved) {
             return Ok(());
         }
