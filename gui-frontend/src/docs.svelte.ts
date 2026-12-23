@@ -128,7 +128,7 @@ const PAGE_DOCS: {
   issues: '/docs/troubleshooting',
   metrics: '/docs/logs-metrics',
   logs: '/docs/logs-metrics',
-  graph: '/docs',
+  graph: '/docs/map',
   destinations: '/docs/destinations',
   samples: '/docs/capture-sample',
   tests: '/docs/steps#verify',
@@ -156,13 +156,13 @@ const PAGE_DOCS: {
     sessions: '/docs/accounts#sessions',
     certificates: '/docs/certificates#source',
     git: '/docs/git/external-host',
-    agents: '/docs',
+    agents: '/docs/agent#turn-on',
     license: '/docs',
     alerts: '/docs/operations#alerts',
     logging: '/docs/operations#logs',
   },
-  'agent-permissions': '/docs',
-  agent: '/docs',
+  'agent-permissions': '/docs/agent#permissions',
+  agent: '/docs/agent#ask',
 };
 
 /** The docs of a page of the GUI. */

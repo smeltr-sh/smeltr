@@ -204,6 +204,10 @@
           {
             "text": "Choose Read more in a ? popup to open the docs beside your form or page. A setting's popup opens them at that setting.",
             "prs": [1692]
+          },
+          {
+            "text": "The docs now have pages about the Map and the AI agent.",
+            "prs": [1702]
           }
         ]
       },
