@@ -73,6 +73,10 @@
           {
             "text": "Scripts that send `POST /api/accounts/:id/keys` without `expiresInDays`: the keys they create after the upgrade expire after 90 days. If a script needs keys that never expire, change it before you upgrade to send `expiresInDays` as `null`.",
             "prs": [1723]
+          },
+          {
+            "text": "Log filters on the `source_poll_failed` or `source_poll_recovered` type: a source's failed read is now logged as `source_error`, and its end as `source_error_cleared`. Update filters and searches that match the old types. Lines logged before the upgrade keep the old types, so a filter that spans the upgrade needs both.",
+            "prs": [1728]
           }
         ]
       },
@@ -260,6 +264,10 @@
           {
             "text": "The docs now have pages about the Map and the AI agent.",
             "prs": [1702]
+          },
+          {
+            "text": "To write a script that calls the leader's API, start with the new API pages in the docs. The API reference lists every request a script can send. For each request, it shows the access it needs and an example.",
+            "prs": [1703]
           }
         ]
       },
@@ -359,6 +367,10 @@
           {
             "text": "A live capture of a source that reads files now shows the records of every file. Before, it could leave out a record when another file had a record at the same position.",
             "prs": [1698]
+          },
+          {
+            "text": "An SFTP source that moves files after commit can now replace a file of the same name under `movePrefix` in one step. It does so on any server that supports `posix-rename@openssh.com`. Other servers work as before. If such a server refuses to rename over an existing file, the source deletes the old file and then moves the new one. For a moment, there is no file of that name under `movePrefix`.",
+            "prs": [1727]
           }
         ]
       },
@@ -384,6 +396,10 @@
           {
             "text": "The leader now refuses a request when its data stops arriving for 30 seconds. A slow upload still finishes, as long as data keeps arriving. Before, a request that stalled partway could hold its connection open indefinitely.",
             "prs": [1729]
+          },
+          {
+            "text": "When a receiver, a Kafka source or a source that reads a queue can't start, the worker now runs the rest of the deployment. For example, a receiver can't start while its port is taken. The worker keeps trying to start the source. Until the source starts, a Source error on the Issues page gives the reason. Before, the worker went back to its last working deployment. It tried the new one again only after another deploy or a restart.",
+            "prs": [1728]
           }
         ]
       }
