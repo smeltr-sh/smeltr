@@ -488,7 +488,7 @@ fn live_twenty_workers_each_add_a_column_at_once() {
             &format!("{fields} Object.assign($, json(_raw));"),
         )])
     };
-    let open = |plan: &Plan| open(&polaris, writer.clone(), &namespace, "columns", &[], plan);
+    let open = |plan: &Plan| open(&polaris, writer.clone(), &namespace, "columns", &[], 2, plan);
     let first = plan("n: i64;");
     deliver(open(&first).as_mut(), 1, rows(&first, &[r#"{"n":1}"#]));
 
