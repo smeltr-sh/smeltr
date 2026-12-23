@@ -4371,3 +4371,65 @@ fn the_references_sample_is_one_a_leader_saves() {
     sample["rows"] = serde_json::json!([{ "values": ["one"] }, { "values": ["two"] }]);
     assert_eq!(kept(sample), (host, vec!["one".into(), "two".into()]));
 }
+
+/// The API reference's example bodies the test below leaves out: they make the leader call another system.
+const CALLS_OUT: [&str; 3] = [
+    "/api/settings/alerts/test",
+    "/api/settings/git-remote",
+    "/api/settings/tls/acme",
+];
+
+/// The leader understands every example body the API reference prints, but those for signing in, those that call
+/// another system and those that hold an uppercase placeholder.
+#[test]
+fn a_leader_understands_the_references_examples() {
+    let leader = start("reference-examples");
+    let op = operator(&leader);
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/operator-api.json");
+    let mut operations: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    // What the other examples name is made first, and moved to another area last.
+    let made_first = ["branches", "worker-groups", "pipelines/:id", "samples/:id", "tests/:id"];
+    operations.sort_by_key(|operation| {
+        let path = operation["path"].as_str().unwrap();
+        let made = made_first.iter().position(|end| path.ends_with(end));
+        (path.ends_with("/moves"), made.unwrap_or(made_first.len()))
+    });
+    let placeholder = regex::Regex::new(r#""[A-Z][A-Z_]+""#).unwrap();
+    let mut refused = Vec::new();
+    for operation in operations {
+        let path = operation["path"].as_str().unwrap();
+        let body = &operation["body"];
+        if body.is_null()
+            || path.starts_with("/api/auth/")
+            || CALLS_OUT.contains(&path)
+            || placeholder.is_match(&body.to_string())
+        {
+            continue;
+        }
+        let id = match path.rsplit('/').nth(1) {
+            Some("worker-groups") => "east",
+            Some("samples") => "example",
+            Some("tests") => "parse-test",
+            Some("threads") => "0123abc",
+            _ => "parse",
+        };
+        let name = if path.contains("/branches/") {
+            "rename-logs"
+        } else {
+            "archive"
+        };
+        let at = path.replace(":area", "east").replace(":id", id).replace(":name", name);
+        let query = operation["query"].as_str().unwrap_or("branch=rename-logs");
+        let at = format!("{at}?{query}");
+        let (status, answer) = match operation["method"].as_str().unwrap() {
+            "POST" => leader.post_as(&op, &at, body.clone()),
+            "PUT" => leader.put_as(&op, &at, body.clone()),
+            "PATCH" => leader.patch_as(&op, &at, body.clone()),
+            other => panic!("{other} {path} has a body"),
+        };
+        if matches!(status, 400 | 415 | 422) {
+            refused.push(format!("{status} {path}: {}", answer["errors"][0]["message"]));
+        }
+    }
+    assert!(refused.is_empty(), "{refused:#?}");
+}

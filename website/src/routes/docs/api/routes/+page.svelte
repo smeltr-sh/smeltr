@@ -88,6 +88,7 @@
     } else args.push('-H "Authorization: Bearer $SMELTR_KEY"');
     if (op.save) args.push('-H "x-smeltr-base-commit: $base"');
     if (op.file) args.push('-F "file=@' + op.file + '"');
+    if (op.answers) args.push("-F 'answers={}'");
     if (op.body !== undefined) args.push('--json @request.json');
     if (op.format === 'zip') args.push('-o export.zip');
     args.push('"$leader' + examplePath(op) + '"');
@@ -192,7 +193,10 @@
             <p><strong>Body fields</strong> · <code>{op.schema}</code></p>
             <p><strong>JSON request body</strong></p>
             <pre><code>{JSON.stringify(op.body, null, 2)}</code></pre>
-          {:else if op.file}<p>Use multipart form data with a <code>file</code> part.</p>
+          {:else if op.file}<p>
+              Use multipart form data with a <code>file</code> part{#if op.answers}&nbsp;and an
+                <code>answers</code> part{/if}.
+            </p>
           {:else}<p>No request body.</p>{/if}
           {#if op.format === 'redirect'}
             <p><strong>Browser redirect</strong> · <code>{examplePath(op)}</code></p>
