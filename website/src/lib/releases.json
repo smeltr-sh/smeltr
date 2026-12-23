@@ -347,6 +347,10 @@
           {
             "text": "A live capture of a source that reads files now shows the records of every file. Before, it could leave out a record when another file had a record at the same position.",
             "prs": [1698]
+          },
+          {
+            "text": "An SFTP source that moves files after commit can now replace a file of the same name under `movePrefix` in one step. It does so on any server that supports `posix-rename@openssh.com`. Other servers work as before. If such a server refuses to rename over an existing file, the source deletes the old file and then moves the new one. For a moment, there is no file of that name under `movePrefix`.",
+            "prs": [1727]
           }
         ]
       },
