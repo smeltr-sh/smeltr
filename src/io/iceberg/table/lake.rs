@@ -73,6 +73,12 @@ impl Lake {
         change(self.fake.lock().table.as_mut().expect("the table was created"))
     }
 
+    /// Puts another table, whose uuid is `uuid`, in the place of this one, with the same rows.
+    pub(crate) fn replace(&mut self, uuid: &str) {
+        self.change(|table| table.table_uuid = uuid.to_string());
+        self.committer.fit.metadata.table_uuid = uuid.to_string();
+    }
+
     /// Where the table is, for a source of it.
     pub(crate) fn at(&self) -> IcebergTable {
         self.committer.config.table.clone()

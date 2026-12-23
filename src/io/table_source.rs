@@ -104,8 +104,8 @@ pub(crate) trait TableLog: Send + Sync {
     fn start(&self) -> Result<Option<Read>, String>;
 
     /// Calls `each` with every file `read` is of that holds rows to send, and the path that names the file in the
-    /// table. Answers the table's id, or None when the log has no such commit yet. Err when the log no longer holds what
-    /// `read` needs.
+    /// table. Answers the table's id, or None when the log has no such commit yet. Err when the log no longer holds
+    /// what `read` needs.
     fn files(&self, read: Read, each: &mut dyn FnMut(&str, Self::File)) -> Result<Option<String>, String>;
 
     /// How the table reads `file`.
@@ -226,7 +226,7 @@ struct State<F> {
     /// Each by its name ([`file_of`]).
     found: VecDeque<(String, F)>,
     in_flight: HashMap<String, InFlight<F>>,
-    /// The table's id as of the last read. Empty before the first.
+    /// The table's id as of the last read, or before that as of the first look at the table. Empty before both.
     id: String,
     /// The files committed since the last receive, which puts them into the ledger.
     read: Unkept,
@@ -343,8 +343,12 @@ impl<L: TableLog> TableQueue<L> {
             let state = self.state();
             (state.id.clone(), state.next)
         };
-        match next.map(|next| self.replaced(&id, next)) {
-            Some(Ok(true)) => IoError::replaced(format!(
+        let replaced = match next {
+            Some(next) => self.replaced(&id, next),
+            None => self.log.id().map(|now| !id.is_empty() && now != id),
+        };
+        match replaced {
+            Ok(true) => IoError::replaced(format!(
                 "table {}: another table replaced it, so the source starts again on the new one",
                 self.name
             )),
@@ -447,7 +451,7 @@ impl<L: TableLog> TableQueue<L> {
             return Ok(false);
         }
         drop(state);
-        if read.is_none() {
+        if read.is_none() && self.state().id.is_empty() {
             let id = self.log.id()?;
             self.state().id = id;
         }

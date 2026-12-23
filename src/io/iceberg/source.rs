@@ -765,7 +765,7 @@ mod tests {
         let mut lake = Lake::new(FORMAT_VERSION);
         lake.append(&[7]);
         lake.append(&[8]);
-        lake.change(|table| table.table_uuid = "another".to_string());
+        lake.replace("another");
         let mut source = earliest(&lake);
         source.resume(at_commit(2)).unwrap();
         assert_eq!(read(&mut source, 2), [7, 8]);
@@ -777,7 +777,17 @@ mod tests {
         lake.append(&[1]);
         let mut source = earliest(&lake);
         assert_eq!(read(&mut source, 1), [1]);
-        lake.change(|table| table.table_uuid = "another".to_string());
+        lake.replace("another");
+        replaced(&mut source);
+    }
+
+    #[test]
+    fn a_source_that_waits_for_its_start_time_is_opened_again_when_its_table_is_recreated() {
+        let mut lake = Lake::new(FORMAT_VERSION);
+        lake.append(&[1]);
+        let mut source = source(&lake, config(&lake, StartPosition::Timestamp(i64::MAX)));
+        assert_eq!(read(&mut source, 0), [0; 0]);
+        lake.replace("another");
         replaced(&mut source);
     }
 
@@ -895,8 +905,9 @@ mod tests {
     }
 
     /// The engine's offline fuzzer: another engine appends to a table, deletes from it in each way, and rewrites,
-    /// compacts, rolls back and expires its files and commits, in either format version, while workers take turns to
-    /// read it. A source sends the rows the table holds, and then those each commit changed or added.
+    /// compacts, rolls back and expires its files and commits, in either format version, and puts another table in its
+    /// place, while workers take turns to read it. A source sends the rows the table holds, and then those each commit
+    /// changed or added.
     #[test]
     fn an_iceberg_table_fuzz_sends_what_each_commit_adds() {
         let mut coverage = Coverage::new([
@@ -912,6 +923,7 @@ mod tests {
             "rollback",
             "expiry",
             "another worker",
+            "another table",
         ]);
         for reached in crate::fuzz::run_parallel_on(16, 0..96, fuzzed) {
             reached.into_iter().for_each(|name| coverage.reach(name));
@@ -931,7 +943,7 @@ mod tests {
         let (mut worker, mut progress) = (None, Progress::default());
         // The rows of each of the table's files that no commit deleted, and the rows the source has still to send.
         let (mut live, mut expected) = (BTreeMap::<String, BTreeSet<i64>>::new(), Vec::new());
-        let (mut next, mut reached) = (1, Vec::new());
+        let (mut next, mut reached, mut new_table) = (1, Vec::new(), true);
         for _ in 0..24 {
             let files = lake.files();
             live.retain(|path, _| files.contains_key(path));
@@ -942,7 +954,7 @@ mod tests {
             let new: Vec<i64> = (next..).take(1 + rng.below(4)).collect();
             next += 4;
             let one = (!files.is_empty()).then(|| files.iter().nth(rng.below(files.len())).unwrap());
-            match (rng.below(9), one) {
+            match (rng.below(10), one) {
                 (0 | 1, _) => {
                     let added = new.iter().map(|id| lake.rows(&[*id, id + 1_000_000])).collect();
                     lake.commit("append", added, &[], &[]);
@@ -1012,9 +1024,18 @@ mod tests {
                     lake.roll_back(version);
                     reached.push("rollback");
                 }
+                (7, _) => {
+                    lake.replace(&format!("another {next}"));
+                    if let Some(mut source) = worker.take() {
+                        replaced(&mut source);
+                        progress = Progress::default();
+                    }
+                    new_table = true;
+                    reached.push("another table");
+                }
                 _ => {
-                    // The first worker reads the whole table.
-                    if progress == Progress::default() {
+                    // The first worker of a table reads the whole of it.
+                    if std::mem::take(&mut new_table) {
                         expected = live.values().flatten().copied().collect();
                     }
                     let source = worker.get_or_insert_with(|| {

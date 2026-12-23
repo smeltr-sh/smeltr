@@ -214,7 +214,10 @@ impl DeltaLog {
         let mut held = self.table.lock();
         let table = match held.take() {
             Some(table) => table,
-            None => self.table(self.snapshot(i64::MAX)?)?,
+            None => Table {
+                made: self.made(version - 1)?,
+                ..self.table(self.snapshot(i64::MAX)?)?
+            },
         };
         let table = held.insert(table);
         table.whole = None;
@@ -897,19 +900,27 @@ pub(crate) mod tests {
         assert_eq!(read(&mut source, 3), [7, 8, 9]);
     }
 
-    /// The new table has fewer commits than the source has read, as many, or more.
+    /// The new table has fewer commits than the source has read, as many, or more. The source has read commits, or none
+    /// since it was opened.
     #[test]
     fn a_source_is_opened_again_when_its_table_is_recreated_while_it_reads() {
         for new in [vec![7], vec![7, 8], vec![7, 8, 9, 10]] {
-            let mut lake = Lake::new(json!({}), &[]);
-            for id in 1..=2 {
-                let add = lake.rows(&format!("{id}.parquet"), &[id]);
-                lake.commit(&[add]);
+            for (start, progress, rows) in [
+                (StartPosition::Earliest, Progress::default(), vec![1, 2]),
+                (StartPosition::Earliest, at_commit(3), vec![]),
+                (StartPosition::Latest, Progress::default(), vec![]),
+            ] {
+                let mut lake = Lake::new(json!({}), &[]);
+                for id in 1..=2 {
+                    let add = lake.rows(&format!("{id}.parquet"), &[id]);
+                    lake.commit(&[add]);
+                }
+                let mut source = lake.source(config(start));
+                source.resume(progress).unwrap();
+                assert_eq!(read(&mut source, rows.len()), rows);
+                recreate(&mut lake, &new);
+                replaced(&mut source);
             }
-            let mut source = lake.source(config(StartPosition::Earliest));
-            assert_eq!(read(&mut source, 2), [1, 2]);
-            recreate(&mut lake, &new);
-            replaced(&mut source);
         }
     }
 
