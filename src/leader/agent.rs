@@ -108,7 +108,7 @@ fn tool() -> Tool {
             "type": "object",
             "properties": {
                 "method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]},
-                "path": {"type": "string", "description": "The route's path with its :parameters filled in, \
+                "path": {"type": "string", "description": "The route's path with its {parameters} filled in, \
                     starting /api/. No query string."},
                 "query": {"type": "object", "description": "Query parameters by name.",
                     "additionalProperties": {"type": "string"}},
@@ -157,12 +157,12 @@ pub fn system_prompt(catalog: &[Route]) -> String {
          - You cannot upload a file. When the work needs one, such as a lookup file or a pipeline's export, find in \
            the user docs where the person uploads it in the GUI, tell them where, and carry on once they have uploaded \
            it.\n\
-         - `:area` is `shared` or a worker group's id.\n\
+         - `{area}` is `shared` or a worker group's id.\n\
          - `at` reads at a commit instead of a branch's tip.\n\
          - Once the conversation is long, you read a summary in place of its older turns; read those turns back \
            with `GET /api/agent/conversations/this`.\n\
          - Every JSON answer is `{ ok, errors, ...fields }`; a list comes under a named field.\n\
-         - Bodies are camelCase, except `/api/areas/:area/preview/pipeline` and `.../preview/routes`, whose fields are snake_case.\n\n\
+         - Bodies are camelCase, except `/api/areas/{area}/preview/pipeline` and `.../preview/routes`, whose fields are snake_case.\n\n\
          Routes (method, path, what it does, body):\n",
     );
     for route in catalog {
@@ -175,8 +175,8 @@ pub fn system_prompt(catalog: &[Route]) -> String {
     prompt
 }
 
-/// Whether `method` on `path` is a route in `catalog`. A `:parameter` stands for one segment, and a last `*parameter`
-/// for one or more.
+/// Whether `method` on `path` is a route in `catalog`. A `{parameter}` stands for one segment, and a last
+/// `{*parameter}` for one or more.
 fn allowed(catalog: &[Route], method: &str, path: &str) -> bool {
     let Some(asked) = path.strip_prefix('/').map(|p| p.split('/').collect::<Vec<_>>()) else {
         return false;
@@ -186,13 +186,10 @@ fn allowed(catalog: &[Route], method: &str, path: &str) -> bool {
     }
     catalog.iter().any(|route| {
         let named: Vec<&str> = route.path.trim_start_matches('/').split('/').collect();
-        let rest = named.last().is_some_and(|n| n.starts_with('*'));
+        let rest = named.last().is_some_and(|n| n.starts_with("{*"));
         route.method == method
             && (named.len() == asked.len() || rest && asked.len() > named.len())
-            && named
-                .iter()
-                .zip(&asked)
-                .all(|(n, a)| n.starts_with([':', '*']) || n == a)
+            && named.iter().zip(&asked).all(|(n, a)| n.starts_with('{') || n == a)
     })
 }
 
@@ -529,19 +526,19 @@ mod tests {
     const CATALOG: &[Route] = &[
         Route {
             method: "GET",
-            path: "/api/areas/:area/pipelines",
+            path: "/api/areas/{area}/pipelines",
             what: "The area's pipelines.",
             body: "",
         },
         Route {
             method: "PUT",
-            path: "/api/areas/:area/pipelines/:id",
+            path: "/api/areas/{area}/pipelines/{id}",
             what: "Create or replace a pipeline.",
             body: "{ id, name, steps }",
         },
         Route {
             method: "GET",
-            path: "/api/areas/:area/files/*path",
+            path: "/api/areas/{area}/files/{*path}",
             what: "One file's raw text.",
             body: "",
         },
@@ -889,9 +886,9 @@ mod tests {
     #[test]
     fn the_prompt_lists_every_route() {
         let prompt = system_prompt(CATALOG);
-        assert!(prompt.contains("- GET /api/areas/:area/pipelines: The area's pipelines.\n"));
+        assert!(prompt.contains("- GET /api/areas/{area}/pipelines: The area's pipelines.\n"));
         assert!(prompt.contains(
-            "- PUT /api/areas/:area/pipelines/:id: Create or replace a pipeline. Body: { id, name, steps }\n"
+            "- PUT /api/areas/{area}/pipelines/{id}: Create or replace a pipeline. Body: { id, name, steps }\n"
         ));
     }
 

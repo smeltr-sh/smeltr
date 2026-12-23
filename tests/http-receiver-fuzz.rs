@@ -58,6 +58,9 @@ const PATHS: &[(&str, &str)] = &[
     ("/x.y~z_-", "/x.y~z_-"),
     ("/logs-été", "/logs-%C3%A9t%C3%A9"),
     ("/logs-été", "/logs-%c3%a9t%c3%a9"),
+    ("/in/{team}", "/in/{team}"),
+    ("/in/{team}", "/in/%7Bteam%7D"),
+    ("/a}b{", "/a}b{"),
 ];
 
 fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {

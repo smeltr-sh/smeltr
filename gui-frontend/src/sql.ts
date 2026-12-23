@@ -128,24 +128,27 @@ export function switchMode(mode: SqlMode, type: ModeType, columns: SqlColumn[]):
   return { type };
 }
 
-/** The fields and mode after Run found `columns`. A source whose query still returns every field it declares keeps
- * them and its mode; a column new to the result stays off until its author turns it on. One that declares none, or a
- * field the query no longer returns, takes every column, keeping the type of each field still there, and the mode the
- * columns point to: its query has changed shape. */
+/** The fields of a source after a worker found `columns`. A source whose query or table still has every field it
+ * declares keeps them; a new column stays off until its author turns it on. One that declares none, or a field no
+ * longer there, takes every column, keeping the type of each field still there. */
+export function fieldsAfter(fields: SqlField[], columns: SqlColumn[]): SqlField[] {
+  if (fields.length > 0 && fields.every((f) => columns.some((c) => c.name === f.name)))
+    return fields;
+  return columns.map((c) => ({
+    name: c.name,
+    type: fields.find((f) => f.name === c.name)?.type ?? c.suggested,
+  }));
+}
+
+/** The fields and mode after Run found `columns`. Fields that change (`fieldsAfter`) take the mode the columns point
+ * to: the query has changed shape. */
 export function afterRun(
   fields: SqlField[],
   mode: SqlMode,
   columns: SqlColumn[],
 ): { fields: SqlField[]; mode: SqlMode } {
-  if (fields.length > 0 && fields.every((f) => columns.some((c) => c.name === f.name)))
-    return { fields, mode };
-  return {
-    fields: columns.map((c) => ({
-      name: c.name,
-      type: fields.find((f) => f.name === c.name)?.type ?? c.suggested,
-    })),
-    mode: suggestMode(columns),
-  };
+  const next = fieldsAfter(fields, columns);
+  return { fields: next, mode: next === fields ? mode : suggestMode(columns) };
 }
 
 /** What each column does in `mode`, as the columns table marks it. */

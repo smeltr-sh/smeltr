@@ -1,15 +1,15 @@
-// What a Delta destination may be, in the terms the form asks it in.
+// What a Delta source's or destination's table may be, in the terms their forms ask it in.
 //
 // The Rust side is the authority: `config_file::load::check_delta` refuses each of these. Everything here says the
 // same thing earlier, in the field that caused it.
 
-import type { DestinationDto } from './api';
+import type { DeltaTable, DestinationDto } from './api';
 import { accessModified } from './ConnectorAccess.svelte';
 import { PLAIN_HTTP_TLS, tlsSet } from './http';
 
 export type DeltaDestination = Extract<DestinationDto, { type: 'delta' }>;
 
-/** How the destination names its table: by its location, or as a Unity Catalog table, which gives the location. One
+/** How a source or destination names its table: by its location, or as a Unity Catalog table, which gives the location. One
  * choice, so the form never names both. */
 export type TableNaming = 'location' | 'unityCatalog';
 
@@ -32,13 +32,13 @@ const CATALOG_GIVES = [
 ] as const;
 
 /** The naming `d` makes. */
-export function namingOf(d: DeltaDestination): TableNaming {
+export function namingOf(d: DeltaTable): TableNaming {
   return d.unityCatalog !== undefined ? 'unityCatalog' : 'location';
 }
 
 /** Unsets the other naming's fields, and every storage field the catalog gives, and names `choice`'s, empty until
  * they are filled in. */
-export function setNaming(d: DeltaDestination, choice: TableNaming) {
+export function setNaming(d: DeltaTable, choice: TableNaming) {
   if (choice === 'location') {
     delete d.unityCatalog;
     d.location ??= '';
@@ -81,7 +81,7 @@ export function partitionRefusal(columns: string[]): string | undefined {
 }
 
 /** Why the endpoint cannot be saved, or nothing. A certificate is presented only over TLS. */
-export function endpointRefusal(d: DeltaDestination): string | undefined {
+export function endpointRefusal(d: DeltaTable): string | undefined {
   if (d.endpoint === undefined || /^https:\/\//i.test(d.endpoint.trim())) return undefined;
   if (tlsSet(d)) return PLAIN_HTTP_TLS;
   return undefined;
@@ -123,6 +123,6 @@ export function clientIdRefusal(clientId: string): string | undefined {
 /** Returns whether a storage setting under Advanced differs from its default, for the Advanced header's marker.
  * With a Unity Catalog table only the endpoint counts: the region is asked for outside Advanced, and the catalog
  * gives the rest. */
-export function storageModified(d: DeltaDestination): boolean {
+export function storageModified(d: DeltaTable): boolean {
   return d.unityCatalog !== undefined ? d.endpoint !== undefined : accessModified('s3', d);
 }

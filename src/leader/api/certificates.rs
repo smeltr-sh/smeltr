@@ -64,7 +64,7 @@ pub fn router(auth: Auth, tls: Option<Arc<Tls>>, leader: crate::leader::AppState
     axum::Router::new()
         .route("/api/settings/tls", get(show).put(install))
         .route("/api/certificates", get(list).post(create))
-        .route("/api/certificates/:name", put(replace))
+        .route("/api/certificates/{name}", put(replace))
         .route(
             "/api/settings/tls/rotation",
             post(begin_rotation).delete(abandon_rotation),
@@ -467,7 +467,7 @@ async fn create(
         .into_response()
 }
 
-/// `PUT /api/certificates/:name`: a new version of a certificate in the list. Where the leader serves it, the new
+/// `PUT /api/certificates/{name}`: a new version of a certificate in the list. Where the leader serves it, the new
 /// version has to be one it can serve, and it is served once stored.
 async fn replace(
     State(state): State<Certificates>,
