@@ -34,6 +34,7 @@ use ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Date32Type, Float32Type, Float64Type, Int32Type, Int64Type, TimestampMicrosecondType};
 use arrow_array::{Array, StructArray};
+use arrow_schema::DataType as Arrow;
 use futures_util::TryStreamExt;
 use iceberg::spec::PrimitiveLiteral;
 use object_store::memory::InMemory;
@@ -78,6 +79,7 @@ const COVERED: &[&str] = &[
     "location abfss",
     "tables named",
     "table named as the default",
+    "bloom filters named",
     "named table refused",
     "named table closed and opened again",
     "open record, other keys Column(\"rest\")",
@@ -144,6 +146,10 @@ const COVERED: &[&str] = &[
     "table codec brotli",
     "table codec level",
     "table row group size",
+    "table row group size uncompressed",
+    "table partition summaries",
+    "table partition summaries over the limit",
+    "table format not written",
     "table target file size",
     "table bloom filter",
     "table gc off",
@@ -160,6 +166,11 @@ const COVERED: &[&str] = &[
     "table manifests past its target size",
     "table data and metadata paths",
     "table object storage off",
+    "compacted variants shredded as a scalar",
+    "compacted variants shredded as an array",
+    "compacted variants shredded as an object",
+    "variants shredded as asked",
+    "variants written whole as asked",
     "table object storage with partitions",
     "table object storage without partitions",
     "table snapshots kept at its count",
@@ -597,11 +608,7 @@ fn value(rng: &mut Rng, kind: &str) -> Val {
             _ => Val::Null,
         },
         "bool" => Val::Bool(rng.chance(2)),
-        "variant" => {
-            let mut b = Vec::new();
-            tag::encode(&variant_tag(rng, 2), &mut b);
-            Val::Variant(b)
-        }
+        "variant" => encoded(&variant_tag(rng, 2)),
         // Either side of 1970, the years ISO 8601 writes in four digits, and an hour that fits no `int` of hours.
         _ => Val::Micros(*rng.pick(&[
             0,
@@ -614,6 +621,13 @@ fn value(rng: &mut Rng, kind: &str) -> Val {
     }
 }
 
+/// The variant `tag` holds.
+fn encoded(tag: &Tag) -> Val {
+    let mut b = Vec::new();
+    tag::encode(tag, &mut b);
+    Val::Variant(b)
+}
+
 /// A variant of every type, nested no deeper than `depth`.
 fn variant_tag(rng: &mut Rng, depth: usize) -> Tag<'static> {
     let scalars = 8;
@@ -622,7 +636,7 @@ fn variant_tag(rng: &mut Rng, depth: usize) -> Tag<'static> {
         1 => Tag::I64(*rng.pick(&[0, -1, i64::MIN, i64::MAX, 42])),
         2 => Tag::F64(*rng.pick(&[0.0, -0.0, 1e308, -5.5, f64::NAN])),
         3 => Tag::Str(Cow::Owned(odd_string(rng))),
-        4 => Tag::DateTime(*rng.pick(&[0, -1, 1_510_871_468_123_456])),
+        4 => Tag::DateTime(*rng.pick(&[0, -1, 1_510_871_468_123_456, i64::MIN, i64::MAX])),
         5 => Tag::Duration(*rng.pick(&[0, 90, -1])),
         6 => Tag::Bytes(Cow::Owned(vec![0, 255, b'"'][..rng.below(4)].to_vec())),
         7 => Tag::Str(Cow::Borrowed("")),
@@ -646,6 +660,10 @@ fn variant_tag(rng: &mut Rng, depth: usize) -> Tag<'static> {
 
 /// The variant `b` as `parquet_variant`'s reader writes what it reads of it: the type the spec holds each value in.
 fn spec_text(b: variant::Encoded) -> String {
+    let (metadata, value) = crate::io::parquet_variant::encode(b);
+    if parquet_variant::Variant::try_new(&metadata, &value).is_err() {
+        return read_variant(&metadata, &value);
+    }
     match variant::read(b) {
         Value::Null => "null".into(),
         Value::Bool(v) => v.to_string(),
@@ -1211,6 +1229,132 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
     Ok(())
 }
 
+/// smeltr writes two files of variants, each shredded if the table asks for it at the time, by the keys of its first
+/// rows, as many as the table sets. Compaction makes them one, shredded if the table asks by then, and the table holds
+/// each variant as it was taken.
+fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
+    let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
+    let config = IcebergDestinationConfig {
+        table: IcebergTable {
+            catalog: serve(fake.clone()),
+            ..w.config.table.clone()
+        },
+        file_interval: SHORT_INTERVAL,
+        other_keys: OtherKeys::default(),
+        changes: TableChanges::ALL,
+        partition_by: Vec::new(),
+        ..w.config.clone()
+    };
+    let columns = [("doc", "variant")];
+    let (record, leaves) = (record_of(&columns, false), leaves(&columns));
+    let open = || committer(&config, w.d, w.secrets, &record, &store, w.runtime).map_err(|e| format!("{e:?}"));
+    open()?;
+    // In a third of the seeds, one key is in each sampled row and another in each row after them. In another third,
+    // each row is an array.
+    let (kind, sampled) = (rng.below(3), 1 + rng.below(4) as i64);
+    let ask = |key: &str, value: String| {
+        let mut fake = fake.lock();
+        let table = fake.table.as_mut().expect("the table is made");
+        table.properties.insert(format!("write.parquet.{key}"), value);
+    };
+    ask("variant-inference-buffer-size", sampled.to_string());
+    {
+        let mut fake = fake.lock();
+        let table = fake.table.as_mut().ok_or("no table was made")?;
+        table.format_version = 3;
+        table.next_row_id = Some(0);
+        let doc = table.schemas[0].fields.iter_mut().find(|f| f.name == "doc");
+        doc.ok_or("the table has no doc")?.field_type = Type::Primitive(Primitive::Other("variant".into()));
+    }
+    // For each file, the types of the typed columns that hold `doc`. `asked` says whether the table asked for that file
+    // to be shredded.
+    let shapes = |asked: &[bool]| -> Result<Vec<Arrow>, String> {
+        let reads = open()?;
+        let shapes = (super::tests::live_files(&reads).iter())
+            .map(|entry| {
+                let key = reads.fit.location.key_of(&entry.file_path)?;
+                let file = (w.runtime)
+                    .block_on(async { store.get(&key).await?.bytes().await })
+                    .map_err(|e| format!("{}: {e}", entry.file_path))?;
+                let reader = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| e.to_string())?;
+                let Arrow::Struct(parts) = reader.schema().field_with_name("doc").unwrap().data_type().clone() else {
+                    return Err("doc is no variant group".to_string());
+                };
+                Ok(parts.find("typed_value").map(|(_, typed)| typed.data_type().clone()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let typed: Vec<_> = shapes.iter().flatten().cloned().collect();
+        let shredded = asked.iter().filter(|&&shred| shred).count();
+        let keyed = |ty: &Arrow| format!("{ty}").contains("\"sampled\"") && !format!("{ty}").contains("\"later\"");
+        if shapes.len() != asked.len()
+            || typed.len() > shredded
+            || kind == 0 && (typed.len() != shredded || !typed.iter().all(keyed))
+        {
+            return Err(format!(
+                "by {sampled} rows, shredded {asked:?}, the files hold {shapes:?}"
+            ));
+        }
+        Ok(typed)
+    };
+
+    let asked = [rng.chance(2), rng.chance(2)];
+    let mut taken = BTreeMap::new();
+    for (file, shred) in asked.iter().enumerate() {
+        ask("shred-variants", shred.to_string());
+        let rows: Vec<_> = (1..=1 + rng.below(12) as i64)
+            .map(|row| {
+                let doc = match kind {
+                    0 => {
+                        // No sampled row holds a value the library cannot read: such a row would be left whole.
+                        let (key, value) = match row <= sampled {
+                            true => ("sampled", Tag::Bool(true)),
+                            false => ("later", variant_tag(rng, 2)),
+                        };
+                        let fields = [(key, Tag::I64(row)), ("value", value)];
+                        encoded(&Tag::Object(fields.map(|(k, v)| (Cow::Borrowed(k), v)).into()))
+                    }
+                    1 => encoded(&Tag::Array(vec![Some(variant_tag(rng, 1))])),
+                    _ if rng.chance(6) => Val::Null,
+                    _ => value(rng, "variant"),
+                };
+                let id = file as i64 * 100 + row;
+                let row = BTreeMap::from([("id".to_string(), Val::Long(id)), ("doc".to_string(), doc)]);
+                taken.insert(id, row.clone());
+                Some(row)
+            })
+            .collect();
+        let mut dest = writer(&config, w.d, w.secrets, &record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
+        let (refused, _) = drive_one(&mut dest, &record, &leaves, 1, &rows)?;
+        if !refused.is_empty() {
+            return Err(format!("rows {refused:?} were refused"));
+        }
+    }
+    let written = shapes(&asked)?;
+
+    let rewritten = super::tests::compaction(&mut open()?, Maintenance::Daily)?;
+    if rewritten != 1 {
+        return Err(format!(
+            "{rewritten} groups were compacted, of files shredded as {written:?}"
+        ));
+    }
+    shapes(&asked[1..])?;
+    check_table(&fake, &store, w.runtime, &leaves, &[], &taken, reached)
+        .map_err(|e| format!("after compaction of files shredded as {written:?}: {e}"))?;
+    if kind == 0 {
+        let how = if asked[1] { "shredded" } else { "written whole" };
+        reached.push(format!("variants {how} as asked"));
+    }
+    reached.extend(written.iter().map(|shape| {
+        let shape = match shape {
+            Arrow::Struct(_) => "an object",
+            Arrow::List(_) => "an array",
+            _ => "a scalar",
+        };
+        format!("compacted variants shredded as {shape}")
+    }));
+    Ok(())
+}
+
 /// Ages the table's files as the seed draws, plants files that are not the table's (under a sibling of its data path,
 /// in a table whose name starts with this one's, and at its root), then runs the day's maintenance. The table's files
 /// may be compacted, and the table's snapshots expired, first. Afterwards:
@@ -1640,6 +1784,40 @@ fn files_as_asked(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resu
         }
     }
     reached.push("table row group size".into());
+
+    if rng.chance(3) {
+        // One text in every row, which its dictionary holds once: compressed, a row group would hold far more rows.
+        let text = "word ".repeat(12);
+        let same = (1..=4000)
+            .map(|id| {
+                Some(BTreeMap::from([
+                    ("id".to_string(), Val::Long(id)),
+                    ("msg".to_string(), Val::Str(text.clone())),
+                ]))
+            })
+            .collect();
+        let properties = [
+            ("write.parquet.row-group-size-bytes", group_bytes.to_string()),
+            ("write.parquet.row-group-size-track-uncompressed", "true".to_string()),
+        ];
+        for (uri, bytes) in Asked::written(w, &columns, &[], location, &properties, &[same])?.objects(w)? {
+            if !uri.ends_with(".parquet") {
+                continue;
+            }
+            let footer = ParquetMetaDataReader::new()
+                .parse_and_finish(&tokio_util::bytes::Bytes::from(bytes))
+                .map_err(|e| format!("{uri}'s footer does not read: {e}"))?;
+            // A row's id takes 8 bytes.
+            let row_bytes = text.len() as i64 + 8;
+            if let Some(group) = (footer.row_groups().iter()).find(|g| g.num_rows() * row_bytes > group_bytes) {
+                return Err(format!(
+                    "{uri} has a row group of {} rows, more than {group_bytes} bytes uncompressed",
+                    group.num_rows()
+                ));
+            }
+        }
+        reached.push("table row group size uncompressed".into());
+    }
     reached.push("table target file size".into());
 
     let version = *rng.pick(&["v1", "v2"]);
@@ -1857,7 +2035,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             runtime.clone(),
         );
         let (opened, asked) = (opened.clone(), asked.clone());
-        move |table: &str, _: &DataType| {
+        move |table: &str, _: &DataType, bloom_filters: &BTreeSet<String>| {
             asked.lock().push(table.to_string());
             let (fake, store) = (opened.lock().entry(table.to_string()))
                 .or_insert_with(|| (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new())))
@@ -1872,6 +2050,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                     auto_create: table != "gone",
                     ..config.changes
                 },
+                bloom_filters: bloom_filters.clone(),
                 ..config.clone()
             };
             let committer = committer(&config, &d, &secrets, &record, &store, &runtime)?;
@@ -1894,6 +2073,12 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
     );
     // The rows each table must hold, by id.
     let mut taken: BTreeMap<String, BTreeMap<i64, BTreeMap<String, Val>>> = BTreeMap::new();
+    // The bloom filters each table's rows name.
+    let mut filters: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let filterable: Vec<&String> = (leaves.iter())
+        .filter(|(_, kind)| ["str", "i64", "f64", "datetime", "duration", "bytes"].contains(kind))
+        .map(|(leaf, _)| leaf)
+        .collect();
     let mut next_id = 1i64;
     // The third batch names `two` again after a batch that did not, which closed it. The first names each table.
     let plans: [&[Option<&str>]; 3] = [
@@ -1923,6 +2108,17 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
         }
         let mut rows = delivered(record, leaves, &rows);
         for (row, name) in rows.iter_mut().zip(named) {
+            if rng.chance(3) {
+                let table = name.clone().unwrap_or_else(|| config.table.name.clone());
+                let held = filters.entry(table).or_default();
+                // A file written before a filter was added lacks it, so only the batch each table opens for adds any.
+                let mut named: Vec<String> = held.iter().cloned().collect();
+                if batch == 1 {
+                    named = (0..rng.below(4)).map(|_| rng.pick(&filterable).to_string()).collect();
+                    held.extend(named.iter().cloned());
+                }
+                row.bloom_filters = Some(named.into());
+            }
             row.placement = name;
             row.record_of = Some(RecordOf::Route(0));
         }
@@ -1962,6 +2158,19 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             .cloned()
             .ok_or(format!("{table} was not opened"))?;
         check_table(&fake, &store, runtime, leaves, &[], rows, reached).map_err(|e| format!("table {table}: {e}"))?;
+        let asked = fake.lock().table.clone().expect("created above").properties;
+        let held: BTreeSet<String> = (asked.iter())
+            .filter_map(|(key, on)| Some(key.strip_prefix(BLOOM_FILTER).filter(|_| on == "true")?.to_string()))
+            .collect();
+        let named = filters.remove(table).unwrap_or_default();
+        if held != named {
+            return Err(format!(
+                "table {table} asks bloom filters on {held:?}, and its rows named {named:?}"
+            ));
+        }
+        if !held.is_empty() {
+            reached.push("bloom filters named".into());
+        }
     }
     reached.extend(
         [
@@ -2043,7 +2252,10 @@ fn read_cell(columns: &StructArray, path: &str, kind: &str, mut row: usize) -> R
         }
         // As `spec_text`, where the table holds a variant; else as a string.
         "variant" => match array.as_struct_opt() {
-            Some(v) => {
+            Some(_) => {
+                let whole =
+                    crate::io::parquet_variant::whole(&array.slice(0, array.len())).map_err(|e| e.to_string())?;
+                let v = whole.as_struct();
                 let (metadata, value) = (v.column(0).as_binary::<i32>(), v.column(1).as_binary::<i32>());
                 Val::Str(read_variant(metadata.value(row), value.value(row)))
             }
@@ -2304,6 +2516,61 @@ fn merged_as_asked(
     }
 }
 
+/// Returns `Err` when a snapshot's summary counts its partitions one by one although there are more than the table's
+/// limit, leaves them out although the limit allows them, or has partition counts that do not add up to its own.
+fn summarized_as_asked(table: &TableMetadata, reached: &mut Vec<String>) -> Result<(), String> {
+    let limit = table.properties.get("write.summary.partition-limit");
+    let limit: usize = limit.map_or(Ok(0), |v| v.parse()).map_err(|e| format!("{e}"))?;
+    for summary in table.snapshots.iter().map(|s| &s.summary) {
+        let changed = summary.get("changed-partition-count").and_then(|n| n.parse().ok());
+        let changed: usize = changed.ok_or(format!("{summary:?} does not count its partitions"))?;
+        let included = summary.contains_key("partition-summaries-included");
+        if included != (changed <= limit) {
+            return Err(format!("{summary:?} is of a table whose partition limit is {limit}"));
+        }
+        let partitions: Vec<_> = (summary.iter())
+            .filter_map(|(key, counts)| Some((key.strip_prefix("partitions.")?, counts)))
+            .collect();
+        if !included && limit > 0 {
+            reached.push("table partition summaries over the limit".into());
+        }
+        // An unpartitioned table's one partition has no name to count under.
+        if partitions.is_empty() && (!included || table.spec().is_some_and(|s| s.fields.is_empty())) {
+            continue;
+        }
+        if !included || partitions.len() != changed {
+            return Err(format!("{summary:?} counts {} partitions", partitions.len()));
+        }
+        let mut sums: BTreeMap<&str, i64> = BTreeMap::new();
+        for (key, count) in partitions
+            .iter()
+            .flat_map(|(_, counts)| counts.split(','))
+            .filter_map(|c| c.split_once('='))
+        {
+            *sums.entry(key).or_default() += count.parse::<i64>().map_err(|e| format!("{key}: {e}"))?;
+        }
+        for key in [
+            "added-data-files",
+            "added-records",
+            "added-files-size",
+            "deleted-data-files",
+            "deleted-records",
+            "removed-delete-files",
+            "removed-files-size",
+        ] {
+            let whole = summary.get(key).map(|n| n.parse::<i64>().unwrap());
+            if whole != sums.get(key).copied() {
+                return Err(format!(
+                    "{key} is {whole:?}, and its partitions' is {:?}",
+                    sums.get(key)
+                ));
+            }
+        }
+        reached.push("table partition summaries".into());
+    }
+    Ok(())
+}
+
 /// Returns `Err` when a snapshot the table keeps has no manifest list, when a table that turns garbage collection off lost a
 /// snapshot, or when fewer snapshots are kept than its retention asks.
 fn expired_as_asked(
@@ -2418,6 +2685,7 @@ fn check_table(
     let schema = table.schema().ok_or("the table has no current schema")?;
     let objects = objects_in(store, runtime, &root)?;
     merged_as_asked(&table, &objects, reached)?;
+    summarized_as_asked(&table, reached)?;
     expired_as_asked(&table, &objects, reached)?;
     // Compaction's snapshots replace files; every row they held is checked below, as any other.
     if (table.snapshots.iter()).any(|s| s.summary.get("operation").is_some_and(|o| o == "replace")) {
@@ -2774,6 +3042,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             maintain_table: seed % 10 != 6,
         },
         count_distinct_values: seed % 9 != 4,
+        bloom_filters: Default::default(),
     };
     let mut d = DestinationConfig {
         id: crate::core::id::DestId::new(0),
@@ -3187,6 +3456,18 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             table.properties.insert(NAME_MAPPING.into(), mapping.to_string());
             mapped_at = Some(table.last_column_id);
         }
+        // As another engine set it: the most partitions a snapshot counts one by one, and a file format smeltr does not
+        // write. They follow from the seed's number, so they shift no other draw.
+        if !seed.is_multiple_of(4) {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
+            let limit = ["1", "2", "100"][seed as usize % 4 - 1];
+            (table.properties).insert("write.summary.partition-limit".into(), limit.into());
+            if seed.is_multiple_of(7) {
+                (table.properties).insert("write.format.default".into(), "avro".into());
+                reached.push("table format not written".into());
+            }
+        }
         // As another engine set it: a retention short enough for a seed's commits to pass, with garbage collection on
         // or off. The seed decides it; it is not drawn.
         if matches!(seed % 5, 1 | 2) {
@@ -3442,6 +3723,9 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     }
     if rng.chance(4) {
         deletes_compacted(&mut rng, &w, reached)?;
+    }
+    if seed.is_multiple_of(4) {
+        shredded_compacted(&mut apart, &w, reached)?;
     }
     if rng.chance(4) {
         tables_named(&mut rng, &w, reached)?;

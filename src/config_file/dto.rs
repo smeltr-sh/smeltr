@@ -513,6 +513,15 @@ impl SourceKindDto {
         self.sql().is_some() || matches!(self, SourceKindDto::Delta(_) | SourceKindDto::Iceberg(_))
     }
 
+    /// The server of an SFTP source that names no host key yet. A capture of it reads the key that server offers, and
+    /// nothing else: it signs in to nothing. `None` for any other source.
+    pub(crate) fn keyless_server(&self) -> Option<&SftpAccessDto> {
+        match self {
+            SourceKindDto::Sftp(s) if s.access.host_key.trim().is_empty() => Some(&s.access),
+            _ => None,
+        }
+    }
+
     /// An SQL source's settings, with which SQL source it is. `None` for a kind that is not one.
     pub fn sql(&self) -> Option<(SqlKind, &SqlSourceDto)> {
         match self {
@@ -1712,8 +1721,9 @@ pub(crate) enum OtherKeysDto {
 }
 
 /// What a table destination may change of its table: `autoCreate`, create it when missing, `evolveSchema`, add a
-/// column for each field of the record that the table lacks, and `maintainTable`, expire what the table no longer
-/// needs after a commit. Each is on unless the config sets it to `false`, and the config names it only then.
+/// column for each field of the record that the table lacks, and for Iceberg the bloom filters its rows name, and
+/// `maintainTable`, expire what the table no longer needs after a commit. Each is on unless the config sets it to
+/// `false`, and the config names it only then.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TableChangesDto {

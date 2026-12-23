@@ -82,6 +82,14 @@ out. A worker the leader does not know is refused as unknown instead, and one
 still holding its enrollment code enrolls again with it, as a new worker. That
 is how an ephemeral worker the leader forgot while it was away comes back.
 
+An SFTP server is known by its host key, which the source or destination that
+connects to it names. A worker refuses a server that offers another key before
+it signs in, and the refusal gives the fingerprint of the key offered. The key
+is in the bundle, so every worker expects the same one, and a change of key is
+reviewed and deployed as any change is. A worker can read the key for the form
+that sets it. That read trusts the network it crosses, so the form shows the
+key's fingerprint for a person to compare with the server's own.
+
 ## Identity and access
 
 Identity and access are the leader's alone; nothing in the data plane
@@ -191,6 +199,14 @@ its person sets them. An administrator's agent is an administrator only when
 its permissions name the administrator role; for anyone else, naming it gives
 nothing. What it does is recorded as its person's
 agent's, in the audit and in git.
+An agent also follows **instructions**: the administrator's, for every person's
+agent, and its person's own. Both are part of what the model is told before a
+conversation begins, and the model is told to follow the administrator's where
+the two disagree. Instructions guide an agent and grant it nothing: its
+permissions are the only limit on what it can do. No agent changes either set,
+whatever its permissions, so nothing it reads can instruct another agent. Each
+person can read the administrator's instructions, since their agent could repeat
+them anyway.
 None of this acts until an administrator turns AI agents on and names the
 model endpoint they think with: until then no agent permissions are set, and
 what was set before is kept. Turning them on asks the endpoint for a short answer with its key, so a

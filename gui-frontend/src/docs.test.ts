@@ -25,7 +25,7 @@ it('docsFor opens the docs of the tab a page is on', () => {
   expect(docsFor(parseRoute('#/admin/accounts/oidc'))).toBe('/docs/accounts#oidc');
   expect(docsFor(parseRoute('#/admin/system/logging'))).toBe('/docs/operations#logs');
   expect(docsFor(parseRoute('#/admin/system/agents'))).toBe('/docs/agent#turn-on');
-  expect(docsFor(parseRoute('#/me/agent-permissions'))).toBe('/docs/agent#permissions');
+  expect(docsFor(parseRoute('#/me/agent-permissions'))).toBe('/docs/agent#instructions');
   expect(docsFor(parseRoute('#/me/agent'))).toBe('/docs/agent#ask');
   expect(docsFor(parseRoute('#/map'))).toBe('/docs/map');
 });

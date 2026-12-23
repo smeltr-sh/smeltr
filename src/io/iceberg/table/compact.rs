@@ -7,14 +7,14 @@
 //! group another writer changed meanwhile is left as it is; the file written for it is an orphan file, which
 //! orphan-file removal deletes.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
 use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema as ArrowSchema};
 
-use super::{Fit, IcebergMaintainer, WriteSettings, add_totals, snapshot_id};
+use super::{Fit, IcebergMaintainer, WriteSettings, snapshot_id};
 use crate::io::compact::{self, By, Input};
 use crate::io::files::{CommitError, Retry};
 use crate::io::iceberg::catalog::CommitFailure;
@@ -83,7 +83,13 @@ impl IcebergMaintainer {
             .collect::<Result<_, String>>()?;
         let kept = |at: usize, batch: &RecordBatch| equality[at].kept(batch);
         let settings = WriteSettings::of(&fit.metadata.properties, &self.config);
-        let writer = FileWriter::of_table(schema.clone(), &settings.options, &parquet_annotations(&fit.schema));
+        let writer = FileWriter::of_table(
+            schema.clone(),
+            &settings.options,
+            &parquet_annotations(&fit.schema),
+            fit.shredding(&settings),
+            settings.row_groups,
+        );
         let written = compact::rewrite(&fit.objects, &inputs, &schema, &by, kept, writer, &self.subject)?;
         let uri = fit.location.at(&written.key);
         let inputs: HashSet<&str> = group.iter().map(|f| f.entry.file_path.as_str()).collect();
@@ -200,43 +206,14 @@ impl Fit {
         if found != group.len() {
             return Ok(None);
         }
-        self.snapshot_of(snapshot_id, manifests, replaced(entry.as_ref(), &removed, parent))
-            .map(Some)
+        let summary = self.summary("replace", spec_of(group[0].spec_id)?, entry.as_slice(), &removed)?;
+        self.snapshot_of(snapshot_id, manifests, summary).map(Some)
     }
-}
-
-/// A `replace` snapshot's summary: `added`, or no file when it is None, in place of `removed`, the totals carried from
-/// `parent`'s.
-fn replaced(added: Option<&DataFileEntry>, removed: &[DataFileEntry], parent: &Snapshot) -> BTreeMap<String, String> {
-    let (added_files, added_records) = (added.iter().count() as i64, added.map_or(0, |a| a.record_count));
-    let added_size = added.map_or(0, |a| a.file_size_in_bytes);
-    let data = || removed.iter().filter(|e| e.content == FileContent::Data);
-    let (files, deletes) = (data().count() as i64, (removed.len() - data().count()) as i64);
-    let records: i64 = data().map(|e| e.record_count).sum();
-    let size: i64 = removed.iter().map(|e| e.file_size_in_bytes).sum();
-    let mut summary = BTreeMap::from([
-        ("operation".to_string(), "replace".to_string()),
-        ("added-data-files".to_string(), added_files.to_string()),
-        ("deleted-data-files".to_string(), files.to_string()),
-        ("added-records".to_string(), added_records.to_string()),
-        ("deleted-records".to_string(), records.to_string()),
-        ("added-files-size".to_string(), added_size.to_string()),
-        ("removed-files-size".to_string(), size.to_string()),
-        ("removed-delete-files".to_string(), deletes.to_string()),
-    ]);
-    let totals = [
-        ("total-data-files", added_files - files),
-        ("total-records", added_records - records),
-        ("total-files-size", added_size - size),
-        ("total-delete-files", -deletes),
-    ];
-    add_totals(&mut summary, Some(parent), &totals);
-    summary
 }
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
 
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
@@ -675,7 +652,7 @@ pub(super) mod tests {
 
         assert!(data_of(&live_files(&committer), "a").is_empty());
         let summary = &committer.fit.metadata.current_snapshot().unwrap().summary;
-        assert_eq!(summary.get("added-data-files").map(String::as_str), Some("0"));
+        assert_eq!(summary.get("added-data-files"), None);
         assert_eq!(summary.get("deleted-data-files").map(String::as_str), Some("2"));
         let runtime = objects::runtime().unwrap();
         let listed = runtime.block_on(futures_util::StreamExt::collect::<Vec<_>>(
@@ -692,6 +669,44 @@ pub(super) mod tests {
             "storage holds {keys:?}; expected only the two files compaction replaced, which stay for expiry to remove"
         );
         assert!(live.iter().all(|e| e.content != FileContent::Data));
+    }
+
+    #[test]
+    fn a_rewritten_file_s_row_groups_end_where_the_table_says() {
+        let host = "a".repeat(200);
+        let ids: Vec<i64> = (0..1000).collect();
+        // Each file's rows are over 200,000 bytes uncompressed, and under 50,000 with the host in a dictionary.
+        for (tracked, groups) in [("false", 1), ("true", 2)] {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let url = serve(fake.clone());
+            let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+            let store = Arc::new(InMemory::new());
+            let config = config(&url, &["host"]);
+            drop(committer(&url, &config, &record, &store));
+            fake.lock().table.as_mut().unwrap().properties.extend([
+                ("write.parquet.row-group-size-bytes".to_string(), "50000".to_string()),
+                (
+                    "write.parquet.row-group-size-track-uncompressed".to_string(),
+                    tracked.to_string(),
+                ),
+            ]);
+            let mut committer = committer(&url, &config, &record, &store);
+            commit_rows(&mut committer, &store, &host, &ids);
+            commit_rows(&mut committer, &store, &host, &ids);
+
+            assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
+
+            let live = live_files(&committer);
+            let key = (committer.fit.location)
+                .key_of(&data_of(&live, &host)[0].file_path)
+                .unwrap();
+            let runtime = objects::runtime().unwrap();
+            let bytes = runtime.block_on(async { store.get(&key).await.unwrap().bytes().await.unwrap() });
+            let footer = parquet::file::metadata::ParquetMetaDataReader::new()
+                .parse_and_finish(&bytes)
+                .unwrap();
+            assert_eq!(footer.num_row_groups(), groups, "counted uncompressed: {tracked}");
+        }
     }
 
     #[test]
@@ -743,6 +758,7 @@ pub(super) mod tests {
             let table = fake.table.as_mut().unwrap();
             table.format_version = 3;
             table.next_row_id = Some(100);
+            (table.properties).insert("write.summary.partition-limit".to_string(), "1".to_string());
         }
         let mut committer = committer(&url, &config, &record, &store);
         let first = commit_rows(&mut committer, &store, "a", &[1, 2, 3]);
@@ -752,15 +768,23 @@ pub(super) mod tests {
         commit_deletes(&mut committer, &store, vec![older]);
         let second = commit_rows(&mut committer, &store, "a", &[4, 5]);
         let dv = deletion_vector(&committer, host("a"), &first, &[1]);
+        let vector_size = dv.0.content_size_in_bytes.unwrap();
         let newer = equality_delete(&committer, host("a"), &[5]);
         commit_deletes(&mut committer, &store, vec![dv, newer]);
         let read = committer.fit.metadata.current_snapshot().unwrap().sequence_number;
+        for (key, count) in [("total-position-deletes", "1"), ("total-equality-deletes", "2")] {
+            let mut fake = fake.lock();
+            let snapshot = fake.table.as_mut().unwrap().snapshots.last_mut().unwrap();
+            snapshot.summary.insert(key.to_string(), count.to_string());
+        }
         let live = live_files(&committer);
         let lineage = |uri: &str| {
             let file = live.iter().find(|e| e.file_path == uri).unwrap();
             (file.first_row_id.unwrap(), file.sequence_number.unwrap())
         };
         let ((first_row, first_seq), (second_row, second_seq)) = (lineage(&first), lineage(&second));
+        let rewritten = data_of(&live, "a");
+        let removed_size = rewritten.iter().map(|e| e.file_size_in_bytes).sum::<i64>() + vector_size;
 
         assert_eq!(
             compaction(&mut committer, Maintenance::Hourly),
@@ -806,6 +830,20 @@ pub(super) mod tests {
         assert_eq!(summary["operation"], "replace");
         assert_eq!(summary["deleted-data-files"], "2");
         assert_eq!(summary["removed-delete-files"], "1");
+        assert_eq!(summary["changed-partition-count"], "1");
+        assert_eq!(
+            summary["total-position-deletes"], "0",
+            "the vector's one position is gone"
+        );
+        assert_eq!(summary["total-equality-deletes"], "2");
+        assert_eq!(
+            summary["partitions.host=a"],
+            format!(
+                "added-data-files=1,deleted-data-files=2,removed-delete-files=1,added-records=3,deleted-records=5,\
+                 removed-position-deletes=1,added-files-size={},removed-files-size={removed_size}",
+                a[0].file_size_in_bytes
+            )
+        );
     }
 
     #[test]

@@ -21,6 +21,7 @@
 
 use crate::core::time::now_millis;
 use crate::sync::Mutex;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -46,8 +47,8 @@ use crate::io::settings::{
     DeltaDestinationConfig, DeltaTable, DestinationConfig, Records, TableChanges, Tls, UnityCatalogTable,
 };
 use crate::io::table::{
-    Kind, Listed, Literal, Maintain, Maintenance, NOT_CREATED, ROW_GROUP_BYTES, column_at, column_stats, in_chunk,
-    iso_date, not_evolved, read, url_encode,
+    Kind, Listed, Literal, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, column_at, column_stats, in_chunk, iso_date,
+    not_evolved, read, url_encode,
 };
 use crate::io::vended::vended;
 use crate::io::{IoError, OwnedRecord, objects, parquet};
@@ -131,7 +132,7 @@ pub(crate) fn destination(
             secrets.clone(),
             runtime.clone(),
         );
-        move |table: &str, record: &DataType| {
+        move |table: &str, record: &DataType, _: &BTreeSet<String>| {
             let mut config = config.clone();
             if let Some(unity) = &mut config.table.unity_catalog {
                 unity.table = table.to_string();
@@ -219,7 +220,6 @@ fn target(
         store,
         Box::new(committer),
         file_bytes,
-        ROW_GROUP_BYTES,
     ))
 }
 
@@ -496,7 +496,8 @@ impl DeltaCommitter {
             .with_written(self.written.clone())
             .with_defaults(self.defaults())
             .with_computed(self.sequences.computed(&self.schema))
-            .with_partition_columns(self.partition_columns()))
+            .with_partition_columns(self.partition_columns())
+            .with_row_groups(ROW_GROUPS))
     }
 
     /// The partitioner of the record's rows, by the table's partition columns.

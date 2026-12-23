@@ -17,14 +17,14 @@ use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema};
 use object_store::path::Path;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::file::metadata::ParquetMetaData;
-use parquet_variant_compute::{VariantArray, unshred_variant};
 use roaring::RoaringTreemap;
 use tokio_util::bytes::Bytes;
 
 use crate::io::files::Upload;
 use crate::io::objects::{self, Objects};
 use crate::io::parquet::{FileWriter, variant_group};
-use crate::io::table::{self, Maintenance, ROW_GROUP_BYTES};
+use crate::io::parquet_variant;
+use crate::io::table::{self, Maintenance};
 use crate::memory_bank::MemoryGrant;
 
 /// The data files to rewrite together, each group into one file filled up to `target` bytes, from `files`: each one's
@@ -178,11 +178,8 @@ pub(crate) fn conform(
         return Ok(array.clone());
     }
     match (array.data_type(), to) {
-        // A file may hold variants shredded, a part of each value in typed columns
-        // (<https://github.com/apache/parquet-format/blob/master/VariantShredding.md>).
         (Arrow::Struct(_), Arrow::Struct(_)) if *to == variant_group() => {
-            let whole = VariantArray::try_new(array).and_then(|variants| unshred_variant(&variants));
-            cast(&whole.map_err(|e| format!("a variant column: {e}"))?.into(), to)
+            parquet_variant::whole(array).map_err(|e| format!("a variant column: {e}"))
         }
         (Arrow::Struct(from), Arrow::Struct(fields)) => {
             let s = array.as_struct();
@@ -408,8 +405,10 @@ pub(crate) fn rewrite(
         let mut read = objects.memory.grant();
         let hold = |bytes| objects.resize(&mut read, bytes);
         reading.rows(objects, hold, |batch| {
-            writer.write_batch(&batch);
-            if writer.in_progress_bytes() >= ROW_GROUP_BYTES {
+            writer.write_batch(batch);
+            // A row group also ends once it takes a quarter of the memory, whatever the table asks, because asking for
+            // more memory than the worker has would fail the rewrite every time. The upload and the input take the rest.
+            if writer.row_group_room() == 0 || writer.in_progress_bytes() >= objects.memory.most() / 4 {
                 let group = writer.take_row_group();
                 size += group.len();
                 upload.write(group)?;
@@ -453,11 +452,13 @@ mod tests {
     use object_store::ObjectStoreExt;
 
     use super::*;
+    use crate::io::parquet::RowGroups;
+    use crate::io::table::ROW_GROUPS;
 
     #[test]
     fn variants_another_engine_shredded_are_made_whole() {
-        use parquet_variant::{Variant, VariantBuilderExt};
-        use parquet_variant_compute::{VariantArrayBuilder, shred_variant};
+        use ::parquet_variant::{Variant, VariantBuilderExt};
+        use parquet_variant_compute::{VariantArray, VariantArrayBuilder, shred_variant};
         let mut variants = VariantArrayBuilder::new(4);
         // `a` fits its typed column, and `b` stays in the value beside it.
         (variants.new_object().with_field("a", 1i64).with_field("b", "x")).finish();
@@ -722,7 +723,13 @@ mod tests {
                 by_position: false,
             },
         ];
-        let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
+        let writer = FileWriter::of_table(
+            schema.clone(),
+            &crate::io::settings::Compression::Snappy.into(),
+            &[],
+            None,
+            ROW_GROUPS,
+        );
         // An equality delete drops v = 5.
         let kept = |_: usize, batch: &RecordBatch| {
             let v = batch.column(0).as_primitive::<Int64Type>();
@@ -936,7 +943,13 @@ mod tests {
         .unwrap();
         let inputs = [put(&objects, "t/a.parquet", &file)];
         let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
-        let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
+        let writer = FileWriter::of_table(
+            schema.clone(),
+            &crate::io::settings::Compression::Snappy.into(),
+            &[],
+            None,
+            ROW_GROUPS,
+        );
         let written = rewrite(
             &objects,
             &inputs,
@@ -1027,6 +1040,37 @@ mod tests {
     }
 
     #[test]
+    fn a_row_group_larger_than_the_memory_ends_early() {
+        let objects = Objects {
+            memory: crate::memory_bank::MemoryBank::new(32 << 20).open(0),
+            ..objects()
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new("v", Arrow::Binary, true)]));
+        // Bytes no codec shrinks: 48 MiB of them, half again what the worker may hold.
+        let mut rng = crate::fuzz::Rng::seeded(1);
+        let inputs = [(); 4].map(|()| {
+            let values: Vec<Vec<u8>> = (0..48 << 10)
+                .map(|_| (0..32).flat_map(|_| rng.next_u64().to_le_bytes()).collect())
+                .collect();
+            let values = arrow_array::BinaryArray::from_iter_values(values);
+            let file = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+            put(&objects, &format!("t/{}.parquet", objects::object_id()), &file)
+        });
+        let row_groups = RowGroups {
+            bytes: 1 << 30,
+            uncompressed: false,
+        };
+        let codec = &crate::io::settings::Compression::None.into();
+        let writer = FileWriter::of_table(schema.clone(), codec, &[], None, row_groups);
+        let by = By::Name {
+            initial: HashMap::new(),
+        };
+        let written = rewrite(&objects, &inputs, &schema, &by, |_, _| Ok(None), writer, "lake").unwrap();
+        assert_eq!(written.rows, 4 * (48 << 10));
+        assert!(written.metadata.num_row_groups() > 1);
+    }
+
+    #[test]
     fn a_column_of_a_type_that_does_not_widen_to_the_tables_fails_the_rewrite() {
         let objects = objects();
         let file = RecordBatch::try_new(
@@ -1036,7 +1080,13 @@ mod tests {
         .unwrap();
         let inputs = [put(&objects, "t/a.parquet", &file)];
         let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
-        let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
+        let writer = FileWriter::of_table(
+            schema.clone(),
+            &crate::io::settings::Compression::Snappy.into(),
+            &[],
+            None,
+            ROW_GROUPS,
+        );
         let Err(refused) = rewrite(
             &objects,
             &inputs,

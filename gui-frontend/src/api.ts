@@ -3252,6 +3252,16 @@ export interface CaptureStatusDto {
   sql?: SqlRun;
   /** The fields of the newest Avro writer's schema a worker read with, in its order. */
   avro?: AvroField[];
+  /** The key the server of an SFTP source that names none offered. */
+  hostKey?: HostKey;
+}
+
+/** The key an SFTP server offered (`heartbeat::HostKey`). */
+export interface HostKey {
+  /** As OpenSSH writes it: what an SFTP source's `hostKey` takes. */
+  key: string;
+  /** As `ssh-keygen -l` writes it, `SHA256:…`. */
+  fingerprint: string;
 }
 
 /** One field an Avro writer's schema declares (`heartbeat::AvroField`). */
@@ -5776,6 +5786,20 @@ export function putAgentPermissions(
   return accountCall('/api/me/agent-permissions', json('PUT', permissions));
 }
 
+/** What a person tells their own agent to do in every conversation, and what the administrator tells everyone's. */
+export type AgentInstructionsDto = {
+  instructions: string;
+  administratorInstructions: string;
+};
+
+export function getAgentInstructions(): Promise<AgentInstructionsDto> {
+  return readJson('/api/me/agent-instructions');
+}
+
+export function putAgentInstructions(instructions: string): Promise<{ ok: true } | AccountRefusal> {
+  return accountCall('/api/me/agent-instructions', json('PUT', { instructions }));
+}
+
 // -- what belongs to the leader rather than to a person ----------------------
 
 /** The General tab of Admin -> System: this leader's own build. */
@@ -5900,6 +5924,8 @@ export interface AgentSettingsDto {
   keepDays: number;
   /** The tokens the model's context holds. */
   contextTokens: number;
+  /** What the administrator tells every person's agent to do. */
+  instructions: string;
 }
 
 export type AgentSettingsResult = {
@@ -5922,6 +5948,7 @@ export function putAgentSettings(req: {
   apiKey?: string;
   keepDays?: number;
   contextTokens?: number;
+  instructions?: string;
 }): Promise<AgentSettingsResult | AccountRefusal> {
   return accountCall('/api/settings/agent', json('PUT', req));
 }

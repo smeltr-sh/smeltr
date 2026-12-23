@@ -971,6 +971,7 @@
   .secret code {
     font-family: var(--mono);
     font-size: 1rem;
+    overflow-wrap: anywhere;
     user-select: all;
   }
 

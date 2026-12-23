@@ -141,6 +141,7 @@ mod tests {
             finished,
             sql: None,
             avro: Vec::new(),
+            host_key: None,
         }
     }
 

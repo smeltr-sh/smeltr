@@ -22,7 +22,7 @@
 use crate::core::time::now_millis;
 use crate::format::bytes_text::BytesForm;
 use crate::sync::Mutex;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -40,7 +40,7 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
 use super::catalog::{Auth, Catalog, CommitFailure, Loaded, Requirement, Signer, StorageCredential, Update};
 use super::expiry::{Expiry, gc_enabled};
-use super::manifest::{self, DataFileEntry, ManifestFile, Metrics, Status};
+use super::manifest::{self, DataFileEntry, FileContent, ManifestFile, Metrics, Status};
 use super::metadata::{
     FIRST_PARTITION_ID, FORMAT_VERSION, FORMAT_VERSIONS, MAIN, NestedField, PartitionField, PartitionSpec, Primitive,
     ROW_LINEAGE_VERSION, Schema, Snapshot, SnapshotRef, TableMetadata, Transform, Type,
@@ -49,13 +49,15 @@ use super::puffin;
 use super::read::{Files, ReadFailure};
 use super::schema::{NAME_MAPPING, name_mapping, parquet_annotations, table_schema, with_field_ids};
 use super::statistics;
-use super::transform::{TablePartitioner, literal_of, murmur3_x86_32, partition_name, partition_term, result_type};
+use super::transform::{
+    TablePartitioner, literal_of, murmur3_x86_32, partition_name, partition_path, partition_term, result_type,
+};
 use crate::core::column::DataType;
 use crate::heartbeat::TableKey;
 use crate::io::IoError;
 use crate::io::files::{
-    CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, ParquetFormat, Partition, Reopen,
-    Retry, Tables, Target, Writes, wait,
+    AddFilters, CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, ParquetFormat, Partition,
+    Reopen, Retry, Tables, Target, Writes, wait,
 };
 use crate::io::gzip::{Inflating, Wrap};
 use crate::io::objects::{self, Credentials, Location, Objects, RENEW_BEFORE, S3_SCHEMES, Signing, Store};
@@ -65,7 +67,7 @@ use crate::io::settings::{
     AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, IcebergTable, Records,
     S3Access, Tls,
 };
-use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUP_BYTES, not_evolved, sweep};
+use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, not_evolved, sweep};
 use crate::io::vended::{self, Credential};
 use crate::memory_bank::MemoryGrant;
 use crate::plan::config::OtherKeys;
@@ -126,9 +128,10 @@ pub(crate) fn destination(
             secrets.clone(),
             runtime.clone(),
         );
-        move |table: &str, record: &DataType| {
+        move |table: &str, record: &DataType, bloom_filters: &BTreeSet<String>| {
             let mut config = config.clone();
             config.table.name = table.to_string();
+            config.bloom_filters = bloom_filters.clone();
             target(&config, &d, &account, record, &secrets, &runtime, &signed_in)
         }
     };
@@ -237,10 +240,22 @@ fn assemble(
         layout,
         Some(reopen),
         store,
-        Box::new(committer),
+        Box::new(committer.clone()),
         settings.file_bytes,
-        settings.row_group_bytes,
-    ))
+    )
+    .filtering(adds_filters(committer, config.clone())))
+}
+
+/// Returns the change that adds bloom filters to `table`. A filter only speeds a reader up, so when one cannot be added,
+/// files are written without it and a warning says so.
+fn adds_filters(table: Arc<Mutex<IcebergCommitter>>, config: IcebergDestinationConfig) -> AddFilters {
+    Box::new(move |columns| {
+        let mut held = table.lock();
+        if let Err(why) = held.add_filters(columns) {
+            tracing::warn!(name: "bloom_filters_not_added", target: "destinations", destination = %held.subject, table = %config.table.name, properties = ?held.missing_filters(columns).keys(), error = %why, "bloom filters could not be added to an Iceberg table, so its new files are written without them; the destination tries again when it next opens the table");
+        }
+        WriteSettings::of(&held.fit.metadata.properties, &config).options
+    })
 }
 
 /// Returns how `record`'s rows become files of the table, as it was last read.
@@ -422,7 +437,9 @@ fn fits(table: &TableMetadata, config: &IcebergDestinationConfig) -> Result<(), 
 /// destination's config, or Iceberg's own default where the config has no say.
 struct WriteSettings {
     options: WriterProperties,
-    row_group_bytes: usize,
+    /// How many of a file's first rows the shredded keys are chosen from; `None` when variants are written whole.
+    shred_by: Option<usize>,
+    row_groups: parquet::RowGroups,
     file_bytes: usize,
 }
 
@@ -443,6 +460,14 @@ const SKETCHED_COLUMNS: usize = 100;
 /// (https://iceberg.apache.org/docs/latest/configuration/#write-properties).
 const DICT_SIZE_BYTES: usize = 2 << 20;
 
+/// Iceberg's default for `write.parquet.variant-inference-buffer-size`, used when a table sets none.
+const SHRED_BY_ROWS: usize = 100;
+
+/// The most columns shredding adds to a file: two for each of 300 keys, a typed column and one for the values that do
+/// not fit it. Iceberg's own writer shreds at most 300 keys of one object.
+const MOST_SHREDDED_COLUMNS: usize = 600;
+
+const FORMAT: &str = "write.format.default";
 const CODEC: &str = "write.parquet.compression-codec";
 const BLOOM_FILTER: &str = "write.parquet.bloom-filter-enabled.column.";
 const DICTIONARY: &str = "write.parquet.dict-encoding-enabled.column.";
@@ -463,7 +488,7 @@ impl WriteSettings {
             }),
         };
         let max_bytes = positive("write.parquet.bloom-filter-max-bytes").unwrap_or(BLOOM_FILTER_MAX_BYTES);
-        let row_group_bytes = positive("write.parquet.row-group-size-bytes").unwrap_or(ROW_GROUP_BYTES);
+        let row_group_bytes = positive("write.parquet.row-group-size-bytes").unwrap_or(ROW_GROUPS.bytes);
         let level = property("write.parquet.compression-level").and_then(|v| v.parse().ok());
         let page_bytes = positive("write.parquet.page-size-bytes").unwrap_or(DEFAULT_PAGE_SIZE);
         let dictionary_bytes = positive("write.parquet.dict-size-bytes").unwrap_or(DICT_SIZE_BYTES);
@@ -502,7 +527,14 @@ impl WriteSettings {
         }
         WriteSettings {
             options: options.build(),
-            row_group_bytes,
+            shred_by: property("write.parquet.shred-variants")
+                .filter(|v| v.eq_ignore_ascii_case("true"))
+                .map(|_| positive("write.parquet.variant-inference-buffer-size").unwrap_or(SHRED_BY_ROWS)),
+            row_groups: parquet::RowGroups {
+                bytes: row_group_bytes,
+                uncompressed: property("write.parquet.row-group-size-track-uncompressed")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true")),
+            },
             file_bytes: positive("write.target-file-size-bytes").unwrap_or(config.max_object_bytes),
         }
     }
@@ -537,6 +569,13 @@ fn codec(name: &str, destination: Compression) -> Option<Compression> {
         .find(|c| codec_name(*c) == name || c.as_property() == name)
 }
 
+/// Returns the properties that ask for a bloom filter on each of `columns`.
+fn filters_on(columns: &BTreeSet<String>) -> BTreeMap<String, String> {
+    (columns.iter())
+        .map(|column| (format!("{BLOOM_FILTER}{column}"), "true".to_string()))
+        .collect()
+}
+
 /// Creates the table with the record as its schema and `partitionBy` as its spec. A table another writer created
 /// first is loaded instead.
 fn create(
@@ -548,9 +587,10 @@ fn create(
     let refused = |why: String| IoError::rejected(format!("creating the iceberg table {}: {why}", config.table.name));
     let fresh = table_schema(record, &config.other_keys, None, 0, config.format_version).map_err(refused)?;
     let spec = spec_of(&config.partition_by, &fresh.schema).map_err(refused)?;
-    let properties = BTreeMap::from([
+    let mut properties = filters_on(&config.bloom_filters);
+    properties.extend([
         ("format-version".to_string(), config.format_version.to_string()),
-        ("write.format.default".to_string(), "parquet".to_string()),
+        (FORMAT.to_string(), "parquet".to_string()),
         // So that every writer after this one writes as it does.
         (CODEC.to_string(), codec_name(config.compression).to_string()),
         // So that the catalog deletes the metadata files a commit leaves behind beyond the ones the table keeps.
@@ -1106,6 +1146,10 @@ impl IcebergCommitter {
         } else if maintain_table && !deleting {
             tracing::info!(name: "metadata_files_kept", target: "destinations", destination = %d.name, table = %config.table.name, "the table's old metadata files stay in storage, as it does not set write.metadata.delete-after-commit.enabled to true");
         }
+        let format = fit.metadata.properties.get(FORMAT);
+        if let Some(format) = format.filter(|f| !f.eq_ignore_ascii_case("parquet")) {
+            tracing::warn!(name: "format_not_written", target: "destinations", destination = %d.name, table = %config.table.name, format, "the table's write.format.default asks for a file format Smeltr does not write, so Smeltr writes Parquet files");
+        }
         let mut committer = IcebergCommitter {
             catalog,
             subject: d.name.clone(),
@@ -1151,8 +1195,11 @@ impl IcebergCommitter {
     /// `schema`, its files carrying the table's field ids, the table's columns it lacks taking their write defaults.
     fn file_schema(&self, schema: parquet::Schema) -> Result<parquet::Schema, String> {
         let (written, defaults) = with_field_ids(schema.named(), &self.fit.schema)?;
+        let settings = WriteSettings::of(&self.fit.metadata.properties, &self.config);
         Ok((schema.with_written(written).with_defaults(defaults))
             .with_annotations(parquet_annotations(&self.fit.schema))
+            .with_shredding(self.fit.shredding(&settings))
+            .with_row_groups(settings.row_groups)
             .with_sketched(self.sketched()))
     }
 
@@ -1180,6 +1227,48 @@ impl IcebergCommitter {
         fit.metrics = Metrics::of(&fit.metadata.properties, &table, &self.config.table.name);
         fit.schema = table;
         self.file_schema(schema)
+    }
+
+    /// Of the properties that ask for a bloom filter on each of `columns`, those the table does not set.
+    fn missing_filters(&self, columns: &BTreeSet<String>) -> BTreeMap<String, String> {
+        let set = &self.fit.metadata.properties;
+        (filters_on(columns).into_iter())
+            .filter(|(key, _)| !set.contains_key(key))
+            .collect()
+    }
+
+    /// Asks the table for a bloom filter on each of `columns`, when `evolve schema` lets the destination change the
+    /// table. A column whose property the table already sets keeps it, on or off. Err when the table is gone, replaced,
+    /// or no longer fits (`fits`), or the catalog did not take the change.
+    fn add_filters(&mut self, columns: &BTreeSet<String>) -> Result<(), String> {
+        if !self.config.changes.evolve_schema || self.missing_filters(columns).is_empty() {
+            return Ok(());
+        }
+        let mut retry = Retry::new(Instant::now(), self.catalog.stall_after());
+        loop {
+            // Another writer may have set one since the table was last read.
+            self.reload()?;
+            let filters = self.missing_filters(columns);
+            if filters.is_empty() {
+                return Ok(());
+            }
+            let table = &self.config.table;
+            let requirements = [Requirement::TableUuid(self.fit.metadata.table_uuid.clone())];
+            let updates = [Update::SetProperties(filters.clone())];
+            let error = match (self.catalog).commit(&table.namespace, &table.name, &requirements, &updates) {
+                Ok(committed) => {
+                    tracing::info!(name: "bloom_filters_added", target: "destinations", destination = %self.subject, table = %table.name, properties = ?filters.keys(), "an Iceberg table's new files carry the bloom filters its rows name");
+                    self.fit.metadata = committed.metadata;
+                    self.fit.metadata_location = Some(committed.metadata_location);
+                    return Ok(());
+                }
+                Err(CommitFailure::Conflict) => CommitError::Conflict,
+                Err(CommitFailure::Unknown(why)) => CommitError::Unknown(why),
+                Err(CommitFailure::Failed(why)) => return Err(why),
+            };
+            let wait = retry.next(&error, Instant::now()).ok_or_else(|| error.to_string())?;
+            std::thread::sleep(wait);
+        }
     }
 
     /// Whether a lost commit is in the table as last read.
@@ -1319,6 +1408,16 @@ impl Fit {
         let (a, b, c, d) = (&bits[12..16], &bits[16..20], &bits[20..24], &bits[24..]);
         let end = if partitioned { '/' } else { '-' };
         self.data.key(&format!("{a}/{b}/{c}/{d}{end}{name}"))
+    }
+
+    /// How files written as `settings` say hold their variants shredded. Each column that shredding adds holds a
+    /// codec. A file gains only as many columns as an eighth of the destination's memory holds codecs for.
+    fn shredding(&self, settings: &WriteSettings) -> Option<parquet::Shredding> {
+        let codec = parquet::columns_codec_bytes(1, &settings.options).max(1);
+        settings.shred_by.map(|rows| parquet::Shredding {
+            rows,
+            columns: (self.objects.memory.most() / 8 / codec).min(MOST_SHREDDED_COLUMNS),
+        })
     }
 
     /// Deletes the files under the table's data and metadata locations that were last written before `before` and that
@@ -1544,7 +1643,8 @@ impl Fit {
         if let Some(parent) = parent {
             manifests.extend(self.carried(parent, snapshot_id)?);
         }
-        self.snapshot_of(snapshot_id, manifests, summary(files, &entries, parent))
+        let summary = self.summary("append", &self.spec, &entries, &[])?;
+        self.snapshot_of(snapshot_id, manifests, summary)
     }
 
     /// The snapshot `snapshot_id` of `manifests`, on the table's current one: its manifest list written, and the row ids
@@ -1580,6 +1680,72 @@ impl Fit {
             first_row_id,
             added_rows,
         })
+    }
+
+    /// The summary of a snapshot that adds the files `added` to the current one and removes `removed`, all partitioned
+    /// by `spec`: what the snapshot changes, and the table's totals after it where the current snapshot's summary has
+    /// them. It counts the changes in each partition too, unless it changes more partitions than the table's
+    /// `write.summary.partition-limit`.
+    fn summary(
+        &self,
+        operation: &str,
+        spec: &PartitionSpec,
+        added: &[DataFileEntry],
+        removed: &[DataFileEntry],
+    ) -> Result<BTreeMap<String, String>, String> {
+        let types = partition_types(spec, &self.schema, &self.metadata.schemas)?;
+        let mut partitions: BTreeMap<String, (Vec<_>, Vec<_>)> = BTreeMap::new();
+        let path = |e: &DataFileEntry| partition_path(spec, &types, &e.partition);
+        for e in added {
+            partitions.entry(path(e)).or_default().0.push(e);
+        }
+        for e in removed {
+            partitions.entry(path(e)).or_default().1.push(e);
+        }
+        let all = changes(&Vec::from_iter(added), &Vec::from_iter(removed));
+        let mut summary: BTreeMap<_, _> = all
+            .iter()
+            .map(|(key, count)| (key.to_string(), count.to_string()))
+            .collect();
+        summary.insert("operation".to_string(), operation.to_string());
+        summary.insert("changed-partition-count".to_string(), partitions.len().to_string());
+        let limit = self.metadata.properties.get("write.summary.partition-limit");
+        let limit: usize = limit.and_then(|v| v.parse().ok()).unwrap_or(0);
+        if partitions.len() <= limit {
+            summary.insert("partition-summaries-included".to_string(), "true".to_string());
+            for (path, (added, removed)) in partitions.iter().filter(|(path, _)| !path.is_empty()) {
+                let counts: Vec<_> = (changes(added, removed).iter())
+                    .map(|(key, n)| format!("{key}={n}"))
+                    .collect();
+                summary.insert(format!("partitions.{path}"), counts.join(","));
+            }
+        }
+        let count = |key| (all.iter().find(|(k, _)| *k == key)).map_or(0, |(_, count)| *count);
+        let totals = [
+            (
+                "total-data-files",
+                count("added-data-files") - count("deleted-data-files"),
+            ),
+            ("total-records", count("added-records") - count("deleted-records")),
+            (
+                "total-files-size",
+                count("added-files-size") - count("removed-files-size"),
+            ),
+            ("total-delete-files", -count("removed-delete-files")),
+            ("total-position-deletes", -count("removed-position-deletes")),
+            ("total-equality-deletes", 0),
+        ];
+        for (key, change) in totals {
+            // A first snapshot's totals start from none.
+            let before = match self.metadata.current_snapshot() {
+                None => Some(0),
+                Some(parent) => parent.summary.get(key).and_then(|v| v.parse::<i64>().ok()),
+            };
+            if let Some(before) = before {
+                summary.insert(key.to_string(), (before + change).to_string());
+            }
+        }
+        Ok(summary)
     }
 
     /// `file`'s manifest entry, its partition values read back from its partition's text.
@@ -1748,47 +1914,26 @@ fn snapshot_id() -> i64 {
     (i64::from_le_bytes(bytes) & i64::MAX).max(1)
 }
 
-/// An append's summary: what it adds, and the table's totals after it where the parent's summary has them.
-fn summary(files: &[DataFile], entries: &[DataFileEntry], parent: Option<&Snapshot>) -> BTreeMap<String, String> {
-    let added_files = entries.len() as i64;
-    let added_records: i64 = entries.iter().map(|e| e.record_count).sum();
-    let added_size: i64 = entries.iter().map(|e| e.file_size_in_bytes).sum();
-    let partitions = files
-        .iter()
-        .map(|f| &f.partition.path)
-        .collect::<std::collections::HashSet<_>>()
-        .len();
-    let mut summary = BTreeMap::from([
-        ("operation".to_string(), "append".to_string()),
-        ("added-data-files".to_string(), added_files.to_string()),
-        ("added-records".to_string(), added_records.to_string()),
-        ("added-files-size".to_string(), added_size.to_string()),
-        ("changed-partition-count".to_string(), partitions.to_string()),
-    ]);
-    let totals = [
-        ("total-data-files", added_files),
-        ("total-records", added_records),
-        ("total-files-size", added_size),
-        ("total-delete-files", 0),
-        ("total-position-deletes", 0),
-        ("total-equality-deletes", 0),
+/// What a snapshot that adds the files `added` and removes `removed` counts in its summary, by key; a count of zero is
+/// left out.
+fn changes(added: &[&DataFileEntry], removed: &[&DataFileEntry]) -> Vec<(&'static str, i64)> {
+    let (data, deletes): (Vec<_>, Vec<_>) = removed.iter().partition(|e| e.content == FileContent::Data);
+    let records = |files: &[&DataFileEntry]| files.iter().map(|e| e.record_count).sum();
+    // A deletion vector's own size: its file may hold other data files' vectors too.
+    let size_of = |e: &&DataFileEntry| e.content_size_in_bytes.unwrap_or(e.file_size_in_bytes);
+    let size = |files: &[&DataFileEntry]| files.iter().map(size_of).sum();
+    let mut changes = vec![
+        ("added-data-files", added.len() as i64),
+        ("deleted-data-files", data.len() as i64),
+        ("removed-delete-files", deletes.len() as i64),
+        ("added-records", records(added)),
+        ("deleted-records", records(&data)),
+        ("removed-position-deletes", records(&deletes)),
+        ("added-files-size", size(added)),
+        ("removed-files-size", size(removed)),
     ];
-    add_totals(&mut summary, parent, &totals);
-    summary
-}
-
-/// Adds to `summary` the table's totals after a snapshot on `parent`, each changed as `totals` says, when the
-/// parent's summary has it. A first snapshot's totals start from none.
-fn add_totals(summary: &mut BTreeMap<String, String>, parent: Option<&Snapshot>, totals: &[(&str, i64)]) {
-    for &(key, change) in totals {
-        let before = match parent {
-            None => Some(0),
-            Some(parent) => parent.summary.get(key).and_then(|v| v.parse::<i64>().ok()),
-        };
-        if let Some(before) = before {
-            summary.insert(key.to_string(), (before + change).to_string());
-        }
-    }
+    changes.retain(|&(_, count)| count > 0);
+    changes
 }
 
 #[cfg(test)]
@@ -1820,6 +1965,8 @@ mod tests {
         Dropped,
         /// The answer is a 409, as when another writer's commit came first, and the commit never lands.
         Refused,
+        /// The answer is a 403, and the commit never lands.
+        Denied,
         /// The commit is answered as landed, with the table as it was before.
         Ignored,
     }
@@ -2027,6 +2174,7 @@ mod tests {
                 match fault {
                     Some(Fault::Dropped) => return (503, json!({})),
                     Some(Fault::Refused) => return (409, json!({"error": {"message": "another commit came first"}})),
+                    Some(Fault::Denied) => return (403, json!({"error": {"message": "not allowed"}})),
                     Some(Fault::Ignored) => {
                         return (200, loaded(fake.metadata_location(), fake.table.as_ref().unwrap()));
                     }
@@ -2171,9 +2319,10 @@ mod tests {
 
         let unsaid = of(&[]);
         assert_eq!(
-            (unsaid.row_group_bytes, unsaid.file_bytes),
-            (ROW_GROUP_BYTES, config.max_object_bytes)
+            (unsaid.row_groups.bytes, unsaid.file_bytes),
+            (ROW_GROUPS.bytes, config.max_object_bytes)
         );
+        assert!(!unsaid.row_groups.uncompressed);
         let unsaid = unsaid.options;
         assert_eq!(unsaid.compression(&id), own.compression(&id));
         assert_eq!(unsaid.data_page_size_limit(), 1 << 20);
@@ -2188,6 +2337,7 @@ mod tests {
             (CODEC, "ZSTD"),
             ("write.parquet.compression-level", "7"),
             ("write.parquet.row-group-size-bytes", "8388608"),
+            ("write.parquet.row-group-size-track-uncompressed", "True"),
             ("write.target-file-size-bytes", "268435456"),
             ("write.parquet.page-size-bytes", "65536"),
             ("write.parquet.page-row-limit", "500"),
@@ -2204,7 +2354,8 @@ mod tests {
             ("write.parquet.bloom-filter-enabled.column.id", "true"),
             ("write.parquet.bloom-filter-enabled.column.off", "false"),
         ]);
-        assert_eq!((said.row_group_bytes, said.file_bytes), (8 << 20, 256 << 20));
+        assert_eq!((said.row_groups.bytes, said.file_bytes), (8 << 20, 256 << 20));
+        assert!(said.row_groups.uncompressed);
         let said = said.options;
         let zstd = ::parquet::basic::ZstdLevel::try_new(7).unwrap();
         assert_eq!(said.compression(&id), ::parquet::basic::Compression::ZSTD(zstd));
@@ -2263,6 +2414,7 @@ mod tests {
             max_object_bytes: 1 << 20,
             file_interval: Duration::from_secs(60),
             count_distinct_values: true,
+            bloom_filters: BTreeSet::new(),
         }
     }
 
@@ -2584,6 +2736,112 @@ mod tests {
             panic!("a column of another type must be refused");
         };
         assert!(e.message.contains('a'), "{e}");
+    }
+
+    /// A created table asks for the bloom filters its first rows name, whether or not its schema may change. A later
+    /// one is added beside them where it may, and a property the table sets is kept, `false` too.
+    #[test]
+    fn a_table_gains_the_bloom_filters_rows_name_and_keeps_what_it_sets() {
+        let record = st(&[
+            ("a", DataType::Str),
+            ("b", DataType::Str),
+            ("c", DataType::Str),
+            ("source", st(&[("ip", DataType::Str)])),
+        ]);
+        let columns = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<BTreeSet<_>>();
+        for evolve_schema in [true, false] {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let url = serve(fake.clone());
+            let store = Arc::new(InMemory::new());
+            let asked = |fake: &Mutex<Fake>| -> Vec<(String, String)> {
+                let properties = fake.lock().table.clone().unwrap().properties;
+                (properties.iter())
+                    .filter_map(|(k, v)| Some((k.strip_prefix(BLOOM_FILTER)?.to_string(), v.clone())))
+                    .collect()
+            };
+            let pairs = |set: &[(&str, &str)]| -> Vec<(String, String)> {
+                set.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+            };
+            let config = IcebergDestinationConfig {
+                bloom_filters: columns(&["a", "source.ip"]),
+                changes: TableChanges {
+                    evolve_schema,
+                    ..TableChanges::ALL
+                },
+                ..config(&url, &[])
+            };
+            let mut open = committer(&url, &config, &record, &store);
+            let created = pairs(&[("a", "true"), ("source.ip", "true")]);
+            assert_eq!(asked(&fake), created);
+
+            // Another writer turns one off after the destination last read the table.
+            let off = (format!("{BLOOM_FILTER}b"), "false".to_string());
+            fake.lock().table.as_mut().unwrap().properties.extend([off]);
+            let commits = fake.lock().commits;
+            open.add_filters(&columns(&["a", "b"])).unwrap();
+            assert_eq!(fake.lock().commits, commits, "nothing to add");
+            open.add_filters(&columns(&["a", "b", "c"])).unwrap();
+            let (now, added) = match evolve_schema {
+                true => (
+                    pairs(&[("a", "true"), ("b", "false"), ("c", "true"), ("source.ip", "true")]),
+                    1,
+                ),
+                false => (pairs(&[("a", "true"), ("b", "false"), ("source.ip", "true")]), 0),
+            };
+            assert_eq!(asked(&fake), now);
+            assert_eq!(fake.lock().commits, commits + added);
+
+            // The table still takes files, and a table already there is not given the list a creation takes.
+            open.commit(&[file(&open, &[], 1)]).unwrap();
+            let config = IcebergDestinationConfig {
+                bloom_filters: columns(&["b"]),
+                ..config
+            };
+            committer(&url, &config, &record, &store);
+            assert_eq!(asked(&fake), now);
+        }
+    }
+
+    #[test]
+    fn bloom_filters_are_added_past_a_conflict_and_rows_are_written_without_ones_the_catalog_denies() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let config = config(&url, &[]);
+        let record = st(&[("a", DataType::Str), ("b", DataType::Str)]);
+        let table = Arc::new(Mutex::new(committer(
+            &url,
+            &config,
+            &record,
+            &Arc::new(InMemory::new()),
+        )));
+        let add = adds_filters(table.clone(), config);
+        let asked = |column: &str| {
+            let mut options = None;
+            // The table sets `a` from the first call on.
+            let columns = BTreeSet::from(["a".to_string(), column.to_string()]);
+            let said = crate::logs::said(|| options = Some(add(&columns)));
+            let filter = options
+                .unwrap()
+                .bloom_filter_properties(&ColumnPath::from(column))
+                .is_some();
+            let named = said.into_iter().map(|(_, _, name, fields)| {
+                let properties = fields.into_iter().find(|(field, _)| field == "properties");
+                (name, properties.unwrap().1)
+            });
+            (filter, named.collect::<Vec<_>>())
+        };
+        let logged = |name: &str, column: &str| vec![(name.to_string(), format!("[\"{BLOOM_FILTER}{column}\"]"))];
+
+        fake.lock().faults = vec![Fault::Refused];
+        assert_eq!(asked("a"), (true, logged("bloom_filters_added", "a")));
+        fake.lock().faults = vec![Fault::Denied];
+        assert_eq!(asked("b"), (false, logged("bloom_filters_not_added", "b")));
+        // With the table gone, a catalog that was asked would answer with a refusal.
+        let gone = fake.lock().table.take();
+        assert_eq!(asked("a"), (true, vec![]), "a filter the table has is not asked for");
+        fake.lock().table = gone;
+        let files = [file(&table.lock(), &[], 1)];
+        table.lock().commit(&files).unwrap();
     }
 
     #[test]
@@ -3656,6 +3914,72 @@ mod tests {
         assert_eq!(kept(&config), 1);
         config.changes.maintain_table = false;
         assert_eq!(kept(&config), 0);
+    }
+
+    #[test]
+    fn a_table_that_asks_for_another_file_format_is_warned_of_once() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("host", DataType::Str)]);
+        let config = config(&url, &[]);
+        let store = Arc::new(InMemory::new());
+        let warned = |format: Option<&str>| {
+            drop(committer(&url, &config, &record, &store));
+            let mut table = fake.lock();
+            let properties = &mut table.table.as_mut().unwrap().properties;
+            match format {
+                Some(format) => properties.insert(FORMAT.to_string(), format.to_string()),
+                None => properties.remove(FORMAT),
+            };
+            drop(table);
+            let said = crate::logs::said(|| drop(committer(&url, &config, &record, &store)));
+            said.iter()
+                .filter(|(_, _, kind, _)| kind == "format_not_written")
+                .count()
+        };
+        assert_eq!(
+            [None, Some("PARQUET"), Some("avro"), Some("orc")].map(warned),
+            [0, 0, 1, 1]
+        );
+    }
+
+    #[test]
+    fn a_commit_counts_what_it_adds_to_each_partition_within_the_tables_limit() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("host", DataType::Str)]);
+        let mut committer = committer(&url, &config(&url, &["host"]), &record, &Arc::new(InMemory::new()));
+        let mut summary = |limit: &str| {
+            (fake.lock().table.as_mut().unwrap().properties)
+                .insert("write.summary.partition-limit".to_string(), limit.to_string());
+            let files = [
+                file(&committer, &[("host", "a/b")], 3),
+                file(&committer, &[("host", "a/b")], 4),
+                file(&committer, &[("host", "c")], 5),
+            ];
+            committer.commit(&files).unwrap();
+            let size = files[2].size_bytes;
+            let mut summary = committer.fit.metadata.current_snapshot().unwrap().summary.clone();
+            assert_eq!(summary["changed-partition-count"], "2");
+            summary.retain(|key, _| key.starts_with("partition"));
+            (summary, size)
+        };
+        for limit in ["0", "1", "many"] {
+            assert_eq!(summary(limit).0, BTreeMap::new(), "{limit}");
+        }
+        let (summary, size) = summary("2");
+        let expected = [
+            ("partition-summaries-included", "true".to_string()),
+            (
+                "partitions.host=a%2Fb",
+                format!("added-data-files=2,added-records=7,added-files-size={}", 2 * size),
+            ),
+            (
+                "partitions.host=c",
+                format!("added-data-files=1,added-records=5,added-files-size={size}"),
+            ),
+        ];
+        assert_eq!(summary, expected.map(|(key, value)| (key.to_string(), value)).into());
     }
 
     #[test]

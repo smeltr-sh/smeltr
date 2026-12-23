@@ -1,13 +1,25 @@
 //! A variant (`core::variant`) in Parquet's variant encoding, as an Iceberg `variant` column holds it: a metadata
-//! buffer, the dictionary of every key in the value, and the value itself, unshredded
-//! (<https://github.com/apache/parquet-format/blob/master/VariantEncoding.md>).
+//! buffer, the dictionary of every key in the value, and the value itself
+//! (<https://github.com/apache/parquet-format/blob/master/VariantEncoding.md>). A table may ask for a variant's
+//! common keys in typed columns, shredded
+//! (<https://github.com/apache/parquet-format/blob/master/VariantShredding.md>).
 //!
 //! Each of a variant's values takes the variant type that holds it exactly: a time is a timestamp with time zone in
 //! microseconds, bytes are binary, and a span, which the encoding has no type for, is its count of microseconds.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, ArrayRef, BinaryArray, BooleanArray, StructArray};
+use arrow_schema::{ArrowError, DataType as Arrow, Field, Fields, TimeUnit};
+use arrow_select::nullif::nullif;
+use arrow_select::zip::zip;
+use parquet_variant::Variant;
+use parquet_variant_compute::{VariantArray, shred_variant, unshred_variant};
 
 use crate::core::variant::{self, Encoded, Value};
+use crate::io::parquet::variant_group;
 
 /// The encoding's version this writes.
 const VERSION: u8 = 1;
@@ -43,6 +55,166 @@ pub(crate) fn encode(b: Encoded) -> (Vec<u8>, Vec<u8>) {
     let mut value = Vec::with_capacity(b.bytes().len());
     put_value(b, &keys, &mut value);
     (metadata, value)
+}
+
+/// The variants of `group`, a file's variant group, whole (`parquet::variant_group`). A file may hold them shredded, a
+/// part of each value in typed columns
+/// (<https://github.com/apache/parquet-format/blob/master/VariantShredding.md>).
+pub(crate) fn whole(group: &ArrayRef) -> Result<ArrayRef, ArrowError> {
+    let variants: ArrayRef = Arc::new(converted(group, unshred_variant)?);
+    arrow_cast::cast(&variants, &variant_group())
+}
+
+/// The metadata and value of each variant of `group`.
+fn parts(group: &ArrayRef) -> Result<[BinaryArray; 2], ArrowError> {
+    let part = |name| match group.as_struct().column_by_name(name) {
+        Some(part) => arrow_cast::cast(part, &Arrow::Binary).map(|part| part.as_binary().clone()),
+        None => Ok(BinaryArray::new_null(group.len())),
+    };
+    Ok([part("metadata")?, part("value")?])
+}
+
+/// The variants of `group` as `convert` makes them. One the library cannot read stays whole. The library panics on a
+/// time past the year 262142, which Parquet and smeltr hold. Err when it cannot read what a shredded variant holds
+/// beside its typed columns.
+fn converted(
+    group: &ArrayRef,
+    convert: impl Fn(&VariantArray) -> Result<VariantArray, ArrowError>,
+) -> Result<StructArray, ArrowError> {
+    let [metadata, value] = parts(group)?;
+    let reads = |row| Variant::try_new(metadata.value(row), value.value(row)).is_ok();
+    let unread: BooleanArray = (0..group.len())
+        .map(|row| Some(group.is_valid(row) && value.is_valid(row) && !reads(row)))
+        .collect();
+    let read = VariantArray::try_new(&nullif(group, &unread)?)?;
+    let typed = |row| read.typed_value_column().is_some_and(|typed| typed.is_valid(row));
+    if let Some(row) = (0..group.len()).find(|&row| unread.value(row) && typed(row)) {
+        return Err(ArrowError::CastError(format!(
+            "the shredded variant of row {row} cannot be read"
+        )));
+    }
+    let (fields, mut columns, _) = convert(&read)?.into_inner().into_parts();
+    let (at, field) = fields.find("value").expect("a variant group's value");
+    columns[at] = zip(&unread, &arrow_cast::cast(&value, field.data_type())?, &columns[at])?;
+    StructArray::try_new(fields, columns, group.nulls().cloned())
+}
+
+/// The variants of `group`, a whole variant group, shredded: the parts of each that fit `shape` in typed columns.
+pub(crate) fn shredded(group: &ArrayRef, shape: &Arrow) -> ArrayRef {
+    Arc::new(converted(group, |variants| shred_variant(variants, shape)).expect("a shape of `shape`'s"))
+}
+
+/// The type to shred variants like the first `rows` of `groups`, whole variant groups, into; `None` when they are best
+/// whole. It adds up to `columns` Parquet columns to the file, and takes those it adds from `columns`. As in Iceberg's
+/// own writer, a key gets a typed column when a tenth of the sampled variants hold it, always as one type. The
+/// commonest keys go first.
+pub(crate) fn shape<'a>(groups: impl Iterator<Item = &'a ArrayRef>, rows: usize, columns: &mut usize) -> Option<Arrow> {
+    let mut seen = Seen::default();
+    let mut left = rows;
+    for group in groups {
+        let [metadata, value] = parts(group).expect("a variant group");
+        for row in (0..left.min(group.len())).filter(|&row| group.is_valid(row)) {
+            // One the library cannot read stays whole (`converted`).
+            if let Ok(v) = Variant::try_new(metadata.value(row), value.value(row)) {
+                seen.add(&v);
+            }
+        }
+        left = left.saturating_sub(group.len());
+    }
+    seen.shape(seen.values.div_ceil(10), columns)
+}
+
+/// The most keys of one object that are counted, as in Iceberg's own writer, so the count's memory has a limit.
+const MOST_KEYS: usize = 1000;
+
+/// What a sample of variants holds at one place.
+#[derive(Default)]
+struct Seen {
+    /// How many values, nulls aside.
+    values: usize,
+    kind: Kind,
+}
+
+#[derive(Default)]
+enum Kind {
+    #[default]
+    Nothing,
+    Scalar(Arrow),
+    Array(Box<Seen>),
+    Object(BTreeMap<String, Seen>),
+    /// Values of several kinds, or of a type smeltr never writes, which stay whole.
+    Mixed,
+}
+
+impl Seen {
+    fn add(&mut self, v: &Variant) {
+        if matches!(v, Variant::Null) {
+            return;
+        }
+        self.values += 1;
+        if matches!(self.kind, Kind::Nothing) {
+            self.kind = match v {
+                Variant::List(_) => Kind::Array(Box::default()),
+                Variant::Object(_) => Kind::Object(BTreeMap::new()),
+                scalar => scalar_type(scalar).map_or(Kind::Mixed, Kind::Scalar),
+            };
+        }
+        match (&mut self.kind, v) {
+            (Kind::Array(element), Variant::List(items)) => items.iter().for_each(|item| element.add(&item)),
+            (Kind::Object(fields), Variant::Object(entries)) => {
+                for (key, value) in entries.iter() {
+                    if fields.len() < MOST_KEYS || fields.contains_key(key) {
+                        fields.entry(key.to_string()).or_default().add(&value);
+                    }
+                }
+            }
+            (Kind::Scalar(ty), v) if scalar_type(v).as_ref() == Some(ty) => {}
+            (kind, _) => *kind = Kind::Mixed,
+        }
+    }
+
+    /// The type of the typed column, or columns, for what is here, beside which one more column holds the values that
+    /// do not fit. A key fewer than `least` values hold is left out.
+    fn shape(&self, least: usize, columns: &mut usize) -> Option<Arrow> {
+        let mut left = columns.checked_sub(1)?;
+        let shape = match &self.kind {
+            Kind::Nothing | Kind::Mixed => return None,
+            Kind::Scalar(ty) => {
+                left = left.checked_sub(1)?;
+                ty.clone()
+            }
+            Kind::Array(element) => {
+                let element = Field::new("element", element.shape(least, &mut left)?, false);
+                Arrow::List(Arc::new(element))
+            }
+            Kind::Object(fields) => {
+                let mut fields: Vec<_> = fields.iter().filter(|(_, seen)| seen.values >= least).collect();
+                fields.sort_by_key(|(_, seen)| std::cmp::Reverse(seen.values));
+                let shredded: Fields = (fields.into_iter())
+                    .filter_map(|(key, seen)| Some(Field::new(key, seen.shape(least, &mut left)?, true)))
+                    .collect();
+                if shredded.is_empty() {
+                    return None;
+                }
+                Arrow::Struct(shredded)
+            }
+        };
+        *columns = left;
+        Some(shape)
+    }
+}
+
+/// The type of the column that holds scalars like `v`, for the types smeltr writes. Integers of every width share one.
+fn scalar_type(v: &Variant) -> Option<Arrow> {
+    Some(match v {
+        Variant::BooleanTrue | Variant::BooleanFalse => Arrow::Boolean,
+        Variant::Int8(_) | Variant::Int16(_) | Variant::Int32(_) | Variant::Int64(_) => Arrow::Int64,
+        Variant::Double(_) => Arrow::Float64,
+        Variant::TimestampMicros(_) => Arrow::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        Variant::Binary(_) => Arrow::Binary,
+        Variant::String(_) | Variant::ShortString(_) => Arrow::Utf8,
+        _ => return None,
+    })
 }
 
 fn collect_keys<'a>(b: Encoded<'a>, keys: &mut BTreeMap<&'a str, u32>) {
@@ -180,10 +352,14 @@ pub(crate) mod tests {
     /// The value as JSON-like text, as arrow-rs's reader of the encoding reads it: what a reader of the spec sees.
     /// Panics where the encoding is invalid, or its dictionary is not sorted, as its header says.
     pub(crate) fn read(metadata: &[u8], value: &[u8]) -> String {
-        use parquet_variant::{Variant, VariantMetadata};
+        use parquet_variant::VariantMetadata;
         let dictionary = VariantMetadata::try_new(metadata).expect("valid metadata");
         assert!(dictionary.is_sorted(), "the dictionary is sorted, as its header says");
-        let v = Variant::try_new(metadata, value).expect("a valid variant");
+        let v = match Variant::try_new(metadata, value) {
+            // A time past the year 262142, which the reader does not hold: the bytes stand for the variant.
+            Err(ArrowError::CastError(_)) => return format!("unread {value:?}"),
+            v => v.expect("a valid variant"),
+        };
 
         fn text(v: &Variant<'_, '_>) -> String {
             match v {
@@ -276,5 +452,155 @@ pub(crate) mod tests {
         let (metadata, value) = encode(variant::Encoded::check(&b));
         assert_eq!((value[0] >> 2 >> 2 & 3) + 1, 2, "300 keys take two-byte ids");
         assert!(read(&metadata, &value).ends_with("k299:299}"));
+    }
+
+    /// A variant group of `values`.
+    pub(crate) fn group(values: impl IntoIterator<Item = Variant<'static, 'static>>) -> ArrayRef {
+        VariantArray::from_iter(values).into()
+    }
+
+    /// The JSON objects `docs`, as a variant group.
+    pub(crate) fn docs(docs: &[&str]) -> ArrayRef {
+        let docs = arrow_array::StringArray::from(docs.to_vec());
+        parquet_variant_compute::json_to_variant(&(Arc::new(docs) as ArrayRef))
+            .unwrap()
+            .into()
+    }
+
+    fn object(fields: &[(&str, Arrow)]) -> Arrow {
+        Arrow::Struct(fields.iter().map(|(k, ty)| Field::new(*k, ty.clone(), true)).collect())
+    }
+
+    #[test]
+    fn a_shape_holds_each_common_key_of_one_type() {
+        let mut docs_of = vec![r#"{"n":1,"s":"a","mixed":1,"in":{"n":1},"list":[1,2]}"#; 10];
+        docs_of.push(r#"{"n":70000,"mixed":"x","rare":1,"nothing":null}"#);
+        let sample = docs(&docs_of);
+        let expected = object(&[
+            ("n", Arrow::Int64),
+            ("in", object(&[("n", Arrow::Int64)])),
+            (
+                "list",
+                Arrow::List(Arc::new(Field::new("element", Arrow::Int64, false))),
+            ),
+            ("s", Arrow::Utf8),
+        ]);
+        let mut columns = 100;
+        // `rare` is in one of 11 values, and a key needs two to be in a tenth of them.
+        assert_eq!(shape([&sample].into_iter(), 11, &mut columns), Some(expected.clone()));
+        // The group's own, two for each scalar, and one for each object and list around one.
+        assert_eq!(columns, 100 - 1 - 2 - 3 - 3 - 2);
+        let shredded = shredded(&sample, &expected);
+        let whole = unshred_variant(&VariantArray::try_new(&shredded).unwrap()).unwrap();
+        // As JSON, because an integer's typed column has one width.
+        let json = |group: ArrayRef| parquet_variant_compute::variant_to_json(&group).unwrap();
+        assert_eq!(json(whole.into()), json(sample));
+    }
+
+    #[test]
+    fn a_shape_takes_the_commonest_keys_its_columns_hold() {
+        let sample = docs(&[r#"{"a":1,"b":1,"c":{"d":1}}"#, r#"{"b":1}"#]);
+        for (most, keys) in [(2, None), (3, Some(vec!["b"])), (5, Some(vec!["b", "a"]))] {
+            let mut columns = most;
+            let taken = shape([&sample].into_iter(), 2, &mut columns).map(|shape| match shape {
+                Arrow::Struct(fields) => fields.iter().map(|f| f.name().clone()).collect::<Vec<_>>(),
+                other => panic!("{other}"),
+            });
+            assert_eq!(taken, keys.map(|keys| keys.into_iter().map(String::from).collect()));
+            assert_eq!(columns, if most == 2 { 2 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn a_variant_the_library_cannot_read_stays_whole() {
+        let object = |a: i64, time: i64| {
+            own(|o| {
+                let object = variant::begin_object(o);
+                variant::put_key(o, "a");
+                variant::put_i64(o, a);
+                variant::put_key(o, "t");
+                variant::put_datetime(o, time);
+                variant::end(o, object, 2);
+            })
+        };
+        // The year 294247 is past the last year the library's time type holds, and Parquet holds it.
+        let rows = [object(1, 0), object(2, i64::MAX), object(3, i64::MIN)];
+        let (metadata, value): (Vec<_>, Vec<_>) = rows.iter().map(|b| encode(Encoded::check(b))).unzip();
+        let column =
+            |part: &[Vec<u8>]| -> ArrayRef { Arc::new(BinaryArray::from_iter(part.iter().map(Some).chain([None]))) };
+        let Arrow::Struct(fields) = variant_group() else {
+            unreachable!("a variant group is a struct")
+        };
+        let nullable: Fields = fields.iter().map(|f| f.as_ref().clone().with_nullable(true)).collect();
+        let group: ArrayRef = Arc::new(StructArray::new(
+            nullable,
+            vec![column(&metadata), column(&value)],
+            Some(vec![true, true, true, false].into()),
+        ));
+        let shape = shape([&group].into_iter(), 4, &mut 100).expect("the shape of the row that reads");
+        let shredded = shredded(&group, &shape);
+        let typed = shredded.as_struct().column_by_name("typed_value").unwrap();
+        let left = shredded.as_struct().column_by_name("value").unwrap();
+        assert_eq!(
+            (0..4).map(|row| typed.is_valid(row)).collect::<Vec<_>>(),
+            [true, false, false, false]
+        );
+        assert_eq!(
+            (0..4).map(|row| left.is_valid(row)).collect::<Vec<_>>(),
+            [false, true, true, false]
+        );
+
+        let whole = whole(&shredded).unwrap();
+        let [read_metadata, read_value] = parts(&whole).unwrap();
+        for row in 0..3 {
+            let back = read(read_metadata.value(row), read_value.value(row));
+            assert_eq!(back, read(&metadata[row], &value[row]));
+        }
+        assert!(whole.is_null(3));
+
+        // One with typed columns beside it is refused, as keeping it whole would lose them.
+        let (fields_of, mut columns, nulls) = shredded.as_struct().clone().into_parts();
+        let (at, field) = fields_of.find("value").unwrap();
+        let unread = column(&[value[1].clone(), value[1].clone(), value[1].clone()]);
+        columns[at] = arrow_cast::cast(&unread, field.data_type()).unwrap();
+        let mixed: ArrayRef = Arc::new(StructArray::new(fields_of.clone(), columns, nulls));
+        assert!(super::whole(&mixed).is_err());
+    }
+
+    fn shape_of(sample: ArrayRef) -> Option<Arrow> {
+        shape([&sample].into_iter(), 100, &mut 100)
+    }
+
+    #[test]
+    fn a_shape_counts_a_thousand_keys_and_only_the_rows_asked_for() {
+        // Every key is as common as the others, and those past the first thousand go uncounted.
+        let keys: Vec<String> = (0..1001).map(|i| format!("\"k{i:04}\":1")).collect();
+        let sample = docs(&[&format!("{{{}}}", keys.join(","))]);
+        let Some(Arrow::Struct(fields)) = shape([&sample].into_iter(), 1, &mut 5000) else {
+            panic!("an object's shape")
+        };
+        assert_eq!((fields.len(), fields.last().unwrap().name().as_str()), (1000, "k0999"));
+
+        let groups = [docs(&[r#"{"a":1}"#]), docs(&[r#"{"b":1}"#, r#"{"c":1}"#])];
+        let taken = shape(groups.iter(), 2, &mut 100);
+        assert_eq!(taken, Some(object(&[("a", Arrow::Int64), ("b", Arrow::Int64)])));
+    }
+
+    #[test]
+    fn values_of_no_one_type_have_no_shape() {
+        for values in [
+            vec![],
+            vec![Variant::Null],
+            vec![Variant::from(1i64), Variant::from("x")],
+        ] {
+            assert_eq!(shape_of(group(values)), None);
+        }
+        assert_eq!(
+            shape_of(group([Variant::Null, Variant::from(1.5)])),
+            Some(Arrow::Float64)
+        );
+        // smeltr writes no decimal, and one is left as it is.
+        let decimal = parquet_variant::VariantDecimal4::try_new(15, 1).unwrap();
+        assert_eq!(shape_of(group([Variant::from(decimal)])), None);
     }
 }
