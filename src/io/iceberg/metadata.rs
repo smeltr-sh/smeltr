@@ -4,14 +4,18 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::io::table::Kind;
 pub use crate::io::table::Literal;
 
-/// The format version a table is created at.
+/// The format version a table is created at when its destination names none.
 pub(crate) const FORMAT_VERSION: u8 = 2;
+
+/// The format versions read and written.
+pub(crate) const FORMAT_VERSIONS: RangeInclusive<u8> = 2..=3;
 
 /// The first format version that tracks row lineage.
 pub(crate) const ROW_LINEAGE_VERSION: u8 = 3;
