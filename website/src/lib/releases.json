@@ -304,7 +304,7 @@
         "items": [
           {
             "text": "Administrators can now let agents read web pages. List the sites under Admin → System → AI agents. Then anyone can give their agent a link to a page there, such as a product's description of its log fields.",
-            "prs": [0]
+            "prs": [1754]
           },
           {
             "text": "Administrators can now write instructions that every person's agent follows, under Admin → System → AI agents. Each person can add their own under My agent in the account menu. Use them for what you would otherwise repeat, such as the steps to onboard a dataset.",
