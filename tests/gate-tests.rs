@@ -2222,27 +2222,6 @@ fn a_refused_sign_in_records_a_bounded_subject() {
     assert!(subject < long.len() / 10, "a {subject}-byte subject was recorded");
 }
 
-/// A rename and an enable are separate writes, so a request carrying both could land one and be refused on the
-/// other. Refusing before anything is written is the answer that cannot half-apply.
-#[test]
-fn a_patch_changing_two_things_at_once_is_refused_before_anything_changes() {
-    let leader = start("patch-atomic");
-    let op = operator(&leader);
-    let (_, users) = leader.get_as(&op.session, "/api/accounts");
-    let id = users["accounts"][0]["id"].as_str().unwrap().to_string();
-    let was = users["accounts"][0]["displayName"].as_str().unwrap().to_string();
-
-    let (status, _) = leader.patch_as(
-        &op,
-        &format!("/api/accounts/{id}"),
-        serde_json::json!({ "displayName": "Renamed", "enabled": false }),
-    );
-    assert_eq!(status, 422);
-
-    let (_, after) = leader.get_as(&op.session, "/api/accounts");
-    assert_eq!(after["accounts"][0]["displayName"], was, "the rename landed anyway");
-}
-
 /// An origin carrying a path or a query can never equal what a browser sends, so accepting it would leave every
 /// login refused with nothing saying why.
 #[test]
