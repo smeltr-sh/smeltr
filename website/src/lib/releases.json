@@ -209,6 +209,14 @@
             "prs": [1717]
           },
           {
+            "text": "An Iceberg destination now follows the table's `write.summary.partition-limit` property. To see what a commit changed in each partition, set it to the largest number of partitions that a commit may change and still list them. The commit's snapshot summary then lists the files, records and bytes added to or removed from each partition. A commit that changes more partitions lists none of them. The default is 0, which lists none. Before, the destination ignored the property.",
+            "prs": [1724]
+          },
+          {
+            "text": "An Iceberg destination now logs a `format_not_written` warning when it opens a table whose `write.format.default` is not `parquet`. The destination writes Parquet files whatever the property says. Before, the destination wrote Parquet files without a warning.",
+            "prs": [1724]
+          },
+          {
             "text": "Smeltr now checks every hour for old Iceberg snapshots to expire. It follows the table's `history.expire.*` settings. By default, it keeps five days of snapshot history, and always the newest snapshot. Before, snapshots stayed until another engine expired them.",
             "prs": [1618]
           },
