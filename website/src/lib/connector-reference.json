@@ -3833,6 +3833,338 @@
         ]
       },
       {
+        "type": "iceberg",
+        "name": "Apache Iceberg",
+        "summary": "Reads the rows of an Iceberg table that a REST catalog serves, then the rows each new commit adds. One worker reads it.",
+        "settings": [
+          {
+            "name": "catalog",
+            "type": "string",
+            "required": true,
+            "examples": [
+              "https://polaris.example.com/api/catalog",
+              "https://catalog.example.com:8181"
+            ],
+            "what": "The REST catalog's base address, before `/v1`."
+          },
+          {
+            "name": "warehouse",
+            "type": "string",
+            "absent": "the catalog's default",
+            "examples": ["analytics", "s3://lake/warehouse"],
+            "what": "The warehouse the catalog serves the table from."
+          },
+          {
+            "name": "namespace",
+            "type": "string",
+            "required": true,
+            "examples": ["logs", "analytics.web"],
+            "what": "The table's namespace, its levels joined by dots."
+          },
+          {
+            "name": "table",
+            "type": "string",
+            "required": true,
+            "examples": ["firewall", "access_log"],
+            "what": "The table to read."
+          },
+          {
+            "name": "token",
+            "type": "credential",
+            "absent": "none",
+            "examples": [
+              "CATALOG_TOKEN",
+              {
+                "secret": "catalog-token",
+                "version": 1
+              }
+            ],
+            "what": "The [credential](/docs/secrets) holding a bearer token for the catalog. Not with `clientId`."
+          },
+          {
+            "name": "clientId",
+            "type": "string",
+            "absent": "none",
+            "examples": ["smeltr", "0oa1b2c3d4"],
+            "what": "The OAuth client it signs in to the catalog as, with `clientSecret`."
+          },
+          {
+            "name": "clientSecret",
+            "type": "credential",
+            "absent": "none",
+            "examples": [
+              "CATALOG_CLIENT_SECRET",
+              {
+                "secret": "catalog-client",
+                "version": 1
+              }
+            ],
+            "what": "The [credential](/docs/secrets) holding the OAuth client's secret. Only with `clientId`."
+          },
+          {
+            "name": "tokenUrl",
+            "type": "string",
+            "absent": "the catalog's own `/v1/oauth/tokens`",
+            "examples": ["https://auth.example.com/oauth2/token"],
+            "what": "Where the client's token is obtained. Only with `clientId`."
+          },
+          {
+            "name": "scope",
+            "type": "string",
+            "absent": "none",
+            "examples": ["PRINCIPAL_ROLE:ALL", "catalog"],
+            "what": "The scope the client's token is asked for. Use the scope your catalog takes. Only with `clientId`."
+          },
+          {
+            "name": "signingName",
+            "type": "string",
+            "absent": "no AWS signature",
+            "examples": ["glue", "s3tables"],
+            "what": "Signs every catalog call with AWS Signature Version 4 for this service, with the AWS credentials storage names, else the host's, in the region the catalog's AWS address names, else its `region`: `glue` for Glue's Iceberg endpoint, `s3tables` for S3 Tables. Needs `region` when the address names none. Not with `token` or `clientId`."
+          },
+          {
+            "name": "accessKeyId",
+            "type": "credential",
+            "absent": "what the catalog vends, else the host's credentials",
+            "examples": [
+              "AWS_ACCESS_KEY_ID",
+              {
+                "secret": "aws-access-key-id",
+                "version": 1
+              }
+            ],
+            "what": "The [credential](/docs/secrets) holding the access key's id. Set both `accessKeyId` and `secretAccessKey`, or neither."
+          },
+          {
+            "name": "secretAccessKey",
+            "type": "credential",
+            "absent": "what the catalog vends, else the host's credentials",
+            "examples": [
+              "AWS_SECRET_ACCESS_KEY",
+              {
+                "secret": "aws-secret-access-key",
+                "version": 1
+              }
+            ],
+            "what": "The [credential](/docs/secrets) holding the access key's secret."
+          },
+          {
+            "name": "rolesAnywhereCertificate",
+            "type": "string",
+            "absent": "none",
+            "examples": ["worker-1", "onprem-docker"],
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. The certificate's key must be RSA (2048 to 8192 bits), ECDSA (P-256, P-384 or P-521) or ML-DSA."
+          },
+          {
+            "name": "trustAnchorArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:trust-anchor/4f1c9a2e-0d6b-4c38-9f0e-2a7b5d3e8c11"
+            ],
+            "what": "The IAM Roles Anywhere trust anchor that the certificate chains to. Only with `rolesAnywhereCertificate`."
+          },
+          {
+            "name": "profileArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:profile/7a2e5c90-1b3d-4e6f-8a9b-0c1d2e3f4a5b"
+            ],
+            "what": "The IAM Roles Anywhere profile that the certificate signs in under. Only with `rolesAnywhereCertificate`."
+          },
+          {
+            "name": "certificate",
+            "type": "certificate",
+            "absent": "none",
+            "examples": ["catalog-client"],
+            "what": "The certificate this worker presents to the catalog and the store, named from the list on [Admin → Certificates](/docs/certificates). Needed only when the catalog and the store require a client certificate. Workers use its newest version."
+          },
+          {
+            "name": "trustedAuthorities",
+            "type": "string",
+            "absent": "public roots",
+            "examples": [
+              "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
+            ],
+            "what": "Trusted authorities the catalog and the store's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one."
+          },
+          {
+            "name": "trustPublic",
+            "type": "bool",
+            "absent": "trusted",
+            "examples": [false],
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+          },
+          {
+            "name": "start",
+            "type": "position",
+            "default": {
+              "type": "earliest"
+            },
+            "examples": [
+              {
+                "type": "latest"
+              }
+            ],
+            "what": "Where the source starts the first time it runs, and whenever it starts again. A change to it has no effect until then.",
+            "values": [
+              {
+                "value": {
+                  "type": "earliest"
+                },
+                "what": "Reads every row already in the table, then each new commit."
+              },
+              {
+                "value": {
+                  "type": "latest"
+                },
+                "what": "Reads only rows committed after the source first starts."
+              },
+              {
+                "value": {
+                  "type": "timestamp",
+                  "millis": 1767225600000
+                },
+                "what": "Reads rows committed at `millis` or later, in milliseconds since the Unix epoch. If the table no longer keeps its history back to that time, the source reads every row already in the table."
+              }
+            ]
+          },
+          {
+            "name": "fields",
+            "type": "list of fields",
+            "required": true,
+            "examples": [
+              [
+                {
+                  "name": "time",
+                  "type": "datetime"
+                },
+                {
+                  "name": "host",
+                  "type": "str"
+                },
+                {
+                  "name": "status",
+                  "type": "i64"
+                }
+              ]
+            ],
+            "what": "Each field of the record: the table's column of the same `name`, and its `type` as a pipeline spells one, such as `i64`, `datetime`, `str`, `bytes` or `array<str>`. A column the fields do not name is not read."
+          },
+          {
+            "name": "rewrittenFiles",
+            "type": "string",
+            "default": "read",
+            "examples": ["skip"],
+            "what": "What the source sends when a commit rewrites a file. The new file can hold rows the commit changed or added, and rows it did not. Applies only when the table's format version is below 3. From format version 3, the source sends only the rows the commit changed or added.",
+            "values": [
+              {
+                "value": "read",
+                "what": "Sends every row of the new file. Rows the commit did not change are sent again."
+              },
+              {
+                "value": "skip",
+                "what": "Sends no rows of the new file. Rows the commit changed or added in it are missed."
+              }
+            ]
+          },
+          {
+            "name": "pollIntervalSecs",
+            "type": "integer",
+            "default": 60,
+            "examples": [30, 300],
+            "what": "Seconds from the start of one check for new commits to the start of the next. At least 1."
+          },
+          {
+            "name": "region",
+            "type": "string",
+            "absent": "the region the catalog gives the table, else the one the catalog's AWS address names, else the host's, else `us-east-1`",
+            "examples": ["us-east-2", "eu-west-1", "ap-southeast-2"],
+            "what": "The region of the table's S3 bucket."
+          },
+          {
+            "name": "endpoint",
+            "type": "string",
+            "absent": "the one the catalog gives the table, else the host's, else AWS",
+            "examples": ["https://minio.example.com:9000", "https://10.0.8.20:9000"],
+            "what": "The storage service's address, such as an S3-compatible service's or an emulator's. Without an access key, the worker host's AWS settings, such as `AWS_ENDPOINT_URL`, come after the catalog's."
+          },
+          {
+            "name": "roleArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:iam::111122223333:role/smeltr-reader",
+              "arn:aws-us-gov:iam::444455556666:role/log-archive-reader"
+            ],
+            "what": "A role to assume, for a bucket in another account."
+          },
+          {
+            "name": "externalId",
+            "type": "string",
+            "absent": "none",
+            "examples": ["smeltr", "acme-7f3c2a"],
+            "what": "The external id the role requires. Only with `roleArn`."
+          },
+          {
+            "name": "authEndpoint",
+            "type": "string",
+            "absent": "the region's own",
+            "examples": [
+              "https://sts.us-east-2.amazonaws.com",
+              "https://sts-fips.us-east-1.amazonaws.com"
+            ],
+            "what": "Where the role in `roleArn` is assumed. Only with `roleArn`."
+          }
+        ],
+        "fields": [
+          "__source.name",
+          "__source.type",
+          "__source.bucket",
+          "__source.key",
+          "__source.offset"
+        ],
+        "form": [
+          {
+            "settings": [
+              "catalog",
+              "warehouse",
+              "namespace",
+              "table",
+              "token",
+              "clientId",
+              "clientSecret",
+              "tokenUrl",
+              "scope",
+              "signingName",
+              "certificate",
+              "trustedAuthorities",
+              "trustPublic",
+              "start",
+              "fields"
+            ]
+          },
+          {
+            "section": "Advanced",
+            "settings": [
+              "rewrittenFiles",
+              "pollIntervalSecs",
+              "accessKeyId",
+              "secretAccessKey",
+              "rolesAnywhereCertificate",
+              "trustAnchorArn",
+              "profileArn",
+              "region",
+              "endpoint",
+              "roleArn",
+              "externalId",
+              "authEndpoint"
+            ]
+          }
+        ]
+      },
+      {
         "type": "httpReceiver",
         "name": "HTTP receiver",
         "summary": "Takes what senders POST to a path on its port: a webhook, a log shipper, a script. Every worker of the group listens, and a sender, or a balancer in front of the workers, picks one. A request is answered `200` only once every destination has its records, so a sender that retries an unanswered request loses nothing. A full or blocked receiver answers `503` with `Retry-After` at once. `GET /health` answers `200` while it takes requests, for a balancer's health check. A record's `__source.remote` is the sender's address.",

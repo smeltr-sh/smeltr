@@ -101,6 +101,14 @@ export const sources: Connection[] = [
     href: '/docs/sources/delta',
   },
   {
+    id: 'iceberg',
+    type: 'iceberg',
+    name: 'Apache Iceberg',
+    summary: 'Read the rows of an Iceberg table, then the rows each new commit adds.',
+    category: 'Pull, one worker',
+    href: '/docs/sources/iceberg',
+  },
+  {
     id: 'gcsList',
     type: 'gcsList',
     name: 'Google Cloud Storage',

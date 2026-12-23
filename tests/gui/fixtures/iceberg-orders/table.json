@@ -1,0 +1,202 @@
+{
+  "metadata-location": "s3://iceberg-live/gui_shop/orders/metadata/00002-a8c4b835-2216-4b28-9837-bb7c3908b839.metadata.json",
+  "metadata": {
+    "format-version": 2,
+    "table-uuid": "5a226225-ba1c-49e0-83b6-f7256ebd6ab1",
+    "location": "s3://iceberg-live/gui_shop/orders",
+    "last-sequence-number": 3,
+    "last-updated-ms": 1797973054582,
+    "last-column-id": 9,
+    "current-schema-id": 0,
+    "schemas": [
+      {
+        "type": "struct",
+        "schema-id": 0,
+        "fields": [
+          {
+            "id": 1,
+            "name": "order_id",
+            "required": false,
+            "type": "long"
+          },
+          {
+            "id": 2,
+            "name": "placed_at",
+            "required": false,
+            "type": "timestamptz"
+          },
+          {
+            "id": 3,
+            "name": "customer",
+            "required": false,
+            "type": {
+              "type": "struct",
+              "fields": [
+                {
+                  "id": 7,
+                  "name": "email",
+                  "required": false,
+                  "type": "string"
+                },
+                {
+                  "id": 8,
+                  "name": "country",
+                  "required": false,
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          {
+            "id": 4,
+            "name": "total",
+            "required": false,
+            "type": "double"
+          },
+          {
+            "id": 5,
+            "name": "tags",
+            "required": false,
+            "type": {
+              "type": "list",
+              "element-id": 9,
+              "element": "string",
+              "element-required": false
+            }
+          },
+          {
+            "id": 6,
+            "name": "paid",
+            "required": false,
+            "type": "boolean"
+          }
+        ]
+      }
+    ],
+    "default-spec-id": 0,
+    "partition-specs": [
+      {
+        "spec-id": 0,
+        "fields": []
+      }
+    ],
+    "last-partition-id": 999,
+    "default-sort-order-id": 0,
+    "sort-orders": [
+      {
+        "order-id": 0,
+        "fields": []
+      }
+    ],
+    "properties": {
+      "write.format.default": "PARQUET",
+      "created-at": "2026-12-22T20:57:33.943638190Z"
+    },
+    "current-snapshot-id": 6164508271607789292,
+    "refs": {
+      "main": {
+        "snapshot-id": 6164508271607789292,
+        "type": "branch"
+      }
+    },
+    "snapshots": [
+      {
+        "sequence-number": 1,
+        "snapshot-id": 1192959392901995891,
+        "timestamp-ms": 1797973053985,
+        "summary": {
+          "operation": "append",
+          "trino_query_id": "20261222_205733_00339_2ypqn",
+          "manifests-created": "0",
+          "manifests-kept": "0",
+          "manifests-replaced": "0",
+          "trino_user": "smeltr-live",
+          "changed-partition-count": "0",
+          "total-records": "0",
+          "total-files-size": "0",
+          "total-data-files": "0",
+          "total-delete-files": "0",
+          "total-position-deletes": "0",
+          "total-equality-deletes": "0",
+          "engine-version": "484",
+          "engine-name": "trino",
+          "iceberg-version": "Apache Iceberg 1.12.0 (commit 212aa894e919ff9fdf89160da4aadcbe6858ac01)"
+        },
+        "manifest-list": "s3://iceberg-live/gui_shop/orders/metadata/snap-1192959392901995891-1-1591bc8d-cba2-4e39-bc86-aba0d7ff6eaf.avro",
+        "schema-id": 0
+      },
+      {
+        "sequence-number": 2,
+        "snapshot-id": 4579790531747188084,
+        "parent-snapshot-id": 1192959392901995891,
+        "timestamp-ms": 1797973054322,
+        "summary": {
+          "operation": "append",
+          "trino_query_id": "20261222_205734_00340_2ypqn",
+          "manifests-created": "1",
+          "manifests-kept": "0",
+          "manifests-replaced": "0",
+          "trino_user": "smeltr-live",
+          "added-data-files": "1",
+          "added-records": "2",
+          "added-files-size": "1228",
+          "changed-partition-count": "1",
+          "total-records": "2",
+          "total-files-size": "1228",
+          "total-data-files": "1",
+          "total-delete-files": "0",
+          "total-position-deletes": "0",
+          "total-equality-deletes": "0",
+          "engine-version": "484",
+          "engine-name": "trino",
+          "iceberg-version": "Apache Iceberg 1.12.0 (commit 212aa894e919ff9fdf89160da4aadcbe6858ac01)"
+        },
+        "manifest-list": "s3://iceberg-live/gui_shop/orders/metadata/snap-4579790531747188084-1-694dc9ae-e621-48aa-9445-c69b8377bb99.avro",
+        "schema-id": 0
+      },
+      {
+        "sequence-number": 3,
+        "snapshot-id": 6164508271607789292,
+        "parent-snapshot-id": 4579790531747188084,
+        "timestamp-ms": 1797973054538,
+        "summary": {
+          "operation": "append",
+          "trino_query_id": "20261222_205734_00341_2ypqn",
+          "manifests-created": "1",
+          "manifests-kept": "1",
+          "manifests-replaced": "0",
+          "trino_user": "smeltr-live",
+          "added-data-files": "1",
+          "added-records": "1",
+          "added-files-size": "1158",
+          "changed-partition-count": "1",
+          "total-records": "3",
+          "total-files-size": "2386",
+          "total-data-files": "2",
+          "total-delete-files": "0",
+          "total-position-deletes": "0",
+          "total-equality-deletes": "0",
+          "engine-version": "484",
+          "engine-name": "trino",
+          "iceberg-version": "Apache Iceberg 1.12.0 (commit 212aa894e919ff9fdf89160da4aadcbe6858ac01)"
+        },
+        "manifest-list": "s3://iceberg-live/gui_shop/orders/metadata/snap-6164508271607789292-1-73639831-4399-4204-b74b-23d10a961401.avro",
+        "schema-id": 0
+      }
+    ],
+    "snapshot-log": [
+      {
+        "timestamp-ms": 1797973053985,
+        "snapshot-id": 1192959392901995891
+      },
+      {
+        "timestamp-ms": 1797973054322,
+        "snapshot-id": 4579790531747188084
+      },
+      {
+        "timestamp-ms": 1797973054538,
+        "snapshot-id": 6164508271607789292
+      }
+    ]
+  }
+}

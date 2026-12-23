@@ -2,25 +2,21 @@ use super::super::clouds::AccessDto;
 use super::super::shared::*;
 use super::DestinationSpec;
 use crate::io::iceberg::metadata::{FORMAT_VERSION, FORMAT_VERSIONS};
+use crate::io::settings::IcebergTable;
 use serde::{Deserialize, Serialize};
 
+/// Where an Iceberg table is, and how its catalog is signed in to.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct IcebergDestinationDto {
+pub struct IcebergTableDto {
     /// The catalog's base address, before `/v1`.
-    catalog: String,
+    pub(crate) catalog: String,
     /// Absent is the catalog's default warehouse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     warehouse: Option<String>,
     /// The table's namespace, its levels joined by `.`.
     namespace: String,
     table: String,
-    /// The partition spec a created table takes: `host`, `day(ts)`, `bucket(16, id)`, `truncate(4, name)`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    partition_by: Vec<String>,
-    /// The format version a created table takes, 2 or 3. Absent is 2.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    format_version: Option<u8>,
     /// A bearer token for the catalog. At most one of `token` and `clientId`; neither signs in as no one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     token: Option<SecretRefDto>,
@@ -39,95 +35,28 @@ pub struct IcebergDestinationDto {
     /// In place of `token` and `clientId`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signing_name: Option<String>,
-    /// Storage credentials of its own. None of its fields set uses what the catalog vends.
-    #[serde(flatten)]
-    access: S3AccessDto,
-    #[serde(flatten)]
-    tls: TlsDto,
-    /// Absent is zstd.
-    #[serde(default = "CompressionDto::zstd", skip_serializing_if = "CompressionDto::is_zstd")]
-    pub(crate) compression: CompressionDto,
-    /// When absent, the codec's default level is used (`CompressionDto::levels`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    compression_level: Option<u8>,
-    /// Parts of one file uploading at once.
-    #[serde(default, skip_serializing_if = "InFlight::is_default")]
-    pub(crate) in_flight: InFlight,
-    #[serde(default, skip_serializing_if = "ObjectBytes::is_default")]
-    pub(crate) max_object_bytes: ObjectBytes,
-    /// Seconds one store or catalog call, or one commit, may take before it is a stall.
-    #[serde(default, skip_serializing_if = "StallAfter::is_default")]
-    pub(crate) stall_after_secs: StallAfter,
-    /// Seconds files stay open before they are committed and their batches acknowledged.
-    #[serde(default, skip_serializing_if = "FileInterval::is_default")]
-    pub(crate) file_interval_secs: FileInterval,
-    /// What the table holds of an object's other keys. Absent is `"column"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    other_keys: Option<OtherKeysDto>,
-    /// The column `"column"` writes the other keys in. Absent is `rest`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    other_keys_column: Option<String>,
-    #[serde(flatten)]
-    changes: TableChangesDto,
-    #[serde(flatten, default)]
-    unknown: NoUnknownKeys,
 }
 
-impl DestinationSpec for IcebergDestinationDto {
-    /// Everything an Iceberg destination is checked for: its delivery limits, where its catalog is, how it signs in,
-    /// which table it writes and how a created one is partitioned.
-    fn check(&self, d: &DestinationDto, errors: &mut ItemErrors<'_>) {
+impl IcebergTableDto {
+    /// Checks the table's name, how its catalog is signed in to, and `access`, storage credentials of its own.
+    pub(in super::super) fn check(&self, access: &S3AccessDto, what: &str, errors: &mut ItemErrors<'_>) {
         let Self {
-            unknown: _,
             catalog,
             warehouse,
             namespace,
             table,
-            partition_by,
-            format_version,
             token,
             client_id,
             client_secret,
             token_url,
             scope,
             signing_name,
-            access,
-            tls,
-            compression,
-            compression_level,
-            in_flight,
-            max_object_bytes,
-            stall_after_secs,
-            file_interval_secs,
-            other_keys,
-            other_keys_column,
-            changes: _,
         } = self;
-        let id = d.id.as_str();
-        check_compression_level(id, *compression, *compression_level, Compressor::Parquet, errors);
-        check_http_delivery(
-            &HttpDelivery {
-                id,
-                address: Addressed::One {
-                    field: "catalog",
-                    url: catalog,
-                },
-                request_field: "maxObjectBytes",
-                tls,
-                // A file's parts, not requests: checked below.
-                in_flight: None,
-                request_bytes: max_object_bytes.0,
-                request_limits: (ObjectBytes::MIN, ObjectBytes::MAX),
-                request_what: "a data file size",
-                limit_why: "a file is finished early at this size",
-                stall_after: *stall_after_secs,
-            },
-            errors,
-        );
-        check_file_limits(id, *in_flight, errors);
-        let what = format!("destination {id:?}");
         let blank = |v: &str| v.trim().is_empty();
-        check_not_blank(token_url.as_deref(), "tokenUrl", "token URL", &what, errors);
+        if !access.is_empty() {
+            access.check(what, errors);
+        }
+        check_not_blank(token_url.as_deref(), "tokenUrl", "token URL", what, errors);
         if token.is_some() && client_id.is_some() {
             errors.at("token").push(format!(
                 "{what} names both a `token` and a `client id`. Name a `token`, or `client id` and `client secret`, not both"
@@ -179,7 +108,7 @@ impl DestinationSpec for IcebergDestinationDto {
             ("scope", "scope", scope),
             ("signingName", "signing service", signing_name),
         ] {
-            check_not_blank(value.as_deref(), field, label, &what, errors);
+            check_not_blank(value.as_deref(), field, label, what, errors);
         }
         if blank(namespace) {
             errors.at("namespace").push(format!("{what} names no `namespace`"));
@@ -192,6 +121,157 @@ impl DestinationSpec for IcebergDestinationDto {
         if blank(table) {
             errors.at("table").push(format!("{what} names no `table`"));
         }
+    }
+
+    pub(in super::super) fn to_plan(&self, access: &S3AccessDto) -> IcebergTable {
+        let Self {
+            catalog,
+            warehouse,
+            namespace,
+            table,
+            token,
+            client_id,
+            client_secret,
+            token_url,
+            scope,
+            signing_name,
+        } = self;
+        IcebergTable {
+            catalog: catalog.trim().to_string(),
+            warehouse: warehouse.as_ref().map(|w| w.trim().to_string()),
+            sign_in: match (token, client_id, client_secret) {
+                // Naming it beside a token or a client's credentials is refused where the fields are checked.
+                _ if signing_name.is_some() => CatalogSignIn::SigV4 {
+                    signing_name: signing_name.as_deref().unwrap_or_default().trim().to_string(),
+                },
+                (Some(token), _, _) => CatalogSignIn::Bearer(to_secret_ref(token)),
+                (None, Some(client_id), Some(client_secret)) => CatalogSignIn::ClientCredentials {
+                    token_url: token_url.as_ref().map(|u| u.trim().to_string()),
+                    client_id: client_id.trim().to_string(),
+                    client_secret: to_secret_ref(client_secret),
+                    scope: scope.as_ref().map(|s| s.trim().to_string()),
+                },
+                // Half of a client's credentials is refused where the fields are checked.
+                _ => CatalogSignIn::None,
+            },
+            namespace: namespace
+                .trim()
+                .split('.')
+                .map(|level| level.trim().to_string())
+                .collect(),
+            name: table.trim().to_string(),
+            storage: (!access.is_empty()).then(|| to_s3_access(access)),
+        }
+    }
+
+    pub(in super::super) fn urls<'a>(&'a self, access: &'a S3AccessDto) -> Vec<(&'static str, &'a str)> {
+        let mut urls = vec![("catalog", self.catalog.as_str())];
+        urls.extend(self.token_url.as_deref().map(|u| ("tokenUrl", u)));
+        if !access.is_empty() {
+            urls.extend(access.urls());
+        }
+        urls
+    }
+
+    pub(in super::super) fn secrets(&self) -> impl Iterator<Item = (&'static str, &SecretRefDto)> {
+        (self.token.iter().map(|r| ("token", r))).chain(self.client_secret.iter().map(|r| ("clientSecret", r)))
+    }
+
+    pub(in super::super) fn secrets_mut(&mut self) -> impl Iterator<Item = &mut SecretRefDto> {
+        self.token.iter_mut().chain(self.client_secret.iter_mut())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IcebergDestinationDto {
+    #[serde(flatten)]
+    table: IcebergTableDto,
+    /// The partition spec a created table takes: `host`, `day(ts)`, `bucket(16, id)`, `truncate(4, name)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    partition_by: Vec<String>,
+    /// The format version a created table takes, 2 or 3. Absent is 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    format_version: Option<u8>,
+    /// Storage credentials of its own. None of its fields set uses what the catalog vends.
+    #[serde(flatten)]
+    access: S3AccessDto,
+    #[serde(flatten)]
+    tls: TlsDto,
+    /// Absent is zstd.
+    #[serde(default = "CompressionDto::zstd", skip_serializing_if = "CompressionDto::is_zstd")]
+    pub(crate) compression: CompressionDto,
+    /// When absent, the codec's default level is used (`CompressionDto::levels`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compression_level: Option<u8>,
+    /// Parts of one file uploading at once.
+    #[serde(default, skip_serializing_if = "InFlight::is_default")]
+    pub(crate) in_flight: InFlight,
+    #[serde(default, skip_serializing_if = "ObjectBytes::is_default")]
+    pub(crate) max_object_bytes: ObjectBytes,
+    /// Seconds one store or catalog call, or one commit, may take before it is a stall.
+    #[serde(default, skip_serializing_if = "StallAfter::is_default")]
+    pub(crate) stall_after_secs: StallAfter,
+    /// Seconds files stay open before they are committed and their batches acknowledged.
+    #[serde(default, skip_serializing_if = "FileInterval::is_default")]
+    pub(crate) file_interval_secs: FileInterval,
+    /// What the table holds of an object's other keys. Absent is `"column"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_keys: Option<OtherKeysDto>,
+    /// The column `"column"` writes the other keys in. Absent is `rest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_keys_column: Option<String>,
+    #[serde(flatten)]
+    changes: TableChangesDto,
+    #[serde(flatten, default)]
+    unknown: NoUnknownKeys,
+}
+
+impl DestinationSpec for IcebergDestinationDto {
+    /// Everything an Iceberg destination is checked for: its delivery limits, where its catalog is, how it signs in,
+    /// which table it writes and how a created one is partitioned.
+    fn check(&self, d: &DestinationDto, errors: &mut ItemErrors<'_>) {
+        let Self {
+            unknown: _,
+            table,
+            partition_by,
+            format_version,
+            access,
+            tls,
+            compression,
+            compression_level,
+            in_flight,
+            max_object_bytes,
+            stall_after_secs,
+            file_interval_secs,
+            other_keys,
+            other_keys_column,
+            changes: _,
+        } = self;
+        let id = d.id.as_str();
+        check_compression_level(id, *compression, *compression_level, Compressor::Parquet, errors);
+        check_http_delivery(
+            &HttpDelivery {
+                id,
+                address: Addressed::One {
+                    field: "catalog",
+                    url: &table.catalog,
+                },
+                request_field: "maxObjectBytes",
+                tls,
+                // A file's parts, not requests: checked below.
+                in_flight: None,
+                request_bytes: max_object_bytes.0,
+                request_limits: (ObjectBytes::MIN, ObjectBytes::MAX),
+                request_what: "a data file size",
+                limit_why: "a file is finished early at this size",
+                stall_after: *stall_after_secs,
+            },
+            errors,
+        );
+        check_file_limits(id, *in_flight, errors);
+        let what = format!("destination {id:?}");
+        table.check(access, &what, errors);
         let mut names = std::collections::HashSet::new();
         for term in partition_by {
             match crate::io::iceberg::transform::partition_term(term) {
@@ -219,9 +299,6 @@ impl DestinationSpec for IcebergDestinationDto {
                 FORMAT_VERSIONS.end()
             ));
         }
-        if !access.is_empty() {
-            access.check(&what, errors);
-        }
         check_file_interval(*file_interval_secs, &what, "committed", errors);
         check_other_keys(id, true, *other_keys, other_keys_column, errors);
     }
@@ -229,18 +306,9 @@ impl DestinationSpec for IcebergDestinationDto {
     fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
-            catalog,
-            warehouse,
-            namespace,
             table,
             partition_by,
             format_version,
-            token,
-            client_id,
-            client_secret,
-            token_url,
-            scope,
-            signing_name,
             access,
             tls: _,
             compression,
@@ -254,32 +322,9 @@ impl DestinationSpec for IcebergDestinationDto {
             changes,
         } = self;
         DestinationKind::Iceberg(IcebergDestinationConfig {
-            catalog: catalog.trim().to_string(),
-            warehouse: warehouse.as_ref().map(|w| w.trim().to_string()),
-            sign_in: match (token, client_id, client_secret) {
-                // Naming it beside a token or a client's credentials is refused where the fields are checked.
-                _ if signing_name.is_some() => CatalogSignIn::SigV4 {
-                    signing_name: signing_name.as_deref().unwrap_or_default().trim().to_string(),
-                },
-                (Some(token), _, _) => CatalogSignIn::Bearer(to_secret_ref(token)),
-                (None, Some(client_id), Some(client_secret)) => CatalogSignIn::ClientCredentials {
-                    token_url: token_url.as_ref().map(|u| u.trim().to_string()),
-                    client_id: client_id.trim().to_string(),
-                    client_secret: to_secret_ref(client_secret),
-                    scope: scope.as_ref().map(|s| s.trim().to_string()),
-                },
-                // Half of a client's credentials is refused where the fields are checked.
-                _ => CatalogSignIn::None,
-            },
-            namespace: namespace
-                .trim()
-                .split('.')
-                .map(|level| level.trim().to_string())
-                .collect(),
-            table: table.trim().to_string(),
+            table: table.to_plan(access),
             partition_by: partition_by.clone(),
             format_version: format_version.unwrap_or(FORMAT_VERSION),
-            storage: (!access.is_empty()).then(|| to_s3_access(access)),
             compression: compression.to_plan(*compression_level, Compressor::Parquet),
             in_flight: in_flight.0,
             max_object_bytes: max_object_bytes.0,
@@ -290,43 +335,15 @@ impl DestinationSpec for IcebergDestinationDto {
     }
 
     fn urls(&self) -> Vec<(&'static str, &str)> {
-        let Self {
-            catalog,
-            token_url,
-            access,
-            ..
-        } = self;
-        let mut urls = vec![("catalog", catalog.as_str())];
-        urls.extend(token_url.as_deref().map(|u| ("tokenUrl", u)));
-        if !access.is_empty() {
-            urls.extend(access.urls());
-        }
-        urls
+        self.table.urls(&self.access)
     }
 
     fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)> {
-        let Self {
-            token,
-            client_secret,
-            access,
-            ..
-        } = self;
-        (token.iter().map(|r| ("token", r)))
-            .chain(client_secret.iter().map(|r| ("clientSecret", r)))
-            .chain(access.secrets())
-            .collect()
+        (self.table.secrets()).chain(self.access.secrets()).collect()
     }
 
     fn secrets_mut(&mut self) -> Vec<&mut SecretRefDto> {
-        let Self {
-            token,
-            client_secret,
-            access,
-            ..
-        } = self;
-        (token.iter_mut().chain(client_secret.iter_mut()))
-            .chain(access.secrets_mut())
-            .collect()
+        (self.table.secrets_mut()).chain(self.access.secrets_mut()).collect()
     }
 
     fn tls(&self) -> Option<TlsDto> {

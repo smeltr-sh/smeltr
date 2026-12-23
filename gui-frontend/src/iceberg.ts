@@ -1,16 +1,16 @@
-// What an Iceberg destination may be, in the terms the form asks it in.
+// What an Iceberg source or destination may be, in the terms the form asks it in.
 //
 // The Rust side is the authority: `config_file::load::check_iceberg` refuses each of these. Everything here says the
 // same thing earlier, in the field that caused it.
 
-import type { DestinationDto } from './api';
+import type { DestinationDto, IcebergTable } from './api';
 import { accessModified, credentialOf } from './ConnectorAccess.svelte';
 import { tlsRefusal } from './http';
 
 export type IcebergDestination = Extract<DestinationDto, { type: 'iceberg' }>;
 
-/** How the destination signs in to its catalog: as no one, with a bearer token, with OAuth client credentials, or
- * with AWS signatures. One choice, so the form never names two at once. */
+/** How the source or destination signs in to its catalog: as no one, with a bearer token, with OAuth client
+ * credentials, or with AWS signatures. One choice, so the form never names two at once. */
 export type CatalogSignIn = 'none' | 'token' | 'client' | 'aws';
 
 export const SIGN_INS: Record<CatalogSignIn, string> = {
@@ -25,7 +25,7 @@ export const SIGN_INS: Record<CatalogSignIn, string> = {
 export const SIGNING_NAMES = ['glue', 's3tables'] as const;
 
 /** The sign-in `d` names. */
-export function signInOf(d: IcebergDestination): CatalogSignIn {
+export function signInOf(d: IcebergTable): CatalogSignIn {
   if (d.signingName !== undefined) return 'aws';
   if (d.clientId !== undefined || d.clientSecret !== undefined) return 'client';
   if (d.token !== undefined) return 'token';
@@ -33,7 +33,7 @@ export function signInOf(d: IcebergDestination): CatalogSignIn {
 }
 
 /** Unsets every other sign-in's fields and names `choice`'s, empty until they are filled in. */
-export function setSignIn(d: IcebergDestination, choice: CatalogSignIn) {
+export function setSignIn(d: IcebergTable, choice: CatalogSignIn) {
   if (choice !== 'token') delete d.token;
   if (choice !== 'client') {
     delete d.clientId;
@@ -67,9 +67,9 @@ export function signingRegion(url: string): string | undefined {
   return region.includes('-') && /\d$/.test(region) ? region : undefined;
 }
 
-/** Why the catalog's address cannot carry what the destination sends over it, or nothing. Plain HTTP negotiates no
+/** Why the catalog's address cannot carry what is sent over it, or nothing. Plain HTTP negotiates no
  * TLS for the settings to answer. Whether it is a URL at all is the save's to say. */
-export function catalogRefusal(d: IcebergDestination): string | undefined {
+export function catalogRefusal(d: IcebergTable): string | undefined {
   return tlsRefusal(d.catalog, d);
 }
 
@@ -112,20 +112,20 @@ export function partitionRefusal(term: string): string | undefined {
 
 /** Why the region must be named, or nothing: an AWS signature is for a region, and the catalog's address names
  * none. */
-export function regionRefusal(d: IcebergDestination): string | undefined {
+export function regionRefusal(d: IcebergTable): string | undefined {
   if (d.signingName === undefined || d.region !== undefined) return undefined;
   if (signingRegion(d.catalog) !== undefined) return undefined;
   return "The catalog's address names no AWS region to sign its calls for. Set the storage region under Advanced, or use the service's own address, such as https://glue.us-east-1.amazonaws.com/iceberg.";
 }
 
 /** Why the signing service cannot be saved, or nothing. */
-export function signingNameRefusal(d: IcebergDestination): string | undefined {
+export function signingNameRefusal(d: IcebergTable): string | undefined {
   const name = d.signingName?.trim();
   if (name === undefined || (SIGNING_NAMES as readonly string[]).includes(name)) return undefined;
   return `The signing service is ${SIGNING_NAMES.join(' or ')}.`;
 }
 
 /** Returns whether a storage setting differs from its default, for the Advanced header's marker. */
-export function storageModified(d: IcebergDestination): boolean {
+export function storageModified(d: IcebergTable): boolean {
   return credentialOf('iceberg', d) !== 'catalog' || accessModified('iceberg', d);
 }

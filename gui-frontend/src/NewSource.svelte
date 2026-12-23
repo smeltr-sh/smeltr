@@ -5,7 +5,7 @@
   import NewObject from './NewObject.svelte';
   import SourceFields from './SourceFields.svelte';
   import { SOURCE_KINDS } from './sourceKinds';
-  import { SOURCE_TYPES, blankSource, isSql, typeLabel, typeOf } from './sources';
+  import { SOURCE_TYPES, blankSource, isSql, isTable, typeLabel, typeOf } from './sources';
   import type { KafkaFacts, SourceDto } from './api';
 
   let {
@@ -35,7 +35,7 @@
 
   /** A database source with no columns has no record: Run finds them. */
   const ready = (draft: SourceDto) =>
-    !((isSql(draft) || draft.type === 'delta') && draft.fields.length === 0);
+    !((isSql(draft) || isTable(draft)) && draft.fields.length === 0);
 </script>
 
 <NewObject

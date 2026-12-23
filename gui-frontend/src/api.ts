@@ -372,18 +372,8 @@ export type SourceSettings =
       })
   | (SqlRead & { type: 'postgres' })
   | (SqlRead & { type: 'mysql' })
-  | (DeltaTable & {
-      id: string;
-      type: 'delta';
-      /** Each field of the record, read from the table's column of the same name. */
-      fields: SqlField[];
-      /** Where it starts the first time it runs, a time being when rows were committed. Absent is `earliest`. */
-      start?: StartPosition;
-      /** What it sends of a commit that replaces files, when the table does not track rows. Absent is `read`. */
-      rewrittenFiles?: 'read' | 'skip';
-      /** Absent is 60. */
-      pollIntervalSecs?: number;
-    })
+  | (DeltaTable & TableRead & { type: 'delta' })
+  | (IcebergTable & TableRead & { type: 'iceberg' })
   | { id: string; type: 'metrics'; bucketSeconds: number }
   | {
       id: string;
@@ -785,43 +775,24 @@ export type DestinationSettings =
         /** Absolute, or under the user's home directory. Absent is the home directory. It must exist. */
         directory?: string;
       })
-  | (TlsDto &
-      S3Access & {
-        id: string;
-        type: 'iceberg';
-        exceptions?: ExceptionsDto;
-        /** The REST catalog's base address, before `/v1`. */
-        catalog: string;
-        /** Absent is the catalog's default warehouse. */
-        warehouse?: string;
-        /** The table's namespace, its levels joined by `.`. */
-        namespace: string;
-        table: string;
-        /** The partition spec a created table takes: `host`, `day(ts)`, `bucket(16, id)`, `truncate(4, name)`. */
-        partitionBy?: string[];
-        /** The format version a created table takes. Absent is 2. */
-        formatVersion?: 2 | 3;
-        /** A bearer token for the catalog. Not with `clientId` or `signingName`. */
-        token?: SecretRef;
-        /** OAuth client credentials: `clientId` and `clientSecret` together. */
-        clientId?: string;
-        clientSecret?: SecretRef;
-        /** Where client credentials are exchanged for a token. Absent is the catalog's own `/v1/oauth/tokens`. */
-        tokenUrl?: string;
-        scope?: string;
-        /** Signs every catalog call with AWS Signature Version 4 for this service, `glue` or `s3tables`. Not with
-         * `token` or `clientId`. */
-        signingName?: string;
-        /** How each Parquet file compresses its columns. Absent is `zstd`. */
-        compression?: Compression;
-        compressionLevel?: number;
-        /** Parts of one file uploading at once. */
-        inFlight?: number;
-        maxObjectBytes?: ByteCount;
-        stallAfterSecs?: number;
-        /** Seconds files stay open before they are committed. Within `LIMITS.fileIntervalSecs`. */
-        fileIntervalSecs?: number;
-      } & OtherKeys &
+  | (IcebergTable & {
+      id: string;
+      type: 'iceberg';
+      exceptions?: ExceptionsDto;
+      /** The partition spec a created table takes: `host`, `day(ts)`, `bucket(16, id)`, `truncate(4, name)`. */
+      partitionBy?: string[];
+      /** The format version a created table takes. Absent is 2. */
+      formatVersion?: 2 | 3;
+      /** How each Parquet file compresses its columns. Absent is `zstd`. */
+      compression?: Compression;
+      compressionLevel?: number;
+      /** Parts of one file uploading at once. */
+      inFlight?: number;
+      maxObjectBytes?: ByteCount;
+      stallAfterSecs?: number;
+      /** Seconds files stay open before they are committed. Within `LIMITS.fileIntervalSecs`. */
+      fileIntervalSecs?: number;
+    } & OtherKeys &
       TableChanges)
   | (DeltaTable & {
       id: string;
@@ -864,6 +835,43 @@ export interface OtherKeys {
   otherKeys?: 'column' | 'drop' | 'each';
   otherKeysColumn?: string;
 }
+
+/** What a Delta or Iceberg source reads of its table. */
+export interface TableRead {
+  id: string;
+  /** Each field of the record, read from the table's column of the same name. */
+  fields: SqlField[];
+  /** Where it starts the first time it runs, a time being when rows were committed. Absent is `earliest`. */
+  start?: StartPosition;
+  /** What it sends of a commit that replaces files, when the table does not track rows. Absent is `read`. */
+  rewrittenFiles?: 'read' | 'skip';
+  /** Absent is 60. */
+  pollIntervalSecs?: number;
+}
+
+/** Where an Iceberg table's catalog is and how it is signed in to, and how the table's storage is reached and signed
+ * for, as the Iceberg source and destination both name it. */
+export type IcebergTable = TlsDto &
+  S3Access & {
+    /** The REST catalog's base address, before `/v1`. */
+    catalog: string;
+    /** Absent is the catalog's default warehouse. */
+    warehouse?: string;
+    /** The table's namespace, its levels joined by `.`. */
+    namespace: string;
+    table: string;
+    /** A bearer token for the catalog. Not with `clientId` or `signingName`. */
+    token?: SecretRef;
+    /** OAuth client credentials: `clientId` and `clientSecret` together. */
+    clientId?: string;
+    clientSecret?: SecretRef;
+    /** Where client credentials are exchanged for a token. Absent is the catalog's own `/v1/oauth/tokens`. */
+    tokenUrl?: string;
+    scope?: string;
+    /** Signs every catalog call with AWS Signature Version 4 for this service, `glue` or `s3tables`. Not with
+     * `token` or `clientId`. */
+    signingName?: string;
+  };
 
 /** Where a Delta table is, and how its storage is reached and signed for, as the Delta source and destination both
  * name it. */

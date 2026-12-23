@@ -18,7 +18,7 @@ use std::time::Duration;
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, SecretRef, TableChanges,
+    CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, IcebergTable, SecretRef, TableChanges,
 };
 use smeltr::io::{Destination, OwnedRecord};
 use smeltr::plan::compile::Plan;
@@ -40,22 +40,24 @@ fn open(
     let config = IcebergDestinationConfig {
         other_keys: Default::default(),
         changes: TableChanges::ALL,
-        catalog: polaris.catalog(),
-        warehouse: Some(live::POLARIS_CATALOG.to_string()),
-        sign_in: CatalogSignIn::ClientCredentials {
-            token_url: None,
-            client_id,
-            client_secret: SecretRef::LeaderStored {
-                name: "secret".to_string(),
-                version: 1,
+        table: IcebergTable {
+            catalog: polaris.catalog(),
+            warehouse: Some(live::POLARIS_CATALOG.to_string()),
+            sign_in: CatalogSignIn::ClientCredentials {
+                token_url: None,
+                client_id,
+                client_secret: SecretRef::LeaderStored {
+                    name: "secret".to_string(),
+                    version: 1,
+                },
+                scope: Some(live::POLARIS_SCOPE.to_string()),
             },
-            scope: Some(live::POLARIS_SCOPE.to_string()),
+            namespace: vec![namespace.to_string()],
+            name: table.to_string(),
+            storage: None,
         },
-        namespace: vec![namespace.to_string()],
-        table: table.to_string(),
         partition_by: partition_by.iter().map(|t| t.to_string()).collect(),
         format_version,
-        storage: None,
         compression: Compression::Zstd(3),
         in_flight: 2,
         max_object_bytes: 1024 * 1024,
@@ -432,6 +434,69 @@ fn live_a_table_it_may_not_create_is_written_once_it_may() {
     });
     let table = polaris.table(std::slice::from_ref(&namespace), "t");
     assert_eq!(summary(&table)["total-records"], "1");
+}
+
+/// Another writer's changes, as a source that reads the table meanwhile sends them. An update marks the rows it
+/// changes deleted, so the source sends only the new versions of those rows. A delete and a compaction send nothing.
+#[test]
+fn live_a_source_sends_what_trino_changes_in_a_table() {
+    use crate::harness::table_source;
+    let name = "live_a_source_sends_what_trino_changes_in_a_table";
+    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+        return;
+    };
+    let namespace = harness::unique("smeltr");
+    polaris.make_namespace(std::slice::from_ref(&namespace));
+    let (id, secret) = polaris.principal(&namespace, &["TABLE_READ_DATA"]);
+    let query = |sql: &str| live::trino_query(&trino, sql).unwrap_or_else(|e| panic!("Trino: {e}"));
+    const FIELDS: [(&str, &str); 4] = [("id", "i64"), ("host", "str"), ("n", "i64"), ("at", "datetime")];
+    // The same in microseconds since the epoch.
+    const AT: &str = "timestamp '2026-01-05 09:30:00.250 UTC'";
+    const AT_MICROS: i64 = 1_767_605_400_250_000;
+    for (version, rewritten) in [(2, "read"), (2, "skip"), (3, "read")] {
+        let case = format!("format version {version}, rewritten files {rewritten}");
+        let name = format!("changed_{version}_{rewritten}");
+        let table = format!("iceberg.\"{namespace}\".{name}");
+        query(&format!(
+            "CREATE TABLE {table} (id bigint, host varchar, n integer, at timestamp(6) with time zone) \
+             WITH (format_version = {version}, partitioning = ARRAY['host'])"
+        ));
+        query(&format!(
+            "INSERT INTO {table} VALUES (1, 'a', 10, {AT}), (2, 'a', 20, {AT}), (3, 'a', 30, {AT}), \
+             (4, 'b', NULL, NULL)"
+        ));
+        let mut config = polaris.source(&id, std::slice::from_ref(&namespace), &name);
+        config["rewrittenFiles"] = rewritten.into();
+        let mut source = table_source::open(config, &FIELDS, "earliest", &secret);
+        let mut next = |rows: usize| {
+            let mut read = table_source::read(source.as_mut(), &FIELDS, rows, Duration::from_secs(60));
+            read.sort_by_key(|row| row[0].as_i64());
+            serde_json::json!(read)
+        };
+        assert_eq!(
+            next(4),
+            serde_json::json!([
+                [1, "a", 10, AT_MICROS],
+                [2, "a", 20, AT_MICROS],
+                [3, "a", 30, AT_MICROS],
+                [4, "b", null, null]
+            ]),
+            "{case}"
+        );
+
+        query(&format!("UPDATE {table} SET n = 21 WHERE id = 2"));
+        query(&format!("INSERT INTO {table} VALUES (5, 'c', 50, {AT})"));
+        query(&format!("DELETE FROM {table} WHERE id = 3"));
+        assert_eq!(
+            next(2),
+            serde_json::json!([[2, "a", 21, AT_MICROS], [5, "c", 50, AT_MICROS]]),
+            "{case}"
+        );
+        query(&format!("ALTER TABLE {table} EXECUTE optimize"));
+        query(&format!("INSERT INTO {table} VALUES (6, 'c', 60, {AT})"));
+        assert_eq!(next(1), serde_json::json!([[6, "c", 60, AT_MICROS]]), "{case}");
+        query(&format!("DROP TABLE {table}"));
+    }
 }
 
 /// Twenty workers start on a table that is not there yet, and later a configuration that adds a column reaches ten

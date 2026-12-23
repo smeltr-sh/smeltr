@@ -14,7 +14,7 @@ pub use crate::io::table::Literal;
 /// The format version a table is created at when its destination names none.
 pub(crate) const FORMAT_VERSION: u8 = 2;
 
-/// The format versions written.
+/// The format versions read and written.
 pub(crate) const FORMAT_VERSIONS: RangeInclusive<u8> = 2..=3;
 
 /// The first format version that tracks row lineage.
