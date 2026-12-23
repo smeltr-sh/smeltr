@@ -468,11 +468,11 @@ fn live_each_commit_counts_its_distinct_values_where_trino_reads_and_adds_to_the
     ));
 }
 
-/// Trino recomputes the current snapshot's statistics between the destination's second and third commits. The third may
-/// remove Trino's entry unread and set it again. The fourth counts what Trino counted.
+/// Trino recomputes the current snapshot's statistics between the destination's second and third commits. The
+/// third reads the table first, so it counts what Trino counted.
 #[test]
-fn live_statistics_trino_recomputes_between_two_commits_are_kept_and_counted() {
-    let name = "live_statistics_trino_recomputes_between_two_commits_are_kept_and_counted";
+fn live_statistics_trino_recomputes_between_two_commits_are_counted_by_the_next() {
+    let name = "live_statistics_trino_recomputes_between_two_commits_are_counted_by_the_next";
     let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
         return;
     };
@@ -493,8 +493,7 @@ fn live_statistics_trino_recomputes_between_two_commits_are_kept_and_counted() {
     live::trino_query(&trino, &format!("ANALYZE {table}")).expect("analyzed");
     assert_eq!(count(), [Some(5.0)]);
     deliver(d.as_mut(), 3, rows(&plan, &[r#"{"n":2}"#]));
-    deliver(d.as_mut(), 4, rows(&plan, &[r#"{"n":3}"#]));
-    assert_eq!(count(), [Some(7.0)]);
+    assert_eq!(count(), [Some(6.0)]);
     assert!(only_the_current_snapshot_has_statistics(
         &polaris,
         &namespace,
