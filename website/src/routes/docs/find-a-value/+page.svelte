@@ -132,8 +132,8 @@
     <li>
       <strong>Find the values.</strong> The code splits the message twice, because an IPv6 address
       contains colons and an IPv4 address can have a port after one. <code>isIp</code> keeps the
-      pieces that are addresses. The code does not find an IPv6 address that follows a word and a
-      colon, such as <code>outside:2001:db8::1</code>.
+      pieces that are addresses. The code does not find an IPv6 address with a colon directly before
+      or after it, such as <code>outside:2001:db8::1</code>.
     </li>
     <li>
       <strong>Use one spelling.</strong> <code>ipNormalize</code> writes each address one way. One search
@@ -179,8 +179,8 @@
     </li>
     <li>
       Query each table in the result for the value, on the days listed. If a result has no day,
-      query the whole table. The table holds each record as it arrived. Search it for every spelling
-      the address can have, such as <code>2001:DB8::1</code>.
+      query the whole table. The table can hold the address in another spelling. Search it for every
+      spelling the address can have, such as <code>2001:DB8::1</code>.
     </li>
   </ol>
   <p>
