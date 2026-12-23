@@ -18,7 +18,7 @@ mod sftp;
 mod splunk_hec;
 
 pub use self::{
-    delta::DeltaDestinationDto,
+    delta::{DeltaDestinationDto, DeltaTableDto},
     elasticsearch::ElasticsearchDestinationDto,
     event_hubs::EventHubsDestinationDto,
     http::HttpDestinationDto,

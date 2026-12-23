@@ -24,6 +24,7 @@ use parquet_variant::Variant;
 use super::parquet::variant_group;
 use super::table::uuid_text;
 use super::values::{Value, object, object_key};
+use crate::core::column::DataType;
 use crate::ops::civil::MICROS_PER_DAY;
 
 /// Each row of `array`, the column `field`, as a value. `field` has `array`'s type and names the column
@@ -105,6 +106,21 @@ pub(crate) fn values(field: &Field, array: &ArrayRef) -> Result<Vec<Value>, Stri
     })
 }
 
+/// The type a record holds the values of `field` as.
+pub(crate) fn suggested(field: &Field) -> DataType {
+    match field.data_type() {
+        Arrow::Boolean => DataType::Bool,
+        Arrow::Int8 | Arrow::Int16 | Arrow::Int32 | Arrow::Int64 => DataType::I64,
+        Arrow::Float32 | Arrow::Float64 => DataType::F64,
+        Arrow::Date32 | Arrow::Timestamp(..) => DataType::DateTime,
+        Arrow::Time64(_) => DataType::Duration,
+        Arrow::Decimal128(..) | Arrow::Utf8 => DataType::Str,
+        Arrow::FixedSizeBinary(16) if field.try_extension_type::<Uuid>().is_ok() => DataType::Str,
+        Arrow::Binary | Arrow::FixedSizeBinary(_) => DataType::Bytes,
+        _ => DataType::Variant,
+    }
+}
+
 /// Each row of `array`, a column of `T`, as `value` makes it.
 fn primitives<T: ArrowPrimitiveType>(array: &ArrayRef, value: impl Fn(T::Native) -> Value) -> Vec<Value> {
     (array.as_primitive::<T>().iter())
@@ -117,7 +133,8 @@ fn range(offsets: &[i32], row: usize) -> std::ops::Range<usize> {
     offsets[row] as usize..offsets[row + 1] as usize
 }
 
-/// A variant's decimal, `integer` over ten to the `scale`, with every digit of its scale, as a decimal column's text has.
+/// A variant's decimal, `integer` over ten to the `scale`, with every digit of its scale, as a decimal column's text
+/// has.
 fn decimal(integer: i128, scale: u8) -> Value {
     let scale = i8::try_from(scale).expect("a variant's scale is at most 38");
     Value::Str(Decimal128Type::format_decimal(

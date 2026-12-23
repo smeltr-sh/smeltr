@@ -29,7 +29,14 @@ import {
   workerRowOf,
 } from './admin';
 import { conversationLink, openAgent, openConversation, pickModel } from './agent';
-import { avro, avroFile, type FakeS3 } from '../buckets';
+import {
+  avro,
+  avroFile,
+  DELTA_FIELDS,
+  DELTA_LOCATION,
+  DELTA_OBJECTS,
+  type FakeS3,
+} from '../buckets';
 import {
   acmeNewRoot,
   renewAcme,
@@ -181,7 +188,7 @@ export type Journey = {
   leader: Leader;
   fleet: Fleet;
   sink: FakeElasticsearch;
-  /** The fake S3 that holds `AVRO_OBJECTS`. */
+  /** The fake S3 that holds `BUCKETS`. */
   bucket: FakeS3;
   /** The OpenID provider single sign-on is set up against; it signs in one person of `PROVIDER_GROUP`. */
   provider: Provider;
@@ -672,7 +679,7 @@ const refusedSource: Move = {
   },
 };
 
-/** The bucket the journey's fake S3 (`Journey.bucket`) holds, and its one Avro file of two orders. */
+/** A bucket of the journey's fake S3 (`Journey.bucket`), and its one Avro file of two orders. */
 export const AVRO_BUCKET = 'orders';
 const ORDER_SCHEMA = {
   type: 'record',
@@ -704,7 +711,9 @@ const order = (id: number) =>
     avro.array([avro.string('gift')]),
     avro.boolean(id % 2 === 0),
   ]);
-export const AVRO_OBJECTS = new Map([
+/** Each bucket of the journey's fake S3: `AVRO_BUCKET`, and a Delta table's. */
+export const BUCKETS = new Map([
+  DELTA_OBJECTS,
   [AVRO_BUCKET, new Map([['2026/orders.avro', avroFile(ORDER_SCHEMA, [order(1), order(2)])]])],
 ]);
 /** The fields a fill declares from `ORDER_SCHEMA`, nested ones named with dots. */
@@ -777,6 +786,43 @@ const fillAvro: Move = {
   },
 };
 
+const readColumns: Move = {
+  name: 'read-columns',
+  leadsTo: ['broken-route'],
+  weight: (w) =>
+    heartbeating(w, 'default').length && !w.editing.sources.some((s) => s.startsWith('delta-'))
+      ? 1
+      : 0,
+  run: async (j) => {
+    const { page, leader, rng, world, bucket } = j;
+    const id = `delta-${world.made++}`;
+    await goto(page, leader, '#/build/sources');
+    await page.getByRole('button', { name: '+ Add source' }).click();
+    await page.getByRole('button', { name: /^Pull, one worker/ }).click();
+    await page.getByRole('button', { name: 'Delta', exact: true }).click();
+    const form = page.getByRole('dialog', { name: /new Delta source/ });
+    await form.getByRole('textbox', { name: /^id/ }).fill(id);
+    await form.getByRole('textbox', { name: /^location/ }).fill(DELTA_LOCATION);
+    const start = rng.pick(['earliest', 'latest']);
+    await form.getByRole('combobox', { name: /^start at/ }).selectOption(start);
+    await form.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+    await form.getByRole('textbox', { name: /^endpoint/ }).fill(bucket.url);
+    await form.getByRole('textbox', { name: /^region/ }).fill('us-east-1');
+
+    await form.getByRole('button', { name: 'Read columns' }).click();
+    await expect(form.getByText(/^3 rows from \S+ in /)).toBeVisible({ timeout: 60_000 });
+    await expect(form.getByRole('cell', { name: 'c1@example.com' })).toBeVisible();
+
+    await form.getByRole('button', { name: 'Add', exact: true }).click();
+    await save(j, unsaved(page));
+    world.editing.sources.push(id);
+    await editingIsSaved(j);
+    const saved = await savedOn(j, 'sources', id);
+    expect(saved.fields, `${id} declares the table's columns`).toEqual(DELTA_FIELDS);
+    return `add Delta source ${id} from the ${start}, its columns read from the table`;
+  },
+};
+
 /** Fills the add-destination dialog, opened at its type catalog, as an Elasticsearch destination at the sink,
  * and presses Add. */
 async function addElasticsearch(j: Journey, id: string, index: string) {
@@ -791,10 +837,13 @@ async function addElasticsearch(j: Journey, id: string, index: string) {
   return form;
 }
 
-/** The pipelines that compile for `source`. A pipeline with a Parser of `_raw` needs a source with a `_raw` field. An
- * Avro source has none, since it reads declared fields, and the leader refuses that route's save. */
+/** Whether `source` reads declared fields, so its records have no `_raw`. */
+const declares = (source: string) => /^(avro|delta)-/.test(source);
+
+/** The pipelines that compile for `source`. A pipeline with a Parser of `_raw` needs a source with a `_raw` field, and
+ * the leader refuses the save of a route from one without. */
 const pipelinesFor = (w: World, source: string) =>
-  w.editing.pipelines.filter((p) => !(source.startsWith('avro-') && w.editing.parses.includes(p)));
+  w.editing.pipelines.filter((p) => !(declares(source) && w.editing.parses.includes(p)));
 
 /** The sources a new route can take, each with a pipeline that compiles for it. */
 const routable = (w: World) => w.editing.sources.filter((s) => pipelinesFor(w, s).length);
@@ -2358,9 +2407,7 @@ const fixable = (w: World) => [
   ...new Set(
     w.editing.produces
       .map((ps) => ps.split(':')[0])
-      .filter(
-        (p) => !w.editing.routes.some((r) => r.pipeline === p && r.source.startsWith('avro-')),
-      ),
+      .filter((p) => !w.editing.routes.some((r) => r.pipeline === p && declares(r.source))),
   ),
 ];
 
@@ -4070,6 +4117,7 @@ export const MOVES: readonly Move[] = [
   routeStream,
   refusedSource,
   fillAvro,
+  readColumns,
   addDestination,
   duplicateDestination,
   moveSource,

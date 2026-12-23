@@ -513,7 +513,12 @@ impl Source for SingleWorkerSource {
                 .wait_timeout_while(grant, timeout, |g| g.generation == seen);
             return Ok(Vec::new());
         };
-        let records = inner.poll_batch(batch, max_rows, max_bytes, timeout)?;
+        let records = inner.poll_batch(batch, max_rows, max_bytes, timeout);
+        if records.as_ref().is_err_and(IoError::is_replaced) {
+            self.inner = None;
+            self.resume_from = Some(Progress::default());
+        }
+        let records = records?;
         // A poll can make progress with nothing to commit: a listing's first, which marks where a start from new
         // begins, must reach the leader before a failover can lose it.
         self.hand_over_progress();
@@ -867,6 +872,46 @@ mod tests {
         assert_eq!(*opened.lock(), 2);
         let cursors: Vec<Option<String>> = fake.resumed.lock().iter().map(|p| p.cursor.clone()).collect();
         assert_eq!(cursors, [Some("first".to_string()), Some("second".to_string())]);
+    }
+
+    /// What the source reads was replaced, so it is opened again with no progress.
+    #[test]
+    fn a_source_whose_table_was_replaced_is_opened_as_a_new_one() {
+        struct Replaced;
+        impl Source for Replaced {
+            fn poll_batch(
+                &mut self,
+                _: BatchId,
+                _: usize,
+                _: usize,
+                _: Duration,
+            ) -> Result<Vec<SourceRecord>, IoError> {
+                Err(IoError::replaced("another table"))
+            }
+            fn commit(&mut self, _: &[BatchId]) -> Result<(), IoError> {
+                Ok(())
+            }
+        }
+        let assigned = Assigned::default();
+        let fake = Ledgered {
+            records: FakeSource::new([record(1)]),
+            ..Default::default()
+        };
+        let (mut first, next) = (true, fake.clone());
+        let mut source = assigned.source(
+            key(),
+            Box::new(move || {
+                Ok(match std::mem::take(&mut first) {
+                    true => Box::new(Replaced) as Box<dyn Source>,
+                    false => Box::new(next.clone()),
+                })
+            }),
+        );
+        assigned.apply(1, vec![assignment(Some("old"))]);
+        let polled = source.poll_batch(BATCH, 10, 1 << 20, Duration::from_millis(5));
+        assert!(polled.is_err_and(|e| e.is_replaced()));
+        assert_eq!(poll(&mut source), vec![1]);
+        assert_eq!(*fake.resumed.lock(), [Progress::default()]);
     }
 
     /// A source already assigned keeps reading when the list names it again: the leader's copy of its progress trails

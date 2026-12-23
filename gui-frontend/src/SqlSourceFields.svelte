@@ -8,26 +8,23 @@
 <script lang="ts">
   import Button, { BUSY } from './Button.svelte';
   import { unreported } from './errors.svelte';
-  import { onDestroy } from 'svelte';
   import Field from './Field.svelte';
   import InlineError from './InlineError.svelte';
   import Advanced from './Advanced.svelte';
   import SqlConnectionFields from './SqlConnectionFields.svelte';
   import ValidatedField from './ValidatedField.svelte';
-  import { CaptureSession, groupToAsk } from './captureSession.svelte';
-  import { cellText, settled, valueAt } from './capture';
+  import SourceColumns, { shownColumns } from './SourceColumns.svelte';
+  import { ColumnRun, RUN_ROWS, seconds } from './columnRun.svelte';
   import { highlight } from '../../website/src/lib/highlight/highlight';
   import { mintSampleId } from './ids';
   import {
     errorText,
     LIMITS,
-    FIELD_TYPES,
     saveCapture,
     sqlStatement,
     type SourceDto,
     type SqlColumn,
     type SqlStatementsResult,
-    type SqlVerdict,
   } from './api';
   import {
     bindNotes,
@@ -62,13 +59,6 @@
   /** The port the database listens on when none is named. */
   const defaultPort = $derived(source.type === 'mysql' ? 3306 : 5432);
 
-  /** How many rows Run reads. */
-  const RUN_ROWS = 20;
-  /** How many of them the columns table shows. */
-  const SHOWN_ROWS = 3;
-  /** How long Run waits for a worker before it gives up. */
-  const RUN_SECS = 30;
-
   // The statement follows every edit. Asked again once typing pauses, and an answer that arrives after a later
   // question is dropped.
   let statements: SqlStatementsResult | null = $state(null);
@@ -84,28 +74,19 @@
     return () => clearTimeout(timer);
   });
 
-  let group = $state('');
-  groupToAsk((g) => (group = g));
+  const run = new ColumnRun('Run', (found) => {
+    const columns = uniqueInResult(found);
+    const next = afterRun(source.fields, source.mode, columns);
+    if (next.fields !== source.fields) {
+      source.fields = next.fields;
+      source.mode = next.mode;
+    }
+    return columns;
+  });
+  let ran = $derived(run.ran);
+  let columns = $derived(run.columns);
 
-  let runError = $state('');
-  const run = new CaptureSession((e) => (runError = e));
-  onDestroy(() => run.destroy());
-
-  /** What the last Run answered. Its capture is kept, so its rows can be saved as a sample, until the next Run. */
-  let columns: SqlColumn[] = $state([]);
-  let ran = $state<{
-    verdict?: SqlVerdict;
-    rows: unknown[][];
-    worker: string;
-    ms: number;
-    /** The query, mode and connection it ran: the verdict is that poll's only while they stand. */
-    with: string;
-  } | null>(null);
-  let started = 0;
-  let startedWith = '';
-  /** The session whose answer was read: a status polled again is not read twice. */
-  let read = '';
-
+  /** What Run's verdict holds for: the query, mode and connection it ran. */
   const runKey = () =>
     JSON.stringify([
       source.query,
@@ -121,104 +102,20 @@
     ]);
 
   async function startRun() {
-    runError = '';
-    // What an earlier Run found says nothing about this one's query.
-    ran = null;
-    columns = [];
-    failedRun = null;
     sampled = '';
-    await run.discard();
-    if (!group) {
-      runError = 'No worker group to run it: Run asks a worker in the source’s worker group.';
-      return;
-    }
-    started = performance.now();
-    startedWith = runKey();
-    await run.start({
-      group,
-      source: $state.snapshot(source) as SourceDto,
-      maxMatches: RUN_ROWS,
-      deadlineSecs: RUN_SECS,
-    });
+    await run.start($state.snapshot(source) as SourceDto, runKey());
   }
 
-  $effect(() => {
-    const status = run.status;
-    if (!status || !settled(status) || read === run.session) return;
-    read = run.session;
-    const ms = performance.now() - started;
-    const worker = status.workers[0]?.worker ?? '';
-    const failed = status.ended.map(([, end]) => end).find((end) => typeof end !== 'string');
-    if (failed) {
-      runError = failed.failed.trim();
-      failedRun = { worker, ms };
-    } else if (!status.sql) runError = 'No worker in the group answered.';
-    if (status.sql) adopt(status.sql.columns, status, worker, ms);
-  });
-
-  /** Where a Run that failed ran, for the line beside Run. */
-  let failedRun = $state<{ worker: string; ms: number } | null>(null);
-
-  /** Take what Run found: the columns, its rows, and the fields and mode they leave the source with (`afterRun`). */
-  function adopt(
-    found: SqlColumn[],
-    status: NonNullable<typeof run.status>,
-    worker: string,
-    ms: number,
-  ) {
-    found = uniqueInResult(found);
-    columns = found;
-    const rows = status.records.map(({ record }) => found.map((c) => valueAt(record, c.name)));
-    ran = {
-      verdict: status.sql?.verdict,
-      rows: rows.slice(0, RUN_ROWS),
-      worker,
-      ms,
-      with: startedWith,
-    };
-    const next = afterRun(source.fields, source.mode, found);
-    if (next.fields !== source.fields) {
-      source.fields = next.fields;
-      source.mode = next.mode;
-    }
-  }
-
-  let running = $derived(run.session !== '' && !(run.status && settled(run.status)));
   /** Whether the choices that follow from Run are shown: Run has answered, or the source already has them. */
   let opened = $derived(columns.length > 0 || source.fields.length > 0);
   let positional = $derived(
     source.mode.type === 'incrementing' || source.mode.type === 'updatedAt',
   );
 
-  /** The columns of the result as the table shows them: Run's, or before any Run, the declared fields. */
-  let shown: SqlColumn[] = $derived(
-    columns.length > 0
-      ? columns
-      : source.fields.map((f) => ({
-          name: f.name,
-          databaseType: '',
-          suggested: f.type,
-          unique: false,
-        })),
-  );
-  /** Whether the result reads more than one table, so a column says which it comes from. */
-  let joined = $derived(new Set(columns.flatMap((c) => (c.table ? [c.table] : []))).size > 1);
+  let shown: SqlColumn[] = $derived(shownColumns(columns, source.fields));
   let suggested = $derived(columns.length > 0 ? suggestMode(columns) : undefined);
 
   const typeOf = (name: string) => source.fields.find((f) => f.name === name)?.type;
-
-  /** Declare `name` as `type`, or stop reading it. A field keeps its place in the result's order. */
-  function setType(name: string, type: string) {
-    const rest = source.fields.filter((f) => f.name !== name);
-    if (type === 'off') {
-      source.fields = rest;
-      return;
-    }
-    const order = shown.map((c) => c.name);
-    source.fields = [...rest, { name, type }].sort(
-      (a, b) => order.indexOf(a.name) - order.indexOf(b.name),
-    );
-  }
 
   function pickMode(type: ModeType) {
     if (type !== source.mode.type) source.mode = switchMode(source.mode, type, shown);
@@ -264,32 +161,31 @@
   });
 
   /** Whether the verdict is the plan of the poll the page shows: nothing it depends on changed since Run. */
-  let checked = $derived(ran !== null && ran.with === runKey());
+  let checked = $derived(ran !== null && ran.of === runKey());
 
   let sampled = $state('');
   let saving = $state(false);
   async function saveSample() {
-    if (!run.session) return;
+    if (!run.capture.session) return;
     saving = true;
-    runError = '';
+    run.error = '';
     try {
-      const res = await saveCapture(run.session, mintSampleId(), source.id, { base: readAt });
-      if (!res.ok) runError = errorText(res.errors) || 'Could not save the rows.';
+      const res = await saveCapture(run.capture.session, mintSampleId(), source.id, {
+        base: readAt,
+      });
+      if (!res.ok) run.error = errorText(res.errors) || 'Could not save the rows.';
       else {
         // Without a read commit the save was checked against nothing, so it says nothing of what else moved.
         if (res.commit && readAt) onsaved?.(res.commit);
-        run.release();
+        run.capture.release();
         sampled = source.id;
       }
     } catch (e) {
-      runError = unreported(e);
+      run.error = unreported(e);
     } finally {
       saving = false;
     }
   }
-
-  const seconds = (ms: number) =>
-    ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`;
 </script>
 
 <SqlConnectionFields value={source} {defaultPort} farEnd="source">
@@ -376,30 +272,30 @@
     type="button"
     class={opened ? undefined : 'primary'}
     onclick={() => void startRun()}
-    disabled={running ? BUSY : ''}
+    disabled={run.running ? BUSY : ''}
   >
-    {running ? 'Running…' : 'Run'}
+    {run.running ? 'Running…' : 'Run'}
   </Button>
   <span class="dim">
-    {#if running}
-      Asking a worker in {group}…
+    {#if run.running}
+      Asking a worker in {run.group}…
     {:else if ran}
-      Ran on worker {ran.worker || '?'} in group {group} · {ran.rows.length} rows · {seconds(
+      Ran on worker {ran.worker || '?'} in group {run.group} · {ran.rows.length} rows · {seconds(
         ran.ms,
       )}
-    {:else if failedRun && runError}
-      Ran on worker {failedRun.worker || '?'} in group {group} · failed after {seconds(
-        failedRun.ms,
+    {:else if run.failed && run.error}
+      Ran on worker {run.failed.worker || '?'} in group {run.group} · failed after {seconds(
+        run.failed.ms,
       )}
     {:else}
-      Runs that, on a worker in {group ? `group ${group}` : 'the group'}.
+      Runs that, on a worker in {run.group ? `group ${run.group}` : 'the group'}.
     {/if}
   </span>
 </div>
-{#if runError}
+{#if run.error}
   <InlineError callout>
     <strong>Run failed.</strong>
-    {runError}{#if failedRun?.worker}{' '}(worker {failedRun.worker}{source.user
+    {run.error}{#if run.failed?.worker}{' '}(worker {run.failed.worker}{source.user
         ? `, as ${source.user}`
         : ''}){/if}. The query and the connection stay as they were; fix and run again.
   </InlineError>
@@ -589,52 +485,14 @@
     </Field>
   </Advanced>
 
-  <Field field="fields" label="columns, as fields of the record" group>
+  <SourceColumns
+    bind:fields={source.fields}
+    columns={shown}
+    rows={ran?.rows ?? []}
+    role={(name) => roleOf(source.mode, name)}
+  >
     {#snippet help()}Names and types come from the database. ▾ changes a type or turns a column off.{/snippet}
-    <div class="table">
-      <table>
-        <thead>
-          <tr>
-            {#each shown as c (c.name)}
-              {@const type = typeOf(c.name)}
-              {@const role = roleOf(source.mode, c.name)}
-              <th class:off={type === undefined}>
-                <span class="name">{c.name}</span>
-                {#if c.databaseType}<span class="dbtype"
-                    >{c.databaseType}{joined && c.table ? ` · ${c.table}` : ''}</span
-                  >{/if}
-                <span class="chips">
-                  <select
-                    class="chip"
-                    aria-label="{c.name} type"
-                    value={type ?? 'off'}
-                    onchange={(e) => setType(c.name, e.currentTarget.value)}
-                  >
-                    {#each FIELD_TYPES as t (t)}<option value={t}>{t}</option>{/each}
-                    <option value="off">off</option>
-                  </select>
-                  {#if role}<span class="role">{role}</span>{/if}
-                </span>
-              </th>
-            {/each}
-          </tr>
-        </thead>
-        {#if ran && columns.length > 0}
-          <tbody>
-            {#each ran.rows.slice(0, SHOWN_ROWS) as row, r (r)}
-              <tr>
-                {#each row as value, i (i)}
-                  <td class:off={typeOf(shown[i].name) === undefined} class:null={value === null}
-                    >{value === null || value === undefined ? 'null' : cellText(value)}</td
-                  >
-                {/each}
-              </tr>
-            {/each}
-          </tbody>
-        {/if}
-      </table>
-    </div>
-  </Field>
+  </SourceColumns>
 
   <Field label="what smeltr runs instead, on Run and on every poll" group>
     {@render statement()}
@@ -642,7 +500,7 @@
 
   {#if positional}
     <div class="run">
-      <Button type="button" onclick={() => void startRun()} disabled={running ? BUSY : ''}
+      <Button type="button" onclick={() => void startRun()} disabled={run.running ? BUSY : ''}
         >Run again</Button
       >
       <span class="dim">
@@ -675,7 +533,7 @@
     </Field>
   {/if}
 
-  {#if ran && run.session}
+  {#if ran && run.capture.session}
     <div class="run">
       <Button type="button" onclick={() => void saveSample()} disabled={saving ? BUSY : ''}
         >Save rows as sample</Button
@@ -690,9 +548,7 @@
 <style>
   input,
   select,
-  .statement,
-  td,
-  .name {
+  .statement {
     font-family: var(--mono);
   }
 
@@ -888,77 +744,5 @@
     .mode-cost {
       grid-column: 2;
     }
-  }
-
-  .table {
-    overflow-x: auto;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--field);
-  }
-
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: var(--text-note);
-    font-variant-numeric: tabular-nums;
-  }
-
-  th,
-  td {
-    text-align: left;
-    padding: 0.35rem 0.6rem;
-    border-bottom: 1px solid var(--border);
-    white-space: nowrap;
-    vertical-align: top;
-  }
-
-  tr:last-child td {
-    border-bottom: 0;
-  }
-
-  th {
-    font-weight: 400;
-  }
-
-  th .name {
-    display: block;
-    font-weight: 500;
-  }
-
-  th .dbtype {
-    display: block;
-    color: var(--dim);
-    font-size: var(--text-micro);
-  }
-
-  .chips {
-    display: flex;
-    gap: 0.4rem;
-    align-items: center;
-    margin-top: 0.2rem;
-  }
-
-  .chip {
-    padding: 0 0.2rem;
-    font-size: var(--text-micro);
-    width: auto;
-  }
-
-  th .role {
-    font-size: var(--text-micro);
-    font-weight: 700;
-    color: var(--accent);
-  }
-
-  th.off .name,
-  td.off {
-    color: var(--dim);
-    text-decoration: line-through;
-  }
-
-  td.null {
-    color: var(--dim);
-    font-style: italic;
   }
 </style>
