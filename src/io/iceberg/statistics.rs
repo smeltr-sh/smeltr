@@ -7,6 +7,9 @@
 //! same commit removes the entries it read. So one entry is listed, however many workers commit, and nothing is kept
 //! between commits. A snapshot has no entry when `countDistinctValues` is off or its file could not be written.
 //!
+//! A listed file that is missing or damaged can never be counted, so its entry is removed too, with a warning to
+//! recompute. After any other failure to read a file, its entry stays listed for the next commit.
+//!
 //! The catalog removes an entry by its snapshot, whatever file it names by then. A query engine may set a recomputed
 //! file on that snapshot after the destination read the table, so the commit then checks what it replaced.
 //!
@@ -27,6 +30,7 @@ use serde_json::{Value, json};
 
 use super::metadata::TableMetadata;
 use super::puffin::{self, Blob, BlobMetadata};
+use super::table::ReadFailure;
 use crate::io::files::DataFile;
 use crate::io::sketch::Sketch;
 
@@ -73,12 +77,12 @@ pub(crate) fn listed(metadata: &TableMetadata, from: Option<i64>) -> Vec<Entry> 
 }
 
 /// The entries of `replaced`, the metadata a commit replaced, that the commit removed without reading: each on the
-/// snapshot of an entry in `read`, and naming another file.
-pub(crate) fn unread<'a>(replaced: &'a TableMetadata, read: &[Entry]) -> Vec<&'a Value> {
+/// snapshot of an entry in `removed`, and naming another file.
+pub(crate) fn unread<'a>(replaced: &'a TableMetadata, removed: &[Entry]) -> Vec<&'a Value> {
     entries(replaced)
         .filter(|entry| {
             Entry::of(entry).is_some_and(|now| {
-                (read.iter()).any(|read| read.snapshot_id == now.snapshot_id && read.path != now.path)
+                (removed.iter()).any(|entry| entry.snapshot_id == now.snapshot_id && entry.path != now.path)
             })
         })
         .collect()
@@ -110,47 +114,67 @@ fn union<'a>(sketches: impl IntoIterator<Item = &'a CompactThetaSketch>) -> Comp
     union.to_sketch(true)
 }
 
-/// The column a theta blob counts, when `blob` is one of a single column.
-fn column(blob: &Blob) -> Option<i32> {
+/// The column `blob` counts and its sketch, when it is a theta sketch of a single column.
+fn sketch_of(blob: &Blob) -> Result<Option<Sketch>, String> {
     match blob.metadata.fields[..] {
-        [field_id] if blob.metadata.kind == THETA => Some(field_id),
-        _ => None,
+        [field_id] if blob.metadata.kind == THETA => {
+            let theta = CompactThetaSketch::deserialize(&puffin::uncompressed(blob)?)
+                .map_err(|e| format!("its sketch: {e}"))?;
+            Ok(Some(Sketch { field_id, theta }))
+        }
+        _ => Ok(None),
     }
-}
-
-fn sketch_of(blob: &Blob) -> Result<CompactThetaSketch, String> {
-    CompactThetaSketch::deserialize(&puffin::uncompressed(blob)?).map_err(|e| format!("its sketch: {e}"))
 }
 
 /// A snapshot's statistics file, before it is written.
 pub(crate) struct Next {
     pub(crate) blobs: Vec<Blob>,
-    /// The entries whose files the blobs were unioned from, which the snapshot's commit removes. Empty means the
-    /// table's counts begin with this commit.
-    pub(crate) read: Vec<Entry>,
+    /// The entries the snapshot's commit removes: those whose files the blobs were unioned from, and those whose files
+    /// are lost.
+    pub(crate) removed: Vec<Entry>,
+    /// For each listed file that could not be read, why. One that may be read later stays listed, still to be counted.
+    pub(crate) failures: Vec<ReadFailure>,
+}
+
+/// The blobs of the Puffin file `bytes`, each with its sketch if it is a theta sketch of a single column.
+fn blobs_of(bytes: &[u8]) -> Result<Vec<(Option<Sketch>, Blob)>, String> {
+    let blobs = puffin::read(bytes)?;
+    blobs.into_iter().map(|blob| Ok((sketch_of(&blob)?, blob))).collect()
 }
 
 /// The statistics file of snapshot `snapshot_id`, whose parent is `parent`: for each column, the union of `sketches`,
-/// the commit's own, and the column's sketch in each listed file, each read with `read`. Every other blob is kept as
-/// it is, the newest where two describe the same columns.
+/// the commit's own, and the column's sketch in each listed file `read` can read. Every other blob is kept as it is,
+/// the newest where two describe the same columns.
 pub(crate) fn next(
     metadata: &TableMetadata,
     parent: Option<i64>,
-    mut read: impl FnMut(&str) -> Result<Vec<Blob>, String>,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>, ReadFailure>,
     sketches: Vec<Sketch>,
     (snapshot_id, sequence_number): (i64, i64),
-) -> Result<Next, String> {
-    let listed = listed(metadata, parent);
-    let files = (listed.iter())
-        .map(|entry| read(&entry.path).map_err(|why| format!("{}: {why}", entry.path)))
-        .collect::<Result<Vec<_>, String>>()?;
+) -> Next {
+    let (mut files, mut removed, mut failures) = (Vec::new(), Vec::new(), Vec::new());
+    for entry in listed(metadata, parent) {
+        let damaged = |why: String| ReadFailure::Lost(format!("{}: {why}", entry.path));
+        match read(&entry.path).and_then(|bytes| blobs_of(&bytes).map_err(damaged)) {
+            Ok(blobs) => {
+                files.extend(blobs);
+                removed.push(entry);
+            }
+            Err(failure) => {
+                if matches!(failure, ReadFailure::Lost(_)) {
+                    removed.push(entry);
+                }
+                failures.push(failure);
+            }
+        }
+    }
     let mut columns: BTreeMap<i32, Vec<CompactThetaSketch>> = BTreeMap::new();
     let mut others: Vec<Blob> = Vec::new();
-    for blob in files.into_iter().flatten() {
+    for (sketch, blob) in files {
         let same =
             |other: &Blob| other.metadata.kind == blob.metadata.kind && other.metadata.fields == blob.metadata.fields;
-        match column(&blob) {
-            Some(field_id) => columns.entry(field_id).or_default().push(sketch_of(&blob)?),
+        match sketch {
+            Some(Sketch { field_id, theta }) => columns.entry(field_id).or_default().push(theta),
             None if others.iter().any(same) => {}
             None => others.push(blob),
         }
@@ -179,7 +203,11 @@ pub(crate) fn next(
         })
         .collect();
     blobs.extend(others);
-    Ok(Next { blobs, read: listed })
+    Next {
+        blobs,
+        removed,
+        failures,
+    }
 }
 
 /// The table's statistics entry for the Puffin `file`, written at `path`, of snapshot `snapshot_id`.
@@ -201,7 +229,7 @@ pub(crate) fn entry(snapshot_id: i64, path: &str, file: &puffin::File) -> Value 
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::{BTreeSet, HashMap, HashSet};
 
     use super::*;
     use crate::io::files::Partition;
@@ -245,6 +273,8 @@ mod tests {
         pub(super) snapshots: Vec<(i64, Option<i64>)>,
         pub(super) entries: BTreeMap<i64, String>,
         pub(super) files: HashMap<String, Vec<u8>>,
+        /// The paths the store does not answer for.
+        pub(super) unanswered: HashSet<String>,
     }
 
     impl Table {
@@ -292,7 +322,7 @@ mod tests {
 
         /// A data commit of `sketches` as snapshot `id` on the current one, with the statistics file `next` gives in
         /// the place of the entries it read.
-        pub(super) fn commit(&mut self, id: i64, sketches: Vec<Sketch>) -> Result<Next, String> {
+        pub(super) fn commit(&mut self, id: i64, sketches: Vec<Sketch>) -> Next {
             self.commit_while(id, sketches, |_| {})
         }
 
@@ -302,28 +332,32 @@ mod tests {
             id: i64,
             sketches: Vec<Sketch>,
             meanwhile: impl FnOnce(&mut Table),
-        ) -> Result<Next, String> {
-            let read = |path: &str| puffin::read(&self.files[path]);
-            let next = next(&self.metadata(), self.current(), read, sketches, (id, id))?;
+        ) -> Next {
+            let read = |path: &str| match self.files.get(path) {
+                _ if self.unanswered.contains(path) => Err(ReadFailure::Later(format!("{path}: no answer"))),
+                Some(bytes) => Ok(bytes.clone()),
+                None => Err(ReadFailure::Lost(format!("{path}: not found"))),
+            };
+            let next = next(&self.metadata(), self.current(), read, sketches, (id, id));
             meanwhile(self);
             let replaced = self.metadata();
             self.snapshot(id);
             self.set(id, next.blobs.clone());
-            for entry in &next.read {
+            for entry in &next.removed {
                 self.entries.remove(&entry.snapshot_id);
             }
-            for entry in unread(&replaced, &next.read) {
+            for entry in unread(&replaced, &next.removed) {
                 let Entry { snapshot_id, path } = Entry::of(entry).unwrap();
                 self.entries.insert(snapshot_id, path);
             }
-            Ok(next)
+            next
         }
 
         /// A statistics file of `sketches` alone, set on snapshot `id`: what another engine writes when it recomputes
         /// the statistics of a snapshot.
         pub(super) fn recompute(&mut self, id: i64, sketches: Vec<Sketch>) -> String {
             let unread = |_: &str| unreachable!("a table with no snapshot lists no file");
-            let alone = next(&Table::default().metadata(), None, unread, sketches, (id, id)).unwrap();
+            let alone = next(&Table::default().metadata(), None, unread, sketches, (id, id));
             self.set(id, alone.blobs)
         }
     }
@@ -342,15 +376,15 @@ mod tests {
     #[test]
     fn a_commit_adds_its_values_to_the_counts_the_table_holds() {
         let mut table = Table::default();
-        let first = table.commit(7, vec![sketch(1, 0..10), sketch(2, 0..5)]).unwrap();
+        let first = table.commit(7, vec![sketch(1, 0..10), sketch(2, 0..5)]);
         assert_eq!(
-            (ndv(&first.blobs, 1), ndv(&first.blobs, 2), first.read.len()),
+            (ndv(&first.blobs, 1), ndv(&first.blobs, 2), first.removed.len()),
             (Some("10"), Some("5"), 0)
         );
-        let second = table.commit(8, vec![sketch(1, 5..30)]).unwrap();
+        let second = table.commit(8, vec![sketch(1, 5..30)]);
         // Column 1 counts both commits; column 2, which this commit did not sketch, keeps its count.
         assert_eq!(
-            (ndv(&second.blobs, 1), ndv(&second.blobs, 2), second.read.len()),
+            (ndv(&second.blobs, 1), ndv(&second.blobs, 2), second.removed.len()),
             (Some("30"), Some("5"), 1)
         );
         assert!(second.blobs.iter().all(|b| b.metadata.snapshot_id == 8));
@@ -359,15 +393,15 @@ mod tests {
     #[test]
     fn a_commit_takes_the_place_of_every_entry_it_reads() {
         let mut table = Table::default();
-        table.commit(1, vec![sketch(1, 1000..1010)]).unwrap();
-        table.commit(2, vec![sketch(1, 1010..1020)]).unwrap();
+        table.commit(1, vec![sketch(1, 1000..1010)]);
+        table.commit(2, vec![sketch(1, 1010..1020)]);
         assert_eq!(table.entries.keys().collect::<Vec<_>>(), [&2]);
         // Another engine counts what the table held at snapshot 1, after a commit built on that snapshot's file.
         table.recompute(1, vec![sketch(1, 0..1010), sketch(9, 0..4)]);
-        let after = table.commit(3, vec![sketch(1, 1020..1030)]).unwrap();
+        let after = table.commit(3, vec![sketch(1, 1020..1030)]);
         // It counts every column either file holds, one this destination does not sketch among them.
         assert_eq!(
-            (ndv(&after.blobs, 1), ndv(&after.blobs, 9), after.read.len()),
+            (ndv(&after.blobs, 1), ndv(&after.blobs, 9), after.removed.len()),
             (Some("1030"), Some("4"), 2)
         );
         assert_eq!(table.entries.keys().collect::<Vec<_>>(), [&3]);
@@ -377,48 +411,43 @@ mod tests {
     fn an_entry_set_since_the_table_was_read_is_unread() {
         let mut table = Table::default();
         table.snapshot(1);
-        table.commit(2, vec![sketch(1, 0..10)]).unwrap();
+        table.commit(2, vec![sketch(1, 0..10)]);
         let (mut one, mut other) = (String::new(), String::new());
         // Two entries are set while the commit is made: one in the place of the entry it read, and one beside it.
-        table
-            .commit_while(3, vec![sketch(1, 10..20)], |table| {
-                one = table.recompute(2, vec![sketch(1, 0..50)]);
-                other = table.recompute(1, vec![sketch(1, 50..60)]);
-            })
-            .unwrap();
+        table.commit_while(3, vec![sketch(1, 10..20)], |table| {
+            one = table.recompute(2, vec![sketch(1, 0..50)]);
+            other = table.recompute(1, vec![sketch(1, 50..60)]);
+        });
         assert_eq!((&table.entries[&2], &table.entries[&1]), (&one, &other));
-        assert_eq!(ndv(&table.commit(4, Vec::new()).unwrap().blobs, 1), Some("60"));
+        assert_eq!(ndv(&table.commit(4, Vec::new()).blobs, 1), Some("60"));
         assert_eq!(table.entries.keys().collect::<Vec<_>>(), [&4]);
     }
 
     #[test]
     fn a_snapshot_without_statistics_is_passed_over() {
         let mut table = Table::default();
-        table.commit(1, vec![sketch(1, 0..10)]).unwrap();
+        table.commit(1, vec![sketch(1, 0..10)]);
         table.snapshot(2);
-        let next = table.commit(3, vec![sketch(1, 10..20)]).unwrap();
-        assert_eq!((ndv(&next.blobs, 1), next.read.len()), (Some("20"), 1));
+        let next = table.commit(3, vec![sketch(1, 10..20)]);
+        assert_eq!((ndv(&next.blobs, 1), next.removed.len()), (Some("20"), 1));
     }
 
     #[test]
     fn a_compressed_sketch_another_engine_wrote_is_unioned() {
         let mut table = Table::default();
-        table.commit(7, vec![sketch(1, 0..10)]).unwrap();
+        table.commit(7, vec![sketch(1, 0..10)]);
         let mut blobs = table.blobs(7);
         blobs[0].bytes = zstd::encode_all(&blobs[0].bytes[..], 3).unwrap();
         blobs[0].metadata.compression_codec = Some("zstd".into());
         table.set(7, blobs);
-        assert_eq!(
-            ndv(&table.commit(8, vec![sketch(1, 10..15)]).unwrap().blobs, 1),
-            Some("15")
-        );
+        assert_eq!(ndv(&table.commit(8, vec![sketch(1, 10..15)]).blobs, 1), Some("15"));
     }
 
     #[test]
     fn the_newest_blob_of_each_other_kind_and_column_is_kept_as_it_is() {
         let mut table = Table::default();
         table.snapshot(6);
-        table.commit(7, vec![sketch(1, 0..10)]).unwrap();
+        table.commit(7, vec![sketch(1, 0..10)]);
         let mut blobs = table.blobs(7);
         let mut other = blobs[0].clone();
         other.metadata.kind = "another-kind".into();
@@ -429,7 +458,7 @@ mod tests {
         blobs.push(other.clone());
         table.set(6, vec![older, elsewhere.clone()]);
         table.set(7, blobs);
-        let next = table.commit(8, vec![sketch(1, 10..15)]).unwrap();
+        let next = table.commit(8, vec![sketch(1, 10..15)]);
         let kept: Vec<_> = (next.blobs[1..].iter())
             .map(|b| (&b.metadata.fields, &b.bytes))
             .collect();
@@ -443,17 +472,50 @@ mod tests {
     }
 
     #[test]
-    fn a_sketch_that_cannot_be_read_is_an_error_that_names_its_file() {
+    fn a_file_the_store_does_not_answer_for_stays_listed_until_it_is_counted() {
         let mut table = Table::default();
-        table.commit(7, vec![sketch(1, 0..10)]).unwrap();
-        let mut blobs = table.blobs(7);
-        blobs[0].bytes = b"no sketch".to_vec();
-        table.set(7, blobs);
-        assert!(table.commit(8, vec![sketch(1, 10..15)]).is_err());
-        let path = table.entries[&7].clone();
-        table.files.insert(path.clone(), b"no file".to_vec());
-        let why = table.commit(8, vec![sketch(1, 10..15)]).err().unwrap();
-        assert!(why.starts_with(&path), "{why}");
+        table.commit(1, vec![sketch(1, 0..10)]);
+        let path = table.entries[&1].clone();
+        table.unanswered.insert(path.clone());
+        let next = table.commit(2, vec![sketch(1, 10..15)]);
+        assert_eq!(ndv(&next.blobs, 1), Some("5"));
+        assert!(
+            matches!(&next.failures[..], [ReadFailure::Later(why)] if why.starts_with(&path)),
+            "{:?}",
+            next.failures
+        );
+        assert_eq!(table.entries.keys().collect::<Vec<_>>(), [&1, &2]);
+
+        table.unanswered.clear();
+        let next = table.commit(3, vec![sketch(1, 15..20)]);
+        assert_eq!((ndv(&next.blobs, 1), next.failures.len()), (Some("20"), 0));
+        assert_eq!(table.entries.keys().collect::<Vec<_>>(), [&3]);
+    }
+
+    #[test]
+    fn a_missing_or_damaged_file_is_dropped_and_every_other_is_counted() {
+        for damage in ["missing", "no Puffin file", "no sketch"] {
+            let mut table = Table::default();
+            table.commit(1, vec![sketch(1, 0..10)]);
+            let path = table.entries[&1].clone();
+            let mut blobs = table.blobs(1);
+            blobs[0].bytes = b"no sketch".to_vec();
+            match damage {
+                "missing" => table.files.remove(&path),
+                "no sketch" => table.files.insert(path.clone(), puffin::write(blobs).bytes),
+                _ => table.files.insert(path.clone(), b"no Puffin file".to_vec()),
+            };
+            table.snapshot(2);
+            table.recompute(2, vec![sketch(1, 0..15)]);
+            let next = table.commit(3, vec![sketch(1, 15..20)]);
+            assert_eq!(ndv(&next.blobs, 1), Some("20"), "{damage}");
+            assert!(
+                matches!(&next.failures[..], [ReadFailure::Lost(why)] if why.starts_with(&path)),
+                "{damage}: {:?}",
+                next.failures
+            );
+            assert_eq!(table.entries.keys().collect::<Vec<_>>(), [&3], "{damage}");
+        }
     }
 
     #[test]
@@ -479,7 +541,7 @@ mod tests {
     #[test]
     fn an_entry_names_each_blob_as_the_spec_does() {
         let mut table = Table::default();
-        let blobs = table.commit(7, vec![sketch(3, 0..4)]).unwrap().blobs;
+        let blobs = table.commit(7, vec![sketch(3, 0..4)]).blobs;
         let written = puffin::write(blobs);
         let entry = entry(7, "s3://b/t/metadata/x.stats", &written);
         assert_eq!(
@@ -549,9 +611,12 @@ mod tests {
                     // This destination's commit, from any worker: none keeps anything between commits. Another engine
                     // may recompute statistics after the table was read for it.
                     0..=2 => {
-                        let read = paths(&table);
+                        let mut read = paths(&table);
+                        read.retain(|path| !table.unanswered.contains(path));
                         let mut expected = rows.clone();
-                        read.iter().for_each(|path| expected.extend(&truth.covers[path]));
+                        read.iter()
+                            .filter(|path| table.files.contains_key(*path))
+                            .for_each(|path| expected.extend(&truth.covers[path]));
                         let mut unread = Vec::new();
                         let next = table.commit_while(id, vec![sketch(1, rows.iter().copied())], |table| {
                             if rng.chance(3) {
@@ -559,10 +624,14 @@ mod tests {
                             }
                             unread = paths(table);
                             unread.retain(|path| !read.contains(path));
-                        })?;
-                        if !unread.is_empty() {
+                        });
+                        if unread.iter().any(|path| !table.unanswered.contains(path)) {
                             reached.push("recomputed while a commit was made");
                         }
+                        reached.extend(next.failures.iter().map(|failure| match failure {
+                            ReadFailure::Lost(_) => "a missing file dropped",
+                            ReadFailure::Later(_) => "a file without an answer kept",
+                        }));
                         let own = table.entries[&id].clone();
                         let counts = counted(&table, &own);
                         if counts != expected.len() {
@@ -573,7 +642,7 @@ mod tests {
                         if now != left {
                             return Err(format!("after snapshot {id} {now:?} are listed, not {left:?}"));
                         }
-                        reached.push(match next.read.len() {
+                        reached.push(match next.removed.len() {
                             0 => "counts begun",
                             1 => "one file read",
                             _ => "several files read",
@@ -581,6 +650,21 @@ mod tests {
                         truth.covers.insert(own, expected);
                         held.extend(&rows);
                         truth.holds.insert(id, held);
+                    }
+                    // A listed file goes missing, or the store does not answer for it until the next such time.
+                    3 if rng.chance(2) => {
+                        if !table.unanswered.is_empty() {
+                            reached.push("the store answers again");
+                        }
+                        table.unanswered.clear();
+                        let Some(path) = paths(&table).into_iter().next() else {
+                            continue;
+                        };
+                        if rng.chance(2) {
+                            table.files.remove(&path);
+                        } else {
+                            table.unanswered.insert(path);
+                        }
                     }
                     // Another engine's insert: its file is the newest one unioned with its own rows.
                     3 => {
@@ -621,6 +705,9 @@ mod tests {
                 "one file read",
                 "several files read",
                 "recomputed while a commit was made",
+                "a missing file dropped",
+                "a file without an answer kept",
+                "the store answers again",
                 "another engine's insert",
                 "a snapshot without statistics",
                 "the current snapshot recomputed",

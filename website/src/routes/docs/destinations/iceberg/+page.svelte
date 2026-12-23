@@ -305,8 +305,15 @@
       Smeltr stores the counts in the table’s
       <a href="https://iceberg.apache.org/spec/#table-statistics">statistics</a>.
     </li>
-    <li>Smeltr counts the first 100 top-level columns that are not structs, lists or maps.</li>
-    <li>Counts are estimates. Deleted rows stay counted until you recompute the statistics.</li>
+    <li>
+      Smeltr counts distinct values in up to 100 top-level columns, in table order. It skips
+      structs, lists, maps, variants, geometries and geographies.
+    </li>
+    <li>Counts are estimates.</li>
+    <li>
+      Deleted rows stay counted. To remove them, recompute the statistics when Smeltr is not
+      committing to the table. A commit made during the recompute brings them back into the counts.
+    </li>
     <li>If another tool adds rows without updating the statistics, recompute the statistics.</li>
     <li>
       If you roll the table back to an older snapshot, recompute the statistics. Only the current
@@ -445,6 +452,26 @@
     <dd>
       The rows are written. Check that the destination can read and write the table’s metadata path.
       Then recompute the table’s statistics, because the counts do not include that commit’s rows.
+    </dd>
+    <dt>
+      <strong
+        >recompute the table's statistics with a query engine, in Trino with ANALYZE: a statistics
+        file is missing or damaged, so the distinct-value counts are too low</strong
+      >
+    </dt>
+    <dd>
+      Recompute the table’s statistics once with your query engine. The rows are written. Smeltr no
+      longer uses the missing or damaged file.
+    </dd>
+    <dt>
+      <strong
+        >a statistics file of the table could not be read, so the distinct-value counts are too low
+        until a later commit reads it</strong
+      >
+    </dt>
+    <dd>
+      If this warning repeats, check that the destination can read the table’s metadata path. The
+      rows are written. Each commit tries to read the file again.
     </dd>
     <dt>
       <strong

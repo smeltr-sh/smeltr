@@ -1960,9 +1960,7 @@ fn counted_as_written(
         .ok_or("the table has no id column")?
         .id;
     let blobs = puffin::read(&get(path)?).map_err(|e| format!("{path}: {e}"))?;
-    let Some(blob) = blobs.iter().find(|b| b.metadata.fields == [id]) else {
-        return Ok(());
-    };
+    let blob = (blobs.iter().find(|b| b.metadata.fields == [id])).ok_or(format!("{path}: no sketch of id"))?;
     let ndv: f64 = (blob.metadata.properties.get("ndv").and_then(|n| n.parse().ok()))
         .ok_or(format!("{path}: the sketch of id has no ndv"))?;
     // A sketch is exact up to its 4096 entries, and within a few percent past them.
