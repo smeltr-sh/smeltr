@@ -28,9 +28,26 @@ use crate::io::sort::Sorter;
 use crate::io::table::Maintenance;
 use crate::memory_bank::MemoryGrant;
 
+/// Files of a group, rewritten and not yet committed.
+struct Replacement<'a> {
+    replaced: &'a [Listed],
+    /// None when every row of them was deleted.
+    files: Vec<DataFileEntry>,
+}
+
+/// How a commit of replacements ended.
+enum Committed {
+    Yes,
+    /// Another writer changed one of the replaced files first.
+    Changed,
+    /// Other writers' commits came first for as long as a commit may take.
+    Behind,
+}
+
 impl IcebergMaintainer {
-    /// Rewrites the table's small files as `maintenance` says, each group in a snapshot of its own. Gives how many
-    /// groups were rewritten. When a group fails, tries every other group, then gives the first failure as Err.
+    /// Rewrites the table's small files as `maintenance` says, and commits the groups rewritten each time their new files
+    /// add up to the target file size, so a table of many partitions takes few commits. Gives how many groups were
+    /// rewritten. When a group fails, tries every other group, then gives the first failure as Err.
     pub(super) fn compact(&mut self, fit: &mut Fit, maintenance: Maintenance) -> Result<usize, String> {
         let Some(read) = fit.metadata.current_snapshot().cloned() else {
             return Ok(0);
@@ -49,7 +66,8 @@ impl IcebergMaintainer {
             false => group.len(),
         };
         let groups: Vec<&[Listed]> = groups.iter().flat_map(|group| group.chunks(most(group))).collect();
-        let (mut rewritten, mut failed) = (0, None);
+        let mut batch: Vec<Replacement> = Vec::new();
+        let mut done = Vec::new();
         for mut group in groups {
             // A sorted file left over alone waits for the next run.
             while (group.first()).is_some_and(|file| group.len() >= fit.fewest(fit.sorted(file))) {
@@ -57,34 +75,38 @@ impl IcebergMaintainer {
                     .map(|file| deletes.of(file))
                     .collect::<Result<Vec<_>, _>>();
                 match applying.and_then(|applying| self.rewrite(fit, &read, group, &applying)) {
-                    Ok((files, committed)) => {
-                        rewritten += usize::from(committed);
-                        group = &group[files..];
+                    Ok(replacement) => {
+                        group = &group[replacement.replaced.len()..];
+                        batch.push(replacement);
                     }
                     // A group that fails does not stop the others.
                     Err(why) => {
-                        failed = failed.or(Some(why));
+                        done.push(Err(why));
                         break;
                     }
                 }
+                let bytes = batch.iter().flat_map(|r| &r.files).map(|f| f.file_size_in_bytes as u64);
+                if bytes.sum::<u64>() >= target {
+                    done.push(self.commit(fit, &read, &std::mem::take(&mut batch)));
+                }
             }
         }
+        done.push(self.commit(fit, &read, &batch));
         // The listed files are given back only once every group is rewritten or skipped.
         drop(held);
-        failed.map_or(Ok(rewritten), Err)
+        done.into_iter().sum()
     }
 
-    /// Rewrites the first files of `group`, read in `read`, without the rows that `deletes` delete, and commits the new
-    /// files in their place: one, or several sorted ones when the table has a sort order and a file of the group is not
-    /// in it. Gives how many files it rewrote ([`Rewritten::inputs`]), and whether the commit
-    /// succeeded: false when another writer changed one of the files first.
-    fn rewrite(
-        &mut self,
-        fit: &mut Fit,
+    /// Rewrites the first files of `group`, read in `read`, as many as one rewrite takes ([`Rewritten::inputs`]), without
+    /// the rows that `deletes` delete: into one file, or into several sorted ones when the table has a sort order and a
+    /// file of the group is not in it.
+    fn rewrite<'a>(
+        &self,
+        fit: &Fit,
         read: &Snapshot,
-        group: &[Listed],
+        group: &'a [Listed],
         deletes: &[Vec<&Listed>],
-    ) -> Result<(usize, bool), String> {
+    ) -> Result<Replacement<'a>, String> {
         let lineage = fit.metadata.next_row_id().is_some();
         let (written, _) = with_field_ids(&ArrowSchema::empty(), &fit.schema)?;
         let mut fields: Vec<Field> = written.fields().iter().map(|f| f.as_ref().clone()).collect();
@@ -129,41 +151,67 @@ impl IcebergMaintainer {
             Some(sorter) if !in_order => rewrite.sort(|| writer().sorted_by(sorter.clone()))?,
             _ => vec![rewrite.write(writer())?],
         };
-        let group = &group[..written.first().map_or(group.len(), |file| file.inputs)];
-        let order = fit.order.id;
-        let uris: Vec<String> = written.iter().map(|file| fit.location.at(&file.key)).collect();
-        let inputs: HashSet<&str> = group.iter().map(|f| f.entry.file_path.as_str()).collect();
+        let taken = written.first().map_or(group.len(), |file| file.inputs);
+        let files = (written.iter().filter(|file| file.rows > 0))
+            .map(|file| {
+                let mut entry = DataFileEntry::added(
+                    // The commit's own takes its place.
+                    read.snapshot_id,
+                    fit.location.at(&file.key),
+                    group[0].entry.partition.clone(),
+                    file.rows as i64,
+                    file.size as i64,
+                    manifest::stats(&file.metadata, &fit.schema, &fit.metrics),
+                );
+                entry.sequence_number = Some(read.sequence_number);
+                entry.sort_order_id = file.sorted.then_some(fit.order.id);
+                entry
+            })
+            .collect();
+        Ok(Replacement {
+            replaced: &group[..taken],
+            files,
+        })
+    }
+
+    /// Commits `batch`, rewritten from `read`, in one snapshot. When another writer changed one of its files first, commits
+    /// each replacement in a snapshot of its own, so only the changed group is left as it is. Gives how many were
+    /// committed.
+    fn commit(&mut self, fit: &mut Fit, read: &Snapshot, batch: &[Replacement]) -> Result<usize, String> {
+        match self.commit_together(fit, read, batch)? {
+            Committed::Yes => Ok(batch.len()),
+            Committed::Changed if batch.len() > 1 => {
+                let each: Vec<_> = batch.chunks(1).map(|one| self.commit(fit, read, one)).collect();
+                each.into_iter().sum()
+            }
+            Committed::Changed | Committed::Behind => Ok(0),
+        }
+    }
+
+    fn commit_together(&mut self, fit: &mut Fit, read: &Snapshot, batch: &[Replacement]) -> Result<Committed, String> {
+        let Some(first) = batch.first() else {
+            return Ok(Committed::Yes);
+        };
+        let spec_id = first.replaced[0].spec_id;
+        let replaced: HashSet<&str> = (batch.iter().flat_map(|r| r.replaced))
+            .map(|file| file.entry.file_path.as_str())
+            .collect();
+        let mut files: Vec<DataFileEntry> = batch.iter().flat_map(|r| r.files.iter().cloned()).collect();
         let mut retry = Retry::new(Instant::now(), fit.objects.stall_after);
         loop {
             let snapshot_id = snapshot_id();
-            // A group whose rows were all deleted is replaced by no file.
-            let entries: Vec<DataFileEntry> = (written.iter().zip(&uris))
-                .filter(|(file, _)| file.rows > 0)
-                .map(|(file, uri)| {
-                    let mut entry = DataFileEntry::added(
-                        snapshot_id,
-                        uri.clone(),
-                        group[0].entry.partition.clone(),
-                        file.rows as i64,
-                        file.size as i64,
-                        manifest::stats(&file.metadata, &fit.schema, &fit.metrics),
-                    );
-                    entry.sequence_number = Some(read.sequence_number);
-                    entry.sort_order_id = file.sorted.then_some(order);
-                    entry
-                })
-                .collect();
-            let Some(snapshot) = fit.replace(snapshot_id, read, &inputs, &entries, group)? else {
-                return Ok((group.len(), false));
+            files.iter_mut().for_each(|file| file.snapshot_id = Some(snapshot_id));
+            let Some(snapshot) = fit.replace(snapshot_id, read, spec_id, &replaced, &files)? else {
+                return Ok(Committed::Changed);
             };
             let statistics = fit.statistics(&self.subject, &self.config, &snapshot, &[]);
             match fit.commit_snapshot(&mut self.catalog, &self.subject, &self.config, snapshot, statistics) {
-                Ok(()) => return Ok((group.len(), true)),
+                Ok(()) => return Ok(Committed::Yes),
                 Err(CommitFailure::Conflict) => {}
                 Err(CommitFailure::Unknown(why) | CommitFailure::Failed(why)) => return Err(why),
             }
             let Some(wait) = retry.next(&CommitError::Conflict, Instant::now()) else {
-                return Ok((group.len(), false));
+                return Ok(Committed::Behind);
             };
             std::thread::sleep(wait);
             *fit = self.read()?;
@@ -193,17 +241,17 @@ impl Fit {
         Ok((live, held))
     }
 
-    /// The snapshot `snapshot_id` on the table's current one, with `entries` in place of the
-    /// files `inputs` names and the deletion vectors of them. The result is None when one of `inputs` is no longer
+    /// The snapshot `snapshot_id` on the table's current one, with `files` in place of the files `replaced` names, all of
+    /// the partition spec `spec_id`, and the deletion vectors of them. The result is None when one of `replaced` is no longer
     /// live, or another writer added a position delete that may name one since `read`: rewriting it would lose that
     /// delete.
     fn replace(
         &self,
         snapshot_id: i64,
         read: &Snapshot,
-        inputs: &HashSet<&str>,
-        entries: &[DataFileEntry],
-        group: &[Listed],
+        spec_id: i32,
+        replaced: &HashSet<&str>,
+        files: &[DataFileEntry],
     ) -> Result<Option<Snapshot>, String> {
         let Some(parent) = self.metadata.current_snapshot() else {
             return Ok(None);
@@ -215,38 +263,38 @@ impl Fit {
                 .find(|s| s.spec_id == id)
                 .ok_or_else(|| format!("the table has no partition spec {id}"))
         };
-        // The group's own spec: another writer may have changed the table's default since `read`.
-        let mut manifests = match entries {
+        // The files' own spec: another writer may have changed the table's default since `read`.
+        let mut manifests = match files {
             [] => Vec::new(),
-            _ => vec![self.put_manifest(spec_of(group[0].spec_id)?, snapshot_id, entries)?],
+            _ => vec![self.put_manifest(spec_of(spec_id)?, snapshot_id, files)?],
         };
         let (mut found, mut removed) = (0, Vec::new());
         for m in list {
-            let listed = manifest::read_manifest(&self.get(&m.manifest_path, &mut held)?, &m)?;
+            let entries = manifest::read_manifest(&self.get(&m.manifest_path, &mut held)?, &m)?;
             let names = |e: &DataFileEntry| match e.content {
-                FileContent::Data => inputs.contains(e.file_path.as_str()),
+                FileContent::Data => replaced.contains(e.file_path.as_str()),
                 // A deletion vector of a rewritten file is deleted with it.
                 _ => {
                     e.content_offset.is_some()
-                        && (e.referenced_data_file.as_deref()).is_some_and(|f| inputs.contains(f))
+                        && (e.referenced_data_file.as_deref()).is_some_and(|f| replaced.contains(f))
                 }
             };
-            for e in listed.iter().filter(|e| e.status != Status::Deleted) {
+            for e in entries.iter().filter(|e| e.status != Status::Deleted) {
                 let newer = e.sequence_number.is_some_and(|s| s > read.sequence_number);
                 if e.content == FileContent::PositionDeletes
                     && newer
-                    && (e.referenced_data_file.as_deref()).is_none_or(|f| inputs.contains(f))
+                    && (e.referenced_data_file.as_deref()).is_none_or(|f| replaced.contains(f))
                 {
                     return Ok(None);
                 }
-                found += usize::from(e.content == FileContent::Data && inputs.contains(e.file_path.as_str()));
+                found += usize::from(e.content == FileContent::Data && replaced.contains(e.file_path.as_str()));
             }
-            if !listed.iter().any(|e| e.status != Status::Deleted && names(e)) {
+            if !entries.iter().any(|e| e.status != Status::Deleted && names(e)) {
                 manifests.push(m);
                 continue;
             }
             let spec = spec_of(m.partition_spec_id)?;
-            let rewritten: Vec<DataFileEntry> = manifest::merge(listed, snapshot_id)
+            let rewritten: Vec<DataFileEntry> = manifest::merge(entries, snapshot_id)
                 .into_iter()
                 .map(|mut e| {
                     if names(&e) {
@@ -258,10 +306,10 @@ impl Fit {
                 .collect();
             manifests.push(self.put_manifest(spec, snapshot_id, &rewritten)?);
         }
-        if found != group.len() {
+        if found != replaced.len() {
             return Ok(None);
         }
-        let summary = self.summary("replace", spec_of(group[0].spec_id)?, entries, &removed)?;
+        let summary = self.summary("replace", spec_of(spec_id)?, files, &removed)?;
         self.snapshot_of(snapshot_id, manifests, summary).map(Some)
     }
 }
@@ -1243,6 +1291,90 @@ pub(super) mod tests {
         let live = live_files(&committer);
         assert_eq!(data_of(&live, "a").len(), 2, "both files stay");
         assert_eq!(live.len(), 3, "and the other writer's deletion vector");
+    }
+
+    #[test]
+    fn groups_are_committed_together_until_their_files_add_up_to_the_target() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let store = Arc::new(InMemory::new());
+        let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
+        let hosts = ["a", "b", "c", "d"];
+        let snapshots = || fake.lock().table.as_ref().unwrap().snapshots.len();
+        // Ids no codec shrinks much: about 80 kB in each file.
+        let mut rng = crate::fuzz::Rng::seeded(1);
+        let mut small_files = |committer: &mut IcebergCommitter| {
+            for host in hosts {
+                for _ in 0..2 {
+                    let ids: Vec<i64> = (0..10_000).map(|_| rng.next_u64() as i64).collect();
+                    commit_rows(committer, &store, host, &ids);
+                }
+            }
+        };
+        small_files(&mut committer);
+        let before = snapshots();
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(4));
+        assert_eq!(snapshots(), before + 1, "four partitions in one snapshot");
+        let live = live_files(&committer);
+        assert_eq!(live.len(), 4);
+        for host in hosts {
+            assert_eq!(data_of(&live, host)[0].record_count, 20_000);
+        }
+
+        // Two partitions' new files, of about 160 kB each, add up to this. A partition's file from before is not small.
+        let target = ("write.target-file-size-bytes".to_string(), "200000".to_string());
+        fake.lock().table.as_mut().unwrap().properties.extend([target]);
+        committer.reopen().unwrap();
+        small_files(&mut committer);
+        let before = snapshots();
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(4));
+        assert_eq!(snapshots(), before + 2, "two partitions in each snapshot");
+        assert_eq!(live_files(&committer).len(), 8);
+    }
+
+    #[test]
+    fn a_group_another_writer_changes_meanwhile_does_not_hold_back_those_committed_with_it() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &["host"]);
+        let mut committer = committer(&url, &config, &record, &store);
+        commit_rows(&mut committer, &store, "a", &[1]);
+        commit_rows(&mut committer, &store, "a", &[2]);
+        let changed = commit_rows(&mut committer, &store, "b", &[3, 4]);
+        commit_rows(&mut committer, &store, "b", &[5]);
+        commit_rows(&mut committer, &store, "c", &[6]);
+        commit_rows(&mut committer, &store, "c", &[7]);
+        {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().unwrap();
+            table.format_version = 3;
+            table.next_row_id = Some(100);
+        }
+        let mut maintainer = committer.maintainer();
+        let mut fit = maintainer.read().unwrap();
+        // The maintainer read the table before the other writer's delete.
+        let mut other = self::committer(&url, &config, &record, &store);
+        let deletes = deletion_vector(&other, host("b"), &changed, &[0]);
+        commit_deletes(&mut other, &store, vec![deletes]);
+
+        assert_eq!(maintainer.compact(&mut fit, Maintenance::Daily), Ok(2));
+
+        committer.reload().unwrap();
+        let live = live_files(&committer);
+        assert_eq!(
+            ["a", "b", "c"].map(|host| data_of(&live, host).len()),
+            [1, 2, 1],
+            "only host b's files stay"
+        );
+        // The next run reads that delete.
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
+        let live = live_files(&committer);
+        let mut ids = rows(&committer, &store, &data_of(&live, "b")[0].file_path)["id"].clone();
+        ids.sort();
+        assert_eq!(ids, [Some(4), Some(5)]);
     }
 
     #[test]
