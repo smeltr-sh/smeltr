@@ -251,7 +251,7 @@ fn adds_filters(table: Arc<Mutex<IcebergCommitter>>, config: IcebergDestinationC
     Box::new(move |columns| {
         let mut held = table.lock();
         if let Err(why) = held.add_filters(columns) {
-            tracing::warn!(name: "bloom_filters_not_added", target: "destinations", destination = %held.subject, table = %config.table.name, columns = ?columns, error = %why, "bloom filters could not be added to an Iceberg table, so its new files are written without them; the destination tries again when it next opens the table");
+            tracing::warn!(name: "bloom_filters_not_added", target: "destinations", destination = %held.subject, table = %config.table.name, properties = ?held.missing_filters(columns).keys(), error = %why, "bloom filters could not be added to an Iceberg table, so its new files are written without them; the destination tries again when it next opens the table");
         }
         WriteSettings::of(&held.fit.metadata.properties, &config).options
     })
@@ -1218,6 +1218,14 @@ impl IcebergCommitter {
         self.file_schema(schema)
     }
 
+    /// The properties the table does not set of those that ask for a bloom filter on each of `columns`.
+    fn missing_filters(&self, columns: &BTreeSet<String>) -> BTreeMap<String, String> {
+        let set = &self.fit.metadata.properties;
+        (filters_on(columns).into_iter())
+            .filter(|(key, _)| !set.contains_key(key))
+            .collect()
+    }
+
     /// Asks the table for a bloom filter on each of `columns`, when `evolve schema` lets the destination change the
     /// table. A column whose property the table already sets keeps it, on or off. Err when the table is gone, replaced,
     /// or no longer fits (`fits`), or the catalog did not take the change.
@@ -1229,17 +1237,16 @@ impl IcebergCommitter {
         loop {
             // Another writer may have set one since the table was last read.
             self.reload()?;
-            let mut filters = filters_on(columns);
-            filters.retain(|key, _| !self.fit.metadata.properties.contains_key(key));
+            let filters = self.missing_filters(columns);
             if filters.is_empty() {
                 return Ok(());
             }
             let table = &self.config.table;
             let requirements = [Requirement::TableUuid(self.fit.metadata.table_uuid.clone())];
-            let updates = [Update::SetProperties(filters)];
+            let updates = [Update::SetProperties(filters.clone())];
             let error = match (self.catalog).commit(&table.namespace, &table.name, &requirements, &updates) {
                 Ok(committed) => {
-                    tracing::info!(name: "bloom_filters_added", target: "destinations", destination = %self.subject, table = %table.name, columns = ?columns, "an Iceberg table's new files carry the bloom filters its rows name");
+                    tracing::info!(name: "bloom_filters_added", target: "destinations", destination = %self.subject, table = %table.name, properties = ?filters.keys(), "an Iceberg table's new files carry the bloom filters its rows name");
                     self.fit.metadata = committed.metadata;
                     self.fit.metadata_location = Some(committed.metadata_location);
                     return Ok(());
@@ -2750,20 +2757,25 @@ mod tests {
         let add = adds_filters(table.clone(), config);
         let asked = |column: &str| {
             let mut options = None;
-            let columns = BTreeSet::from([column.to_string()]);
+            // The table sets `a` from the first call on.
+            let columns = BTreeSet::from(["a".to_string(), column.to_string()]);
             let said = crate::logs::said(|| options = Some(add(&columns)));
             let filter = options
                 .unwrap()
                 .bloom_filter_properties(&ColumnPath::from(column))
                 .is_some();
-            let names: Vec<_> = said.into_iter().map(|(_, _, name, _)| name).collect();
-            (filter, names)
+            let named = said.into_iter().map(|(_, _, name, fields)| {
+                let properties = fields.into_iter().find(|(field, _)| field == "properties");
+                (name, properties.unwrap().1)
+            });
+            (filter, named.collect::<Vec<_>>())
         };
+        let logged = |name: &str, column: &str| vec![(name.to_string(), format!("[\"{BLOOM_FILTER}{column}\"]"))];
 
         fake.lock().faults = vec![Fault::Refused];
-        assert_eq!(asked("a"), (true, vec!["bloom_filters_added".into()]));
+        assert_eq!(asked("a"), (true, logged("bloom_filters_added", "a")));
         fake.lock().faults = vec![Fault::Denied];
-        assert_eq!(asked("b"), (false, vec!["bloom_filters_not_added".into()]));
+        assert_eq!(asked("b"), (false, logged("bloom_filters_not_added", "b")));
         let files = [file(&table.lock(), &[], 1)];
         table.lock().commit(&files).unwrap();
     }
