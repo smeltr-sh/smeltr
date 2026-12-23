@@ -131,7 +131,7 @@ time = { version = "0.3.55", default-features = false, features = ["std"] }
 # same subject apart. The `-aws` half of the name is the backend, the same AWS-LC every other signature check goes
 # through; the plain `verify` is the same code over `ring`.
 x509-parser = { version = "0.18.1", default-features = false, features = ["verify-aws"] }
-axum-server = { version = "0.8.0", default-features = false, features = ["tls-rustls-no-provider"] }
+axum-server = { version = "0.9.2", default-features = false, features = ["tls-rustls-no-provider"] }
 # The ACME client behind a certificate the leader orders for itself (`leader::acme`). `fips` signs its requests
 # through the same AWS-LC module as everything else; its HTTP goes through the reqwest below rather than its own
 # hyper, so what it trusts is what every other client of this process trusts.
@@ -140,8 +140,6 @@ instant-acme = { version = "0.8.5", default-features = false, features = ["fips"
 # told to look. The system's resolver finds those nameservers; nothing else here speaks DNS.
 hickory-resolver = { version = "0.26.3", default-features = false, features = ["system-config", "tokio"] }
 bytes = "1"
-# Named for the timer the leader's listener hands hyper: without one, hyper's header-read timeout is no timeout.
-hyper-util = { version = "0.1.21", default-features = false, features = ["tokio", "server-auto"] }
 
 # Named so `main` can install AWS-LC as the process's one rustls backend. `fips` is what holds every cipher
 # suite and key-exchange group this process offers inside the module's validation boundary: the feature drops the
