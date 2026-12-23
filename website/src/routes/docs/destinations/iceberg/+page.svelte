@@ -336,6 +336,19 @@
     sort order that starts with that column. Each file then keeps rows with the same value together,
     which can let a query engine read less of the file.
   </p>
+  <p>Before you set a sort order, check what it costs:</p>
+  <ul>
+    <li>Sorting uses more worker CPU.</li>
+    <li>
+      Keep <code>maintainTable</code> on, or have another tool compact the files. Smeltr sorts each
+      file in memory, which makes the files smaller. <a href="#maintenance">Compaction</a> then merges
+      them into larger sorted files.
+    </li>
+    <li>
+      Compaction does not sort files that are not in the table’s current sort order, such as files
+      written before you set or changed it. To sort them, rewrite them with your query engine.
+    </li>
+  </ul>
   <p>
     Name the columns in a <a href="/docs/steps/code">Code step</a> of the pipeline that writes the
     table. Put the column that most of your queries filter on first. Name a nested column by its
@@ -343,7 +356,7 @@
   </p>
   <pre><code>{@html highlight('__destination.sortOrder = ["host", "time"];')}</code></pre>
   <ul>
-    <li>When Smeltr creates a table, it sets the sort order that the first records name.</li>
+    <li>When Smeltr creates a table, it sets the sort order that its first records name.</li>
     <li>
       To set the sort order of a table that already exists, keep <code>evolveSchema</code> on. Smeltr
       then sets the order when a record first names one. It does this only if the table never had a sort
@@ -357,20 +370,11 @@
       >
       property. Smeltr follows a new sort order without a restart.
     </li>
+    <li>
+      If several pipelines name different sort orders for one table, the table keeps the first one
+      it gets.
+    </li>
     <li>Each column is sorted from low to high, with nulls first.</li>
-  </ul>
-  <p>Before you set a sort order, check what it costs:</p>
-  <ul>
-    <li>Sorting uses more worker CPU.</li>
-    <li>
-      Keep <code>maintainTable</code> on, or have another tool compact the files. Smeltr sorts each
-      file in memory, which makes the files smaller. <a href="#maintenance">Compaction</a> then merges
-      them into larger sorted files.
-    </li>
-    <li>
-      Compaction does not sort files that are not in the table’s current sort order, such as files
-      written before you set or changed it. To sort them, rewrite them with your query engine.
-    </li>
   </ul>
   <h2 id="distinct-value-counts">Distinct-value counts</h2>
   <p>

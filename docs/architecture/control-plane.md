@@ -154,14 +154,15 @@ table open, and only the assigned worker maintains it, on a thread of its own:
 - Once a day, it also removes the table's orphan files, and rewrites any
   partition's small files once there are two.
 
-An Iceberg table can have a sort order. A pipeline can name one, and the
-destination sets it on a table that never had one. Every file the destination
-writes to it is sorted, so its rows are sorted once, when they are written.
-When Smeltr cannot sort by the order, it writes the files unsorted. The rewrite
-of sorted files merges them, which keeps the order without sorting again. The
-files that are not in the table's sort order are rewritten apart from the
-sorted ones, and stay unsorted. They are those from before the table had this
-order, and those another writer did not sort.
+An Iceberg table can have a sort order. A pipeline can name one: the
+destination sets it on a table it creates, and, with `evolve schema` on, on a
+table that never had one. Every file the destination writes to it is sorted, so
+its rows are sorted once, when they are written. When Smeltr cannot sort by the
+order, it writes the files unsorted. The rewrite of sorted files merges them,
+which keeps the order without sorting again. The files that are not in the
+table's sort order are rewritten apart from the sorted ones, and stay unsorted.
+They are those from before the table had this order, and those another writer
+did not sort.
 
 Each run reads the table again, and changes nothing in a table this writer does
 not support. The other writers' commits go ahead as before. A table's

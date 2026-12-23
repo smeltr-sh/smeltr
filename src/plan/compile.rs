@@ -772,7 +772,7 @@ fn column_misfit(plan: &Plan, list: ColumnList, name: &str) -> Option<String> {
             return None;
         }
         (ColumnList::BloomFilters, _) => "which is not text, a number, a time or bytes",
-        (ColumnList::SortOrder, _) => "which is not text, a number, a time, bytes or true or false",
+        (ColumnList::SortOrder, _) => "which is not text, a number, a time, bytes or a boolean",
     };
     Some(format!("`{}` names `{name}`, {why}", list.field()))
 }
