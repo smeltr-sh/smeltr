@@ -14,9 +14,11 @@ for (const file of ['api.rs', 'api/certificates.rs', 'api/acme.rs']) {
   for (const call of source.split(/\.route\s*\(/).slice(1)) {
     const match = call.match(/^\s*(?:"([^"]+)"|oidc::(\w+))\s*,/);
     if (!match) throw Error('Unrecognized route declaration in ' + file);
-    const path =
+    const route =
       match[1] ?? oidc.match(new RegExp('const ' + match[2] + '[^=]*=\\s*"([^"]+)"'))?.[1];
-    if (!path) throw Error('Unknown path constant ' + match[2]);
+    if (!route) throw Error('Unknown path constant ' + match[2]);
+    // axum's {id} and {*path} are the reference's :id and *path.
+    const path = route.replace(/\{(\*?)(\w+)\}/g, (_, rest, name) => (rest || ':') + name);
     if (!path.startsWith('/api/') || path === '/api/*rest') continue;
     // Read only the method chain inside this route, including nested layers.
     let depth = 1,

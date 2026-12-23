@@ -7,7 +7,7 @@
 //! caller's own branch holds now. Each one is marked deployed when `main` holds it too. It also names `shared`'s
 //! hue. `shared` is not a group.
 //!
-//! A group's color lives in `Store`, not its manifest: `PUT /api/worker-groups/:id/hue` sets it directly, for any
+//! A group's color lives in `Store`, not its manifest: `PUT /api/worker-groups/{id}/hue` sets it directly, for any
 //! id, unbranched and undeployed, alongside the git-backed identity and name every other route here manages.
 
 use std::collections::BTreeSet;
@@ -431,7 +431,7 @@ fn update_group_in(
     }
 }
 
-// -- DELETE /api/worker-groups/:id ------------------------------------------
+// -- DELETE /api/worker-groups/{id} ------------------------------------------
 
 /// Removes `id`'s whole subtree on `branch`, in one commit -- every file it holds, not each one named. A config
 /// write like create and rename: it goes live only once a change carrying it deploys, and reverting the commit
@@ -473,7 +473,7 @@ pub(crate) async fn delete_worker_group(
     blocking_answer(move || delete_group_in(&leader_data_dir(), &branch, base.as_deref(), &id, &actor)).await
 }
 
-// -- PUT /api/worker-groups/:id/hue -----------------------------------------
+// -- PUT /api/worker-groups/{id}/hue -----------------------------------------
 
 #[derive(serde::Deserialize)]
 pub(crate) struct SetGroupHueRequest {

@@ -96,7 +96,6 @@ pub(crate) struct Addressed {
     pub base: Option<String>,
 }
 
-#[axum::async_trait]
 impl<S: Send + Sync> FromRequestParts<S> for Addressed {
     type Rejection = axum::response::Response;
 
@@ -108,7 +107,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Addressed {
             .iter()
             .find(|(name, _)| *name == "area")
             .map(|(_, area)| area.to_string());
-        // A route under `/api/areas/:area` always has one; its absence is the router's mistake, not the caller's.
+        // A route under `/api/areas/{area}` always has one; its absence is the router's mistake, not the caller's.
         let area = area
             .ok_or_else(|| Envelope::<Save>::refused(Refusal::internal("this route names no area")).into_response())?;
         let Query(q) = Query::<BranchQuery>::from_request_parts(parts, state)
@@ -1191,7 +1190,7 @@ fn new_in(
     now.into_iter().filter(|e| !before.contains(&e.message)).collect()
 }
 
-// -- GET /api/areas/:area -------------------------------------------------
+// -- GET /api/areas/{area} -------------------------------------------------
 
 #[derive(Default, serde::Serialize)]
 pub(crate) struct Config {
@@ -1852,7 +1851,7 @@ fn pipeline_in(data_dir: &Path, area: &str, id: &str, q: &ConfigQuery) -> Envelo
     }
 }
 
-/// Create-or-replace by the stable `:id`. Display names may repeat or change; the path owns the identity.
+/// Create-or-replace by the stable `{id}`. Display names may repeat or change; the path owns the identity.
 pub(crate) async fn put_pipeline(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
@@ -1904,7 +1903,7 @@ pub(crate) async fn delete_pipeline(
     .await
 }
 
-// -- POST /api/areas/:area/undo ---------------------------------------------
+// -- POST /api/areas/{area}/undo ---------------------------------------------
 
 /// A section an object is undone in, as the editor names it.
 #[derive(Clone, Copy, serde::Deserialize)]
@@ -2293,7 +2292,7 @@ pub(crate) async fn get_sample(
     }
 }
 
-/// Create-or-replace by the `:id` in the path, which is the sample's id whatever the body says.
+/// Create-or-replace by the `{id}` in the path, which is the sample's id whatever the body says.
 pub(crate) async fn put_sample(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
@@ -2446,7 +2445,7 @@ fn write_one_file(
     }
 }
 
-// -- /api/areas/:area/unreadable, /api/areas/:area/files/*path -------------
+// -- /api/areas/{area}/unreadable, /api/areas/{area}/files/{*path} -------------
 //
 // A file the lenient read could not parse has no page to edit it on, so it is edited as text. Only a file the read
 // names is reachable here, which keeps these routes from opening any other file in the repository.

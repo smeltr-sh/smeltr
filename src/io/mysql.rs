@@ -93,7 +93,7 @@ impl MySqlDriver {
             .ssl_opts(ssl)
             .connect_attribute("program_name", "smeltr");
         Ok(MySqlDriver {
-            shell: Shell::new(opts.into())?,
+            shell: Shell::new(opts.into()),
         })
     }
 }
@@ -206,27 +206,12 @@ impl Driver for MySqlDriver {
                 let cast = cast.map(|(_, names)| names);
                 let mut found = conn.exec_iter(&prepared, params(&values)?).await.map_err(failed)?;
                 let columns = found.columns().unwrap_or_else(|| prepared.columns());
-                let mut rows = Vec::new();
-                let mut held = held.attempt();
+                let names = columns.iter().map(|c| c.name_str().into_owned()).collect();
+                let mut attempt = held.attempt(names, cast.unwrap_or_default())?;
                 while let Some(row) = found.next().await.map_err(failed)? {
-                    let row = read_row(&columns, row.unwrap())?;
-                    if let Err(text) = held.hold(&row).await {
-                        // The rest of the result is still coming; a new connection is quicker than reading it.
-                        return Err(Failure {
-                            text,
-                            broken: true,
-                            found_closed: false,
-                        });
-                    }
-                    rows.push(row);
+                    attempt.push(read_row(&columns, row.unwrap())?).await?;
                 }
-                let rows = Rows {
-                    columns: columns.iter().map(|c| c.name_str().into_owned()).collect(),
-                    rows,
-                    as_text: cast.into_iter().flatten().collect(),
-                };
-                held.answered();
-                Ok(rows)
+                Ok(attempt.answered())
             }))
         })
     }

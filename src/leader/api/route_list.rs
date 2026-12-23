@@ -231,9 +231,10 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
     let error = types.answers.subschema_for::<ApiError>();
     for listed in list {
         let shapes = (listed.shapes)(&mut types);
-        // OpenAPI writes a path's parameter as `{id}`, where axum 0.7 writes `:id`, or `*path` for the rest of a path.
-        let named = |part: &str| part.strip_prefix([':', '*']).map(str::to_string);
-        let mut parameters: Vec<Value> = (listed.path.split('/').filter_map(named))
+        // axum's `{*path}` takes the rest of a path, and OpenAPI has only `{path}`.
+        let path = listed.path.replace("{*", "{");
+        let named = |part: &str| Some(part.strip_prefix('{')?.strip_suffix('}')?.to_string());
+        let mut parameters: Vec<Value> = (path.split('/').filter_map(named))
             .map(|name| json!({ "name": name, "in": "path", "required": true, "schema": { "type": "string" } }))
             .collect();
         for (name, schema) in shapes.query.iter().flat_map(fields) {
@@ -264,10 +265,7 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
             operation["requestBody"] =
                 json!({ "required": true, "content": { "application/json": { "schema": body } } });
         }
-        let path: Vec<String> = (listed.path.split('/'))
-            .map(|part| named(part).map_or(part.to_string(), |name| format!("{{{name}}}")))
-            .collect();
-        let methods = paths.entry(path.join("/")).or_insert_with(|| json!({}));
+        let methods = paths.entry(path).or_insert_with(|| json!({}));
         methods[listed.method.as_str().to_lowercase()] = operation;
     }
     let mut schemas = types.requests.take_definitions(true);
@@ -317,7 +315,7 @@ fn enveloped(answer: &Schema, error: &Schema, ok: bool) -> Value {
 /// What the gate asks of whoever calls `method` on `path`, as the API reference says it.
 fn access(method: &Method, path: &str) -> String {
     let called: Vec<&str> = (path.split('/'))
-        .map(|part| if part.starts_with([':', '*']) { "any" } else { part })
+        .map(|part| if part.starts_with('{') { "any" } else { part })
         .collect();
     let named = |level| match level {
         Level::Viewer => "Viewer",

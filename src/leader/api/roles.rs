@@ -46,7 +46,7 @@ impl From<Role> for RoleDto {
     }
 }
 
-/// `PUT /api/roles/:name`'s body. A level is read as a string so an unknown one is answered with a sentence, not
+/// `PUT /api/roles/{name}`'s body. A level is read as a string so an unknown one is answered with a sentence, not
 /// a decoder's error.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,7 +69,7 @@ pub async fn list_roles(State(auth): State<Auth>) -> Response {
     }
 }
 
-/// `PUT /api/roles/:name`: create the role, or replace it whole. The administrator role takes only its groups.
+/// `PUT /api/roles/{name}`: create the role, or replace it whole. The administrator role takes only its groups.
 pub async fn put_role(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
@@ -89,7 +89,7 @@ pub async fn put_role(
     }
 }
 
-/// `DELETE /api/roles/:name`. Whoever held only this role holds nothing from their next request, and is signed out
+/// `DELETE /api/roles/{name}`. Whoever held only this role holds nothing from their next request, and is signed out
 /// at their next refresh.
 pub async fn delete_role(
     State(auth): State<Auth>,
@@ -308,7 +308,7 @@ mod tests {
 
         async fn serve(auth: Auth) -> std::net::SocketAddr {
             let app = Router::new()
-                .route("/api/roles/:name", put(put_role).delete(delete_role))
+                .route("/api/roles/{name}", put(put_role).delete(delete_role))
                 .with_state(auth.clone())
                 .route_layer(axum::middleware::from_fn_with_state(auth, require_principal));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

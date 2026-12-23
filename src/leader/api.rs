@@ -64,27 +64,27 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
     let stateful = admin_router()
         .route("/api/map", get(map::get_map))
         .route("/api/map/measurements", get(map::get_map_measurements))
-        .route("/api/areas/:area/stats", get(map::get_stats))
-        .route("/api/branches/:name/deploy", post(branch::deploy_change))
+        .route("/api/areas/{area}/stats", get(map::get_stats))
+        .route("/api/branches/{name}/deploy", post(branch::deploy_change))
         .route("/api/main/deploy", post(branch::deploy_commit))
         // Here for `State<AppState>`: deleting one records who did, in the store.
         .route(
-            "/api/branches/:name",
+            "/api/branches/{name}",
             delete(branch::delete_branch).patch(branch::retitle_change),
         )
         .route("/api/preview/sql", post(sql::sql_statement))
         .route("/api/captures", post(capture::start_capture))
         .route(
-            "/api/captures/:session",
+            "/api/captures/{session}",
             get(capture::capture_status).delete(capture::discard_capture),
         )
-        .route("/api/captures/:session/stop", post(capture::stop_capture))
-        .route("/api/captures/:session/records", get(capture::capture_records))
+        .route("/api/captures/{session}/stop", post(capture::stop_capture))
+        .route("/api/captures/{session}/records", get(capture::capture_records))
         .route("/api/captures/mine", get(capture::my_capture))
         .route("/api/captures/paste", post(capture::hold_paste))
         // Here for `State<AppState>`: a preview may run over a capture the leader holds.
-        .route("/api/areas/:area/preview/pipeline", post(preview::preview))
-        .route("/api/areas/:area/preview/routes", post(preview::route_preview))
+        .route("/api/areas/{area}/preview/pipeline", post(preview::preview))
+        .route("/api/areas/{area}/preview/routes", post(preview::route_preview))
         // Not on `app` below with the rest of the worker-groups routes: both need `State<AppState>` -- the listing
         // for `shared`'s hue, the create for a new group's -- the same reason `get_map` is here. `deploy_change`
         // asks the store whether a remote owns `main`.
@@ -92,26 +92,26 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
             "/api/worker-groups",
             get(worker_groups::list_worker_groups).post(worker_groups::create_worker_group),
         )
-        .route("/api/worker-groups/:id/hue", put(worker_groups::set_group_hue))
+        .route("/api/worker-groups/{id}/hue", put(worker_groups::set_group_hue))
         // Not on `app` below with the rest of the config routes: saving a connector asks the certificate list whether
         // it holds the certificate named.
         .route(
-            "/api/areas/:area/sources-and-routes",
+            "/api/areas/{area}/sources-and-routes",
             put(config::put_sources_and_routes),
         )
-        .route("/api/areas/:area/destinations", put(config::put_destinations))
-        .route("/api/areas/:area/moves", post(moves::move_objects))
-        .route("/api/areas/:area/preview/moves", post(moves::preview_move))
+        .route("/api/areas/{area}/destinations", put(config::put_destinations))
+        .route("/api/areas/{area}/moves", post(moves::move_objects))
+        .route("/api/areas/{area}/preview/moves", post(moves::preview_move))
         // Not on `app` below with the rest of the samples routes: the capture a sample is made from is held in
         // `State<AppState>`.
-        .route("/api/areas/:area/samples", post(capture::save_capture))
+        .route("/api/areas/{area}/samples", post(capture::save_capture))
         // Not on `app` below with the rest of the config routes: retention after a table's saved contents and after an
         // upload keeps what the fleet runs, which the registry knows. An edited CSV travels whole in this body, so it
         // is as large as the file.
-        .route("/api/areas/:area/lookups", put(config::put_lookup_tables))
+        .route("/api/areas/{area}/lookups", put(config::put_lookup_tables))
         // A lookup file is streamed to disk, so the limit is what a disk takes rather than what memory holds.
         .route(
-            "/api/areas/:area/lookups/upload",
+            "/api/areas/{area}/lookups/upload",
             post(lookups::upload_lookup).layer(axum::extract::DefaultBodyLimit::max(
                 crate::lookup::store::MAX_FILE_BYTES as usize,
             )),
@@ -120,13 +120,13 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         // list, and its lookup files go into the store. An export holds its lookup files, so it is streamed to disk
         // like one.
         .route(
-            "/api/areas/:area/imports",
+            "/api/areas/{area}/imports",
             post(import::import).layer(axum::extract::DefaultBodyLimit::max(
                 crate::lookup::store::MAX_FILE_BYTES as usize,
             )),
         )
         .route(
-            "/api/areas/:area/preview/imports",
+            "/api/areas/{area}/preview/imports",
             post(import::preview_import).layer(axum::extract::DefaultBodyLimit::max(
                 crate::lookup::store::MAX_FILE_BYTES as usize,
             )),
@@ -143,68 +143,68 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         .route("/api/preview/onboard", post(preview::onboard_propose))
         .route("/api/preview/line-breaker", post(preview::line_breaker))
         .route("/api/preview/format", post(preview::format))
-        .route("/api/areas/:area/lookups/file", get(config::get_lookup_file))
-        .route("/api/areas/:area/lookups/mmdb", get(config::get_lookup_mmdb))
-        .route("/api/areas/:area/lookups/columns", get(config::get_lookup_columns))
-        // GET/POST `/api/worker-groups` and PUT `/api/worker-groups/:id/hue` are on `stateful` instead:
+        .route("/api/areas/{area}/lookups/file", get(config::get_lookup_file))
+        .route("/api/areas/{area}/lookups/mmdb", get(config::get_lookup_mmdb))
+        .route("/api/areas/{area}/lookups/columns", get(config::get_lookup_columns))
+        // GET/POST `/api/worker-groups` and PUT `/api/worker-groups/{id}/hue` are on `stateful` instead:
         // both need `State<AppState>`, which only that router carries.
         .route(
-            "/api/worker-groups/:id",
+            "/api/worker-groups/{id}",
             put(worker_groups::update_worker_group).delete(worker_groups::delete_worker_group),
         )
-        .route("/api/branches/:name/open", post(branch::open_change))
-        .route("/api/branches/:name/close", post(branch::close_change))
-        .route("/api/branches/:name/comments", post(branch::comment_on_change))
-        .route("/api/branches/:name/threads/:id", post(branch::resolve_thread))
-        .route("/api/branches/:name/reviews", post(branch::review_change))
-        .route("/api/branches/:name/timeline", get(branch::change_timeline))
-        // `/api/branches/:name/deploy` and `/api/main/deploy` are on `stateful` instead: both wait their turn
+        .route("/api/branches/{name}/open", post(branch::open_change))
+        .route("/api/branches/{name}/close", post(branch::close_change))
+        .route("/api/branches/{name}/comments", post(branch::comment_on_change))
+        .route("/api/branches/{name}/threads/{id}", post(branch::resolve_thread))
+        .route("/api/branches/{name}/reviews", post(branch::review_change))
+        .route("/api/branches/{name}/timeline", get(branch::change_timeline))
+        // `/api/branches/{name}/deploy` and `/api/main/deploy` are on `stateful` instead: both wait their turn
         // with the remote's syncs, which needs `State<AppState>`.
-        .route("/api/branches/:name/bring-current", post(branch::bring_current))
+        .route("/api/branches/{name}/bring-current", post(branch::bring_current))
         .route("/api/main/history", get(branch::history))
-        .route("/api/branches/:name/diff", get(branch::branch_diff))
-        .route("/api/branches/:name/schema-findings", get(branch::schema_findings))
+        .route("/api/branches/{name}/diff", get(branch::branch_diff))
+        .route("/api/branches/{name}/schema-findings", get(branch::schema_findings))
         .route("/api/main/diff", get(branch::commit_diff))
-        .route("/api/areas/:area/samples", get(config::list_samples))
+        .route("/api/areas/{area}/samples", get(config::list_samples))
         .route(
-            "/api/areas/:area/samples/:id",
+            "/api/areas/{area}/samples/{id}",
             get(config::get_sample)
                 .put(config::put_sample)
                 .delete(config::delete_sample),
         )
-        .route("/api/areas/:area/tests", get(test::list_tests))
+        .route("/api/areas/{area}/tests", get(test::list_tests))
         .route(
-            "/api/areas/:area/tests/:id",
+            "/api/areas/{area}/tests/{id}",
             get(test::get_test).put(test::put_test).delete(test::delete_test),
         )
-        .route("/api/areas/:area/test-runs", post(test::run_tests))
-        .route("/api/branches/:name/tests", get(test::list_change_tests))
-        .route("/api/branches/:name/test-runs", post(test::run_change_tests))
-        .route("/api/areas/:area", get(config::get_config))
-        .route("/api/areas/:area/unreadable", get(config::get_unreadable))
+        .route("/api/areas/{area}/test-runs", post(test::run_tests))
+        .route("/api/branches/{name}/tests", get(test::list_change_tests))
+        .route("/api/branches/{name}/test-runs", post(test::run_change_tests))
+        .route("/api/areas/{area}", get(config::get_config))
+        .route("/api/areas/{area}/unreadable", get(config::get_unreadable))
         .route(
-            "/api/areas/:area/files/*path",
+            "/api/areas/{area}/files/{*path}",
             get(config::get_file).put(config::put_file).delete(config::delete_file),
         )
         .route("/api/preview/certificate", post(config::describe_certificates))
-        .route("/api/areas/:area/undo", post(config::undo))
-        .route("/api/areas/:area/grok-patterns", put(config::put_grok_patterns))
-        .route("/api/areas/:area/schemas", put(config::put_schemas))
-        .route("/api/areas/:area/preview/schema-import", post(preview::import_schema))
+        .route("/api/areas/{area}/undo", post(config::undo))
+        .route("/api/areas/{area}/grok-patterns", put(config::put_grok_patterns))
+        .route("/api/areas/{area}/schemas", put(config::put_schemas))
+        .route("/api/areas/{area}/preview/schema-import", post(preview::import_schema))
         .route("/api/preview/schema-read", post(schema::read))
         .route("/api/preview/schema-export", post(schema::export))
         .route("/api/preview/schema-standards", get(schema::standards))
-        .route("/api/areas/:area/pipelines", get(config::list_pipelines))
+        .route("/api/areas/{area}/pipelines", get(config::list_pipelines))
         .merge(listed().router)
-        .route("/api/areas/:area/pipelines/:id", delete(config::delete_pipeline))
-        .route("/api/areas/:area/pipelines/:id/export", get(export::export_pipeline))
+        .route("/api/areas/{area}/pipelines/{id}", delete(config::delete_pipeline))
+        .route("/api/areas/{area}/pipelines/{id}/export", get(export::export_pipeline))
         .route(
-            "/api/areas/:area/pipelines/:id/export/contents",
+            "/api/areas/{area}/pipelines/{id}/export/contents",
             get(export::export_contents),
         )
-        .route("/api/areas/:area/pipeline-callers", get(connections::pipeline_callers))
+        .route("/api/areas/{area}/pipeline-callers", get(connections::pipeline_callers))
         .route(
-            "/api/areas/:area/:section/:id/connections",
+            "/api/areas/{area}/{section}/{id}/connections",
             get(connections::get_connections),
         )
         .route("/api/docs", get(docs::list))
@@ -219,19 +219,19 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
                 get(accounts::list_accounts).post(accounts::create_account),
             )
             .route(
-                "/api/accounts/:id",
+                "/api/accounts/{id}",
                 patch(accounts::patch_account).delete(accounts::delete_account),
             )
-            .route("/api/accounts/:id/reset-password", post(accounts::reset_password))
-            .route("/api/accounts/:id/revoke-sessions", post(accounts::revoke_sessions))
-            .route("/api/accounts/:id/keys", post(key_accounts::create_key))
-            .route("/api/accounts/:id/keys/:key", delete(key_accounts::revoke_key))
+            .route("/api/accounts/{id}/reset-password", post(accounts::reset_password))
+            .route("/api/accounts/{id}/revoke-sessions", post(accounts::revoke_sessions))
+            .route("/api/accounts/{id}/keys", post(key_accounts::create_key))
+            .route("/api/accounts/{id}/keys/{key}", delete(key_accounts::revoke_key))
             .route(
                 "/api/me/agent-permissions",
                 get(agents::get_permissions).put(agents::put_permissions),
             )
             .route("/api/roles", get(roles::list_roles))
-            .route("/api/roles/:name", put(roles::put_role).delete(roles::delete_role))
+            .route("/api/roles/{name}", put(roles::put_role).delete(roles::delete_role))
             .route(
                 "/api/settings/sessions",
                 get(accounts::get_session_settings).put(accounts::put_session_settings),
@@ -243,10 +243,10 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
             )
             .route("/api/agent/models", get(chat::models))
             .route("/api/agent/conversations", get(chat::list).post(chat::start))
-            .route("/api/agent/conversations/:id", get(chat::read).delete(chat::delete))
-            .route("/api/agent/conversations/:id/messages", post(chat::add_message))
-            .route("/api/agent/conversations/:id/stop", post(chat::stop))
-            .route("/api/agent/conversations/:id/context", post(chat::context))
+            .route("/api/agent/conversations/{id}", get(chat::read).delete(chat::delete))
+            .route("/api/agent/conversations/{id}/messages", post(chat::add_message))
+            .route("/api/agent/conversations/{id}/stop", post(chat::stop))
+            .route("/api/agent/conversations/{id}/context", post(chat::context))
             .with_state(auth.clone()),
     );
 
@@ -266,7 +266,7 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         .merge(auth_router(auth.clone()))
         // Before the SPA fallback, so an API path nobody serves answers as an API. Without it a mistyped route
         // returns `index.html` with a `200`, and a caller parses a login page as its data.
-        .route("/api/*rest", axum::routing::any(unknown_api))
+        .route("/api/{*rest}", axum::routing::any(unknown_api))
         .fallback(assets::serve)
         .layer(axum::middleware::from_fn(gate::shape))
         .layer(axum::middleware::from_fn(gate::uncached));
@@ -280,7 +280,7 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
 /// The listed routes that need nothing of the leader's state.
 fn listed() -> Routes<()> {
     Routes::new().route(
-        "/api/areas/:area/pipelines/:id",
+        "/api/areas/{area}/pipelines/{id}",
         route_list::get(
             "One pipeline's config, and the commit it was read at.",
             config::get_pipeline,
@@ -357,14 +357,14 @@ fn admin_router() -> Router<AppState> {
             get(enrollment_codes::list).post(enrollment_codes::mint),
         )
         .route(
-            "/api/enrollment-codes/:id",
+            "/api/enrollment-codes/{id}",
             axum::routing::delete(enrollment_codes::withdraw),
         )
         .route("/api/workers", get(status::list_workers))
-        .route("/api/workers/:worker_id/revoke", post(forget::revoke_worker))
-        .route("/api/workers/:worker_id/restart", post(directives::restart_worker))
-        .route("/api/workers/:worker_id/shutdown", post(directives::shutdown_worker))
-        .route("/api/workers/:worker_id", delete(forget::remove_worker))
+        .route("/api/workers/{worker_id}/revoke", post(forget::revoke_worker))
+        .route("/api/workers/{worker_id}/restart", post(directives::restart_worker))
+        .route("/api/workers/{worker_id}/shutdown", post(directives::shutdown_worker))
+        .route("/api/workers/{worker_id}", delete(forget::remove_worker))
         .route(
             "/api/settings/workers",
             get(forget::get_settings).put(forget::put_settings),
@@ -387,29 +387,32 @@ fn admin_router() -> Router<AppState> {
         .route("/api/settings/alerts/channels", put(alerts::put_channels))
         .route("/api/settings/alerts/test", post(alerts::post_test))
         .route("/api/settings/git-remote/sync", post(remote::post_sync))
-        .route("/api/branches/:name/overwrite", post(remote::overwrite))
-        .route("/api/areas/:area/sources/:id/reset-history", post(marks::reset_history))
-        .route("/api/areas/:area/sources/:id/mark", post(marks::mark))
-        .route("/api/areas/:area/sources/:id/preset", put(marks::put_preset))
-        .route("/api/areas/:area/sources/:id/past", get(marks::past))
-        .route("/api/areas/:area/sources/:id/chart", get(marks::chart))
-        .route("/api/areas/:area/sources/:id/senders", get(senders::get))
-        .route("/api/areas/:area/sources/:id/senders/mark", post(marks::mark_sender))
-        .route("/api/areas/:area/sources/:id/senders/past", get(marks::past_sender))
-        .route("/api/areas/:area/sources/:id/senders/chart", get(marks::chart_sender))
+        .route("/api/branches/{name}/overwrite", post(remote::overwrite))
         .route(
-            "/api/areas/:area/sources/:id/senders/fields",
+            "/api/areas/{area}/sources/{id}/reset-history",
+            post(marks::reset_history),
+        )
+        .route("/api/areas/{area}/sources/{id}/mark", post(marks::mark))
+        .route("/api/areas/{area}/sources/{id}/preset", put(marks::put_preset))
+        .route("/api/areas/{area}/sources/{id}/past", get(marks::past))
+        .route("/api/areas/{area}/sources/{id}/chart", get(marks::chart))
+        .route("/api/areas/{area}/sources/{id}/senders", get(senders::get))
+        .route("/api/areas/{area}/sources/{id}/senders/mark", post(marks::mark_sender))
+        .route("/api/areas/{area}/sources/{id}/senders/past", get(marks::past_sender))
+        .route("/api/areas/{area}/sources/{id}/senders/chart", get(marks::chart_sender))
+        .route(
+            "/api/areas/{area}/sources/{id}/senders/fields",
             put(marks::put_sender_fields),
         )
         .route("/api/secrets", get(secrets::list_secrets).post(secrets::create_secret))
-        .route("/api/secrets/:name", delete(secrets::delete_secret))
-        .route("/api/secrets/:name/versions", post(secrets::store_secret_value))
+        .route("/api/secrets/{name}", delete(secrets::delete_secret))
+        .route("/api/secrets/{name}/versions", post(secrets::store_secret_value))
         .route(
-            "/api/secrets/:name/versions/:version",
+            "/api/secrets/{name}/versions/{version}",
             axum::routing::delete(secrets::forget_secret_version),
         )
-        .route("/api/secrets/:name/verify", post(secrets::verify_secret))
-        .route("/api/secrets/:name/references", post(secrets::point_secret))
+        .route("/api/secrets/{name}/verify", post(secrets::verify_secret))
+        .route("/api/secrets/{name}/references", post(secrets::point_secret))
         .route("/api/settings/encryption-key", get(secrets::encryption_key))
         .route(
             "/api/settings/encryption-key/regenerate",
