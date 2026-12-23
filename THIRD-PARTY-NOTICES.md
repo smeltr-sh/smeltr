@@ -1601,7 +1601,7 @@ requirements of the license of GCC.
 ## Rust crates
 
 - Apache License 2.0 (406)
-- MIT License (95)
+- MIT License (97)
 - Unicode License v3 (21)
 - BSD 3-Clause "New" or "Revised" License (15)
 - ISC License (7)
@@ -5781,7 +5781,7 @@ Used by:
 
 Used by:
 
-- [russh-sftp 3.0.1](https://github.com/AspectUnk/russh-sftp)
+- [russh-sftp 4.0.0](https://github.com/AspectUnk/russh-sftp)
 
 ```
                                  Apache License
@@ -11436,7 +11436,7 @@ limitations under the License.
 
 Used by:
 
-- [aws-lc-sys 0.47.0](https://github.com/aws/aws-lc-rs)
+- [aws-lc-sys 0.48.0](https://github.com/aws/aws-lc-rs)
 
 ```
 AWS Libcrypto (AWS-LC)
@@ -13046,7 +13046,7 @@ pub(crate) static GB18030_2022_OVERRIDE_BYTES: [[u8; 2]; 18] = [
 
 Used by:
 
-- [aws-lc-sys 0.47.0](https://github.com/aws/aws-lc-rs)
+- [aws-lc-sys 0.48.0](https://github.com/aws/aws-lc-rs)
 
 ```
 AWS Libcrypto (AWS-LC)
@@ -13858,7 +13858,7 @@ Used by:
 
 Used by:
 
-- [aws-lc-sys 0.47.0](https://github.com/aws/aws-lc-rs)
+- [aws-lc-sys 0.48.0](https://github.com/aws/aws-lc-rs)
 
 ```
 AWS Libcrypto (AWS-LC)
@@ -14238,7 +14238,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 Used by:
 
-- [aws-lc-rs 1.19.0](https://github.com/aws/aws-lc-rs)
+- [aws-lc-rs 1.20.0](https://github.com/aws/aws-lc-rs)
 
 ```
 SPDX-License-Identifier: ISC AND (Apache-2.0 OR ISC)
@@ -14450,7 +14450,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 Used by:
 
-- [aws-lc-fips-sys 0.14.4](https://github.com/aws/aws-lc-rs)
+- [aws-lc-fips-sys 0.14.6](https://github.com/aws/aws-lc-rs)
 
 ```
 SPDX-License-Identifier: ISC AND (Apache-2.0 OR ISC) AND OpenSSL
@@ -14949,7 +14949,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 Used by:
 
-- [aws-lc-sys 0.47.0](https://github.com/aws/aws-lc-rs)
+- [aws-lc-sys 0.48.0](https://github.com/aws/aws-lc-rs)
 
 ```
 AWS Libcrypto (AWS-LC)
@@ -16817,9 +16817,11 @@ Used by:
 - [aho-corasick 1.1.5](https://github.com/BurntSushi/aho-corasick)
 - [byteorder 1.5.1](https://github.com/BurntSushi/byteorder)
 - [jiff-core 0.1.8](https://github.com/BurntSushi/jiff)
+- [jiff-core 1.1.0](https://github.com/BurntSushi/jiff)
 - [jiff-tzdb-platform 0.1.3](https://github.com/BurntSushi/jiff)
 - [jiff-tzdb 0.1.10](https://github.com/BurntSushi/jiff)
 - [jiff 0.2.46](https://github.com/BurntSushi/jiff)
+- [jiff 1.1.0](https://github.com/BurntSushi/jiff)
 - [memchr 2.8.4](https://github.com/BurntSushi/memchr)
 - [walkdir 2.5.1](https://github.com/BurntSushi/walkdir)
 
@@ -17689,7 +17691,7 @@ defined by the Mozilla Public License, v. 2.0.
 
 Used by:
 
-- [aws-lc-fips-sys 0.14.4](https://github.com/aws/aws-lc-rs)
+- [aws-lc-fips-sys 0.14.6](https://github.com/aws/aws-lc-rs)
 
 ```
 SPDX-License-Identifier: ISC AND (Apache-2.0 OR ISC) AND OpenSSL

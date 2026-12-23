@@ -219,8 +219,11 @@ browser sends a key on its own. Only an administrator makes a key, and only a
 key account holds one. The leader keeps a key's hash and returns the key once,
 when it is made, as it does a worker's token. A key expires after a number of
 days, unless an administrator makes one that never does. A key account holds
-any number of keys, so one is replaced without a gap. A revoked or expired key
-is refused, and disabling a key account revokes every key it holds.
+any number of keys, so one is replaced without a gap. The leader warns
+administrators in the last part of a key's life, by the same rule as for a
+certificate, and raises a failure once the key expires, until it is revoked. A
+revoked or expired key is refused, and disabling a key account revokes every key
+it holds.
 
 What a key reaches is what its account holds, as a session reaches what
 its person holds. What a key account does is recorded as its own: by its id in

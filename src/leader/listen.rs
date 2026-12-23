@@ -2,9 +2,9 @@
 //!
 //! A client holds a connection, and with it a task and a descriptor, from its TLS handshake until the server
 //! closes it. The handshake itself is bounded by the acceptor. After it, only the timeouts set here bound the wait for
-//! a request. An idle HTTP/2 connection is pinged only when told how often. Without these, a client that sends nothing
-//! is kept until the leader stops. At the process's descriptor limit, accepts fail: workers' heartbeats are refused and
-//! nobody can sign in.
+//! a request, and `BODY_IDLE` in `leader::api` bounds each pause in its body. An idle HTTP/2 connection is pinged only
+//! when told how often. Without these, a client that sends nothing is kept until the leader stops. At the process's
+//! descriptor limit, accepts fail: workers' heartbeats are refused and nobody can sign in.
 
 use std::net::SocketAddr;
 use std::time::Duration;

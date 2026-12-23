@@ -75,8 +75,6 @@ socket2 = "0.6"
 rdkafka = { version = "0.40", features = ["cmake-build", "ssl", "libz-static", "curl-static", "zstd"] }
 # What `ssl` builds librdkafka against: AWS-LC's FIPS module, the one `aws-lc-rs` links below, through its
 # OpenSSL API. So Kafka's cryptography is the same module's as everything else's, and no OpenSSL is built.
-# `io::roles_anywhere` signs every key it takes, RSA, ECDSA or ML-DSA, through the same API, because `aws-lc-rs`
-# has no P-384 signer over SHA-256.
 openssl-sys = { version = "0.9.118", features = ["aws-lc-fips"] }
 
 # Git, in-process, for both tiers. `parallel` is what makes
@@ -159,7 +157,7 @@ russh = { version = "0.66", default-features = false, features = [
     "key-encryption",
     "key-rsa",
 ] }
-russh-sftp = "3.0"
+russh-sftp = "4.0"
 futures-util = "0.3"
 async-trait = "0.1"
 http = "1"
@@ -172,6 +170,7 @@ tower-http = { version = "0.6", default-features = false, features = [
     "compression-zstd",
     "decompression-gzip",
     "decompression-zstd",
+    "timeout",
 ] }
 # What smeltr gzips itself, ISA-L compresses, with several times less CPU than zlib-rs at level 6, and somewhat
 # larger output; and what smeltr inflates, ISA-L inflates, with less CPU than zlib-rs.
@@ -210,7 +209,7 @@ ctrlc = { version = "3.5.2", features = ["termination"] }
 #
 # It costs a build: `aws-lc-fips-sys` compiles AWS-LC from source, so CMake, Go and a C/C++ compiler are
 # required everywhere, and `aws-lc-sys` is built beside it and left unused because `rustls` asks for it.
-aws-lc-rs = { version = "1.18", features = ["fips"] }
+aws-lc-rs = { version = "1.20", features = ["fips"] }
 
 # Password verification for local accounts. Argon2id is what OWASP's password-storage
 # guidance names first; AWS-LC hashes tokens, which are already high-entropy, and a

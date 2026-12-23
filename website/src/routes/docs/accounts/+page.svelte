@@ -72,6 +72,12 @@
     expired key is refused. <strong>Revoke</strong> stops a key from its next request. Make a new key
     before the old one expires, or before you revoke it. A key account can hold any number of keys.
   </p>
+  <p>
+    When Status → Issues warns that a key is expiring, create a new key, switch the script to it,
+    then revoke the old one. The warning appears in the last tenth of the key's life. For a 90-day
+    key, that is its last 9 days. Once the key expires, the warning becomes a failure. Revoking the
+    key clears the issue. Only administrators see it.
+  </p>
   <h2 id="manage">Find, change, disable, delete or sign out</h2>
   <p>
     Search Accounts by display name, username or the provider's login, or choose
