@@ -14,7 +14,8 @@
       "../website/src/lib/foundry",
       "../website/src/lib/reference.json",
       "../website/src/lib/code-language.json",
-      "../website/src/lib/metrics.json"
+      "../website/src/lib/metrics.json",
+      "../website/src/lib/docs-nav"
     ],
     "embed": {
       "missing": "GUI baked in -- it will serve a page saying so",
@@ -27,7 +28,7 @@
     "output": "leader-docs",
     "sources": ["src", "scripts", "package.json", "vite.config.ts"],
     "embed": {
-      "missing": "docs for its AI agent to read"
+      "missing": "docs"
     }
   },
   "demo": {
@@ -46,7 +47,8 @@
       "../website/src/lib/foundry",
       "../website/src/lib/reference.json",
       "../website/src/lib/code-language.json",
-      "../website/src/lib/metrics.json"
+      "../website/src/lib/metrics.json",
+      "../website/src/lib/docs-nav"
     ]
   }
 }

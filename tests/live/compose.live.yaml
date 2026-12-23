@@ -412,8 +412,8 @@ services:
   # MySQL 8.4 and MariaDB 11.4, for the SQL source, from one init script. `smeltr` owns the database `smeltr` and
   # writes the rows a test reads; the source signs in as `smeltr_reader`, which may only SELECT. The script runs once,
   # on an empty data directory. The SQL rows of connector-speed load a table with LOAD DATA LOCAL, which MySQL refuses
-  # unless told to allow it. For MySQL to load as fast as smeltr reads, it keeps no binary log, and its buffer pool and
-  # redo log are larger than its defaults.
+  # unless told to allow it. So that MySQL loads faster, it keeps no binary log, and its buffer pool and redo log are
+  # larger than its defaults.
   mysql:
     image: mysql@sha256:6ea90827b1100f8f2ae306a539f86d2c264a26ed435a2a9f75551dd5c3aeb242
     command:

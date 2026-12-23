@@ -42,9 +42,10 @@ flowchart LR
   file to the first file 30 or more seconds later, so the clock spans whole intervals.
 - **Finite inputs.** A seeded input holds a quarter more than the records the same subject would read, at the rate of
   its last round at this thread count, over that round's warm-up, one more 5-second window and the clock.
-  - With no such round, the rate is that of the subject's last round at any thread count, scaled to this row's.
+  - With no such round, the rate is that of the subject's last round at any thread count, not scaled to this row's.
   - A subject's first row holds 100,000 records.
-  - A row whose input runs out before its clock stops reruns, at most twice, at the fastest rate it reached.
+  - A row whose input runs out before its clock stops reruns, at most twice, at the rate of its median window,
+    or of the whole run if that is faster.
     - The first rerun sizes for a 20-second warm-up. If that is no larger than the input that ran out, it sizes for 120
       seconds.
     - The second sizes for 120 seconds. A row that runs out on both is invalid.
@@ -87,7 +88,8 @@ end that takes whatever the worker gives it.
   multipart upload, so its rate is not like for like with the S3 and Azure Blob rows, whose files go up to 512 MiB.
 - **Cleanup.** When a row ends, whether it succeeds or fails, the harness deletes the topic, bucket, container, queue,
   directory, table or index that the row made. The Kafka source's shared topic is kept on purpose, so later runs do not
-  seed it again.
+  seed it again. A SQL source keeps one table for a whole run. Each row of the run adds only the table rows that are
+  missing. The harness deletes the table when the last of those rows ends.
 - **Services.** A run pauses every live service that none of its rows uses, and unpauses them when it ends, so only the
   services its rows use share the cores the worker is not on. When the next run starts, it unpauses the services that a
   killed run left paused.

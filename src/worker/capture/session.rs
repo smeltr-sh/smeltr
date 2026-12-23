@@ -139,6 +139,7 @@ impl Session {
     /// A session over `invitation`. A filter that will not compile makes a session that is finished before it
     /// starts: the leader hears why rather than an empty sample that looks like a quiet source.
     fn new(invitation: CaptureInvitation, admission: u64) -> Session {
+        let _about = invitation.span().entered();
         let (filter, seen, end) = match (&invitation.source, &invitation.destination) {
             // What it keeps is what arrived, before there is a record for a filter to read or an identity to tell
             // apart.
@@ -158,7 +159,6 @@ impl Session {
                     Err(e) => {
                         tracing::warn!(
                             name: "filter_not_compiled", target: "captures",
-                            subject = %invitation.session,
                             error = %e,
                             "a capture's filter would not compile, so it keeps every record it reads"
                         );

@@ -208,6 +208,9 @@ export type Suggestion =
   | { section: string; kind: 'node'; node: MapNode; label: string; detail: string }
   | { section: string; kind: 'none'; label: string };
 
+/** What separates a search's words: whitespace outside double quotes. */
+export const WORD_GAP = /(?<=^(?:[^"]|"(?:[^"\\]|\\.)*")*)\s+/;
+
 /** The most the box lists at once: past it a list is read as noise. */
 export const MAX_SUGGESTIONS = 14;
 
@@ -221,9 +224,8 @@ export function suggestions(
   readingOf: (n: MapNode) => NodeReadingDto | undefined,
 ): Suggestion[] {
   const terms = termsFor(nodes, readingOf);
-  const words = query.split(/\s+/);
-  const typing =
-    query.length > 0 && !query.endsWith(' ') ? words[words.length - 1].toLowerCase() : '';
+  const words = query.split(WORD_GAP);
+  const typing = words[words.length - 1].toLowerCase();
   const used = new Set(words.filter((w) => w.length > 0).map((w) => w.toLowerCase()));
   const matching = (t: Term) => nodes.filter((n) => t.test(n, readingOf(n)));
   const out: Suggestion[] = [];
@@ -283,9 +285,7 @@ export function suggestions(
 /** The query once a suggestion is picked: the word being typed is replaced by the term, and a
  * space follows it so the box offers the next one. */
 export function applySuggestion(query: string, term: string): string {
-  const words = query.split(/\s+/).filter((w) => w.length > 0);
-  if (query.length > 0 && !query.endsWith(' ')) words.pop();
-  return [...words, term].join(' ') + ' ';
+  return [...query.split(WORD_GAP).slice(0, -1), term].join(' ') + ' ';
 }
 
 /** One row of the attention list: what is wrong and where, worst first. A row about a node names
@@ -309,7 +309,7 @@ function fromWarning(group: string, w: WarningDto, node?: MapNode): Attention {
   return {
     group,
     node,
-    subject: node?.name ?? w.subjectId,
+    subject: node?.name ?? w.subjectName ?? w.subjectId,
     text: conditionLabel(w.condition),
     rank: w.severity === 'failed' ? 0 : 1,
     message: w.message,

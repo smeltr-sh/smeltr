@@ -3,7 +3,7 @@
   import ProductScreenshot from '#lib/components/ProductScreenshot.svelte';
   import ConnectorIndex from '#lib/components/ConnectorIndex.svelte';
   import SettingsTable from '#lib/components/SettingsTable.svelte';
-  import { stepPages } from '#lib/step-pages.ts';
+  import { stepPages } from '#lib/docs-nav/nav.ts';
   import { STEPS, kind } from '#lib/step-reference.ts';
   const sections = [
     { id: 'kinds', title: 'Kinds' },

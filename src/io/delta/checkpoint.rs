@@ -166,7 +166,8 @@ pub(crate) fn for_each_file_batch(
             each(rows.take()?)?;
         } else {
             let path = log.path(&name)?;
-            table::for_each_batch(log.objects(), &path, size, Some(&["add", "remove"]), &mut each)?;
+            let files = |f: &Field| ["add", "remove"].contains(&f.name().as_str());
+            table::for_each_batch(log.objects(), &path, size, files, &mut each)?;
         }
     }
     Ok(())
@@ -805,7 +806,8 @@ pub(crate) fn top_level(log: &Log, name: &str, size: u64) -> Result<Vec<Action>,
         "checkpointMetadata",
     ];
     let mut actions = Vec::new();
-    table::for_each_batch(log.objects(), &log.path(name)?, size, Some(&ROOTS), |batch| {
+    let roots = |f: &Field| ROOTS.contains(&f.name().as_str());
+    table::for_each_batch(log.objects(), &log.path(name)?, size, roots, |batch| {
         for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
             for row in (0..batch.num_rows()).filter(|&row| column.is_valid(row)) {
                 let mut object = Map::new();
@@ -1290,20 +1292,16 @@ pub(crate) mod tests {
         create(&log, &[], &refs);
         let checkpoint = write(&log, &load(&log)).unwrap();
         let file = &checkpoint.files[0];
-        let mut held = log.grant();
-        assert_eq!(
-            table::footer(log.objects(), &log.path(&file.name).unwrap(), file.size, &mut held)
-                .unwrap()
-                .num_row_groups(),
-            1
-        );
+        let uncounted = |_| Ok::<_, String>(());
+        let footer = table::footer(log.objects(), &log.path(&file.name).unwrap(), file.size, uncounted).unwrap();
+        assert_eq!(footer.num_row_groups(), 1);
 
         let mut batches = Vec::new();
         table::for_each_batch(
             log.objects(),
             &log.path(&file.name).unwrap(),
             file.size,
-            Some(&["add"]),
+            |f| f.name() == "add",
             |batch| {
                 batches.push(batch.num_rows());
                 Ok(())

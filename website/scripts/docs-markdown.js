@@ -1,8 +1,8 @@
-// The docs as Markdown, for language models: the site's and the leader's AI agent's one text.
+// The docs as Markdown: one text for language models, and for the leader's docs panel and AI agent.
 //
 // Converts each docs page `vite build` prerendered. Writes each page's twin beside it (`docs/x.html` gets
 // `docs/x.md`), `llms.txt`, which lists them, and `leader-docs/docs.json`, each page cut into its sections at its
-// headings, which build.rs embeds for the leader's AI agent.
+// headings, which build.rs embeds in the leader.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { Window } from 'happy-dom';

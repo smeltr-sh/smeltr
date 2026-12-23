@@ -260,6 +260,9 @@ impl IcebergMaintainer {
     }
 }
 
+/// Every column of a delete file.
+const EVERY: fn(&Field) -> bool = |_| true;
+
 impl Fit {
     /// The live files of `snapshot`, data and deletes, their sequence numbers explicit, and the grant that holds them.
     fn listed(&self, snapshot: &Snapshot) -> Result<(Vec<Listed>, MemoryGrant), String> {
@@ -367,7 +370,7 @@ impl Fit {
         for delete in files {
             let path = self.location.key_of(&delete.entry.file_path)?;
             let size = delete.entry.file_size_in_bytes as u64;
-            table::for_each_batch(&self.objects, &path, size, None, |batch| {
+            table::for_each_batch(&self.objects, &path, size, EVERY, |batch| {
                 let (paths, positions) = (
                     read_column(&batch, DELETED_FILE_PATH, &path)?,
                     read_column(&batch, DELETED_POS, &path)?,
@@ -417,7 +420,7 @@ impl Fit {
     ) -> Result<Deleted, String> {
         let path = self.location.key_of(&delete.file_path)?;
         let mut deleted = Deleted::new();
-        table::for_each_batch(&self.objects, &path, delete.file_size_in_bytes as u64, None, |batch| {
+        table::for_each_batch(&self.objects, &path, delete.file_size_in_bytes as u64, EVERY, |batch| {
             let columns = (delete.equality_ids.iter().zip(types))
                 .map(|(&id, to)| by.conform(&read_column(&batch, id, &path)?, to))
                 .collect::<Result<Vec<ArrayRef>, String>>()?;
