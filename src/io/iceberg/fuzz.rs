@@ -2565,6 +2565,8 @@ fn summarized_as_asked(table: &TableMetadata, reached: &mut Vec<String>) -> Resu
             "added-files-size",
             "deleted-data-files",
             "deleted-records",
+            "removed-delete-files",
+            "removed-files-size",
         ] {
             let whole = summary.get(key).map(|n| n.parse::<i64>().unwrap());
             if whole != sums.get(key).copied() {

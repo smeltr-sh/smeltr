@@ -1010,6 +1010,7 @@ pub(super) mod tests {
         commit_deletes(&mut committer, &store, vec![older]);
         let second = commit_rows(&mut committer, &store, "a", &[4, 5]);
         let dv = deletion_vector(&committer, host("a"), &first, &[1]);
+        let vector_size = dv.0.content_size_in_bytes.unwrap();
         let newer = equality_delete(&committer, host("a"), &[5]);
         commit_deletes(&mut committer, &store, vec![dv, newer]);
         let read = committer.fit.metadata.current_snapshot().unwrap().sequence_number;
@@ -1024,6 +1025,8 @@ pub(super) mod tests {
             (file.first_row_id.unwrap(), file.sequence_number.unwrap())
         };
         let ((first_row, first_seq), (second_row, second_seq)) = (lineage(&first), lineage(&second));
+        let rewritten = data_of(&live, "a");
+        let removed_size = rewritten.iter().map(|e| e.file_size_in_bytes).sum::<i64>() + vector_size;
 
         assert_eq!(
             compaction(&mut committer, Maintenance::Daily, Instant::now()),
@@ -1080,12 +1083,11 @@ pub(super) mod tests {
             "the vector's one position is gone"
         );
         assert_eq!(summary["total-equality-deletes"], "2");
-        let removed = &summary["removed-files-size"];
         assert_eq!(
             summary["partitions.host=a"],
             format!(
                 "added-data-files=1,deleted-data-files=2,removed-delete-files=1,added-records=3,deleted-records=5,\
-                 added-files-size={},removed-files-size={removed}",
+                 removed-position-deletes=1,added-files-size={},removed-files-size={removed_size}",
                 a[0].file_size_in_bytes
             )
         );

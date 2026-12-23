@@ -1424,9 +1424,9 @@ impl Fit {
         })
     }
 
-    /// The summary of a snapshot that adds the files `added` to the current one and removes `removed`, all partitioned by
-    /// `spec`: what the snapshot changes, and the table's totals after it where the current snapshot's summary has them. It
-    /// counts the changes in each partition too, unless it changes more partitions than the table's
+    /// The summary of a snapshot that adds the files `added` to the current one and removes `removed`, all partitioned
+    /// by `spec`: what the snapshot changes, and the table's totals after it where the current snapshot's summary has
+    /// them. It counts the changes in each partition too, unless it changes more partitions than the table's
     /// `write.summary.partition-limit`.
     fn summary(
         &self,
@@ -1463,7 +1463,6 @@ impl Fit {
             }
         }
         let count = |key| (all.iter().find(|(k, _)| *k == key)).map_or(0, |(_, count)| *count);
-        let vectors = removed.iter().filter(|e| e.content == FileContent::PositionDeletes);
         let totals = [
             (
                 "total-data-files",
@@ -1475,7 +1474,7 @@ impl Fit {
                 count("added-files-size") - count("removed-files-size"),
             ),
             ("total-delete-files", -count("removed-delete-files")),
-            ("total-position-deletes", -vectors.map(|e| e.record_count).sum::<i64>()),
+            ("total-position-deletes", -count("removed-position-deletes")),
             ("total-equality-deletes", 0),
         ];
         for (key, change) in totals {
@@ -1674,13 +1673,16 @@ fn snapshot_id() -> i64 {
 fn changes(added: &[&DataFileEntry], removed: &[&DataFileEntry]) -> Vec<(&'static str, i64)> {
     let (data, deletes): (Vec<_>, Vec<_>) = removed.iter().partition(|e| e.content == FileContent::Data);
     let records = |files: &[&DataFileEntry]| files.iter().map(|e| e.record_count).sum();
-    let size = |files: &[&DataFileEntry]| files.iter().map(|e| e.file_size_in_bytes).sum();
+    // A deletion vector's own size: its file may hold other data files' vectors too.
+    let size_of = |e: &&DataFileEntry| e.content_size_in_bytes.unwrap_or(e.file_size_in_bytes);
+    let size = |files: &[&DataFileEntry]| files.iter().map(size_of).sum();
     let mut changes = vec![
         ("added-data-files", added.len() as i64),
         ("deleted-data-files", data.len() as i64),
         ("removed-delete-files", deletes.len() as i64),
         ("added-records", records(added)),
         ("deleted-records", records(&data)),
+        ("removed-position-deletes", records(&deletes)),
         ("added-files-size", size(added)),
         ("removed-files-size", size(removed)),
     ];
