@@ -532,6 +532,12 @@ schemas-latest:
 signatures: need-rust
     cargo test --test integration website_reference_tests::the_signatures_file_matches_the_engine
 
+# The API reference's OpenAPI file, written from the leader's route list.
+[private]
+[env("SMELTR_WRITE_OPENAPI", "1")]
+openapi: need-rust
+    cargo test --test integration website_reference_tests::the_openapi_file_matches_the_route_list
+
 # The build prerenders every route, so a broken internal link fails here.
 # `npm ci`, as `check-frontend` installs.
 

@@ -10,6 +10,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 use crate::config_file;
+use crate::logs::PerMinute;
 use crate::plan;
 
 /// A route's answer: its status, what went wrong, and its own fields. The constructors tie the status to the
@@ -206,40 +207,15 @@ pub fn log_refused(method: &str, path: &str, status: StatusCode, error: &str) {
     log_refused_at(method, path, status, error, std::time::Instant::now());
 }
 
-/// How long a repeated 5xx is held before it is said again.
-const FAILED_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// A failing call by its method, path and status, and what was last said of it: when, and how many have failed since.
-type Failing = std::collections::HashMap<(String, String, u16), (std::time::Instant, u32)>;
-
-static FAILED: std::sync::LazyLock<crate::sync::Mutex<Failing>> = std::sync::LazyLock::new(Default::default);
-
-/// Paths carry ids, so what failed is bounded by forgetting everything once this many are held.
-const FAILED_HELD: usize = 1024;
+/// The failing calls, each by its method, path and status.
+static FAILED: std::sync::LazyLock<PerMinute<(String, String, u16)>> = std::sync::LazyLock::new(Default::default);
 
 fn log_refused_at(method: &str, path: &str, status: StatusCode, error: &str, now: std::time::Instant) {
     if status.is_server_error() {
-        let mut failed = FAILED.lock();
         let key = (method.to_string(), path.to_string(), status.as_u16());
-        let repeats = match failed.get_mut(&key) {
-            Some((said, since)) if now.duration_since(*said) < FAILED_AGAIN => {
-                *since += 1;
-                return;
-            }
-            Some((said, since)) => {
-                let repeats = std::mem::take(since);
-                *said = now;
-                Some(repeats)
-            }
-            None => {
-                if failed.len() >= FAILED_HELD {
-                    failed.clear();
-                }
-                failed.insert(key, (now, 0));
-                None
-            }
+        let Some(repeats) = FAILED.due(key, now) else {
+            return;
         };
-        drop(failed);
         tracing::error!(name: "failed", target: "api", method, path, status = status.as_u16(), error, repeats, "an API call failed");
     } else if status.is_client_error() {
         tracing::debug!(name: "refused", target: "api", method, path, status = status.as_u16(), error, "an API call was refused");
@@ -334,7 +310,7 @@ impl From<&config_file::ValidationError> for Refusal {
 /// step tree assigns in document order; `step` is that step's own id, stable across a `call` step's inlining where
 /// `function` alone is not. `assignment_index` names the one eval assignment this came from, where the compiler or
 /// the bundle's validation knows it, and `field` the setting, where validation names one.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiError {
     pipeline: Option<String>,
