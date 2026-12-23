@@ -484,11 +484,11 @@ mod tests {
 
     use super::super::manifest::DataFileEntry;
     use super::super::metadata::{FORMAT_VERSION, ROW_LINEAGE_VERSION};
-    use super::super::table::lake::{Delete, Lake};
+    use super::super::table::lake::{Delete, Lake, TABLE_UUID};
     use super::*;
     use crate::fuzz::{Coverage, Rng};
     use crate::io::object_source::ObjectSource;
-    use crate::io::table_source::tests::{POLL, at_commit, keep, lapsing, read, replaced, stopped};
+    use crate::io::table_source::tests::{POLL, keep, lapsing, read, replaced, stopped};
     use crate::io::{Progress, Source};
 
     /// Reads `id` and `body` of `lake`'s table from the start position `start`.
@@ -509,6 +509,14 @@ mod tests {
         table_source::source(lake.log(config), POLL, &MemoryBank::new(1 << 28), &ledgers).unwrap()
     }
 
+    /// The progress of a source that has read every commit of a lake's table before `version`.
+    fn at_commit(version: i64) -> Progress {
+        Progress {
+            cursor: Some(json!({"commit": version, "id": TABLE_UUID}).to_string()),
+            ..Progress::default()
+        }
+    }
+
     fn earliest(lake: &Lake) -> ObjectSource {
         source(lake, config(lake, StartPosition::Earliest))
     }
@@ -525,7 +533,7 @@ mod tests {
 
         let mut progress = Progress::default();
         keep(&mut progress, source.take_progress());
-        assert_eq!(progress.cursor.as_deref(), Some(r#"{"commit":3,"id":"t"}"#));
+        assert_eq!(progress.cursor, at_commit(3).cursor);
         assert!(progress.added.is_empty(), "{:?}", progress.added);
         drop(source);
         lake.append(&[6]);
@@ -739,9 +747,9 @@ mod tests {
         assert!(gone.contains("of version 2 was deleted"), "{gone}");
         lake.expire(3);
         for cursor in [
-            json!({"commit": 2, "id": "t"}),
-            json!({"table": 2, "id": "t"}),
-            json!({"table": 0, "id": "t"}),
+            json!({"commit": 2, "id": TABLE_UUID}),
+            json!({"table": 2, "id": TABLE_UUID}),
+            json!({"table": 0, "id": TABLE_UUID}),
         ] {
             let at = Progress {
                 cursor: Some(cursor.to_string()),

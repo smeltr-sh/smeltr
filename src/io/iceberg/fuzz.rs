@@ -1522,7 +1522,10 @@ impl Asked {
         let fake = Arc::new(Mutex::new(fake));
         let store = Arc::new(InMemory::new());
         let config = IcebergDestinationConfig {
-            catalog: serve(fake.clone()),
+            table: IcebergTable {
+                catalog: serve(fake.clone()),
+                ..w.config.table.clone()
+            },
             other_keys: OtherKeys::default(),
             changes: TableChanges::ALL,
             partition_by: Vec::new(),

@@ -37,6 +37,9 @@ pub(crate) enum Delete<'a> {
     Vector(&'a str, &'a [u64]),
 }
 
+/// The uuid of the table a [`Fake`] creates.
+pub(crate) const TABLE_UUID: &str = "6f1c3c2e-8d4a-4b7e-9f1d-2a5b8c7e4d10";
+
 pub(crate) struct Lake {
     fake: Arc<Mutex<Fake>>,
     url: String,
