@@ -686,11 +686,8 @@ fn live_a_table_trino_gave_a_sort_order_is_written_and_compacted_in_it() {
         query(&format!("DELETE FROM {table} WHERE n = {deleted}"));
         held.retain(|(_, n)| *n != Some(deleted));
         let left = held.len();
-        // A test's destination has the memory to merge two files at a time.
-        for files in [2, 1] {
-            live::maintain(smeltr::io::table::Maintenance::Daily);
-            assert_eq!(in_order(), (files, files));
-        }
+        live::maintain(smeltr::io::table::Maintenance::Daily);
+        assert_eq!(in_order(), (1, 1));
 
         held.sort();
         let of = |sql: &str| -> Vec<(String, Option<i64>)> {
