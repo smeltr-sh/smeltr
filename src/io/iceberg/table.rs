@@ -555,6 +555,7 @@ fn evolve(
     let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table));
     let failed = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
     let mut retry = Retry::new(Instant::now(), catalog.stall_after());
+    let mut landed = false;
     loop {
         let table = &loaded.metadata;
         let current = table.schema();
@@ -574,6 +575,11 @@ fn evolve(
         }
         if !config.changes.evolve_schema {
             return Err(refused(not_typed(&evolution.typed)));
+        }
+        if landed {
+            return Err(failed(
+                "the catalog accepted the record's columns, but the table it sent back does not have them".into(),
+            ));
         }
         // Ids of schemas the table no longer uses stay taken.
         evolution.schema.schema_id = table.schemas.iter().map(|s| s.schema_id).max().map_or(0, |id| id + 1);
@@ -598,6 +604,7 @@ fn evolve(
                 tracing::info!(name: "schema_evolved", target: "destinations", destination = subject, table = %config.table, schema_id = committed.metadata.current_schema_id, "an Iceberg table's schema changed to take the route's record");
                 loaded.metadata = committed.metadata;
                 loaded.metadata_location = Some(committed.metadata_location);
+                landed = true;
                 continue;
             }
             Err(CommitFailure::Conflict) => CommitError::Conflict,
@@ -1574,6 +1581,8 @@ mod tests {
         Dropped,
         /// The answer is a 409, as when another writer's commit came first, and the commit never lands.
         Refused,
+        /// The commit is answered as landed, with the table as it was before.
+        Ignored,
     }
 
     #[derive(Default)]
@@ -1740,6 +1749,7 @@ mod tests {
                 match fault {
                     Some(Fault::Dropped) => return (503, json!({})),
                     Some(Fault::Refused) => return (409, json!({"error": {"message": "another commit came first"}})),
+                    Some(Fault::Ignored) => return (200, loaded(table)),
                     _ => {}
                 }
                 for requirement in body["requirements"].as_array().unwrap() {
@@ -2489,6 +2499,24 @@ mod tests {
         assert!(started.elapsed() >= stall_after, "{:?}", started.elapsed());
         assert!(e.message.contains("other writers committed first"), "{e}");
         assert!(!e.is_rejection(), "{e}");
+    }
+
+    #[test]
+    fn a_new_column_the_catalogs_answer_lacks_is_committed_once() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let config = config(&url, &[]);
+        let mut catalog = client(&url);
+        open(&mut catalog, "d", &config, &st(&[("a", DataType::Str)])).unwrap();
+        fake.lock().faults = vec![Fault::Ignored; 2];
+
+        let wider = st(&[("a", DataType::Str), ("b", DataType::Str)]);
+        let Err(e) = open(&mut catalog, "d", &config, &wider) else {
+            panic!("the table lacks the column");
+        };
+
+        assert!(e.message.contains("does not have them") && !e.is_rejection(), "{e}");
+        assert_eq!(fake.lock().faults, [Fault::Ignored], "the second commit was never made");
     }
 
     #[test]
