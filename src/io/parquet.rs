@@ -1302,38 +1302,41 @@ fn add_sizes(array: &ArrayRef, sizes: &mut [u32]) {
 
 /// Writes one Parquet file a row group at a time, so a file larger than memory streams out as it grows.
 pub(crate) struct FileWriter {
-    writer: ArrowWriter<Sink>,
-    sink: Sink,
+    opening: Opening,
+    /// `None` until the rows that choose how the file's variants are shredded have come.
+    open: Option<Open>,
+    /// The rows held until then.
+    held: Vec<RecordBatch>,
     rows: u64,
     /// The schema the rows were cut to, which each batch is relabelled from (`relabel`) when the batch's schema
     /// differs from `written`. `None` for a table's own rows, which are already in the file's schema.
     schema: Option<Schema>,
-    /// The file's schema: the written one, then the computed columns.
-    file: Arc<ArrowSchema>,
     /// The record's columns this file holds null: those of a partition value that is empty.
     nulled: Vec<usize>,
-    /// What its columns' codecs hold while a row group is in progress; each row group's codecs are its own.
-    codec_bytes: usize,
-    opening: Opening,
-    variants: Variants,
     sketching: Sketching,
 }
 
-/// What a file's Parquet writer is opened with, besides its schema.
+/// What a file is opened with.
 struct Opening {
+    /// The file's schema, its variants whole: the written columns, then the computed ones.
+    file: Arc<ArrowSchema>,
     props: WriterProperties,
     /// The logical type of each column whose field id is named.
     annotations: Vec<(i32, LogicalType)>,
     /// Whether each variant group is annotated as Parquet's variant (`annotate`).
     variants: bool,
+    /// How the file's variants are shredded; whole when `None`.
+    shredding: Option<Shredding>,
 }
 
-/// How a file's variant columns are written.
-enum Variants {
-    /// The file's first rows, held until there are enough to choose how to shred the rest.
-    Sampling(Shredding, Vec<RecordBatch>),
-    /// The shape each column named is shredded into (`parquet_variant::shape`). Every other column is written whole.
-    Shaped(Vec<(usize, Arrow)>),
+/// A file whose columns are chosen.
+struct Open {
+    writer: ArrowWriter<Sink>,
+    sink: Sink,
+    /// For each variant column it names, the type that column is shredded into (`parquet_variant::shape`).
+    shapes: Vec<(usize, Arrow)>,
+    /// What its columns' codecs hold while a row group is in progress; each row group's codecs are its own.
+    codec_bytes: usize,
 }
 
 /// A finished file's footer metadata, from which a format derives its statistics, and its columns' sketches.
@@ -1501,12 +1504,26 @@ pub(crate) fn columns_codec_bytes(columns: usize, props: &WriterProperties) -> u
 }
 
 impl Opening {
-    /// A Parquet writer of files of `file`, the buffer it writes into, and what its columns' codecs hold.
-    fn writer(&self, file: &Arc<ArrowSchema>) -> (ArrowWriter<Sink>, Sink, usize) {
+    /// How many of the file's first rows choose its columns.
+    fn sampled(&self) -> u64 {
+        self.shredding.map_or(0, |shredding| shredding.rows as u64)
+    }
+
+    /// Opens the file, its variants shredded by its first rows, `held`.
+    fn open(&self, held: &[RecordBatch]) -> Open {
+        let shapes = self.shredding.map_or(Vec::new(), |Shredding { rows, mut columns }| {
+            (variant_columns(&self.file))
+                .filter_map(|c| {
+                    let groups = held.iter().map(|batch| batch.column(c));
+                    Some((c, parquet_variant::shape(groups, rows, &mut columns)?))
+                })
+                .collect()
+        });
+        let file = shredded(RecordBatch::new_empty(self.file.clone()), &shapes).schema();
         let sink = Sink::default();
         let mut options = ArrowWriterOptions::new();
         let converted = (ArrowSchemaConverter::new().with_coerce_types(self.props.coerce_types()))
-            .convert(file)
+            .convert(&file)
             .expect("a writable schema");
         let codec_bytes = columns_codec_bytes(converted.num_columns(), &self.props);
         if !self.annotations.is_empty() || self.variants {
@@ -1515,8 +1532,13 @@ impl Opening {
         }
         // Writing to memory fails only on a schema Parquet cannot hold, and `Schema::new` refuses those.
         let options = options.with_properties(self.props.clone());
-        let writer = ArrowWriter::try_new_with_options(sink.clone(), file.clone(), options).expect("a writable schema");
-        (writer, sink, codec_bytes)
+        let writer = ArrowWriter::try_new_with_options(sink.clone(), file, options).expect("a writable schema");
+        Open {
+            writer,
+            sink,
+            shapes,
+            codec_bytes,
+        }
     }
 }
 
@@ -1526,11 +1548,13 @@ impl FileWriter {
     /// annotated as Parquet's variant (`annotate`).
     pub(crate) fn open(schema: &Schema, props: &WriterProperties) -> FileWriter {
         let opening = Opening {
+            file: file_schema(schema),
             props: props.clone(),
             annotations: schema.annotations.to_vec(),
             variants: schema.native_variants,
+            shredding: schema.shredding,
         };
-        FileWriter::opened(Some(schema.clone()), file_schema(schema), opening, schema.shredding)
+        FileWriter::new(Some(schema.clone()), opening)
     }
 
     /// A writer of a table's own files, of `schema`, each column whose field id `annotations` names taking its logical
@@ -1542,36 +1566,27 @@ impl FileWriter {
         shredding: Option<Shredding>,
     ) -> FileWriter {
         let opening = Opening {
+            file: schema,
             props: props.clone(),
             annotations: annotations.to_vec(),
             variants: false,
+            shredding,
         };
-        FileWriter::opened(None, schema, opening, shredding)
+        FileWriter::new(None, opening)
     }
 
-    /// A writer of a file of `file`, for rows cut to `cut`.
-    fn opened(
-        cut: Option<Schema>,
-        file: Arc<ArrowSchema>,
-        opening: Opening,
-        shredding: Option<Shredding>,
-    ) -> FileWriter {
-        let (writer, sink, codec_bytes) = opening.writer(&file);
-        let variants = match shredding.filter(|_| variant_columns(&file).next().is_some()) {
-            Some(shredding) => Variants::Sampling(shredding, Vec::new()),
-            None => Variants::Shaped(Vec::new()),
-        };
+    /// A writer of the file `opening` describes, for rows cut to `cut`.
+    fn new(cut: Option<Schema>, mut opening: Opening) -> FileWriter {
+        // A file with no variant waits for no rows.
+        opening.shredding = (opening.shredding).filter(|_| variant_columns(&opening.file).next().is_some());
         FileWriter {
-            writer,
-            sink,
+            open: None,
+            held: Vec::new(),
             rows: 0,
-            sketching: Sketching::of(&file, cut.as_ref().map_or(&[][..], |schema| &schema.sketched)),
+            sketching: Sketching::of(&opening.file, cut.as_ref().map_or(&[][..], |schema| &schema.sketched)),
             schema: cut,
-            file,
             nulled: Vec::new(),
-            codec_bytes,
             opening,
-            variants,
         }
     }
 
@@ -1634,7 +1649,8 @@ impl FileWriter {
         if !computed.is_empty() {
             let mut columns = batch.columns().to_vec();
             columns.extend(computed);
-            batch = RecordBatch::try_new(self.file.clone(), columns).expect("computed columns of their fields' types");
+            batch = RecordBatch::try_new(self.opening.file.clone(), columns)
+                .expect("computed columns of their fields' types");
         }
         self.write_batch(batch);
     }
@@ -1643,80 +1659,55 @@ impl FileWriter {
     pub(crate) fn write_batch(&mut self, batch: RecordBatch) {
         self.sketching.update(&batch);
         self.rows += batch.num_rows() as u64;
-        match &mut self.variants {
-            Variants::Sampling(shredding, sample) => {
-                sample.push(batch);
-                if self.rows >= shredding.rows as u64 {
-                    self.shape();
-                }
-            }
-            Variants::Shaped(shapes) => {
-                let batch = shredded(batch, shapes);
-                self.writer.write(&batch).expect("a batch of the writer's own schema");
-            }
+        self.held.push(batch);
+        if self.rows >= self.opening.sampled() {
+            self.opened();
         }
     }
 
-    /// Chooses how the file's variants are shredded from the rows held so far, when it is not yet chosen, and writes
-    /// those rows.
-    fn shape(&mut self) {
-        let Variants::Sampling(shredding, sample) = &mut self.variants else {
-            return;
-        };
-        let (rows, mut columns) = (shredding.rows, shredding.columns);
-        let sample = std::mem::take(sample);
-        let shapes: Vec<(usize, Arrow)> = variant_columns(&self.file)
-            .filter_map(|c| {
-                let groups = sample.iter().map(|batch| batch.column(c));
-                Some((c, parquet_variant::shape(groups, rows, &mut columns)?))
-            })
-            .collect();
-        let file = shredded(RecordBatch::new_empty(self.file.clone()), &shapes).schema();
-        (self.writer, self.sink, self.codec_bytes) = self.opening.writer(&file);
-        for batch in sample {
-            let batch = shredded(batch, &shapes);
-            self.writer.write(&batch).expect("a batch of the writer's own schema");
+    /// The open file, with every row in `held` written to it. If it is not open yet, those rows choose its columns
+    /// first.
+    fn opened(&mut self) -> &mut Open {
+        let open = self.open.get_or_insert_with(|| self.opening.open(&self.held));
+        for batch in self.held.drain(..) {
+            let batch = shredded(batch, &open.shapes);
+            open.writer.write(&batch).expect("a batch of the writer's own schema");
         }
-        self.variants = Variants::Shaped(shapes);
+        open
     }
 
     /// Bytes of the row group in progress, uncompressed, as Arrow holds them.
     pub(crate) fn in_progress_bytes(&self) -> usize {
-        match &self.variants {
-            Variants::Sampling(_, sample) => sample.iter().map(RecordBatch::get_array_memory_size).sum(),
-            Variants::Shaped(_) => self.writer.in_progress_size(),
-        }
+        let held: usize = self.held.iter().map(RecordBatch::get_array_memory_size).sum();
+        held + self.open.as_ref().map_or(0, |open| open.writer.in_progress_size())
     }
 
     /// What its columns' codecs hold, besides the bytes they have encoded, until the row group in progress is taken,
     /// and what its sketches hold until the file is finished.
     pub fn codec_bytes(&self) -> usize {
-        let codecs = match self.writer.in_progress_rows() {
-            0 => 0,
-            _ => self.codec_bytes,
-        };
-        codecs + self.sketching.bytes()
+        let open = self.open.as_ref().filter(|open| open.writer.in_progress_rows() > 0);
+        open.map_or(0, |open| open.codec_bytes) + self.sketching.bytes()
     }
 
     /// Ends the row group in progress and hands back every byte written so far and not yet taken. Empty if nothing is
     /// in progress and nothing is pending.
     pub(crate) fn take_row_group(&mut self) -> Vec<u8> {
-        self.shape();
+        let Open { writer, sink, .. } = self.opened();
         // Only the file's magic is pending before the first row, and it goes out with the first row group.
-        if self.writer.in_progress_rows() == 0 {
+        if writer.in_progress_rows() == 0 {
             return Vec::new();
         }
-        self.writer.flush().expect("writing to memory");
+        writer.flush().expect("writing to memory");
         // The row group's bytes sit in the writer's own buffer until it is synced.
-        self.writer.sync().expect("writing to memory");
-        self.sink.drain()
+        writer.sync().expect("writing to memory");
+        sink.drain()
     }
 
     /// Bytes the finished file will have had so far: taken bytes plus what `take_row_group` would return now
     /// (an estimate for the row group in progress).
     pub(crate) fn bytes_written(&self) -> usize {
         // The writer counts every byte it has encoded, taken or still buffered on its way to the sink.
-        self.writer.bytes_written() + self.in_progress_bytes()
+        self.open.as_ref().map_or(0, |open| open.writer.bytes_written()) + self.in_progress_bytes()
     }
 
     /// Row count written, in progress included.
@@ -1726,11 +1717,12 @@ impl FileWriter {
 
     /// Ends the file: the remaining bytes (the last row group and the footer), and what was written.
     pub(crate) fn finish(mut self) -> (Vec<u8>, Written) {
-        self.shape();
-        let metadata = self.writer.finish().expect("writing to memory");
-        self.writer.sync().expect("writing to memory");
+        let Open { writer, sink, .. } = self.opened();
+        let metadata = writer.finish().expect("writing to memory");
+        writer.sync().expect("writing to memory");
+        let bytes = sink.drain();
         let sketches = self.sketching.finish();
-        (self.sink.drain(), Written { metadata, sketches })
+        (bytes, Written { metadata, sketches })
     }
 }
 
@@ -2566,7 +2558,10 @@ pub(crate) mod tests {
             "a dictionary past the page size counts"
         );
         assert_eq!(of(8192, 2 * page), of(2 * page, 8192));
-        let columns = ArrowSchemaConverter::new().convert(&w.file).unwrap().num_columns();
+        let columns = ArrowSchemaConverter::new()
+            .convert(&w.opening.file)
+            .unwrap()
+            .num_columns();
         assert_eq!(w.codec_bytes(), columns * crate::io::files::zstd_bytes(19, Some(page)));
         w.take_row_group();
         assert_eq!(w.codec_bytes(), 0);
@@ -4581,7 +4576,7 @@ pub(crate) mod tests {
     fn docs(writer: &FileWriter, docs: &[&str]) -> RecordBatch {
         let whole = crate::io::parquet_variant::tests::docs(docs);
         let whole = crate::io::parquet_variant::whole(&whole).unwrap();
-        RecordBatch::try_new(writer.file.clone(), vec![whole]).unwrap()
+        RecordBatch::try_new(writer.opening.file.clone(), vec![whole]).unwrap()
     }
 
     fn leaves(metadata: &ParquetMetaData) -> Vec<String> {
