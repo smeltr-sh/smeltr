@@ -23,6 +23,7 @@ use axum::Router;
 use axum::extract::{DefaultBodyLimit, Json, State};
 use axum::routing::{get, post};
 use smeltr::config_file::{self, BundleAt, DeclaredAt, FileConfig, RawBundle, SampleDto, TestDto, TestSummary};
+use smeltr::leader::api::docs;
 use smeltr::leader::envelope::{ApiError, Empty, Envelope, Refusal};
 use smeltr::leader::git;
 use smeltr::leader::preview::{
@@ -714,6 +715,9 @@ fn app(service: Service) -> Router {
         .route("/schemas/standards", post(schemas_standards))
         .route("/schema-findings", post(schema_findings))
         .route("/diff", post(diff))
+        // The leader's own reads, whose question is in the query. The site passes on a POST alone.
+        .route("/docs", post(docs::list))
+        .route("/docs/page", post(docs::page))
         .layer(DefaultBodyLimit::max(BODY_LIMIT_BYTES))
         .with_state(service)
 }

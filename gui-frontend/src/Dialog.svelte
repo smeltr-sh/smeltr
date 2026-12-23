@@ -19,6 +19,10 @@
 </script>
 
 <script lang="ts">
+  import { untrack } from 'svelte';
+  import DocsPanel from './DocsPanel.svelte';
+  import DocsLink from './DocsLink.svelte';
+  import { docs } from './docs.svelte';
   import ErrorBar from './ErrorBar.svelte';
   import { errors } from './errors.svelte';
 
@@ -26,6 +30,7 @@
     open,
     title,
     wide = false,
+    docsPath,
     oncancel,
     onback,
     onsubmit,
@@ -37,6 +42,8 @@
     title: string;
     /** Room for a form or a catalog rather than a sentence. */
     wide?: boolean;
+    /** The docs of what the dialog asks for, linked in the header. */
+    docsPath?: string;
     oncancel: () => void;
     /** A step back to what came before, in the header: a form goes back to the choice it was opened
      * from. */
@@ -61,6 +68,12 @@
       since = errors.seq;
       dialog.showModal();
     } else if (!open && dialog.open) dialog.close();
+  });
+
+  $effect(() => {
+    if (!open) return;
+    docs.dialogs = [...untrack(() => docs.dialogs), titleId];
+    return () => (docs.dialogs = docs.dialogs.filter((id) => id !== titleId));
   });
 </script>
 
@@ -89,25 +102,31 @@
         onsubmit?.();
       }}
     >
-      <h2 class="uppercase-label" id={titleId}>
+      <!-- Named by the title alone, without the button and the link beside it. -->
+      <h2 class="uppercase-label" id={titleId} aria-label={title}>
         {#if onback}
           <button type="button" class="icon back" aria-label="Back" onclick={onback}
             >&lsaquo;</button
           >
         {/if}
         {title}
+        {#if docsPath}<span class="docs"><DocsLink path={docsPath} /></span>{/if}
       </h2>
       <div class="body"><ErrorBar {since} />{@render children()}</div>
       <!-- The refusal comes first in the source as well as on screen, so the platform's own focus
            lands on it. -->
       <div class="actions">{@render actions()}</div>
     </form>
+    {#if docs.at && docs.dialogs.at(-1) === titleId}<DocsPanel />{/if}
   {/if}
 </dialog>
 
 <style>
+  /* Beside the docs panel, never under it. */
   dialog {
-    width: min(28rem, calc(100vw - 2rem));
+    --room: calc(100vw - var(--docs-panel, 0px) - 2rem);
+    right: var(--docs-panel, 0);
+    width: min(28rem, var(--room));
     max-height: calc(100vh - 4rem);
     padding: 0;
     overflow: hidden;
@@ -118,7 +137,7 @@
   }
 
   dialog.wide {
-    width: min(52rem, calc(100vw - 2rem));
+    width: min(52rem, var(--room));
   }
 
   dialog::backdrop {
@@ -139,6 +158,10 @@
     margin: 0;
     padding: 0.5rem 0.85rem;
     border-bottom: 1px solid var(--border);
+  }
+
+  .docs {
+    margin-left: auto;
   }
 
   .back {
