@@ -1,9 +1,9 @@
-//! A single-worker source, read only while the leader assigns it to this worker.
+//! A deployment's sources as its readers open them. Each is read through a [`DeployedSource`], which opens it, and
+//! tries again while it cannot be opened.
 //!
 //! Every worker of a group runs the same bundle, so every one of them deploys a single-worker source; the leader
-//! assigns it to one of them (`HeartbeatResponse::assignments`). Each such source is read through a
-//! [`SingleWorkerSource`] on the same reader thread and lane as any other source. What it wraps is opened only while
-//! assigned, and resumes from what the leader says an earlier assigned worker delivered:
+//! assigns it to one of them (`HeartbeatResponse::assignments`). Its [`DeployedSource`] opens it only while assigned,
+//! and resumes it from what the leader says an earlier assigned worker delivered:
 //!
 //! ```text
 //!   supervisor                               runtime: frame thread              reader thread
@@ -102,19 +102,15 @@ pub struct Assigned {
 
 impl Assigned {
     /// A source of this deployment read through an assignment: `open` builds it each time it is granted.
-    pub(crate) fn source(&self, key: SourceKey, open: Opener) -> SingleWorkerSource {
+    pub(crate) fn source(&self, key: SourceKey, open: Opener) -> DeployedSource {
         let slot = self.slots.lock().entry(key.clone()).or_default().clone();
-        SingleWorkerSource {
+        let assignee = Assignee {
             key,
             slot,
-            open,
-            inner: None,
             seen: 0,
-            resume_from: None,
-            keep_headers: false,
-            blocked: false,
             outbox: self.outbox.clone(),
-        }
+        };
+        DeployedSource::new(Some(assignee), open, None)
     }
 
     /// Every single-worker source deployed here, for the leader to know which workers it may assign it to.
@@ -424,33 +420,60 @@ fn admitted(key: &SourceKey, mut progress: Progress) -> Progress {
     progress
 }
 
-/// Builds the source an assignment reads, each time it is granted.
-type Opener = Box<dyn FnMut() -> Result<Box<dyn Source>, IoError> + Send>;
+/// Builds a source, each time it is opened.
+pub(crate) type Opener = Box<dyn FnMut() -> Result<Box<dyn Source>, IoError> + Send>;
 
-/// A single-worker source, read only while its [`Slot`] says it is assigned. Unassigned, a poll waits out its timeout
-/// and returns nothing, and a commit is ignored.
-pub(crate) struct SingleWorkerSource {
-    key: SourceKey,
-    slot: Arc<Slot>,
+/// A deployment's source, opened by its reader. While it cannot be opened, each poll tries again and returns the error,
+/// so the rest of the deployment runs without it. A single-worker source is read only while its [`Assignee`] says it is
+/// assigned: unassigned, a poll waits out its timeout and returns nothing, and a commit is ignored.
+pub(crate) struct DeployedSource {
+    /// `None` for a source every worker reads.
+    assignee: Option<Assignee>,
     open: Opener,
     inner: Option<Box<dyn Source>>,
+    /// Where to resume from once opened. `None` when it is open or not assigned.
+    resume_from: Option<Progress>,
+    blocked: bool,
+}
+
+/// This worker's side of one single-worker source's assignment.
+struct Assignee {
+    key: SourceKey,
+    slot: Arc<Slot>,
     /// The slot's generation this has acted on.
     seen: u64,
-    /// A grant not yet opened.
-    resume_from: Option<Progress>,
-    keep_headers: bool,
-    blocked: bool,
     outbox: Arc<Outbox>,
 }
 
-impl SingleWorkerSource {
+impl DeployedSource {
+    /// A source every worker reads. It is opened here, so a deployment that has started listens on its ports. If it
+    /// cannot be opened, the first poll tries again and reports why.
+    pub(crate) fn unassigned(open: Opener) -> DeployedSource {
+        let mut source = DeployedSource::new(None, open, Some(Progress::default()));
+        let _ = source.open_due();
+        source
+    }
+
+    fn new(assignee: Option<Assignee>, open: Opener, resume_from: Option<Progress>) -> DeployedSource {
+        DeployedSource {
+            assignee,
+            open,
+            inner: None,
+            resume_from,
+            blocked: false,
+        }
+    }
+
     /// Act on a grant or revoke the slot has had since the last call.
     fn follow(&mut self) {
-        let grant = self.slot.grant.lock();
-        if grant.generation == self.seen {
+        let Some(assignee) = &mut self.assignee else {
+            return;
+        };
+        let grant = assignee.slot.grant.lock();
+        if grant.generation == assignee.seen {
             return;
         }
-        self.seen = grant.generation;
+        assignee.seen = grant.generation;
         self.resume_from = grant.from.clone();
         drop(grant);
         // Its batches still in flight never commit: the source a regrant opens did not read them, so it knows none of
@@ -458,41 +481,36 @@ impl SingleWorkerSource {
         self.inner = None;
     }
 
-    /// Open a grant.
-    fn open_granted(&mut self) -> Result<(), IoError> {
-        if self.inner.is_some() {
-            return Ok(());
-        }
+    /// Opens the source when it is due to be read and is not open. Answers whether it opened it.
+    fn open_due(&mut self) -> Result<bool, IoError> {
         let Some(from) = self.resume_from.clone() else {
-            return Ok(());
+            return Ok(false);
         };
         let mut source = (self.open)()?;
         source.resume(from)?;
-        source.keep_headers(self.keep_headers);
         if self.blocked {
             source.block()?;
         }
         self.resume_from = None;
         self.inner = Some(source);
-        Ok(())
+        Ok(true)
     }
-}
 
-impl SingleWorkerSource {
     /// Moves what the open source has delivered since it was last asked into the outbox for the leader.
     fn hand_over_progress(&mut self) {
-        let Some(progress) = self.inner.as_mut().and_then(|s| s.take_progress()) else {
+        let progress = self.inner.as_mut().and_then(|s| s.take_progress());
+        let (Some(assignee), Some(progress)) = (&self.assignee, progress) else {
             return;
         };
-        let progress = admitted(&self.key, progress);
-        self.outbox.pending.lock().push(SourceProgress {
-            key: self.key.clone(),
+        let progress = admitted(&assignee.key, progress);
+        assignee.outbox.pending.lock().push(SourceProgress {
+            key: assignee.key.clone(),
             progress,
         });
     }
 }
 
-impl Source for SingleWorkerSource {
+impl Source for DeployedSource {
     fn poll_batch(
         &mut self,
         batch: BatchId,
@@ -501,16 +519,19 @@ impl Source for SingleWorkerSource {
         timeout: Duration,
     ) -> Result<Vec<SourceRecord>, IoError> {
         self.follow();
-        self.open_granted()?;
-        // Unassigned, or assigned with the backlog full: read nothing, waking for a grant or a revoke rather than
-        // sleeping through it. What was read already still commits.
-        let Some(inner) = self.inner.as_mut().filter(|_| !self.outbox.paused()) else {
-            let grant = self.slot.grant.lock();
-            let seen = self.seen;
-            let _ = self
-                .slot
-                .changed
-                .wait_timeout_while(grant, timeout, |g| g.generation == seen);
+        // A source opened just now is read from the next poll: its reader first asks for its filler and sets its
+        // headers.
+        if self.open_due()? {
+            return Ok(Vec::new());
+        }
+        let paused = self.assignee.as_ref().is_some_and(|a| a.outbox.paused());
+        let Some(inner) = self.inner.as_mut().filter(|_| !paused) else {
+            // Unassigned, or assigned with the backlog full: read nothing, waking for a grant or a revoke rather than
+            // sleeping through it. What was read already still commits.
+            if let Some(a) = &self.assignee {
+                let grant = a.slot.grant.lock();
+                let _ = (a.slot.changed).wait_timeout_while(grant, timeout, |g| g.generation == a.seen);
+            }
             return Ok(Vec::new());
         };
         let records = inner.poll_batch(batch, max_rows, max_bytes, timeout);
@@ -527,7 +548,7 @@ impl Source for SingleWorkerSource {
 
     fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
         // Read from a source since dropped: whichever worker it is assigned to now reads these again.
-        if self.slot.generation() != self.seen {
+        if (self.assignee.as_ref()).is_some_and(|a| a.slot.generation() != a.seen) {
             return Ok(());
         }
         let Some(inner) = self.inner.as_mut() else {
@@ -548,8 +569,16 @@ impl Source for SingleWorkerSource {
         self.inner.as_mut().map_or(Ok(()), |s| s.release())
     }
 
+    fn stop_taking(&mut self) -> bool {
+        self.inner.as_mut().is_some_and(|s| s.stop_taking())
+    }
+
     fn take_dropped(&mut self) -> u64 {
         self.inner.as_mut().map_or(0, |s| s.take_dropped())
+    }
+
+    fn take_full(&mut self) -> u64 {
+        self.inner.as_mut().map_or(0, |s| s.take_full())
     }
 
     fn take_refused(&mut self) -> Vec<(&'static str, u64)> {
@@ -564,9 +593,11 @@ impl Source for SingleWorkerSource {
         self.inner.as_ref().map_or(0, |s| s.waiting())
     }
 
-    /// None of it while the source is not assigned to this worker.
+    /// 0 while a single-worker source is not open, so the bytes it held before its assignment was revoked are not still
+    /// reported.
     fn held_bytes(&self) -> Option<u64> {
-        Some(self.inner.as_ref().and_then(|s| s.held_bytes()).unwrap_or(0))
+        let held = self.inner.as_ref().and_then(|s| s.held_bytes());
+        held.or(self.assignee.as_ref().map(|_| 0))
     }
 
     fn take_finished(&mut self) -> u64 {
@@ -574,7 +605,6 @@ impl Source for SingleWorkerSource {
     }
 
     fn keep_headers(&mut self, keep: bool) {
-        self.keep_headers = keep;
         if let Some(s) = self.inner.as_mut() {
             s.keep_headers(keep);
         }
@@ -594,6 +624,14 @@ impl Source for SingleWorkerSource {
 
     fn connection_error(&self) -> Option<String> {
         self.inner.as_ref().and_then(|s| s.connection_error())
+    }
+
+    fn filler(&self) -> Option<Arc<dyn crate::io::Fill>> {
+        self.inner.as_ref().and_then(|s| s.filler())
+    }
+
+    fn serve(&mut self) -> Result<(), IoError> {
+        self.inner.as_mut().map_or(Ok(()), |s| s.serve())
     }
 }
 
@@ -680,7 +718,7 @@ mod tests {
     }
 
     /// An assigned source over `fake`, and how many times it has been opened.
-    fn assigned_source(assigned: &Assigned, fake: &Ledgered) -> (SingleWorkerSource, Arc<Mutex<usize>>) {
+    fn assigned_source(assigned: &Assigned, fake: &Ledgered) -> (DeployedSource, Arc<Mutex<usize>>) {
         let opened = Arc::new(Mutex::new(0));
         let source = assigned.source(key(), {
             let (fake, opened) = (fake.clone(), opened.clone());
@@ -695,11 +733,16 @@ mod tests {
     /// The batch id each poll in these tests is handed, so a test can commit what it polled.
     const BATCH: BatchId = 1;
 
-    fn poll(source: &mut SingleWorkerSource) -> Vec<i64> {
+    fn poll(source: &mut DeployedSource) -> Vec<i64> {
         poll_as(source, BATCH)
     }
 
-    fn poll_as(source: &mut SingleWorkerSource, batch: BatchId) -> Vec<i64> {
+    /// What a poll reads, after the poll that opens the source when one is due.
+    fn poll_as(source: &mut DeployedSource, batch: BatchId) -> Vec<i64> {
+        if source.inner.is_none() {
+            let opening = source.poll_batch(batch, 10, 1 << 20, Duration::ZERO).expect("a poll");
+            assert!(opening.is_empty(), "the poll that opens a source reads nothing");
+        }
         source
             .poll_batch(batch, 10, 1 << 20, Duration::from_millis(5))
             .expect("a poll")
@@ -868,6 +911,10 @@ mod tests {
         assigned.apply(1, vec![]);
         assigned.apply(1, vec![assignment(Some("second"))]);
         fake.records.requeue([record(2)]);
+        assert!(
+            poll(&mut source).is_empty(),
+            "the poll that opens a source reads nothing"
+        );
         assert_eq!(poll_as(&mut source, 2), vec![2]);
         assert_eq!(*opened.lock(), 2);
         let cursors: Vec<Option<String>> = fake.resumed.lock().iter().map(|p| p.cursor.clone()).collect();
@@ -908,6 +955,8 @@ mod tests {
             }),
         );
         assigned.apply(1, vec![assignment(Some("old"))]);
+        let opening = source.poll_batch(BATCH, 10, 1 << 20, Duration::ZERO);
+        assert!(opening.is_ok_and(|records| records.is_empty()));
         let polled = source.poll_batch(BATCH, 10, 1 << 20, Duration::from_millis(5));
         assert!(polled.is_err_and(|e| e.is_replaced()));
         assert_eq!(poll(&mut source), vec![1]);

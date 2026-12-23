@@ -294,7 +294,7 @@ impl Values {
     }
 
     /// Start counter `name{labels}` at 0 if nothing has written it, so it reports 0 rather than nothing until it first
-    /// moves. Once, where the series is known to exist: a thread's start, not its hot path.
+    /// moves.
     fn start(&self, name: &'static str, labels: &[(&'static str, &str)]) {
         let key = MetricKey::new(name, labels);
         self.0.lock().entry(key).or_insert(MetricValue::Counter(0));
