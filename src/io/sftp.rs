@@ -193,6 +193,21 @@ fn from_io(e: std::io::Error) -> SftpError {
     }
 }
 
+/// Renames `from` over `to`, in one step on a server that has `posix-rename@openssh.com`. On any other server, one that
+/// refuses to rename over an existing file has that file removed first, so for a moment there is no file at `to`.
+async fn replace(sftp: &SftpSession, from: &str, to: &str) -> Result<(), SftpError> {
+    if sftp.posix_rename(from, to).await? {
+        return Ok(());
+    }
+    match sftp.rename(from, to).await {
+        Err(SftpError::Status(s)) if s.status_code == StatusCode::Failure && sftp.try_exists(to).await? => {
+            sftp.remove_file(to).await?;
+            sftp.rename(from, to).await
+        }
+        other => other,
+    }
+}
+
 fn generic(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> object_store::Error {
     object_store::Error::Generic {
         store: STORE,
@@ -394,17 +409,6 @@ impl Inner {
         Ok(())
     }
 
-    /// Renames `from` over `to`. A server that refuses to rename over an existing file has that file removed first.
-    async fn replace(&self, c: &Connection, from: &str, to: &str) -> Result<(), SftpError> {
-        match c.sftp.rename(from, to).await {
-            Err(SftpError::Status(s)) if s.status_code == StatusCode::Failure && c.sftp.try_exists(to).await? => {
-                c.sftp.remove_file(to).await?;
-                c.sftp.rename(from, to).await
-            }
-            other => other,
-        }
-    }
-
     /// Removes the file at `path`. A file already gone counts as removed.
     async fn remove(&self, path: &str) -> object_store::Result<()> {
         match self.run(async |c| c.sftp.remove_file(path).await).await? {
@@ -472,7 +476,7 @@ impl ObjectStore for Sftp {
                     file.write_all(chunk).await.map_err(from_io)?;
                 }
                 file.shutdown().await.map_err(from_io)?;
-                inner.replace(c, &temporary, &path).await?;
+                replace(&c.sftp, &temporary, &path).await?;
                 c.sftp.metadata(path.clone()).await.map(Some)
             })
             .await?;
@@ -644,7 +648,7 @@ impl ObjectStore for Sftp {
                 if create {
                     c.sftp.rename(source.clone(), target.clone()).await?;
                 } else {
-                    inner.replace(c, &source, &target).await?;
+                    replace(&c.sftp, &source, &target).await?;
                 }
                 Ok(true)
             })
@@ -705,7 +709,7 @@ impl MultipartUpload for Upload {
         let (inner, path, temporary) = (&self.inner, &self.path, &self.temporary);
         let attrs = inner
             .run_writing(temporary, path, async |c| {
-                inner.replace(c, temporary, path).await?;
+                replace(&c.sftp, temporary, path).await?;
                 c.sftp.metadata(path.clone()).await
             })
             .await?;
@@ -769,8 +773,12 @@ fn temporary(path: &str) -> String {
 mod tests {
     use super::*;
     use object_store::ObjectStoreExt;
+    use russh_sftp::extensions::POSIX_RENAME;
+    use russh_sftp::protocol::{Attrs, Packet, SftpString, Status, Version};
+    use std::collections::HashMap;
 
     use crate::io::settings::SecretRef;
+    use crate::sync::Mutex;
 
     const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB";
     const RSA: &str = include_str!("../../tests/live/sftp/ssh_host_rsa_key.pub");
@@ -784,6 +792,88 @@ mod tests {
         assert_eq!(remote("", "a/b.log"), "a/b.log");
         assert_eq!(remote("/srv/logs", ""), "/srv/logs");
         assert_eq!(remote("", ""), ".");
+    }
+
+    /// A server that holds a file at every path until it is removed, and records what it is asked to do.
+    struct Server {
+        posix_rename: bool,
+        file_there: bool,
+        asked: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Server {
+        fn answer(&self, id: u32, asked: &'static str) -> Result<Status, StatusCode> {
+            self.asked.lock().push(asked);
+            Ok(Status {
+                id,
+                status_code: StatusCode::Ok,
+                error_message: String::new(),
+                language_tag: String::new(),
+            })
+        }
+    }
+
+    impl russh_sftp::server::Handler for Server {
+        type Error = StatusCode;
+
+        fn unimplemented(&self) -> StatusCode {
+            StatusCode::OpUnsupported
+        }
+
+        async fn init(&mut self, _: u32, _: HashMap<String, String>) -> Result<Version, StatusCode> {
+            let mut version = Version::new();
+            if self.posix_rename {
+                version.extensions.insert(POSIX_RENAME.to_string(), "1".to_string());
+            }
+            Ok(version)
+        }
+
+        async fn extended(&mut self, id: u32, request: String, _: Vec<u8>) -> Result<Packet, StatusCode> {
+            assert_eq!(request, POSIX_RENAME);
+            self.answer(id, "replace").map(Packet::Status)
+        }
+
+        async fn rename(&mut self, id: u32, _: SftpString, _: SftpString) -> Result<Status, StatusCode> {
+            if self.file_there {
+                return Err(StatusCode::Failure);
+            }
+            self.answer(id, "rename")
+        }
+
+        async fn remove(&mut self, id: u32, _: SftpString) -> Result<Status, StatusCode> {
+            self.file_there = false;
+            self.answer(id, "remove")
+        }
+
+        async fn stat(&mut self, id: u32, _: SftpString) -> Result<Attrs, StatusCode> {
+            Ok(Attrs {
+                id,
+                attrs: FileAttributes::default(),
+            })
+        }
+    }
+
+    /// A server that can replace a file in one step is asked to, so there is always a file at the path. One that
+    /// cannot, and that refuses to rename over a file, has the file removed first.
+    #[tokio::test]
+    async fn a_file_is_replaced_in_one_step_where_the_server_can() {
+        for (posix_rename, file_there, expected) in [
+            (true, true, &["replace"][..]),
+            (false, true, &["remove", "rename"]),
+            (false, false, &["rename"]),
+        ] {
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let (client, stream) = tokio::io::duplex(1024);
+            let server = Server {
+                posix_rename,
+                file_there,
+                asked: asked.clone(),
+            };
+            russh_sftp::server::run(stream, server).await;
+            let sftp = SftpSession::new(client).await.unwrap();
+            replace(&sftp, "new", "old").await.unwrap();
+            assert_eq!(*asked.lock(), expected, "posix-rename: {posix_rename}");
+        }
     }
 
     #[test]
@@ -972,6 +1062,30 @@ mod tests {
             store.get(&location).await.unwrap().bytes().await.unwrap().to_vec(),
             body
         );
+    }
+
+    /// A reader that looks for a file while it is written over again and again always finds it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_a_file_written_over_is_always_there() {
+        let name = "live_a_file_written_over_is_always_there";
+        let (Some(writer), Some(reader)) = (live(name, "upload"), live(name, "upload")) else {
+            return;
+        };
+        let location = Path::from(format!("{}.log", unique("over")));
+        writer.put(&location, "0".into()).await.unwrap();
+        let written = tokio::spawn({
+            let location = location.clone();
+            async move {
+                for n in 0..100 {
+                    writer.put(&location, n.to_string().into()).await.unwrap();
+                }
+            }
+        });
+        while !written.is_finished() {
+            reader.head(&location).await.unwrap();
+        }
+        written.await.unwrap();
+        reader.delete(&location).await.unwrap();
     }
 
     #[tokio::test]

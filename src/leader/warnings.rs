@@ -2384,9 +2384,13 @@ const FOLDS: &[Fold] = &[
 ];
 
 /// Log lines, by class and type, whose warning a catalog warning already gives in full, reason and all, read off
-/// the heartbeat. They raise nothing of their own and tell nothing on it: their `subject` is the positional id,
-/// which no catalog warning is named by.
-const REPEATED: &[(&str, &str)] = &[("pipelines", "source_blocked"), ("pipelines", "rows_rejected")];
+/// the heartbeat. They raise nothing of their own and tell nothing on it.
+const REPEATED: &[(&str, &str)] = &[
+    ("pipelines", "source_blocked"),
+    ("pipelines", "source_error"),
+    ("pipelines", "rows_rejected"),
+    ("sources", "receiver_not_bound"),
+];
 
 /// One worker's latest row of one class and type, its fields read out of their JSON.
 struct Logged {
@@ -5341,6 +5345,26 @@ mod tests {
             crate::heartbeat::FieldValueDto::Str("sourceBlocked".to_string()),
         )];
         store.record_logs("leader", 1, None, &[event]).unwrap();
+
+        assert!(log_warnings(&store).is_empty());
+    }
+
+    /// A line whose reason a catalog warning already gives is not a second issue about the worker.
+    #[test]
+    fn a_repeated_line_raises_nothing() {
+        let store = RegistryStore::open(Path::new(":memory:")).unwrap();
+        let repeated = [
+            ("pipelines", "source_blocked"),
+            ("pipelines", "source_error"),
+            ("pipelines", "rows_rejected"),
+            ("sources", "receiver_not_bound"),
+        ];
+        for (seq, (class, kind)) in (0..).zip(repeated) {
+            let mut event = log_event(seq, NOW - 60_000, "warn", "a source error");
+            event.class = Some(class.to_string());
+            event.r#type = kind.to_string();
+            store.record_logs("w1", 1, Some("g"), &[event]).unwrap();
+        }
 
         assert!(log_warnings(&store).is_empty());
     }
