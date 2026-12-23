@@ -1,5 +1,5 @@
 // What a person does in the docs panel (`gui-frontend/src/DocsPanel.svelte`), for the GUI fuzzer: browse the contents,
-// follow a link, search, go back, and close it with Escape. Each move checks that the panel then shows what was asked
+// follow a link, search, go back, drag it wider or narrower, and close it with Escape. Each move checks that the panel then shows what was asked
 // for, and that nothing beside it changed.
 import type { Locator, Page } from '@playwright/test';
 import { DOCS_MOVES, type DocsMove } from '../gui-fuzz';
@@ -96,6 +96,22 @@ const MOVES: Record<
       problems.push(`docs: Back went to ${JSON.stringify(to)}, not ${JSON.stringify(from)}`);
     return true;
   },
+  async resize(page, panel, rng, problems) {
+    const edge = panel.getByRole('separator', { name: 'Resize the docs panel' });
+    // On a narrow window the panel covers the page.
+    if (!(await edge.isVisible())) return false;
+    const window = page.viewportSize()!.width;
+    const x = rng.below(window);
+    const before = await beside(page);
+    await drag(page, edge, x, 200);
+    const { width } = (await panel.boundingBox())!;
+    // `DocsPanel.svelte` keeps it from 20rem to 60% of the window.
+    const wanted = Math.min(Math.max(window - x, 320), window * 0.6);
+    if (Math.abs(width - wanted) > 20) problems.push(`docs: dragged to ${wanted}, is ${width}`);
+    const after = await beside(page);
+    if (after !== before) problems.push(`docs: a drag changed ${before} to ${after}`);
+    return true;
+  },
   async escape(page, panel, rng, problems) {
     // Press Escape where opening the docs or the last move left the focus, or on the docs' text.
     const text = panel.locator('section p').first();
@@ -116,6 +132,14 @@ const MOVES: Record<
     return true;
   },
 };
+
+/** Drags `divider` (`gui-frontend/src/Divider.svelte`) to a place in the window. */
+export async function drag(page: Page, divider: Locator, x: number, y: number) {
+  await divider.hover();
+  await page.mouse.down();
+  await page.mouse.move(x, y, { steps: 5 });
+  await page.mouse.up();
+}
 
 /** One of the docs links that the panel shows, scrolled to, as a person must before following it. */
 async function drawLink(panel: Locator, rng: Rng): Promise<Locator | undefined> {
