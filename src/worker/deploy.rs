@@ -87,7 +87,7 @@ impl Stop {
         *self.0.lock()
     }
 
-    /// Waits for `within`, or until raised.
+    /// Waits until `within` has passed or the stop is raised.
     fn wait(&self, within: Duration) {
         let _ = (self.1).wait_timeout_while(self.0.lock(), within, |raised| raised.is_none());
     }
@@ -443,9 +443,9 @@ fn signs_in(system: &LoadedSystem, d: &crate::io::settings::DestinationConfig) -
 /// Start every destination, then one reader per source, then the transform pool: `thread_limit` threads draining
 /// every reader's lane.
 ///
-/// Every destination must be built, or the deployment does not start: a missing one would have its rows masked off and
-/// committed past uncounted. A source that cannot be opened does not stop the others: its reader reports why and tries
-/// again.
+/// Every destination must be built, or the deployment does not start: the rows routed to a missing one would be
+/// committed, undelivered and uncounted. A source that cannot be opened does not stop the others: its reader reports
+/// why and tries again.
 ///
 /// `topology` arrives compiled because compiling is the one failure the caller must find before it tears the running
 /// deployment down -- see [`redeploy`]. It is read-only afterward, and every thread in the pool runs the same plans.

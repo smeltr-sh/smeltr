@@ -370,7 +370,7 @@
             "prs": [1729]
           },
           {
-            "text": "When a source can't start, for example because a receiver's port is taken, the worker now runs the rest of the deployment. It tries the source again until it starts, and the Issues page says why it hasn't. Before, the worker went back to its last working deployment and didn't try the new one again.",
+            "text": "When a receiver or a Kafka source can't start, for example because a receiver's port is taken, the worker now runs the rest of the deployment. It keeps trying to start the source. Until the source starts, a Source error on the Issues page gives the reason. Before, the worker went back to its last working deployment. It tried the new one again only after another deploy or a restart.",
             "prs": [1728]
           }
         ]
