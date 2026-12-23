@@ -46,10 +46,7 @@ test('a search opens the section it matched, and the contents any page', async (
   const search = panel(admin).getByRole('searchbox', { name: 'Search the docs' });
   await search.fill('roll back');
   await expect(panel(admin).locator('mark').first()).toBeVisible();
-  await panel(admin)
-    .getByRole('link', { name: /Roll back/ })
-    .first()
-    .click();
+  await panel(admin).locator('a[href$="/docs/review#rollback"]').click();
   await expect(admin.locator('#docs-rollback')).toBeInViewport();
   await expect(search).toHaveValue('');
 
