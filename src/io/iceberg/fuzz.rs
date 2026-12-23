@@ -1300,7 +1300,7 @@ fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> 
             .map(|row| {
                 let doc = match kind {
                     0 => {
-                        // A sampled row holds no value the library cannot read, which would leave it whole.
+                        // No sampled row holds a value the library cannot read: such a row would be left whole.
                         let (key, value) = match row <= sampled {
                             true => ("sampled", Tag::Bool(true)),
                             false => ("later", variant_tag(rng, 2)),
