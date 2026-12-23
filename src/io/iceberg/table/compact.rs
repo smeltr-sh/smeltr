@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
@@ -19,7 +20,7 @@ use roaring::RoaringTreemap;
 
 use super::{Fit, IcebergMaintainer, WriteSettings, add_totals, snapshot_id};
 use crate::io::compact::{self, By, Inherited, Input};
-use crate::io::files::MAX_CONFLICT_RETRIES;
+use crate::io::files::{CommitError, Retry};
 use crate::io::iceberg::catalog::CommitFailure;
 use crate::io::iceberg::manifest::{self, DataFileEntry, FileContent, Status};
 use crate::io::iceberg::metadata::Snapshot;
@@ -227,7 +228,8 @@ impl IcebergMaintainer {
         let written = compact::rewrite(&fit.objects, &inputs, &schema, &by, kept, writer, &self.subject)?;
         let uri = fit.location.at(&written.key);
         let inputs: HashSet<&str> = group.iter().map(|f| f.entry.file_path.as_str()).collect();
-        for _ in 0..=MAX_CONFLICT_RETRIES {
+        let mut retry = Retry::new(Instant::now(), fit.objects.stall_after);
+        loop {
             let snapshot_id = snapshot_id();
             // A group whose rows were all deleted is replaced by no file.
             let entry = (written.rows > 0).then(|| {
@@ -248,11 +250,15 @@ impl IcebergMaintainer {
             let statistics = fit.statistics(&self.subject, &self.config, &snapshot, &[]);
             match fit.commit_snapshot(&mut self.catalog, &self.subject, &self.config, snapshot, statistics) {
                 Ok(()) => return Ok(true),
-                Err(CommitFailure::Conflict) => *fit = self.read()?,
+                Err(CommitFailure::Conflict) => {}
                 Err(CommitFailure::Unknown(why) | CommitFailure::Failed(why)) => return Err(why),
             }
+            let Some(wait) = retry.next(&CommitError::Conflict, Instant::now()) else {
+                return Ok(false);
+            };
+            std::thread::sleep(wait);
+            *fit = self.read()?;
         }
-        Ok(false)
     }
 }
 

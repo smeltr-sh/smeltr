@@ -357,11 +357,12 @@ impl Committer for DeltaCommitter {
             return Ok(());
         }
         let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-        if self.lost.same_files(&paths) {
-            self.advance().map_err(CommitError::Transient)?;
-            if self.landed() {
-                return Ok(());
-            }
+        self.lost.forget_others(&paths);
+        // Other writers may have committed since the log was last read, and a commit lands only as its next version.
+        self.advance().map_err(CommitError::Transient)?;
+        if self.landed() {
+            tracing::debug!(name: "commit_found", target: "destinations", destination = self.log.subject(), version = self.snapshot.version, "a commit whose answer was lost had landed");
+            return Ok(());
         }
         if let Some(why) = &self.unfit {
             return Err(CommitError::Unfit(why.clone()));
@@ -436,15 +437,7 @@ impl Committer for DeltaCommitter {
                 }
                 Ok(())
             }
-            Ok(false) => {
-                // The conflict may be a lost commit of these files that landed late.
-                self.advance().map_err(CommitError::Transient)?;
-                if self.landed() {
-                    tracing::debug!(name: "commit_found", target: "destinations", destination = self.log.subject(), version = self.snapshot.version, "a commit whose answer was lost had landed");
-                    return Ok(());
-                }
-                Err(CommitError::Conflict)
-            }
+            Ok(false) => Err(CommitError::Conflict),
             Err(why) => {
                 self.lost.note(&paths, self.txn_version);
                 if self.advance().is_ok() && self.landed() {
@@ -1548,7 +1541,8 @@ mod tests {
         Dropped,
         /// Its answer is an error, and it is written only when the test lands it.
         Late,
-        /// Another writer's commit, armed in `taken`, takes the version this writer's commit would have taken.
+        /// Another writer's commit, while one is armed in `taken`, takes the version this writer's commit would have
+        /// taken.
         Taken,
     }
 
@@ -1558,7 +1552,7 @@ mod tests {
         pub(super) inner: crate::io::delta::Aged,
         faults: Mutex<VecDeque<Fault>>,
         pub(super) late: Mutex<Option<(Path, PutPayload)>>,
-        taken: Mutex<Option<PutPayload>>,
+        pub(super) taken: Mutex<Option<PutPayload>>,
         /// While set, a put that may overwrite, such as a checkpoint's, fails.
         pub(super) refuse_overwrites: std::sync::atomic::AtomicBool,
     }
@@ -1603,8 +1597,10 @@ mod tests {
                     Err(lost_answer())
                 }
                 Some(Fault::Taken) => {
-                    let theirs = self.taken.lock().take().expect("another writer's commit");
-                    self.inner.put_opts(location, theirs, opts.clone()).await?;
+                    let theirs = self.taken.lock().take();
+                    if let Some(theirs) = theirs {
+                        self.inner.put_opts(location, theirs, opts.clone()).await?;
+                    }
                     self.inner.put_opts(location, payload, opts).await
                 }
             }
@@ -1734,7 +1730,7 @@ mod tests {
         }
 
         /// Arms another writer's commit of `actions` to take the version of this writer's next create.
-        fn take_next(&self, actions: &[Value]) {
+        pub(super) fn take_next(&self, actions: &[Value]) {
             let body = actions.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
             *self.store.taken.lock() = Some(body.into_bytes().into());
             self.arm(Fault::Taken);
@@ -2200,7 +2196,6 @@ mod tests {
         meta["schemaString"] = json!(widened.to_string());
         table.put(1, &[json!({"metaData": meta.clone()})]);
         let files = [file(&committer, &[], &[], None)];
-        assert!(matches!(committer.commit(&files), Err(CommitError::Conflict)));
         committer.commit(&files).unwrap();
         assert_eq!(committer.written.field(0).data_type(), &arrow_schema::DataType::Int32);
         assert_eq!(adds(&table.commit(2).unwrap()).len(), 1);
@@ -2211,7 +2206,6 @@ mod tests {
         meta["schemaString"] = json!(changed.to_string());
         table.put(3, &[json!({"metaData": meta})]);
         let files = [file(&committer, &[], &[], None)];
-        assert!(matches!(committer.commit(&files), Err(CommitError::Conflict)));
         let refused = committer.commit(&files);
         assert!(
             matches!(&refused, Err(CommitError::Unfit(why)) if why.contains("changed a column")),
@@ -2368,7 +2362,6 @@ mod tests {
         let mut data = file(&committer, &[], &[], Some(Arc::new(footer.metadata)));
         data.record_count = 3;
         let files = [data];
-        assert!(matches!(committer.commit(&files), Err(CommitError::Conflict)));
         committer.commit(&files).unwrap();
         let actions = table.commit(2).unwrap();
         assert!(!actions.iter().any(|a| a.get("metaData").is_some()));
@@ -2475,7 +2468,6 @@ mod tests {
         meta["schemaString"] = json!(schema);
         table.put(1, &[json!({"metaData": meta})]);
         let files = [file(&committer, &[], &[], None)];
-        assert!(matches!(committer.commit(&files), Err(CommitError::Conflict)));
         let refused = committer.commit(&files);
         assert!(
             matches!(&refused, Err(CommitError::Unfit(why)) if why.contains("changed the table's identity columns")),
@@ -2653,7 +2645,6 @@ mod tests {
         meta["schemaString"] = json!(schema);
         table.put(1, &[json!({"metaData": meta})]);
         let files = [file(&committer, &[], &[], None)];
-        assert!(matches!(committer.commit(&files), Err(CommitError::Conflict)));
         let refused = committer.commit(&files);
         assert!(
             matches!(&refused, Err(CommitError::Unfit(why)) if why.contains("changed the default of a column")),
@@ -2963,16 +2954,17 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_that_loses_a_race_is_a_conflict_and_the_next_lands_after_the_winner() {
+    fn a_commit_that_loses_a_race_is_a_conflict_and_the_next_lands_after_every_other_writers() {
         let table = Table::new();
         let mut committer = table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
-        table.put(1, &other_writers_commit());
+        table.take_next(&other_writers_commit());
         let files = [file(&committer, &[], &[], None)];
 
         assert_eq!(committer.commit(&files), Err(CommitError::Conflict));
-        assert_eq!(committer.snapshot.version, 1);
+        // Another writer commits again while this one waits to try again.
+        table.put(2, &other_writers_commit());
         committer.commit(&files).unwrap();
-        let actions = table.commit(2).unwrap();
+        let actions = table.commit(3).unwrap();
         assert_eq!(adds(&actions)[0]["path"], files[0].path.trim_start_matches("tbl/"));
         assert_eq!(action(&table.commit(1).unwrap(), "txn")["appId"], "other");
     }
@@ -2987,12 +2979,11 @@ mod tests {
         committer.log = table.log_on(none);
 
         let Err(CommitError::Transient(why)) = committer.commit(&files) else {
-            panic!("a commit with no memory to read the commit it lost to is transient");
+            panic!("a commit with no memory to read the other writer's commit is transient");
         };
 
         assert!(why.contains("this worker"), "{why}");
         committer.log = table.log();
-        assert_eq!(committer.commit(&files), Err(CommitError::Conflict));
         committer.commit(&files).unwrap();
         assert_eq!(adds(&table.commit(2).unwrap()).len(), 1);
     }
@@ -3059,7 +3050,6 @@ mod tests {
 
         // Were the lost commit still remembered, finding it would take these files as committed.
         let others = [file(&committer, &[], &[], None)];
-        assert_eq!(committer.commit(&others), Err(CommitError::Conflict));
         committer.commit(&others).unwrap();
         let actions = table.commit(2).unwrap();
         assert_eq!(adds(&actions)[0]["path"], others[0].path.trim_start_matches("tbl/"));
@@ -3073,7 +3063,6 @@ mod tests {
         meta["partitionColumns"] = json!(["host"]);
         table.put(1, &[json!({"metaData": meta})]);
         let files = [file(&committer, &[], &[], None)];
-        assert_eq!(committer.commit(&files), Err(CommitError::Conflict));
         let refused = committer.commit(&files);
         assert!(
             matches!(&refused, Err(CommitError::Unfit(why)) if why.contains("partitioning")),
@@ -3102,7 +3091,6 @@ mod tests {
             .open(&st(&[("a", DataType::Str), ("b", DataType::I64)]), &[])
             .unwrap();
         let files = [file(&committer, &[], &[], None)];
-        assert_eq!(committer.commit(&files), Err(CommitError::Conflict));
         committer.commit(&files).unwrap();
         assert_eq!(adds(&table.commit(2).unwrap()).len(), 1);
 
@@ -3112,7 +3100,6 @@ mod tests {
         meta["schemaString"] = json!(schema.to_json());
         table.put(3, &[json!({"metaData": meta.clone()})]);
         let files = [file(&committer, &[], &[], None)];
-        assert_eq!(committer.commit(&files), Err(CommitError::Conflict));
         let Err(CommitError::Unfit(why)) = committer.commit(&files) else {
             panic!("the files were taken by a table without their column");
         };
@@ -3527,6 +3514,35 @@ mod tests {
         let mut expected: Vec<i64> = (0..30).collect();
         expected.push(1 << 40);
         assert_eq!(read, expected);
+    }
+
+    #[test]
+    fn compaction_keeps_the_rows_of_a_table_whose_every_column_is_a_partition_column() {
+        let table = Table::new();
+        let mut committer = table.open(&st(&[("p", DataType::Str)]), &["p"]).unwrap();
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 1 << 20,
+        });
+        let p: ArrayRef = Arc::new(StringArray::from(vec!["a"]));
+        let row = RecordBatch::try_from_iter([("p", p)]).unwrap();
+        for _ in 0..2 {
+            let files = [written_batch(&table, &committer, Some("a"), &row)];
+            committer.commit(&files).unwrap();
+        }
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
+        let actions = table.commit(3).unwrap();
+        let path = Path::from(format!("tbl/{}", adds(&actions)[0]["path"].as_str().unwrap()));
+        let bytes = table
+            .runtime
+            .block_on(async { table.store.inner.get(&path).await.unwrap().bytes().await })
+            .unwrap();
+        let file = ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+        assert_eq!(file.metadata().file_metadata().num_rows(), 2);
     }
 
     #[test]
