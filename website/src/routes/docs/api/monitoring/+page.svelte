@@ -48,6 +48,13 @@
     parameter matches message text. The optional <code>sinceMillis</code> and
     <code>untilMillis</code> use milliseconds.
   </p>
+  <p>
+    To find a pipeline’s entries from before and after a rename, set <code>pipelineId</code> and
+    leave out <code>pipeline</code>. The <code>pipeline</code> parameter matches the name the
+    pipeline had when the entry was logged. To find entries logged before Smeltr 1.5.1, set
+    <code>pipeline</code>
+    to the pipeline’s ID instead. Those entries have no <code>pipelineId</code>.
+  </p>
   <pre><code
       >{'logs="$leader/api/logs?level=warn,error&limit=50"\nsmeltr "$logs" > logs.json\njq \'.rows\' logs.json\nif cursor=$(jq -er \'.nextBefore\' logs.json); then\n  smeltr "$logs&before=$cursor"\nfi'}</code
     ></pre>
