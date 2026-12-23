@@ -228,7 +228,7 @@ pub(crate) struct Catalog {
     warehouse: Option<String>,
     auth: Auth,
     agent: ureq::Agent,
-    timeout: Duration,
+    stall_after: Duration,
     /// The sign-in `auth` names when it is client credentials, shared with every client made from this one (`another`).
     client_credentials: Option<Arc<Mutex<ClientCredentials>>>,
     /// The catalog's answer to `/v1/config`, once asked.
@@ -284,26 +284,33 @@ impl Method {
 }
 
 impl Catalog {
-    /// `uri` is the catalog's base, under which `/v1/...` is asked. `timeout` bounds each call, sign-in included.
+    /// `uri` is the catalog's base, under which `/v1/...` is asked. Each call, sign-in included, may take
+    /// half of `stall_after`, which leaves room to try again and to look for a commit whose answer was lost.
     pub(crate) fn new(
         uri: String,
         warehouse: Option<String>,
         auth: Auth,
         agent: ureq::Agent,
-        timeout: Duration,
+        stall_after: Duration,
     ) -> Catalog {
         let uri = uri.trim_end_matches('/').to_string();
-        let client_credentials = client_credentials(&uri, &auth, &agent, timeout).map(|c| Arc::new(Mutex::new(c)));
+        let client_credentials =
+            client_credentials(&uri, &auth, &agent, stall_after / 2).map(|c| Arc::new(Mutex::new(c)));
         Catalog {
             uri,
             warehouse,
             auth,
             agent,
-            timeout,
+            stall_after,
             client_credentials,
             config: None,
             table_token: None,
         }
+    }
+
+    /// How long a commit may be tried for.
+    pub(crate) fn stall_after(&self) -> Duration {
+        self.stall_after
     }
 
     /// Another client of the catalog, signed in as this one: its sign-in and the catalog's config are shared, and a
@@ -314,7 +321,7 @@ impl Catalog {
             warehouse: self.warehouse.clone(),
             auth: self.auth.clone(),
             agent: self.agent.clone(),
-            timeout: self.timeout,
+            stall_after: self.stall_after,
             client_credentials: self.client_credentials.clone(),
             config: self.config.clone(),
             table_token: None,
@@ -584,7 +591,7 @@ impl Catalog {
                     .agent
                     .get(url)
                     .config()
-                    .timeout_global(Some(self.timeout))
+                    .timeout_global(Some(self.stall_after / 2))
                     .http_status_as_error(false)
                     .max_redirects(0)
                     .build()
@@ -603,7 +610,7 @@ impl Catalog {
                     .agent
                     .post(url)
                     .config()
-                    .timeout_global(Some(self.timeout))
+                    .timeout_global(Some(self.stall_after / 2))
                     .http_status_as_error(false)
                     .max_redirects(0)
                     .build()

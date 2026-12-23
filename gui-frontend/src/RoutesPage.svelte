@@ -3,7 +3,7 @@
   raw-JSON pages of `sources.json` and `routes.json`. Routes are unordered: each sees every row of its source
   (`topology::route_masks`), so a row two routes match runs both.
 
-  It writes three files, read through `GET /api/areas/:area` and saved in one commit (`SectionEditors`), since a
+  It writes three files, read through `GET /api/areas/{area}` and saved in one commit (`SectionEditors`), since a
   route names its source: `sources.json`, the group's `exceptions` in its manifest (`system.json`), and
   `routes.json`. Each route's own Exceptions take precedence over the group's and save with the routes. A
   destination made from a route card is saved to `destinations.json` on Add.

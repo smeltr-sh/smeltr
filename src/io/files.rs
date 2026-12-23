@@ -122,10 +122,6 @@ pub(crate) fn zstd_bytes(level: i32, block: Option<usize>) -> usize {
     bytes
 }
 
-/// How many times creating a table or changing its schema is tried again, at once, after another writer changed the
-/// table first.
-pub(crate) const MAX_CONFLICT_RETRIES: usize = 8;
-
 /// Bytes of one multipart part. A file that ends within one goes up as a single put.
 const PART_BYTES: usize = 8 * 1024 * 1024;
 
@@ -222,6 +218,15 @@ pub enum CommitError {
     /// again, in the layout [`FileConfig::reopen`] returns, and deletes the files, unless an earlier try of the commit
     /// was `Unknown`, when the table may name them.
     Unfit(String),
+}
+
+impl std::fmt::Display for CommitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CommitError::Conflict => f.write_str("other writers committed first"),
+            CommitError::Transient(why) | CommitError::Unknown(why) | CommitError::Unfit(why) => f.write_str(why),
+        }
+    }
 }
 
 /// Commits of one set of files whose answers were lost. Any of them may still land, so each commit of those files
@@ -1405,16 +1410,8 @@ impl Writer {
                 }
                 None => {
                     let why = match error {
-                        CommitError::Conflict => {
-                            format!(
-                                "commit did not land within {:?}: other writers committed first",
-                                config.stall_after
-                            )
-                        }
-                        CommitError::Transient(why) | CommitError::Unknown(why) => {
-                            format!("commit did not land within {:?}: {why}", config.stall_after)
-                        }
                         CommitError::Unfit(why) => self.unread.insert((target, why)).1.clone(),
+                        error => format!("commit did not land within {:?}: {error}", config.stall_after),
                     };
                     // Only this line can say the rows may land twice: the stall that follows says the commit failed.
                     tracing::error!(

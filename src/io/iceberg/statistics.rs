@@ -77,11 +77,10 @@ pub(crate) fn listed(metadata: &TableMetadata, from: Option<i64>) -> Vec<Entry> 
 /// added rows, or none is listed and the table holds rows. Another engine that adds its rows to the newest file hides
 /// rows a snapshot before its own left out.
 pub(crate) fn uncounted_rows(metadata: &TableMetadata, from: Option<i64>) -> bool {
-    let Some(from) = from else { return false };
     let by_id = metadata.snapshots.iter().map(|s| (s.snapshot_id, s)).collect();
     let says = |s: &Snapshot, key: &str, value: &str| s.summary.get(key).is_some_and(|v| v == value);
-    let mut line = ancestors(&by_id, from);
-    match listed(metadata, Some(from)).first() {
+    let mut line = from.into_iter().flat_map(|id| ancestors(&by_id, id));
+    match listed(metadata, from).first() {
         Some(newest) => line.take_while(|s| s.snapshot_id != newest.snapshot_id).any(|s| {
             !says(s, "operation", "replace") && !says(s, "operation", "delete") && !says(s, "added-records", "0")
         }),

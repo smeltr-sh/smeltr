@@ -3327,7 +3327,7 @@
           {
             "name": "batch",
             "type": "integer",
-            "default": 5000,
+            "default": 100000,
             "examples": [1000, 20000],
             "what": "The most rows one poll reads by a position. With no field after the first in `position`, a full poll leaves its last rows sharing one value to the next, which reads up to twice `batch` when they fill a poll; past that, the rest of the rows sharing that value are skipped with a warning. In `everyPoll`, a result with more fails the poll. Between 1 and 100000."
           }
@@ -3539,7 +3539,7 @@
           {
             "name": "batch",
             "type": "integer",
-            "default": 5000,
+            "default": 100000,
             "examples": [1000, 20000],
             "what": "The most rows one poll reads by a position. With no field after the first in `position`, a full poll leaves its last rows sharing one value to the next, which reads up to twice `batch` when they fill a poll; past that, the rest of the rows sharing that value are skipped with a warning. In `everyPoll`, a result with more fails the poll. Between 1 and 100000."
           }

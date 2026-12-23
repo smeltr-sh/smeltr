@@ -1355,7 +1355,7 @@ mod tests {
                         }),
                     )
                     .route(
-                        "/hop/objects/:oid",
+                        "/hop/objects/{oid}",
                         get(|axum::extract::Path(oid): axum::extract::Path<String>| async move {
                             axum::http::Response::builder()
                                 .status(302)
@@ -1365,7 +1365,7 @@ mod tests {
                         }),
                     )
                     .route(
-                        "/objects/:oid",
+                        "/objects/{oid}",
                         get(
                             move |axum::extract::Path(oid): axum::extract::Path<String>,
                                   headers: axum::http::HeaderMap| async move {
@@ -1388,7 +1388,7 @@ mod tests {
                         ),
                     )
                     .route(
-                        "/host.git/*path",
+                        "/host.git/{*path}",
                         any(
                             move |method: axum::http::Method,
                                   axum::extract::Path(path): axum::extract::Path<String>,
