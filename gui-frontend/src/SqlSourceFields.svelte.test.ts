@@ -78,6 +78,7 @@ it('stops a Run that waits for its first row, keeping the columns the worker fou
   await vi.advanceTimersByTimeAsync(40_000);
   flushSync();
   expect(button('Running…')!.disabled).toBe(true);
+  expect(document.body.textContent).toContain('Running on worker w-a in group default · 40 s');
 
   button('Stop')!.click();
   await vi.advanceTimersByTimeAsync(0);

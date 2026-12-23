@@ -281,7 +281,7 @@
   {/if}
   <span class="dim">
     {#if run.running}
-      Asking a worker in {run.group}…
+      {run.progress}
     {:else if ran}
       Ran on worker {ran.worker || '?'} in group {run.group} · {ran.rows.length} rows · {seconds(
         ran.ms,

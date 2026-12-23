@@ -25,6 +25,14 @@ export class WorkerRead {
   /** True until the capture is over. A worker still reading when its time is up never says it stopped, so the form does
    * not wait for it. */
   running = $derived(this.capture.session !== '' && !this.capture.status?.done);
+  /** What a running read is doing, as the leader last said. */
+  progress = $derived.by(() => {
+    const on = this.capture.status?.workers.find((w) => w.state !== 'waiting');
+    const secs = Math.floor((performance.now() - this.#started) / 1000);
+    return on
+      ? `Running on worker ${on.worker} in group ${this.group} · ${secs} s`
+      : `Asking a worker in ${this.group}…`;
+  });
   #started = 0;
   /** How long the read may take. */
   #secs: number;

@@ -73,7 +73,7 @@
   {/if}
   <span class="dim">
     {#if run.running}
-      Asking a worker in {run.group}…
+      {run.progress}
     {:else if run.ran}
       {run.ran.rows.length} rows from {run.ran.worker || '?'} in {seconds(run.ran.ms)}{run.capture
         .status?.stopped

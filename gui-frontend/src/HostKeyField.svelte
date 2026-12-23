@@ -48,7 +48,7 @@
   >
   <span class="dim">
     {#if read.running}
-      Asking a worker in {read.group}…
+      {read.progress}
     {:else if offered && asked === server && offered.key === value.hostKey}
       fingerprint <code>{offered.fingerprint}</code>
     {/if}

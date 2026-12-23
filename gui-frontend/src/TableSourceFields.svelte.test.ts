@@ -134,6 +134,7 @@ it('gives up after 30 s when no worker answers', async () => {
   const button = await read(silent());
   await wait(29_000);
   expect(button.disabled).toBe(true);
+  expect(document.body.textContent).toContain('Asking a worker in default…');
   await wait(2_000);
   expect(button.disabled).toBe(false);
   expect(alert()).toContain('No worker in the group answered.');
