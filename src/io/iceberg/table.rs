@@ -48,6 +48,7 @@ use super::metadata::{
 use super::puffin;
 use super::read::{Files, ReadFailure};
 use super::schema::{NAME_MAPPING, name_mapping, parquet_annotations, table_schema, with_field_ids};
+use super::sort;
 use super::statistics;
 use super::transform::{TablePartitioner, literal_of, murmur3_x86_32, partition_name, partition_term, result_type};
 use crate::core::column::DataType;
@@ -65,6 +66,7 @@ use crate::io::settings::{
     AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, IcebergTable, Records,
     S3Access, Tls,
 };
+use crate::io::sort::SortOrder;
 use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUP_BYTES, not_evolved, sweep};
 use crate::io::vended::{self, Credential};
 use crate::memory_bank::MemoryGrant;
@@ -938,6 +940,8 @@ struct Fit {
     /// How much of each column's statistics its files' entries carry, as the table set it when `schema` or `spec` was
     /// last taken.
     metrics: Metrics,
+    /// The sort order files are written in.
+    order: SortOrder,
 }
 
 /// A snapshot's statistics, its file written.
@@ -1023,6 +1027,7 @@ impl Committer for IcebergCommitter {
         // Judged before the table is read again: a table holds files of its earlier specs, so files of a spec that was
         // just replaced still commit. Rows written after the table is reopened go by its current default spec.
         let respecified = self.fit.metadata.default_spec_id != self.fit.spec.spec_id;
+        let reordered = sort::default_id(&self.fit.metadata) != self.fit.order.id;
         // Other writers may have committed since the table was last read, and a commit lands only on its newest
         // snapshot.
         self.reload().map_err(CommitError::Transient)?;
@@ -1033,6 +1038,11 @@ impl Committer for IcebergCommitter {
         if respecified {
             return Err(CommitError::Unfit(
                 "another writer changed the table's partition spec".into(),
+            ));
+        }
+        if reordered {
+            return Err(CommitError::Unfit(
+                "another writer changed the table's sort order".into(),
             ));
         }
         let snapshot = self.fit.write_snapshot(files).map_err(CommitError::Transient)?;
@@ -1140,9 +1150,8 @@ impl IcebergCommitter {
         if !self.config.count_distinct_values {
             return Vec::new();
         }
-        let unsketched = |ty: &str| ty == "variant" || ty.starts_with("geometry") || ty.starts_with("geography");
         (self.fit.schema.fields.iter())
-            .filter(|field| matches!(&field.field_type, Type::Primitive(ty) if !unsketched(&ty.to_string())))
+            .filter(|field| matches!(&field.field_type, Type::Primitive(ty) if ty.is_comparable()))
             .map(|field| field.id)
             .take(SKETCHED_COLUMNS)
             .collect()
@@ -1151,9 +1160,10 @@ impl IcebergCommitter {
     /// `schema`, its files carrying the table's field ids, the table's columns it lacks taking their write defaults.
     fn file_schema(&self, schema: parquet::Schema) -> Result<parquet::Schema, String> {
         let (written, defaults) = with_field_ids(schema.named(), &self.fit.schema)?;
-        Ok((schema.with_written(written).with_defaults(defaults))
+        (schema.with_written(written).with_defaults(defaults))
             .with_annotations(parquet_annotations(&self.fit.schema))
-            .with_sketched(self.sketched()))
+            .with_sketched(self.sketched())
+            .with_sorted(&self.fit.order)
     }
 
     /// The schema that files of `record` widened by its keys (`OtherKeys::Each`) are written with, once the table
@@ -1178,6 +1188,7 @@ impl IcebergCommitter {
         fit.metadata = loaded.metadata;
         fit.metadata_location = loaded.metadata_location;
         fit.metrics = Metrics::of(&fit.metadata.properties, &table, &self.config.table.name);
+        fit.order = sort::order(&fit.metadata, fit.order.id, &table, &self.config.table.name);
         fit.schema = table;
         self.file_schema(schema)
     }
@@ -1200,13 +1211,15 @@ impl IcebergCommitter {
         Ok(())
     }
 
-    /// Reads the table as it is now, and partitions the files written from now on by its default spec, with its metrics
-    /// settings.
+    /// Reads the table as it is now, and partitions and sorts the files written from now on by its default spec and sort
+    /// order, with its metrics settings.
     fn reopen(&mut self) -> Result<(), String> {
         self.reload()?;
         let fit = &mut self.fit;
         (fit.spec, fit.partition_types) = default_spec(&fit.metadata, &fit.schema)?;
         fit.metrics = Metrics::of(&fit.metadata.properties, &fit.schema, &self.config.table.name);
+        let order = sort::default_id(&fit.metadata);
+        fit.order = sort::order(&fit.metadata, order, &fit.schema, &self.config.table.name);
         Ok(())
     }
 }
@@ -1294,6 +1307,7 @@ impl Fit {
             }
         }
         let metrics = Metrics::of(&metadata.properties, &schema, &config.table.name);
+        let order = sort::order(&metadata, sort::default_id(&metadata), &schema, &config.table.name);
         Ok(Fit {
             objects,
             location,
@@ -1306,6 +1320,7 @@ impl Fit {
             spec,
             partition_types,
             metrics,
+            order,
         })
     }
 
@@ -1603,14 +1618,16 @@ impl Fit {
             .as_deref()
             .map(|metadata| manifest::stats(metadata, &self.schema, &self.metrics))
             .unwrap_or_default();
-        Ok(DataFileEntry::added(
+        let mut entry = DataFileEntry::added(
             snapshot_id,
             self.location.at(&file.path),
             partition,
             file.record_count as i64,
             file.size_bytes as i64,
             stats,
-        ))
+        );
+        entry.sort_order_id = self.order.applied();
+        Ok(entry)
     }
 
     /// Writes a manifest of `entries`, partitioned by `spec`, and gives its list entry.
@@ -4341,6 +4358,63 @@ mod tests {
                 vec![Some(Literal::String("z".into()))],
                 vec![Some(Literal::String("a".into()))]
             ]
+        );
+    }
+
+    /// A sorted file is marked with the order it is sorted by. Files of the sort order the destination opened with are
+    /// refused as unfit once another writer gives the table a new default one.
+    #[test]
+    fn a_sort_order_another_writer_gives_the_table_is_written_by_once_it_is_reopened() {
+        use super::super::sort::tests::{declare, field};
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &[]);
+        let record = st(&[("host", DataType::Str), ("zone", DataType::Str)]);
+        let mut committer = committer(&url, &config, &record, &store);
+        let order = |id, transform| {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().unwrap();
+            let host = table.schemas[0].fields[0].id;
+            declare(table, id, vec![field(host, transform)]);
+        };
+        let marks = |committer: &IcebergCommitter| {
+            let mut marks: Vec<_> = (live_files(committer).iter())
+                .map(|e| (e.record_count, e.sort_order_id))
+                .collect();
+            marks.sort();
+            marks
+        };
+        order(1, "identity");
+
+        // The commit that reads the new order still succeeds: its files are in no order, and say so.
+        committer.commit(&[file(&committer, &[], 1)]).unwrap();
+        let refused = committer.commit(&[file(&committer, &[], 2)]);
+        assert!(
+            matches!(&refused, Err(CommitError::Unfit(why)) if why.contains("sort order")),
+            "{refused:?}"
+        );
+        committer.reopen().unwrap();
+        let schema = |committer: &IcebergCommitter| {
+            let schema = parquet::Schema::route(&record).unwrap();
+            committer.file_schema(schema).unwrap()
+        };
+        assert!(schema(&committer).is_sorted());
+        committer.commit(&[file(&committer, &[], 2)]).unwrap();
+        assert_eq!(marks(&committer), [(1, None), (2, Some(1))]);
+
+        // A file sorted by the order before keeps that order's mark.
+        order(2, "zorder");
+        committer.commit(&[file(&committer, &[], 3)]).unwrap();
+        committer.commit(&[file(&committer, &[], 4)]).unwrap_err();
+        committer.reopen().unwrap();
+        // Smeltr cannot sort by this one, and writes on without it.
+        assert!(!schema(&committer).is_sorted());
+        committer.commit(&[file(&committer, &[], 4)]).unwrap();
+        committer.commit(&[file(&committer, &[], 5)]).unwrap();
+        assert_eq!(
+            marks(&committer),
+            [(1, None), (2, Some(1)), (3, Some(1)), (4, None), (5, None)]
         );
     }
 

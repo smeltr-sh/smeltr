@@ -12,6 +12,7 @@
     { id: 'example', title: 'Configure the destination' },
     { id: 'verify', title: 'Verify the first write' },
     { id: 'maintenance', title: 'Manage retention, cleanup and compaction' },
+    { id: 'sort-order', title: 'Sort order' },
     { id: 'distinct-value-counts', title: 'Distinct-value counts' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'settings', title: 'Settings' },
@@ -288,6 +289,35 @@
     > after one day. Smeltr uses multipart uploads for files larger than 8 MiB. A worker crash or a timeout
     during an abort can leave an upload unfinished.
   </p>
+  <h2 id="sort-order">Sort order</h2>
+  <p>
+    If most of your queries filter on the same column, such as <code>host</code>, give the table a
+    sort order that starts with that column. Each file then keeps rows with the same value together,
+    which can let a query engine read less of the file.
+  </p>
+  <p>
+    Set the sort order with your query engine. In Trino, set the table’s
+    <a href="https://trino.io/docs/current/connector/iceberg.html#sorted-tables"
+      ><code>sorted_by</code></a
+    >
+    property. Smeltr follows a new sort order without a restart.
+  </p>
+  <ul>
+    <li>Smeltr sorts each new file.</li>
+    <li>
+      Sorting uses more worker CPU. In our tests, it raised the CPU time to encode a file by 60% to
+      67%.
+    </li>
+    <li>
+      Keep <code>maintainTable</code> on, or have another tool compact the files. Smeltr sorts each
+      file in memory, which makes the files smaller. <a href="#maintenance">Compaction</a> then merges
+      them into larger sorted files.
+    </li>
+    <li>
+      Compaction does not sort files that are not in the table's current sort order, such as files
+      written before you set or changed it. To sort them, rewrite them with your query engine.
+    </li>
+  </ul>
   <h2 id="distinct-value-counts">Distinct-value counts</h2>
   <p>
     A distinct-value count estimates how many different values a column contains. For example, if
@@ -398,6 +428,19 @@
     <dd>Use a table where each partition transform takes a single column.</dd>
     <dt><strong>another writer changed the table's partition spec</strong></dt>
     <dd>Smeltr reloads the partition scheme and rewrites the records automatically.</dd>
+    <dt><strong>another writer changed the table's sort order</strong></dt>
+    <dd>
+      You do not need to do anything. Smeltr reads the new sort order and writes the records again.
+    </dd>
+    <dt>
+      <strong>the table's sort order cannot be applied, so its files are written unsorted</strong>
+    </dt>
+    <dd>
+      The rows are written. To have new files sorted, give the table a sort order that Smeltr can
+      apply. Each field of the order must sort by one column, directly or by a transform that <a
+        href="#columns"><code>partitionBy</code></a
+      > supports. The column cannot be a struct, list, map, variant, geometry or geography.
+    </dd>
   </dl>
   <h3>Maintenance warnings</h3>
   <dl>

@@ -1,8 +1,9 @@
 //! Compaction, as every table format does it: which of a table's small data files to rewrite together, and the rewrite
-//! itself. A rewrite reads each file a row group at a time, leaves out its deleted rows, fills in the row lineage its
-//! rows inherit, conforms its columns to the table's, and writes the rows through the destination's own Parquet writer.
-//! Each format finds the files, reads their deletes and commits the files that replace them. A table source reads its
-//! data files the same way ([`Reading`]) and rewrites none.
+//! itself. A rewrite reads the files, leaves out their deleted rows, fills in the row lineage their rows inherit,
+//! conforms their columns to the table's, and writes the rows through the destination's own Parquet writer. It reads
+//! sorted files side by side, a few pages of each at a time, and merges them into one sorted file (`io::sort`). It reads
+//! any others one after another, a row group at a time. Each format finds the files, reads their deletes and commits the
+//! files that replace them. A table source reads its data files the same way ([`Reading`]) and rewrites none.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -17,14 +18,16 @@ use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema};
 use object_store::path::Path;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::file::metadata::ParquetMetaData;
+use parquet::file::properties::DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT;
 use roaring::RoaringTreemap;
 use tokio_util::bytes::Bytes;
 
 use crate::io::files::Upload;
 use crate::io::objects::{self, Objects};
 use crate::io::parquet::FileWriter;
-use crate::io::table::{self, Maintenance, ROW_GROUP_BYTES};
-use crate::memory_bank::MemoryGrant;
+use crate::io::sort::Sorter;
+use crate::io::table::{self, Batches, Maintenance, ROW_GROUP_BYTES};
+use crate::memory_bank::{MemoryAccount, MemoryGrant};
 
 /// The data files to rewrite together, each group into one file filled up to `target` bytes, from `files`: each one's
 /// partition, size in bytes and name. A file under three quarters of the target is small, as in Iceberg's own
@@ -292,34 +295,41 @@ pub(crate) struct Reading<'a, K> {
 
 impl<K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>> Reading<'_, K> {
     /// Calls `each` with the file's live rows, a batch at a time, as rows of `schema`: neither deleted nor dropped by
-    /// `kept`. A batch may be empty. `hold` is told what the read holds, as [`table::batches`] says. Err when the file
+    /// `kept`. A batch may be empty. `hold` is told what the read holds, as [`Batches::open`] says. Err when the file
     /// cannot be read or conformed.
     pub(crate) fn rows<E: From<String>>(
         &self,
         objects: &Objects,
-        hold: impl FnMut(usize) -> Result<(), E>,
+        mut hold: impl FnMut(usize) -> Result<(), E>,
         mut each: impl FnMut(RecordBatch) -> Result<(), E>,
     ) -> Result<(), E> {
-        let table = Arrow::Struct(self.schema.fields().clone());
+        let mut live = self.open(objects, None, &mut hold)?;
+        while let Some(batch) = live.next(&mut hold)? {
+            each(batch)?;
+        }
+        Ok(())
+    }
+
+    /// Opens the file for its live rows to be read as [`Reading::rows`] reads them, `fetch_bytes` fetched at a time, in
+    /// whole pages ([`Batches::open`]).
+    fn open<'a, E: From<String>>(
+        &'a self,
+        objects: &'a Objects,
+        fetch_bytes: Option<usize>,
+        hold: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Live<'a, K>, E> {
         // A column with no key is read, so `conform` refuses the file rather than lose its values.
         let wanted = |column: &Field| {
             let key = self.by.key(column);
             key.is_none() || self.schema.fields().iter().any(|f| self.by.key(f) == key)
         };
-        let mut position = 0u64;
-        table::batches(
-            objects,
-            &self.input.path,
-            self.input.size,
-            wanted,
-            self.rows_per_batch,
-            hold,
-            |batch| {
-                let from = position;
-                position += batch.num_rows() as u64;
-                each(self.live(batch, from, &table)?)
-            },
-        )
+        let (path, size) = (&self.input.path, self.input.size);
+        Ok(Live {
+            batches: Batches::open(objects, path, size, wanted, self.rows_per_batch, fetch_bytes, hold)?,
+            reading: self,
+            table: Arrow::Struct(self.schema.fields().clone()),
+            position: 0,
+        })
     }
 
     /// The live rows of `batch`, whose first row is at position `from` of its file, as rows of `table`.
@@ -352,55 +362,96 @@ impl<K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>> Reading<'_, K>
     }
 }
 
+/// A file's live rows, read a batch at a time.
+struct Live<'a, K> {
+    reading: &'a Reading<'a, K>,
+    batches: Batches<'a>,
+    /// The table's columns, as a struct.
+    table: Arrow,
+    /// The place in the file of the next batch's first row.
+    position: u64,
+}
+
+impl<K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>> Live<'_, K> {
+    fn next<E: From<String>>(
+        &mut self,
+        hold: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Option<RecordBatch>, E> {
+        let Some(batch) = self.batches.next(hold)? else {
+            return Ok(None);
+        };
+        let from = self.position;
+        self.position += batch.num_rows() as u64;
+        Ok(Some(self.reading.live(batch, from, &self.table)?))
+    }
+}
+
 /// A file a rewrite wrote: its key, size, rows and Parquet metadata.
 pub(crate) struct Rewritten {
     pub(crate) key: String,
     pub(crate) size: u64,
     pub(crate) rows: u64,
+    /// Whether its rows are in the order of [`Rewrite::sorter`].
+    pub(crate) sorted: bool,
     pub(crate) metadata: ParquetMetaData,
 }
 
-/// Writes the rows of `inputs` through `writer` to a new file beside the first input, as rows of `schema` matched by
-/// `by`. Skips each deleted row, and each row `kept` drops; `kept` is given each input's place. Returns the file
-/// written. A file of no rows is deleted again, because no commit adds it, and is returned with 0 rows. Err when an
-/// input cannot be read or conformed, or the file cannot be written or deleted.
-pub(crate) fn rewrite(
-    objects: &Objects,
-    inputs: &[Input],
-    schema: &Arc<ArrowSchema>,
-    by: &By,
-    kept: impl Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>,
-    mut writer: FileWriter,
-    subject: &str,
-) -> Result<Rewritten, String> {
-    let key = match inputs[0].path.as_ref().rsplit_once('/') {
-        Some((folder, _)) => format!("{folder}/{}.parquet", objects::object_id()),
-        None => format!("{}.parquet", objects::object_id()),
-    };
-    let (store, runtime) = (objects.store.clone(), objects.runtime.clone());
-    let mut upload = Upload::new(
-        store,
-        runtime,
-        objects.stall_after,
-        1,
-        Default::default(),
-        subject,
-        &key,
-    )?;
-    let mut held = objects.memory.grant();
-    let mut size = 0;
-    for (at, input) in inputs.iter().enumerate() {
-        let reading = Reading {
-            input,
-            schema,
-            by,
-            rows_per_batch: table::ROWS_PER_BATCH,
-            any_timestamp: false,
-            kept: |batch: &RecordBatch| kept(at, batch),
+/// The most sorted files one rewrite merges.
+const MERGED_FILES: usize = 32;
+
+/// What a merge fetches of one file at a time, in whole pages.
+const MERGE_FETCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// An estimate of the memory a merge uses for one file of `columns` columns and `size` bytes: what it fetched, the pages
+/// and rows decoded of it, and its dictionaries, which are held whole.
+fn merge_bytes(columns: usize, size: u64) -> usize {
+    let dictionaries = columns * DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT;
+    4 * MERGE_FETCH_BYTES + dictionaries.min(usize::try_from(size).unwrap_or(usize::MAX))
+}
+
+/// How many sorted files of `columns` columns and at most `largest` bytes one rewrite merges: as many as `memory` could
+/// hold beside the file being written, from two to [`MERGED_FILES`].
+pub(crate) fn merged_files(memory: &MemoryAccount, columns: usize, largest: u64) -> usize {
+    let room = memory.largest().saturating_sub(2 * ROW_GROUP_BYTES);
+    (room / merge_bytes(columns, largest)).clamp(2, MERGED_FILES)
+}
+
+/// A rewrite of `inputs` into one file: their live rows, as rows of `schema` matched by `by`, without each row `kept`
+/// drops. `kept` is given each input's place.
+pub(crate) struct Rewrite<'a, K> {
+    pub(crate) objects: &'a Objects,
+    pub(crate) inputs: &'a [Input],
+    pub(crate) schema: &'a Arc<ArrowSchema>,
+    pub(crate) by: &'a By,
+    pub(crate) kept: K,
+    /// The order every input is sorted in, which the file keeps; None to write the inputs one after another.
+    pub(crate) sorter: Option<&'a Sorter>,
+    /// The destination, as its lines name it.
+    pub(crate) subject: &'a str,
+}
+
+impl<K: Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>> Rewrite<'_, K> {
+    /// Writes the rows through `writer` to a new file beside the first input. Returns the file written. A file of no rows
+    /// is deleted again, because no commit adds it, and is returned with 0 rows. Err when an input cannot be read or
+    /// conformed, or the file cannot be written or deleted.
+    pub(crate) fn write(&self, mut writer: FileWriter) -> Result<Rewritten, String> {
+        let objects = self.objects;
+        let key = match self.inputs[0].path.as_ref().rsplit_once('/') {
+            Some((folder, _)) => format!("{folder}/{}.parquet", objects::object_id()),
+            None => format!("{}.parquet", objects::object_id()),
         };
-        let mut read = objects.memory.grant();
-        let hold = |bytes| objects.resize(&mut read, bytes);
-        reading.rows(objects, hold, |batch| {
+        let mut upload = Upload::new(
+            objects.store.clone(),
+            objects.runtime.clone(),
+            objects.stall_after,
+            1,
+            Default::default(),
+            self.subject,
+            &key,
+        )?;
+        let mut held = objects.memory.grant();
+        let mut size = 0;
+        let write = |batch: RecordBatch| {
             writer.write_batch(&batch);
             if writer.in_progress_bytes() >= ROW_GROUP_BYTES {
                 let group = writer.take_row_group();
@@ -409,22 +460,81 @@ pub(crate) fn rewrite(
             }
             let holds = writer.in_progress_bytes() + writer.codec_bytes() + upload.pending();
             objects.resize(&mut held, holds)
-        })?;
+        };
+        let sorted = match self.sorter {
+            Some(sorter) => self.merge(sorter, write)?,
+            None => self.append(write).map(|()| false)?,
+        };
+        let rows = writer.rows();
+        let (tail, written) = writer.finish();
+        size += tail.len();
+        upload.write(tail)?;
+        upload.finish()?;
+        if rows == 0 {
+            objects.delete(&Path::from(key.as_str()))?;
+        }
+        Ok(Rewritten {
+            key,
+            size: size as u64,
+            rows,
+            sorted,
+            metadata: written.metadata,
+        })
     }
-    let rows = writer.rows();
-    let (tail, written) = writer.finish();
-    size += tail.len();
-    upload.write(tail)?;
-    upload.finish()?;
-    if rows == 0 {
-        objects.delete(&Path::from(key.as_str()))?;
+
+    /// How the input at `at` is read.
+    fn reading(
+        &self,
+        at: usize,
+        rows_per_batch: usize,
+    ) -> Reading<'_, impl Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>> {
+        Reading {
+            input: &self.inputs[at],
+            schema: self.schema,
+            by: self.by,
+            rows_per_batch,
+            any_timestamp: false,
+            kept: move |batch: &RecordBatch| (self.kept)(at, batch),
+        }
     }
-    Ok(Rewritten {
-        key,
-        size: size as u64,
-        rows,
-        metadata: written.metadata,
-    })
+
+    /// Gives `write` the inputs' rows, one input after another.
+    fn append(&self, mut write: impl FnMut(RecordBatch) -> Result<(), String>) -> Result<(), String> {
+        for at in 0..self.inputs.len() {
+            let mut read = self.objects.memory.grant();
+            let hold = |bytes| self.objects.resize(&mut read, bytes);
+            self.reading(at, table::ROWS_PER_BATCH)
+                .rows(self.objects, hold, &mut write)?;
+        }
+        Ok(())
+    }
+
+    /// Gives `write` the inputs' rows merged in `sorter`'s order, and returns whether they came out sorted
+    /// ([`Sorter::merge`]). It holds a part of each input at once.
+    fn merge(&self, sorter: &Sorter, write: impl FnMut(RecordBatch) -> Result<(), String>) -> Result<bool, String> {
+        let rows_per_batch = (8 * table::ROWS_PER_BATCH / self.inputs.len()).min(table::ROWS_PER_BATCH);
+        let readings: Vec<_> = (0..self.inputs.len())
+            .map(|at| self.reading(at, rows_per_batch))
+            .collect();
+        // Decoding holds more than the read says it does.
+        let hold = |read: &mut MemoryGrant, input: &Input, bytes: usize| {
+            let least = merge_bytes(self.schema.fields().len(), input.size);
+            self.objects.resize(read, bytes.max(least))
+        };
+        let mut inputs = (readings.iter())
+            .map(|reading| {
+                let mut read = self.objects.memory.grant();
+                let mut hold = |bytes| hold(&mut read, reading.input, bytes);
+                let live = reading.open(self.objects, Some(MERGE_FETCH_BYTES), &mut hold)?;
+                Ok((live, read))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let next = |at: usize| {
+            let (live, read) = &mut inputs[at];
+            live.next(&mut |bytes| hold(read, readings[at].input, bytes))
+        };
+        sorter.merge(readings.len(), next, write)
+    }
 }
 
 /// Returns `column`, a 64-bit integer column, with its nulls filled as `inherited` says, for rows from position `from`
@@ -691,17 +801,18 @@ mod tests {
             Ok(Some(v.iter().map(|v| Some(v != Some(5))).collect()))
         };
         let inputs = [older, newer];
-        let written = rewrite(
-            &objects,
-            &inputs,
-            &schema,
-            &By::Name {
+        let written = Rewrite {
+            objects: &objects,
+            inputs: &inputs,
+            schema: &schema,
+            by: &By::Name {
                 initial: HashMap::new(),
             },
             kept,
-            writer,
-            "lake",
-        )
+            sorter: None,
+            subject: "lake",
+        }
+        .write(writer)
         .unwrap();
         assert_eq!(written.rows, 4);
         let bytes = objects
@@ -899,17 +1010,18 @@ mod tests {
         let inputs = [put(&objects, "t/a.parquet", &file)];
         let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
         let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
-        let written = rewrite(
-            &objects,
-            &inputs,
-            &schema,
-            &By::Name {
+        let written = Rewrite {
+            objects: &objects,
+            inputs: &inputs,
+            schema: &schema,
+            by: &By::Name {
                 initial: HashMap::new(),
             },
-            |_, _| Ok(None),
-            writer,
-            "lake",
-        )
+            kept: |_, _: &RecordBatch| Ok(None),
+            sorter: None,
+            subject: "lake",
+        }
+        .write(writer)
         .unwrap();
         let bytes = (objects.runtime)
             .block_on(async {
@@ -988,6 +1100,160 @@ mod tests {
         assert!(!widens(&iceberg, nanos, Arrow::Timestamp(Microsecond, None)));
     }
 
+    /// The rows of the file at `key`, a value of each of its columns.
+    fn rows_of(objects: &Objects, key: &str) -> Vec<Vec<i64>> {
+        let bytes = (objects.runtime)
+            .block_on(async { objects.store.get(&Path::from(key)).await?.bytes().await })
+            .unwrap();
+        let read = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+        let mut rows = Vec::new();
+        for batch in read.build().unwrap() {
+            let batch = batch.unwrap();
+            let value = |column: &ArrayRef, at: usize| column.as_primitive::<Int64Type>().value(at);
+            rows.extend(
+                (0..batch.num_rows()).map(|at| batch.columns().iter().map(|c| value(c, at)).collect::<Vec<_>>()),
+            );
+        }
+        rows
+    }
+
+    /// Sorted files of `rows` rows, each of several row groups of small pages: one without dictionaries, one with them,
+    /// and one without an index of its pages.
+    fn sorted_files(objects: &Objects, schema: &Arc<ArrowSchema>, rows: i64) -> Vec<Input> {
+        (0..3i64)
+            .map(|file| {
+                let properties = parquet::file::properties::WriterProperties::builder()
+                    .set_max_row_group_row_count(Some(rows as usize * 2 / 5))
+                    .set_data_page_row_count_limit(1_000)
+                    .set_write_batch_size(100)
+                    .set_dictionary_enabled(file > 0)
+                    .set_offset_index_disabled(file == 2)
+                    .set_statistics_enabled(match file {
+                        2 => parquet::file::properties::EnabledStatistics::Chunk,
+                        _ => parquet::file::properties::EnabledStatistics::Page,
+                    })
+                    .build();
+                let mut bytes = Vec::new();
+                let mut writer =
+                    parquet::arrow::ArrowWriter::try_new(&mut bytes, schema.clone(), Some(properties)).unwrap();
+                // Every key is in each file, twice in a row. The keys are too far apart to pack into a few bytes.
+                let v: Int64Array = (0..rows).map(|i| (i / 2).pow(3)).collect();
+                let none = arrow_array::new_null_array(&Arrow::Int64, rows as usize);
+                writer
+                    .write(&RecordBatch::try_new(schema.clone(), vec![Arc::new(v), none]).unwrap())
+                    .unwrap();
+                writer.close().unwrap();
+                let mut input = put_bytes(objects, &format!("t/{file}.parquet"), bytes);
+                input.deleted.extend((0..rows as u64).filter(|i| i % 7 == 0));
+                input.inherited = vec![Inherited {
+                    column: 1,
+                    base: file * rows,
+                    by_position: true,
+                }];
+                input
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_file_read_a_part_at_a_time_gives_the_rows_it_gives_read_whole_and_holds_less() {
+        let objects = objects();
+        let schema = Arc::new(ArrowSchema::new(vec![longs("v"), longs("row_id")]));
+        let by = By::Name {
+            initial: HashMap::new(),
+        };
+        // Enough rows that a row group's columns are too far apart in the file to be fetched together.
+        for (file, input) in sorted_files(&objects, &schema, 500_000).iter().enumerate() {
+            let reading = Reading {
+                input,
+                schema: &schema,
+                by: &by,
+                rows_per_batch: 1024,
+                any_timestamp: false,
+                kept: |_: &RecordBatch| Ok(None),
+            };
+            let read = |fetch_bytes| {
+                let (mut rows, mut most) = (Vec::new(), 0);
+                let mut hold = |bytes| {
+                    most = most.max(bytes);
+                    Ok::<_, String>(())
+                };
+                let mut opening = |_| Ok::<_, String>(());
+                let mut live = reading.open(&objects, fetch_bytes, &mut opening).unwrap();
+                while let Some(batch) = live.next(&mut hold).unwrap() {
+                    let column = |c: usize| batch.column(c).as_primitive::<Int64Type>().values().to_vec();
+                    rows.extend(column(0).into_iter().zip(column(1)));
+                }
+                (rows, most)
+            };
+            let (whole, all) = read(None);
+            let (parts, part) = read(Some(1024));
+            assert_eq!(parts, whole);
+            match file {
+                0 => assert!(part < all, "{part} of {all} bytes"),
+                // Its dictionary, most of it, is held whole.
+                1 => {}
+                // It has no index of its pages, so it is read whole either way.
+                _ => assert_eq!(part, all),
+            }
+        }
+    }
+
+    #[test]
+    fn sorted_files_are_merged_into_one_without_their_deleted_rows_keeping_their_row_ids() {
+        let objects = objects();
+        let schema = Arc::new(ArrowSchema::new(vec![longs("v"), longs("row_id")]));
+        let sorter = Sorter::new(&crate::io::sort::tests::ascending(1, &["v"]), &schema).unwrap();
+        let rewritten = |inputs: &[Input], sorter: Option<&Sorter>| {
+            let rewrite = Rewrite {
+                objects: &objects,
+                inputs,
+                schema: &schema,
+                by: &By::Name {
+                    initial: HashMap::new(),
+                },
+                kept: |_, _: &RecordBatch| Ok(None),
+                sorter,
+                subject: "lake",
+            };
+            let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
+            let written = rewrite.write(writer).unwrap();
+            (rows_of(&objects, &written.key), written.sorted)
+        };
+        let mut inputs = sorted_files(&objects, &schema, 5_000);
+        let (mut appended, sorted) = rewritten(&inputs, None);
+        assert!(!sorted && !appended.is_sorted_by_key(|row| row[0]));
+        let (mut merged, sorted) = rewritten(&inputs, Some(&sorter));
+        assert!(sorted && merged.is_sorted_by_key(|row| row[0]));
+        appended.sort();
+        merged.sort();
+        assert_eq!(merged, appended);
+        assert_eq!(merged.len(), 3 * (0..5_000).filter(|i| i % 7 != 0).count());
+
+        // A file its table says is sorted, and is not.
+        let rows = vec![Arc::new(Int64Array::from(vec![50, 1])) as ArrayRef];
+        let unsorted = RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![longs("v")])), rows).unwrap();
+        inputs.truncate(1);
+        inputs.push(put(&objects, "t/unsorted.parquet", &unsorted));
+        let (merged, sorted) = rewritten(&inputs, Some(&sorter));
+        assert!(!sorted, "a file is said to be sorted only when it is");
+        assert_eq!(merged.len(), (0..5_000).filter(|i| i % 7 != 0).count() + 2);
+    }
+
+    #[test]
+    fn a_worker_with_less_memory_merges_fewer_files_at_a_time() {
+        let most = |bytes, columns, largest| {
+            merged_files(&crate::memory_bank::MemoryBank::new(bytes).open(0), columns, largest)
+        };
+        assert_eq!(most(64 << 20, 1, 0), 2);
+        let room_for_ten = 2 * ROW_GROUP_BYTES + 10 * merge_bytes(0, 0);
+        assert_eq!(most(room_for_ten, 100, 0), 10);
+        // A file's dictionaries are held whole: a MiB for each column at most, and never more than the file.
+        assert_eq!(most(room_for_ten, 16, 1 << 30), 5);
+        assert_eq!(most(room_for_ten, 100, 16 << 20), 5);
+        assert_eq!(most(8 << 30, 1, 0), MERGED_FILES);
+    }
+
     #[test]
     fn a_column_of_a_type_that_does_not_widen_to_the_tables_fails_the_rewrite() {
         let objects = objects();
@@ -999,17 +1265,18 @@ mod tests {
         let inputs = [put(&objects, "t/a.parquet", &file)];
         let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
         let writer = FileWriter::of_table(schema.clone(), &crate::io::settings::Compression::Snappy.into(), &[]);
-        let Err(refused) = rewrite(
-            &objects,
-            &inputs,
-            &schema,
-            &By::Name {
+        let Err(refused) = Rewrite {
+            objects: &objects,
+            inputs: &inputs,
+            schema: &schema,
+            by: &By::Name {
                 initial: HashMap::new(),
             },
-            |_, _| Ok(None),
-            writer,
-            "lake",
-        ) else {
+            kept: |_, _: &RecordBatch| Ok(None),
+            sorter: None,
+            subject: "lake",
+        }
+        .write(writer) else {
             panic!("a string was written as a 64-bit integer");
         };
         assert!(

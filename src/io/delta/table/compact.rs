@@ -9,14 +9,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow_array::{Array, ArrayRef, StringArray};
+use arrow_array::{Array, ArrayRef, RecordBatch, StringArray};
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
 use parquet::file::properties::WriterProperties;
 use serde_json::{Value, json};
 
 use super::{DeltaMaintainer, Fit, add_action, fits, high_water_mark, size_bytes};
 use crate::core::time::now_millis;
-use crate::io::compact::{self, By, Inherited, Input};
+use crate::io::compact::{self, By, Inherited, Input, Rewrite};
 use crate::io::delta::checkpoint;
 use crate::io::delta::log::{Action, Checkpoint, DomainMetadata, Live, Snapshot, commit_name, each_since, line};
 use crate::io::delta::schema::file_field;
@@ -149,15 +149,16 @@ impl DeltaMaintainer {
             })
             .collect();
         let writer = FileWriter::of_table(schema.clone(), options, &[]);
-        let written = compact::rewrite(
-            &objects,
-            &inputs,
-            &schema,
-            &By::Name { initial },
-            |_, _| Ok(None),
-            writer,
-            self.log.subject(),
-        )?;
+        let rewrite = Rewrite {
+            objects: &objects,
+            inputs: &inputs,
+            schema: &schema,
+            by: &By::Name { initial },
+            kept: |_, _: &RecordBatch| Ok(None),
+            sorter: None,
+            subject: self.log.subject(),
+        };
+        let written = rewrite.write(writer)?;
         // A group whose rows were all deleted is replaced by no file.
         let file = (written.rows > 0).then(|| DataFile {
             path: written.key,
