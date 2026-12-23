@@ -2633,6 +2633,7 @@ fn a_minimal_iceberg_destination_loads_with_the_defaults() {
     assert_eq!(c.table.namespace, vec!["logs".to_string(), "web".to_string()]);
     assert_eq!(c.table.name, "access");
     assert!(c.partition_by.is_empty() && c.table.storage.is_none());
+    assert_eq!(c.format_version, 2);
     assert!(system.topology.destinations[0].tls.is_none());
     assert_eq!(c.compression, Compression::Zstd(1));
     assert_eq!(c.in_flight, 4);
@@ -2656,7 +2657,7 @@ fn an_iceberg_destination_loads_with_every_field() {
     use std::time::Duration;
 
     let json = iceberg_config(
-        r#","warehouse":"lake","partitionBy":["day(ts)","bucket(16, host)"],
+        r#","warehouse":"lake","partitionBy":["day(ts)","bucket(16, host)"],"formatVersion":3,
            "clientId":"smeltr","clientSecret":{"secret":"catalog","version":2},
            "tokenUrl":"https://idp.example/token","scope":"catalog",
            "region":"eu-west-1","accessKeyId":"AWS_KEY","secretAccessKey":"AWS_SECRET",
@@ -2671,6 +2672,7 @@ fn an_iceberg_destination_loads_with_every_field() {
         c.partition_by,
         vec!["day(ts)".to_string(), "bucket(16, host)".to_string()]
     );
+    assert_eq!(c.format_version, 3);
     let secret = SecretRef::LeaderStored {
         name: "catalog".into(),
         version: 2,

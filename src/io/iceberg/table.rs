@@ -42,7 +42,7 @@ use super::catalog::{Auth, Catalog, CommitFailure, Loaded, Requirement, Signer, 
 use super::expiry::{Expiry, gc_enabled};
 use super::manifest::{self, DataFileEntry, ManifestFile, Metrics, Status};
 use super::metadata::{
-    FIRST_PARTITION_ID, FORMAT_VERSION, MAIN, NestedField, PartitionField, PartitionSpec, Primitive,
+    FIRST_PARTITION_ID, FORMAT_VERSION, FORMAT_VERSIONS, MAIN, NestedField, PartitionField, PartitionSpec, Primitive,
     ROW_LINEAGE_VERSION, Schema, Snapshot, SnapshotRef, TableMetadata, Transform, Type,
 };
 use super::puffin;
@@ -386,7 +386,7 @@ pub(super) fn supported(table: &TableMetadata, named: &IcebergTable, done: &str)
             named.name
         ));
     }
-    if !(FORMAT_VERSION..=ROW_LINEAGE_VERSION).contains(&table.format_version) {
+    if !FORMAT_VERSIONS.contains(&table.format_version) {
         return Err(format!(
             "it is of format version {}, and versions {FORMAT_VERSION} and {ROW_LINEAGE_VERSION} are {done}",
             table.format_version
@@ -546,10 +546,10 @@ fn create(
     record: &DataType,
 ) -> Result<Loaded, IoError> {
     let refused = |why: String| IoError::rejected(format!("creating the iceberg table {}: {why}", config.table.name));
-    let fresh = table_schema(record, &config.other_keys, None, 0, FORMAT_VERSION).map_err(refused)?;
+    let fresh = table_schema(record, &config.other_keys, None, 0, config.format_version).map_err(refused)?;
     let spec = spec_of(&config.partition_by, &fresh.schema).map_err(refused)?;
     let properties = BTreeMap::from([
-        ("format-version".to_string(), "2".to_string()),
+        ("format-version".to_string(), config.format_version.to_string()),
         ("write.format.default".to_string(), "parquet".to_string()),
         // So that every writer after this one writes as it does.
         (CODEC.to_string(), codec_name(config.compression).to_string()),
@@ -571,7 +571,7 @@ fn create(
 /// it, so a save is refused whenever a creation would be. `None` too when the record makes no table at all, which
 /// compile reports on its own.
 pub(crate) fn partition_refusal(config: &IcebergDestinationConfig, record: &DataType) -> Option<String> {
-    let fresh = table_schema(record, &config.other_keys, None, 0, FORMAT_VERSION).ok()?;
+    let fresh = table_schema(record, &config.other_keys, None, 0, config.format_version).ok()?;
     spec_of(&config.partition_by, &fresh.schema).err()
 }
 
@@ -1968,9 +1968,10 @@ mod tests {
                 let schema: Schema = serde_json::from_value(body["schema"].clone()).unwrap();
                 let mut spec: PartitionSpec = serde_json::from_value(body["partition-spec"].clone()).unwrap();
                 spec.spec_id = 0;
+                let format_version = (body["properties"]["format-version"].as_str().unwrap().parse()).unwrap();
                 let table = TableMetadata {
-                    next_row_id: None,
-                    format_version: 2,
+                    next_row_id: (format_version >= ROW_LINEAGE_VERSION).then_some(0),
+                    format_version,
                     table_uuid: super::lake::TABLE_UUID.into(),
                     location: location.clone(),
                     last_sequence_number: 0,
@@ -2256,6 +2257,7 @@ mod tests {
                 storage: None,
             },
             partition_by: partition_by.iter().map(|t| t.to_string()).collect(),
+            format_version: FORMAT_VERSION,
             compression: Compression::Zstd(3),
             in_flight: 2,
             max_object_bytes: 1 << 20,
@@ -2490,6 +2492,62 @@ mod tests {
             ),
             "wh/t/data/host=a/ts_day=2026-10-11/f.parquet"
         );
+    }
+
+    #[test]
+    fn a_table_created_at_format_version_3_tracks_rows_and_holds_a_variant_as_one() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let record = st(&[("host", DataType::Str), ("doc", DataType::Variant)]);
+        let config = IcebergDestinationConfig {
+            format_version: 3,
+            ..config(&url, &["host"])
+        };
+        let mut committer = committer(&url, &config, &record, &store);
+        committer.commit(&[file(&committer, &[("host", "a")], 3)]).unwrap();
+
+        let table = fake.lock().table.clone().unwrap();
+        assert_eq!(table.properties.get("format-version").map(String::as_str), Some("3"));
+        let doc = table.schema().unwrap().fields[1].field_type.clone();
+        assert_eq!(doc, Type::Primitive(Primitive::Other("variant".into())));
+        let rows: Vec<_> = table.snapshots.iter().map(|s| (s.first_row_id, s.added_rows)).collect();
+        assert_eq!(rows, [(Some(0), Some(3))]);
+    }
+
+    #[test]
+    fn an_existing_table_keeps_its_format_version_under_a_destination_that_names_another() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let record = st(&[("host", DataType::Str), ("doc", DataType::Variant)]);
+        for (format_version, files) in [(2, 1), (3, 2)] {
+            let config = IcebergDestinationConfig {
+                format_version,
+                ..config(&url, &[])
+            };
+            let mut committer = committer(&url, &config, &record, &store);
+            committer.commit(&[file(&committer, &[], 1)]).unwrap();
+            let table = fake.lock().table.clone().unwrap();
+            assert_eq!((table.format_version, table.snapshots.len()), (2, files));
+        }
+    }
+
+    /// In a version 2 table a variant is text, which a partition takes. From version 3 it is a variant, which no
+    /// partition takes.
+    #[test]
+    fn a_created_table_is_partitioned_by_a_variant_only_at_format_version_2() {
+        let record = st(&[("doc", DataType::Variant)]);
+        let refusal = |format_version| {
+            let config = IcebergDestinationConfig {
+                format_version,
+                ..config("http://catalog", &["doc"])
+            };
+            partition_refusal(&config, &record)
+        };
+        assert_eq!(refusal(2), None);
+        let why = refusal(3).expect("a variant is no partition's source");
+        assert!(why.contains("cannot be applied to a variant column"), "{why}");
     }
 
     #[test]
