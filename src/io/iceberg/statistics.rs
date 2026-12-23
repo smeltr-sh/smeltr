@@ -28,7 +28,8 @@ use std::collections::{BTreeMap, HashMap};
 use datasketches::theta::{CompactThetaSketch, ThetaUnionBuilder};
 use serde_json::{Value, json};
 
-use super::metadata::TableMetadata;
+use super::expiry::ancestors;
+use super::metadata::{Snapshot, TableMetadata};
 use super::puffin::{self, Blob, BlobMetadata};
 use super::table::ReadFailure;
 use crate::io::files::DataFile;
@@ -67,13 +68,25 @@ pub(crate) fn listed(metadata: &TableMetadata, from: Option<i64>) -> Vec<Entry> 
     let mut by_snapshot: HashMap<i64, Entry> = (entries(metadata).filter_map(Entry::of))
         .map(|entry| (entry.snapshot_id, entry))
         .collect();
-    let mut listed = Vec::new();
-    let mut at = from;
-    while let Some(snapshot) = at.and_then(|id| metadata.snapshots.iter().find(|s| s.snapshot_id == id)) {
-        listed.extend(by_snapshot.remove(&snapshot.snapshot_id));
-        at = snapshot.parent_snapshot_id;
+    let by_id = metadata.snapshots.iter().map(|s| (s.snapshot_id, s)).collect();
+    let line = from.into_iter().flat_map(|id| ancestors(&by_id, id));
+    line.filter_map(|s| by_snapshot.remove(&s.snapshot_id)).collect()
+}
+
+/// Whether the table may hold rows at snapshot `from` that no listed file counts: a snapshot since the newest entry's
+/// added rows, or none is listed and the table holds rows. Another engine that adds its rows to the newest file hides
+/// rows a snapshot before its own left out.
+pub(crate) fn uncounted_rows(metadata: &TableMetadata, from: Option<i64>) -> bool {
+    let Some(from) = from else { return false };
+    let by_id = metadata.snapshots.iter().map(|s| (s.snapshot_id, s)).collect();
+    let says = |s: &Snapshot, key: &str, value: &str| s.summary.get(key).is_some_and(|v| v == value);
+    let mut line = ancestors(&by_id, from);
+    match listed(metadata, Some(from)).first() {
+        Some(newest) => line.take_while(|s| s.snapshot_id != newest.snapshot_id).any(|s| {
+            !says(s, "operation", "replace") && !says(s, "operation", "delete") && !says(s, "added-records", "0")
+        }),
+        None => line.next().is_some_and(|s| !says(s, "total-records", "0")),
     }
-    listed
 }
 
 /// The entries of `replaced`, the metadata a commit replaced, that the commit removed without reading: each on the
@@ -597,6 +610,36 @@ mod tests {
             });
         }
 
+        /// Whether `uncounted_rows` says what the table's next commit must: that the listed files miss rows, as far as
+        /// the newest entry's snapshot shows it.
+        fn check_warning(table: &Table, truth: &Truth, reached: &mut Vec<&'static str>) -> Result<(), String> {
+            let metadata = table.metadata();
+            let warned = uncounted_rows(&metadata, table.current());
+            let Some(current) = table.current() else {
+                return if warned {
+                    Err("an empty table is warned of".into())
+                } else {
+                    Ok(())
+                };
+            };
+            let listed = listed(&metadata, Some(current));
+            let held = &truth.holds[&current];
+            let since_newest = listed
+                .first()
+                .is_none_or(|newest| truth.holds[&newest.snapshot_id] != *held);
+            if warned != since_newest {
+                return Err(format!(
+                    "warned: {warned}, and rows since the newest entry: {since_newest}"
+                ));
+            }
+            reached.push(if warned {
+                "uncounted rows warned of"
+            } else {
+                "no uncounted rows"
+            });
+            Ok(())
+        }
+
         fn check(seed: u64, reached: &mut Vec<&'static str>) -> Result<(), String> {
             let mut rng = Rng::seeded(seed);
             let mut table = Table::default();
@@ -617,6 +660,7 @@ mod tests {
                         read.iter()
                             .filter(|path| table.files.contains_key(*path))
                             .for_each(|path| expected.extend(&truth.covers[path]));
+                        check_warning(&table, &truth, reached).map_err(|why| format!("before snapshot {id}: {why}"))?;
                         let mut unread = Vec::new();
                         let next = table.commit_while(id, vec![sketch(1, rows.iter().copied())], |table| {
                             if rng.chance(3) {
@@ -713,6 +757,8 @@ mod tests {
                 "the current snapshot recomputed",
                 "an older snapshot recomputed",
                 "a snapshot expired",
+                "uncounted rows warned of",
+                "no uncounted rows",
             ]);
             fuzz::run(0..200, |seed| {
                 let mut reached = Vec::new();

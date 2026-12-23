@@ -1315,7 +1315,6 @@ impl Fit {
             tracing::warn!(name: "statistics_not_written", target: "destinations", destination = subject, table = %config.table, error = %why, "the commit's distinct-value counts could not be added to the table's: the commit goes on without them");
             None
         })?;
-        let held_rows = |parent: &Snapshot| parent.summary.get("total-records").is_none_or(|rows| rows != "0");
         for failure in &statistics.failures {
             match failure {
                 ReadFailure::Lost(why) => {
@@ -1326,9 +1325,8 @@ impl Fit {
                 }
             }
         }
-        let begins = statistics.removed.is_empty() && statistics.failures.is_empty();
-        if begins && self.metadata.current_snapshot().is_some_and(held_rows) {
-            tracing::warn!(name: "statistics_incomplete", target: "destinations", destination = subject, table = %config.table, "the table held rows before its distinct-value counts began, so the counts are too low until the table's statistics are recomputed with a query engine: in Trino, run ANALYZE on the table");
+        if statistics::uncounted_rows(&self.metadata, snapshot.parent_snapshot_id) {
+            tracing::warn!(name: "statistics_incomplete", target: "destinations", destination = subject, table = %config.table, "recompute the table's statistics with a query engine, in Trino with ANALYZE: the table may hold rows that its distinct-value counts do not include");
         }
         Some(statistics)
     }
@@ -2868,6 +2866,39 @@ mod tests {
         // Once the table has counts, a commit adds to them and says nothing.
         assert_eq!(incomplete(0..20), 0);
         assert_eq!(counted(&fake, 1).as_deref(), Some("20"));
+    }
+
+    #[test]
+    fn rows_added_without_statistics_after_the_newest_entry_are_said_to_be_uncounted() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("host", DataType::Str)]);
+        let mut committer = committer(&url, &config(&url, &[]), &record, &Arc::new(InMemory::new()));
+        let mut incomplete = |counting: bool, operation: Option<&str>| {
+            committer.config.count_distinct_values = counting;
+            let files = [sketched(file(&committer, &[], 10), 1, 0..10)];
+            let said = crate::logs::said(|| committer.commit(&files).unwrap());
+            if let Some(operation) = operation {
+                let mut fake = fake.lock();
+                let snapshots = &mut fake.table.as_mut().unwrap().snapshots;
+                let newest = snapshots.iter_mut().max_by_key(|s| s.sequence_number).unwrap();
+                newest.summary.insert("operation".into(), operation.into());
+            }
+            said.iter()
+                .filter(|(_, _, name, _)| name == "statistics_incomplete")
+                .count()
+        };
+        assert_eq!(incomplete(true, None), 0);
+        // Rows written while the setting was off, two commits of them.
+        assert_eq!([incomplete(false, None), incomplete(false, None)], [0, 0]);
+        assert_eq!([incomplete(true, None), incomplete(true, None)], [1, 0], "said once");
+        // A snapshot that deletes or compacts adds no value to count.
+        for operation in ["delete", "replace"] {
+            incomplete(false, Some(operation));
+            assert_eq!(incomplete(true, None), 0, "{operation}");
+        }
+        incomplete(false, Some("overwrite"));
+        assert_eq!(incomplete(true, None), 1);
     }
 
     /// The entry another writer sets on `snapshot`, of a file it wrote that counts `values` in column 1.

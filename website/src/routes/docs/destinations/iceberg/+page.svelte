@@ -311,8 +311,10 @@
     </li>
     <li>Counts are estimates.</li>
     <li>
-      Deleted rows stay counted. To remove them, recompute the statistics when Smeltr is not
-      committing to the table. A commit made during the recompute brings them back into the counts.
+      If rows are deleted from the table, drop its statistics, then recompute them. In Trino, run
+      <a href="https://trino.io/docs/current/connector/iceberg.html#drop-extended-stats"
+        ><code>drop_extended_stats</code></a
+      >, then <code>ANALYZE</code>. Until then, the counts include the deleted rows.
     </li>
     <li>If another tool adds rows without updating the statistics, recompute the statistics.</li>
     <li>
@@ -434,14 +436,18 @@
   <dl>
     <dt>
       <strong
-        >the table held rows before its distinct-value counts began, so the counts are too low until
-        the table's statistics are recomputed with a query engine: in Trino, run ANALYZE on the
-        table</strong
+        >recompute the table's statistics with a query engine, in Trino with ANALYZE: the table may
+        hold rows that its distinct-value counts do not include</strong
       >
     </dt>
     <dd>
-      Recompute the table’s statistics once with your query engine. Smeltr keeps the counts current
-      after that.
+      Recompute the table’s statistics with your query engine. Rows can be missing from the counts
+      if they were added:
+      <ul>
+        <li>before Smeltr began counting</li>
+        <li>while <code>countDistinctValues</code> was off</li>
+        <li>by another tool that does not update the statistics</li>
+      </ul>
     </dd>
     <dt>
       <strong

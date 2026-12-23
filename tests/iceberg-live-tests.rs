@@ -494,6 +494,16 @@ fn live_statistics_trino_recomputes_between_two_commits_are_counted_by_the_next(
     assert_eq!(count(), [Some(5.0)]);
     deliver(d.as_mut(), 3, rows(&plan, &[r#"{"n":2}"#]));
     assert_eq!(count(), [Some(6.0)]);
+
+    // The rows Trino deletes stay counted until the statistics are dropped, and then recomputed.
+    live::trino_query(&trino, &format!("DELETE FROM {table} WHERE n >= 10")).expect("deleted");
+    live::trino_query(&trino, &format!("ANALYZE {table}")).expect("analyzed");
+    deliver(d.as_mut(), 4, rows(&plan, &[r#"{"n":3}"#]));
+    assert_eq!(count(), [Some(7.0)]);
+    live::trino_query(&trino, &format!("ALTER TABLE {table} EXECUTE drop_extended_stats")).expect("dropped");
+    live::trino_query(&trino, &format!("ANALYZE {table}")).expect("analyzed");
+    deliver(d.as_mut(), 5, rows(&plan, &[r#"{"n":4}"#]));
+    assert_eq!(count(), [Some(5.0)]);
     assert!(only_the_current_snapshot_has_statistics(
         &polaris,
         &namespace,
