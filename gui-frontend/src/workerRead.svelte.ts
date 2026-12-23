@@ -2,7 +2,6 @@
 // source's Read columns, or an SFTP server's host key. It is a capture of a source as the form has it now.
 
 import { onDestroy } from 'svelte';
-import { settled } from './capture';
 import { CaptureSession, groupToAsk } from './captureSession.svelte';
 import type { CaptureStatus, SourceDto } from './api';
 
@@ -23,9 +22,9 @@ export class WorkerRead {
   failed = $state<ReadOn | null>(null);
   /** The last read's capture, kept until the next. */
   readonly capture = new CaptureSession((e) => (this.error = e));
-  running = $derived(
-    this.capture.session !== '' && !(this.capture.status && settled(this.capture.status)),
-  );
+  /** True until the capture is over. A worker still reading when its time is up never says it stopped, so the form does
+   * not wait for it. */
+  running = $derived(this.capture.session !== '' && !this.capture.status?.done);
   #started = 0;
   /** The session whose answer was read: a status polled again is not read twice. */
   #read = '';
@@ -40,18 +39,23 @@ export class WorkerRead {
     onDestroy(() => this.capture.destroy());
     $effect(() => {
       const status = this.capture.status;
-      if (!status || !settled(status) || this.#read === this.capture.session) return;
+      if (!status?.done || this.#read === this.capture.session) return;
       this.#read = this.capture.session;
       const on = {
         worker: status.workers[0]?.worker ?? '',
         ms: performance.now() - this.#started,
       };
-      const failed = status.ended.map(([, end]) => end).find((end) => typeof end !== 'string');
+      const ends = status.ended.map(([, end]) => end).filter((end) => end !== 'deadline');
+      const failed = ends.find((end) => typeof end !== 'string');
+      const found = took(status, on);
       if (failed) {
         this.error = failed.failed.trim();
         this.failed = on;
+      } else if (!found) this.error = 'No worker in the group answered.';
+      else if (ends.length === 0 && status.records.length === 0) {
+        this.error = `No row came within ${READ_SECS} s`;
+        this.failed = on;
       }
-      if (!took(status, on) && !failed) this.error = 'No worker in the group answered.';
     });
   }
 

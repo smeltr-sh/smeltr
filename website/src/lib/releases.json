@@ -399,6 +399,10 @@
           {
             "text": "An SFTP source that moves files after commit can now replace a file of the same name under `movePrefix` in one step. It does so on any server that supports `posix-rename@openssh.com`. Other servers work as before. If such a server refuses to rename over an existing file, the source deletes the old file and then moves the new one. For a moment, there is no file of that name under `movePrefix`.",
             "prs": [1727]
+          },
+          {
+            "text": "When you choose Run in a PostgreSQL or MySQL source's form, the run now stops if no row comes within 30 seconds. The form says so and keeps the columns the worker found. You can then change the query and run it again. Before, the form could keep waiting until you closed it.",
+            "prs": []
           }
         ]
       },
