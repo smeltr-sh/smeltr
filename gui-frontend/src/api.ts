@@ -6490,20 +6490,6 @@ export interface DocsPageDto {
   sections: DocsSectionDto[];
 }
 
-/** A section a search matched. `section` is the id to open it at, empty for the page's opening. */
-export interface DocsHitDto {
-  path: string;
-  title: string;
-  section: string;
-  heading: string;
-  /** Markdown, cut around the first word that matched. */
-  snippet: string;
-}
-
 export function docsPage(path: string): Promise<DocsPageDto> {
   return readJson(`/api/docs/page?whole=true&path=${encodeURIComponent(path)}`);
-}
-
-export async function searchDocs(query: string): Promise<DocsHitDto[]> {
-  return (await readJson<{ hits: DocsHitDto[] }>(`/api/docs?q=${encodeURIComponent(query)}`)).hits;
 }

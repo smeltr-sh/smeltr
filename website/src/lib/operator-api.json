@@ -647,7 +647,7 @@
         "enabled": true
       }
     },
-    "note": "Send clientSecret the first time you enable single sign-on, and when you change the issuer or client ID. Otherwise omit it to keep the stored secret. Send groupsClaim every time if yours is not the default. If you omit it, the leader goes back to the default. Keep a working local administrator while testing.",
+    "note": "Send clientSecret the first time you enable single sign-on, and when you change the issuer or client ID. Otherwise omit it to keep the stored secret. Omit groupsClaim to keep the stored value. Send it empty to go back to the default, \"groups\". Keep a working local administrator while testing.",
     "schema": "enabled: boolean, issuer: string, clientId: string, clientSecret?: string, groupsClaim?: string"
   },
   {
