@@ -69,8 +69,8 @@
   </ol>
   <p>
     The Keys table shows when each key was created, when it expires and when it was last used. An
-    expired key is refused. <strong>Revoke</strong> stops a key from its next request. A key account holds
-    any number of keys, so make the new one before you revoke the old.
+    expired key is refused. <strong>Revoke</strong> stops a key from its next request. Make a new key
+    before the old one expires, or before you revoke it. A key account can hold any number of keys.
   </p>
   <h2 id="manage">Find, change, disable, delete or sign out</h2>
   <p>
