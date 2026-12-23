@@ -19,7 +19,7 @@
   ];
   const template = JSON.stringify(
     {
-      index_patterns: ['search-*'],
+      index_patterns: ['find-value-*'],
       template: {
         mappings: {
           properties: {
@@ -37,7 +37,7 @@
 
 <GuideLayout
   title="Find a value in every table"
-  description="Build a small Elasticsearch index that says which tables and days hold an IP address, a user or a hash, so a search does not read every table."
+  description="Build a small Elasticsearch index that says which tables and days hold an IP address, so a search does not read every table."
   {sections}
 >
   <h1>Find a value in every table</h1>
@@ -73,20 +73,23 @@
   <p>
     Before you send any records, create an
     <a href="https://www.elastic.co/docs/manage-data/data-store/templates">index template</a> named
-    <code>search</code>. It makes <code>value</code> a <code>keyword</code>, which matches whole
+    <code>find-value</code>. It makes <code>value</code> a <code>keyword</code>, which matches whole
     values.
   </p>
   <pre><code>{@html highlight(template)}</code></pre>
   <p>
-    The pipeline below writes one index per day. To keep the search index small, delete older
-    indexes, for example with
+    The pipeline below writes one index per day. Keep each day's index for as long as the tables
+    keep that day. Otherwise, a search misses records that the tables still hold. To delete older
+    indexes, you can use
     <a href="https://www.elastic.co/docs/manage-data/lifecycle/index-lifecycle-management"
       >index lifecycle management</a
     >.
   </p>
   <p>
     Then add an <a href="/docs/destinations/elasticsearch">Elasticsearch destination</a>. Keep its
-    action set to <code>create</code>, the default.
+    action set to <code>create</code>, the default. Set its default index to
+    <code>find-value-no-time</code>. Values from records with no time go there, with a new document
+    each time.
   </p>
 
   <h2 id="pipeline">Write the search pipeline</h2>
@@ -116,7 +119,7 @@
             <td><code>{row.value}</code></td>
             <td><code>{row.table}</code></td>
             <td><code>{row.day}</code></td>
-            <td><code>search-{row.day}</code></td>
+            <td><code>find-value-{row.day}</code></td>
           </tr>
         {/each}
       </tbody>
@@ -128,12 +131,13 @@
   <ul>
     <li>
       <strong>Find the values.</strong> The code splits the message twice, because an IPv6 address
-      contains colons and an IPv4 address can have a port after one. <code>isIp</code> keeps the pieces
-      that are addresses.
+      contains colons and an IPv4 address can have a port after one. <code>isIp</code> keeps the
+      pieces that are addresses. The code does not find an IPv6 address that follows a word and a
+      colon, such as <code>outside:2001:db8::1</code>.
     </li>
     <li>
       <strong>Use one spelling.</strong> <code>ipNormalize</code> writes each address one way. One search
-      then finds every spelling of it.
+      of the index then finds every spelling of it.
     </li>
     <li>
       <strong>Keep one document.</strong> <code>__destination.id</code> is the same each time a
@@ -166,13 +170,19 @@
   <h2 id="search">Search</h2>
   <ol>
     <li>
-      Search the index for the value. To find part of a value, use a
+      Search the index for the value. Write an IPv6 address in lowercase and in its short form, such
+      as <code>2001:db8::1</code>. To find part of a value, use a
       <a
         href="https://www.elastic.co/docs/reference/query-languages/query-dsl/query-dsl-wildcard-query"
         >wildcard query</a
       >. The result lists tables and days.
     </li>
-    <li>Query each table in the result for the value, on the days listed.</li>
+    <li>
+      Query each table in the result for the value, on the days listed. The table holds the record
+      as it arrived, so search it for every spelling the address can have, such as <code
+        >2001:DB8::1</code
+      >.
+    </li>
   </ol>
   <p>
     A query engine that reads both systems can run both steps. Trino has connectors for
