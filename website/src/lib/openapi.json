@@ -618,6 +618,7 @@
             "type": "string"
           },
           "produces": {
+            "default": [],
             "items": {
               "type": "string"
             },
@@ -2056,6 +2057,7 @@
                     "type": "string"
                   },
                   "produces": {
+                    "default": [],
                     "items": {
                       "type": "string"
                     },

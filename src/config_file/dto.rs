@@ -2151,6 +2151,8 @@ pub struct PipelineDto {
     pub steps: Vec<StepDto>,
     /// The schemas it produces, by id: each row keeps one of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    // Written by hand: schemars drops the default of a field that serde leaves out when it holds that default.
+    #[schemars(extend("default" = Vec::<String>::new()))]
     pub produces: Vec<String>,
 }
 
