@@ -1842,14 +1842,11 @@ fn many_of(
                 let (added, name) = (asked.filters.clone(), name.to_string());
                 move |filters| {
                     added.lock().push(note(filters, &name));
-                    if filters.contains("away") {
-                        return Err(IoError::transient("the catalog is away"));
-                    }
                     let mut options = parquet::file::properties::WriterProperties::builder();
                     for column in filters {
                         options = options.set_column_bloom_filter_enabled(column.as_str().into(), true);
                     }
-                    Ok(options.build())
+                    options.build()
                 }
             })),
         )
@@ -1928,13 +1925,6 @@ fn a_table_is_asked_for_each_bloom_filter_its_rows_name_once() {
         "every filter is there, so nothing waits"
     );
     assert_eq!(t.completed(1), vec![3]);
-
-    // One that cannot be added holds the batch, and is asked for again.
-    let rows = named(&["other:a"], &[&["away"]]);
-    assert!(!t.d.prepare(&rows).unwrap_err().is_rejection());
-    assert!(matches!(t.d.send(4, &rows), Err(Unsent::Waits)));
-    assert!(t.d.prepare(&rows).is_err());
-    assert_eq!(opened.filters.lock().len(), 5);
 }
 
 #[test]

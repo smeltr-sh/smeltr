@@ -233,24 +233,28 @@ fn assemble(
             layout(&table, &record, &config)
         }
     });
-    let add_filters: AddFilters = Box::new({
-        let (table, config) = (committer.clone(), config.clone());
-        move |columns| {
-            let mut held = table.lock();
-            held.add_filters(columns).map_err(IoError::transient)?;
-            Ok(WriteSettings::of(&held.fit.metadata.properties, &config).options)
-        }
-    });
     let layout = layout(&committer, record, config).map_err(refused)?;
     Ok(Target::new(
         layout,
         Some(reopen),
         store,
-        Box::new(committer),
+        Box::new(committer.clone()),
         settings.file_bytes,
         settings.row_group_bytes,
     )
-    .filtering(add_filters))
+    .filtering(adds_filters(committer, config.clone())))
+}
+
+/// Returns the change that adds bloom filters to `table`. A filter only speeds a reader up, so when one cannot be added,
+/// files are written without it and a warning says so.
+fn adds_filters(table: Arc<Mutex<IcebergCommitter>>, config: IcebergDestinationConfig) -> AddFilters {
+    Box::new(move |columns| {
+        let mut held = table.lock();
+        if let Err(why) = held.add_filters(columns) {
+            tracing::warn!(name: "bloom_filters_not_added", target: "destinations", destination = %held.subject, table = %config.table.name, columns = ?columns, error = %why, "bloom filters could not be added to an Iceberg table, so its new files are written without them; the destination tries again when it next opens the table");
+        }
+        WriteSettings::of(&held.fit.metadata.properties, &config).options
+    })
 }
 
 /// Returns how `record`'s rows become files of the table, as it was last read.
@@ -1207,28 +1211,32 @@ impl IcebergCommitter {
         if !self.config.changes.evolve_schema {
             return Ok(());
         }
-        // Another writer may have set one since the table was last read.
-        self.reload()?;
-        let mut filters = filters_on(columns);
-        filters.retain(|key, _| !self.fit.metadata.properties.contains_key(key));
-        if filters.is_empty() {
-            return Ok(());
+        let mut retry = Retry::new(Instant::now(), self.catalog.stall_after());
+        loop {
+            // Another writer may have set one since the table was last read.
+            self.reload()?;
+            let mut filters = filters_on(columns);
+            filters.retain(|key, _| !self.fit.metadata.properties.contains_key(key));
+            if filters.is_empty() {
+                return Ok(());
+            }
+            let table = &self.config.table;
+            let requirements = [Requirement::TableUuid(self.fit.metadata.table_uuid.clone())];
+            let updates = [Update::SetProperties(filters)];
+            let error = match (self.catalog).commit(&table.namespace, &table.name, &requirements, &updates) {
+                Ok(committed) => {
+                    tracing::info!(name: "bloom_filters_added", target: "destinations", destination = %self.subject, table = %table.name, columns = ?columns, "an Iceberg table's new files carry the bloom filters its rows name");
+                    self.fit.metadata = committed.metadata;
+                    self.fit.metadata_location = Some(committed.metadata_location);
+                    return Ok(());
+                }
+                Err(CommitFailure::Conflict) => CommitError::Conflict,
+                Err(CommitFailure::Unknown(why)) => CommitError::Unknown(why),
+                Err(CommitFailure::Failed(why)) => return Err(why),
+            };
+            let wait = retry.next(&error, Instant::now()).ok_or_else(|| error.to_string())?;
+            std::thread::sleep(wait);
         }
-        let table = &self.config.table;
-        let requirements = [Requirement::TableUuid(self.fit.metadata.table_uuid.clone())];
-        let updates = [Update::SetProperties(filters)];
-        let committed = (self
-            .catalog
-            .commit(&table.namespace, &table.name, &requirements, &updates))
-        .map_err(|failure| match failure {
-            CommitFailure::Conflict => "another writer changed the table first".to_string(),
-            CommitFailure::Unknown(why) | CommitFailure::Failed(why) => why,
-        })
-        .map_err(|why| format!("iceberg table {}: adding bloom filters: {why}", table.name))?;
-        tracing::info!(name: "bloom_filters_added", target: "destinations", destination = %self.subject, table = %table.name, "an Iceberg table's new files carry the bloom filters its rows name");
-        self.fit.metadata = committed.metadata;
-        self.fit.metadata_location = Some(committed.metadata_location);
-        Ok(())
     }
 
     /// Whether a lost commit is in the table as last read.
@@ -1869,6 +1877,8 @@ mod tests {
         Dropped,
         /// The answer is a 409, as when another writer's commit came first, and the commit never lands.
         Refused,
+        /// The answer is a 403, and the commit never lands.
+        Denied,
         /// The commit is answered as landed, with the table as it was before.
         Ignored,
     }
@@ -2076,6 +2086,7 @@ mod tests {
                 match fault {
                     Some(Fault::Dropped) => return (503, json!({})),
                     Some(Fault::Refused) => return (409, json!({"error": {"message": "another commit came first"}})),
+                    Some(Fault::Denied) => return (403, json!({"error": {"message": "not allowed"}})),
                     Some(Fault::Ignored) => {
                         return (200, loaded(fake.metadata_location(), fake.table.as_ref().unwrap()));
                     }
@@ -2698,6 +2709,39 @@ mod tests {
             committer(&url, &config, &record, &store);
             assert_eq!(asked(&fake), now);
         }
+    }
+
+    #[test]
+    fn bloom_filters_are_added_past_a_conflict_and_rows_are_written_without_ones_the_catalog_denies() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let config = config(&url, &[]);
+        let record = st(&[("a", DataType::Str), ("b", DataType::Str)]);
+        let table = Arc::new(Mutex::new(committer(
+            &url,
+            &config,
+            &record,
+            &Arc::new(InMemory::new()),
+        )));
+        let add = adds_filters(table.clone(), config);
+        let asked = |column: &str| {
+            let mut options = None;
+            let columns = BTreeSet::from([column.to_string()]);
+            let said = crate::logs::said(|| options = Some(add(&columns)));
+            let filter = options
+                .unwrap()
+                .bloom_filter_properties(&ColumnPath::from(column))
+                .is_some();
+            let names: Vec<_> = said.into_iter().map(|(_, _, name, _)| name).collect();
+            (filter, names)
+        };
+
+        fake.lock().faults = vec![Fault::Refused];
+        assert_eq!(asked("a"), (true, vec!["bloom_filters_added".into()]));
+        fake.lock().faults = vec![Fault::Denied];
+        assert_eq!(asked("b"), (false, vec!["bloom_filters_not_added".into()]));
+        let files = [file(&table.lock(), &[], 1)];
+        table.lock().commit(&files).unwrap();
     }
 
     #[test]

@@ -83,9 +83,10 @@
       <code>formatVersion</code> sets the format version of the tables Smeltr creates.
     </li>
     <li>
-      <code>evolveSchema</code> adds optional columns for new fields. Turn it off if you approve schema
-      changes separately. With this option off, you must add any missing columns before deploying the
-      route.
+      <code>evolveSchema</code> adds optional columns for new fields, and the
+      <a href="#bloom-filters">bloom filters</a> that your pipelines name. Turn it off if you approve
+      schema changes separately. With this option off, you must add any missing columns before deploying
+      the route.
     </li>
     <li>
       <code>maintainTable</code> expires snapshots, compacts small files and removes orphan files. Turn
@@ -301,9 +302,10 @@
   </p>
   <pre><code>{@html highlight('__destination.bloomFilters = ["src_ip", "dst_ip"];')}</code></pre>
   <ul>
+    <li>When Smeltr creates a table, it adds the filters that its first records name.</li>
     <li>
-      A table that Smeltr creates gets the filters at once. An existing table gets them when the
-      first record that names them arrives, if <code>evolveSchema</code> is on.
+      To add a filter to a table that already exists, keep <code>evolveSchema</code> on. Smeltr then adds
+      the filter when a record first names it.
     </li>
     <li>
       Files written before a table got a filter do not have it. If Smeltr maintains the table,
@@ -551,8 +553,8 @@
 
   <p>
     Smeltr writes to the configured <code>table</code> unless the record specifies another table in
-    the same namespace. A <a href="#bloom-filters">bloom filter</a> that one record names applies to every
-    file written to that table afterwards.
+    the same namespace. A <a href="#bloom-filters">bloom filter</a> belongs to the whole table, not only
+    to the record that names it.
   </p>
   <FieldsTable names={kind(DESTINATIONS, 'iceberg').reads ?? []} />
   <h2 id="columns">Schema and partitions</h2>

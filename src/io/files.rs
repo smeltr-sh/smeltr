@@ -612,7 +612,7 @@ impl FileConfig {
 pub type Reopen = Box<dyn Fn() -> Result<Layout, String> + Send + Sync>;
 
 /// Asks the table for a bloom filter on each column of a list, and returns how its files are written from then on.
-pub type AddFilters = Box<dyn Fn(&BTreeSet<String>) -> Result<WriterProperties, IoError> + Send + Sync>;
+pub type AddFilters = Box<dyn Fn(&BTreeSet<String>) -> WriterProperties + Send + Sync>;
 
 /// How rows become files: their format, and the partition each goes to.
 pub struct Layout {
@@ -654,7 +654,7 @@ pub struct Target {
     reopen: Option<Reopen>,
     /// None for a destination whose files carry no bloom filter a row names.
     add_filters: Option<AddFilters>,
-    /// The columns `add_filters` has taken.
+    /// The columns `add_filters` was asked for.
     filtered: RwLock<BTreeSet<String>>,
     store: Arc<dyn ObjectStore>,
     /// Names each file as an encoder opens it. The writer commits the files through it, while every encoder is idle.
@@ -709,14 +709,13 @@ impl Target {
     }
 
     /// Asks the table for a bloom filter on each of `columns` it was not asked for yet.
-    fn add_filters(&self, columns: BTreeSet<String>) -> Result<(), IoError> {
+    fn add_filters(&self, columns: BTreeSet<String>) {
         if let Some(add_filters) = &self.add_filters
             && !columns.is_subset(&self.filtered.read())
         {
-            self.layout().format.set_options(add_filters(&columns)?);
+            self.layout().format.set_options(add_filters(&columns));
             self.filtered.write().extend(columns);
         }
-        Ok(())
     }
 }
 
@@ -971,14 +970,16 @@ impl Destination for FileDestination {
             // Read apart, so the lock is free while a catalog is asked: a commit takes it with the table's own held.
             let opened = self.targets.read().get(&name).cloned();
             if let Some(opened) = opened {
-                opened.map_or(Ok(()), |target| target.add_filters(filters))?;
+                if let Ok(target) = opened {
+                    target.add_filters(filters);
+                }
                 continue;
             }
             let record = record.ok_or_else(|| IoError::rejected(UNKNOWN_RECORD));
             let opened =
                 match record.and_then(|record| (tables.open)(table.unwrap_or(&tables.default), record, &filters)) {
                     Ok(target) => {
-                        target.add_filters(filters)?;
+                        target.add_filters(filters);
                         Ok(Arc::new(target))
                     }
                     Err(e) if e.is_rejection() => Err(e.to_string()),
