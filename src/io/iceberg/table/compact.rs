@@ -27,10 +27,9 @@ use crate::io::table::Maintenance;
 use crate::memory_bank::MemoryGrant;
 
 impl IcebergMaintainer {
-    /// Rewrites the table's small files as `maintenance` says, each group in a snapshot of its own, starting none after
-    /// `until`. Gives how many groups were rewritten. When a group fails, tries every other group, then gives the
-    /// first failure as Err.
-    pub(super) fn compact(&mut self, fit: &mut Fit, maintenance: Maintenance, until: Instant) -> Result<usize, String> {
+    /// Rewrites the table's small files as `maintenance` says, each group in a snapshot of its own. Gives how many
+    /// groups were rewritten. When a group fails, tries every other group, then gives the first failure as Err.
+    pub(super) fn compact(&mut self, fit: &mut Fit, maintenance: Maintenance) -> Result<usize, String> {
         let Some(read) = fit.metadata.current_snapshot().cloned() else {
             return Ok(0);
         };
@@ -44,9 +43,6 @@ impl IcebergMaintainer {
             .map(|l| (l.partition(), l.entry.file_size_in_bytes as u64, l));
         let (mut rewritten, mut failed) = (0, None);
         for group in compact::rewrites(small, target, maintenance) {
-            if Instant::now() >= until {
-                break;
-            }
             let applying = (group.iter())
                 .map(|file| deletes.of(file))
                 .collect::<Result<Vec<_>, _>>();
@@ -110,7 +106,8 @@ impl IcebergMaintainer {
             let Some(snapshot) = fit.replace(snapshot_id, read, &inputs, entry, group)? else {
                 return Ok(false);
             };
-            match fit.commit_snapshot(&mut self.catalog, &self.config, snapshot) {
+            let statistics = fit.statistics(&self.subject, &self.config, &snapshot, &[]);
+            match fit.commit_snapshot(&mut self.catalog, &self.subject, &self.config, snapshot, statistics) {
                 Ok(()) => return Ok(true),
                 Err(CommitFailure::Conflict) => {}
                 Err(CommitFailure::Unknown(why) | CommitFailure::Failed(why)) => return Err(why),
@@ -240,7 +237,6 @@ fn replaced(added: Option<&DataFileEntry>, removed: &[DataFileEntry], parent: &S
 #[cfg(test)]
 pub(super) mod tests {
     use std::collections::HashMap;
-    use std::time::Duration;
 
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
@@ -251,7 +247,7 @@ pub(super) mod tests {
     use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
     use roaring::RoaringTreemap;
 
-    use super::super::tests::{Fake, committer, compaction, config, live_files, serve, st};
+    use super::super::tests::{Fake, committer, compaction, config, counted, live_files, serve, sketched, st};
     use super::*;
     use crate::core::column::DataType;
     use crate::io::files::Committer;
@@ -260,11 +256,8 @@ pub(super) mod tests {
     use crate::io::iceberg::read::{DELETED_FILE_PATH, DELETED_POS};
     use crate::io::iceberg::table::IcebergCommitter;
     use crate::io::objects;
+    use crate::io::table::Maintain;
     use crate::sync::Mutex;
-
-    fn an_hour() -> Instant {
-        Instant::now() + Duration::from_secs(3600)
-    }
 
     pub(in crate::io::iceberg::table) fn put(store: &InMemory, key: &str, bytes: Vec<u8>) {
         let runtime = objects::runtime().unwrap();
@@ -281,6 +274,13 @@ pub(super) mod tests {
 
     /// A data file of host `host` holding rows of `ids`, put in `store` and committed in a snapshot of its own.
     fn commit_rows(committer: &mut IcebergCommitter, store: &InMemory, host: &str, ids: &[i64]) -> String {
+        let file = file_of(committer, store, host, ids);
+        committer.commit(std::slice::from_ref(&file)).unwrap();
+        committer.fit.location.at(&file.path)
+    }
+
+    /// A data file of `ids` in partition `host`, written to `store`.
+    fn file_of(committer: &IcebergCommitter, store: &InMemory, host: &str, ids: &[i64]) -> DataFile {
         let (schema, _) = with_field_ids(&ArrowSchema::empty(), &committer.fit.schema).unwrap();
         let columns: Vec<ArrayRef> = (schema.fields().iter())
             .map(|f| match f.name().as_str() {
@@ -303,10 +303,10 @@ pub(super) mod tests {
             size_bytes: bytes.len() as u64,
             record_count: ids.len() as u64,
             metadata: None,
+            sketches: Vec::new(),
         };
         put(store, &path, bytes);
-        committer.commit(&[file]).unwrap();
-        committer.fit.location.at(&path)
+        file
     }
 
     /// Commits `deletes`, each with its bytes put at its key, in a snapshot of their own.
@@ -328,7 +328,7 @@ pub(super) mod tests {
         manifests.extend(committer.fit.carried(&parent, id).unwrap());
         let snapshot = committer.fit.snapshot_of(id, manifests, BTreeMap::new()).unwrap();
         (committer.fit)
-            .commit_snapshot(&mut committer.catalog, &committer.config, snapshot)
+            .commit_snapshot(&mut committer.catalog, "d", &committer.config, snapshot, None)
             .unwrap();
     }
 
@@ -470,6 +470,35 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_compaction_snapshot_carries_the_tables_counts_past_the_expiry_of_the_commits_that_counted() {
+        for counting in [true, false] {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let url = serve(fake.clone());
+            let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+            let store = Arc::new(InMemory::new());
+            let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
+            let id = committer.fit.schema.fields.iter().find(|f| f.name == "id").unwrap().id;
+            for (row, values) in [(1, 0..10), (2, 10..20)] {
+                let file = sketched(file_of(&committer, &store, "a", &[row]), id, values);
+                committer.commit(&[file]).unwrap();
+            }
+            assert_eq!(counted(&fake, id).as_deref(), Some("20"));
+            // Both commits are past the five days a table keeps by default.
+            for s in &mut fake.lock().table.as_mut().unwrap().snapshots {
+                s.timestamp_ms -= 6 * 24 * 60 * 60 * 1000;
+            }
+            committer.config.count_distinct_values = counting;
+
+            assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
+            committer.maintainer().maintain(Maintenance::Hourly);
+
+            assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 1);
+            assert_eq!(live_files(&committer).len(), 1, "the two files were rewritten as one");
+            assert_eq!(counted(&fake, id).as_deref(), counting.then_some("20"));
+        }
+    }
+
+    #[test]
     fn a_column_added_after_a_file_was_written_takes_its_initial_default_in_the_rewritten_file() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
@@ -495,7 +524,7 @@ pub(super) mod tests {
         schema.fields.extend(added);
         drop(held);
 
-        assert_eq!(compaction(&mut committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
 
         let live = live_files(&committer);
         let key = committer
@@ -576,6 +605,7 @@ pub(super) mod tests {
                 size_bytes: bytes.len() as u64,
                 record_count: 1,
                 metadata: None,
+                sketches: Vec::new(),
             };
             put(&store, &path, bytes);
             committer.commit(&[file]).unwrap();
@@ -599,7 +629,7 @@ pub(super) mod tests {
         element.fields.push(rack);
         drop(held);
 
-        assert_eq!(compaction(&mut committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
 
         let live = live_files(&committer);
         let key = committer
@@ -641,7 +671,7 @@ pub(super) mod tests {
         let delete = equality_delete(&committer, host("a"), &[1, 2, 3]);
         commit_deletes(&mut committer, &store, vec![delete]);
 
-        assert_eq!(compaction(&mut committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
 
         assert!(data_of(&live_files(&committer), "a").is_empty());
         let summary = &committer.fit.metadata.current_snapshot().unwrap().summary;
@@ -690,7 +720,7 @@ pub(super) mod tests {
         entry.file_size_in_bytes = bytes.len() as i64;
         commit_deletes(&mut committer, &store, vec![(entry, bytes)]);
 
-        assert_eq!(compaction(&mut committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
 
         let live = live_files(&committer);
         let a = data_of(&live, "a");
@@ -733,16 +763,11 @@ pub(super) mod tests {
         let ((first_row, first_seq), (second_row, second_seq)) = (lineage(&first), lineage(&second));
 
         assert_eq!(
-            compaction(&mut committer, Maintenance::Daily, Instant::now()),
-            Ok(0),
-            "no group starts after the deadline"
-        );
-        assert_eq!(
-            compaction(&mut committer, Maintenance::Hourly, an_hour()),
+            compaction(&mut committer, Maintenance::Hourly),
             Ok(0),
             "two small files do not add up to the target"
         );
-        assert_eq!(compaction(&mut committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
 
         let live = live_files(&committer);
         let a = data_of(&live, "a");
@@ -795,7 +820,7 @@ pub(super) mod tests {
         let deletes = position_delete(&committer, host("a"), &[(&first, 0), (&second, 1)]);
         commit_deletes(&mut committer, &store, vec![deletes]);
 
-        assert_eq!(compaction(&mut committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
 
         let live = live_files(&committer);
         let a = data_of(&live, "a");
@@ -830,7 +855,7 @@ pub(super) mod tests {
         entry.file_size_in_bytes = bytes.len() as i64;
         commit_deletes(&mut committer, &store, vec![(entry, bytes)]);
 
-        assert_eq!(compaction(&mut committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
 
         let live = live_files(&committer);
         let mut ids = rows(&committer, &store, &data_of(&live, "a")[0].file_path)["id"].clone();
@@ -887,12 +912,13 @@ pub(super) mod tests {
                 size_bytes: bytes.len() as u64,
                 record_count: 1,
                 metadata: None,
+                sketches: Vec::new(),
             };
             put(&store, &path, bytes);
             committer.commit(&[file]).unwrap();
         }
 
-        assert!(compaction(&mut committer, Maintenance::Daily, an_hour()).is_err());
+        assert!(compaction(&mut committer, Maintenance::Daily).is_err());
 
         assert_eq!(data_of(&live_files(&committer), "a").len(), 2, "both files stay");
     }
@@ -920,7 +946,7 @@ pub(super) mod tests {
         commit_deletes(&mut other, &store, vec![dv]);
 
         // The maintainer read the table before the other's delete.
-        assert_eq!(maintainer.compact(&mut fit, Maintenance::Daily, an_hour()), Ok(0));
+        assert_eq!(maintainer.compact(&mut fit, Maintenance::Daily), Ok(0));
 
         committer.reload().unwrap();
         let live = live_files(&committer);
@@ -943,7 +969,7 @@ pub(super) mod tests {
         let gone = committer.fit.location.key_of(&first).unwrap();
         objects::runtime().unwrap().block_on(store.delete(&gone)).unwrap();
 
-        let failed = compaction(&mut committer, Maintenance::Daily, an_hour()).unwrap_err();
+        let failed = compaction(&mut committer, Maintenance::Daily).unwrap_err();
 
         assert!(failed.contains(gone.as_ref()), "{failed}");
         let live = live_files(&committer);
@@ -989,7 +1015,7 @@ pub(super) mod tests {
         commit_rows(&mut writing, &store, "a", &[2]);
         committer.reload().unwrap();
 
-        assert_eq!(compaction(&mut committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
 
         let live = live_files(&committer);
         let key = committer
