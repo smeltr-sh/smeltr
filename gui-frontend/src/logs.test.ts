@@ -47,6 +47,8 @@ describe('toHash', () => {
       type: 'poll',
       typeExact: true,
       service: 'kafka',
+      pipeline: 'Normalize orders',
+      pipelineId: 'pipeline-2tj1hrww',
       destination: 'iceberg-1',
       q: '100%',
     };
@@ -235,6 +237,7 @@ describe('suggestions', () => {
       objects: [{ kind: 'pipeline' as const, id: 'Order Events', group: 'g1' }],
     };
     expect(suggestions('order', spaced)[0].value).toBe('pipeline:"Order Events"');
+    expect(suggestions('pipeline:"Order Events"', spaced)).toEqual([]);
   });
 
   it('offers everything after a space, except a term already in the box', () => {

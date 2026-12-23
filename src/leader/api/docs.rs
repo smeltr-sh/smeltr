@@ -1,5 +1,5 @@
-//! The user docs this build shipped with (`leader::docs`), for the AI agent to read. They are public: anyone signed
-//! in may read them.
+//! The user docs this build shipped with (`leader::docs`), for the GUI's docs panel and the AI agent to read. Anyone
+//! signed in may read them.
 
 use axum::extract::Query;
 use axum::http::StatusCode;
@@ -64,6 +64,9 @@ fn headings(page: &'static docs::Page) -> Vec<Heading> {
 pub struct PageQuery {
     path: String,
     section: Option<String>,
+    /// Every section of the page, in order, as the docs panel shows it.
+    #[serde(default)]
+    whole: bool,
 }
 
 #[derive(Serialize)]
@@ -76,8 +79,13 @@ struct Read {
 }
 
 /// `GET /api/docs/page`: one page's opening and its headings, or with `section` one heading's text and what is under
-/// it.
+/// it, or with `whole` every section of the page.
 pub async fn page(Query(query): Query<PageQuery>) -> Response {
+    if query.whole
+        && let Some(page) = docs::docs().page(&query.path)
+    {
+        return Envelope::ok(page).into_response();
+    }
     let Some(text) = docs::docs().read(&query.path, query.section.as_deref()) else {
         return refuse(StatusCode::NOT_FOUND, "no such page or section");
     };

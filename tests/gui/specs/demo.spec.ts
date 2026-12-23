@@ -84,6 +84,10 @@ test('the map draws the fleet from the service', async ({ page }) => {
   await expect(page.getByText('panw-firewalls').first()).toBeVisible({ timeout: 30_000 });
   await expect(page.getByText('nginx-access').first()).toBeVisible();
   await expect(page.getByText('lookup key column')).toHaveCount(0);
+
+  await page.goto(`${base}#/map?group=network&kind=pipeline&id=panos-traffic`);
+  await page.getByRole('link', { name: /^Logs of / }).click();
+  await expect(page).toHaveURL(/[?&]pipeline=[^&]+&pipelineId=[^&]+/);
 });
 
 test("the Tests page runs the scope's locked tests in the service", async ({ page }) => {
@@ -114,6 +118,11 @@ test('the Schemas page reads a schema through the service', async ({ page }) => 
   await expect(page.getByRole('cell', { name: 'user.name', exact: true })).toBeVisible();
   await page.getByRole('searchbox', { name: 'Search schemas' }).fill('src_endpoint.port');
   await expect(page.getByRole('cell', { name: 'src_endpoint.port', exact: true })).toBeVisible();
+});
+
+test("the Issues page links a pipeline's issue to the pipeline", async ({ page }) => {
+  await open(page, '#/status/issues');
+  await expect(page.getByRole('link', { name: 'fortigate-traffic', exact: true })).toBeVisible();
 });
 
 test('the guide ticks a task when its work is there', async ({ page }) => {
@@ -186,4 +195,13 @@ test("a pipeline's Fields menu exports its Elasticsearch mapping", async ({ page
     .click();
   await page.getByRole('button', { name: 'Export Elasticsearch mapping ▾' }).click();
   await expect(page.getByRole('button', { name: 'Copy as Elasticsearch mapping' })).toBeVisible();
+});
+
+test('a visitor reads and searches the docs', async ({ page }) => {
+  await open(page, '#/build/destinations');
+  await page.getByRole('button', { name: 'Docs', exact: true }).click();
+  const panel = page.getByRole('complementary', { name: 'Docs' });
+  await expect(panel.getByRole('heading', { level: 2, name: 'Destinations' })).toBeVisible();
+  await panel.getByRole('searchbox').fill('consumer group');
+  await expect(panel.locator('mark').first()).toBeVisible();
 });
