@@ -233,6 +233,7 @@ impl IcebergMaintainer {
             &settings.options,
             &parquet_annotations(&fit.schema),
             fit.shredding(&settings),
+            settings.row_groups,
         );
         let written = compact::rewrite(&fit.objects, &inputs, &schema, &by, kept, writer, &self.subject)?;
         let uri = fit.location.at(&written.key);
@@ -938,6 +939,44 @@ pub(super) mod tests {
             "storage holds {keys:?}; expected only the two files compaction replaced, which stay for expiry to remove"
         );
         assert!(live.iter().all(|e| e.content != FileContent::Data));
+    }
+
+    #[test]
+    fn a_rewritten_file_s_row_groups_end_where_the_table_says() {
+        let host = "a".repeat(200);
+        let ids: Vec<i64> = (0..1000).collect();
+        // Each file's rows are over 200,000 bytes uncompressed, and under 50,000 with the host in a dictionary.
+        for (tracked, groups) in [("false", 1), ("true", 2)] {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let url = serve(fake.clone());
+            let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+            let store = Arc::new(InMemory::new());
+            let config = config(&url, &["host"]);
+            drop(committer(&url, &config, &record, &store));
+            fake.lock().table.as_mut().unwrap().properties.extend([
+                ("write.parquet.row-group-size-bytes".to_string(), "50000".to_string()),
+                (
+                    "write.parquet.row-group-size-track-uncompressed".to_string(),
+                    tracked.to_string(),
+                ),
+            ]);
+            let mut committer = committer(&url, &config, &record, &store);
+            commit_rows(&mut committer, &store, &host, &ids);
+            commit_rows(&mut committer, &store, &host, &ids);
+
+            assert_eq!(compaction(&mut committer, Maintenance::Daily, an_hour()), Ok(1));
+
+            let live = live_files(&committer);
+            let key = (committer.fit.location)
+                .key_of(&data_of(&live, &host)[0].file_path)
+                .unwrap();
+            let runtime = objects::runtime().unwrap();
+            let bytes = runtime.block_on(async { store.get(&key).await.unwrap().bytes().await.unwrap() });
+            let footer = parquet::file::metadata::ParquetMetaDataReader::new()
+                .parse_and_finish(&bytes)
+                .unwrap();
+            assert_eq!(footer.num_row_groups(), groups, "counted uncompressed: {tracked}");
+        }
     }
 
     #[test]

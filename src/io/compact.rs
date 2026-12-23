@@ -23,7 +23,7 @@ use tokio_util::bytes::Bytes;
 use crate::io::files::Upload;
 use crate::io::objects::{self, Objects};
 use crate::io::parquet::{FileWriter, variant_group};
-use crate::io::table::{self, Maintenance, ROW_GROUP_BYTES};
+use crate::io::table::{self, Maintenance};
 use crate::memory_bank::MemoryGrant;
 
 /// The data files to rewrite together, each group into one file filled up to `target` bytes, from `files`: each one's
@@ -385,7 +385,7 @@ pub(crate) fn rewrite(
         let hold = |bytes| objects.resize(&mut read, bytes);
         reading.rows(objects, hold, |batch| {
             writer.write_batch(batch);
-            if writer.in_progress_bytes() >= ROW_GROUP_BYTES {
+            if writer.row_group_room() == 0 {
                 let group = writer.take_row_group();
                 size += group.len();
                 upload.write(group)?;
@@ -429,6 +429,7 @@ mod tests {
     use object_store::ObjectStoreExt;
 
     use super::*;
+    use crate::io::table::ROW_GROUPS;
 
     #[test]
     fn variants_another_engine_shredded_are_made_whole() {
@@ -699,6 +700,7 @@ mod tests {
             &crate::io::settings::Compression::Snappy.into(),
             &[],
             None,
+            ROW_GROUPS,
         );
         // An equality delete drops v = 5.
         let kept = |_: usize, batch: &RecordBatch| {
@@ -837,6 +839,7 @@ mod tests {
             &crate::io::settings::Compression::Snappy.into(),
             &[],
             None,
+            ROW_GROUPS,
         );
         let written = rewrite(
             &objects,
@@ -942,6 +945,7 @@ mod tests {
             &crate::io::settings::Compression::Snappy.into(),
             &[],
             None,
+            ROW_GROUPS,
         );
         let Err(refused) = rewrite(
             &objects,

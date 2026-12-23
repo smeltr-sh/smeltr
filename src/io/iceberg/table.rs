@@ -60,7 +60,7 @@ use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
     AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, Records, S3Access,
 };
-use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUP_BYTES, not_evolved, sweep};
+use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, not_evolved, sweep};
 use crate::io::vended::{self, Credential};
 use crate::memory_bank::MemoryGrant;
 use crate::plan::config::OtherKeys;
@@ -211,7 +211,6 @@ fn assemble(
         store,
         Box::new(committer),
         settings.file_bytes,
-        settings.row_group_bytes,
     ))
 }
 
@@ -389,7 +388,7 @@ struct WriteSettings {
     options: WriterProperties,
     /// How many of a file's first rows the shredded keys are chosen from; `None` when variants are written whole.
     shred_by: Option<usize>,
-    row_group_bytes: usize,
+    row_groups: parquet::RowGroups,
     file_bytes: usize,
 }
 
@@ -432,7 +431,7 @@ impl WriteSettings {
             }),
         };
         let max_bytes = positive("write.parquet.bloom-filter-max-bytes").unwrap_or(BLOOM_FILTER_MAX_BYTES);
-        let row_group_bytes = positive("write.parquet.row-group-size-bytes").unwrap_or(ROW_GROUP_BYTES);
+        let row_group_bytes = positive("write.parquet.row-group-size-bytes").unwrap_or(ROW_GROUPS.bytes);
         let level = property("write.parquet.compression-level").and_then(|v| v.parse().ok());
         let page_bytes = positive("write.parquet.page-size-bytes").unwrap_or(DEFAULT_PAGE_SIZE);
         let dictionary_bytes = positive("write.parquet.dict-size-bytes").unwrap_or(DICT_SIZE_BYTES);
@@ -474,7 +473,11 @@ impl WriteSettings {
             shred_by: property("write.parquet.shred-variants")
                 .filter(|v| v.eq_ignore_ascii_case("true"))
                 .map(|_| positive("write.parquet.variant-inference-buffer-size").unwrap_or(SHRED_BY_ROWS)),
-            row_group_bytes,
+            row_groups: parquet::RowGroups {
+                bytes: row_group_bytes,
+                uncompressed: property("write.parquet.row-group-size-track-uncompressed")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true")),
+            },
             file_bytes: positive("write.target-file-size-bytes").unwrap_or(config.max_object_bytes),
         }
     }
@@ -1086,7 +1089,8 @@ impl IcebergCommitter {
         let settings = WriteSettings::of(&self.fit.metadata.properties, &self.config);
         Ok((schema.with_written(written).with_defaults(defaults))
             .with_annotations(parquet_annotations(&self.fit.schema))
-            .with_shredding(self.fit.shredding(&settings)))
+            .with_shredding(self.fit.shredding(&settings))
+            .with_row_groups(settings.row_groups))
     }
 
     /// The schema that files of `record` widened by its keys (`OtherKeys::Each`) are written with, once the table
@@ -1942,9 +1946,10 @@ mod tests {
 
         let unsaid = of(&[]);
         assert_eq!(
-            (unsaid.row_group_bytes, unsaid.file_bytes),
-            (ROW_GROUP_BYTES, config.max_object_bytes)
+            (unsaid.row_groups.bytes, unsaid.file_bytes),
+            (ROW_GROUPS.bytes, config.max_object_bytes)
         );
+        assert!(!unsaid.row_groups.uncompressed);
         let unsaid = unsaid.options;
         assert_eq!(unsaid.compression(&id), own.compression(&id));
         assert_eq!(unsaid.data_page_size_limit(), 1 << 20);
@@ -1959,6 +1964,7 @@ mod tests {
             (CODEC, "ZSTD"),
             ("write.parquet.compression-level", "7"),
             ("write.parquet.row-group-size-bytes", "8388608"),
+            ("write.parquet.row-group-size-track-uncompressed", "True"),
             ("write.target-file-size-bytes", "268435456"),
             ("write.parquet.page-size-bytes", "65536"),
             ("write.parquet.page-row-limit", "500"),
@@ -1975,7 +1981,8 @@ mod tests {
             ("write.parquet.bloom-filter-enabled.column.id", "true"),
             ("write.parquet.bloom-filter-enabled.column.off", "false"),
         ]);
-        assert_eq!((said.row_group_bytes, said.file_bytes), (8 << 20, 256 << 20));
+        assert_eq!((said.row_groups.bytes, said.file_bytes), (8 << 20, 256 << 20));
+        assert!(said.row_groups.uncompressed);
         let said = said.options;
         let zstd = ::parquet::basic::ZstdLevel::try_new(7).unwrap();
         assert_eq!(said.compression(&id), ::parquet::basic::Compression::ZSTD(zstd));

@@ -55,7 +55,7 @@ use crate::io::iceberg::metadata::{
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::parquet_variant::tests::read as read_variant;
 use crate::io::settings::{Compression, DestinationConfig, RecordOf, SecretRef, TableChanges};
-use crate::io::table::{uuid_bytes, uuid_text};
+use crate::io::table::{ROW_GROUPS, uuid_bytes, uuid_text};
 use crate::io::{Destination, OwnedRecord};
 use crate::plan::config::OtherKeys;
 
@@ -145,6 +145,7 @@ const COVERED: &[&str] = &[
     "table codec brotli",
     "table codec level",
     "table row group size",
+    "table row group size uncompressed",
     "table target file size",
     "table bloom filter",
     "table gc off",
@@ -1340,6 +1341,7 @@ fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> 
         &w.config.compression.into(),
         &parquet_annotations(&other.fit.schema),
         None,
+        ROW_GROUPS,
     );
     file.write_batch(batch.clone());
     let (bytes, _) = file.finish();
@@ -1836,6 +1838,40 @@ fn files_as_asked(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resu
         }
     }
     reached.push("table row group size".into());
+
+    if rng.chance(3) {
+        // One text in every row, which its dictionary holds once: compressed, a row group would hold far more rows.
+        let text = "word ".repeat(12);
+        let same = (1..=4000)
+            .map(|id| {
+                Some(BTreeMap::from([
+                    ("id".to_string(), Val::Long(id)),
+                    ("msg".to_string(), Val::Str(text.clone())),
+                ]))
+            })
+            .collect();
+        let properties = [
+            ("write.parquet.row-group-size-bytes", group_bytes.to_string()),
+            ("write.parquet.row-group-size-track-uncompressed", "true".to_string()),
+        ];
+        for (uri, bytes) in Asked::written(w, &columns, &[], location, &properties, &[same])?.objects(w)? {
+            if !uri.ends_with(".parquet") {
+                continue;
+            }
+            let footer = ParquetMetaDataReader::new()
+                .parse_and_finish(&tokio_util::bytes::Bytes::from(bytes))
+                .map_err(|e| format!("{uri}'s footer does not read: {e}"))?;
+            // A row's id takes 8 bytes.
+            let row_bytes = text.len() as i64 + 8;
+            if let Some(group) = (footer.row_groups().iter()).find(|g| g.num_rows() * row_bytes > group_bytes) {
+                return Err(format!(
+                    "{uri} has a row group of {} rows, more than {group_bytes} bytes uncompressed",
+                    group.num_rows()
+                ));
+            }
+        }
+        reached.push("table row group size uncompressed".into());
+    }
     reached.push("table target file size".into());
 
     let version = *rng.pick(&["v1", "v2"]);

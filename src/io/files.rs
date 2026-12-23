@@ -371,8 +371,13 @@ impl CodecBytes {
 pub trait FileEncoder: Send {
     /// Appends `rows`, each admitted by this encoder's format for its partition.
     fn write(&mut self, rows: &[FileRow]);
-    /// Bytes buffered since the last `take`, as rows hold them.
+    /// Bytes buffered since the last `take`: for Parquet as they are encoded, otherwise as rows hold them.
     fn in_progress_bytes(&self) -> usize;
+    /// How many more bytes it buffers before its output goes to the upload: for Parquet, what the row group in progress
+    /// has left. Less where every open file's together reach their room (`Shared::files_room`).
+    fn take_room(&self) -> usize {
+        TAKE_BYTES.saturating_sub(self.in_progress_bytes())
+    }
     /// What its codec holds besides the bytes it has encoded: for a stream, for as long as the file is open; for a
     /// codec that compresses each take, until the take in progress is taken.
     fn codec_bytes(&self) -> usize;
@@ -537,6 +542,10 @@ impl FileEncoder for ParquetEncoder {
         self.0.in_progress_bytes()
     }
 
+    fn take_room(&self) -> usize {
+        self.0.row_group_room()
+    }
+
     fn codec_bytes(&self) -> usize {
         self.0.codec_bytes()
     }
@@ -637,22 +646,18 @@ pub struct Target {
     committer: Mutex<Box<dyn Committer>>,
     /// Bytes a data file may reach before it is closed early.
     max_file_bytes: usize,
-    /// Bytes an encoder buffers before its output goes to the upload: for Parquet, a row group's size. Less where
-    /// every open file's together reach their room (`Shared::files_room`).
-    take_bytes: usize,
     /// Whether a batch had rows for the table since the last commit. A table with none is closed then.
     used: AtomicBool,
 }
 
 impl Target {
-    /// The table whose files go to `store`, of `max_file_bytes` at most, taken `take_bytes` at a time.
+    /// The table whose files go to `store`, of `max_file_bytes` at most.
     pub fn new(
         layout: Layout,
         reopen: Option<Reopen>,
         store: Arc<dyn ObjectStore>,
         committer: Box<dyn Committer>,
         max_file_bytes: usize,
-        take_bytes: usize,
     ) -> Target {
         Target {
             layout: RwLock::new(Arc::new(layout)),
@@ -660,7 +665,6 @@ impl Target {
             store,
             committer: Mutex::new(committer),
             max_file_bytes,
-            take_bytes,
             used: AtomicBool::new(true),
         }
     }
@@ -1608,7 +1612,7 @@ impl Encoder {
             let pooled = self.make_room(&partition)?;
             let file = self.open.get_mut(&partition).expect("opened above");
             file.last_written = Instant::now();
-            let room = (target.take_bytes.saturating_sub(file.encoder.in_progress_bytes()))
+            let room = (file.encoder.take_room())
                 .min(pooled)
                 .min(target.max_file_bytes.saturating_sub(file.encoder.bytes_written()));
             let mut end = 1;
@@ -1620,7 +1624,7 @@ impl Encoder {
             let (slice, later) = rest.split_at(end);
             file.encoder.write(slice);
             rest = later;
-            if file.encoder.in_progress_bytes() >= target.take_bytes {
+            if file.encoder.take_room() == 0 {
                 upload_taken(file)?;
             }
             // Within a 64th of its limit a file is full: a slice there would be a few rows at a time.
