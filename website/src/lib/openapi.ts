@@ -1,5 +1,5 @@
 // What the leader's route list says of its operations. `openapi.json` is written from the list by `just openapi`.
-import openapi from './openapi.json';
+import openapi from './openapi.json' with { type: 'json' };
 
 type Schema = {
   $ref?: string;
@@ -7,6 +7,7 @@ type Schema = {
   items?: Schema;
   properties?: Record<string, Schema>;
   required?: string[];
+  default?: unknown;
 };
 type Operation = {
   'x-smeltr-access': string;
@@ -24,7 +25,11 @@ export function listed(method: string, path: string) {
 
 function fields({ properties = {}, required = [] }: Schema) {
   return Object.entries(properties)
-    .map(([name, schema]) => `${name}${required.includes(name) ? '' : '?'}: ${spelled(schema)}`)
+    .map(([name, schema]) => {
+      // A null default says only that the field may be left out, which the `?` already does.
+      const preset = schema.default == null ? '' : ` = ${JSON.stringify(schema.default)}`;
+      return `${name}${required.includes(name) ? '' : '?'}: ${spelled(schema)}${preset}`;
+    })
     .join(', ');
 }
 
