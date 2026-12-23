@@ -180,11 +180,20 @@
     </dd>
     <dt><strong>This poll's result is too large</strong></dt>
     <dd>
-      Read fewer or narrower fields, or filter out rows in the query. In Incrementing and Updated
-      at, many rows that share one position value can also cause this. Add a field to <code
-        >position</code
-      >
-      that tells those rows apart, such as an id.
+      One poll returned more data than the worker has memory for. Give the worker more memory, or
+      make each poll smaller:
+      <ul>
+        <li>
+          <strong>Incrementing or Updated at</strong>: make sure the last field in
+          <code>position</code>
+          is a unique id, then lower <code>batch</code>. Without a unique id, the source can skip
+          rows.
+        </li>
+        <li>
+          <strong>Comparing or Every poll</strong>: change the query to return fewer rows or fewer
+          columns.
+        </li>
+      </ul>
     </dd>
     <dt><strong>The position's first column is of a type smeltr reads only as text</strong></dt>
     <dd>
