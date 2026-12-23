@@ -5,7 +5,7 @@
   import SettingsTable from '#lib/components/SettingsTable.svelte';
   import FieldsTable from '#lib/components/FieldsTable.svelte';
   import { DESTINATIONS } from '#lib/connector-reference.ts';
-  import { destinations, upcomingDestinations } from '#lib/connections.ts';
+  import { destinations, upcomingDestinations } from '#lib/docs-nav/connections.ts';
   // Every __destination field some kind reads, once each, in the order the kinds list them.
   const reads = [...new Set(DESTINATIONS.kinds.flatMap((k) => k.reads ?? []))];
   const sections = [

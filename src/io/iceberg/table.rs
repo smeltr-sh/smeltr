@@ -1745,7 +1745,16 @@ mod tests {
                         return (409, json!({"error": {"message": "requirement failed"}}));
                     }
                 }
-                for update in body["updates"].as_array().unwrap() {
+                let updates = body["updates"].as_array().unwrap();
+                // As Iceberg's `TableMetadata.addSnapshot` refuses one.
+                if table.format_version >= ROW_LINEAGE_VERSION
+                    && (updates.iter())
+                        .any(|u| u["action"] == "add-snapshot" && u["snapshot"]["first-row-id"].is_null())
+                {
+                    let message = "Cannot add a snapshot: first-row-id is null";
+                    return (400, json!({"error": {"message": message}}));
+                }
+                for update in updates {
                     apply(table, update, backdate_ms);
                 }
                 fake.commits += 1;
@@ -2467,6 +2476,23 @@ mod tests {
         // 100 draws leave a half of the interval empty once in 2^99.
         assert!(sooner.iter().any(|s| *s < interval / 2), "{sooner:?}");
         assert!(sooner.iter().any(|s| *s > interval / 2), "{sooner:?}");
+    }
+
+    #[test]
+    fn a_table_upgraded_to_version_3_while_it_is_open_takes_the_next_commit() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &[]);
+        let mut committer = committer(&url, &config, &st(&[("host", DataType::Str)]), &store);
+        committer.commit(&[file(&committer, &[], 3)]).unwrap();
+        fake.lock().table.as_mut().unwrap().format_version = 3;
+
+        committer.commit(&[file(&committer, &[], 4)]).unwrap();
+
+        let table = fake.lock().table.clone().unwrap();
+        let rows: Vec<_> = table.snapshots.iter().map(|s| (s.first_row_id, s.added_rows)).collect();
+        assert_eq!(rows, [(None, None), (Some(0), Some(7))]);
     }
 
     #[test]

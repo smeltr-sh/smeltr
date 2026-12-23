@@ -1,5 +1,5 @@
-//! The user docs the website publishes, as the Markdown this build shipped with, for the AI agent to read: the same
-//! Markdown the site serves beside each page.
+//! The user docs the website publishes, as the Markdown this build shipped with, for the GUI's docs panel and the AI
+//! agent to read: the same Markdown the site serves beside each page.
 //!
 //! build.rs embeds them from the website's build, which `just frontends` runs; a binary built without that build has
 //! none. Each page is cut into sections at its headings; the first section is the page's opening, under its title.
@@ -14,7 +14,7 @@ const MAX_HITS: usize = 20;
 /// The most bytes of a section a hit quotes on each side of the first word it matched.
 const SNIPPET: usize = 120;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Page {
     /// The page's path on the website, `/docs/...`.
     pub path: String,
@@ -22,7 +22,7 @@ pub struct Page {
     pub sections: Vec<Section>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Section {
     /// The heading's id on the page; empty for the page's opening.
     pub id: String,
@@ -38,6 +38,8 @@ pub struct Section {
 pub struct Hit {
     path: String,
     title: String,
+    /// The heading's id, or where it has none, the id of the last heading before it that has one. Empty for the page's
+    /// opening.
     section: String,
     heading: String,
     snippet: String,
@@ -65,31 +67,48 @@ impl Docs {
         &self.0
     }
 
-    /// The sections whose text holds every word of `query`, ignoring case, in page order. At most [`MAX_HITS`].
+    /// The sections whose text holds every word of `query`, ignoring case, at most [`MAX_HITS`]. Pages whose title
+    /// holds the query come first, then sections whose heading holds it, then the other sections of those titled pages,
+    /// then every other section.
     pub fn search(&self, query: &str) -> Vec<Hit> {
         let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         if words.is_empty() {
             return Vec::new();
         }
-        let mut hits = Vec::new();
+        let holds = |text: &str| words.iter().all(|w| text.contains(w.as_str()));
+        let mut found = Vec::new();
         for page in self.pages() {
+            let titled = holds(&page.title.to_lowercase());
+            let mut id = "";
             for section in &page.sections {
+                if !section.id.is_empty() {
+                    id = &section.id;
+                }
                 let text = section.text.to_lowercase();
-                if words.iter().all(|w| text.contains(w.as_str())) {
-                    hits.push(Hit {
-                        path: page.path.clone(),
-                        title: page.title.clone(),
-                        section: section.id.clone(),
-                        heading: section.heading.clone(),
-                        snippet: snippet(&section.text, &text, &words[0], SNIPPET),
-                    });
-                    if hits.len() == MAX_HITS {
-                        return hits;
-                    }
+                if holds(&text) {
+                    let rank = match (titled, section.level) {
+                        (true, 1) => 0,
+                        _ if holds(&section.heading.to_lowercase()) => 1,
+                        (true, _) => 2,
+                        (false, _) => 3,
+                    };
+                    found.push((rank, page, id, section, text));
                 }
             }
         }
-        hits
+        // Stable, so sections of one rank stay in page order.
+        found.sort_by_key(|(rank, ..)| *rank);
+        found.truncate(MAX_HITS);
+        found
+            .into_iter()
+            .map(|(_, page, id, section, text)| Hit {
+                path: page.path.clone(),
+                title: page.title.clone(),
+                section: id.into(),
+                heading: section.heading.clone(),
+                snippet: snippet(&section.text, &text, &words[0], SNIPPET),
+            })
+            .collect()
     }
 
     /// The page at `path`, `/docs/...`.
@@ -197,6 +216,46 @@ mod tests {
         assert_eq!(found("consumer").len(), 2);
         assert!(found("").is_empty());
         assert!(found("zzzz-no-such-word").is_empty());
+    }
+
+    #[test]
+    fn a_search_puts_titles_then_headings_first() {
+        let section = |id: &str, level: u8, heading: &str, text: &str| Section {
+            id: id.into(),
+            level,
+            heading: heading.into(),
+            text: text.into(),
+        };
+        let page = |path: &str, title: &str, sections: Vec<Section>| Page {
+            path: path.into(),
+            title: title.into(),
+            sections,
+        };
+        let docs = Docs(vec![
+            page("/a", "Delivery", vec![section("", 1, "Delivery", "Kafka too.")]),
+            page(
+                "/b",
+                "Kafka",
+                vec![
+                    section("", 1, "Kafka", "# Kafka"),
+                    section("start", 2, "Start", "Where Kafka starts."),
+                    section("", 3, "Late", "Kafka's late records."),
+                ],
+            ),
+            page("/c", "Secrets", vec![section("kafka", 2, "Kafka security", "Kafka's.")]),
+        ]);
+        let found: Vec<(String, String)> = docs.search("kafka").into_iter().map(|h| (h.path, h.section)).collect();
+        let at = |path: &str, section: &str| (path.to_string(), section.to_string());
+        assert_eq!(
+            found,
+            [
+                at("/b", ""),
+                at("/c", "kafka"),
+                at("/b", "start"),
+                at("/b", "start"),
+                at("/a", "")
+            ]
+        );
     }
 
     #[test]

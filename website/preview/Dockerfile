@@ -10,6 +10,16 @@ ADD --checksum=sha256:f0031424cf46f7db780ce63a45f0fd6aa6f85f601e6bb3b7a91fe3d4d5
 COPY tools/release/wolfi-root.sh /wolfi-root.sh
 RUN sh /wolfi-root.sh builder /builder && sh /wolfi-root.sh image /rootfs
 
+# The docs the service answers the demo's docs panel from.
+FROM node:26.14.0-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS docs
+WORKDIR /src
+COPY website/package.json website/package-lock.json website/
+RUN npm --prefix website ci
+COPY website/ website/
+# The site's license page shows it.
+COPY COMMERCIAL-LICENSE.md ./
+RUN npm --prefix website run build
+
 FROM scratch AS builder
 COPY --from=wolfi /builder /
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -23,8 +33,7 @@ COPY tools/check-scope/ tools/check-scope/
 COPY tools/frontends.json tools/
 COPY gui-frontend/not-built/ gui-frontend/not-built/
 COPY .git/ .git/
-# The service serves no GUI; the page that asks it is the website's.
-ENV SMELTR_NO_GUI=1
+COPY --from=docs /src/website/leader-docs website/leader-docs
 # Cargo's own git client fails on a 103 Early Hints answer from GitHub; the git CLI handles it.
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 # The flags are the root Dockerfile's, for the reasons it gives.
