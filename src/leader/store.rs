@@ -550,9 +550,9 @@ pub struct TrustedIdentity {
 }
 
 /// What finds the key that trusts `subject` at `issuer` ([`Store::api_key_by_hash`]). It is no SHA-256 in hex, so
-/// nothing sent as a key finds it, and an issuer holds no space, so no two identities share one.
+/// nothing sent as a key finds it, and the issuer's length says where the subject begins, so no two identities share one.
 pub fn trusted_as(issuer: &str, subject: &str) -> String {
-    format!("identity {issuer} {subject}")
+    format!("identity {} {issuer} {subject}", issuer.len())
 }
 
 /// One key an account holds, as its roster shows it.

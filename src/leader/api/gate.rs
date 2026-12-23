@@ -374,13 +374,11 @@ async fn admit(
 ///
 /// Three refusals, as a worker's token has, because a caller acts on each differently: a key never made is `401`,
 /// a revoked or expired key or a disabled account `403`, and a store that could not say is `503`, never either of
-/// them.
+/// them. A provider's token is `401` once its identity is revoked too, because nothing then trusts it.
 async fn key_account_of(auth: &Auth, key: String, by_agent: bool) -> Result<(Actor, Access), Box<Response>> {
     // A provider's token is parts joined by dots, which a key, being hex, never contains.
     let found_by = match key.contains('.') {
-        true => proven(auth, &key)
-            .await
-            .map_err(|refusal| Box::new(refusal.into_response()))?,
+        true => proven(auth, &key).await?,
         false => hash_secret(&key),
     };
     let store = auth.store.clone();

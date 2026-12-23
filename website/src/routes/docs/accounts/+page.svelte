@@ -101,8 +101,10 @@
     </li>
   </ol>
   <p>
-    You can add a subject from one issuer to only one key account at a time. <strong>Revoke</strong> stops
-    that subject's tokens from their next request.
+    To change a provider token's audience or expiry, revoke it, then add it again. The script's
+    calls are refused until you do. You can't add the new one first, because a subject from one
+    issuer can be trusted only once at a time. <strong>Revoke</strong> stops that subject's tokens from
+    their next request.
   </p>
   <h2 id="manage">Find, change, disable, delete or sign out</h2>
   <p>

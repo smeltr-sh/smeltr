@@ -229,15 +229,16 @@ an issuer, a subject and an audience. The script sends the token its provider
 signed for it where it would send a key, on every request, and holds no session.
 The leader believes a token only if one of the issuer's published keys signed
 it, it is in force, and its issuer, subject and audience are exactly the trusted
-ones. An identity names one account at a time. It is listed, expires, is
-revoked and is recorded as a key is, and a request it lets in reaches what the
-account has. A provider is asked only about an identity some account trusts,
-and its keys are read again at most once every few seconds however many tokens
-name one it lacks, so nobody without an account can have the leader flood it.
-The cost is that a stolen token works until it expires or its identity is
-revoked, and that the leader has to reach the provider. If it cannot reach one
-it has read before, it keeps using the keys it had. For one it has never read,
-it refuses the request as unavailable.
+ones. An identity is trusted once at a time, so its audience or expiry is
+changed by revoking it and adding it again. It is listed, expires, is revoked
+and is recorded as a key is, and a request it lets in reaches what the account
+has. A provider is asked only about an identity some account trusts, and its
+keys are read again at most once every few seconds however many tokens name one
+it lacks, so nobody without an account can have the leader flood it. The cost is
+that a stolen token works until it expires or its identity is revoked, and that
+the leader has to reach the provider. If it cannot reach one it has read before,
+it keeps using the keys it had. For one it has never read, it refuses the
+request as unavailable.
 
 ```mermaid
 sequenceDiagram

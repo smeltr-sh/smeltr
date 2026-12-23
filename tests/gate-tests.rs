@@ -3474,6 +3474,13 @@ fn an_identity_that_cannot_work_is_refused() {
     );
     assert_eq!(status, 422);
     assert!(body.to_string().contains("subject"), "{body}");
+    let (status, body) = leader.post_as(
+        &op,
+        &format!("/api/accounts/{id}/keys"),
+        serde_json::json!({ "identity": { "issuer": "http://127.0.0.1:1", "subject": "s", "audience": "a " } }),
+    );
+    assert_eq!(status, 422);
+    assert!(body.to_string().contains("audience"), "{body}");
 }
 
 fn configure_oidc(leader: &Leader, op: &Operator, provider: &Provider, admin_group: &str) -> serde_json::Value {

@@ -42,7 +42,7 @@ use crate::leader::{accounts, blocking};
 
 use crate::leader::api::accounts::unprintable;
 use crate::leader::api::auth::bounded;
-use crate::leader::api::gate::{Auth, store_unavailable_because};
+use crate::leader::api::gate::{Auth, refuse, store_unavailable_because};
 
 pub(crate) const SECRET_KEY: &str = crate::leader::oidc::CLIENT_SECRET_KEY;
 
@@ -283,14 +283,19 @@ async fn verified<T>(known: &Known, check: impl Fn(&Jwks) -> Result<T, oidc::Ref
 /// What finds the key account that trusts who `token` says it is (`store::trusted_as`), once the token is one that
 /// identity's provider signed for the audience the account names. The provider is asked only about an identity some
 /// account trusts, so a stranger's token sends the leader nowhere.
-pub(crate) async fn proven(auth: &Auth, token: &str) -> Result<String, Refusal> {
-    let unknown = |why: String| Refusal::new(StatusCode::UNAUTHORIZED, why);
+pub(crate) async fn proven(auth: &Auth, token: &str) -> Result<String, Box<Response>> {
+    let unknown = |why: String| Box::new(refuse(StatusCode::UNAUTHORIZED, &why));
     let Some((issuer, subject)) = oidc::named_by(token) else {
         return Err(unknown("this key is not known".to_string()));
     };
     let found_by = trusted_as(&issuer, &subject);
     let (store, trusted) = (auth.store.clone(), found_by.clone());
-    let audience = blocking(move || store.trusted_audience(&trusted)).await?;
+    let audience = blocking(move || store.trusted_audience(&trusted)).await.map_err(|e| {
+        Box::new(store_unavailable_because(
+            "the identity a token names could not be looked up",
+            &e,
+        ))
+    })?;
     let Some(audience) = audience else {
         return Err(unknown(format!(
             "no key account trusts the subject {:?} from the issuer {:?}",
@@ -300,10 +305,10 @@ pub(crate) async fn proven(auth: &Auth, token: &str) -> Result<String, Refusal> 
     };
     let unavailable = |why: String| {
         tracing::warn!(name: "provider", target: "accounts", issuer = %issuer, error = %why, "a provider token could not be checked");
-        Refusal::new(
+        Box::new(refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             "this token's provider could not be read",
-        )
+        ))
     };
     let known = auth.oidc.provider(&issuer).await.map_err(unavailable)?;
     let now_secs = now_millis() / 1000;

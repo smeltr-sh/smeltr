@@ -366,7 +366,8 @@
           <tr>
             <td
               >{key.label || '—'}{#if key.identity}<div class="dim">{key.identity.subject}</div>
-                <div class="dim">{key.identity.issuer}</div>{/if}</td
+                <div class="dim">{key.identity.issuer}</div>
+                <div class="dim">audience {key.identity.audience}</div>{/if}</td
             >
             <td class="dim">{when(key.createdAt)}</td>
             <td

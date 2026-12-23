@@ -209,9 +209,9 @@ pub async fn revoke_key(
 /// here rather than at a script's first call.
 async fn check_identity(identity: &TrustedIdentity) -> Result<(), String> {
     for (what, claim) in [("subject", &identity.subject), ("audience", &identity.audience)] {
-        if claim.is_empty() || claim.len() > MAX_SUBJECT || claim.chars().any(unprintable) {
+        if claim.is_empty() || claim.trim() != claim || claim.len() > MAX_SUBJECT || claim.chars().any(unprintable) {
             return Err(format!(
-                "the {what} is 1 to {MAX_SUBJECT} bytes, with no control or invisible characters"
+                "the {what} is 1 to {MAX_SUBJECT} bytes, with no space around it and no control or invisible characters"
             ));
         }
     }
