@@ -3502,7 +3502,7 @@ const roleGroups: Move = {
 
 const turnOnAgents: Move = {
   name: 'turn-on-agents',
-  leadsTo: ['set-agent-permissions', 'ask-agent'],
+  leadsTo: ['set-agent-permissions', 'set-agent-instructions', 'ask-agent'],
   weight: (w) => (w.password && !w.agentsOn ? 1 : 0),
   run: async (j) => {
     const { page, leader, model, world } = j;
@@ -3524,6 +3524,7 @@ const turnOnAgents: Move = {
       apiKeySet: true,
       keepDays: 90,
       contextTokens: MODEL_CONTEXT,
+      instructions: '',
     });
     expect((await truth.get('/api/auth/session')).agents).toBe(true);
     return 'turn AI agents on';
@@ -3536,8 +3537,8 @@ const setAgentPermissions: Move = {
   run: async (j) => {
     const { page, rng } = j;
     await page.getByRole('button', { name: /^signed in as / }).click();
-    await page.getByRole('button', { name: 'Agent permissions', exact: true }).click();
-    await expect(page.getByRole('heading', { name: 'Agent permissions' })).toBeVisible();
+    await page.getByRole('button', { name: 'My agent', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'My agent' })).toBeVisible();
     // The journey's person is an administrator, so they are offered the administrator role for their agent, and
     // holding it leaves no levels to set.
     const administrator = page.getByRole('checkbox', { name: 'Your agent is an administrator' });
@@ -3554,14 +3555,38 @@ const setAgentPermissions: Move = {
       await page.getByRole('combobox', { name: 'shared level' }).selectOption(shared);
       expected = { administrator: false, default: level, areas: { shared } };
     }
-    await page.getByRole('button', { name: 'Save', exact: true }).click();
-    await expect(page.getByRole('status')).toHaveText('agent permissions saved');
+    // What was picked may be what is saved already, which leaves nothing to save.
+    const save = page
+      .getByRole('form', { name: /^Permissions\b/ })
+      .getByRole('button', { name: 'Save', exact: true });
+    if (await save.isVisible()) await save.click();
+    await expect(save).toHaveCount(0);
     expect(await (await j.truth()).get('/api/me/agent-permissions')).toMatchObject({
       ok: true,
       errors: [],
       ...expected,
     });
     return `set my agent's permissions to ${JSON.stringify(expected)}`;
+  },
+};
+
+const setAgentInstructions: Move = {
+  name: 'set-agent-instructions',
+  weight: (w) => (w.password && w.agentsOn ? 1 : 0),
+  run: async (j) => {
+    const { page, rng } = j;
+    await page.getByRole('button', { name: /^signed in as / }).click();
+    await page.getByRole('button', { name: 'My agent', exact: true }).click();
+    const form = page.getByRole('form', { name: 'Instructions' });
+    const text = `Name each new source after team ${rng.below(1_000_000)}.`;
+    await form.getByRole('textbox', { name: /^Yours\b/ }).fill(text);
+    const save = form.getByRole('button', { name: 'Save', exact: true });
+    await save.click();
+    await expect(save).toHaveCount(0);
+    expect(await (await j.truth()).get('/api/me/agent-instructions')).toMatchObject({
+      instructions: text,
+    });
+    return `tell my agent: ${text}`;
   },
 };
 
@@ -4185,6 +4210,7 @@ export const MOVES: readonly Move[] = [
   findAccount,
   turnOnAgents,
   setAgentPermissions,
+  setAgentInstructions,
   askAgent,
   askAgentInPanel,
   restartConversation,
