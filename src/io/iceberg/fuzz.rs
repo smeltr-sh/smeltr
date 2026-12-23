@@ -167,6 +167,9 @@ const COVERED: &[&str] = &[
     "table codec level",
     "table row group size",
     "table row group size uncompressed",
+    "table partition summaries",
+    "table partition summaries over the limit",
+    "table format not written",
     "table target file size",
     "table bloom filter",
     "table gc off",
@@ -2759,6 +2762,61 @@ fn merged_as_asked(
     }
 }
 
+/// Returns `Err` when a snapshot's summary counts its partitions one by one although there are more than the table's
+/// limit, leaves them out although the limit allows them, or has partition counts that do not add up to its own.
+fn summarized_as_asked(table: &TableMetadata, reached: &mut Vec<String>) -> Result<(), String> {
+    let limit = table.properties.get("write.summary.partition-limit");
+    let limit: usize = limit.map_or(Ok(0), |v| v.parse()).map_err(|e| format!("{e}"))?;
+    for summary in table.snapshots.iter().map(|s| &s.summary) {
+        let changed = summary.get("changed-partition-count").and_then(|n| n.parse().ok());
+        let changed: usize = changed.ok_or(format!("{summary:?} does not count its partitions"))?;
+        let included = summary.contains_key("partition-summaries-included");
+        if included != (changed <= limit) {
+            return Err(format!("{summary:?} is of a table whose partition limit is {limit}"));
+        }
+        let partitions: Vec<_> = (summary.iter())
+            .filter_map(|(key, counts)| Some((key.strip_prefix("partitions.")?, counts)))
+            .collect();
+        if !included && limit > 0 {
+            reached.push("table partition summaries over the limit".into());
+        }
+        // An unpartitioned table's one partition has no name to count under.
+        if partitions.is_empty() && (!included || table.spec().is_some_and(|s| s.fields.is_empty())) {
+            continue;
+        }
+        if !included || partitions.len() != changed {
+            return Err(format!("{summary:?} counts {} partitions", partitions.len()));
+        }
+        let mut sums: BTreeMap<&str, i64> = BTreeMap::new();
+        for (key, count) in partitions
+            .iter()
+            .flat_map(|(_, counts)| counts.split(','))
+            .filter_map(|c| c.split_once('='))
+        {
+            *sums.entry(key).or_default() += count.parse::<i64>().map_err(|e| format!("{key}: {e}"))?;
+        }
+        for key in [
+            "added-data-files",
+            "added-records",
+            "added-files-size",
+            "deleted-data-files",
+            "deleted-records",
+            "removed-delete-files",
+            "removed-files-size",
+        ] {
+            let whole = summary.get(key).map(|n| n.parse::<i64>().unwrap());
+            if whole != sums.get(key).copied() {
+                return Err(format!(
+                    "{key} is {whole:?}, and its partitions' is {:?}",
+                    sums.get(key)
+                ));
+            }
+        }
+        reached.push("table partition summaries".into());
+    }
+    Ok(())
+}
+
 /// Returns `Err` when a snapshot the table keeps has no manifest list, when a table that turns garbage collection off lost a
 /// snapshot, or when fewer snapshots are kept than its retention asks.
 fn expired_as_asked(
@@ -2873,6 +2931,7 @@ fn check_table(
     let schema = table.schema().ok_or("the table has no current schema")?;
     let objects = objects_in(store, runtime, &root)?;
     merged_as_asked(&table, &objects, reached)?;
+    summarized_as_asked(&table, reached)?;
     expired_as_asked(&table, &objects, reached)?;
     // Compaction's snapshots replace files; every row they held is checked below, as any other.
     if (table.snapshots.iter()).any(|s| s.summary.get("operation").is_some_and(|o| o == "replace")) {
@@ -3645,6 +3704,18 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             let mapping = mapping_of(schema.held());
             table.properties.insert(NAME_MAPPING.into(), mapping.to_string());
             mapped_at = Some(table.last_column_id);
+        }
+        // As another engine set it: the most partitions a snapshot counts one by one, and a file format smeltr does not
+        // write. They follow from the seed's number, so they shift no other draw.
+        if !seed.is_multiple_of(4) {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
+            let limit = ["1", "2", "100"][seed as usize % 4 - 1];
+            (table.properties).insert("write.summary.partition-limit".into(), limit.into());
+            if seed.is_multiple_of(7) {
+                (table.properties).insert("write.format.default".into(), "avro".into());
+                reached.push("table format not written".into());
+            }
         }
         // As another engine set it: a retention short enough for a seed's commits to pass, with garbage collection on
         // or off. The seed decides it; it is not drawn.
