@@ -206,6 +206,8 @@
                   <a href="#/admin/secrets">{warning.subjectId}</a>
                 {:else if warning.subjectKind === 'certificate'}
                   <a href="#/admin/certificates">{warning.subjectId}</a>
+                {:else if warning.subjectKind === 'apiKey'}
+                  <a href="#/admin/accounts">{warning.subjectName}</a>
                 {:else if warning.condition === 'secretsKeyUnusable'}
                   <a href="#/admin/secrets/key">{warning.subjectId}</a>
                 {:else if ['acmeRenewalFailing', 'leaderCertificateRunningOut', 'authorityAging'].includes(warning.condition)}

@@ -33,6 +33,7 @@ fn open(
     namespace: &str,
     table: &str,
     partition_by: &[&str],
+    format_version: u8,
     plan: &Plan,
 ) -> Box<dyn Destination> {
     let (client_id, secret) = principal;
@@ -57,6 +58,7 @@ fn open(
             storage: None,
         },
         partition_by: partition_by.iter().map(|t| t.to_string()).collect(),
+        format_version,
         compression: Compression::Zstd(3),
         in_flight: 2,
         max_object_bytes: 1024 * 1024,
@@ -166,7 +168,7 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
         "host: str; n: i64; Object.assign($, json(_raw));",
     )]);
     let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-    let mut d = open(&polaris, writer, &namespace, "access", &["host"], &plan);
+    let mut d = open(&polaris, writer, &namespace, "access", &["host"], 2, &plan);
     deliver(
         d.as_mut(),
         1,
@@ -234,6 +236,39 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
     assert_eq!(named, keys);
 }
 
+/// A table created at format version 3 holds a variant as Iceberg's, which Trino reads, and its rows have row ids.
+#[test]
+fn live_a_table_it_creates_at_format_version_3_holds_a_variant_that_trino_reads() {
+    let name = "live_a_table_it_creates_at_format_version_3_holds_a_variant_that_trino_reads";
+    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+        return;
+    };
+    let namespace = harness::unique("smeltr");
+    polaris.make_namespace(std::slice::from_ref(&namespace));
+    let plan = harness::compile_ok(vec![harness::code(
+        0,
+        "n: i64; doc: variant; Object.assign($, json(_raw));",
+    )]);
+    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
+    let mut d = open(&polaris, writer, &namespace, "v3", &[], 3, &plan);
+    let texts = [
+        r#"{"n":1,"doc":{"user":"ada","tries":2}}"#,
+        r#"{"n":2,"doc":{"user":"bob"}}"#,
+    ];
+    deliver(d.as_mut(), 1, rows(&plan, &texts));
+
+    let table = polaris.table(std::slice::from_ref(&namespace), "v3");
+    assert_eq!(table["metadata"]["format-version"], 3);
+    assert_eq!(table["metadata"]["next-row-id"], 2);
+    let sql = format!("SELECT n, CAST(doc['user'] AS varchar) FROM iceberg.\"{namespace}\".v3 ORDER BY n");
+    let read = live::trino_query(&trino, &sql).unwrap_or_else(|e| panic!("Trino reads the table: {e}"));
+    let want = [
+        [serde_json::json!(1), serde_json::json!("ada")],
+        [serde_json::json!(2), serde_json::json!("bob")],
+    ];
+    assert_eq!(read, want, "the rows Trino reads");
+}
+
 /// A table another engine made with columns narrower than the record types them takes the record's rows, each value
 /// written as its column's type, and refuses a row whose value its column cannot hold.
 #[test]
@@ -273,7 +308,7 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
         "n: i64; ratio: f64; day: datetime; at: datetime; Object.assign($, json(_raw));",
     )]);
     let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-    let d = open(&polaris, writer, &namespace, "narrow", &[], &plan);
+    let d = open(&polaris, writer, &namespace, "narrow", &[], 2, &plan);
 
     let texts = [
         r#"{"n":7,"ratio":0.1,"day":"2026-10-30T23:59:59Z","at":"2026-10-30T01:02:03.000004Z"}"#,
@@ -376,7 +411,7 @@ fn live_a_table_it_may_not_create_is_written_once_it_may() {
     let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
     let [create, others @ ..] = live::POLARIS_WRITER;
     let writer = polaris.principal(&namespace, &others);
-    let d = open(&polaris, writer, &namespace, "t", &[], &plan);
+    let d = open(&polaris, writer, &namespace, "t", &[], 2, &plan);
 
     let rows = rows(&plan, &[r#"{"n":1}"#]);
     d.prepare(&rows).expect("answered");
@@ -436,7 +471,7 @@ fn live_each_commit_counts_its_distinct_values_where_trino_reads_and_adds_to_the
         "host: str; n: i64; Object.assign($, json(_raw));",
     )]);
     let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-    let mut d = open(&polaris, writer, &namespace, "counted", &[], &plan);
+    let mut d = open(&polaris, writer, &namespace, "counted", &[], 2, &plan);
     let table = format!("iceberg.\"{namespace}\".counted");
 
     let first = [
@@ -482,7 +517,7 @@ fn live_statistics_trino_recomputes_between_two_commits_are_counted_by_the_next(
     polaris.make_namespace(std::slice::from_ref(&namespace));
     let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
     let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-    let mut d = open(&polaris, writer, &namespace, "recounted", &[], &plan);
+    let mut d = open(&polaris, writer, &namespace, "recounted", &[], 2, &plan);
     let table = format!("iceberg.\"{namespace}\".recounted");
     let count = || distinct(&trino, &table, &["n"]);
 
@@ -529,7 +564,7 @@ fn live_statistics_trino_recomputes_while_the_destination_commits_join_the_count
         "host: str; n: i64; Object.assign($, json(_raw));",
     )]);
     let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-    let mut d = open(&polaris, writer, &namespace, "recomputed", &[], &plan);
+    let mut d = open(&polaris, writer, &namespace, "recomputed", &[], 2, &plan);
     let table = format!("iceberg.\"{namespace}\".recomputed");
     let row = |n: u64| format!(r#"{{"host":"smeltr","n":{n}}}"#);
     let mut batch = 0..;
@@ -657,7 +692,7 @@ fn live_twenty_workers_create_a_table_change_it_and_commit_at_once() {
         )])
     };
     let (narrow, wide) = (plan("n: i64;"), plan("n: i64; host: str;"));
-    let open = |plan: &Plan| open(&polaris, writer.clone(), &namespace, "shared", &[], plan);
+    let open = |plan: &Plan| open(&polaris, writer.clone(), &namespace, "shared", &[], 2, plan);
 
     let first = harness::at_once(0..20, |_| open(&narrow));
     let first = harness::at_once(first, |mut d| {
@@ -694,7 +729,7 @@ fn live_twenty_workers_each_add_a_column_at_once() {
             &format!("{fields} Object.assign($, json(_raw));"),
         )])
     };
-    let open = |plan: &Plan| open(&polaris, writer.clone(), &namespace, "columns", &[], plan);
+    let open = |plan: &Plan| open(&polaris, writer.clone(), &namespace, "columns", &[], 2, plan);
     let first = plan("n: i64;");
     deliver(open(&first).as_mut(), 1, rows(&first, &[r#"{"n":1}"#]));
 
