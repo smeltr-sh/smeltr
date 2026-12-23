@@ -2503,6 +2503,9 @@ fn key_for(leader: &Leader, op: &Operator, id: &str) -> (String, String) {
         serde_json::json!({ "label": "ci" }),
     );
     assert_eq!(status, 201, "{created}");
+    // The pattern the Accounts page gives a secret scanner.
+    let documented = regex::Regex::new("^smeltr_[0-9a-f]{64}$").unwrap();
+    assert!(documented.is_match(created["key"].as_str().unwrap()), "{created}");
     (
         created["key"].as_str().unwrap().to_string(),
         created["id"].as_str().unwrap().to_string(),
