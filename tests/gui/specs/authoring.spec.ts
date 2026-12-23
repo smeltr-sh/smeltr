@@ -6096,6 +6096,7 @@ test("A10: the Pipelines list finds a pipeline by name, marks shared/'s, and ope
   await expect(admin.getByRole('link', { name: 'DNS', exact: true })).toHaveCount(0);
   await admin.getByRole('link', { name: 'Firewall', exact: true }).click();
   await expect(admin).toHaveURL(/#\/build\/pipelines\/fw$/);
+  await expect(admin.getByLabel('pipeline name')).toHaveValue('Firewall');
 
   // shared/'s pipeline's name opens it in shared/, where it is edited.
   await goto(admin, leader, '#/build/pipelines');
