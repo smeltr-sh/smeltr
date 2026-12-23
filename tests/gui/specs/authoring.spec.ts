@@ -4970,6 +4970,8 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   const evolve = dialog.getByRole('switch', { name: 'evolve schema' });
   await expect(evolve).toBeChecked();
   await evolve.click();
+  // A Delta table has no counts to keep, so its form has no switch for them.
+  await expect(dialog.getByRole('switch', { name: 'count distinct values' })).toHaveCount(0);
   const maintain = dialog.getByRole('switch', { name: 'maintain table' });
   await expect(maintain).toBeChecked();
   await maintain.click();
@@ -5172,6 +5174,20 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
   const version = dialog.getByRole('combobox', { name: /^format version/ });
   await expect(version).toHaveValue('2');
   await version.selectOption('3');
+  // The counts are a switch of their own, on until the form turns it off.
+  const counts = dialog.getByRole('switch', { name: 'count distinct values' });
+  await expect(counts).toBeChecked();
+  await counts.click();
+  const aboutCounts = dialog.getByRole('button', {
+    name: 'About count distinct values',
+    exact: true,
+  });
+  await aboutCounts.click();
+  await expect(admin.getByText(/help query engines run joins faster/)).toBeVisible();
+  await admin.screenshot({
+    path: test.info().outputPath('iceberg-count-distinct-values-help.png'),
+  });
+  await aboutCounts.click();
   await dialog.screenshot({ path: test.info().outputPath('iceberg-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
@@ -5194,6 +5210,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
       scope: 'PRINCIPAL_ROLE:ALL',
       region: 'eu-west-1',
       formatVersion: 3,
+      countDistinctValues: false,
     },
   ]);
 });

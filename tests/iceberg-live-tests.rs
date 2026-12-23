@@ -40,6 +40,7 @@ fn open(
     let config = IcebergDestinationConfig {
         other_keys: Default::default(),
         changes: TableChanges::ALL,
+        count_distinct_values: true,
         table: IcebergTable {
             catalog: polaris.catalog(),
             warehouse: Some(live::POLARIS_CATALOG.to_string()),
@@ -434,6 +435,181 @@ fn live_a_table_it_may_not_create_is_written_once_it_may() {
     });
     let table = polaris.table(std::slice::from_ref(&namespace), "t");
     assert_eq!(summary(&table)["total-records"], "1");
+}
+
+/// The distinct values Trino's statistics of `table` hold for each of `columns`.
+fn distinct(trino: &str, table: &str, columns: &[&str]) -> Vec<Option<f64>> {
+    let stats = live::trino_query(trino, &format!("SHOW STATS FOR {table}")).expect("Trino shows the statistics");
+    let of = |column: &str| {
+        stats
+            .iter()
+            .find(|row| row[0] == column)
+            .and_then(|row| row[2].as_f64())
+    };
+    columns.iter().map(|column| of(column)).collect()
+}
+
+/// Whether the table's current snapshot has the one statistics entry the table lists.
+fn only_the_current_snapshot_has_statistics(polaris: &live::Polaris, namespace: &str, table: &str) -> bool {
+    let table = &polaris.table(&[namespace.to_string()], table)["metadata"];
+    let entries = table["statistics"].as_array().expect("the table's statistics entries");
+    matches!(&entries[..], [entry] if entry["snapshot-id"] == table["current-snapshot-id"])
+}
+
+/// Each commit adds its rows' distinct values to the table's statistics, as sketches a query engine reads and adds its
+/// own rows to: a value the destination wrote and Trino then inserts again is counted once.
+#[test]
+fn live_each_commit_counts_its_distinct_values_where_trino_reads_and_adds_to_them() {
+    let name = "live_each_commit_counts_its_distinct_values_where_trino_reads_and_adds_to_them";
+    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+        return;
+    };
+    let namespace = harness::unique("smeltr");
+    polaris.make_namespace(std::slice::from_ref(&namespace));
+    let plan = harness::compile_ok(vec![harness::code(
+        0,
+        "host: str; n: i64; Object.assign($, json(_raw));",
+    )]);
+    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
+    let mut d = open(&polaris, writer, &namespace, "counted", &[], 2, &plan);
+    let table = format!("iceberg.\"{namespace}\".counted");
+
+    let first = [
+        r#"{"host":"a","n":1}"#,
+        r#"{"host":"b","n":2}"#,
+        r#"{"host":"a","n":3}"#,
+    ];
+    deliver(d.as_mut(), 1, rows(&plan, &first));
+    assert_eq!(distinct(&trino, &table, &["host", "n"]), [Some(2.0), Some(3.0)]);
+
+    deliver(
+        d.as_mut(),
+        2,
+        rows(&plan, &[r#"{"host":"c","n":3}"#, r#"{"host":"c","n":4}"#]),
+    );
+    assert_eq!(distinct(&trino, &table, &["host", "n"]), [Some(3.0), Some(4.0)]);
+
+    // Trino adds its insert's values to the sketches the destination wrote: `a` and 1 are in them already.
+    live::trino_query(
+        &trino,
+        &format!("INSERT INTO {table} (host, n) VALUES ('a', 1), ('z', 99)"),
+    )
+    .expect("inserted");
+    assert_eq!(distinct(&trino, &table, &["host", "n"]), [Some(4.0), Some(5.0)]);
+
+    // And the destination adds its next commit's values to the sketches Trino wrote.
+    deliver(d.as_mut(), 3, rows(&plan, &[r#"{"host":"z","n":100}"#]));
+    assert_eq!(distinct(&trino, &table, &["host", "n"]), [Some(4.0), Some(6.0)]);
+    assert!(only_the_current_snapshot_has_statistics(
+        &polaris, &namespace, "counted"
+    ));
+}
+
+/// Trino recomputes the current snapshot's statistics between the destination's second and third commits. The
+/// third reads the table first, so it counts what Trino counted.
+#[test]
+fn live_statistics_trino_recomputes_between_two_commits_are_counted_by_the_next() {
+    let name = "live_statistics_trino_recomputes_between_two_commits_are_counted_by_the_next";
+    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+        return;
+    };
+    let namespace = harness::unique("smeltr");
+    polaris.make_namespace(std::slice::from_ref(&namespace));
+    let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
+    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
+    let mut d = open(&polaris, writer, &namespace, "recounted", &[], 2, &plan);
+    let table = format!("iceberg.\"{namespace}\".recounted");
+    let count = || distinct(&trino, &table, &["n"]);
+
+    deliver(d.as_mut(), 1, rows(&plan, &[r#"{"n":0}"#]));
+    live::trino_query(&trino, &format!("INSERT INTO {table} (n) VALUES (10), (11), (12)")).expect("inserted");
+    live::trino_query(&trino, &format!("ALTER TABLE {table} EXECUTE drop_extended_stats")).expect("dropped");
+    deliver(d.as_mut(), 2, rows(&plan, &[r#"{"n":1}"#]));
+    assert_eq!(count(), [Some(1.0)], "the rows before the counts began are not in them");
+
+    live::trino_query(&trino, &format!("ANALYZE {table}")).expect("analyzed");
+    assert_eq!(count(), [Some(5.0)]);
+    deliver(d.as_mut(), 3, rows(&plan, &[r#"{"n":2}"#]));
+    assert_eq!(count(), [Some(6.0)]);
+
+    // The rows Trino deletes stay counted until the statistics are dropped, and then recomputed.
+    live::trino_query(&trino, &format!("DELETE FROM {table} WHERE n >= 10")).expect("deleted");
+    live::trino_query(&trino, &format!("ANALYZE {table}")).expect("analyzed");
+    deliver(d.as_mut(), 4, rows(&plan, &[r#"{"n":3}"#]));
+    assert_eq!(count(), [Some(7.0)]);
+    live::trino_query(&trino, &format!("ALTER TABLE {table} EXECUTE drop_extended_stats")).expect("dropped");
+    live::trino_query(&trino, &format!("ANALYZE {table}")).expect("analyzed");
+    deliver(d.as_mut(), 5, rows(&plan, &[r#"{"n":4}"#]));
+    assert_eq!(count(), [Some(5.0)]);
+    assert!(only_the_current_snapshot_has_statistics(
+        &polaris,
+        &namespace,
+        "recounted"
+    ));
+}
+
+/// Trino recomputes the statistics of a table that held rows before its counts began, while the destination keeps
+/// committing. Whichever snapshot Trino sets its entry on, the destination's next commit unions that file in, so the
+/// counts hold the rows Trino counted and the rows committed meanwhile.
+#[test]
+fn live_statistics_trino_recomputes_while_the_destination_commits_join_the_counts() {
+    let name = "live_statistics_trino_recomputes_while_the_destination_commits_join_the_counts";
+    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+        return;
+    };
+    let namespace = harness::unique("smeltr");
+    polaris.make_namespace(std::slice::from_ref(&namespace));
+    let plan = harness::compile_ok(vec![harness::code(
+        0,
+        "host: str; n: i64; Object.assign($, json(_raw));",
+    )]);
+    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
+    let mut d = open(&polaris, writer, &namespace, "recomputed", &[], 2, &plan);
+    let table = format!("iceberg.\"{namespace}\".recomputed");
+    let row = |n: u64| format!(r#"{{"host":"smeltr","n":{n}}}"#);
+    let mut batch = 0..;
+    let mut commit = |d: &mut dyn Destination, n: u64| {
+        deliver(d, batch.next().unwrap(), rows(&plan, &[row(n).as_str()]));
+    };
+
+    // Another engine's rows, 500,000 values of `n` from 1,000,000 up, and no statistics: the destination's counts
+    // begin low.
+    commit(d.as_mut(), 0);
+    let bulk = "SELECT 'bulk', 1000000 + a * 10000 + b FROM UNNEST(sequence(0, 49)) AS x(a) \
+                CROSS JOIN UNNEST(sequence(0, 9999)) AS y(b)";
+    live::trino_query(&trino, &format!("INSERT INTO {table} (host, n) {bulk}")).expect("inserted");
+    live::trino_query(&trino, &format!("ALTER TABLE {table} EXECUTE drop_extended_stats")).expect("dropped");
+    commit(d.as_mut(), 1);
+    assert_eq!(distinct(&trino, &table, &["n"]), [Some(1.0)]);
+
+    // The destination commits while Trino analyzes, and twice more after: the first may be made from the table as it
+    // was before Trino set its entry.
+    let mut committed = 2;
+    std::thread::scope(|scope| {
+        let analyze = scope.spawn(|| live::trino_query(&trino, &format!("ANALYZE {table}")).expect("analyzed"));
+        while !analyze.is_finished() {
+            commit(d.as_mut(), committed);
+            committed += 1;
+        }
+    });
+    for _ in 0..2 {
+        commit(d.as_mut(), committed);
+        committed += 1;
+    }
+    assert!(only_the_current_snapshot_has_statistics(
+        &polaris,
+        &namespace,
+        "recomputed"
+    ));
+
+    let [Some(counted)] = distinct(&trino, &table, &["n"])[..] else {
+        panic!("the table has no count of n");
+    };
+    let held = 500_000.0 + committed as f64;
+    assert!(
+        (counted - held).abs() < held * 0.05,
+        "the statistics count {counted} values of n, and the table holds {held}"
+    );
 }
 
 /// Another writer's changes, as a source that reads the table meanwhile sends them. An update marks the rows it

@@ -413,7 +413,8 @@ services:
   # writes the rows a test reads; the source signs in as `smeltr_reader`, which may only SELECT. The script runs once,
   # on an empty data directory. The SQL rows of connector-speed load a table with LOAD DATA LOCAL, which MySQL refuses
   # unless told to allow it. So that MySQL loads faster, it keeps no binary log, and its buffer pool and redo log are
-  # larger than its defaults.
+  # larger than its defaults. MariaDB's buffer pool is larger than its default so that it holds a whole connector-speed
+  # table, and the benchmark does not time MariaDB's disk.
   mysql:
     image: mysql@sha256:6ea90827b1100f8f2ae306a539f86d2c264a26ed435a2a9f75551dd5c3aeb242
     command:
@@ -439,6 +440,7 @@ services:
 
   mariadb:
     image: mariadb@sha256:1292844148b311e4ed4300022a996d39083f415a963e970cf47cad1b3b18e3a6
+    command: --innodb-buffer-pool-size=1G
     environment:
       MARIADB_ROOT_PASSWORD: smeltr-live-1
       MARIADB_DATABASE: smeltr

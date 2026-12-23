@@ -9,6 +9,7 @@
   import TableSettings, { tableModified } from './TableSettings.svelte';
   import TableDelivery, { tableDeliveryModified } from './TableDelivery.svelte';
   import Field from './Field.svelte';
+  import Toggle from './Toggle.svelte';
   import IcebergTable from './IcebergTable.svelte';
   import TlsFields from './TlsFields.svelte';
   import TokenListInput from './TokenListInput.svelte';
@@ -31,6 +32,7 @@
 <Advanced
   modified={tableModified(d) ||
     d.formatVersion !== undefined ||
+    d.countDistinctValues === false ||
     storageModified(d) ||
     tableDeliveryModified(d)}
   errors={(partitionError !== undefined ? 1 : 0) + (regionRefusal(d) ? 1 : 0)}
@@ -74,6 +76,20 @@
       </select>
     </Field>
   </TableSettings>
+  <Field optional field="countDistinctValues" label="count distinct values">
+    {#snippet help()}
+      Leave this on to help query engines run joins faster. A distinct-value count estimates how
+      many different values a column contains. A query engine can use the counts to choose the order
+      in which it joins tables. Turn this off if no query engine uses them.
+    {/snippet}
+    <Toggle
+      bind:checked={
+        () => d.countDistinctValues !== false,
+        (on) => (d.countDistinctValues = on ? undefined : false)
+      }
+      ariaLabel="count distinct values"
+    />
+  </Field>
   <IcebergTable value={d} show="advanced" />
   <TableDelivery value={d} calls="the store or the catalog" commit="a snapshot" />
 </Advanced>

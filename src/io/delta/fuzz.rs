@@ -2417,6 +2417,7 @@ impl Run {
                 size_bytes,
                 record_count,
                 metadata,
+                sketches: Vec::new(),
             };
             self.ours.insert(
                 key(&file),

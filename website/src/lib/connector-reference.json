@@ -7725,6 +7725,13 @@
             "what": "Whether Smeltr expires snapshots, compacts small files and removes orphan files. Smeltr assigns one worker in the group to maintain each table. Every hour, the assigned worker checks for snapshots to expire, according to the table's retention settings, and for small files to compact. Once a day, it also checks for orphan files to remove. Turn this off if another tool maintains the table."
           },
           {
+            "name": "countDistinctValues",
+            "type": "bool",
+            "default": true,
+            "examples": [false],
+            "what": "Whether Smeltr updates the table's distinct-value counts as it commits rows. A distinct-value count estimates how many different values a column contains. Query engines can use the counts to plan queries. Turn this off if no query engine uses them."
+          },
+          {
             "name": "token",
             "type": "credential",
             "absent": "none",
@@ -7987,6 +7994,7 @@
               "autoCreate",
               "evolveSchema",
               "maintainTable",
+              "countDistinctValues",
               "accessKeyId",
               "secretAccessKey",
               "rolesAnywhereCertificate",
