@@ -66,7 +66,9 @@ pub use dto::{
     PipelineDto, RouteDto, S3ListSourceDto, SchemaDto, SecretRefDto, SourceDto, SourceKindDto, SqlKind, SqlSourceDto,
     StartPositionDto, StepDto,
 };
-pub(crate) use dto::{CompoundTypeDto, DataTypeDto, EventHubsSourceDto, FieldDto, Requirement, SchemaFieldDto};
+pub(crate) use dto::{
+    CompoundTypeDto, DataTypeDto, EventHubsSourceDto, FieldDto, Requirement, SchemaFieldDto, SftpAccessDto,
+};
 pub use export::{Export, export};
 pub use impact::{Impact, Reached, Reason, pipeline_answers_differ, pipelines_touched};
 pub use import::{Credential, Keep, Listed, Objects, Part, PartId, Standing, describe, retain_file};

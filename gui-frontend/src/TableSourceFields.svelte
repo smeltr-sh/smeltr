@@ -65,7 +65,7 @@
 <div class="run">
   <Button
     type="button"
-    onclick={() => void run.start($state.snapshot(source) as SourceDto)}
+    onclick={() => void run.read($state.snapshot(source) as SourceDto)}
     disabled={run.running ? BUSY : ''}>Read columns</Button
   >
   <span class="dim">

@@ -40,11 +40,9 @@
       base directory.
     </li>
     <li>
-      Get the server's host key: a line such as <code>ssh-ed25519 AAAA…</code>. Copy it from the
-      server's <code>/etc/ssh/ssh_host_ed25519_key.pub</code>, or run
-      <code>ssh-keyscan -t ed25519 sftp.example.com</code> and drop the host name the line starts
-      with. <code>ssh-keyscan</code> trusts the network it asks over, so check its answer against the
-      server's file.
+      Ask the server's administrator for the fingerprint of each of its host keys, such as <code
+        >SHA256:…</code
+      >. A server can have several, and the form shows the fingerprint of one.
     </li>
     <li>
       Put the account's password, or its private key, in a <a href="/docs/secrets">credential</a>.
@@ -55,9 +53,14 @@
   <h2 id="example">Configure the destination</h2>
   <p>
     In <a href="/docs/destinations#create">Build → Destinations</a>, choose
-    <strong>+ Add destination</strong>. Set the server, username and existing base directory. Pin
-    the server’s verified public host key in <code>hostKey</code>. Store the user’s private key
-    separately.
+    <strong>+ Add destination</strong>. Set the server, username and existing base directory. Store
+    the user’s private key separately.
+  </p>
+  <p>
+    Under <strong>host key</strong>, choose <strong>Get key</strong>. A worker reads the key from
+    the server without signing in, and the form shows the key's fingerprint. Check that it is one
+    the server's administrator gave you. If it is not, do not save. The worker may have reached
+    another server.
   </p>
   <p>
     This example signs in as <code>smeltr</code> using <code>SFTP_PRIVATE_KEY</code> on each worker. The
@@ -80,8 +83,11 @@
   <dl>
     <dt><strong>the server's host key is not the one configured</strong></dt>
     <dd>
-      The server showed another key than <code>hostKey</code>. Check that <code>host</code> names
-      the right server and that <code>hostKey</code> is its current key.
+      The destination did not sign in. Ask the server's administrator whether the server's host keys
+      changed, and for the fingerprint of each key it has now. If they changed, open the destination
+      and choose <strong>Get key</strong>. If the form shows one of the administrator's
+      fingerprints, save and deploy. If the keys did not change, or the form shows another
+      fingerprint, do not accept the new key. Check that <code>host</code> names the right server.
     </dd>
     <dt><strong>the server refused the password given for user …</strong></dt>
     <dd>
@@ -155,6 +161,10 @@
     One SSH connection carries the destination's writes. It connects only to a server that shows the
     pinned host key, and asks the server for that key's algorithm alone. The destination closes a
     connection that stops answering, and the next write opens a new one.
+  </p>
+  <p>
+    To set <code>hostKey</code> without the form, copy a key from one of the server's
+    <code>/etc/ssh/ssh_host_*_key.pub</code> files.
   </p>
 
   <h2 id="see-also">See also</h2>
