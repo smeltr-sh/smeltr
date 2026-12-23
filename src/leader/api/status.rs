@@ -597,6 +597,45 @@ mod warnings_endpoint_tests {
         assert_eq!(warnings[0].severity, warnings::Severity::Warning);
     }
 
+    /// A key that expired is an issue only an administrator sees, until it is revoked.
+    #[tokio::test]
+    async fn an_expired_key_is_reported_to_administrators_until_it_is_revoked() {
+        let state = state("expired-key");
+        let event = || crate::leader::accounts::event_for(&store::Actor::system(), "key", "k1", "ok");
+        run_store(state.store.clone(), move |s| {
+            let account = store::NewKeyAccount {
+                id: "u1",
+                display_name: "CI",
+            };
+            s.create_key_account(account, &[], &event())?;
+            for (id, label, expires_at) in [("k1", "deploys", Some(1)), ("k2", "forever", None)] {
+                let key = store::NewApiKey {
+                    id,
+                    label,
+                    token_hash: id,
+                    created_at: 0,
+                    expires_at,
+                };
+                s.create_api_key("u1", key, &event())?.unwrap();
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let warnings = warnings::warnings_snapshot(&state).await.unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].subject_id, "k1");
+        assert_eq!(warnings[0].severity, warnings::Severity::Failed);
+        assert!(warnings[0].visible_to(&access::Access::of(&["administrator".to_string()], &[])));
+        assert!(!warnings[0].visible_to(&access::Access::of(&[], &[])));
+
+        run_store(state.store.clone(), move |s| s.revoke_api_key("u1", "k1", 2, &event()))
+            .await
+            .unwrap();
+        assert!(warnings::warnings_snapshot(&state).await.unwrap().is_empty());
+    }
+
     /// A fleet scaled to nothing sends no heartbeat, and its gone ephemeral workers are still forgotten.
     #[tokio::test]
     async fn housekeeping_forgets_a_gone_ephemeral_worker() {
