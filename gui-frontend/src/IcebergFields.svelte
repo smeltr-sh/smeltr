@@ -197,9 +197,9 @@
   </TableSettings>
   <Field optional field="countDistinctValues" label="count distinct values">
     {#snippet help()}
-      Turn this off if no query engine uses the table's distinct-value counts. A distinct-value
-      count estimates how many different values a column contains. Smeltr updates the counts as it
-      commits rows.
+      Leave this on to help query engines run joins faster. A distinct-value count estimates how
+      many different values a column contains. A query engine can use the counts to choose the order
+      in which it joins tables. Turn this off if no query engine uses them.
     {/snippet}
     <Toggle
       bind:checked={

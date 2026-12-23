@@ -5045,7 +5045,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
     exact: true,
   });
   await aboutCounts.click();
-  await expect(admin.getByText(/estimates how many different values/)).toBeVisible();
+  await expect(admin.getByText(/help query engines run joins faster/)).toBeVisible();
   await admin.screenshot({
     path: test.info().outputPath('iceberg-count-distinct-values-help.png'),
   });
