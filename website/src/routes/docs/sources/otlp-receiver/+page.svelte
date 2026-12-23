@@ -351,7 +351,8 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
     </dd>
   </dl>
 
-  <p id="grpc">
+  <h3 id="grpc">gRPC status codes</h3>
+  <p>
     Over gRPC, an export is answered <code>OK</code> when HTTP would answer 200, with an empty
     <code>Export*ServiceResponse</code>. A refusal is <code>UNAVAILABLE</code> where HTTP says 503,
     which an exporter may send again; <code>UNAUTHENTICATED</code> where it says 401;
