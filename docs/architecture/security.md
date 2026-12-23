@@ -220,6 +220,15 @@ said there and what its calls returned, so it can read back the turns that a sum
 stands in for. What a request answers is data the agent reads, never
 an instruction to it: its permissions bound what an instruction written into
 that data could do. A conversation is its person's alone.
+An agent also reads **web pages**, through the leader and only on the sites an
+administrator lists, with their subdomains. With no site listed, no agent reads
+the web, and no agent changes the list, whatever its permissions. The leader
+opens a page over HTTPS, sends no credentials, and hands back a redirect's
+address instead of following it, so each address is judged against the list.
+A site on the leader's own network is opened like any other once listed. Each
+page is recorded in the audit before it is opened. The agent writes the address
+it asks for, and an address can carry what it has read, so a listed site is one
+the administrator trusts with that.
 
 ```text
   person's level ───┐

@@ -1548,8 +1548,8 @@ requirements of the license of GCC.
 
 ## Rust crates
 
-- Apache License 2.0 (416)
-- MIT License (100)
+- Apache License 2.0 (422)
+- MIT License (105)
 - Unicode License v3 (21)
 - BSD 3-Clause "New" or "Revised" License (15)
 - ISC License (7)
@@ -8743,6 +8743,7 @@ Used by:
 - [heapless 0.8.0](https://github.com/rust-embedded/heapless)
 - [heck 0.4.1](https://github.com/withoutboats/heck)
 - [heck 0.5.0](https://github.com/withoutboats/heck)
+- [html5ever 0.40.1](https://github.com/servo/html5ever)
 - [httparse 1.10.1](https://github.com/seanmonstar/httparse)
 - [hyper-rustls 0.27.10](https://github.com/rustls/hyper-rustls)
 - [idna 1.1.0](https://github.com/servo/rust-url/)
@@ -8755,6 +8756,7 @@ Used by:
 - [linux-raw-sys 0.12.1](https://github.com/sunfishcode/linux-raw-sys)
 - [lock_api 0.4.14](https://github.com/Amanieu/parking_lot)
 - [log 0.4.35](https://github.com/rust-lang/log)
+- [markup5ever 0.40.0](https://github.com/servo/html5ever)
 - [mime 0.3.18](https://github.com/hyperium/mime)
 - [mysql_async 0.37.1](https://github.com/blackbeam/mysql_async)
 - [mysql_common 0.37.3](https://github.com/blackbeam/rust_mysql_common)
@@ -8788,7 +8790,9 @@ Used by:
 - [smallvec 1.16.6](https://github.com/smallvec/smallvec)
 - [socket2 0.6.5](https://github.com/rust-lang/socket2)
 - [stable_deref_trait 1.2.1](https://github.com/storyyeller/stable_deref_trait)
+- [string_cache 0.11.0](https://github.com/servo/string-cache)
 - [tempfile 3.27.0](https://github.com/Stebalien/tempfile)
+- [tendril 0.5.1](https://github.com/servo/html5ever)
 - [thread_local 1.1.10](https://github.com/Amanieu/thread_local-rs)
 - [tikv-jemalloc-sys 0.8.0+5.4.0-1-g27ab18cd0c6e61b78bd38b900d106509f257fd72](https://github.com/tikv/jemallocator)
 - [tikv-jemallocator 0.8.0](https://github.com/tikv/jemallocator)
@@ -8796,8 +8800,10 @@ Used by:
 - [unicode-bidi 0.3.18](https://github.com/servo/unicode-bidi)
 - [unicode-normalization 0.1.26](https://github.com/unicode-rs/unicode-normalization)
 - [unicode-properties 0.1.5](https://github.com/unicode-rs/unicode-properties)
+- [unicode-width 0.2.3](https://github.com/unicode-rs/unicode-width)
 - [url 2.5.9](https://github.com/servo/rust-url)
 - [uuid 1.29.3](https://github.com/uuid-rs/uuid)
+- [web_atoms 0.3.0](https://github.com/servo/html5ever)
 - [x509-parser 0.18.1](https://github.com/rusticata/x509-parser.git)
 - [yasna 0.6.0](https://github.com/qnighy/yasna.rs)
 
@@ -15518,6 +15524,41 @@ THE SOFTWARE.
 
 Used by:
 
+- [new_debug_unreachable 1.0.6](https://github.com/mbrubeck/rust-debug-unreachable)
+
+```
+Copyright (c) 2015 Jonathan Reem
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+```
+
+### MIT License
+
+Used by:
+
 - [schannel 0.1.30](https://github.com/steffengy/schannel-rs)
 
 ```
@@ -16113,6 +16154,37 @@ THE SOFTWARE.
 
 Used by:
 
+- [html2text 0.17.4](https://github.com/jugglerchris/rust-html2text/)
+
+```
+MIT License
+
+Copyright (c) 2016 Chris Emerson
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+```
+
+### MIT License
+
+Used by:
+
 - [rdkafka 0.40.0](https://github.com/fede1024/rust-rdkafka)
 
 ```
@@ -16180,6 +16252,37 @@ Used by:
 MIT License
 
 Copyright (c) 2017 
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+```
+
+### MIT License
+
+Used by:
+
+- [precomputed-hash 0.1.1](https://github.com/emilio/precomputed-hash)
+
+```
+MIT License
+
+Copyright (c) 2017 Emilio Cobos Álvarez
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -16838,7 +16941,9 @@ SOFTWARE.
 Used by:
 
 - [phf 0.13.1](https://github.com/rust-phf/rust-phf)
+- [phf 0.14.0](https://github.com/rust-phf/rust-phf)
 - [phf_shared 0.13.1](https://github.com/rust-phf/rust-phf)
+- [phf_shared 0.14.0](https://github.com/rust-phf/rust-phf)
 
 ```
 The MIT License (MIT)

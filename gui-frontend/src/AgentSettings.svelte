@@ -80,6 +80,10 @@
   import InstructionsField, { tooLong } from './InstructionsField.svelte';
   import LeaderSecretField from './LeaderSecretField.svelte';
   import Toggle from './Toggle.svelte';
+  import TokenListInput from './TokenListInput.svelte';
+
+  /** A host name: dot-separated labels, with no scheme, port or path. */
+  const SITE = /^[a-z\d]([a-z\d-]{0,61}[a-z\d])?(\.[a-z\d]([a-z\d-]{0,61}[a-z\d])?)*$/i;
 
   const form = new Baseline<AgentSettingsDto>(show, () => JSON.stringify(sent()));
   const settings = $derived(form.value);
@@ -94,6 +98,7 @@
   let keepDays = $state(90);
   let contextTokens = $state(200000);
   let instructions = $state('');
+  let sites = $state<string[]>([]);
 
   function show(next: AgentSettingsDto) {
     enabled = next.enabled;
@@ -106,6 +111,7 @@
     keepDays = next.keepDays;
     contextTokens = next.contextTokens;
     instructions = next.instructions;
+    sites = next.sites;
   }
 
   $effect(() => {
@@ -123,12 +129,15 @@
     enabled ? missingForAgents({ endpoint, model, keyHeld: apiKey !== '' || keyKept }) : [],
   );
   let endpointError = $state('');
+  /** The first site listed that is not a host name alone, which the leader refuses. */
+  const badSite = $derived(sites.find((site) => !SITE.test(site)));
   const savable = $derived(
     form.isDirty &&
       !busy.on &&
       endpointError === '' &&
       missing.length === 0 &&
-      !tooLong(instructions),
+      !tooLong(instructions) &&
+      badSite === undefined,
   );
 
   /** The form as a save sends it: an empty key keeps the stored one. */
@@ -141,6 +150,7 @@
     keepDays,
     contextTokens,
     instructions: instructions.trim(),
+    sites,
   });
 
   async function save(event: SubmitEvent) {
@@ -242,6 +252,28 @@
             Every person’s agent follows them.
           {/snippet}
         </InstructionsField>
+      </div>
+    </div>
+
+    <div class="setting">
+      <div>
+        <h3>Web pages</h3>
+      </div>
+      <div class="fields">
+        <Field
+          optional
+          label="Sites agents may read"
+          error={badSite === undefined
+            ? null
+            : `"${badSite}" is not a site name. Write it like docs.example.com.`}
+        >
+          {#snippet help()}
+            List only sites you trust, because an agent could send a listed site what it has read in
+            Smeltr. Agents can open pages on these sites and their subdomains. With no site listed,
+            agents open no web pages.
+          {/snippet}
+          <TokenListInput bind:values={sites} placeholder="docs.example.com" />
+        </Field>
       </div>
     </div>
 

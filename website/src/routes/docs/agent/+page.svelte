@@ -4,6 +4,7 @@
   const sections = [
     { id: 'turn-on', title: 'Turn on AI agents' },
     { id: 'instructions', title: 'Tell your agent how you work' },
+    { id: 'web', title: 'Let agents read web pages' },
     { id: 'permissions', title: 'Choose what your agent may do' },
     { id: 'ask', title: 'Ask your agent' },
     { id: 'long', title: 'Continue a long conversation' },
@@ -58,7 +59,7 @@
   <ProductScreenshot
     source="agent-settings"
     width={1664}
-    height={1890}
+    height={2058}
     alt="The AI agents settings: Enabled is on, the provider is Anthropic, and the endpoint, model, context window, API key and Kept for are filled in."
     caption="The settings for Anthropic, ready to save."
   />
@@ -93,6 +94,32 @@
     administrator's, your agent is told to follow your administrator's. Instructions do not change
     what your agent may do. To let it make changes, set its permissions.
   </p>
+  <h2 id="web">Let agents read web pages</h2>
+  <p>
+    List only sites you trust, because an agent could send a listed site what it has read in Smeltr.
+    Everyone's agent can read the sites you list. With no site listed, agents open no web pages.
+  </p>
+  <ol>
+    <li>Open Admin → System → AI agents as an administrator.</li>
+    <li>
+      Under <strong>Sites agents may read</strong>, enter a site's name, such as
+      <code>docs.example.com</code>, and press Enter. Its subdomains are included. You can list a
+      site on your own network if the leader can reach it and the leader's host trusts its
+      certificate.
+    </li>
+    <li>Select <strong>Save</strong>.</li>
+  </ol>
+  <p>
+    To have your agent read a page, give it the page's address in your message. The agent can also
+    follow links from that page to other pages on the listed sites. It cannot:
+  </p>
+  <ul>
+    <li>search the web</li>
+    <li>sign in to a site</li>
+    <li>open an address that starts with <code>http://</code></li>
+    <li>read text that a page adds with JavaScript</li>
+    <li>read a PDF or another file that is not text</li>
+  </ul>
   <h2 id="permissions">Choose what your agent may do</h2>
   <p>
     At first, your agent has the <strong>viewer</strong> level in every area you hold. It can read

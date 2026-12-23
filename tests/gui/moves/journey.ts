@@ -3502,7 +3502,7 @@ const roleGroups: Move = {
 
 const turnOnAgents: Move = {
   name: 'turn-on-agents',
-  leadsTo: ['set-agent-permissions', 'set-agent-instructions', 'ask-agent'],
+  leadsTo: ['set-agent-permissions', 'set-agent-instructions', 'set-agent-sites', 'ask-agent'],
   weight: (w) => (w.password && !w.agentsOn ? 1 : 0),
   run: async (j) => {
     const { page, leader, model, world } = j;
@@ -3525,6 +3525,7 @@ const turnOnAgents: Move = {
       keepDays: 90,
       contextTokens: MODEL_CONTEXT,
       instructions: '',
+      sites: [],
     });
     expect((await truth.get('/api/auth/session')).agents).toBe(true);
     return 'turn AI agents on';
@@ -3587,6 +3588,30 @@ const setAgentInstructions: Move = {
       instructions: text,
     });
     return `tell my agent: ${text}`;
+  },
+};
+
+const setAgentSites: Move = {
+  name: 'set-agent-sites',
+  weight: (w) => (w.password && w.agentsOn ? 1 : 0),
+  run: async (j) => {
+    const { page, leader, rng } = j;
+    await goto(page, leader, '#/admin/system/agents');
+    const site = page.getByRole('textbox', { name: /^Sites agents may read\b/ });
+    const remove = page.getByRole('button', { name: /^remove / });
+    const settings = async () => (await (await j.truth()).get('/api/settings/agent')).settings;
+    // An earlier such move may have listed a site.
+    const { sites: before } = await settings();
+    await expect(remove).toHaveCount(before.length);
+    for (let i = 0; i < before.length; i++) await remove.first().click();
+    const name = `site-${rng.below(1_000_000)}.example.com`;
+    await site.fill(name);
+    await site.press('Enter');
+    const save = page.getByRole('button', { name: 'Save', exact: true });
+    await save.click();
+    await expect(save).toBeDisabled();
+    expect((await settings()).sites).toEqual([name]);
+    return `let agents read ${name}`;
   },
 };
 
@@ -4211,6 +4236,7 @@ export const MOVES: readonly Move[] = [
   turnOnAgents,
   setAgentPermissions,
   setAgentInstructions,
+  setAgentSites,
   askAgent,
   askAgentInPanel,
   restartConversation,

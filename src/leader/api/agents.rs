@@ -2,13 +2,14 @@
 //! the settings AI agents run by.
 //!
 //! A person's agent permissions and instructions are theirs alone to set. No agent changes its own permissions, nor
-//! any instructions, whatever it holds: what it reads could otherwise tell it to instruct every agent.
+//! any instructions, nor the sites agents may read, whatever its permissions: what it reads could otherwise
+//! tell it to instruct every agent, or to open a site that takes what it knows.
 //!
 //! None of this acts until an administrator turns AI agents on and names the model endpoint they think with
 //! (`model::Settings`). What was set while they were on is kept while they are off.
 
 use axum::Json;
-use axum::extract::{Extension, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
@@ -18,7 +19,7 @@ use crate::leader::envelope::{self, Envelope, Refusal};
 use crate::leader::model::{self, Provider, Settings};
 use crate::leader::secrets::Secret;
 use crate::leader::store::{Actor, SecretSave, StoredSettings};
-use crate::leader::{accounts, blocking};
+use crate::leader::{accounts, blocking, web};
 
 use crate::leader::api::accounts::store_call;
 use crate::leader::api::gate::{Auth, refuse};
@@ -28,6 +29,9 @@ const OWN_PERMISSIONS: &str = "an agent cannot change its own permissions";
 
 /// Why an agent is refused a change to anyone's instructions.
 const NO_AGENT_INSTRUCTS: &str = "an agent cannot change the instructions agents follow";
+
+/// Why an agent is refused a change to the sites agents may read.
+const NO_AGENT_LISTS: &str = "an agent cannot change the sites agents may read";
 
 /// The most KiB of instructions an administrator or a person may write: every request to the model carries both.
 const MOST_INSTRUCTIONS: usize = 16;
@@ -144,6 +148,69 @@ pub async fn put_instructions(
     }
 }
 
+// -- web pages ----------------------------------------------------------------
+
+/// The most bytes of a page's text in one answer, so that with its JSON around it an agent reads it whole
+/// (`agent::MAX_RESULT`).
+const MOST_PAGE: usize = 48 * 1024;
+
+#[derive(serde::Deserialize)]
+pub struct WebPageQuery {
+    url: String,
+    /// The byte of the page's text to read from: `next` of the answer before.
+    #[serde(default)]
+    from: usize,
+}
+
+#[derive(serde::Serialize)]
+struct WebPage {
+    url: String,
+    /// Where the rest of the text begins, when there is more.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<usize>,
+    text: String,
+}
+
+impl WebPage {
+    /// The part of `text`, the page at `url`, that begins at byte `from`.
+    fn part(url: String, text: &str, from: usize) -> WebPage {
+        let from = text.floor_char_boundary(from);
+        let end = text.floor_char_boundary(from + MOST_PAGE);
+        WebPage {
+            url,
+            next: (end < text.len()).then_some(end),
+            text: text[from..end].to_string(),
+        }
+    }
+}
+
+/// `GET /api/agent/web-page`: a page on a listed site, as text. The request is recorded, with who made it, before the
+/// site is asked.
+pub async fn web_page(
+    State(auth): State<Auth>,
+    actor: Extension<Actor>,
+    Query(WebPageQuery { url, from }): Query<WebPageQuery>,
+) -> Response {
+    if let Some(refused) = refused_while_off(&auth).await {
+        return refused;
+    }
+    let store = auth.store.clone();
+    let permitted = store_call(move || {
+        Ok(web::permitted(&Settings::read(&store)?.sites, &url).inspect(|url| {
+            store.record_security_event(&accounts::event_for(&actor, "agent-web-page", url.as_str(), "ok"));
+        }))
+    });
+    let url = match permitted.await {
+        Ok(Ok(url)) => url,
+        Ok(Err(why)) => return refuse(StatusCode::FORBIDDEN, &why),
+        Err(response) => return *response,
+    };
+    match web::read(url.clone()).await {
+        Ok(text) => Envelope::ok(WebPage::part(url.into(), &text, from)).into_response(),
+        Err(why) => refuse(StatusCode::BAD_GATEWAY, &why),
+    }
+}
+
 // -- settings -----------------------------------------------------------------
 
 #[derive(serde::Serialize)]
@@ -172,6 +239,8 @@ pub struct PutSettings {
     context_tokens: Option<u64>,
     /// `None` keeps the instructions set. Refused to an agent.
     instructions: Option<String>,
+    /// `None` keeps the sites set. Refused to an agent.
+    sites: Option<Vec<String>>,
 }
 
 /// The most a model's name may be. Far beyond any provider's, and short enough to show.
@@ -182,6 +251,11 @@ const MOST_KEY: usize = 4096;
 
 /// The most days a conversation may be kept: ten years.
 const MOST_KEEP_DAYS: u32 = 3650;
+
+/// Whether `site` is a host name alone: no scheme, path or `*`.
+fn names_site(site: &str) -> bool {
+    !site.starts_with('*') && crate::io::senders::is_host(site)
+}
 
 /// The settings as stored, with `refused` beside them when a write was: the form shows what to correct.
 async fn answer(auth: &Auth, refused: Option<Refusal>) -> Envelope<AgentSettings> {
@@ -212,6 +286,9 @@ pub async fn put_settings(
 ) -> Response {
     if by_agent.is_some() && request.instructions.is_some() {
         return refuse(StatusCode::FORBIDDEN, NO_AGENT_INSTRUCTS);
+    }
+    if by_agent.is_some() && request.sites.is_some() {
+        return refuse(StatusCode::FORBIDDEN, NO_AGENT_LISTS);
     }
     write_settings(&auth, &actor, request).await.into_response()
 }
@@ -250,6 +327,9 @@ async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), R
     if let Some(why) = request.instructions.as_deref().and_then(too_long) {
         return invalid(&why);
     }
+    if let Some(site) = request.sites.iter().flatten().find(|s| !names_site(s)) {
+        return invalid(&format!("{site:?} is not a site name. Write it like docs.example.com."));
+    }
 
     let _one_at_a_time = auth.settings_writes.lock().await;
     let store = auth.store.clone();
@@ -262,6 +342,10 @@ async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), R
     let instructions = request
         .instructions
         .map_or_else(|| was.instructions.clone(), |text| text.trim().to_string());
+    let sites = request.sites.map_or_else(
+        || was.sites.clone(),
+        |sites| sites.iter().map(|s| s.to_ascii_lowercase()).collect(),
+    );
     let mut context = request.context_tokens.unwrap_or(was.context);
     let will_hold = key.held(was.api_key.as_ref());
     if request.enabled {
@@ -299,6 +383,7 @@ async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), R
         (keep_days != was.keep_days, "days conversations are kept"),
         (context != was.context, "context window"),
         (instructions != was.instructions, "instructions"),
+        (sites != was.sites, "sites agents may read"),
     ]);
     let event = accounts::event_for(actor, "agents-change", &what, "ok");
     let store = auth.store.clone();
@@ -312,6 +397,7 @@ async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), R
             keep_days,
             context,
             instructions,
+            sites,
         };
         let mut entries = vec![settings.entry()];
         entries.extend(key.entry(store.as_ref(), model::API_KEY_KEY)?);
@@ -319,4 +405,24 @@ async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), R
     })
     .await
     .map_err(Refusal::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each part says where the next begins, no part splits a character, and together they are the page.
+    #[test]
+    fn a_long_web_page_is_read_in_parts() {
+        let page = "é".repeat(MOST_PAGE) + "end";
+        let (mut read, mut from) = (String::new(), Some(0));
+        while let Some(at) = from {
+            let part = WebPage::part("https://example.com/".to_string(), &page, at);
+            assert!(part.text.len() <= MOST_PAGE && !part.text.is_empty());
+            read.push_str(&part.text);
+            from = part.next;
+        }
+        assert_eq!(read, page);
+        assert_eq!(WebPage::part(String::new(), &page, usize::MAX).text, "");
+    }
 }

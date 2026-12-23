@@ -643,6 +643,12 @@ const UNLISTED: &[Route] = &[
     },
     Route {
         method: "GET",
+        path: "/api/agent/web-page",
+        what: "A web page as text, its links as numbers with their addresses listed at the end. Only pages on the sites this prompt lists can be read; you cannot search the web. Long pages come in parts: to read on, send `next` as `from`. Query: url (https://...), from.",
+        body: "",
+    },
+    Route {
+        method: "GET",
         path: "/api/agent/conversations/{id}",
         what: "Read back this conversation, the only one you can read, with `this` as its id, by a range of turns or a search: `items`, each with the `turn` it is of, and `turns`, how many there are. Query, at least one of: from (the first turn, counted from 0), to (stop before this turn; without it, only the `from` turn is read, or with no `from` every turn through the last), q (instead of whole turns, a snippet of each item whose text holds every word of q, within the turns from and to name: the newest 20 hits, and `found`, how many items match), skip (with q, pass over that many of the newest hits to read older ones).",
         body: "",
@@ -783,7 +789,7 @@ const UNLISTED: &[Route] = &[
     Route {
         method: "PUT",
         path: "/api/settings/agent",
-        what: "Set AI agent provider settings; turning on probes the endpoint. Only a person sets the instructions agents follow. No query.",
+        what: "Set AI agent provider settings; turning on probes the endpoint. Only a person sets the instructions agents follow and the sites they may read. No query.",
         body: "{ enabled: boolean, provider: 'anthropic'|'openai'|'openai-compatible', endpoint: string, model: string, apiKey?: string (absent keeps, '' removes) }",
     },
     Route {
