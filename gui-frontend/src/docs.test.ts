@@ -1,14 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import {
-  docs,
-  docsFor,
-  docsOfType,
-  groupOf,
-  partsOf,
-  sectionText,
-  settingId,
-  snippetText,
-} from './docs.svelte';
+import { docs, docsFor, docsOfType, groupOf, partsOf, sectionText, settingId } from './docs.svelte';
 import { DESTINATION_TYPES } from './destinations';
 import { parseRoute } from './nav';
 import { SOURCE_TYPES } from './sources';
@@ -87,14 +78,6 @@ describe('sectionText', () => {
     expect(shown).toContain('[TLS](https://smeltr.sh/docs/https)');
     expect(shown).toContain('[below](https://smeltr.sh/docs/sources/kafka#settings)');
   });
-});
-
-it('snippetText leaves the words of a piece of Markdown', () => {
-  expect(
-    snippetText(
-      '…tls.\n\n## Set it\n\n1\\. Use `host` in **[the form](/docs/x)**.\n\n| a | --- |…',
-    ),
-  ).toBe('…tls. 1. Use host in the form. a …');
 });
 
 it('partsOf gives each setting a part of its own', () => {
