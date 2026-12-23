@@ -132,7 +132,10 @@ impl Certificate {
         let scope = format!("{date}/{region}/rolesanywhere/aws4_request");
         let algorithm = self.key.algorithm();
         let to_sign = format!("{algorithm}\n{stamp}\n{scope}\n{}", sha256_hex(canonical.as_bytes()));
-        let signature = self.key.sign(to_sign.as_bytes()).map_err(|e| format!("signing: {e}"))?;
+        let signature = self
+            .key
+            .sign(to_sign.as_bytes())
+            .map_err(|_| "signing: AWS-LC refused to sign".to_string())?;
         let authorization = format!(
             "{algorithm} Credential={}/{scope}, SignedHeaders={signed}, Signature={}",
             self.serial,
