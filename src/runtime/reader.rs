@@ -181,6 +181,7 @@ impl Reader {
         timeout: Duration,
     ) -> Result<Polled, IoError> {
         let source_label = self.source_id.to_string();
+        let source = [("source", source_label.as_str())];
         // Every step, ahead of anything that can return early: a blocked or backpressured reader stops polling, which
         // is exactly when lag is worth watching grow (E6). The source measures on its own cadence, off this thread,
         // so most calls answer empty and this costs one iteration over an already-small `Vec`.
@@ -199,11 +200,7 @@ impl Reader {
         // Ahead of the early returns too: a full or blocked reader is when a sender is let go or refused.
         let dropped = self.source.take_dropped();
         if dropped > 0 {
-            self.metrics.incr(
-                "smeltr_source_dropped_total",
-                &[("source", source_label.as_str())],
-                dropped,
-            );
+            self.metrics.incr("smeltr_source_dropped_total", &source, dropped);
             self.dropped_unsaid += dropped;
             if self.losing.fail_due("dropping".to_string()).is_some() {
                 tracing::warn!(
@@ -224,40 +221,27 @@ impl Reader {
                 refused,
             );
         }
-        let full = self.source.take_full();
-        if full > 0 {
-            self.metrics
-                .incr("smeltr_source_full_total", &[("source", source_label.as_str())], full);
-        }
+        self.metrics
+            .incr("smeltr_source_full_total", &source, self.source.take_full());
         // What waits for transform on this lane: the queue, and the batch it refused last.
         let pending = self.pending.iter().flat_map(|b| &b.records).map(SourceRecord::size);
         self.metrics.gauge(
             "smeltr_source_lane_bytes",
-            &[("source", source_label.as_str())],
+            &source,
             (batches.bytes() + pending.sum::<usize>()) as f64,
         );
         if let Some(held) = self.source.held_bytes() {
-            self.metrics.gauge(
-                "smeltr_source_held_bytes",
-                &[("source", source_label.as_str())],
-                held as f64,
-            );
+            self.metrics.gauge("smeltr_source_held_bytes", &source, held as f64);
         }
         // Before the first message is finished too: the leader judges this source's lag in messages once it sees it.
         if self.source.counts_messages() {
-            self.metrics.start(
-                "smeltr_source_messages_finished_total",
-                &[("source", source_label.as_str())],
-            );
+            self.metrics.start("smeltr_source_messages_finished_total", &source);
         }
-        let finished = self.source.take_finished();
-        if finished > 0 {
-            self.metrics.incr(
-                "smeltr_source_messages_finished_total",
-                &[("source", source_label.as_str())],
-                finished,
-            );
-        }
+        self.metrics.incr(
+            "smeltr_source_messages_finished_total",
+            &source,
+            self.source.take_finished(),
+        );
         // On every step, not only an empty poll: a busy source never polls empty, and acknowledged batches stay
         // outstanding until something retires them.
         self.apply(acks.drain());
@@ -303,14 +287,10 @@ impl Reader {
                 return Err(e);
             }
         };
-        self.metrics.incr_seconds(
-            "smeltr_tick_poll_seconds_total",
-            &[("source", source_label.as_str())],
-            t.elapsed().as_secs_f64(),
-        );
+        self.metrics
+            .incr_seconds("smeltr_tick_poll_seconds_total", &source, t.elapsed().as_secs_f64());
         if records.is_empty() {
-            self.metrics
-                .incr("smeltr_tick_idle_polls_total", &[("source", source_label.as_str())], 1);
+            self.metrics.incr("smeltr_tick_idle_polls_total", &source, 1);
             // A blocked source polls empty because it is blocked, so this is the turn that has to notice there is
             // nothing left to wait for.
             self.release_if_idle();
@@ -326,16 +306,9 @@ impl Reader {
             "a source polled a batch"
         );
         self.commits.track(id, bytes);
-        self.metrics.incr(
-            "smeltr_rows_polled_total",
-            &[("source", source_label.as_str())],
-            records.len() as u64,
-        );
-        self.metrics.incr(
-            "smeltr_bytes_polled_total",
-            &[("source", source_label.as_str())],
-            bytes as u64,
-        );
+        self.metrics
+            .incr("smeltr_rows_polled_total", &source, records.len() as u64);
+        self.metrics.incr("smeltr_bytes_polled_total", &source, bytes as u64);
         // A full queue is transform running behind: keep the batch, which the tracker already counts as outstanding.
         match batches.push(Handed { batch: id, records }, timeout) {
             Ok(()) => Ok(Polled::Handed),
