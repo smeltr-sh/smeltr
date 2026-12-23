@@ -790,6 +790,8 @@ export type DestinationSettings =
       stallAfterSecs?: number;
       /** Seconds files stay open before they are committed. Within `LIMITS.fileIntervalSecs`. */
       fileIntervalSecs?: number;
+      /** Whether each commit adds its rows to the table's distinct-value counts. Absent is on. */
+      countDistinctValues?: boolean;
     } & OtherKeys &
       TableChanges)
   | (DeltaTable & {
