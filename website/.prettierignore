@@ -9,3 +9,6 @@ static
 # rewrites `*emphasis*` to `_emphasis_` against the house style, and
 # reflows fenced code blocks.
 *.md
+
+# Written by `just openapi`.
+src/lib/openapi.json

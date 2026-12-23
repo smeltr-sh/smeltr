@@ -2034,7 +2034,7 @@ pub use merge::{BringCurrent, BroughtCurrent, Choices, Conflict, Conflicts, Pick
 
 /// What deploying a tree would put in question, group by group, each with why. It covers every group, not only the
 /// one being edited, since a deploy carries whatever else moved on `main`.
-#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DeployProblems {
     /// Each group whose bundle does not load, in the tree's order. No worker in it can run the tree.
@@ -2048,7 +2048,7 @@ pub struct DeployProblems {
 }
 
 /// A group a deploy has a problem with, and why.
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct GroupProblem {
     pub group: String,
     pub why: String,

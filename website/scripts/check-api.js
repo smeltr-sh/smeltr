@@ -2,6 +2,8 @@
 // the unknown-path fallback and the separate worker protocol.
 import { readFileSync } from 'node:fs';
 import catalog from '../src/lib/operator-api.json' with { type: 'json' };
+import openapi from '../src/lib/openapi.json' with { type: 'json' };
+import { listed } from '../src/lib/openapi.ts';
 
 const read = (file) => readFileSync(new URL('../../src/leader/' + file, import.meta.url), 'utf8');
 const oidc = read('api/oidc.rs');
@@ -36,7 +38,21 @@ for (const file of ['api.rs', 'api/certificates.rs', 'api/acme.rs']) {
 for (const op of catalog) {
   const name = op.method + ' ' + op.path;
   if (!routed.delete(name)) throw Error('Duplicate or stale API entry: ' + name);
-  if (!op.summary || !op.access) throw Error('Missing description or permission: ' + name);
+  // An operation on the leader's route list has its permission from there.
+  if (!op.summary || !(listed(op.method, op.path) ?? op).access)
+    throw Error('Missing description or permission: ' + name);
 }
 if (routed.size) throw Error('Undocumented API operations: ' + [...routed].join(', '));
+const nullable = ({ type, anyOf = [] }) =>
+  [type].flat().includes('null') || anyOf.some((one) => one.type === 'null');
+for (const [path, operations] of Object.entries(openapi.paths))
+  for (const [method, operation] of Object.entries(operations)) {
+    const body = operation.requestBody?.content['application/json'].schema;
+    for (const [field, schema] of Object.entries(body?.properties ?? {})) {
+      if (body.required?.includes(field) || nullable(schema)) continue;
+      // An optional field that cannot be null has a default, which the reader must see.
+      if (!new RegExp(`\\b${field}\\?: [^,]+ = `).test(listed(method, path).schema))
+        throw Error('No default shown for ' + field + ' of ' + method.toUpperCase() + ' ' + path);
+    }
+  }
 console.log('Checked ' + catalog.length + ' API operations against the leader router.');
