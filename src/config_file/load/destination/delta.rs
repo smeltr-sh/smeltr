@@ -40,19 +40,18 @@ impl DeltaTableDto {
         }
     }
 
-    pub(in super::super) fn unity_catalog(&self) -> Option<UnityCatalogTable> {
-        self.unity_catalog.as_ref().map(|u| UnityCatalogTable {
-            workspace: u.workspace.trim().to_string(),
-            table: u.table.trim().to_string(),
-            client_id: u.client_id.trim().to_string(),
-            client_secret: to_secret_ref(&u.client_secret),
-        })
-    }
-
-    /// The table's root, empty when Unity Catalog gives it.
-    pub(in super::super) fn location(&self) -> String {
-        // Naming both, or neither, is refused where the fields are checked.
-        self.location.as_deref().map(str::trim).unwrap_or_default().to_string()
+    pub(in super::super) fn to_plan(&self, access: &S3AccessDto) -> DeltaTable {
+        DeltaTable {
+            // Naming both, or neither, is refused where the fields are checked.
+            location: self.location.as_deref().map(str::trim).unwrap_or_default().to_string(),
+            unity_catalog: self.unity_catalog.as_ref().map(|u| UnityCatalogTable {
+                workspace: u.workspace.trim().to_string(),
+                table: u.table.trim().to_string(),
+                client_id: u.client_id.trim().to_string(),
+                client_secret: to_secret_ref(&u.client_secret),
+            }),
+            storage: to_s3_access(access),
+        }
     }
 
     pub(in super::super) fn secret(&self) -> Option<(&'static str, &SecretRefDto)> {
@@ -186,10 +185,8 @@ impl DestinationSpec for DeltaDestinationDto {
             changes,
         } = self;
         DestinationKind::Delta(DeltaDestinationConfig {
-            location: table.location(),
-            unity_catalog: table.unity_catalog(),
+            table: table.to_plan(access),
             partition_by: partition_by.clone(),
-            storage: to_s3_access(access),
             compression: compression.to_plan(*compression_level, Compressor::Parquet),
             in_flight: in_flight.0,
             max_object_bytes: max_object_bytes.0,

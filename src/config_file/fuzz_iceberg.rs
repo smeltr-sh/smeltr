@@ -15,12 +15,13 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 
 use super::dto::{ObjectBytes, StallAfter};
+use super::fuzz_delta::{draw, https};
 use super::fuzz_loader::{
     self, Fuzzed, Pool, ROLES_ANYWHERE, TABLE_CHANGES, Verdict, garbage_value, parse, random_text, random_value,
     table_bundle,
 };
-use crate::fuzz::Rng;
-use crate::io::settings::{CatalogSignIn, DestinationKind, MAX_SENDERS};
+use crate::fuzz::{Coverage, Rng};
+use crate::io::settings::{CatalogSignIn, DestinationKind, IcebergTable, MAX_SENDERS};
 
 /// The destination's id in every generated file.
 const TABLE: &str = "table";
@@ -260,19 +261,17 @@ enum SignIn {
     Aws,
 }
 
-/// A destination of known values, and the fields among them the loader must refuse.
-fn known(rng: &mut Rng) -> Case {
-    let mut dest = json!({ "id": TABLE, "type": "iceberg" });
-    let fields = dest.as_object_mut().unwrap();
-    let mut refused = BTreeSet::new();
-    // A clean case keeps every value inside its own field's rules, and its fields inside the rules between them, so
-    // whole configs are accepted often enough to check what the loader builds from them.
-    let clean = rng.chance(2);
-    let take = |rng: &mut Rng, pool: Pool| -> (Value, bool) {
-        let good: Vec<_> = pool.iter().filter(|(_, bad)| !clean || !bad).collect();
-        let (json, bad) = rng.pick(&good);
-        (parse(json), *bad)
-    };
+/// Sets, of known values, the fields that name an Iceberg table and say how its catalog and storage are signed in to,
+/// which a source has as well as a destination. Adds to `refused` those the loader must refuse. A `clean` case keeps
+/// every value inside its own field's rules. A certificate beside an address without TLS is left to the caller: a
+/// destination and a source differ on it.
+pub(super) fn known_table(
+    rng: &mut Rng,
+    clean: bool,
+    fields: &mut serde_json::Map<String, Value>,
+    refused: &mut BTreeSet<&'static str>,
+) {
+    let take = |rng: &mut Rng, pool: Pool| draw(rng, clean, pool);
     let fine = |a: &&Address| !clean || a.fine();
 
     let certificate = match rng.below(4) {
@@ -284,12 +283,12 @@ fn known(rng: &mut Rng) -> Case {
         refused.insert("certificate");
     }
 
-    // A certificate is presented only over TLS.
+    // A clean case names a certificate only for a catalog it is presented to.
     let catalogs: Vec<_> = (ADDRESSES.iter().filter(fine))
         .filter(|a| !clean || certificate.is_none() || a.https)
         .collect();
     let catalog = *rng.pick(&catalogs);
-    if catalog.blank() || !catalog.web || (certificate.is_some() && !catalog.https) {
+    if catalog.blank() || !catalog.web {
         refused.insert("catalog");
     }
 
@@ -396,8 +395,7 @@ fn known(rng: &mut Rng) -> Case {
         ("secretAccessKey", secret_key.is_some()),
         ("externalId", external_id.is_some()),
     ];
-    let roles_anywhere =
-        fuzz_loader::draw_roles_anywhere(rng, drawn, clean, false, role.is_some(), &beside, &mut refused);
+    let roles_anywhere = fuzz_loader::draw_roles_anywhere(rng, drawn, clean, false, role.is_some(), &beside, refused);
 
     let (warehouse, namespace, table) = (
         rng.chance(2).then(|| take(rng, WAREHOUSES)),
@@ -442,6 +440,21 @@ fn known(rng: &mut Rng) -> Case {
     for (key, value) in roles_anywhere {
         fields.insert(key.into(), value);
     }
+}
+
+/// A destination of known values, and the fields among them the loader must refuse.
+fn known(rng: &mut Rng) -> Case {
+    let mut dest = json!({ "id": TABLE, "type": "iceberg" });
+    let fields = dest.as_object_mut().unwrap();
+    let mut refused = BTreeSet::new();
+    // A clean case keeps every value inside its own field's rules, and its fields inside the rules between them, so
+    // whole configs are accepted often enough to check what the loader builds from them.
+    let clean = rng.chance(2);
+    known_table(rng, clean, fields, &mut refused);
+    // A certificate is presented only over TLS.
+    if fields.contains_key("certificate") && https(fields, "catalog") == Some(false) {
+        refused.insert("catalog");
+    }
 
     let (mut unreadable, mut duplicate) = (false, false);
     if rng.chance(2) {
@@ -479,7 +492,7 @@ fn known(rng: &mut Rng) -> Case {
     .chain([("countDistinctValues", TABLE_CHANGES[0].1)])
     {
         if rng.chance(2) {
-            let (v, bad) = take(rng, pool);
+            let (v, bad) = draw(rng, clean, pool);
             fields.insert(key.into(), v);
             if bad {
                 refused.insert(key);
@@ -497,7 +510,7 @@ fn known(rng: &mut Rng) -> Case {
 }
 
 /// Text cut from what breaks URL, size, name and partition term parsers.
-const PIECES: &[&str] = &[
+pub(super) const PIECES: &[&str] = &[
     "https://",
     "http://",
     "s3://",
@@ -544,18 +557,20 @@ const PIECES: &[&str] = &[
     "\"",
 ];
 
-/// A destination whose fields hold random text and values of any type.
-fn garbage(rng: &mut Rng) -> Case {
-    let mut dest = json!({ "id": TABLE, "type": "iceberg" });
-    let fields = dest.as_object_mut().unwrap();
+/// Sets some of the fields [`known_table`] sets, and of `more`, to random text and values of any type: more of them the
+/// lower `density` is.
+pub(super) fn garbage_table(
+    rng: &mut Rng,
+    density: usize,
+    fields: &mut serde_json::Map<String, Value>,
+    more: &[(&'static str, Pool)],
+) {
     let addresses: Vec<&str> = ADDRESSES.iter().map(|a| a.json).collect();
     let address: Pool = &[
         (r#""https://catalog.example.com""#, false),
         (r#""http://localhost:8181""#, false),
     ];
     let declared: Pool = &[(r#""lake-client""#, false), (r#"" ""#, true)];
-    let terms: Vec<String> = TERMS.iter().map(|(t, ..)| Value::from(*t).to_string()).collect();
-    let density = 1 + rng.below(6);
     let rows = [
         ("catalog", address),
         ("warehouse", WAREHOUSES),
@@ -578,15 +593,7 @@ fn garbage(rng: &mut Rng) -> Case {
     ]
     .into_iter()
     .chain(ROLES_ANYWHERE)
-    .chain([
-        ("compression", COMPRESSIONS),
-        ("inFlight", IN_FLIGHTS),
-        ("maxObjectBytes", OBJECT_BYTES),
-        ("stallAfterSecs", STALL_AFTERS),
-        ("fileIntervalSecs", FILE_INTERVALS),
-    ])
-    .chain(TABLE_CHANGES)
-    .chain([("countDistinctValues", TABLE_CHANGES[0].1)]);
+    .chain(more.iter().copied());
     for (key, pool) in rows {
         // The fields every table names are there most of the time, so the rules past their absence are reached.
         let required = matches!(key, "catalog" | "namespace" | "table");
@@ -599,6 +606,26 @@ fn garbage(rng: &mut Rng) -> Case {
             fields.insert(key.into(), value);
         }
     }
+}
+
+/// A destination whose fields hold random text and values of any type.
+fn garbage(rng: &mut Rng) -> Case {
+    let mut dest = json!({ "id": TABLE, "type": "iceberg" });
+    let fields = dest.as_object_mut().unwrap();
+    let terms: Vec<String> = TERMS.iter().map(|(t, ..)| Value::from(*t).to_string()).collect();
+    let density = 1 + rng.below(6);
+    let own: Vec<_> = [
+        ("compression", COMPRESSIONS),
+        ("inFlight", IN_FLIGHTS),
+        ("maxObjectBytes", OBJECT_BYTES),
+        ("stallAfterSecs", STALL_AFTERS),
+        ("fileIntervalSecs", FILE_INTERVALS),
+    ]
+    .into_iter()
+    .chain(TABLE_CHANGES)
+    .chain([("countDistinctValues", TABLE_CHANGES[0].1)])
+    .collect();
+    garbage_table(rng, density, fields, &own);
     if rng.chance(2) {
         let terms = (0..rng.below(4))
             .map(|_| {
@@ -627,9 +654,66 @@ fn bundle(case: &Case) -> String {
     table_bundle(&case.dest, case.routed)
 }
 
-/// The string a field of the generated destination holds, trimmed.
-fn text(case: &Case, key: &str) -> Option<String> {
-    case.dest.get(key).and_then(Value::as_str).map(|s| s.trim().to_string())
+/// The string `key` of the generated `item` holds, trimmed.
+fn text(item: &Value, key: &str) -> Option<String> {
+    item.get(key).and_then(Value::as_str).map(|s| s.trim().to_string())
+}
+
+/// Checks the table the loader built from the accepted `item`.
+pub(super) fn table_built(item: &Value, table: &IcebergTable) -> Result<(), String> {
+    // Every name is sent as it is read: a space around one names another warehouse, table or client.
+    let names_ok = Some(table.catalog.clone()) == text(item, "catalog")
+        && table.warehouse == text(item, "warehouse")
+        && Some(table.name.clone()) == text(item, "table")
+        && Some(table.namespace.join("."))
+            == text(item, "namespace").map(|n| n.split('.').map(str::trim).collect::<Vec<_>>().join("."))
+        && table.namespace.iter().all(|l| !l.is_empty() && l.trim() == l);
+    if !names_ok {
+        return Err(format!(
+            "built catalog {:?}, warehouse {:?}, namespace {:?}, table {:?}",
+            table.catalog, table.warehouse, table.namespace, table.name
+        ));
+    }
+    let sign_in_ok = match &table.sign_in {
+        CatalogSignIn::SigV4 { signing_name } => {
+            Some(signing_name.clone()) == text(item, "signingName")
+                && ["glue", "s3tables"].contains(&signing_name.as_str())
+        }
+        CatalogSignIn::Bearer(_) => item.get("token").is_some() && item.get("signingName").is_none(),
+        CatalogSignIn::ClientCredentials {
+            token_url,
+            client_id,
+            scope,
+            ..
+        } => {
+            item.get("signingName").is_none()
+                && Some(client_id.clone()) == text(item, "clientId")
+                && *token_url == text(item, "tokenUrl")
+                && *scope == text(item, "scope")
+        }
+        CatalogSignIn::None => ["token", "clientId", "clientSecret", "signingName"]
+            .iter()
+            .all(|k| item.get(*k).is_none()),
+    };
+    if !sign_in_ok {
+        return Err(format!("built sign-in {:?}", table.sign_in));
+    }
+    let access = [
+        "region",
+        "endpoint",
+        "authEndpoint",
+        "accessKeyId",
+        "secretAccessKey",
+        "roleArn",
+        "externalId",
+        "rolesAnywhereCertificate",
+        "trustAnchorArn",
+        "profileArn",
+    ];
+    if table.storage.is_some() != access.iter().any(|k| item.get(*k).is_some()) {
+        return Err(format!("built storage {:?}", table.storage));
+    }
+    Ok(())
 }
 
 /// What a worker's egress is handed for the accepted destination, held to the rules it was accepted under.
@@ -640,19 +724,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     let DestinationKind::Iceberg(c) = &dest.kind else {
         return Err(format!("built {:?}, not an Iceberg destination", dest.kind));
     };
-    // Every name is sent as it is read: a space around one names another warehouse, table or client.
-    let names_ok = Some(c.catalog.clone()) == text(case, "catalog")
-        && c.warehouse == text(case, "warehouse")
-        && Some(c.table.clone()) == text(case, "table")
-        && Some(c.namespace.join("."))
-            == text(case, "namespace").map(|n| n.split('.').map(str::trim).collect::<Vec<_>>().join("."))
-        && c.namespace.iter().all(|l| !l.is_empty() && l.trim() == l);
-    if !names_ok {
-        return Err(format!(
-            "built catalog {:?}, warehouse {:?}, namespace {:?}, table {:?}",
-            c.catalog, c.warehouse, c.namespace, c.table
-        ));
-    }
+    table_built(&case.dest, &c.table)?;
     let terms: Vec<String> = (case
         .dest
         .get("partitionBy")
@@ -667,45 +739,6 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     let counts = case.dest.get("countDistinctValues").and_then(Value::as_bool);
     if c.count_distinct_values != counts.unwrap_or(true) {
         return Err(format!("built countDistinctValues {}", c.count_distinct_values));
-    }
-    let sign_in_ok = match &c.sign_in {
-        CatalogSignIn::SigV4 { signing_name } => {
-            Some(signing_name.clone()) == text(case, "signingName")
-                && ["glue", "s3tables"].contains(&signing_name.as_str())
-        }
-        CatalogSignIn::Bearer(_) => case.dest.get("token").is_some() && case.dest.get("signingName").is_none(),
-        CatalogSignIn::ClientCredentials {
-            token_url,
-            client_id,
-            scope,
-            ..
-        } => {
-            case.dest.get("signingName").is_none()
-                && Some(client_id.clone()) == text(case, "clientId")
-                && *token_url == text(case, "tokenUrl")
-                && *scope == text(case, "scope")
-        }
-        CatalogSignIn::None => ["token", "clientId", "clientSecret", "signingName"]
-            .iter()
-            .all(|k| case.dest.get(*k).is_none()),
-    };
-    if !sign_in_ok {
-        return Err(format!("built sign-in {:?}", c.sign_in));
-    }
-    let access = [
-        "region",
-        "endpoint",
-        "authEndpoint",
-        "accessKeyId",
-        "secretAccessKey",
-        "roleArn",
-        "externalId",
-        "rolesAnywhereCertificate",
-        "trustAnchorArn",
-        "profileArn",
-    ];
-    if c.storage.is_some() != access.iter().any(|k| case.dest.get(*k).is_some()) {
-        return Err(format!("built storage {:?}", c.storage));
     }
     let in_range = (1..=MAX_SENDERS).contains(&c.in_flight)
         && (ObjectBytes::MIN..=ObjectBytes::MAX).contains(&c.max_object_bytes)
@@ -764,9 +797,9 @@ const OPTIONS: [&str; 31] = [
     "countDistinctValues",
 ];
 
-/// How the accepted or refused destination signs in to its catalog, by the fields it names.
-fn sign_in(case: &Case) -> &'static str {
-    let has = |k: &str| case.dest.get(k).is_some();
+/// How the accepted or refused `item` signs in to its catalog, by the fields it names.
+fn sign_in(item: &Value) -> &'static str {
+    let has = |k: &str| item.get(k).is_some();
     match (has("signingName"), has("token"), has("clientId") || has("clientSecret")) {
         (true, false, false) => "aws",
         (false, true, false) => "bearer",
@@ -775,6 +808,36 @@ fn sign_in(case: &Case) -> &'static str {
         _ => "mixed",
     }
 }
+
+/// Marks what the generated `item` reaches besides its refusals: its options, and how it signs in to its catalog.
+pub(super) fn reached(item: &Value, verdict: Verdict, coverage: &mut Coverage) {
+    for option in item.as_object().unwrap().keys() {
+        coverage.reach(option.clone());
+    }
+    coverage.reach(match verdict {
+        Verdict::Shape => "refused by shape".to_string(),
+        Verdict::Refused => format!("refused signing in by {}", sign_in(item)),
+        Verdict::Accepted => format!("accepted signing in by {}", sign_in(item)),
+    });
+}
+
+/// What `known` cases reach besides their refusals, and what `garbage` ones do.
+pub(super) const KNOWN_VERDICTS: [&str; 9] = [
+    "accepted signing in by none",
+    "refused signing in by none",
+    "accepted signing in by bearer",
+    "refused signing in by bearer",
+    "accepted signing in by client credentials",
+    "refused signing in by client credentials",
+    "accepted signing in by aws",
+    "refused signing in by aws",
+    "refused signing in by mixed",
+];
+pub(super) const GARBAGE_VERDICTS: [&str; 3] = [
+    "refused by shape",
+    "refused signing in by none",
+    "refused signing in by mixed",
+];
 
 /// Runs `generate` over the seeds (`fuzz_loader::run`), marking what each case reaches besides its refusals.
 fn run(seeds: std::ops::Range<u64>, generate: fn(&mut Rng) -> Case, expected: Vec<String>) {
@@ -786,17 +849,10 @@ fn run(seeds: std::ops::Range<u64>, generate: fn(&mut Rng) -> Case, expected: Ve
         expected,
         bundle,
         |case, verdict, coverage| {
-            for option in case.dest.as_object().unwrap().keys() {
-                coverage.reach(option.clone());
-            }
             if case.duplicate {
                 coverage.reach("refused at partitionBy for a duplicate");
             }
-            coverage.reach(match verdict {
-                Verdict::Shape => "refused by shape".to_string(),
-                Verdict::Refused => format!("refused signing in by {}", sign_in(case)),
-                Verdict::Accepted => format!("accepted signing in by {}", sign_in(case)),
-            });
+            reached(&case.dest, verdict, coverage);
         },
     );
 }
@@ -812,24 +868,13 @@ fn known_iceberg_configs_get_the_verdict_their_check_gives() {
             )
         })
         .map(|o| format!("refused at {o}"));
-    let verdicts = ["none", "bearer", "client credentials", "aws"]
-        .into_iter()
-        .flat_map(|s| {
-            [
-                format!("accepted signing in by {s}"),
-                format!("refused signing in by {s}"),
-            ]
-        })
-        .chain(["refused signing in by mixed", "refused at partitionBy for a duplicate"].map(String::from));
+    let verdicts = (KNOWN_VERDICTS.into_iter())
+        .chain(["refused at partitionBy for a duplicate"])
+        .map(String::from);
     run(1..2_000, known, refusals.chain(verdicts).collect());
 }
 
 #[test]
 fn random_iceberg_configs_never_panic_and_every_refusal_names_a_field() {
-    let verdicts = [
-        "refused by shape",
-        "refused signing in by none",
-        "refused signing in by mixed",
-    ];
-    run(1..3_000, garbage, verdicts.map(String::from).to_vec());
+    run(1..3_000, garbage, GARBAGE_VERDICTS.map(String::from).to_vec());
 }

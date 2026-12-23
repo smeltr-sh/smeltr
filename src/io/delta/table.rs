@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use ::parquet::file::metadata::ParquetMetaData;
 use arrow_schema::{Field, Schema as ArrowSchema};
+use object_store::ObjectStore;
 use serde_json::{Map, Value, json};
 
 use super::checkpoint;
@@ -41,7 +42,9 @@ use crate::io::files::{
 };
 use crate::io::objects::Location;
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{DeltaDestinationConfig, DestinationConfig, Records, TableChanges, UnityCatalogTable};
+use crate::io::settings::{
+    DeltaDestinationConfig, DeltaTable, DestinationConfig, Records, TableChanges, Tls, UnityCatalogTable,
+};
 use crate::io::table::{
     Kind, Listed, Literal, Maintain, Maintenance, NOT_CREATED, ROW_GROUP_BYTES, column_at, column_stats, in_chunk,
     iso_date, not_evolved, read, url_encode,
@@ -112,23 +115,14 @@ pub(crate) fn destination(
 ) -> Result<FileDestination, IoError> {
     let runtime = objects::runtime()?;
     // One sign-in for every table the destination opens.
-    let signed_in = config
-        .unity_catalog
-        .as_ref()
-        .map(|table| {
-            unity_catalog(
-                table,
-                "the delta destination",
-                Operation::ReadWrite,
-                d.stall_after,
-                secrets,
-            )
-        })
-        .transpose()?;
-    let default = config
-        .unity_catalog
-        .as_ref()
-        .map_or(&config.location, |unity| &unity.table);
+    let signed_in = signed_in(
+        &config.table,
+        "the delta destination",
+        Operation::ReadWrite,
+        d.stall_after,
+        secrets,
+    )?;
+    let default = config.table.name().to_string();
     let open = {
         let (config, d, account, secrets, runtime) = (
             config.clone(),
@@ -138,18 +132,15 @@ pub(crate) fn destination(
             runtime.clone(),
         );
         move |table: &str, record: &DataType| {
-            let config = DeltaDestinationConfig {
-                unity_catalog: config.unity_catalog.clone().map(|unity| UnityCatalogTable {
-                    table: table.to_string(),
-                    ..unity
-                }),
-                ..config.clone()
-            };
+            let mut config = config.clone();
+            if let Some(unity) = &mut config.table.unity_catalog {
+                unity.table = table.to_string();
+            }
             target(&config, &d, &account, record, &secrets, &runtime, signed_in.as_ref())
         }
     };
     let tables = Tables {
-        default: default.clone(),
+        default,
         records: records.cloned().unwrap_or_default(),
         open: Box::new(open),
     };
@@ -176,17 +167,16 @@ fn target(
     runtime: &Arc<tokio::runtime::Runtime>,
     signed_in: Option<&UnityCatalog>,
 ) -> Result<Target, IoError> {
-    let (location, grant) = match config.unity_catalog.as_ref().zip(signed_in) {
-        None => (config.location.clone(), None),
-        Some((table, signed_in)) => {
-            let (location, grant) = unity_table(signed_in.clone(), table)
-                .map_err(|e| e.prefixed(&format!("delta table {}", table.table)))?;
-            (location, Some(grant))
-        }
-    };
-    let refused = |why: String| IoError::rejected(format!("delta table {location}: {why}"));
-    let root = Location::parse(&location).map_err(refused)?;
-    let store = root.open(&config.storage, grant, d.tls.as_ref(), d.stall_after, secrets, runtime)?;
+    let name = config.table.name();
+    let refused = |why: String| IoError::rejected(format!("delta table {name}: {why}"));
+    let (root, store) = opened(
+        &config.table,
+        signed_in,
+        d.tls.as_ref(),
+        d.stall_after,
+        secrets,
+        runtime,
+    )?;
     let objects = objects::Objects {
         store: store.clone(),
         runtime: runtime.clone(),
@@ -203,7 +193,7 @@ fn target(
         &config.other_keys,
         config.changes,
     )
-    .map_err(|e| e.prefixed(&format!("delta table {location}")))?;
+    .map_err(|e| e.prefixed(&format!("delta table {name}")))?;
     // The protocol names no codec and no row group's size; a table names its files' size.
     let file_bytes = (committer.snapshot.metadata.property("delta.targetFileSize"))
         .and_then(size_bytes)
@@ -253,32 +243,58 @@ fn layout(
     Ok(Layout { format, partitioner })
 }
 
-/// A client of the workspace Unity Catalog `table` is in, signed in to as its service principal, for `whose` calls. It
-/// asks for credentials to do `operation`, and a table's credentials take at most `stall_after` to arrive.
-pub(crate) fn unity_catalog(
-    table: &UnityCatalogTable,
+/// The location of `table`, found through `signed_in` when Unity Catalog holds it, and the store it is in.
+pub(super) fn opened(
+    table: &DeltaTable,
+    signed_in: Option<&UnityCatalog>,
+    tls: Option<&Tls>,
+    stall_after: Duration,
+    secrets: &HeldSecrets,
+    runtime: &Arc<tokio::runtime::Runtime>,
+) -> Result<(Location, Arc<dyn ObjectStore>), IoError> {
+    let what = format!("delta table {}", table.name());
+    let (location, grant) = match table.unity_catalog.as_ref().zip(signed_in) {
+        None => (table.location.clone(), None),
+        Some((unity, signed_in)) => {
+            let (location, grant) = unity_table(signed_in.clone(), unity).map_err(|e| e.prefixed(&what))?;
+            (location, Some(grant))
+        }
+    };
+    let root = Location::parse(&location).map_err(|why| IoError::rejected(format!("{what}: {why}")))?;
+    let store = root.open(&table.storage, grant, tls, stall_after, secrets, runtime)?;
+    Ok((root, store))
+}
+
+/// A client of the workspace `table` is in, signed in to as its service principal, for `whose` calls. `None` when Unity
+/// Catalog does not hold it. It asks for credentials to do `operation`, and a table's credentials take at most
+/// `stall_after` to arrive.
+pub(super) fn signed_in(
+    table: &DeltaTable,
     whose: &str,
     operation: Operation,
     stall_after: Duration,
     secrets: &HeldSecrets,
-) -> Result<UnityCatalog, IoError> {
+) -> Result<Option<UnityCatalog>, IoError> {
+    let Some(table) = &table.unity_catalog else {
+        return Ok(None);
+    };
     let secret = crate::io::held(secrets, &table.client_secret, whose, "client secret")?;
     // The connector's TLS is for storage: one trusting a private CA would refuse the workspace's certificate.
     let agent = crate::io::http::agent(crate::io::http::agent_config(None, secrets)?);
     // A sign-in and a call each take at most half a stall, so asking for credentials takes at most one.
-    Ok(UnityCatalog::new(
+    Ok(Some(UnityCatalog::new(
         &table.workspace,
         table.client_id.clone(),
         secret,
         operation,
         agent,
         stall_after / 2,
-    ))
+    )))
 }
 
 /// The root of the Unity Catalog table `table`, and what Unity Catalog vends for its storage, the credentials renewed
 /// before they expire. `catalog` is the provider's own: a put may need fresh credentials at any time.
-pub(crate) fn unity_table(
+fn unity_table(
     mut catalog: UnityCatalog,
     table: &UnityCatalogTable,
 ) -> Result<(String, objects::CatalogGrant), IoError> {
@@ -2764,10 +2780,12 @@ mod tests {
         meta["schemaString"] = json!(schema);
         table.put(1, &[json!({"metaData": meta})]);
         let config = DeltaDestinationConfig {
-            location: String::new(),
-            unity_catalog: None,
+            table: DeltaTable {
+                location: String::new(),
+                unity_catalog: None,
+                storage: crate::io::settings::S3Access::default(),
+            },
             partition_by: Vec::new(),
-            storage: crate::io::settings::S3Access::default(),
             compression: crate::io::settings::Compression::None,
             in_flight: 1,
             max_object_bytes: 1024,

@@ -141,8 +141,8 @@ hears lists the source. Once neither is true, the leader forgets the
 assignment and its progress, so its store holds what is deployed rather than
 all that ever was. A source that comes back afterwards, by a new deploy or a
 rollback, starts afresh, and one that keeps what it reads reads it all again. A
-Delta table deleted and created again at the same place is a new table, and its
-source starts afresh.
+Delta or Iceberg table deleted and created again at the same place is a new
+table, and its source starts afresh.
 
 A table a destination maintains is assigned the same way, by the destination
 and the table's location. Every worker writing it lists it while it has the

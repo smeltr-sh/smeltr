@@ -15,7 +15,7 @@ import {
   type Api,
   type Leader,
 } from '../fleet';
-import { DELTA_FIELDS, DELTA_LOCATION, DELTA_OBJECTS, FakeS3 } from '../buckets';
+import { DELTA_BUCKET, DELTA_LOCATION, FakeS3, ICEBERG_BUCKETS, ORDERS_FIELDS } from '../buckets';
 import { pasted, recordsOf } from '../samples';
 import { openRowMenu } from '../moves/admin';
 import { openSettings, pill, pillDests, routeFrom, showExceptions } from '../moves/routes';
@@ -4097,7 +4097,7 @@ test('A10: a Delta source fills its columns from the table and is saved as the l
   api,
   fleet,
 }) => {
-  const store = await FakeS3.start(new Map([DELTA_OBJECTS]));
+  const store = await FakeS3.start(new Map([DELTA_BUCKET]));
   try {
     await fleet.startWorker(leader, api, 'default', 'w1');
 
@@ -4145,7 +4145,7 @@ test('A10: a Delta source fills its columns from the table and is saved as the l
         location: DELTA_LOCATION,
         endpoint: store.url,
         region: 'us-east-1',
-        fields: DELTA_FIELDS,
+        fields: ORDERS_FIELDS,
         start: { type: 'latest' },
         rewrittenFiles: 'skip',
       },
@@ -4154,6 +4154,71 @@ test('A10: a Delta source fills its columns from the table and is saved as the l
     await expect(admin.getByRole('button', { name: /^lake-orders\b/ })).toContainText(
       DELTA_LOCATION,
     );
+  } finally {
+    await store.stop();
+  }
+});
+
+// A10, sources and destinations from a form. An Iceberg source finds its table in a REST catalog, and a worker reads
+// its columns.
+test('A10: an Iceberg source fills its columns from the table and is saved as the leader accepts it', async ({
+  admin,
+  leader,
+  api,
+  fleet,
+}) => {
+  const store = await FakeS3.start(new Map(ICEBERG_BUCKETS));
+  try {
+    await fleet.startWorker(leader, api, 'default', 'w1');
+
+    await goto(admin, leader, '#/build/sources');
+    await admin.getByRole('button', { name: '+ Add source' }).click();
+    const dialog = admin.getByRole('dialog');
+    await dialog.getByRole('button', { name: /^Pull, one worker/ }).click();
+    await dialog.getByRole('button', { name: 'Iceberg', exact: true }).click();
+    await expect(dialog.getByRole('heading', { name: 'new Iceberg source' })).toBeVisible();
+    await dialog.getByRole('textbox', { name: /^id/ }).fill('lake-orders');
+    await dialog.getByRole('textbox', { name: /^catalog/ }).fill(`${store.url}/catalog`);
+    await dialog.getByRole('textbox', { name: /^namespace/ }).fill('shop');
+    await dialog.getByRole('textbox', { name: /^table/ }).fill('nothing');
+    await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+    await dialog.getByRole('textbox', { name: /^storage endpoint/ }).fill(store.url);
+    await dialog.getByRole('textbox', { name: /^storage region/ }).fill('us-east-1');
+
+    const read = dialog.getByRole('button', { name: 'Read columns' });
+    await read.click();
+    const failed = dialog.getByRole('alert');
+    await expect(failed).toContainText('there is no Iceberg table shop.nothing', {
+      timeout: 90_000,
+    });
+
+    await dialog.getByRole('textbox', { name: /^table/ }).fill('orders');
+    await read.click();
+    await expect(dialog.getByText(/^3 rows from w1 in /)).toBeVisible({ timeout: 90_000 });
+    await expect(failed).toBeHidden();
+    await expect(dialog.getByRole('cell', { name: 'c1@example.com' })).toBeVisible();
+    await admin.screenshot({ path: test.info().outputPath('iceberg-source-columns.png') });
+    await dialog.getByRole('combobox', { name: /^rewritten files/ }).selectOption('skip');
+    await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await admin.getByRole('button', { name: 'Save', exact: true }).click();
+    // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
+    await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+    const saved = await api.get(`/api/areas/shared${ON}`);
+    expect(saved.config.sources).toEqual([
+      {
+        id: 'lake-orders',
+        type: 'iceberg',
+        catalog: `${store.url}/catalog`,
+        namespace: 'shop',
+        table: 'orders',
+        endpoint: store.url,
+        region: 'us-east-1',
+        fields: ORDERS_FIELDS,
+        rewrittenFiles: 'skip',
+      },
+    ]);
   } finally {
     await store.stop();
   }

@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use super::expiry::ancestors;
 use super::metadata::{Snapshot, TableMetadata};
 use super::puffin::{self, Blob, BlobMetadata};
-use super::table::ReadFailure;
+use super::read::ReadFailure;
 use crate::io::files::DataFile;
 use crate::io::sketch::Sketch;
 
