@@ -1789,6 +1789,17 @@ impl FileWriter {
         open.map_or(0, |open| open.codec_bytes) + self.sketching.bytes()
     }
 
+    /// The most that [`FileWriter::codec_bytes`] returns for this file: what it returns when its variants are shredded into
+    /// the most columns allowed.
+    pub(crate) fn most_codec_bytes(&self) -> usize {
+        let Opening { file, props, .. } = &self.opening;
+        let converted = (ArrowSchemaConverter::new().with_coerce_types(props.coerce_types()))
+            .convert(file)
+            .expect("a writable schema");
+        let shredded = self.opening.shredding.map_or(0, |shredding| shredding.columns);
+        columns_bytes(&converted, props) + columns_codec_bytes(shredded, props) + self.sketching.bytes()
+    }
+
     /// Ends the row group in progress and hands back every byte written so far and not yet taken. Empty if nothing is
     /// in progress and nothing is pending.
     pub(crate) fn take_row_group(&mut self) -> Vec<u8> {
@@ -2694,6 +2705,7 @@ pub(crate) mod tests {
         w.write(&rows(&schema, &["a"]));
         let filter = 1 << 20;
         assert_eq!(w.codec_bytes(), filter);
+        assert_eq!(w.most_codec_bytes(), filter);
         assert_eq!(codec_bytes(&schema, &options), filter, "counted before a file opens");
         let held = w.open.as_ref().unwrap().writer.memory_size();
         assert!(held >= filter, "the writer holds {held}");
@@ -4819,6 +4831,8 @@ pub(crate) mod tests {
         };
         writer.write_batch(batch(&[3], &[r#"{"a":"three"}"#]));
         assert_eq!(writer.codec_bytes(), 0, "its columns are not chosen yet");
+        let most = columns_codec_bytes(3 + 10, &Compression::Zstd(3).into());
+        assert_eq!(writer.most_codec_bytes(), most);
         writer.write_batch(batch(&[1], &[r#"{"a":"one"}"#]));
         let codecs = columns_codec_bytes(5, &Compression::Zstd(3).into());
         assert_eq!(

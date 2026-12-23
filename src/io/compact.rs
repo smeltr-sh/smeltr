@@ -444,8 +444,9 @@ impl<K: Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>> Rewrite
         )?;
         let mut held = objects.memory.grant();
         let mut size = 0;
-        // The row group in progress, and in the upload the one before it and a part that is not full yet.
-        let file_holds = 2 * writer.row_group_room().min(most_of_row_group(&objects.memory)) + PART_BYTES;
+        // The row group in progress and its codecs, and in the upload the one before it and a part that is not full yet.
+        let row_group = writer.row_group_room().min(most_of_row_group(&objects.memory));
+        let file_holds = 2 * row_group + writer.most_codec_bytes() + PART_BYTES;
         let write = |batch: RecordBatch| {
             writer.write_batch(batch);
             if writer.row_group_room() == 0 || writer.in_progress_bytes() >= most_of_row_group(&objects.memory) {
@@ -1278,7 +1279,7 @@ mod tests {
                 bytes: row_group << 20,
                 uncompressed: false,
             };
-            let codec = &crate::io::settings::Compression::Snappy.into();
+            let codec = &crate::io::settings::Compression::Zstd(3).into();
             let written = rewrite
                 .write(FileWriter::of_table(schema.clone(), codec, &[], None, row_groups))
                 .unwrap();
@@ -1289,7 +1290,7 @@ mod tests {
         let found = [(64, 128, 4), (64, 1, 4), (64, 128, 1)].map(|(mib, group, columns)| merged(mib, group, columns));
         assert_eq!(
             found,
-            [2, 5, 6],
+            [2, 4, 6],
             "smaller row groups or fewer columns leave room for more files"
         );
     }
