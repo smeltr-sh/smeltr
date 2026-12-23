@@ -144,7 +144,7 @@ export interface SqlRead extends SqlConnection {
   fields: SqlField[];
   /** Absent is 60. */
   pollIntervalSecs?: number;
-  /** The most rows one poll reads by a position, and every poll sends. Absent is 5000. */
+  /** The most rows a poll reads by a position, and the most an Every poll result may hold. Absent is 100,000. */
   batch?: number;
 }
 
@@ -572,7 +572,7 @@ export const LIMITS = {
   ackDeadlineSecs: { min: 1, max: 600, default: 60 },
   maxDeliveries: { min: 1, max: 1000, default: 5 },
   pollIntervalSecs: { min: 1, default: 60 },
-  sqlBatch: { min: 1, max: 100_000, default: 5000 },
+  sqlBatch: { min: 1, max: 100_000, default: 100_000 },
 } as const;
 
 /** What the HTTP, Prometheus and OTLP destinations share: each POSTs to its url over the HTTP destination core. */

@@ -305,7 +305,7 @@ fn every_operator_route_refuses_an_anonymous_caller() {
         .filter_map(|(method, path)| {
             // A sample value for each parameter: the gate answers before any handler reads one.
             let path: String = (path.split('/'))
-                .map(|part| if part.starts_with([':', '*']) { "x" } else { part })
+                .map(|part| if part.starts_with('{') { "x" } else { part })
                 .collect::<Vec<_>>()
                 .join("/");
             let url = format!("{}{path}", leader.base);
@@ -893,6 +893,16 @@ fn a_refusal_the_framework_answers_wears_the_envelope() {
             ("POST", "/api/auth/login", json, vec![b' '; (2 << 20) + 1]),
             413,
         ),
+        (
+            "a body a close may leave out, sent broken",
+            ("POST", "/api/branches/work/close", json, b"{".to_vec()),
+            400,
+        ),
+        (
+            "a body a deploy may leave out, sent broken",
+            ("POST", "/api/branches/work/deploy", json, b"{".to_vec()),
+            400,
+        ),
         // A signed-in person's body is read past it, so this one is answered for its shape.
         (
             "a person's body past sign-in's limit",
@@ -1098,7 +1108,7 @@ impl FakeModel {
                 }),
             )
             .route(
-                "/v1/models/:id",
+                "/v1/models/{id}",
                 axum::routing::get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
                     let holds = if id.contains("haiku") { 200_000 } else { MODEL_CONTEXT };
                     axum::Json(serde_json::json!({"type": "model", "id": id, "max_input_tokens": holds}))
@@ -1184,8 +1194,8 @@ impl FakeModel {
     }
 
     /// "ok" to the check made when AI agents are turned on. To an agent's turn, one call: when the person said
-    /// "read back <path>", a read of that path, its query split from it; otherwise a write when the person said "write", and a
-    /// read when not; then, given its result, the status it came back with.
+    /// "read back <path>", a read of that path, its query split from it; otherwise a close when the person said "close", a
+    /// write when they said "write", and a read when neither; then, given its result, the status it came back with.
     fn answer(body: &serde_json::Value) -> serde_json::Value {
         let text = |text: String| {
             serde_json::json!({
@@ -1216,6 +1226,10 @@ impl FakeModel {
                     .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
                     .collect();
                 serde_json::json!({"method": "GET", "path": path, "query": query})
+            }
+            // Closing takes a body or none, and this sends none.
+            None if asked.contains("close") => {
+                serde_json::json!({"method": "POST", "path": "/api/branches/agent-work/close"})
             }
             None if asked.contains("write") => serde_json::json!({
                 "method": "PUT", "path": "/api/areas/shared/pipelines/p1", "query": {"branch": "agent-work"},
@@ -1378,6 +1392,43 @@ fn turn_ended(leader: &Leader, op: &Operator, id: &str) -> serde_json::Value {
         (body["conversation"]["running"] == false).then(|| body["conversation"].clone())
     })
     .unwrap_or_else(|late| panic!("{late}"))
+}
+
+/// A route whose body is optional takes an agent's call that has none.
+#[test]
+fn an_agents_call_with_no_body_reaches_a_route_that_takes_one_or_none() {
+    let leader = start("agent-no-body");
+    let op = operator(&leader);
+    let model = FakeModel::start();
+    agents_on(&leader, &op, &model);
+    let (status, _) = leader.put_as(
+        &op,
+        "/api/me/agent-permissions",
+        serde_json::json!({ "administrator": false, "default": "editor" }),
+    );
+    assert_eq!(status, 200);
+    let (status, saved) = leader.put_as(
+        &op,
+        "/api/areas/shared/pipelines/p1?branch=agent-work",
+        serde_json::json!({ "id": "p1", "name": "p1", "steps": [] }),
+    );
+    assert_eq!(status, 200, "{saved}");
+    let (status, opened) = leader.post_as(
+        &op,
+        "/api/branches/agent-work/open",
+        serde_json::json!({ "title": "Add p1", "description": "" }),
+    );
+    assert_eq!(status, 200, "{opened}");
+
+    let (_, started) = leader.post_as(
+        &op,
+        "/api/agent/conversations",
+        serde_json::json!({ "message": "Please close the change." }),
+    );
+    let read = turn_ended(&leader, &op, started["id"].as_str().unwrap());
+    let result = &read["items"][2];
+    assert_eq!(result["kind"], "result", "{read}");
+    assert!(result["output"].as_str().unwrap().starts_with("200\n"), "{read}");
 }
 
 /// A person's agent calls the API through the gate as them, held to what they let it use, and its conversation

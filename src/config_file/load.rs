@@ -37,7 +37,7 @@ pub use shared::*;
 
 /// Structural resolution only: every reference resolves, every id is unique, every bound holds. Expression text
 /// passes through verbatim and is never compiled here, so a pipeline whose expressions don't compile still loads —
-/// on purpose, so `/api/areas/:area/preview/pipeline` can list which pipeline that is rather than refuse the whole
+/// on purpose, so `/api/areas/{area}/preview/pipeline` can list which pipeline that is rather than refuse the whole
 /// file. Reach for [`super::validate`] instead when the question is "does this bundle actually run": that is what
 /// compiles every pipeline and is what every save path goes through.
 pub fn load_str(json: &str) -> Result<super::LoadedSystem, LoadError> {

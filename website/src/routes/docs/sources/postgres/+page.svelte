@@ -7,7 +7,7 @@ ${examples.postgresSource.query}
 ) AS q
 WHERE q."event_id" > $1
 ORDER BY q."event_id"
-LIMIT 5000`;
+LIMIT 100000`;
 </script>
 
 <SqlSourceGuide

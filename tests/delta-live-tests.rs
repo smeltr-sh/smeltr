@@ -665,3 +665,40 @@ fn live_twenty_workers_create_a_table_change_it_and_commit_at_once() {
         },
     );
 }
+
+/// Twenty workers each add a column of their own to one table at once: each change waits its turn, and none gives up.
+#[test]
+fn live_twenty_workers_each_add_a_column_at_once() {
+    live::each_s3("live_twenty_workers_each_add_a_column_at_once", |s3| {
+        live::bucket(s3, BUCKET);
+        let root = unique("columns");
+        let plan = |fields: &str| {
+            harness::compile_ok(vec![harness::code(
+                0,
+                &format!("{fields} Object.assign($, json(_raw));"),
+            )])
+        };
+        let first = plan("n: i64;");
+        let mut d = s3_table(s3, &root, &[], &first);
+        deliver(d.as_mut(), 1, rows(&first, &[r#"{"n":1}"#]));
+
+        let plans: Vec<Plan> = (0..20).map(|i| plan(&format!("n: i64; c{i}: str;"))).collect();
+        harness::at_once(plans, |plan| {
+            let d = s3_table(s3, &root, &[], &plan);
+            d.prepare(&rows(&plan, &[r#"{"n":2}"#])).expect("its column added");
+        });
+
+        let versions = keys(s3, &format!("{root}/_delta_log/"))
+            .into_iter()
+            .filter(|k| k.ends_with(".json"))
+            .count() as u64;
+        let schema = (0..versions)
+            .flat_map(|v| commit(s3, &root, v))
+            .filter_map(|a| Some(a.get("metaData")?["schemaString"].as_str()?.to_string()))
+            .next_back()
+            .unwrap();
+        for i in 0..20 {
+            assert!(schema.contains(&format!(r#""name":"c{i}""#)), "c{i} in {schema}");
+        }
+    });
+}
