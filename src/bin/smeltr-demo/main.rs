@@ -716,7 +716,6 @@ fn app(service: Service) -> Router {
         .route("/schema-findings", post(schema_findings))
         .route("/diff", post(diff))
         // The leader's own reads, whose question is in the query. The site passes on a POST alone.
-        .route("/docs", post(docs::list))
         .route("/docs/page", post(docs::page))
         .layer(DefaultBodyLimit::max(BODY_LIMIT_BYTES))
         .with_state(service)

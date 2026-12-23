@@ -147,8 +147,8 @@ pub fn need(method: &Method, path: &str) -> Need {
         | (Method::GET | Method::HEAD, ["worker-groups"])
         | (Method::GET | Method::HEAD, ["system"]) => Need::Somewhere(Level::Viewer),
 
-        // What a person lets their own agent use.
-        (Method::GET | Method::HEAD | Method::PUT, ["me", "agent-permissions"]) => Need::Anyone,
+        // What a person lets their own agent use, and what they tell it to do.
+        (Method::GET | Method::HEAD | Method::PUT, ["me", "agent-permissions" | "agent-instructions"]) => Need::Anyone,
         // The models a person picks from for their agent.
         (Method::GET | Method::HEAD, ["agent", "models"]) => Need::Anyone,
         // A person's conversations with their agent, which their handlers keep to the person.

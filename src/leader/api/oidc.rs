@@ -897,8 +897,8 @@ pub(crate) struct PutSettings {
     client_id: String,
     /// `None` keeps the stored secret while the issuer and client id stay the same; empty removes it.
     client_secret: Option<String>,
-    #[serde(default)]
-    groups_claim: String,
+    /// `None` keeps the stored name; empty goes back to [`DEFAULT_GROUPS_CLAIM`].
+    groups_claim: Option<String>,
 }
 
 /// The settings as stored, with `refused` beside them when a write was: the form shows what to correct.
@@ -941,14 +941,18 @@ async fn write_settings(auth: &Auth, actor: Actor, request: PutSettings) -> Enve
 
 async fn write(auth: &Auth, actor: Actor, request: PutSettings) -> Result<(), Refusal> {
     let invalid = |why: &str| Err(Refusal::invalid(why));
+    let _one_at_a_time = auth.settings_writes.lock().await;
+    let store = auth.store.clone();
+    let was = blocking(move || Settings::read(store.as_ref())).await?;
     let settings = Settings {
         enabled: request.enabled,
         issuer: request.issuer.trim().to_string(),
         client_id: request.client_id.trim().to_string(),
         client_secret: None,
-        groups_claim: match request.groups_claim.trim() {
-            "" => DEFAULT_GROUPS_CLAIM.to_string(),
-            claim => claim.to_string(),
+        groups_claim: match request.groups_claim.as_deref().map(str::trim) {
+            None => was.groups_claim.clone(),
+            Some("") => DEFAULT_GROUPS_CLAIM.to_string(),
+            Some(claim) => claim.to_string(),
         },
     };
     let (issuer, client_id) = (&settings.issuer, &settings.client_id);
@@ -965,9 +969,6 @@ async fn write(auth: &Auth, actor: Actor, request: PutSettings) -> Result<(), Re
         return invalid("a client secret is at most 4096 bytes");
     }
 
-    let _one_at_a_time = auth.settings_writes.lock().await;
-    let store = auth.store.clone();
-    let was = blocking(move || Settings::read(store.as_ref())).await?;
     let secret = SecretSave::sent(
         request.client_secret,
         *issuer != was.issuer || *client_id != was.client_id,

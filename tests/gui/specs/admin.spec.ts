@@ -790,7 +790,7 @@ test('AI agents turned on under System offer the agent screens', async ({ admin 
   try {
     await admin.getByRole('button', { name: /^signed in as / }).click();
     await expect(admin.getByRole('button', { name: 'Sign out' })).toBeVisible();
-    await expect(admin.getByRole('button', { name: 'Agent permissions' })).toHaveCount(0);
+    await expect(admin.getByRole('button', { name: 'My agent' })).toHaveCount(0);
     await admin.keyboard.press('Escape');
 
     await openAdmin(admin, 'System');
@@ -816,7 +816,7 @@ test('AI agents turned on under System offer the agent screens', async ({ admin 
     await expect(admin.getByRole('button', { name: 'replace the API key' })).toBeVisible();
 
     await admin.getByRole('button', { name: /^signed in as / }).click();
-    await expect(admin.getByRole('button', { name: 'Agent permissions' })).toBeVisible();
+    await expect(admin.getByRole('button', { name: 'My agent' })).toBeVisible();
     await expect(admin.getByRole('button', { name: 'Agent', exact: true })).toHaveCount(0);
   } finally {
     await model.stop();
@@ -917,13 +917,16 @@ test('a person sets what their agent may use from their name', async ({ admin, a
   await agentsOn(api);
   await admin.reload();
   await admin.getByRole('button', { name: /^signed in as / }).click();
-  await admin.getByRole('button', { name: 'Agent permissions' }).click();
-  await expect(admin.getByRole('heading', { name: 'Agent permissions' })).toBeVisible();
+  await admin.getByRole('button', { name: 'My agent' }).click();
+  await expect(admin.getByRole('heading', { name: 'My agent' })).toBeVisible();
+  const permissions = admin.getByRole('form', { name: /^Permissions\b/ });
   await expect(admin.getByRole('combobox', { name: /^Every area\b/ })).toHaveValue('viewer');
 
+  const save = permissions.getByRole('button', { name: 'Save', exact: true });
+  await expect(save).toHaveCount(0);
   await admin.getByRole('combobox', { name: 'shared level' }).selectOption('editor');
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByRole('status')).toHaveText('agent permissions saved');
+  await save.click();
+  await expect(save).toHaveCount(0);
   expect(await api.get('/api/me/agent-permissions')).toEqual({
     ok: true,
     errors: [],
@@ -934,8 +937,8 @@ test('a person sets what their agent may use from their name', async ({ admin, a
 
   await admin.getByRole('checkbox', { name: 'Your agent is an administrator' }).check();
   await expect(admin.getByRole('combobox', { name: /^Every area\b/ })).toHaveCount(0);
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByRole('status')).toHaveText('agent permissions saved');
+  await save.click();
+  await expect(save).toHaveCount(0);
   expect(await api.get('/api/me/agent-permissions')).toEqual({
     ok: true,
     errors: [],
@@ -943,6 +946,45 @@ test('a person sets what their agent may use from their name', async ({ admin, a
     default: 'viewer',
     areas: { shared: 'editor' },
   });
+});
+
+test('an administrator instructs every agent, and a person adds instructions for their own', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  const model = await FakeModel.start();
+  try {
+    await agentsOn(api, model);
+    await goto(admin, leader, '#/admin/system/agents');
+    await admin.reload();
+    const everyAgents = admin.getByRole('textbox', { name: /^For every agent\b/ });
+    await everyAgents.fill('Map every source to ECS.');
+    await admin.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(admin.getByRole('button', { name: 'Discard', exact: true })).toBeDisabled();
+
+    await admin.getByRole('button', { name: /^signed in as / }).click();
+    await admin.getByRole('button', { name: 'My agent' }).click();
+    const instructions = admin.getByRole('form', { name: 'Instructions' });
+    await expect(instructions.getByText('Map every source to ECS.')).toBeVisible();
+    const save = instructions.getByRole('button', { name: 'Save', exact: true });
+    await expect(save).toHaveCount(0);
+    const own = instructions.getByRole('textbox', { name: /^Yours\b/ });
+    await own.fill('é'.repeat(8 * 1024 + 1));
+    await expect(instructions.getByText('16 KiB or less')).toBeVisible();
+    await expect(save).toBeDisabled();
+    await own.fill('Answer in French.');
+    await save.click();
+    await expect(save).toHaveCount(0);
+    expect(await api.get('/api/me/agent-instructions')).toEqual({
+      ok: true,
+      errors: [],
+      instructions: 'Answer in French.',
+      administratorInstructions: 'Map every source to ECS.',
+    });
+  } finally {
+    await model.stop();
+  }
 });
 
 test('a summary the model writes part way through a turn is shown, and the agent carries on from it', async ({

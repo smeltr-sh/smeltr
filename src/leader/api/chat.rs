@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::core::time::now_millis;
 use crate::leader::access::ByAgent;
-use crate::leader::agent::{self, Answer, ApiCall, Ended, Host};
+use crate::leader::agent::{self, Answer, ApiCall, Ended, Host, Instructions};
 use crate::leader::blocking;
 use crate::leader::docs::snippet;
 use crate::leader::envelope::Envelope;
@@ -411,7 +411,7 @@ async fn begin(
             None => Credential::Session(presented_token(headers, auth.origin.cookie_name()).unwrap_or_default()),
         },
         stop,
-        person: crate::leader::auth::hash_secret(&actor.id),
+        account: actor.id.clone(),
         picked,
     };
     tokio::spawn(async move {
@@ -443,8 +443,7 @@ async fn end(slot: &Slot, turn: impl Future<Output = Result<Ended, String>>) {
 }
 
 async fn turn(host: &Turned, turns: Vec<Turn>, said: Vec<Said>) -> Result<Ended, String> {
-    let (model, asking) = client(host, &turns).await?;
-    let system = agent::system_prompt(&CATALOG);
+    let (model, system, asking) = client(host, &turns).await?;
     agent::run(model.as_ref(), host, &CATALOG, &system, turns, said, &asking).await
 }
 
@@ -452,8 +451,8 @@ async fn turn(host: &Turned, turns: Vec<Turn>, said: Vec<Said>) -> Result<Ended,
 async fn fresh(host: &Turned, turns: Vec<Turn>, summarize: bool) -> Result<Ended, String> {
     let fresh = match summarize {
         true => {
-            let (model, asking) = client(host, &turns).await?;
-            agent::summarize(model.as_ref(), &agent::system_prompt(&CATALOG), turns, &asking).await?
+            let (model, system, asking) = client(host, &turns).await?;
+            agent::summarize(model.as_ref(), &system, turns, &asking).await?
         }
         false => Fresh {
             summary: None,
@@ -464,14 +463,16 @@ async fn fresh(host: &Turned, turns: Vec<Turn>, summarize: bool) -> Result<Ended
     Ok(Ended::Answered)
 }
 
-/// The model a run of the conversation `turns` asks, and how.
-async fn client(host: &Turned, turns: &[Turn]) -> Result<(Box<dyn model::Model>, agent::Asking), String> {
-    let store = host.auth.store.clone();
-    let mut endpoint = blocking(move || Settings::read(store.as_ref()))
-        .await
-        .map_err(|e| e.to_string())?
-        .endpoint()
-        .ok_or("AI agents are not turned on")?;
+/// The model a run of the conversation `turns` asks, the system prompt it is asked under, and how it is asked.
+async fn client(host: &Turned, turns: &[Turn]) -> Result<(Box<dyn model::Model>, String, agent::Asking), String> {
+    let (store, account) = (host.auth.store.clone(), host.account.clone());
+    let read = blocking(move || Ok::<_, StoreError>((Settings::read(&store)?, store.agent_instructions_of(&account)?)));
+    let (settings, person) = read.await.map_err(|e| e.to_string())?;
+    let mut endpoint = settings.endpoint().ok_or("AI agents are not turned on")?;
+    let instructions = Instructions {
+        administrator: settings.instructions,
+        person,
+    };
     // What was picked, else what made the last answer, else the administrator's model and the provider's effort.
     let last = last_answer(turns);
     let effort = host.picked.effort.or(last.and_then(|r| r.effort));
@@ -487,9 +488,10 @@ async fn client(host: &Turned, turns: &[Turn]) -> Result<(Box<dyn model::Model>,
     let asking = agent::Asking {
         effort,
         cache_key: Some(host.conversation.clone()),
-        person: Some(host.person.clone()),
+        person: Some(crate::leader::auth::hash_secret(&host.account)),
     };
-    Ok((model::model(endpoint)?, asking))
+    let system = agent::system_prompt(&CATALOG, &instructions);
+    Ok((model::model(endpoint)?, system, asking))
 }
 
 /// How much of its model's context the conversation fills: what the last request read and wrote, or since a fresh
@@ -526,8 +528,8 @@ struct Turned {
     slot: Slot,
     credential: Credential,
     stop: Arc<AtomicBool>,
-    /// The person's account id, hashed.
-    person: String,
+    /// The person's account id.
+    account: String,
     picked: Picked,
 }
 

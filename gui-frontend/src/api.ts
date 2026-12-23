@@ -5786,6 +5786,20 @@ export function putAgentPermissions(
   return accountCall('/api/me/agent-permissions', json('PUT', permissions));
 }
 
+/** What a person tells their own agent to do in every conversation, and what the administrator tells everyone's. */
+export type AgentInstructionsDto = {
+  instructions: string;
+  administratorInstructions: string;
+};
+
+export function getAgentInstructions(): Promise<AgentInstructionsDto> {
+  return readJson('/api/me/agent-instructions');
+}
+
+export function putAgentInstructions(instructions: string): Promise<{ ok: true } | AccountRefusal> {
+  return accountCall('/api/me/agent-instructions', json('PUT', { instructions }));
+}
+
 // -- what belongs to the leader rather than to a person ----------------------
 
 /** The General tab of Admin -> System: this leader's own build. */
@@ -5910,6 +5924,8 @@ export interface AgentSettingsDto {
   keepDays: number;
   /** The tokens the model's context holds. */
   contextTokens: number;
+  /** What the administrator tells every person's agent to do. */
+  instructions: string;
 }
 
 export type AgentSettingsResult = {
@@ -5932,6 +5948,7 @@ export function putAgentSettings(req: {
   apiKey?: string;
   keepDays?: number;
   contextTokens?: number;
+  instructions?: string;
 }): Promise<AgentSettingsResult | AccountRefusal> {
   return accountCall('/api/settings/agent', json('PUT', req));
 }
@@ -6470,20 +6487,6 @@ export interface DocsPageDto {
   sections: DocsSectionDto[];
 }
 
-/** A section a search matched. `section` is the id to open it at, empty for the page's opening. */
-export interface DocsHitDto {
-  path: string;
-  title: string;
-  section: string;
-  heading: string;
-  /** Markdown, cut around the first word that matched. */
-  snippet: string;
-}
-
 export function docsPage(path: string): Promise<DocsPageDto> {
   return readJson(`/api/docs/page?whole=true&path=${encodeURIComponent(path)}`);
-}
-
-export async function searchDocs(query: string): Promise<DocsHitDto[]> {
-  return (await readJson<{ hits: DocsHitDto[] }>(`/api/docs?q=${encodeURIComponent(query)}`)).hits;
 }

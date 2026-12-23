@@ -729,8 +729,7 @@ function drilledInto(route: Route, names: PipelineNames): Crumb[] {
  * always the page itself. A pipeline is named from `names`. */
 export function trail(route: Route, names: PipelineNames = {}): Crumb[] {
   // What belongs to the person signed in sits under no tab, so its trail is the page alone.
-  if (route.tab === 'me')
-    return [{ label: route.page === 'agent' ? 'Agent' : 'Agent permissions' }];
+  if (route.tab === 'me') return [{ label: route.page === 'agent' ? 'Agent' : 'My agent' }];
   const tabLabel = TABS.find((t) => t.tab === route.tab)!.label;
   const sectionLabel = SECTION_OF[route.page];
   const crumbs: Crumb[] = [
