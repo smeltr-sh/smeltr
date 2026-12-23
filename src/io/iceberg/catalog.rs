@@ -401,8 +401,9 @@ impl Catalog {
         }
     }
 
-    /// Creates the table with `schema`, and `spec` and the sort order `order`, whose source ids are `schema`'s field ids. The catalog may assign
-    /// ids of its own: the answer's metadata is the table. A table another writer created first is loaded instead.
+    /// Creates the table with `schema`, and with `spec` and the sort order `order`, whose source ids are `schema`'s field
+    /// ids. The catalog may assign ids of its own: the answer's metadata is the table. A table another writer created
+    /// first is loaded instead.
     pub(crate) fn create_table(
         &mut self,
         namespace: &[String],

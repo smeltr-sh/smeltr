@@ -679,9 +679,9 @@ pub struct Tables {
     pub open: Opener,
 }
 
-/// Opens the table with this name for rows of a record type. It is asked for the bloom
-/// filters and the sort order listed before any file is written. A rejection refuses the table's rows until the next
-/// commit; any other error holds their batch, which egress hands over again.
+/// Opens the table with this name for rows of a record type. A table it creates has the bloom filters and the sort order
+/// listed. A rejection refuses the table's rows until the next commit; any other error holds their batch, which egress
+/// hands over again.
 pub type Opener = Box<dyn Fn(&str, &DataType, &ListedColumns) -> Result<Target, IoError> + Send + Sync>;
 
 /// One table the destination writes: how its rows become files, where the files go, and how they are committed.

@@ -32,6 +32,12 @@ pub(crate) fn order(metadata: &TableMetadata, id: i32, schema: &Schema, table: &
     SortOrder { id, keys }
 }
 
+/// Every sort order in the table's metadata.
+fn declared(metadata: &TableMetadata) -> impl Iterator<Item = &Value> {
+    let orders = metadata.other.get("sort-orders").and_then(Value::as_array);
+    orders.into_iter().flatten()
+}
+
 /// The sort order a table is first given: by each of `columns` of `schema`, the first before the rest, ascending with
 /// its nulls first.
 pub(crate) fn ascending(columns: &[String], schema: &Schema) -> Result<Value, String> {
@@ -47,25 +53,13 @@ pub(crate) fn ascending(columns: &[String], schema: &Schema) -> Result<Value, St
 
 /// Whether the table has a sort order, or had one that was since removed.
 pub(crate) fn was_given(metadata: &TableMetadata) -> bool {
-    let mut orders = metadata
-        .other
-        .get("sort-orders")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten();
-    orders.any(|order| order["order-id"] != UNSORTED)
+    declared(metadata).any(|order| order["order-id"] != UNSORTED)
 }
 
 /// Whether the table's files are to be sorted as `order` says, whatever its id there.
 pub(crate) fn is_default(metadata: &TableMetadata, order: &Value) -> bool {
     let id = default_id(metadata);
-    let mut orders = metadata
-        .other
-        .get("sort-orders")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten();
-    orders.any(|held| held["order-id"] == id && held["fields"] == order["fields"])
+    declared(metadata).any(|held| held["order-id"] == id && held["fields"] == order["fields"])
 }
 
 #[derive(Deserialize)]
@@ -102,8 +96,7 @@ fn keys(metadata: &TableMetadata, id: i32, schema: &Schema) -> Result<Arc<[SortK
     if id == UNSORTED {
         return Ok(Arc::default());
     }
-    let orders = metadata.other.get("sort-orders").and_then(Value::as_array);
-    let declared = (orders.into_iter().flatten())
+    let declared = declared(metadata)
         .find(|order| order["order-id"] == id)
         .ok_or_else(|| format!("the table has no sort order {id}"))?;
     let declared = Declared::deserialize(declared).map_err(|e| format!("sort order {id}: {e}"))?;

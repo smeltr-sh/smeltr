@@ -175,7 +175,7 @@ fn target(
         secrets,
         runtime,
     )?;
-    let mut committer = IcebergCommitter::new(
+    let committer = IcebergCommitter::new(
         catalog,
         d,
         config,
@@ -191,7 +191,6 @@ fn target(
         },
     )
     .map_err(refused)?;
-    committer.ask(&config.listed);
     assemble(config, record, committer, store)
 }
 
@@ -1286,8 +1285,9 @@ impl IcebergCommitter {
         let mut kept = false;
         let set = self.change(|table| {
             let order = sort::ascending(columns, table.schema().ok_or("the table has no current schema")?)?;
-            kept = !sort::is_default(table, &order) && (sort::was_given(table) || !evolves);
-            if kept || sort::is_default(table, &order) {
+            let held = sort::is_default(table, &order);
+            kept = !held && (sort::was_given(table) || !evolves);
+            if held || kept {
                 return Ok(None);
             }
             // So that of two workers that give the table an order, the first to commit does.
