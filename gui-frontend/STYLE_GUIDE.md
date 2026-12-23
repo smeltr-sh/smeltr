@@ -244,7 +244,9 @@ no help at all.
   ancestor can clip it, and Escape and click-away come from the platform.
   It explains only the thing it sits beside, usually in one sentence, and
   never repeats another `?` or explains something else on the page. It holds
-  `<code>` and emphasis. A field's opens with **Required.** or **Optional.**,
+  `<code>` and emphasis. Add no docs link of your own: `Help.svelte` adds
+  **Read more** under the text, which opens the docs (`gui-design.md`, Docs).
+  A field's opens with **Required.** or **Optional.**,
   and an optional one says what empty does where nobody could guess it.
 - **Critical.** An instruction that must be read before acting: data is
   lost, a step cannot be undone, a condition blocks the task.

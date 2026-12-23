@@ -1,5 +1,6 @@
 // The docs panel's state (`DocsPanel.svelte`), and which docs page each part of the GUI opens in it.
 
+import { getContext, setContext } from 'svelte';
 import { destinations, sources } from '../../website/src/lib/docs-nav/connections';
 import { docsGroups, pagesOf, type Group } from '../../website/src/lib/docs-nav/nav';
 import type { DocsPageDto, DocsSectionDto } from './api';
@@ -8,9 +9,10 @@ import type { Route } from './nav';
 /** Where the docs are published. A docs link holds its address there, so it also opens in a tab of its own. */
 export const SITE = 'https://smeltr.sh';
 
-/** A place in the docs: a page, and a section of it by id. Coming back to one restores how far it was scrolled,
- * and unfolds On this page (`toc`) if it was unfolded. */
-type Place = { path: string; section: string; scroll?: number; toc?: boolean };
+/** A place in the docs: a page, and a section of it by id, or a setting of it by its name in the file. Where the page
+ * has no entry for the setting, the place is the section. Coming back to one restores how far it was scrolled, and
+ * unfolds On this page (`toc`) if it was unfolded. */
+type Place = { path: string; section: string; setting?: string; scroll?: number; toc?: boolean };
 
 /** What the panel shows. It lives here rather than in the panel because the panel is drawn afresh when a dialog opens
  * over the page: everything outside an open dialog is inert, so the dialog draws the panel itself. */
@@ -28,11 +30,11 @@ class Docs {
   /** The open dialogs, the topmost last. */
   dialogs = $state.raw<string[]>([]);
 
-  /** Opens `to`, `/docs/<page>` or `/docs/<page>#<section>`. */
-  open(to: string) {
+  /** Opens `to`, `/docs/<page>` or `/docs/<page>#<section>`, at its entry for `setting` where it has one. */
+  open(to: string, setting?: string) {
     if (this.at) this.trail = [...this.trail, this.at];
     const [path, section = ''] = to.split('#');
-    this.show({ path, section });
+    this.show({ path, section, setting });
   }
 
   /** Closes the panel if it shows `to`. Otherwise opens `to`. */
@@ -64,12 +66,13 @@ class Docs {
 
 export const docs = new Docs();
 
-/** What a click on a docs link does: the page opens in the panel, unless the click asks for a tab. */
-export function follow(e: MouseEvent) {
+/** What a click on a docs link does: the page opens in the panel, at its entry for `setting` where one is given,
+ * unless the click asks for a tab. */
+export function follow(e: MouseEvent, setting?: string) {
   const link = (e.target as Element).closest('a')?.href ?? '';
   if (!link.startsWith(`${SITE}/docs`) || e.ctrlKey || e.metaKey || e.shiftKey) return;
   e.preventDefault();
-  docs.open(link.slice(SITE.length));
+  docs.open(link.slice(SITE.length), setting);
 }
 
 /** The sidebar group that holds the page at `path`. */
@@ -85,6 +88,24 @@ export function sectionText(path: string, section: DocsSectionDto): string {
     .replace(/(?:^[ \t]*!\[.*\s*)+.*$/gm, '')
     .replaceAll('](/', `](${SITE}/`)
     .replaceAll('](#', `](${SITE}${path}#`);
+}
+
+/** The id in the panel of the entry for `setting`, which no heading has. A setting inside another, `outer.inner`, is
+ * described in the outer setting's entry. */
+export function settingId(setting: string): string {
+  return `setting:${setting.split('.')[0]}`;
+}
+
+/** What the panel can open at: each section, and in one that lists settings, each setting. A setting's entry starts
+ * with its name as code, then two spaces (`SettingsTable.svelte`, by way of `docs-markdown.js`). */
+export function partsOf(page: DocsPageDto): { id: string; text: string }[] {
+  return page.sections.flatMap((s) => {
+    const [opening, ...settings] = sectionText(page.path, s).split(/^(?=`[^`\n]+` {2})/m);
+    return [
+      { id: s.id, text: opening },
+      ...settings.map((text) => ({ id: settingId(text.split('`')[1]), text })),
+    ];
+  });
 }
 
 /** A search hit's snippet, which is cut from Markdown, as plain text. Its heading is left out: the hit shows it. */
@@ -107,7 +128,7 @@ const PAGE_DOCS: {
   issues: '/docs/troubleshooting',
   metrics: '/docs/logs-metrics',
   logs: '/docs/logs-metrics',
-  graph: '/docs',
+  graph: '/docs/map',
   destinations: '/docs/destinations',
   samples: '/docs/capture-sample',
   tests: '/docs/steps#verify',
@@ -135,13 +156,13 @@ const PAGE_DOCS: {
     sessions: '/docs/accounts#sessions',
     certificates: '/docs/certificates#source',
     git: '/docs/git/external-host',
-    agents: '/docs',
+    agents: '/docs/agent#turn-on',
     license: '/docs',
     alerts: '/docs/operations#alerts',
     logging: '/docs/operations#logs',
   },
-  'agent-permissions': '/docs',
-  agent: '/docs',
+  'agent-permissions': '/docs/agent#permissions',
+  agent: '/docs/agent#ask',
 };
 
 /** The docs of a page of the GUI. */
@@ -157,4 +178,18 @@ export function docsOfType(noun: string, type: string): string {
       ? sources.find((k) => k.id === type)
       : destinations.find((k) => k.type === type);
   return kind?.href ?? `/docs/${noun}s`;
+}
+
+const PATH = Symbol('docs path');
+
+/** Makes `path` the docs of everything drawn inside this component. While `path` is undefined, the surrounding
+ * component's docs apply. */
+export function provideDocs(path: () => string | undefined) {
+  const around = docsHere();
+  setContext(PATH, () => path() ?? around());
+}
+
+/** The docs of where this component is drawn, or undefined where the panel cannot open. */
+export function docsHere(): () => string | undefined {
+  return getContext<(() => string | undefined) | undefined>(PATH) ?? (() => undefined);
 }

@@ -6,7 +6,14 @@
   let { path }: { path: string } = $props();
 </script>
 
-<a class="link" href="{SITE}{path}" onclick={follow}>Docs</a>
+<a
+  class="link"
+  href="{SITE}{path}"
+  onclick={(e) => {
+    e.stopPropagation();
+    follow(e);
+  }}>Docs</a
+>
 
 <style>
   a {

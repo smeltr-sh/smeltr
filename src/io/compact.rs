@@ -71,7 +71,7 @@ pub(crate) fn rewrites<P: Ord, F>(
 
 /// How a file's column is found among the table's, and what a column the file lacks reads as: the value `initial`
 /// holds as one row under its key, or null when it holds none. Delta finds a column by its physical name, and a
-/// lacking column reads as null, but a materialized partition column as its partition value. Iceberg finds it by its
+/// lacking column reads as null, but a partition column as its partition value. Iceberg finds it by its
 /// field id, and a lacking column reads as its initial default.
 #[derive(Debug)]
 pub(crate) enum By {
