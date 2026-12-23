@@ -2,6 +2,7 @@
 // the unknown-path fallback and the separate worker protocol.
 import { readFileSync } from 'node:fs';
 import catalog from '../src/lib/operator-api.json' with { type: 'json' };
+import openapi from '../src/lib/openapi.json' with { type: 'json' };
 
 const read = (file) => readFileSync(new URL('../../src/leader/' + file, import.meta.url), 'utf8');
 const oidc = read('api/oidc.rs');
@@ -34,7 +35,10 @@ for (const file of ['api.rs', 'api/certificates.rs', 'api/acme.rs']) {
 for (const op of catalog) {
   const name = op.method + ' ' + op.path;
   if (!routed.delete(name)) throw Error('Duplicate or stale API entry: ' + name);
-  if (!op.summary || !op.access) throw Error('Missing description or permission: ' + name);
+  // An operation on the leader's route list has its permission from there.
+  const listed = openapi.paths[op.path.replace(/[:*](\w+)/g, '{$1}')]?.[op.method.toLowerCase()];
+  if (!op.summary || !(listed ?? op.access))
+    throw Error('Missing description or permission: ' + name);
 }
 if (routed.size) throw Error('Undocumented API operations: ' + [...routed].join(', '));
 console.log('Checked ' + catalog.length + ' API operations against the leader router.');

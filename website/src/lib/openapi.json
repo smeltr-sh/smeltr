@@ -1,0 +1,2430 @@
+{
+  "components": {
+    "schemas": {
+      "AnswerApiError": {
+        "properties": {
+          "assignmentIndex": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "field": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "function": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerFunctionId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "item": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerItemRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "pipeline": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rule": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "span": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerSpan"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "step": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "pipeline",
+          "function",
+          "step",
+          "assignmentIndex",
+          "item",
+          "field",
+          "rule",
+          "span",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AnswerAssignmentDto": {
+        "additionalProperties": false,
+        "properties": {
+          "expr": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "expr"
+        ],
+        "type": "object"
+      },
+      "AnswerBranchOut": {
+        "properties": {
+          "base": {
+            "type": "string"
+          },
+          "behind": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "change": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerChangeOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "commits": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "head": {
+            "type": "string"
+          },
+          "lastSave": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "push": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerPushOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "touches": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "head",
+          "base",
+          "lastSave",
+          "commits",
+          "behind",
+          "touches"
+        ],
+        "type": "object"
+      },
+      "AnswerChangeOut": {
+        "properties": {
+          "author": {
+            "type": "string"
+          },
+          "authorId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "opened": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "state",
+          "title",
+          "description",
+          "opened",
+          "updated",
+          "reason",
+          "author"
+        ],
+        "type": "object"
+      },
+      "AnswerCompoundTypeDto": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "of": {
+                "$ref": "#/components/schemas/AnswerDataTypeDto"
+              },
+              "type": {
+                "const": "array",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "of"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "fields": {
+                "items": {
+                  "$ref": "#/components/schemas/AnswerFieldDto"
+                },
+                "type": "array"
+              },
+              "open": {
+                "type": "boolean"
+              },
+              "type": {
+                "const": "struct",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "fields"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "format": {
+                "type": "string"
+              },
+              "type": {
+                "const": "datetime",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "format"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "AnswerConflict": {
+        "properties": {
+          "base": {
+            "type": "string"
+          },
+          "now": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "base"
+        ],
+        "type": "object"
+      },
+      "AnswerConflict2": {
+        "properties": {
+          "base": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "main": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "work": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "path",
+          "base",
+          "main",
+          "work"
+        ],
+        "type": "object"
+      },
+      "AnswerConflicts": {
+        "properties": {
+          "conflicts": {
+            "items": {
+              "$ref": "#/components/schemas/AnswerConflict2"
+            },
+            "type": "array"
+          },
+          "main": {
+            "type": "string"
+          },
+          "work": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "main",
+          "work",
+          "conflicts"
+        ],
+        "type": "object"
+      },
+      "AnswerCustomPatternDto": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "pattern": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "pattern"
+        ],
+        "type": "object"
+      },
+      "AnswerDataTypeDto": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "$ref": "#/components/schemas/AnswerCompoundTypeDto"
+          }
+        ]
+      },
+      "AnswerFieldDto": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "$ref": "#/components/schemas/AnswerDataTypeDto"
+          }
+        },
+        "required": [
+          "name",
+          "type"
+        ],
+        "type": "object"
+      },
+      "AnswerFunctionId": {
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "AnswerGroupProblem": {
+        "properties": {
+          "group": {
+            "type": "string"
+          },
+          "why": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "group",
+          "why"
+        ],
+        "type": "object"
+      },
+      "AnswerItemRef": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "section": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "section",
+          "id"
+        ],
+        "type": "object"
+      },
+      "AnswerMatchKindDto": {
+        "enum": [
+          "exact",
+          "cidr",
+          "regex"
+        ],
+        "type": "string"
+      },
+      "AnswerMultiplicityDto": {
+        "enum": [
+          "best",
+          "first",
+          "all"
+        ],
+        "type": "string"
+      },
+      "AnswerParserKindDto": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "splitDots": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "json",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "splitDots": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "cef",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "delimiter": {
+                "type": "string"
+              },
+              "rebuild": {
+                "type": "boolean"
+              },
+              "splitDots": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "csv",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "delimiter"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kvSep": {
+                "type": "string"
+              },
+              "nextKey": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "pairSep": {
+                "type": "string"
+              },
+              "quote": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "rebuild": {
+                "type": "boolean"
+              },
+              "splitDots": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "keyValue",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "pairSep",
+              "kvSep",
+              "quote"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "splitDots": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "xml",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "customPatterns": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/AnswerCustomPatternDto"
+                },
+                "type": "array"
+              },
+              "patterns": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "splitDots": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "grok",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "patterns",
+              "customPatterns"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "AnswerPipelineDto": {
+        "additionalProperties": false,
+        "properties": {
+          "folder": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "produces": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "steps": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/AnswerStepDto"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "steps"
+        ],
+        "type": "object"
+      },
+      "AnswerPushOut": {
+        "properties": {
+          "hostTip": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AnswerRenamePairDto": {
+        "additionalProperties": false,
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
+      "AnswerSpan": {
+        "properties": {
+          "end": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "start": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "start",
+          "end"
+        ],
+        "type": "object"
+      },
+      "AnswerStepDto": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "condition": {
+                "type": "string"
+              },
+              "else": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/AnswerStepDto"
+                },
+                "type": "array"
+              },
+              "id": {
+                "type": "string"
+              },
+              "then": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/AnswerStepDto"
+                },
+                "type": "array"
+              },
+              "type": {
+                "const": "if",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "condition",
+              "then",
+              "else"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              },
+              "type": {
+                "const": "comment",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "assignments": {
+                "items": {
+                  "$ref": "#/components/schemas/AnswerAssignmentDto"
+                },
+                "type": "array"
+              },
+              "disabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "filter": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "type": {
+                "const": "eval",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "filter",
+              "disabled",
+              "assignments"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "type": "string"
+              },
+              "disabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "filter": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "type": {
+                "const": "code",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "filter",
+              "disabled",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "condition": {
+                "type": "string"
+              },
+              "disabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "filter": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "type": {
+                "const": "drop",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "filter",
+              "disabled",
+              "condition"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "disabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "filter": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "pairs": {
+                "items": {
+                  "$ref": "#/components/schemas/AnswerRenamePairDto"
+                },
+                "type": "array"
+              },
+              "type": {
+                "const": "rename",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "filter",
+              "disabled",
+              "pairs"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "disabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "fields": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "filter": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "type": {
+                "const": "remove",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "filter",
+              "disabled",
+              "fields"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "declared": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/AnswerFieldDto"
+                },
+                "type": "array"
+              },
+              "disabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "filter": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "input": {
+                "type": "string"
+              },
+              "into": {
+                "default": "$",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/AnswerParserKindDto"
+              },
+              "type": {
+                "const": "parser",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "filter",
+              "disabled",
+              "input",
+              "into",
+              "kind",
+              "declared"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "disabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "filter": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "input": {
+                "type": "string"
+              },
+              "into": {
+                "default": "$",
+                "type": "string"
+              },
+              "keyColumn": {
+                "default": "",
+                "type": "string"
+              },
+              "matchKind": {
+                "$ref": "#/components/schemas/AnswerMatchKindDto"
+              },
+              "multiplicity": {
+                "$ref": "#/components/schemas/AnswerMultiplicityDto",
+                "default": "best"
+              },
+              "outputs": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "table": {
+                "type": "string"
+              },
+              "type": {
+                "const": "lookup",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "filter",
+              "disabled",
+              "input",
+              "table",
+              "matchKind",
+              "multiplicity",
+              "keyColumn",
+              "into",
+              "outputs"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "disabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "field": {
+                "type": "string"
+              },
+              "filter": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "keepParentFields": {
+                "default": false,
+                "type": "boolean"
+              },
+              "type": {
+                "const": "unroll",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "filter",
+              "disabled",
+              "field",
+              "keepParentFields"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "disabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "filter": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "pipeline": {
+                "type": "string"
+              },
+              "type": {
+                "const": "call",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "filter",
+              "disabled",
+              "pipeline"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "AssignmentDto": {
+        "additionalProperties": false,
+        "properties": {
+          "expr": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "expr"
+        ],
+        "type": "object"
+      },
+      "CompoundTypeDto": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "of": {
+                "$ref": "#/components/schemas/DataTypeDto"
+              },
+              "type": {
+                "const": "array",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "of"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "fields": {
+                "items": {
+                  "$ref": "#/components/schemas/FieldDto"
+                },
+                "type": "array"
+              },
+              "open": {
+                "type": "boolean"
+              },
+              "type": {
+                "const": "struct",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "fields"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "format": {
+                "type": "string"
+              },
+              "type": {
+                "const": "datetime",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "format"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "CustomPatternDto": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "pattern": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "pattern"
+        ],
+        "type": "object"
+      },
+      "DataTypeDto": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "$ref": "#/components/schemas/CompoundTypeDto"
+          }
+        ]
+      },
+      "FieldDto": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "$ref": "#/components/schemas/DataTypeDto"
+          }
+        },
+        "required": [
+          "name",
+          "type"
+        ],
+        "type": "object"
+      },
+      "MatchKindDto": {
+        "enum": [
+          "exact",
+          "cidr",
+          "regex"
+        ],
+        "type": "string"
+      },
+      "MultiplicityDto": {
+        "enum": [
+          "best",
+          "first",
+          "all"
+        ],
+        "type": "string"
+      },
+      "ParserKindDto": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "splitDots": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "json",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "splitDots": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "cef",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "delimiter": {
+                "type": "string"
+              },
+              "rebuild": {
+                "type": "boolean"
+              },
+              "splitDots": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "csv",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "delimiter"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kvSep": {
+                "type": "string"
+              },
+              "nextKey": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "pairSep": {
+                "type": "string"
+              },
+              "quote": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "rebuild": {
+                "type": "boolean"
+              },
+              "splitDots": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "keyValue",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "pairSep",
+              "kvSep"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "splitDots": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "xml",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "customPatterns": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/CustomPatternDto"
+                },
+                "type": "array"
+              },
+              "patterns": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "splitDots": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "grok",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "patterns"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "RenamePairDto": {
+        "additionalProperties": false,
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
+      "StepDto": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "condition": {
+                "type": "string"
+              },
+              "else": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/StepDto"
+                },
+                "type": "array"
+              },
+              "id": {
+                "type": "string"
+              },
+              "then": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/StepDto"
+                },
+                "type": "array"
+              },
+              "type": {
+                "const": "if",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "condition"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              },
+              "type": {
+                "const": "comment",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "assignments": {
+                "items": {
+                  "$ref": "#/components/schemas/AssignmentDto"
+                },
+                "type": "array"
+              },
+              "disabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "filter": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "type": {
+                "const": "eval",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "assignments"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "type": "string"
+              },
+              "disabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "filter": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "type": {
+                "const": "code",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "condition": {
+                "type": "string"
+              },
+              "disabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "filter": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "type": {
+                "const": "drop",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "condition"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "disabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "filter": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "pairs": {
+                "items": {
+                  "$ref": "#/components/schemas/RenamePairDto"
+                },
+                "type": "array"
+              },
+              "type": {
+                "const": "rename",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "pairs"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "disabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "fields": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "filter": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "type": {
+                "const": "remove",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "fields"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "declared": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/FieldDto"
+                },
+                "type": "array"
+              },
+              "disabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "filter": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "input": {
+                "type": "string"
+              },
+              "into": {
+                "default": "$",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/ParserKindDto"
+              },
+              "type": {
+                "const": "parser",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "input",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "disabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "filter": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "input": {
+                "type": "string"
+              },
+              "into": {
+                "default": "$",
+                "type": "string"
+              },
+              "keyColumn": {
+                "default": "",
+                "type": "string"
+              },
+              "matchKind": {
+                "$ref": "#/components/schemas/MatchKindDto"
+              },
+              "multiplicity": {
+                "$ref": "#/components/schemas/MultiplicityDto",
+                "default": "best"
+              },
+              "outputs": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "table": {
+                "type": "string"
+              },
+              "type": {
+                "const": "lookup",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "input",
+              "table",
+              "matchKind",
+              "outputs"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "disabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "field": {
+                "type": "string"
+              },
+              "filter": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "keepParentFields": {
+                "default": false,
+                "type": "boolean"
+              },
+              "type": {
+                "const": "unroll",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "field"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "disabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "filter": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "pipeline": {
+                "type": "string"
+              },
+              "type": {
+                "const": "call",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "pipeline"
+            ],
+            "type": "object"
+          }
+        ]
+      }
+    },
+    "securitySchemes": {
+      "csrf": {
+        "in": "header",
+        "name": "x-smeltr-csrf",
+        "type": "apiKey"
+      },
+      "key": {
+        "scheme": "bearer",
+        "type": "http"
+      },
+      "session": {
+        "in": "cookie",
+        "name": "__Host-smeltr_session",
+        "type": "apiKey"
+      }
+    }
+  },
+  "info": {
+    "title": "Smeltr operator API",
+    "version": "unreleased"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/areas/{area}/pipelines/{id}": {
+      "get": {
+        "description": "One pipeline's config, and the commit it was read at.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "area",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "at",
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "branch",
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "pipeline": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerPipelineDto"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "pipeline"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "pipeline": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerPipelineDto"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-smeltr-access": "Viewer in this area"
+      },
+      "put": {
+        "description": "Create or replace a pipeline by id on a branch, with its steps in the form GET returns them. The path's id wins over the body's.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "area",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "branch",
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-smeltr-base-commit",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "folder": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "produces": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "steps": {
+                    "default": [],
+                    "items": {
+                      "$ref": "#/components/schemas/StepDto"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "id",
+                  "name"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "conflict": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflict"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "conflict": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflict"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "x-smeltr-access": "Editor in this area"
+      }
+    },
+    "/api/branches": {
+      "get": {
+        "description": "Every branch except main, with its change, base and remote push state, filtered to what the caller sees.",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "approvePushes": {
+                      "type": "boolean"
+                    },
+                    "branches": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerBranchOut"
+                      },
+                      "type": "array"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "remote": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "branches",
+                    "approvePushes"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "approvePushes": {
+                      "type": "boolean"
+                    },
+                    "branches": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerBranchOut"
+                      },
+                      "type": "array"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "remote": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-smeltr-access": "Viewer in at least one area"
+      },
+      "post": {
+        "description": "Create a branch off main.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "doesNotLoad": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerGroupProblem"
+                      },
+                      "type": "array"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "startClashes": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerGroupProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "doesNotLoad": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerGroupProblem"
+                      },
+                      "type": "array"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "startClashes": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerGroupProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "x-smeltr-access": "Editor in at least one area"
+      }
+    }
+  }
+}

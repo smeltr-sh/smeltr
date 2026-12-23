@@ -6,6 +6,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::routing::{delete, get, patch, post, put};
 
+use crate::leader::api::route_list::Routes;
 use crate::leader::{self, AppState};
 
 pub(crate) mod accounts;
@@ -41,6 +42,7 @@ pub(crate) mod preview;
 pub(crate) mod query;
 pub(crate) mod remote;
 pub(crate) mod roles;
+pub(crate) mod route_list;
 pub(crate) mod schema;
 pub(crate) mod secrets;
 pub(crate) mod senders;
@@ -65,8 +67,6 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         .route("/api/areas/:area/stats", get(map::get_stats))
         .route("/api/branches/:name/deploy", post(branch::deploy_change))
         .route("/api/main/deploy", post(branch::deploy_commit))
-        // Here for `State<AppState>`: the listing says what of each branch the remote holds.
-        .route("/api/branches", get(branch::list_branches).post(branch::create_branch))
         // Here for `State<AppState>`: deleting one records who did, in the store.
         .route(
             "/api/branches/:name",
@@ -131,6 +131,7 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
                 crate::lookup::store::MAX_FILE_BYTES as usize,
             )),
         )
+        .merge(listed_stateful().router)
         .layer(axum::extract::DefaultBodyLimit::max(PEOPLE_BODY_LIMIT))
         .route_layer(axum::middleware::from_fn_with_state(
             auth.clone(),
@@ -194,12 +195,8 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         .route("/api/preview/schema-export", post(schema::export))
         .route("/api/preview/schema-standards", get(schema::standards))
         .route("/api/areas/:area/pipelines", get(config::list_pipelines))
-        .route(
-            "/api/areas/:area/pipelines/:id",
-            get(config::get_pipeline)
-                .put(config::put_pipeline)
-                .delete(config::delete_pipeline),
-        )
+        .merge(listed().router)
+        .route("/api/areas/:area/pipelines/:id", delete(config::delete_pipeline))
         .route("/api/areas/:area/pipelines/:id/export", get(export::export_pipeline))
         .route(
             "/api/areas/:area/pipelines/:id/export/contents",
@@ -278,6 +275,46 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         // Outermost, so every answer carries the browser hardening headers, the assets and the fallback included.
         .layer(axum::middleware::from_fn(gate::harden))
         .layer(axum::middleware::from_fn(gate::traced))
+}
+
+/// The listed routes that need nothing of the leader's state.
+fn listed() -> Routes<()> {
+    Routes::new().route(
+        "/api/areas/:area/pipelines/:id",
+        route_list::get(
+            "One pipeline's config, and the commit it was read at.",
+            config::get_pipeline,
+        )
+        .put(
+            "Create or replace a pipeline by id on a branch, with its steps in the form GET returns them. The path's id wins \
+             over the body's.",
+            config::put_pipeline,
+        ),
+    )
+}
+
+/// The listed routes that need `State<AppState>`.
+fn listed_stateful() -> Routes<AppState> {
+    Routes::new().route(
+        "/api/branches",
+        route_list::get(
+            "Every branch except main, with its change, base and remote push state, filtered to what the caller sees.",
+            branch::list_branches,
+        )
+        .post("Create a branch off main.", branch::create_branch),
+    )
+}
+
+/// Every route on the route list.
+pub(crate) fn listed_routes() -> Vec<route_list::Listed> {
+    let mut list = listed().list;
+    list.extend(listed_stateful().list);
+    list
+}
+
+/// The route list as an OpenAPI 3.1 document.
+pub fn openapi() -> serde_json::Value {
+    route_list::openapi(&listed_routes())
 }
 
 /// The public routes: signing in, signing out, and asking who you are. Never behind the gate -- a person with no

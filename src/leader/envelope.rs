@@ -334,7 +334,7 @@ impl From<&config_file::ValidationError> for Refusal {
 /// step tree assigns in document order; `step` is that step's own id, stable across a `call` step's inlining where
 /// `function` alone is not. `assignment_index` names the one eval assignment this came from, where the compiler or
 /// the bundle's validation knows it, and `field` the setting, where validation names one.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiError {
     pipeline: Option<String>,

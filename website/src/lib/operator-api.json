@@ -1187,7 +1187,6 @@
     "method": "GET",
     "path": "/api/areas/:area/pipelines/:id",
     "summary": "Read a pipeline by stable ID",
-    "access": "Viewer in this area",
     "result": {
       "pipeline": {
         "id": "parse",
@@ -1203,7 +1202,6 @@
     "method": "PUT",
     "path": "/api/areas/:area/pipelines/:id",
     "summary": "Create or replace a pipeline on the branch",
-    "access": "Editor in this area",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
@@ -1214,8 +1212,7 @@
     "result": {
       "commit": "REV"
     },
-    "note": "Send the whole pipeline. The path sets its ID. Preserve folder, steps and produces when renaming.",
-    "schema": "id: string, name: string, steps?: array, produces?: string[], folder?: string"
+    "note": "Send the whole pipeline. The path sets its ID. Preserve folder, steps and produces when renaming."
   },
   {
     "group": "configuration",
@@ -1993,7 +1990,6 @@
     "method": "GET",
     "path": "/api/branches",
     "summary": "List work branches and review state",
-    "access": "Viewer in at least one area",
     "result": {
       "branches": [],
       "approvePushes": false
@@ -2005,15 +2001,13 @@
     "method": "POST",
     "path": "/api/branches",
     "summary": "Create a work branch from main",
-    "access": "Editor in at least one area",
     "body": {
       "name": "rename-logs"
     },
     "result": {
       "head": "REV"
     },
-    "note": "Use the returned head as the first save’s base. A duplicate name can cause 409.",
-    "schema": "name: string"
+    "note": "Use the returned head as the first save’s base. A duplicate name can cause 409."
   },
   {
     "group": "deployment",

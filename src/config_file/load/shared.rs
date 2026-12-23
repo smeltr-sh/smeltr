@@ -72,7 +72,7 @@ impl From<String> for ValidationError {
 }
 
 /// One item of a bundle section that is a list: the section's name in the file, and the item's id.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct ItemRef {
     pub section: &'static str,
     pub id: String,

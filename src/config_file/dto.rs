@@ -18,6 +18,7 @@ pub use super::load::source::{KafkaSourceDto, MetricsSourceDto, S3ListSourceDto}
 use std::collections::BTreeMap;
 
 use crate::plan::fields::Signal;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// A credential a bundle names, never carries. A bare string names an environment variable on the worker's own host;
@@ -2128,7 +2129,7 @@ pub struct DeliverRuleDto {
 // -- pipelines ------------------------------------------------------------
 
 /// A pipeline, at the current version: one written before is brought to it as it is read (`upgrade`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, remote = "Self")]
 pub struct PipelineDto {
     pub id: String,
@@ -2182,7 +2183,7 @@ pub struct OnExceptionDto {
 /// `plan::config::Step` as one discriminated union. Every step carries an `id`. No two share one within a pipeline,
 /// counting every call's id and the steps its calls inline. Every `"type"` but `"if"` and `"comment"` also carries
 /// `filter` and `disabled`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum StepDto {
     If {
@@ -2299,21 +2300,21 @@ pub enum StepDto {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AssignmentDto {
     pub target: String,
     pub expr: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RenamePairDto {
     pub(crate) from: String,
     pub(crate) to: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum ParserKindDto {
     #[serde(rename_all = "camelCase")]
@@ -2374,7 +2375,7 @@ pub enum ParserKindDto {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CustomPatternDto {
     pub(crate) name: String,
@@ -2553,7 +2554,7 @@ impl std::fmt::Display for LookupPath {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum MatchKindDto {
     Exact,
@@ -2561,7 +2562,7 @@ pub enum MatchKindDto {
     Regex,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum MultiplicityDto {
     #[default]
@@ -2572,7 +2573,7 @@ pub enum MultiplicityDto {
 
 // -- shared: declared fields / DataType --------------------------------------
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FieldDto {
     pub(crate) name: String,
@@ -2581,7 +2582,7 @@ pub struct FieldDto {
 }
 
 /// A scalar is a bare lowercase string (`"i64"`); everything else is a tagged object.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum DataTypeDto {
     Scalar(String),
@@ -2591,7 +2592,7 @@ pub enum DataTypeDto {
 /// A type written as a tagged object rather than a bare scalar string: `Array`, `Struct`, or a `datetime` with the
 /// `parseTime` format its text arrives in (`{"type":"datetime","format":"%Y/%m/%d %H:%M:%S"}`). A bare `"datetime"`
 /// string is the auto-detected form. `plan::config::TimeSource` is the compiled form of either.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum CompoundTypeDto {
     Array {

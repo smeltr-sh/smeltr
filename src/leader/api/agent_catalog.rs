@@ -3,9 +3,17 @@
 //! Every gated route is here or in [`LEFT_OUT`], which a test holds to the router. What is left out is what an agent
 //! cannot send as a JSON request, and what is the person's own; the list is on [`LEFT_OUT`].
 
-use crate::leader::agent::Route;
+use std::sync::LazyLock;
 
-pub const CATALOG: &[Route] = &[
+use crate::leader::agent::Route;
+use crate::leader::api::{listed_routes, route_list};
+
+/// Every route the agent can call: those on the route list, and those not on it yet.
+pub static CATALOG: LazyLock<Vec<Route>> =
+    LazyLock::new(|| [route_list::for_agent(&listed_routes()), UNLISTED.to_vec()].concat());
+
+/// The routes not on the route list.
+const UNLISTED: &[Route] = &[
     // -- config --
     Route {
         method: "GET",
@@ -116,18 +124,6 @@ pub const CATALOG: &[Route] = &[
         body: "",
     },
     Route {
-        method: "GET",
-        path: "/api/areas/:area/pipelines/:id",
-        what: "One pipeline's config, and the commit it was read at. Query: branch, at.",
-        body: "",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/areas/:area/pipelines/:id",
-        what: "Create or replace a pipeline by id on a branch; the path's id wins. Query: branch.",
-        body: "{ id: string, name: string, steps: StepDto[] (the pipeline's steps, as GET returns them) }",
-    },
-    Route {
         method: "DELETE",
         path: "/api/areas/:area/pipelines/:id",
         what: "Delete a pipeline on a branch. Query: branch.",
@@ -200,18 +196,6 @@ pub const CATALOG: &[Route] = &[
         body: "{ source: SourceDto (an SQL source) }",
     },
     // -- branches and changes --
-    Route {
-        method: "GET",
-        path: "/api/branches",
-        what: "Every branch except main, with its change, base and remote push state, filtered to what the caller sees. No query.",
-        body: "",
-    },
-    Route {
-        method: "POST",
-        path: "/api/branches",
-        what: "Create a branch off main. No query.",
-        body: "{ name: string }",
-    },
     Route {
         method: "DELETE",
         path: "/api/branches/:name",

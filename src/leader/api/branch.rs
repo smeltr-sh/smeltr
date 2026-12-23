@@ -154,7 +154,7 @@ fn refused_to_change(access: &Access, data_dir: &Path, branch: &str, level: Leve
 
 // -- GET /api/branches ----------------------------------------------------
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchOut {
     name: String,
@@ -178,7 +178,7 @@ pub struct BranchOut {
 }
 
 /// Where a branch's latest save stands on the remote.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PushOut {
     /// `pushed`; `waiting`, not yet out or failed and to be tried again; or `refused`, the remote's branch having
@@ -192,7 +192,7 @@ pub struct PushOut {
 }
 
 /// A branch opened for review.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangeOut {
     /// `open` or `closed`.
@@ -230,7 +230,7 @@ impl From<git::Change> for ChangeOut {
     }
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub struct Branches {
     branches: Vec<BranchOut>,
     /// The remote this leader follows and pushes to.
@@ -432,12 +432,12 @@ fn findings_at(
 
 // -- POST /api/branches, DELETE /api/branches/:name -----------------------
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub struct CreateBranchRequest {
     name: String,
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchMutation {
     /// Where the branch starts, so an editor can send it as its base on the first save.
