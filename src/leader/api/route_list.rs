@@ -285,7 +285,7 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
             "schemas": schemas,
             "securitySchemes": {
                 "key": { "type": "http", "scheme": "bearer" },
-                "session": { "type": "apiKey", "in": "cookie", "name": "__Host-smeltr_session" },
+                "session": { "type": "apiKey", "in": "cookie", "name": super::gate::SECURE_COOKIE },
                 "csrf": { "type": "apiKey", "in": "header", "name": super::gate::CSRF_HEADER },
             },
         },
