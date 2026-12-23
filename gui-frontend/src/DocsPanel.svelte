@@ -5,28 +5,31 @@
   shows. On a narrow window it covers the page.
 -->
 <script lang="ts">
-  import { docsPage, searchDocs, type DocsHitDto } from './api';
+  import { docsPage } from './api';
   import CrossButton from './CrossButton.svelte';
-  import { docs, follow, groupOf, partsOf, settingId, SITE, snippetText } from './docs.svelte';
+  import { docs, follow, groupOf, partsOf, settingId, SITE } from './docs.svelte';
   import { reported } from './errors.svelte';
   import Markdown from './Markdown.svelte';
   import { firstLineText } from './markdown';
   import MenuIcon from './MenuIcon.svelte';
   import SearchBox from './SearchBox.svelte';
   import { docsGroups, pagesOf, type Link } from '../../website/src/lib/docs-nav/nav';
+  import { search, type Result } from '../../website/src/lib/docs-nav/pagefind';
 
-  /** How long after the last keystroke the leader is asked. */
+  /** How long after the last keystroke the search runs. */
   const SETTLE_MS = 150;
+  /** The most sections a result shows before the rest are folded. */
+  const SHOWN = 3;
 
   let panel = $state<HTMLElement>();
   let body = $state<HTMLElement>();
-  let hits = $state.raw<DocsHitDto[] | null>(null);
+  let results = $state.raw<Result[] | null>(null);
 
   const at = $derived(docs.at);
-  const words = $derived(docs.query.toLowerCase().split(/\s+/).filter(Boolean));
+  const query = $derived(docs.query.trim());
   const page = $derived(docs.page?.path === at?.path ? docs.page : null);
   const group = $derived(at ? groupOf(at.path) : undefined);
-  const reading = $derived(!words.length && !docs.contents);
+  const reading = $derived(!query && !docs.contents);
 
   $effect(() => {
     const path = at?.path;
@@ -37,15 +40,15 @@
   });
 
   $effect(() => {
-    const query = words.join(' ');
-    if (!query) {
-      hits = null;
+    const asked = query;
+    if (!asked) {
+      results = null;
       return;
     }
     let left = false;
     const timer = setTimeout(() => {
-      searchDocs(query).then((found) => {
-        if (!left) hits = found;
+      search(asked, 'docs').then((found) => {
+        if (!left) results = found;
       }, reported);
     }, SETTLE_MS);
     return () => {
@@ -81,10 +84,9 @@
     return `docs-${section}`;
   }
 
-  /** `text` in pieces, each a word searched for or what lies between two of them. */
-  function pieces(text: string): string[] {
-    const any = words.map((w) => w.replace(/[^\w\s]/g, '\\$&')).join('|');
-    return text.split(new RegExp(`(${any})`, 'i'));
+  /** The place in the docs that a search result's address names: the index holds the site's files, `/docs/x.html`. */
+  function placeOf(url: string): string {
+    return url.replace(/\.html(?=#|$)/, '');
   }
 
   /** Escape clears the search, then closes the panel, and never reaches the page or dialog beneath. */
@@ -156,26 +158,36 @@
     {/if}
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
     <div onclick={follow}>
-      {#if words.length}
-        {#each hits ?? [] as hit}
-          {@const kind = /^\/docs\/(sources|destinations)\//.test(hit.path)}
-          <a class="hit" href="{SITE}{hit.path}{hit.section && `#${hit.section}`}">
-            <b>
-              {#if kind}<span class="dim">{groupOf(hit.path)?.title}{' › '}</span>{/if}{hit.title}
-              {#if firstLineText(hit.heading) !== hit.title}<span class="dim">&rsaquo;</span>
-                {firstLineText(hit.heading)}{/if}
-            </b>
-            <span class="snippet"
-              >{#each pieces(snippetText(hit.snippet)) as piece, i}{#if i % 2}<mark>{piece}</mark
-                  >{:else}{piece}{/if}{/each}</span
-            >
-          </a>
+      {#if query}
+        {#each results ?? [] as result (result.url)}
+          {@const path = placeOf(result.url)}
+          {@const sections = result.sub_results.filter((s) => s.url.includes('#'))}
+          <div class="hit">
+            <a href="{SITE}{path}">
+              {#if /^\/docs\/(sources|destinations)\//.test(path)}<span class="dim"
+                  >{groupOf(path)?.title}{' › '}</span
+                >{/if}{result.meta.title}
+            </a>
+            <!-- Pagefind escapes the page's text before it adds its marks. -->
+            <p class="snippet">{@html result.excerpt}</p>
+            {#each sections.slice(0, SHOWN) as s (s.url)}
+              {@render entry({ href: placeOf(s.url), title: s.title })}
+            {/each}
+            {#if sections.length > SHOWN}
+              <details>
+                <summary
+                  >{sections.length - SHOWN} more matching section{sections.length > SHOWN + 1
+                    ? 's'
+                    : ''}</summary
+                >
+                {#each sections.slice(SHOWN) as s (s.url)}
+                  {@render entry({ href: placeOf(s.url), title: s.title })}
+                {/each}
+              </details>
+            {/if}
+          </div>
         {:else}
-          {#if hits}<p class="dim">
-              {words.length > 1
-                ? 'No single section contains all your search terms. Try fewer words or browse Contents.'
-                : 'No results. Try a different word or browse Contents.'}
-            </p>{/if}
+          {#if results}<p class="dim">No results. Try different words or browse Contents.</p>{/if}
         {/each}
       {:else if docs.contents}
         {@render entry({ href: '/docs', title: 'Overview' })}
@@ -313,25 +325,27 @@
   }
 
   .hit {
-    display: block;
-    padding: 0.6rem 0.4rem;
+    padding: 0.6rem 0;
     border-bottom: 1px solid var(--border);
-    color: var(--ink);
-    text-decoration: none;
   }
 
-  :is(.entry:not([aria-current]), .hit):hover {
+  .hit > a:first-child {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .entry:not([aria-current]):hover {
     background: color-mix(in oklab, var(--ink) 6%, transparent);
   }
 
   .snippet {
-    display: block;
-    margin-top: 0.2rem;
+    margin: 0.2rem 0;
     color: var(--dim);
+    overflow-wrap: anywhere;
     font-size: var(--text-note);
   }
 
-  mark {
+  .snippet :global(mark) {
     background: color-mix(in oklab, var(--accent) 25%, transparent);
     color: var(--ink);
   }

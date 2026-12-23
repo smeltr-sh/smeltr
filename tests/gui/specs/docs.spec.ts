@@ -46,17 +46,19 @@ test('a search opens the section it matched, and the contents any page', async (
   const search = panel(admin).getByRole('searchbox', { name: 'Search the docs' });
   await search.fill('roll back');
   await expect(panel(admin).locator('mark').first()).toBeVisible();
-  await panel(admin)
-    .getByRole('link', { name: /Roll back/ })
-    .first()
-    .click();
+  await panel(admin).locator('a[href$="/docs/review#rollback"]').click();
   await expect(admin.locator('#docs-rollback')).toBeInViewport();
   await expect(search).toHaveValue('');
 
-  await search.fill('qqqq');
-  await expect(panel(admin).getByText('No results. Try a different word')).toBeVisible();
-  await search.fill('qqqq kafka');
-  await expect(panel(admin).getByText('No single section contains all')).toBeVisible();
+  const first = panel(admin).locator('.hit').first();
+  await search.fill('settings');
+  await expect(first).toBeVisible();
+  await expect(first).not.toContainText('API reference');
+  await search.fill('API settings');
+  await expect(first).toContainText('API reference');
+  await expect(first.locator('.entry').first()).toContainText('/api/settings/');
+  await search.fill('!!!');
+  await expect(panel(admin).getByText('No results. Try different words')).toBeVisible();
   await search.press('Escape');
   await expect(search).toHaveValue('');
 

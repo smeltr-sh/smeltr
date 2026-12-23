@@ -809,8 +809,7 @@ export class DemoLeader {
       }
       if (within === '/lookups/columns' && q.get('type') === 'csv') return this.csvColumns(url);
       if (path === '/api/branches') return this.branches();
-      if (/^\/api\/docs(\/|$)/.test(path))
-        return this.ask(path.slice('/api'.length) + url.search, {});
+      if (path === '/api/docs/page') return this.ask(path.slice('/api'.length) + url.search, {});
       if (path === '/api/preview/schema-standards') return this.ask('/schemas/standards', {});
       if (within === '/tests' && branch) return this.tests(branch, scope, []);
       if (change?.[2] === 'tests') {

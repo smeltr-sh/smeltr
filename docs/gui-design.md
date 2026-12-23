@@ -521,7 +521,11 @@ with. They match its build, and reading them needs no internet access.
 - The panel stays open as the person moves around the GUI. A dialog
   draws the panel beside itself, since nothing behind a dialog can be used.
 - Its contents are the website sidebar's, from one list both read
-  (`website/src/lib/docs-nav`). Its search is the agent's, over `/api/docs`.
+  (`website/src/lib/docs-nav`).
+- Its search is the website's: the leader ships the website's search index, and
+  one function searches both. A result is a page, with its best matching sections
+  under it. The agent searches over `/api/docs`, since the index is read by
+  JavaScript that only a browser runs.
 - The panel shows no images. Each page links to its copy on the website.
 - On a narrow window the panel covers the page.
 

@@ -108,16 +108,6 @@ export function partsOf(page: DocsPageDto): { id: string; text: string }[] {
   });
 }
 
-/** A search hit's snippet, which is cut from Markdown, as plain text. Its heading is left out: the hit shows it. */
-export function snippetText(snippet: string): string {
-  return snippet
-    .replace(/^#+ .*$/gm, '')
-    .replace(/!?\[([^\]]*)\]\([^)]*\)?/g, '$1')
-    .replace(/[*`|]|-{3,}|\\(?=[^\w\s])/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 /** The docs of each page of the GUI, or of each tab of a page that has them. */
 const PAGE_DOCS: {
   [P in Route['page']]: Extract<Route, { page: P }> extends { section: infer S extends string }
