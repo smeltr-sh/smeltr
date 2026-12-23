@@ -1,13 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import {
-  docs,
-  docsFor,
-  docsOfType,
-  groupOf,
-  partsOf,
-  sectionText,
-  settingId,
-} from './docs.svelte';
+import { docs, docsFor, docsOfType, groupOf, partsOf, sectionText, settingId } from './docs.svelte';
 import { DESTINATION_TYPES } from './destinations';
 import { parseRoute } from './nav';
 import { SOURCE_TYPES } from './sources';
