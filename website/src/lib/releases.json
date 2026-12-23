@@ -410,7 +410,7 @@
           },
           {
             "text": "When you choose Run in a PostgreSQL or MySQL source's form, the run now stops if no row comes within 30 seconds. The form says so and keeps the columns the worker found. You can then change the query and run it again. Before, the form could keep waiting until you closed it.",
-            "prs": []
+            "prs": [1750]
           }
         ]
       },
