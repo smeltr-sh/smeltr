@@ -318,9 +318,13 @@ enum Status {
 /// subject and group, and the message where the channel takes it.
 fn summary(status: Status, body: &serde_json::Value) -> String {
     let label = serde_json::from_value::<Condition>(body["condition"].clone()).map_or("Issue", Condition::label);
+    let subject = body["subjectName"]
+        .as_str()
+        .or(body["subjectId"].as_str())
+        .unwrap_or_default();
     let mut line = match status {
-        Status::Raised => format!("{label}: {}", body["subjectId"].as_str().unwrap_or_default()),
-        Status::Cleared => format!("Cleared: {label}: {}", body["subjectId"].as_str().unwrap_or_default()),
+        Status::Raised => format!("{label}: {subject}"),
+        Status::Cleared => format!("Cleared: {label}: {subject}"),
         Status::Test => return "Test from Smeltr.".to_string(),
     };
     if let Some(group) = body["group"].as_str() {
@@ -899,6 +903,7 @@ mod tests {
             condition,
             subject_kind: SubjectKind::Source,
             subject_id: subject.into(),
+            subject_name: None,
             group: group.map(str::to_owned),
             severity: Severity::Failed,
             since_millis: Some(1_000),
@@ -1082,6 +1087,26 @@ mod tests {
             teams["attachments"][0]["content"]["body"][0]["text"],
             format!("Cleared: {line}")
         );
+    }
+
+    /// A pipeline's id is one nobody chose, so what a person reads names it, and what a program reads has both.
+    #[test]
+    fn an_alert_about_a_pipeline_names_it() {
+        let about = Warning {
+            subject_kind: SubjectKind::Pipeline,
+            subject_name: Some("Parse logins".into()),
+            ..warning(Condition::DeclaredFieldGone, "pipeline-2tj1hrww", Some("payments"))
+        };
+        let mut c = channel(None);
+        c.conditions = vec![Condition::DeclaredFieldGone];
+        let told = changes(&c, 5, &[about], &[]).raised;
+        let slack = webhook_body(Format::Slack, Status::Raised, &told[0], None);
+        let text = slack["text"].as_str().unwrap();
+        assert!(text.contains(": Parse logins in worker group payments"), "{text}");
+        assert!(!text.contains("pipeline-2tj1hrww"), "{text}");
+        let json = webhook_body(Format::GenericJson, Status::Raised, &told[0], None);
+        assert_eq!(json["subjectName"], "Parse logins");
+        assert_eq!(json["subjectId"], "pipeline-2tj1hrww");
     }
 
     #[test]

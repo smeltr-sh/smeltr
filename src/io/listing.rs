@@ -792,7 +792,7 @@ mod tests {
     use crate::io::PAYLOAD_RESERVE;
     use crate::io::Source;
     use crate::io::framing::Framing;
-    use crate::io::object_source::ObjectSource;
+    use crate::io::object_source::{Contents, ObjectSource};
     use crate::memory_bank::MemoryBank;
 
     impl Listing {
@@ -1804,7 +1804,7 @@ mod tests {
             Arc::new(listing),
             Box::new(move |_: &str| Ok(store.clone())),
             s.runtime.clone(),
-            Framing::Lines,
+            Contents::frames(Framing::Lines),
             HOUR,
             &MemoryBank::new(0),
             PAYLOAD_RESERVE,

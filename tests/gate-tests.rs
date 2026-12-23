@@ -2601,7 +2601,47 @@ fn an_administrators_key_changes_things_as_its_account() {
     assert_eq!(status, 200, "{body}");
     let events = leader.recorded(&op.session, |events| has(events, "role-put"));
     let put = events.iter().find(|e| e["action"] == "role-put").unwrap();
-    assert_eq!(put["actor"], id.as_str());
+    assert_eq!(put["actor"], "provisioner");
+    assert_eq!(put["actor_id"], id.as_str());
+}
+
+/// Every audited action on a capture says what was captured, with the capture's id in a field of its own, so its start
+/// and its end are told as one capture's.
+#[test]
+fn an_audited_capture_is_described_beside_its_id() {
+    let leader = start("captures-audited");
+    let op = operator(&leader);
+    let open = |path: &str, body: serde_json::Value| {
+        let (status, body) = leader.post_as(&op, path, body);
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    let source = serde_json::json!({ "id": "own-metrics", "type": "metrics", "bucketSeconds": 1 });
+    let started = open(
+        "/api/captures",
+        serde_json::json!({ "group": "default", "source": source }),
+    );
+    let started = started["session"].as_str().expect("a session").to_string();
+    open(&format!("/api/captures/{started}/stop"), serde_json::json!({}));
+    open(
+        "/api/captures/paste",
+        serde_json::json!({ "group": "default", "records": [{ "_raw": "a" }] }),
+    );
+    let (_, mine) = leader.get_as(&op.session, "/api/captures/mine");
+    let pasted = mine["capture"]["session"].as_str().expect("a session").to_string();
+    assert_eq!(leader.delete_as(&op, &format!("/api/captures/{pasted}")), 200);
+
+    let events = leader.recorded(&op.session, |events| has(events, "capture-discard"));
+    for (action, what, id) in [
+        ("capture-start", "default: source own-metrics", &started),
+        ("capture-stop", "default: source own-metrics", &started),
+        ("capture-paste", "default: pasted records", &pasted),
+        ("capture-discard", "default: pasted records", &pasted),
+    ] {
+        let event = events.iter().find(|e| e["action"] == action).expect(action);
+        assert!(event["subject"].starts_with(what), "{event:?}");
+        assert_eq!(&event["subject_id"], id, "{action}");
+    }
 }
 
 /// The three answers a worker's token has, and for the same reasons: never made, revoked, and a store that could
@@ -2917,7 +2957,7 @@ fn every_account_is_renamed_and_disabled_alike() {
     let count = |events: &[Recorded], action: &str| {
         events
             .iter()
-            .filter(|e| e["action"] == action && (e["subject"] == local.as_str() || e["subject"] == key.as_str()))
+            .filter(|e| e["action"] == action && e["subject"] == "same" && [&local, &key].contains(&&e["subject_id"]))
             .count()
     };
     leader.recorded(&op.session, |events| {

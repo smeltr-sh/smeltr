@@ -24,15 +24,22 @@ use futures_util::StreamExt;
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectStore};
 
+use arrow_array::{BooleanArray, RecordBatch};
+use arrow_schema::{Fields as ArrowFields, Schema as ArrowSchema};
+
 use crate::core::column::DataType;
+use crate::io::arrow_values;
 use crate::io::avro;
 use crate::io::avro::SchemaId;
 use crate::io::avro::container::Container;
+use crate::io::compact::{By, Input, Reading};
 use crate::io::framing::{Framed, Framer, Framing, unreadable};
+use crate::io::objects::Objects;
 use crate::io::pacer::Backoff;
 use crate::io::reads::Reads;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig, Tls};
+use crate::io::values::chunk;
 use crate::io::{
     BatchId, ChunkRows, IoError, Meta, PAYLOAD_RESERVE, PartitionLag, Progress, RecordChunk, Source, SourceColumn,
     SourceRecord, TopicPartition,
@@ -55,6 +62,9 @@ const AHEAD: usize = 8;
 /// one chunk, so a record longer than this still passes. Together with [`CHUNK`] and [`AHEAD`], it bounds a source's
 /// memory.
 const QUEUED: u64 = 4 * 1024 * 1024;
+
+/// The most of a table's rows made records at a time, which limits how many values are in memory at once.
+const ROWS_PER_CHUNK: usize = 1024;
 
 /// How long one GET may take before the object counts as unreadable.
 const GET_TIMEOUT: Duration = Duration::from_secs(60);
@@ -318,15 +328,12 @@ pub fn open(
         queue,
         stores,
         runtime,
-        config.framing.clone(),
+        Contents::of(config),
         config.visibility,
         sources,
         PAYLOAD_RESERVE,
     )?;
-    Ok(Box::new(match &config.avro {
-        Some(_) => source.reading_avro(),
-        None => source,
-    }))
+    Ok(Box::new(source))
 }
 
 /// The store a bucket is read from, built on its first object.
@@ -394,16 +401,67 @@ type Deleted = (usize, Vec<(String, String)>);
 /// Messages held, by this source's number for each. Shared with the thread that extends them.
 type HeldMap = Arc<Mutex<HashMap<u64, Held>>>;
 
+/// A table's data file, as its table reads it. The queue that announced the file gives this.
+pub struct TableFile {
+    /// The record's fields, each read from the column at its place in `schema`.
+    pub(crate) fields: Arc<[(String, DataType)]>,
+    /// The columns of `fields`, each of its type in `schema`, named at every depth as the table names them.
+    pub(crate) columns: ArrowFields,
+    /// The columns to read, as the table types them: one for each of `fields`, then any only `kept` asks for.
+    pub(crate) schema: Arc<ArrowSchema>,
+    pub(crate) by: By,
+    pub(crate) input: Input,
+    /// Which rows of a batch of `schema` to keep of those `input` does not delete, or None for all of them.
+    pub(crate) kept: Kept,
+}
+
+type Kept = Box<dyn Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>>;
+
+/// Answers how its table reads each data file a queue announces. Called on the file's fetch, so it may read the store.
+/// Asked again when a read that was refused room starts over, and must then give the same rows, since those already
+/// sent are skipped by count.
+pub type TableFiles = Arc<dyn Fn(&ObjectRef) -> Result<TableFile, String> + Send + Sync>;
+
+/// What an [`ObjectSource`] reads each object as.
+pub struct Contents(Kind);
+
+enum Kind {
+    /// Records, as this framing cuts them.
+    Frames(Framing),
+    /// An Avro container file, by the id the next object's schema is framed with. Each object's chunks carry its
+    /// schema, so the id need only tell apart the objects of one batch.
+    Avro(u32),
+    /// A table's data file, as this answers for it.
+    Table(TableFiles),
+}
+
+impl Contents {
+    /// What `config`'s source reads each object as.
+    pub fn of(config: &ObjectSourceConfig) -> Contents {
+        match &config.avro {
+            Some(_) => Contents(Kind::Avro(0)),
+            None => Contents::frames(config.framing.clone()),
+        }
+    }
+
+    /// Records, as `framing` cuts them.
+    pub fn frames(framing: Framing) -> Contents {
+        Contents(Kind::Frames(framing))
+    }
+
+    /// A table's data file, as `files` answers for it.
+    pub fn table(files: TableFiles) -> Contents {
+        Contents(Kind::Table(files))
+    }
+}
+
 /// The objects a [`Queue`] announces, as records.
 pub struct ObjectSource {
     queue: Arc<dyn Queue>,
     stores: Stores,
     built: HashMap<String, Arc<dyn ObjectStore>>,
     runtime: Arc<tokio::runtime::Runtime>,
-    framing: Framing,
-    /// Where each object is an Avro container file, read in place of `framing`: the id the next one's schema is framed
-    /// with. Each object's chunks carry its schema, so the id need only tell apart the objects of one batch.
-    avro: Option<u32>,
+    contents: Contents,
     visibility: Duration,
     held: HeldMap,
     /// Stops the thread that extends `held` when dropped, and that thread.
@@ -456,7 +514,7 @@ impl ObjectSource {
         queue: Arc<dyn Queue>,
         stores: Stores,
         runtime: Arc<tokio::runtime::Runtime>,
-        framing: Framing,
+        contents: Contents,
         visibility: Duration,
         sources: &Arc<MemoryBank>,
         reserved_record: u64,
@@ -476,8 +534,7 @@ impl ObjectSource {
             stores,
             built: HashMap::new(),
             runtime,
-            framing,
-            avro: None,
+            contents,
             visibility,
             held,
             keeper: Some((stop, thread)),
@@ -501,12 +558,6 @@ impl ObjectSource {
             receive_failing: Relog::default(),
             delete_failing: Relog::default(),
         })
-    }
-
-    /// This source reading each object as an Avro container file.
-    pub fn reading_avro(mut self) -> ObjectSource {
-        self.avro = Some(0);
-        self
     }
 
     /// Takes a receive that answered meanwhile, and deletes what is finished.
@@ -685,13 +736,14 @@ impl ObjectSource {
         };
         let path = Path::parse(&object.key).map_err(|e| format!("the key is no path the store can read: {e}"))?;
         let longest = longest_record(self.account.largest() as u64);
-        let cutting = match &mut self.avro {
-            Some(next) => {
+        let cutting = match &mut self.contents.0 {
+            Kind::Frames(framing) => Cutting::Frames(framing.clone(), usize::try_from(longest).unwrap_or(usize::MAX)),
+            Kind::Avro(next) => {
                 let id = SchemaId::new(*next);
                 *next = next.wrapping_add(1);
                 Cutting::Avro(id, longest)
             }
-            None => Cutting::Frames(self.framing.clone(), usize::try_from(longest).unwrap_or(usize::MAX)),
+            Kind::Table(files) => Cutting::Table(files.clone()),
         };
         let (tx, blocks) = std::sync::mpsc::channel();
         let shared = Arc::new(Shared::new(self.room.clone(), self.account.clone()));
@@ -1007,6 +1059,8 @@ enum Cutting {
     Frames(Framing, usize),
     /// As an Avro container file: each value framed with this id for its schema, none longer than this many bytes.
     Avro(SchemaId, u64),
+    /// As a table's data file: each live row a record of typed fields.
+    Table(TableFiles),
 }
 
 /// Why a fetch stops before its object's end. Carried through [`Read`] as itself, inside an [`std::io::Error`], so a
@@ -1075,13 +1129,14 @@ fn fetch(
     tx: &Sender<Result<Fetch, String>>,
     shared: Arc<Shared>,
 ) {
-    let sent = std::cell::Cell::new(0);
+    let records_sent = Sent::default();
     let send = |fetch: Fetch| -> Result<(), Stop> {
         let fetch = match fetch {
             Fetch::Rows(chunk, payloads) => {
-                let from = sent.get();
-                sent.set(from + chunk.len() as i64);
-                let offsets = (from..sent.get()).map(Meta::I64);
+                let from = records_sent.sent.get();
+                let to = from + chunk.len();
+                // A count of records in memory or sent, far below what an `i64` holds.
+                let offsets = (from as i64..to as i64).map(Meta::I64);
                 let chunk = (chunk.with_constant("__source.bucket", Meta::Str(object.bucket.as_bytes())))
                     .with_constant("__source.key", Meta::Str(object.key.as_bytes()))
                     .with_source(SourceColumn::of("__source.offset", DataType::I64, offsets));
@@ -1090,6 +1145,8 @@ fn fetch(
                 shared.hold(size.saturating_sub(payloads) as u64, &runtime)?;
                 shared.wait_for_reader()?;
                 shared.queue(size as u64)?;
+                // Counted only now: records refused room are not sent, so the next read of the file sends them.
+                records_sent.sent.set(to);
                 Fetch::Rows(chunk, size)
             }
             Fetch::End => Fetch::End,
@@ -1100,27 +1157,30 @@ fn fetch(
         let (shared, runtime) = (shared.clone(), runtime.clone());
         move |bytes: u64| shared.hold(bytes, &runtime)
     };
-    let (records_sent, mut e_tag) = (Sent::default(), None);
+    let mut e_tag = None;
     let cut = loop {
-        let cut = hold(CHUNK)
-            .and_then(|()| {
-                let (store, path, version) = (store.clone(), path.clone(), object.version.clone());
-                open_object(store, runtime.clone(), path, version, &mut e_tag, hold.clone())
-            })
-            .and_then(|mut lines| match &cutting {
-                Cutting::Frames(framing, longest) => {
-                    let framer = Framer::refusing(framing.clone(), *longest);
-                    frames(&mut *lines, framer, &send, &records_sent, &shared, &runtime)
-                }
-                Cutting::Avro(id, max_record) => {
-                    values(&mut *lines, *id, *max_record, &send, &records_sent, &shared, &runtime)
-                }
-            });
+        let mut lines = || {
+            hold(CHUNK)?;
+            let (store, path, version) = (store.clone(), path.clone(), object.version.clone());
+            open_object(store, runtime.clone(), path, version, &mut e_tag, hold.clone())
+        };
+        let cut = match &cutting {
+            Cutting::Frames(framing, longest) => lines().and_then(|mut lines| {
+                let framer = Framer::refusing(framing.clone(), *longest);
+                frames(&mut *lines, framer, &send, &records_sent, &shared, &runtime)
+            }),
+            Cutting::Avro(id, max_record) => lines()
+                .and_then(|mut lines| values(&mut *lines, *id, *max_record, &send, &records_sent, &shared, &runtime)),
+            Cutting::Table(table) => table(object)
+                .map_err(Stop::from)
+                .and_then(|file| rows(&file, &store, &send, &records_sent, &shared, &runtime)),
+        };
         shared.release();
         match cut {
             // The object is read again from its start once there is room, and the records already sent are skipped by
-            // count. The read is pinned to the object's version or ETag. A store that gives neither cannot pin the read,
-            // so an object that changed between the reads loses or repeats records.
+            // count. The read is pinned to the object's version or ETag. A store that gives neither cannot pin the
+            // read, so an object that changed between the reads loses or repeats records. A table's file is not
+            // pinned, since a table never changes a data file.
             Err(Stop::NoRoom { need }) => match shared.wait_for_room(need, &runtime) {
                 Ok(()) => records_sent.restart(),
                 Err(stop) => break Err(stop),
@@ -1136,7 +1196,8 @@ fn fetch(
     }
 }
 
-/// The records a fetch has sent of its object, and how many a fetch read again from the start sends none of.
+/// How many records a fetch has sent of its object, and how many of the next records it skips because an earlier read
+/// from the start sent them.
 #[derive(Default)]
 struct Sent {
     sent: std::cell::Cell<usize>,
@@ -1144,15 +1205,19 @@ struct Sent {
 }
 
 impl Sent {
-    /// `records`, less those a read from the start already sent before, and counts the rest as sent.
+    /// `records`, less those a read from the start already sent before.
     fn unsent(&self, records: Framed) -> Framed {
-        let skip = self.skip.get().min(records.len());
-        self.skip.set(self.skip.get() - skip);
-        self.sent.set(self.sent.get() + records.len() - skip);
-        match skip {
+        match self.sent_before(records.len()) {
             0 => records,
-            _ => records.without_first(skip),
+            skip => records.without_first(skip),
         }
+    }
+
+    /// How many of the next `records` a read from the start already sent before.
+    fn sent_before(&self, records: usize) -> usize {
+        let skip = self.skip.get().min(records);
+        self.skip.set(self.skip.get() - skip);
+        skip
     }
 
     /// The object is read again from its start: every record sent so far is sent no more.
@@ -1265,6 +1330,52 @@ fn values(
         shared.free(ahead + block.held);
     }
     Ok(())
+}
+
+/// Reads `file` from `store`, sending its live rows as records of its fields, [`ROWS_PER_CHUNK`] at a time, and first
+/// taking from `shared` the memory the read holds.
+fn rows(
+    file: &TableFile,
+    store: &Arc<dyn ObjectStore>,
+    send: &impl Fn(Fetch) -> Result<(), Stop>,
+    sent: &Sent,
+    shared: &Shared,
+    runtime: &Arc<tokio::runtime::Runtime>,
+) -> Result<(), Stop> {
+    let objects = Objects {
+        store: store.clone(),
+        runtime: runtime.clone(),
+        stall_after: GET_TIMEOUT,
+        memory: shared.reading.clone(),
+        room: None,
+    };
+    let mut held = 0;
+    let hold = |bytes: usize| {
+        match bytes.checked_sub(held) {
+            Some(more) => shared.hold(more as u64, runtime)?,
+            None => shared.free((held - bytes) as u64),
+        }
+        held = bytes;
+        Ok(())
+    };
+    let reading = Reading {
+        input: &file.input,
+        schema: &file.schema,
+        by: &file.by,
+        rows_per_batch: ROWS_PER_CHUNK,
+        kept: &file.kept,
+    };
+    reading.rows(&objects, hold, |batch| {
+        let skip = sent.sent_before(batch.num_rows());
+        if skip == batch.num_rows() {
+            return Ok(());
+        }
+        let rows = batch.slice(skip, batch.num_rows() - skip);
+        let columns = (file.columns.iter().zip(rows.columns()))
+            .map(|(field, column)| arrow_values::values(field, column))
+            .collect::<Result<Vec<_>, String>>()?;
+        send(Fetch::Rows(chunk(&file.fields, columns), 0))
+    })
 }
 
 /// Sends the records pushed to `out` as one chunk, if there are any.
@@ -1937,6 +2048,313 @@ mod tests {
         )
     }
 
+    /// Hands out `messages` once, and keeps each handle deleted.
+    #[derive(Default)]
+    struct Announced {
+        messages: Mutex<Vec<Message>>,
+        deleted: Mutex<Vec<String>>,
+    }
+
+    impl Queue for Announced {
+        fn receive(&self, _: usize, _: Duration, _: Duration) -> Result<Vec<Message>, IoError> {
+            Ok(std::mem::take(&mut *self.messages.lock()))
+        }
+
+        fn extend(&self, _: &[String], _: Duration) -> Vec<(String, String)> {
+            Vec::new()
+        }
+
+        fn delete(&self, handles: &[String]) -> Vec<(String, String)> {
+            self.deleted.lock().extend_from_slice(handles);
+            Vec::new()
+        }
+
+        fn name(&self) -> &str {
+            "table"
+        }
+    }
+
+    /// Rows `0..rows` of a table: `id`, the row, `body`, that number as text, padded to `width`, and `ids`, a list of it
+    /// alone.
+    fn table_rows(rows: i64, width: usize) -> RecordBatch {
+        use arrow_array::types::Int64Type;
+        let lists = (0..rows).map(|id| Some([Some(id)]));
+        let bodies = (0..rows).map(|id| format!("{id:0width$}"));
+        RecordBatch::try_new(
+            table_schema(),
+            vec![
+                Arc::new(arrow_array::Int64Array::from_iter_values(0..rows)),
+                Arc::new(arrow_array::StringArray::from_iter_values(bodies)),
+                Arc::new(list_named(
+                    arrow_array::ListArray::from_iter_primitive::<Int64Type, _, _>(lists),
+                )),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn table_schema() -> Arc<ArrowSchema> {
+        use arrow_schema::{DataType as Arrow, Field};
+        Arc::new(ArrowSchema::new(vec![
+            Field::new("id", Arrow::Int64, true),
+            Field::new("body", Arrow::Utf8, true),
+            Field::new(
+                "ids",
+                Arrow::List(Arc::new(Field::new("element", Arrow::Int64, true))),
+                true,
+            ),
+        ]))
+    }
+
+    /// `list` with its element named as Parquet names it.
+    fn list_named(list: arrow_array::ListArray) -> arrow_array::ListArray {
+        let element = Arc::new(arrow_schema::Field::new("element", arrow_schema::DataType::Int64, true));
+        let (_, offsets, values, nulls) = list.into_parts();
+        arrow_array::ListArray::new(element, offsets, values, nulls)
+    }
+
+    /// A store that holds `files`, each its key and its rows, the runtime it is read on, and how a table reads them: the
+    /// rows whose `id` is 1 are deleted, and those whose `id` is 2 are not kept.
+    fn table(files: &[(&str, RecordBatch)]) -> (Arc<dyn ObjectStore>, Arc<tokio::runtime::Runtime>, TableFiles) {
+        use object_store::ObjectStoreExt;
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let runtime = crate::io::objects::runtime().unwrap();
+        let mut sizes = HashMap::new();
+        for (key, rows) in files {
+            let mut bytes = Vec::new();
+            let mut writer = parquet::arrow::ArrowWriter::try_new(&mut bytes, rows.schema(), None).unwrap();
+            writer.write(rows).unwrap();
+            writer.close().unwrap();
+            sizes.insert(key.to_string(), bytes.len() as u64);
+            runtime.block_on(store.put(&Path::from(*key), bytes.into())).unwrap();
+        }
+        let table = move |object: &ObjectRef| {
+            let size = *sizes.get(&object.key).ok_or("the table has no such file")?;
+            Ok(TableFile {
+                fields: Arc::from([
+                    ("id".to_string(), DataType::I64),
+                    ("body".to_string(), DataType::Str),
+                    ("ids".to_string(), DataType::Array(Box::new(DataType::I64))),
+                ]),
+                columns: table_schema().fields().clone(),
+                schema: table_schema(),
+                by: By::Name {
+                    initial: HashMap::new(),
+                },
+                input: Input {
+                    path: Path::from(object.key.as_str()),
+                    size,
+                    deleted: [1].into_iter().collect(),
+                    inherited: Vec::new(),
+                },
+                kept: Box::new(|batch| {
+                    use arrow_array::cast::AsArray;
+                    let ids = batch.column(0).as_primitive::<arrow_array::types::Int64Type>();
+                    Ok(Some(ids.iter().map(|id| Some(id != Some(2))).collect()))
+                }),
+            })
+        };
+        (store, runtime, Arc::new(table))
+    }
+
+    fn lake_object(key: &str) -> ObjectRef {
+        ObjectRef {
+            bucket: "lake".to_string(),
+            key: key.to_string(),
+            version: None,
+        }
+    }
+
+    /// A source of one [`table`] of `files` whose queue announces the objects `keys`, and the queue.
+    fn table_source(files: &[(&str, RecordBatch)], keys: &[&str]) -> (ObjectSource, Arc<Announced>) {
+        let (store, runtime, table) = table(files);
+        let queue = Arc::new(Announced::default());
+        queue.messages.lock().extend(keys.iter().map(|key| Message {
+            handle: key.to_string(),
+            objects: Ok(vec![lake_object(key)]),
+        }));
+        let source = ObjectSource::new(
+            queue.clone(),
+            Box::new(move |_| Ok(store.clone())),
+            runtime,
+            Contents::table(table),
+            Duration::from_secs(3600),
+            &MemoryBank::new(0),
+            1 << 20,
+        )
+        .unwrap();
+        (source, queue)
+    }
+
+    /// The `id` and `body` of `rows` records `source` hands over, committed as they come.
+    fn read_table(source: &mut ObjectSource, rows: usize) -> Vec<(i64, String)> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut read = Vec::new();
+        while read.len() < rows {
+            assert!(Instant::now() < deadline, "{} of {rows} rows came", read.len());
+            let batch = crate::fake::poll(source, 1000, 1 << 20, Duration::from_millis(50)).unwrap();
+            for r in &batch.records {
+                let row = r.row as usize;
+                let id = r.chunk.column(0).i64().unwrap().values[row];
+                let ids = r.chunk.column(2).list().unwrap();
+                let (from, to) = (ids.offsets[row] as usize, ids.offsets[row + 1] as usize);
+                assert_eq!(ids.child.i64().unwrap().values[from..to], [id]);
+                let body = r.chunk.column(1).var().unwrap().get(row).to_vec();
+                read.push((id, String::from_utf8(body).unwrap()));
+            }
+            source.commit(&batch.ids).unwrap();
+        }
+        read
+    }
+
+    #[test]
+    fn a_tables_file_is_read_as_typed_records_and_its_message_deleted_once_they_commit() {
+        let (mut source, queue) = table_source(&[("a.parquet", table_rows(3000, 0))], &["a.parquet"]);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let batch = loop {
+            assert!(Instant::now() < deadline, "no row came");
+            let batch = crate::fake::poll(&mut source, 1, 1 << 20, Duration::from_millis(50)).unwrap();
+            if !batch.is_empty() {
+                break batch;
+            }
+        };
+        let first = &batch.records[0];
+        assert_eq!(first.text("__source.key").as_deref(), Some("a.parquet"));
+        assert_eq!(first.int("__source.offset"), Some(0));
+        let read = read_table(&mut source, 2997);
+        // Row 1 is deleted and row 2 not kept.
+        let expected: Vec<(i64, String)> = (3..3000).map(|id| (id, id.to_string())).collect();
+        assert_eq!(read, expected);
+        std::thread::sleep(SETTLE);
+        source.keep_membership(Duration::ZERO).unwrap();
+        assert!(queue.deleted.lock().is_empty(), "its first record is not committed");
+        source.commit(&batch.ids).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while queue.deleted.lock().is_empty() {
+            assert!(Instant::now() < deadline, "the message was not deleted");
+            source.keep_membership(Duration::from_millis(10)).unwrap();
+        }
+    }
+
+    /// What `fetch` sends of `object`, each record's offset and its text in `column`, while another source holds all
+    /// but `room` bytes of the bank until this fetch waits. The records are taken only once it waits. Also whether it
+    /// was refused room partway, and so read the object again.
+    fn fetched_with_room(
+        store: &Arc<dyn ObjectStore>,
+        runtime: &Arc<tokio::runtime::Runtime>,
+        object: &ObjectRef,
+        cutting: Cutting,
+        column: usize,
+        room: usize,
+    ) -> (Vec<(i64, String)>, bool) {
+        const BANK: usize = 64 << 20;
+        /// How long nothing is sent before the fetch counts as waiting.
+        const QUIET: Duration = Duration::from_millis(50);
+        let bank = MemoryBank::new(BANK);
+        let other = bank.open(0);
+        let mut taken = other.grant();
+        taken.resize(BANK - room).unwrap();
+        let shared = Arc::new(Shared::new(MemoryBank::new(0).open(0), bank.open(0)));
+        shared.make_current();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mut records, mut untaken, mut refused) = (Vec::new(), 0, false);
+        std::thread::scope(|threads| {
+            let (path, shared_by) = (Path::from(object.key.as_str()), shared.clone());
+            threads.spawn(move || fetch(store.clone(), runtime.clone(), path, object, cutting, &tx, shared_by));
+            loop {
+                match rx.recv_timeout(QUIET) {
+                    Ok(Ok(Fetch::Rows(chunk, size))) => {
+                        untaken += size as u64;
+                        for row in 0..chunk.len() {
+                            let offset = chunk.source_column("__source.offset").unwrap().column.int_at(row);
+                            let text = chunk.column(column).var().unwrap().get(row).to_vec();
+                            records.push((offset.unwrap(), String::from_utf8(text).unwrap()));
+                        }
+                    }
+                    Ok(Ok(Fetch::End)) => break,
+                    Ok(Err(why)) => panic!("{why}"),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        // A fetch in line for room holds only the records it sent.
+                        refused |= untaken > 0 && shared.waiting().held() == untaken;
+                        shared.take_queued(std::mem::take(&mut untaken));
+                        taken.resize(0).unwrap();
+                    }
+                    Err(e) => panic!("the fetch ended without a word: {e}"),
+                }
+            }
+        });
+        (records, refused)
+    }
+
+    /// Fetches `object`, whose records are the text of `ids`, with each of `rooms`: wherever a read is refused room, it
+    /// reads again and sends each record once, the next offset on each.
+    fn assert_each_is_sent_once(
+        (store, runtime): (&Arc<dyn ObjectStore>, &Arc<tokio::runtime::Runtime>),
+        object: &ObjectRef,
+        (cutting, column): (&Cutting, usize),
+        rooms: impl Iterator<Item = usize>,
+        ids: impl Iterator<Item = i64>,
+    ) {
+        let all: Vec<(i64, String)> = (0..).zip(ids.map(|id| format!("{id:0500}"))).collect();
+        let mut refusals = 0;
+        for room in rooms {
+            let (records, refused) = fetched_with_room(store, runtime, object, cutting.clone(), column, room);
+            assert_eq!(records.len(), all.len(), "with {room} bytes of room");
+            assert!(
+                records == all,
+                "other records than the object's with {room} bytes of room"
+            );
+            refusals += usize::from(refused);
+        }
+        assert!(refusals > 0, "no read was refused room partway");
+    }
+
+    /// A key whose text weighs on every record beside its payload, so room runs out as records are sent, too.
+    fn heavy_key() -> String {
+        "k".repeat(1000)
+    }
+
+    #[test]
+    fn a_tables_file_refused_room_partway_sends_each_row_once() {
+        let key = heavy_key();
+        let (store, runtime, table) = table(&[(&key, table_rows(3000, 500))]);
+        assert_each_is_sent_once(
+            (&store, &runtime),
+            &lake_object(&key),
+            (&Cutting::Table(table), 1),
+            (1 << 20..6 << 20).step_by(256 << 10),
+            (0..3000).filter(|id| ![1, 2].contains(id)),
+        );
+    }
+
+    #[test]
+    fn an_object_of_lines_refused_room_partway_sends_each_line_once() {
+        use object_store::ObjectStoreExt;
+        let (key, (store, runtime, _)) = (heavy_key(), table(&[]));
+        let lines: String = (0..3000).map(|id| format!("{id:0500}\n")).collect();
+        runtime
+            .block_on(store.put(&Path::from(key.as_str()), lines.into()))
+            .unwrap();
+        assert_each_is_sent_once(
+            (&store, &runtime),
+            &lake_object(&key),
+            (&Cutting::Frames(Framing::Lines, 1 << 20), 0),
+            (0..4 << 20).step_by(200 << 10).map(|more| CHUNK as usize + more),
+            0..3000,
+        );
+    }
+
+    #[test]
+    fn a_tables_file_that_does_not_read_leaves_its_message_and_the_next_is_read() {
+        let files = [("b.parquet", table_rows(4, 0))];
+        let (mut source, queue) = table_source(&files, &["gone.parquet", "b.parquet"]);
+        let read = read_table(&mut source, 2);
+        assert_eq!(read, [(0, "0".to_string()), (3, "3".to_string())]);
+        source.commit(&[]).unwrap();
+        assert!(!queue.deleted.lock().contains(&"gone.parquet".to_string()));
+        assert_eq!(source.unreadable, 1);
+    }
+
     /// How long a fetch is given to show it does not wait, or that it does.
     const SETTLE: Duration = Duration::from_millis(200);
 
@@ -2049,6 +2467,7 @@ mod tests {
         let framed = |lines: &[&str]| Framed::of(|f| lines.iter().for_each(|l| f.push(l.as_bytes())));
         let sent = Sent::default();
         assert_eq!(sent.unsent(framed(&["a", "b"])).strings(), ["a", "b"]);
+        sent.sent.set(2);
         sent.restart();
         assert!(sent.unsent(framed(&["a"])).is_empty(), "sent before");
         assert_eq!(
@@ -2056,6 +2475,7 @@ mod tests {
             ["c"],
             "b was sent before, c was not"
         );
+        sent.sent.set(3);
         sent.restart();
         assert!(
             sent.unsent(framed(&["a", "b", "c"])).is_empty(),

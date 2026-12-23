@@ -40,7 +40,7 @@ function site(servicePort: number): http.Server {
       const out = http.request(
         {
           port: servicePort,
-          path: url.pathname.slice('/preview'.length),
+          path: url.pathname.slice('/preview'.length) + url.search,
           method: req.method,
           headers: req.headers,
         },
