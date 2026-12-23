@@ -68,7 +68,7 @@
           },
           {
             "text": "Scripts that send `POST /api/accounts/:id/keys` without `expiresInDays`: the keys they create after the upgrade expire after 90 days. If a script needs keys that never expire, change it before you upgrade to send `expiresInDays` as `null`.",
-            "prs": []
+            "prs": [1723]
           }
         ]
       },
@@ -282,7 +282,7 @@
           },
           {
             "text": "A new API key now expires after 90 days by default. When you create a key, you can enter another number of days, or clear the field for a key that never expires. Before, a new key never expired unless you entered a number. Keys you already have are not changed.",
-            "prs": []
+            "prs": [1723]
           },
           {
             "text": "The Map and the Routes page's worker column now say `assigned to w-1` for a source that one worker reads. Before, they said `held by w-1`.",
