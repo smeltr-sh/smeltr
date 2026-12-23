@@ -666,12 +666,9 @@ pub fn sql_connection(source: &SourceDto) -> Option<crate::io::settings::SqlData
     Some(sql_database(&sql.connection, kind))
 }
 
-/// The Delta table `source` reads, as [`sql_connection`] answers for a database.
-pub(crate) fn delta_table(source: &SourceDto) -> Option<crate::io::settings::DeltaSourceConfig> {
-    match source.kind.spec().to_kind() {
-        SourceKind::Delta(delta) => Some(delta),
-        _ => None,
-    }
+/// The settings of `source`'s kind, as [`sql_connection`] gives a database's.
+pub(crate) fn source_kind(source: &SourceDto) -> SourceKind {
+    source.kind.spec().to_kind()
 }
 
 /// `name` is the DTO's `id`: v1 has no separate display label.
@@ -1465,7 +1462,7 @@ mod tests {
     }
 
     #[test]
-    fn a_delta_source_starts_afresh_on_another_table() {
+    fn a_table_source_starts_afresh_on_another_table() {
         let place = |table: serde_json::Value| {
             let mut source =
                 serde_json::json!({"id": "log", "type": "delta", "fields": [{"name": "id", "type": "i64"}]});
@@ -1486,6 +1483,17 @@ mod tests {
         let one = in_workspace("https://dbc-1.cloud.databricks.com");
         assert_eq!(one, in_workspace("https://dbc-1.cloud.databricks.com/"));
         assert_ne!(one, in_workspace("https://dbc-2.cloud.databricks.com"));
+        let iceberg = |field: &str, value: &str| {
+            let mut table = serde_json::json!({"type": "iceberg", "catalog": "https://catalog.example.com",
+                "warehouse": "lake", "namespace": "web", "table": "log"});
+            table[field] = value.into();
+            place(table)
+        };
+        let one = iceberg("table", "log");
+        assert_eq!(one, iceberg("catalog", "https://catalog.example.com/"));
+        for field in ["catalog", "warehouse", "namespace", "table"] {
+            assert_ne!(one, iceberg(field, "https://other.example.com"), "{field}");
+        }
     }
 
     /// A source on another port reads there, and one naming its kind's own port reads where one naming none does.
@@ -3589,10 +3597,10 @@ mod tests {
         let DestinationKind::Delta(c) = &dest.kind else {
             panic!("expected a Delta destination, got {:?}", dest.kind);
         };
-        assert_eq!(c.location, "s3://lake/tables/web");
+        assert_eq!(c.table.location, "s3://lake/tables/web");
         assert!(c.partition_by.is_empty() && dest.tls.is_none());
-        assert!(c.storage.region.is_none() && c.storage.endpoint.is_none());
-        assert!(matches!(c.storage.sign_in, AwsSignIn::Host));
+        assert!(c.table.storage.region.is_none() && c.table.storage.endpoint.is_none());
+        assert!(matches!(c.table.storage.sign_in, AwsSignIn::Host));
         assert_eq!(c.compression, crate::io::settings::Compression::Zstd(1));
         assert_eq!(c.in_flight, InFlight::default().0);
         assert_eq!(c.max_object_bytes, ObjectBytes::default().0);
@@ -3821,14 +3829,14 @@ mod tests {
         let DestinationKind::Delta(c) = &dest.kind else {
             panic!("expected a Delta destination, got {:?}", dest.kind);
         };
-        assert_eq!(c.location, "");
-        let uc = c.unity_catalog.as_ref().expect("a Unity Catalog table");
+        assert_eq!(c.table.location, "");
+        let uc = c.table.unity_catalog.as_ref().expect("a Unity Catalog table");
         assert_eq!(uc.workspace, "https://dbc-1234.cloud.databricks.com");
         assert_eq!(uc.table, "main.logs.web");
         assert_eq!(uc.client_id, "6f1c2a3b");
         let secret = crate::io::settings::SecretRef::WorkerLocal("DATABRICKS_CLIENT_SECRET".to_string());
         assert_eq!(uc.client_secret, secret);
-        assert_eq!(c.storage.region.as_deref(), Some("us-west-2"));
+        assert_eq!(c.table.storage.region.as_deref(), Some("us-west-2"));
         let named: Vec<_> = (system.topology.named_secrets.iter())
             .map(|n| (n.reference.clone(), n.field))
             .collect();

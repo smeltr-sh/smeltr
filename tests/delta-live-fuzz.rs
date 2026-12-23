@@ -25,8 +25,8 @@
 //! fails rather than skips.
 
 use crate::harness;
-use crate::harness::delta_source;
 use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::table_source;
 use crate::live;
 use smeltr::core::time::now_millis;
 use smeltr::io::settings::GzipLevel;
@@ -42,8 +42,8 @@ use serde_json::{Map, Value, json};
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    AccessKey, AwsSignIn, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef, TableChanges,
-    UnityCatalogTable,
+    AccessKey, AwsSignIn, Compression, DeltaDestinationConfig, DeltaTable, DestinationKind, S3Access, SecretRef,
+    TableChanges, UnityCatalogTable,
 };
 use smeltr::io::table::Maintenance;
 use smeltr::io::{Destination, OwnedRecord};
@@ -732,31 +732,33 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
     let record = harness::record(&plan);
     let config = DeltaDestinationConfig {
         other_keys: Default::default(),
-        location: if case.unity {
-            String::new()
-        } else {
-            format!("s3://{BUCKET}/{root}")
-        },
-        unity_catalog: case.unity.then(|| UnityCatalogTable {
-            workspace: workspace(format!("s3://{BUCKET}/{root}")),
-            table: "catalog.web.access".to_string(),
-            client_id: "app".to_string(),
-            client_secret: stored("client-secret"),
-        }),
-        partition_by: case.partition_by.clone(),
-        storage: S3Access {
-            region: Some("us-east-1".to_string()),
-            endpoint: Some(s3.to_string()),
-            auth_endpoint: None,
-            sign_in: if case.unity {
-                AwsSignIn::Host
+        table: DeltaTable {
+            location: if case.unity {
+                String::new()
             } else {
-                AwsSignIn::Key(AccessKey {
-                    id: stored("key-id"),
-                    secret: stored("key"),
-                })
+                format!("s3://{BUCKET}/{root}")
+            },
+            unity_catalog: case.unity.then(|| UnityCatalogTable {
+                workspace: workspace(format!("s3://{BUCKET}/{root}")),
+                table: "catalog.web.access".to_string(),
+                client_id: "app".to_string(),
+                client_secret: stored("client-secret"),
+            }),
+            storage: S3Access {
+                region: Some("us-east-1".to_string()),
+                endpoint: Some(s3.to_string()),
+                auth_endpoint: None,
+                sign_in: if case.unity {
+                    AwsSignIn::Host
+                } else {
+                    AwsSignIn::Key(AccessKey {
+                        id: stored("key-id"),
+                        secret: stored("key"),
+                    })
+                },
             },
         },
+        partition_by: case.partition_by.clone(),
         compression: case.compression,
         in_flight: 2,
         max_object_bytes: case.max_object_bytes,
@@ -951,11 +953,11 @@ fn read_by_source(
     fields: &[(String, Ty)],
     delivered: &BTreeMap<i64, Map<String, Value>>,
 ) {
-    let table = match &config.unity_catalog {
+    let table = match &config.table.unity_catalog {
         Some(unity) => json!({"unityCatalog": {
             "workspace": unity.workspace, "table": unity.table, "clientId": unity.client_id,
             "clientSecret": {"secret": "client-secret", "version": 1}}}),
-        None => json!({"location": config.location}),
+        None => json!({"location": config.table.location}),
     };
     let read_as = |ty: &Ty| match ty {
         Ty::Bool => "bool",
@@ -968,8 +970,8 @@ fn read_by_source(
     let fields: Vec<(&str, &str)> = std::iter::once(("id", "i64"))
         .chain(fields.iter().map(|(name, ty)| (name.as_str(), read_as(ty))))
         .collect();
-    let mut source = delta_source::open(s3, table, &fields, "earliest");
-    let mut rows = delta_source::read(source.as_mut(), &fields, delivered.len(), REACH_DESTINATION);
+    let mut source = table_source::open(table_source::delta(s3, table), &fields, "earliest", "s3cr3t");
+    let mut rows = table_source::read(source.as_mut(), &fields, delivered.len(), REACH_DESTINATION);
     rows.sort_by_key(|row| row[0].as_i64());
     let ids: Vec<i64> = rows.iter().map(|row| row[0].as_i64().expect("an id")).collect();
     assert_eq!(

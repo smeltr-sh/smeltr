@@ -10,9 +10,9 @@ pub use super::load::destination::{
 };
 pub use super::load::source::{
     AzureBlobListSourceDto, AzureBlobQueueSourceDto, DeltaSourceDto, ElasticReceiverSourceDto, EventHubsSourceDto,
-    GcsListSourceDto, GcsPubSubSourceDto, HecReceiverSourceDto, HttpApiSourceDto, HttpReceiverSourceDto, LogsSourceDto,
-    OktaLogsSourceDto, OtlpReceiverDto, OtlpReceiverSourceDto, PrometheusReceiverSourceDto, S2sReceiverSourceDto,
-    S3SqsSourceDto, SftpSourceDto, SocketReceiverSourceDto,
+    GcsListSourceDto, GcsPubSubSourceDto, HecReceiverSourceDto, HttpApiSourceDto, HttpReceiverSourceDto,
+    IcebergSourceDto, LogsSourceDto, OktaLogsSourceDto, OtlpReceiverDto, OtlpReceiverSourceDto,
+    PrometheusReceiverSourceDto, S2sReceiverSourceDto, S3SqsSourceDto, SftpSourceDto, SocketReceiverSourceDto,
 };
 pub use super::load::source::{KafkaSourceDto, MetricsSourceDto, S3ListSourceDto};
 use std::collections::BTreeMap;
@@ -365,6 +365,8 @@ pub enum SourceKindDto {
     /// The rows of a Delta table, each a record whose fields are the table's columns, and then the rows each new commit
     /// changes or adds. One worker reads it, and the leader keeps how far it has read.
     Delta(DeltaSourceDto),
+    /// The rows of an Iceberg table, read as a `delta` source reads its own.
+    Iceberg(IcebergSourceDto),
     /// What senders POST to `path` on `port`. Every worker of the group listens; a request is answered as
     /// `answerAfterDelivery` says.
     HttpReceiver(HttpReceiverSourceDto),
@@ -498,6 +500,7 @@ impl SourceKindDto {
     pub fn undeclared(&self) -> bool {
         match self {
             SourceKindDto::Delta(table) => table.fields.is_empty(),
+            SourceKindDto::Iceberg(table) => table.fields.is_empty(),
             _ => self.sql().is_some_and(|(_, sql)| sql.fields.is_empty()),
         }
     }
@@ -506,7 +509,7 @@ impl SourceKindDto {
     /// Run, and a table source's is Read columns: each reads the source as its author has it now, and reports what the
     /// deployment's rows cannot, such as its columns.
     pub(crate) fn describes_its_columns(&self) -> bool {
-        self.sql().is_some() || matches!(self, SourceKindDto::Delta(_))
+        self.sql().is_some() || matches!(self, SourceKindDto::Delta(_) | SourceKindDto::Iceberg(_))
     }
 
     /// An SQL source's settings, with which SQL source it is. `None` for a kind that is not one.
