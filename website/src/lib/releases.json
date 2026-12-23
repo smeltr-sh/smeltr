@@ -444,6 +444,10 @@
           {
             "text": "When a receiver, a Kafka source or a source that reads a queue can't start, the worker now runs the rest of the deployment. For example, a receiver can't start while its port is taken. The worker keeps trying to start the source. Until the source starts, a Source error on the Issues page gives the reason. Before, the worker went back to its last working deployment. It tried the new one again only after another deploy or a restart.",
             "prs": [1728]
+          },
+          {
+            "text": "When a destination can't be set up, the worker now runs the rest of the deployment. For example, a destination can't be set up while its Kerberos server doesn't answer. The worker keeps trying to set up the destination. Until then, the sources that send to it wait, and a Destination unreachable issue on the Issues page gives the reason. Before, the worker went back to its last working deployment. It tried the new one again only after another deploy or a restart.",
+            "prs": [0]
           }
         ]
       }

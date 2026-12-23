@@ -5,6 +5,7 @@ use crate::config_file::LoadedSystem;
 use crate::core::buffer::MemoryBudget;
 use crate::core::id::SourceId;
 use crate::heartbeat::{self, PartitionRef};
+use crate::io::Opener;
 use crate::memory_bank::MemoryBank;
 use crate::metrics::{Metrics, MetricsHandle};
 use crate::runtime::egress::Egress;
@@ -360,7 +361,7 @@ fn spawn_reader(
     let (source_id, source_name, kind) = (config.id, config.name.as_str(), &config.kind);
     // Every thread the source and its reader start runs inside this, so each line they log names the source.
     let _about = tracing::trace_span!(target: "sources", "a source", source = source_name).entered();
-    let open: assigned::Opener = {
+    let open: Opener<dyn crate::io::Source> = {
         let (config, shared, secrets) = (config.clone(), shared.clone(), secrets.clone());
         Box::new(move || {
             let mut source: Box<dyn crate::io::Source> = match &config.kind {
@@ -443,9 +444,9 @@ fn signs_in(system: &LoadedSystem, d: &crate::io::settings::DestinationConfig) -
 /// Start every destination, then one reader per source, then the transform pool: `thread_limit` threads draining
 /// every reader's lane.
 ///
-/// Every destination must be built, or the deployment does not start: the rows routed to a missing one would be
-/// committed, undelivered and uncounted. A source that cannot be opened does not stop the others: its reader reports
-/// why and tries again.
+/// A source or a destination that cannot be opened does not stop the others: its reader or its egress thread reports
+/// why and tries again. Rows routed to a destination that has not opened wait, so the sources they came
+/// from stop reading.
 ///
 /// `topology` arrives compiled because compiling is the one failure the caller must find before it tears the running
 /// deployment down -- see [`redeploy`]. It is read-only afterward, and every thread in the pool runs the same plans.
@@ -524,9 +525,15 @@ pub(crate) fn deploy(
         let handle = MetricsHandle::new(registry.clone(), format!("egress-{}", d.id));
         // A paced Kafka producer is sized at build for the most its queue may hold, since librdkafka fixes its
         // queue's bound then; the egress queue holds it to the target from the first send.
-        let client = crate::io::build_destination(d, &account, handle.clone(), secrets, topology.records.get(&d.id))
-            .map_err(|e| format!("destination {:?} could not be built: {e}", d.name))?;
-        let stage = Egress::start(d.id, &d.name, client, d.stall_after, queue_most, account, handle)
+        let mut open: Opener<dyn crate::io::Destination> = {
+            let (d, account, handle) = (d.clone(), account.clone(), handle.clone());
+            let (secrets, topology) = (secrets.clone(), topology.clone());
+            Box::new(move || {
+                crate::io::build_destination(&d, &account, handle.clone(), &secrets, topology.records.get(&d.id))
+            })
+        };
+        let client = open().map_err(|_| open);
+        let stage = Egress::start_or_open(d.id, &d.name, client, d.stall_after, queue_most, account, handle)
             .with_pool(ready.clone())
             .with_captures(captures.clone())
             .with_refusals(refusals.clone())
@@ -1047,6 +1054,67 @@ mod tests {
             arrived("after")
         });
         eventually("the source that opened still says it cannot", &|| errors()[0].is_none());
+        stop_deployment(deployment);
+    }
+
+    /// A destination that cannot be built leaves the rest of its deployment running, and is reported down with nothing
+    /// sent to it.
+    #[test]
+    fn a_destination_that_cannot_be_built_is_reported_while_the_others_run() {
+        install_crypto_provider();
+        let port = {
+            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            free.local_addr().unwrap().port()
+        };
+        let (es, delivered) = elasticsearch();
+        let mut spec = unanswered(
+            "destination-cannot-be-built",
+            &format!(
+                r#"[{{"id":"in","type":"httpReceiver","port":{port},"tokens":{{"t":{{"secret":"t","version":1}}}}}},
+                    {{"id":"m","type":"metrics","bucketSeconds":3600}}]"#
+            ),
+            r#"[{"id":"r","source":"in","pipeline":"p","deliver":[{"to":["d"]}]},
+                {"id":"r2","source":"m","pipeline":"p","deliver":[{"to":["broken"]}]}]"#,
+        );
+        write(
+            &spec.repo_dir,
+            "groups/west/destinations.json",
+            &format!(
+                r#"[{{"id":"d","type":"elasticsearch","url":"{es}","defaultIndex":"i","compression":"none"}},
+                    {{"id":"broken","type":"http","url":"{es}","credentials":{{"X-Key":{{"secret":"split","version":1}}}}}}]"#
+            ),
+        );
+        spec.commit = commit(&spec.repo_dir, "a destination whose credential holds a line break");
+        let mut runtime = child::Runtime::default();
+        runtime.secrets.set_stored([
+            ("t".to_string(), 1, "T".to_string()),
+            ("split".to_string(), 1, "a\nb".to_string()),
+        ]);
+
+        let deployment = crate::worker::supervisor::start_deployment(&spec, &runtime)
+            .unwrap_or_else(|e| panic!("a destination that cannot be built refused the deployment: {e}"));
+
+        let eventually = |what: &str, holds: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !holds() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let sent = ureq::post(format!("http://127.0.0.1:{port}/"))
+            .header("Authorization", "Bearer T")
+            .send("beside");
+        assert!(sent.is_ok(), "{sent:?}");
+        eventually(
+            "the record for the destination that was built was not delivered",
+            &|| delivered.lock().iter().any(|body| body.contains("beside")),
+        );
+        eventually("the destination that cannot be built was not reported down", &|| {
+            (deployment.registry.snapshot().iter()).any(|s| {
+                s.key.name == "smeltr_destination_healthy"
+                    && matches!(s.value, crate::metrics::MetricValue::Gauge(v) if v == 0.0)
+            })
+        });
         stop_deployment(deployment);
     }
 

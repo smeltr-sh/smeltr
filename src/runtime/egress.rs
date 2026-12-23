@@ -46,7 +46,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::core::id::DestId;
-use crate::io::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, Unsent};
+use crate::io::{BatchCompletion, BatchId, Destination, IoError, Opener, OwnedRecord, Rejection, Unsent};
 use crate::memory_bank::{MemoryAccount, MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
 use crate::runtime::handoff::{BlockCause, Ready, Report, Reports, Returned};
@@ -153,13 +153,21 @@ impl Ledger {
     }
 }
 
+/// A destination that takes delivery units.
+struct Opened {
+    /// Handed each delivery unit by the thread that made it; polled by the egress thread.
+    destination: Box<dyn Destination>,
+    /// What sending each row holds beside it ([`Destination::sending_cost`]), taken with the row.
+    sending: Option<crate::io::SendingCost>,
+}
+
 struct Queue {
     /// Whether the queue is closed. `work` waits under this lock.
     closed: Mutex<bool>,
     /// Locked before `closed` wherever both are held.
     ledger: Mutex<Ledger>,
-    /// Handed each delivery unit by the thread that made it; polled by the egress thread.
-    destination: Arc<dyn Destination>,
+    /// Empty until the destination opens. Until then there is no room, so no delivery unit is handed over.
+    opened: OnceLock<Opened>,
     /// Room was refused since the egress thread last looked: a source had something to send.
     denied: AtomicBool,
     /// Bytes this destination may hold (queued, and sent but unacknowledged) before room for more is refused.
@@ -177,8 +185,6 @@ struct Queue {
     holds_refusals: AtomicBool,
     /// Where its bytes are held: its account on the egress bank.
     account: Arc<MemoryAccount>,
-    /// What sending each row holds beside it ([`crate::io::Destination::sending_cost`]), taken with the row.
-    sending: Option<crate::io::SendingCost>,
     /// The captures told this destination is sent to here. See [`Egress::with_captures`].
     captures: OnceLock<Arc<crate::worker::capture::session::Captures>>,
     /// Where the rows it refuses and keeps are counted. See [`Egress::with_refusals`].
@@ -212,12 +218,11 @@ impl Queue {
         r.reason = self.told(&r.reason, r.kind == crate::io::RejectionKind::SignInRefused);
     }
 
-    fn new(budget: usize, account: Arc<MemoryAccount>, destination: Arc<dyn Destination>) -> Self {
+    fn new(budget: usize, account: Arc<MemoryAccount>) -> Self {
         Queue {
             closed: Mutex::new(false),
             ledger: Mutex::new(Ledger::default()),
-            sending: destination.sending_cost(),
-            destination,
+            opened: OnceLock::new(),
             denied: AtomicBool::new(false),
             budget: AtomicUsize::new(budget),
             paced: OnceLock::new(),
@@ -232,25 +237,46 @@ impl Queue {
         }
     }
 
+    /// Gives the queue its destination, and wakes every lane waiting for room.
+    fn open(&self, destination: Box<dyn Destination>) {
+        let sending = destination.sending_cost();
+        let _ = self.opened.set(Opened { destination, sending });
+        self.wake_for_room();
+    }
+
+    fn wake_for_room(&self) {
+        if let Some(pool) = self.pool.lock().as_ref() {
+            pool.room();
+        }
+    }
+
+    /// The part of the queue's account that the destination's senders use.
+    fn senders_held(&self) -> usize {
+        self.opened.get().map_or(0, |o| o.destination.senders_held())
+    }
+
     /// What `rows` hold of the queue's account: their bytes, and what sending them holds beside them.
     fn charged(&self, rows: &[OwnedRecord], bytes: usize) -> usize {
-        bytes + self.sending.as_ref().map_or(0, |cost| cost(rows))
+        bytes + (self.opened.get().and_then(|o| o.sending.as_ref())).map_or(0, |cost| cost(rows))
     }
 
     /// Room for a delivery unit of `rows`, taken now in one grant with what sending them holds, or `None` while there
-    /// is none: the pacing budget is full, or the account has no room. An empty queue passes the budget: a delivery
-    /// unit larger than it goes in alone, and the budget stops a second joining it. A closed queue needs no room: it
-    /// gives an empty grant, so the hand-over reaches the refusal that says so. `TooLarge` is a delivery unit its account
-    /// could never hold, in the bytes of its rows.
+    /// is none: the destination has not opened, the pacing budget is full, or the account has no room. An empty queue
+    /// passes the budget: a delivery unit larger than it goes in alone, and the budget stops a second joining it. A
+    /// closed queue needs no room: it gives an empty grant, so the hand-over reaches the refusal that says so.
+    /// `TooLarge` is a delivery unit its account could never hold, in the bytes of its rows.
     fn try_take(&self, rows: &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge> {
         let account = &self.account;
+        if self.opened.get().is_none() {
+            return Ok(self.is_closed().then(|| account.grant()));
+        }
         let bytes = crate::io::held_bytes(rows);
         let charged = self.charged(rows, bytes);
         // The most bytes of rows like these that `of` bytes of the account can hold: no more than `of`, since rows
         // charge at least their bytes.
         let in_rows = |of: usize| (of as u128 * bytes as u128 / charged.max(1) as u128) as usize;
         // The senders hold theirs for as long as the queue runs, so that room is never there for a delivery unit.
-        let largest = account.largest().saturating_sub(self.destination.senders_held());
+        let largest = account.largest().saturating_sub(self.senders_held());
         if charged > largest {
             return Err(TooLarge {
                 bytes,
@@ -280,13 +306,13 @@ impl Queue {
 
     /// What the delivery units hold of the queue's account: all its grants hold, less what the senders hold of it.
     fn units_held(&self) -> usize {
-        self.account.held().saturating_sub(self.destination.senders_held())
+        self.account.held().saturating_sub(self.senders_held())
     }
 
     /// The most a paced budget may be: what its account may hold now, less what its senders hold. A hint: only a take
     /// decides.
     fn share(&self) -> usize {
-        self.account.most().saturating_sub(self.destination.senders_held())
+        self.account.most().saturating_sub(self.senders_held())
     }
 
     /// Bytes this queue may hold now.
@@ -316,9 +342,7 @@ impl Queue {
             .charged(keep, crate::io::held_bytes(keep))
             .min(delivery_unit.grant.bytes());
         drop(delivery_unit.grant.split(delivery_unit.grant.bytes() - kept));
-        if let Some(pool) = self.pool.lock().as_ref() {
-            pool.room();
-        }
+        self.wake_for_room();
     }
 
     fn is_closed(&self) -> bool {
@@ -365,7 +389,22 @@ impl Egress {
         account: Arc<MemoryAccount>,
         metrics: MetricsHandle,
     ) -> Egress {
-        let queue = Arc::new(Queue::new(queue_bytes, account, Arc::from(destination)));
+        Egress::start_or_open(id, name, Ok(destination), stall_after, queue_bytes, account, metrics)
+    }
+
+    /// As [`Egress::start`], for a destination that may not have opened: given its [`Opener`] instead, the egress
+    /// thread tries it until it opens. Until then the queue has no room.
+    pub fn start_or_open(
+        id: DestId,
+        name: &str,
+        destination: Result<Box<dyn Destination>, Opener<dyn Destination>>,
+        stall_after: Duration,
+        queue_bytes: usize,
+        account: Arc<MemoryAccount>,
+        metrics: MetricsHandle,
+    ) -> Egress {
+        let queue = Arc::new(Queue::new(queue_bytes, account));
+        let unopened = destination.map(|d| queue.open(d)).err();
         // Here rather than on the thread: the bound is known before anything is spawned, so a destination whose
         // thread has not been scheduled yet still states what it may hold.
         note_queue_budget(&metrics, id, &queue);
@@ -376,8 +415,10 @@ impl Egress {
         let thread = {
             let queue = queue.clone();
             let name = name.to_string();
-            crate::sync::spawn(format!("egress-{id}"), move || run(&queue, &metrics, id, &name))
-                .expect("spawning an egress thread")
+            crate::sync::spawn(format!("egress-{id}"), move || {
+                run(&queue, unopened, &metrics, id, &name)
+            })
+            .expect("spawning an egress thread")
         };
         Egress {
             id,
@@ -478,9 +519,35 @@ fn stall_log_due(stalled: Option<Instant>) -> bool {
     stalled.is_none_or(|at| at.elapsed() >= crate::logs::RELOG_EVERY)
 }
 
-/// The egress thread: answers for every delivery unit handed over, and hands over again what was not delivered.
-fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
-    let destination = &*queue.destination;
+/// Tries `opener` until the destination opens or the queue closes, reporting each failure as a stall.
+fn open(queue: &Queue, mut opener: Opener<dyn Destination>, metrics: &MetricsHandle, id: DestId, name: &str) {
+    let (mut stalled, mut backoff) = (None, RETRY_MIN);
+    while !queue.is_closed() {
+        match opener() {
+            Ok(destination) => {
+                clear_stall(metrics, id, name, &mut stalled, &mut backoff);
+                return queue.open(destination);
+            }
+            Err(e) => {
+                let why = queue.told(&e.message, e.sign_in_refused());
+                note_stall(metrics, id, name, &why, &mut stalled);
+                queue.sleep_unless_closed(backoff);
+                backoff = (backoff * 2).min(RETRY_MAX);
+            }
+        }
+    }
+}
+
+/// The egress thread: opens the destination if it has not opened, then answers for every delivery unit handed over, and
+/// hands over again what was not delivered.
+fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &MetricsHandle, id: DestId, name: &str) {
+    if let Some(opener) = unopened {
+        open(queue, opener, metrics, id, name);
+    }
+    // The queue closed first.
+    let Some(Opened { destination, .. }) = queue.opened.get() else {
+        return;
+    };
     // Delivery units to hand over again, each with when: ones that were not delivered, and refused rows kept.
     let mut again: Vec<(Instant, DeliveryUnit)> = Vec::new();
     let mut backoff = RETRY_MIN;
@@ -524,7 +591,7 @@ fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
         }
         for delivery_unit in waits {
             match destination.prepare(&delivery_unit.rows) {
-                Ok(()) => hand_over(queue, delivery_unit),
+                Ok(()) => hand_over(queue, &**destination, delivery_unit),
                 Err(e) => failed_sends.push((delivery_unit, e)),
             }
         }
@@ -546,7 +613,7 @@ fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
         note_queue(metrics, id, queue, &mut held_reported, &mut held_reported_at);
         let now = Instant::now();
         for (_, delivery_unit) in again.extract_if(.., |(at, _)| *at <= now) {
-            hand_over(queue, delivery_unit);
+            hand_over(queue, &**destination, delivery_unit);
         }
 
         match destination.poll_completions() {
@@ -711,9 +778,9 @@ fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
 
 /// Hand `delivery_unit` to the destination on the calling thread, without waiting on the network: a hand-over that
 /// would wait is left for the egress thread to prepare, and one that failed for it to hand over again.
-fn hand_over(queue: &Queue, delivery_unit: DeliveryUnit) {
+fn hand_over(queue: &Queue, destination: &dyn Destination, delivery_unit: DeliveryUnit) {
     let local = queue.ledger.lock().begin(delivery_unit.grant.bytes());
-    let sent = queue.destination.send(local, &delivery_unit.rows);
+    let sent = destination.send(local, &delivery_unit.rows);
     let mut ledger = queue.ledger.lock();
     if ledger.stopped {
         ledger.unsent(queue, local);
@@ -1121,9 +1188,9 @@ impl EgressHandle {
         room: MemoryGrant,
         to: &Reports,
     ) -> Result<(), IoError> {
-        if self.queue.is_closed() {
+        let Some(opened) = self.queue.opened.get().filter(|_| !self.queue.is_closed()) else {
             return Err(IoError::transient("destination is shutting down"));
-        }
+        };
         let delivery_unit = DeliveryUnit {
             to: to.clone(),
             batch,
@@ -1133,7 +1200,7 @@ impl EgressHandle {
             carried: Vec::new(),
             retry: None,
         };
-        hand_over(&self.queue, delivery_unit);
+        hand_over(&self.queue, &*opened.destination, delivery_unit);
         Ok(())
     }
 
@@ -1213,8 +1280,24 @@ mod tests {
     }
 
     /// A destination that takes everything.
-    fn fake() -> Arc<dyn Destination> {
-        Arc::new(crate::fake::FakeDestination::new())
+    fn fake() -> Box<dyn Destination> {
+        Box::new(crate::fake::FakeDestination::new())
+    }
+
+    /// A lane that found no room at a destination that had not opened is run again once it opens.
+    #[test]
+    fn opening_wakes_a_lane_waiting_for_room() {
+        let ready = Arc::new(Ready::new());
+        let waiting = ready.lane();
+        while ready.next(Duration::ZERO).is_some() {}
+        let queue = Queue::new(100, MemoryBank::new(100).open(100));
+        *queue.pool.lock() = Some(ready.clone());
+        assert!(matches!(queue.try_take(&rows(1)), Ok(None)), "it has not opened");
+        waiting.wait_for_room();
+
+        queue.open(fake());
+        assert_eq!(ready.next(Duration::ZERO), Some(waiting.lane()));
+        assert!(matches!(queue.try_take(&rows(1)), Ok(Some(_))));
     }
 
     /// Take room for a delivery unit of `bytes` and keep it, as one handed over and not yet answered.
@@ -1230,7 +1313,14 @@ mod tests {
     }
 
     fn queue(budget: usize, bank: &Arc<MemoryBank>, reserve: usize) -> Queue {
-        Queue::new(budget, bank.open(reserve), fake())
+        opened(budget, bank.open(reserve), fake())
+    }
+
+    /// A queue whose destination has opened.
+    fn opened(budget: usize, account: Arc<MemoryAccount>, destination: Box<dyn Destination>) -> Queue {
+        let queue = Queue::new(budget, account);
+        queue.open(destination);
+        queue
     }
 
     fn room(queue: &Queue, bytes: usize) -> bool {
@@ -1341,7 +1431,7 @@ mod tests {
         let account = bank.open(4);
         let senders = account.try_take(12).unwrap().expect("room for two senders");
         assert_eq!(bank.borrowed(), 12 - 4, "the reserve first");
-        let queue = Queue::new(100, account, Arc::new(Senders(12)));
+        let queue = opened(100, account, Box::new(Senders(12)));
         assert_eq!(
             queue.share(),
             20 - 12,
@@ -1363,7 +1453,7 @@ mod tests {
     fn a_delivery_unit_takes_what_its_sending_holds_with_its_rows() {
         let bank = MemoryBank::new(4 + 1);
         let mut queue = queue(100, &bank, 4);
-        queue.sending = Some(Arc::new(crate::io::held_bytes));
+        queue.opened.get_mut().expect("it opened").sending = Some(Arc::new(crate::io::held_bytes));
         assert_eq!(
             queue.try_take(&rows(3)).map(|g| g.is_some()),
             Err(TooLarge { bytes: 3, most: 2 }),
@@ -1384,7 +1474,8 @@ mod tests {
     #[test]
     fn a_paced_budget_counts_what_the_delivery_units_hold_with_their_sending() {
         let mut queue = queue(100, &MemoryBank::new(100), 100);
-        queue.sending = Some(Arc::new(|rows: &[OwnedRecord]| 3 * crate::io::held_bytes(rows)));
+        queue.opened.get_mut().expect("it opened").sending =
+            Some(Arc::new(|rows: &[OwnedRecord]| 3 * crate::io::held_bytes(rows)));
         let _ = queue.paced.set(8);
         queue.set_budget(8);
         queued(&queue, 2);
@@ -1425,7 +1516,7 @@ mod tests {
         let bank = MemoryBank::new(4 + 16);
         let account = bank.open(4);
         let _sender = account.try_take(6).unwrap().expect("room for a sender");
-        let queue = Queue::new(100, account, Arc::new(Senders(6)));
+        let queue = opened(100, account, Box::new(Senders(6)));
         assert_eq!(
             queue.try_take(&rows(15)).map(|g| g.is_some()),
             Err(TooLarge { bytes: 15, most: 14 }),
