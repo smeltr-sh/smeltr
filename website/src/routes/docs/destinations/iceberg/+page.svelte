@@ -504,9 +504,10 @@
   </ul>
   <h3>When a commit fails</h3>
   <p>
-    If another writer commits first, Smeltr retries immediately against the latest snapshot up to
-    eight times. For transient failures it waits progressively longer between attempts. If the
-    catalog response is lost, Smeltr checks the table for the commit before retrying.
+    If another writer commits first, Smeltr waits a short random time, then commits again on the
+    latest snapshot. After any other temporary failure, it waits longer before each new attempt.
+    Smeltr keeps trying for up to <code>stallAfterSecs</code>. If the catalog response is lost,
+    Smeltr checks the table for the commit before retrying.
   </p>
   <p>
     <strong>Duplicate rows are possible</strong> if Smeltr still cannot confirm a commit after

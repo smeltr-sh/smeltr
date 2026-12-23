@@ -55,7 +55,7 @@ use crate::io::parquet::{Chunk, Columns};
 use crate::io::parquet_variant::tests::read as read_variant;
 use crate::io::settings::{Compression, DestinationConfig, RecordOf, SecretRef, TableChanges};
 use crate::io::table::{uuid_bytes, uuid_text};
-use crate::io::{Destination, OwnedRecord, Unsent};
+use crate::io::{Destination, OwnedRecord};
 use crate::plan::config::OtherKeys;
 
 /// The seeds a run takes.
@@ -1912,15 +1912,8 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             row.placement = name;
             row.record_of = Some(RecordOf::Route(0));
         }
-        let now = loop {
-            match dest.send(batch, &rows) {
-                Ok(now) => break now,
-                Err(Unsent::Waits) => dest
-                    .prepare(&rows)
-                    .map_err(|e| format!("batch {batch}: not opened: {e:?}"))?,
-                Err(e) => return Err(format!("batch {batch} not delivered: {e:?}")),
-            }
-        };
+        let now =
+            crate::fake::hand_over(&dest, batch, &rows).map_err(|e| format!("batch {batch} not delivered: {e:?}"))?;
         let got: Vec<usize> = now.iter().map(|r| r.doc).collect();
         if got != refused {
             return Err(format!("batch {batch}: refused rows {got:?}, not {refused:?}"));
