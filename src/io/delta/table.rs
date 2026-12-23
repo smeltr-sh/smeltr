@@ -36,8 +36,8 @@ use super::unity::UnityCatalog;
 use crate::core::column::DataType;
 use crate::heartbeat::TableKey;
 use crate::io::files::{
-    CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, Lost, MAX_CONFLICT_RETRIES,
-    ParquetFormat, Partition, Partitioner, Refused, Reopen, Tables, Target, Writes,
+    CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, Lost, ParquetFormat, Partition,
+    Partitioner, Refused, Reopen, Retry, Tables, Target, Writes,
 };
 use crate::io::objects::Location;
 use crate::io::secrets::HeldSecrets;
@@ -527,37 +527,34 @@ impl DeltaCommitter {
             .named()
             .clone();
         let app_id = uuid();
-        let mut snapshot = None;
-        let mut failed = None;
-        for _ in 0..=MAX_CONFLICT_RETRIES {
-            snapshot = Snapshot::load(&log, &app_id).map_err(IoError::transient)?;
-            if snapshot.is_some() {
-                break;
+        let mut retry = Retry::new(Instant::now(), log.stall_after());
+        let mut snapshot = loop {
+            if let Some(snapshot) = Snapshot::load(&log, &app_id).map_err(IoError::transient)? {
+                break snapshot;
             }
             if !changes.auto_create {
                 return Err(IoError::rejected(NOT_CREATED));
             }
             let created = create(record, other_keys, partition_by).map_err(IoError::rejected)?;
             // Taken or lost, the table is read again: whoever made it, it is there.
-            match log.create(&commit_name(0), created.into_bytes()) {
+            let error = match log.create(&commit_name(0), created.into_bytes()) {
                 Ok(true) => {
-                    tracing::info!(name: "table_created", target: "destinations", destination = log.subject(), partition_by = partition_by.len(), "a Delta table was created with the pipeline's record as its schema")
+                    tracing::info!(name: "table_created", target: "destinations", destination = log.subject(), partition_by = partition_by.len(), "a Delta table was created with the pipeline's record as its schema");
+                    continue;
                 }
-                Ok(false) => {}
-                Err(e) => failed = Some(e),
-            }
-        }
-        let mut snapshot = snapshot.ok_or_else(|| {
-            IoError::transient(format!(
-                "the table could not be created: {}",
-                failed.clone().unwrap_or_default()
-            ))
-        })?;
+                Ok(false) => CommitError::Conflict,
+                Err(why) => CommitError::Unknown(why),
+            };
+            let Some(wait) = retry.next(&error, Instant::now()) else {
+                return Err(IoError::transient(format!("the table could not be created: {error}")));
+            };
+            std::thread::sleep(wait);
+        };
         let Evolved {
             schema,
             identities,
             generated,
-        } = evolved(&log, &mut snapshot, record, other_keys, &arrow, changes, failed)?;
+        } = evolved(&log, &mut snapshot, record, other_keys, &arrow, changes)?;
         let partitions = partition_columns(&snapshot.metadata, &schema).map_err(IoError::rejected)?;
         let defaulted = schema::defaulted(&arrow, &schema);
         let written = files(&arrow, &schema, &defaulted);
@@ -674,7 +671,6 @@ impl DeltaCommitter {
             &self.other_keys,
             &arrow,
             self.changes,
-            None,
         )
         .map_err(|e| e.to_string())?;
         // Committing the columns reads any commit another writer made first, and the files open now must fit the table as that leaves it.
@@ -864,7 +860,6 @@ fn seen(
 /// Commits `record`'s new or wider columns to the table, and returns the table's columns once it holds them. The
 /// record's files are written with the Arrow schema `arrow`. The table is taken as `snapshot` last read it, and
 /// `snapshot` takes each commit.
-/// `failed` is why an earlier write of the log failed, which the refusal names when the columns cannot be committed.
 fn evolved(
     log: &Log,
     snapshot: &mut Snapshot,
@@ -872,9 +867,8 @@ fn evolved(
     other_keys: &OtherKeys,
     arrow: &ArrowSchema,
     changes: TableChanges,
-    mut failed: Option<String>,
 ) -> Result<Evolved, IoError> {
-    let mut tries = 0;
+    let mut retry = Retry::new(Instant::now(), log.stall_after());
     let evolved = loop {
         let (evolved, evolution) = seen(snapshot, record, other_keys, arrow, changes).map_err(IoError::rejected)?;
         if evolution.changed.is_empty() {
@@ -883,13 +877,6 @@ fn evolved(
         if !changes.evolve_schema {
             return Err(IoError::rejected(not_evolved(&evolution.changed)));
         }
-        if tries > MAX_CONFLICT_RETRIES {
-            return Err(IoError::transient(format!(
-                "the record's new or wider columns could not be committed: {}",
-                failed.unwrap_or_default()
-            )));
-        }
-        tries += 1;
         let mut metadata = snapshot.metadata.clone();
         metadata.schema_string = evolution.schema.to_json();
         if let Mapping::Name { max_column_id, .. } = evolution.mapping {
@@ -913,7 +900,13 @@ fn evolved(
                 snapshot.committed(vec![committed, Action::Metadata(Box::new(metadata))]);
             }
             taken_or_lost => {
-                failed = taken_or_lost.err();
+                let error = taken_or_lost.map_or_else(CommitError::Unknown, |_| CommitError::Conflict);
+                let Some(wait) = retry.next(&error, Instant::now()) else {
+                    return Err(IoError::transient(format!(
+                        "the record's new or wider columns could not be committed: {error}"
+                    )));
+                };
+                std::thread::sleep(wait);
                 snapshot.advance(log).map_err(IoError::transient)?;
             }
         }
@@ -2682,6 +2675,34 @@ mod tests {
             matches!(&refused, Err(Refused::Unfit(why)) if why.contains("changed the default of a column")),
             "{refused:?}"
         );
+    }
+
+    #[test]
+    fn a_new_column_whose_commit_keeps_failing_is_tried_until_the_stall_timeout() {
+        let table = Table::new();
+        table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
+        for _ in 0..10_000 {
+            table.arm(Fault::Dropped);
+        }
+        let stall_after = Duration::from_secs(1);
+        let log = Log::new(
+            objects::Objects {
+                stall_after,
+                ..table.log().objects().clone()
+            },
+            "tbl",
+        );
+
+        let started = Instant::now();
+        let wider = st(&[("a", DataType::Str), ("b", DataType::Str)]);
+        let root = Location::parse("s3://b/tbl").unwrap();
+        let opened = DeltaCommitter::open(log, root, &[], &wider, &OtherKeys::default(), TableChanges::ALL);
+        let Err(e) = opened else {
+            panic!("no commit was let through");
+        };
+
+        assert!(started.elapsed() >= stall_after, "{:?}", started.elapsed());
+        assert!(!e.is_rejection(), "{e}");
     }
 
     #[test]
