@@ -27,7 +27,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// The most of a page that is read, as the site sends it.
 const MAX_PAGE: usize = 2 * 1024 * 1024;
 
-/// The most memory turning a page into text may take. A 1.8 MiB page of long tables took 192 MiB.
+/// The most memory turning a page into text may take.
 const MAX_MEMORY: usize = 256 * 1024 * 1024;
 
 /// Set for the process that turns a page into text ([`run_page_child`]).
