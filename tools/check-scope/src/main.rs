@@ -386,7 +386,7 @@ impl Tree {
         if segs.len() == 1 {
             names.push(format!("smeltr::{module}"));
         }
-        let words: Vec<String> = segs[if segs.len() == 1 { 0 } else { 1 }..]
+        let words: Vec<String> = segs
             .iter()
             .filter(|s| !matches!(**s, "mod" | "tests" | "fuzz"))
             .map(|s| format!("{s}_"))
@@ -577,7 +577,7 @@ mod tests {
         tree(&[
             (
                 "tests/integration.rs",
-                "mod harness;\n#[path = \"kafka-tests.rs\"]\nmod kafka_tests;\n#[path = \"gate-tests.rs\"]\nmod gate_tests;\n#[path = \"csv-tests.rs\"]\nmod csv_tests;\n",
+                "mod harness;\n#[path = \"kafka-tests.rs\"]\nmod kafka_tests;\n#[path = \"gate-tests.rs\"]\nmod gate_tests;\n#[path = \"csv-tests.rs\"]\nmod csv_tests;\n#[path = \"worker-tests.rs\"]\nmod worker_tests;\n",
             ),
             ("tests/kafka-tests.rs", "use smeltr::io::kafka::Consumer;\n"),
             (
@@ -593,6 +593,8 @@ mod tests {
             ("src/config_file/dto.rs", ""),
             ("src/bin/smeltr.rs", ""),
             ("src/leader/api/gate.rs", ""),
+            ("tests/worker-tests.rs", ""),
+            ("src/worker/supervisor.rs", ""),
             (
                 "tests/csv-tests.rs",
                 "use smeltr::format::csv::Parser;\nuse smeltr::io::kafkaesque;\n",
@@ -683,6 +685,13 @@ mod tests {
     fn the_api_picks_the_sites_checks_which_hold_the_reference_to_its_routes() {
         assert!(plan(&["src/leader/api/gate.rs"]).website);
         assert!(!plan(&["src/leader/sqlite_store.rs"]).website);
+    }
+
+    #[test]
+    fn a_file_picks_the_tests_named_for_the_first_word_of_its_module() {
+        let worker = "binary_id(=smeltr::integration) & test(/^worker_tests::/)";
+        assert!(plan(&["src/worker/supervisor.rs"]).tests.contains(worker));
+        assert!(!plan(&["src/io/kafka.rs"]).tests.contains(worker));
     }
 
     #[test]
