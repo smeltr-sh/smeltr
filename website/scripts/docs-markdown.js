@@ -10,6 +10,7 @@ import TurndownService from 'turndown';
 
 const BUILD = new URL('../build/', import.meta.url);
 const LEADER = new URL('../leader-docs/', import.meta.url);
+const GUI = new URL('../../gui-frontend/src/', import.meta.url);
 
 const turndown = new TurndownService({
   headingStyle: 'atx',
@@ -197,13 +198,27 @@ function sections(page) {
 }
 
 const all = pages();
-for (const page of all) {
-  for (const [, path, place] of page.markdown.matchAll(/\]\((\/docs[^)#]*)?#([^)]+)\)/g)) {
-    if (!all.find((p) => p.path === (path ?? page.path))?.places.includes(place))
-      throw new Error(
-        `${page.path} links to ${path ?? ''}#${place}, not a heading or a startup setting`,
-      );
-  }
+// Each link to a place in the docs, from a docs page and from the GUI: the file or page it is in, the docs page it
+// names, and the place on that page.
+const links = [
+  ...all.flatMap((p) =>
+    [...p.markdown.matchAll(/\]\((\/docs[^)#]*)?#([^)]+)\)/g)].map(([, path = p.path, place]) => [
+      p.path,
+      path,
+      place,
+    ]),
+  ),
+  ...readdirSync(GUI, { recursive: true })
+    .filter((file) => /(?<!\.test)\.(svelte|ts)$/.test(file))
+    .flatMap((file) =>
+      [...readFileSync(new URL(file, GUI), 'utf8').matchAll(/['"}](\/docs[^'"#]*)#([^'"]+)/g)].map(
+        ([, path, place]) => [file, path, place],
+      ),
+    ),
+];
+for (const [from, path, place] of links) {
+  if (!all.find((p) => p.path === path)?.places.includes(place))
+    throw new Error(`${from} links to ${path}#${place}, not a heading or a startup setting`);
 }
 for (const page of all)
   writeFileSync(new URL(page.file.replace(/\.html$/, '.md'), BUILD), page.markdown);
