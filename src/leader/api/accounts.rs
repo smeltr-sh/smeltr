@@ -328,9 +328,8 @@ pub async fn patch_account(
     let outcome = store_call(move || {
         let outcome = store.change_account(&target, &changes)?;
         if outcome.is_err() {
-            for (_, mut event) in changes {
-                event.outcome = "refused".to_string();
-                store.record_security_event(&event);
+            for (change, _) in &changes {
+                accounts::record(&store, &actor, change.action(), &target, "refused");
             }
         }
         Ok(outcome)
