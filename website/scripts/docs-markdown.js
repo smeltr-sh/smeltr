@@ -160,6 +160,8 @@ function pages() {
         description,
         markdown,
         headings,
+        // What the leader's docs panel can open at: each heading and each startup setting.
+        places: [...body.querySelectorAll('h1, h2, h3, h4, h5, h6, .setting')].map((e) => e.id),
       };
     })
     .filter(Boolean)
@@ -195,6 +197,12 @@ function sections(page) {
 }
 
 const all = pages();
+for (const page of all) {
+  for (const [, path, place] of page.markdown.matchAll(/\]\((\/docs[^)#]*)?#([^)]+)\)/g)) {
+    if (!all.find((p) => p.path === (path ?? page.path)).places.includes(place))
+      throw new Error(`${page.path} links to ${path ?? ''}#${place}, not a heading or a startup setting`);
+  }
+}
 for (const page of all)
   writeFileSync(new URL(page.file.replace(/\.html$/, '.md'), BUILD), page.markdown);
 writeFileSync(
