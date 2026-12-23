@@ -1,7 +1,7 @@
 <!--
-  A person's own agent: the instructions it follows (`AgentInstructions.svelte`), and what they let it use: up to a level in every area and another in the areas they
-  name, and, for an administrator, the administrator role. The leader holds the agent to the lower of this and what
-  the person holds, so each area shows what they hold beside it.
+  A person's own agent: the instructions it follows (`AgentInstructions.svelte`), and what they let it use: up to a
+  level in every area and another in the areas they name, and, for an administrator, the administrator role. The
+  leader holds the agent to the lower of this and what the person holds, so each area shows what they hold beside it.
 -->
 <script lang="ts">
   import { Busy } from './busy.svelte';
