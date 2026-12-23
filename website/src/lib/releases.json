@@ -364,6 +364,10 @@
           {
             "text": "The leader, and every source that receives over HTTP, now close a connection if the client sends no request within 30 seconds of connecting. Before, a client that sent nothing could hold its connection open indefinitely. Many such connections could keep workers and people from reaching the leader.",
             "prs": [1721]
+          },
+          {
+            "text": "The leader now refuses a request when its data stops arriving for 30 seconds. A slow upload still finishes, as long as data keeps arriving. Before, a request that stalled partway could hold its connection open indefinitely.",
+            "prs": [1729]
           }
         ]
       }
