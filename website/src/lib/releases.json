@@ -173,6 +173,10 @@
             "prs": [1697]
           },
           {
+            "text": "An Iceberg destination now follows the table's `write.object-storage.enabled` property. When it is `true`, each new data file goes into folders named by a hash, under the table's data location. The partition's folders come after the hash folders. To leave out the partition's folders, set `write.object-storage.partitioned-paths` to `false`. Compaction does not add a hash. Its new file goes into the folder of the first file it replaces. Before, the destination ignored both properties.",
+            "prs": [1701]
+          },
+          {
             "text": "Smeltr now checks every hour for old Iceberg snapshots to expire. It follows the table's `history.expire.*` settings. By default, it keeps five days of snapshot history, and always the newest snapshot. Before, snapshots stayed until another engine expired them.",
             "prs": [1618]
           },
