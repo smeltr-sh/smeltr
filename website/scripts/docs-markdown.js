@@ -4,7 +4,7 @@
 // `docs/x.md`), `llms.txt`, which lists them, and `leader-docs/docs.json`, each page cut into its sections at its
 // headings, which build.rs embeds in the leader.
 
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { Window } from 'happy-dom';
 import TurndownService from 'turndown';
 
@@ -211,7 +211,14 @@ writeFileSync(
   ].join('\n'),
 );
 
+// The leader serves the site's own search index to its docs panel. Pagefind names the index's files by their content, so
+// an earlier build's files would stay beside the new ones. The folder is emptied first.
+rmSync(LEADER, { recursive: true, force: true });
 mkdirSync(LEADER, { recursive: true });
+cpSync(new URL('pagefind/', BUILD), new URL('pagefind/', LEADER), {
+  recursive: true,
+  filter: (file) => !/-(ui|highlight)\.(css|js)$/.test(file),
+});
 writeFileSync(
   new URL('docs.json', LEADER),
   JSON.stringify(all.map((p) => ({ path: p.path, title: p.title, sections: sections(p) }))),

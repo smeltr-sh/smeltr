@@ -54,6 +54,7 @@ export default defineConfig({
         changeOrigin: true,
         secure: false,
       },
+      '/pagefind': { target, changeOrigin: true, secure: false },
     },
   },
 });

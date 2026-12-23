@@ -3,7 +3,10 @@
 import { test, expect, goto } from '../fleet';
 import { source } from '../moves/certificates';
 import { drag } from '../moves/docs';
+import { pick } from '../pick';
 import type { Page } from '@playwright/test';
+
+const HOST_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID3o82ivVxzYDbjz/HQTXSvCvoEb7fBpGzXPVbqK+q63';
 
 function panel(page: Page) {
   return page.getByRole('complementary', { name: 'Docs' });
@@ -47,17 +50,26 @@ test('a search opens the section it matched, and the contents any page', async (
   const search = panel(admin).getByRole('searchbox', { name: 'Search the docs' });
   await search.fill('roll back');
   await expect(panel(admin).locator('mark').first()).toBeVisible();
-  await panel(admin)
-    .getByRole('link', { name: /Roll back/ })
-    .first()
-    .click();
+  await panel(admin).locator('a[href$="/docs/review#rollback"]').click();
   await expect(admin.locator('#docs-rollback')).toBeInViewport();
   await expect(search).toHaveValue('');
 
-  await search.fill('qqqq');
-  await expect(panel(admin).getByText('No results. Try a different word')).toBeVisible();
-  await search.fill('qqqq kafka');
-  await expect(panel(admin).getByText('No single section contains all')).toBeVisible();
+  const first = panel(admin).locator('.hit').first();
+  await search.fill('settings');
+  await expect(first).toBeVisible();
+  await expect(first).not.toContainText('API reference');
+  await search.fill('API settings');
+  await expect(first).toContainText('API reference');
+  await expect(first.locator('.entry').first()).toContainText('/api/settings/');
+  const hits = panel(admin).locator('.hit');
+  await expect(hits).toHaveCount(10);
+  await panel(admin).getByRole('button', { name: 'Show more' }).click();
+  await expect(hits).toHaveCount(20);
+  await search.fill('settings');
+  await expect(first).toBeInViewport();
+  await expect(hits).toHaveCount(10);
+  await search.fill('!!!');
+  await expect(panel(admin).getByText('No results. Try different words')).toBeVisible();
   await search.press('Escape');
   await expect(search).toHaveValue('');
 
@@ -104,6 +116,15 @@ test("a new source's docs open beside its dialog, which keeps its draft", async 
       await expect(title(admin, 'Smeltr documentation')).toBeVisible();
     },
     () => panel(admin).getByRole('link', { name: 'Open on smeltr.sh' }).focus(),
+    async () => {
+      const search = panel(admin).getByRole('searchbox', { name: 'Search the docs' });
+      await search.fill('settings');
+      const more = panel(admin).getByRole('button', { name: 'Show more' });
+      await expect(more).toBeVisible();
+      while (await more.isVisible()) await more.click();
+      await admin.keyboard.press('Escape');
+      await expect(search).toHaveValue('');
+    },
   ];
   for (const go of lastAt) {
     if (!(await panel(admin).isVisible()))
@@ -114,6 +135,30 @@ test("a new source's docs open beside its dialog, which keeps its draft", async 
     await expect(panel(admin)).toHaveCount(0);
     await expect(id).toHaveValue('orders');
   }
+});
+
+test('Show more leaves the dialogs beside the docs as they are', async ({ admin, leader }) => {
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog').first();
+  await dialog.getByRole('button', { name: 'SFTP', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^id/ }).fill('drop-box');
+  await dialog.getByRole('textbox', { name: /^host(?! key)/ }).fill('sftp.example.com');
+  await dialog.getByRole('textbox', { name: /^username/ }).fill('ingest');
+  await dialog.getByRole('textbox', { name: /^host key/ }).fill(HOST_KEY);
+  await dialog.getByRole('textbox', { name: /^directory/ }).fill('/upload');
+  await dialog.getByRole('link', { name: 'Docs', exact: true }).click();
+  await pick(dialog.getByRole('combobox', { name: 'password source' }), {
+    label: '+ New secret\u2026',
+  });
+  const secret = admin.getByRole('dialog', { name: 'new secret' });
+  await secret.getByRole('textbox', { name: /^Name\b/ }).fill('drop-password');
+
+  await panel(admin).getByRole('searchbox', { name: 'Search the docs' }).fill('settings');
+  await panel(admin).getByRole('button', { name: 'Show more' }).click();
+  await expect(panel(admin).locator('.hit')).toHaveCount(20);
+  await expect(secret.getByRole('textbox', { name: /^Name\b/ })).toHaveValue('drop-password');
+  await expect(dialog.getByRole('heading', { name: 'new SFTP destination' })).toBeVisible();
 });
 
 test('the docs drag wider and narrower within limits, and keep their width', async ({

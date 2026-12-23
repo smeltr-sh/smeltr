@@ -13,7 +13,7 @@ const LINK = `a[href^="${SITE}/docs"]`;
 const OPENERS = `button.panel-chip:text-is("Docs"), ${LINK}:not([target]), .ask[role="button"]`;
 
 /** Searched for: words with one hit, many and none, several words, and what a search must not read as a pattern. */
-const QUERIES = ['kafka', 'roll back', 'certificate', 'a', 'qqqq', 'kafka qqqq', '.*(', '  tls  '];
+const QUERIES = ['kafka', 'roll back', 'certificate', 'a', '!!!', 'kafka qqqq', '.*(', '  tls  '];
 
 /** Makes every docs move once, in an order `rng` draws, opening the docs whenever they are closed. `usable` gives the
  * places in a selector's matches that a person can reach now. Returns the moves made; what went wrong is in
@@ -77,7 +77,7 @@ const MOVES: Record<
     await panel.getByRole('searchbox').fill(query);
     await settled(page);
     const hits = await panel.locator('.hit').count();
-    const none = await panel.getByText(/^No (results|single section)/).count();
+    const none = await panel.getByText(/^No results/).count();
     if (hits > 0 === none > 0) problems.push(`docs: "${query}" shows ${hits} hits, ${none} notes`);
     if (hits > 0) return follow(page, panel, rng, problems);
     await panel.getByRole('searchbox').press('Escape');
