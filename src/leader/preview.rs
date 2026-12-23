@@ -1174,13 +1174,12 @@ fn bloom_filter_fields<'a>(plan: &Plan, rows: impl Iterator<Item = &'a serde_jso
         // A filter lets a reader skip nothing for a value that most of a file's row groups contain, so the values must
         // vary. An address qualifies even when the sample has few different ones.
         let vary = values.iter().collect::<HashSet<_>>().len() * 2 >= values.len();
-        // One word. This leaves out sentences and JSON, such as a raw record.
-        let identify = values
+        // This leaves out sentences and JSON, such as a raw record.
+        let one_word = values
             .iter()
-            .all(|v| !v.contains(|c: char| c.is_whitespace() || c == '"'))
-            && values.iter().any(|v| v.parse::<f64>().is_err());
+            .all(|v| !v.contains(|c: char| c.is_whitespace() || c == '"'));
         values.len() >= BLOOM_FILTER_SAMPLE
-            && (values.iter().all(|v| v.parse::<std::net::IpAddr>().is_ok()) || (vary && identify))
+            && (values.iter().all(|v| v.parse::<std::net::IpAddr>().is_ok()) || (vary && one_word))
     };
     (plan.tree.without_internal().leaves().into_iter())
         .filter(|(_, slot)| plan.slot_layout[*slot] == DataType::Str)
@@ -1705,10 +1704,11 @@ mod tests {
     /// The fields `code` makes of `n` that a preview over `records` numbered records suggests bloom filters for.
     fn filters_suggested(records: usize, code: &str) -> Vec<String> {
         let config = serde_json::json!({"version": 1, "pipelines": [{"id": "p", "name": "P", "steps": [
-            {"id": "read", "type": "code", "body": "n = parseInt(_raw);"},
+            {"id": "read", "type": "parser", "input": "_raw", "kind": {"type": "json"},
+             "declared": [{"name": "n", "type": "i64"}]},
             {"id": "write", "type": "code", "body": code},
         ]}]});
-        let raw = |n: usize| serde_json::from_value(serde_json::json!({"_raw": n.to_string()})).unwrap();
+        let raw = |n: usize| serde_json::from_value(serde_json::json!({"_raw": format!(r#"{{"n":{n}}}"#)})).unwrap();
         let table = crate::heartbeat::CaptureBatch::pasted((0..records).map(raw).collect());
         let preview = previewed_over(config.to_string(), &table);
         assert_eq!(preview.stage, None);
@@ -1726,8 +1726,8 @@ mod tests {
         assert!(suggested(r#""2001:db8::1""#), "an IPv6 address");
         assert!(!suggested(r#"`user ${n}`"#), "more than one word");
         assert!(!suggested(r#"`{"n":${n}}`"#), "JSON");
-        assert!(!suggested(r#"`${n}`"#), "text that holds numbers");
-        assert!(!suggested("n"), "a number");
+        assert!(suggested(r#"`${n}`"#), "text that holds numbers");
+        assert!(!suggested("n"), "a field of a number type");
         assert!(!suggested("[`user${n}`]"), "an array");
         assert!(!suggested(r#""""#), "no text");
     }

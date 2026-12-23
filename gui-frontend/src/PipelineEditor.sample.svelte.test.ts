@@ -1,12 +1,13 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pastedTable } from './capture';
-import { mount, unmount } from 'svelte';
+import { mount, tick, unmount } from 'svelte';
 import PipelineEditor from './PipelineEditor.svelte';
 import { RECOMPUTE_MS } from './FindBox.svelte';
 import { setBranch, setScope, SHARED_SCOPE } from './api';
 import { dropAll } from './edits';
 import { load, signedOut } from './session';
+import { saveExpanded } from './StepEditor.svelte';
 
 let editor: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;
@@ -17,6 +18,8 @@ let ran: string;
 /** Whether the pipeline reaches Iceberg, and the fields each preview suggests bloom filters for. */
 let iceberg: boolean;
 let suggested: string[];
+/** The steps each saved pipeline opens with. */
+let saved: object[];
 /** The route, as App hands it to the one editor it keeps across a change of pipeline. */
 const route = $state<{ id: string; sample?: string }>({ id: 'a' });
 
@@ -30,6 +33,7 @@ beforeEach(async () => {
   ranOver = [];
   iceberg = true;
   suggested = ['source.ip', 'user.name'];
+  saved = [];
   const kept = new Map<string, string>();
   vi.stubGlobal('localStorage', {
     getItem: (k: string) => kept.get(k) ?? null,
@@ -54,7 +58,7 @@ beforeEach(async () => {
           access: { administrator: true, areas: {} },
         };
       } else if (pipeline) {
-        answer = { ok: true, pipeline: { id: pipeline, name: pipeline, steps: [] }, errors: [] };
+        answer = { ok: true, pipeline: { id: pipeline, name: pipeline, steps: saved }, errors: [] };
       } else if (path === '/api/areas/shared/samples') {
         answer = {
           ok: true,
@@ -194,19 +198,31 @@ describe('the bloom filters suggested for the fields people search', () => {
   async function open() {
     vi.useFakeTimers();
     Object.assign(route, { id: 'a', sample: 's1' });
-    editor = mount(PipelineEditor, { target, props: { id: 'a', sample: 's1' } });
+    editor = mount(PipelineEditor, {
+      target,
+      props: {
+        get id() {
+          return route.id;
+        },
+        get sample() {
+          return route.sample;
+        },
+      },
+    });
     await lastRan('s1');
     await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
   }
+
+  const add = () =>
+    [...suggestion()!.querySelectorAll('button')].find((b) => b.textContent!.trim() === 'Add')!;
 
   it('are written to an eval step by Add, and then suggested no more', async () => {
     await open();
     await vi.waitFor(() => expect(suggestion()).toBeDefined());
     expect(suggestion()!.textContent).toContain('source.ip and user.name');
-    const add = [...suggestion()!.querySelectorAll('button')].find(
-      (b) => b.textContent!.trim() === 'Add',
-    );
-    add!.click();
+    add().click();
+    await tick();
+    expect(suggestion(), 'before the next preview').toBeUndefined();
     await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
     await vi.waitFor(() => expect(suggestion()).toBeUndefined());
     expect(JSON.parse(ran).pipelines[0].steps).toMatchObject([
@@ -215,6 +231,32 @@ describe('the bloom filters suggested for the fields people search', () => {
         assignments: [{ target: '__destination.bloomFilters', expr: '["source.ip", "user.name"]' }],
       },
     ]);
+  });
+
+  it('are written to a step of their own, not to an open step that is disabled', async () => {
+    const off = { id: 'off', type: 'eval', disabled: true, assignments: [] };
+    saved = [off];
+    saveExpanded('off', true);
+    await open();
+    await vi.waitFor(() => expect(suggestion()).toBeDefined());
+    add().click();
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+    await vi.waitFor(() => expect(JSON.parse(ran).pipelines[0].steps).toHaveLength(2));
+    expect(JSON.parse(ran).pipelines[0].steps).toMatchObject([
+      off,
+      { type: 'eval', assignments: [{ target: '__destination.bloomFilters' }] },
+    ]);
+  });
+
+  it('are left out of a new pipeline opened after one that reaches Iceberg', async () => {
+    saved = [{ id: 'on', type: 'eval', assignments: [{ target: 'n', expr: '1' }] }];
+    await open();
+    await vi.waitFor(() => expect(suggestion()).toBeDefined());
+    ranOver = [];
+    Object.assign(route, { id: 'new', sample: 's1' });
+    await lastRan('s1');
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+    expect(suggestion()).toBeUndefined();
   });
 
   it('are left out where the pipeline reaches no Iceberg destination', async () => {

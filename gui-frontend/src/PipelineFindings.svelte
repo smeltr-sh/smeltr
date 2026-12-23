@@ -1,6 +1,7 @@
 <!--
   What a pipeline's rows break that no one step did, in a box under its steps, and after it the fields its schemas
-  recommend and the rows lack, and the fields its rows show to be worth a bloom filter. The pipeline editor and review's pipeline card both show them here.
+  recommend and the rows lack. The pipeline editor and review's pipeline card both show them here. The
+  pipeline editor also suggests bloom filters here.
 -->
 <script lang="ts">
   import WarningLine from './WarningLine.svelte';

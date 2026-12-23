@@ -372,6 +372,7 @@
     if (id === 'new') {
       loadedId = '';
       newId = mintPipelineId();
+      connections = null;
       result = lastGoodResult = null;
       pipelineName = newPipelineName();
       steps = [];
@@ -1373,10 +1374,13 @@
   let productionRange = $state(lastChartRange().range);
   let selectedSampleName = $derived(choices.name(selectedSample));
 
-  /** Writes `path` in the last open eval step, or in a new one at the end, and opens that step. */
+  /**
+   * Writes `path` in the last open eval step, or in a new one at the end, and opens that step. With `expr`, the step
+   * is always a new one: an open step can be disabled, or have a filter that some records do not match.
+   */
   function assignField(path: string, expr = '') {
     const assignment = { target: path, expr };
-    let step = steps.findLast((s) => s.type === 'eval' && loadExpanded(s.id));
+    let step = expr ? undefined : steps.findLast((s) => s.type === 'eval' && loadExpanded(s.id));
     if (step?.type === 'eval') step.assignments.push(assignment);
     else {
       step = { ...newStep('eval'), assignments: [assignment] } as Step;
@@ -1703,11 +1707,13 @@
               fields: missing.map((m) => m.path),
             }))}
             {bloomFilters}
-            onbloomfilters={() =>
+            onbloomfilters={() => {
               assignField(
                 '__destination.bloomFilters',
                 `[${bloomFilters.map((f) => JSON.stringify(f)).join(', ')}]`,
-              )}
+              );
+              result!.bloom_filters = [];
+            }}
           />
 
           {#if !readOnly}

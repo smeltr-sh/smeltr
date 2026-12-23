@@ -333,8 +333,8 @@
     </li>
     <li>
       Each filter also uses up to that much of the worker's memory in each file it has open. With
-      several filters and many partitions, a table can get more, smaller files. To avoid that, name
-      fewer columns or lower the limit.
+      several filters and many partitions, Smeltr may close files early to free memory. The files
+      are then smaller. To avoid that, name fewer columns or lower the limit.
     </li>
   </ul>
   <h2 id="distinct-value-counts">Distinct-value counts</h2>
