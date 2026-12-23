@@ -229,6 +229,16 @@ fn notice_millis(not_before_millis: i64, not_after_millis: i64) -> i64 {
     ((not_after_millis - not_before_millis) as f64 * AUTHORITY_LAST_PART) as i64
 }
 
+/// What a message says of a certificate, an authority or a key with `remaining_millis` left.
+fn expiry(remaining_millis: i64) -> String {
+    match remaining_millis / (24 * 60 * 60 * 1000) {
+        _ if remaining_millis <= 0 => "has expired".to_string(),
+        0 => "expires in less than a day".to_string(),
+        1 => "expires in 1 day".to_string(),
+        days => format!("expires in {days} days"),
+    }
+}
+
 /// A named condition about one object: what the design calls a warning. [`catalog`] recomputes the
 /// whole list on every call; nothing here is stored, and there is nothing to acknowledge.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -623,10 +633,10 @@ fn authority_expiring(snapshot: &[ThreadHealth], credentials: &[WorkerCredential
                          configuration from the leader. Copy the leader's current ca.pem to it"
                     )
                 } else {
-                    let days = (expires - now_ms) / (24 * 60 * 60 * 1000);
                     format!(
-                        "worker {worker_id} holds a certificate authority that expires in {days} days; copy the \
-                         leader's current ca.pem to it before then"
+                        "worker {worker_id} holds a certificate authority that {}; copy the leader's current ca.pem \
+                         to it before then",
+                        expiry(expires - now_ms)
                     )
                 },
             )
@@ -749,7 +759,7 @@ pub(crate) fn certificate_expiring(deployed: &[DeployedCertificate], now_ms: i64
                 return None;
             }
             let expired = remaining <= 0;
-            let days = remaining / (24 * 60 * 60 * 1000);
+            let when = expiry(remaining);
             let what = match certificate.subject_kind {
                 SubjectKind::Source => "source",
                 _ => "destination",
@@ -778,7 +788,7 @@ pub(crate) fn certificate_expiring(deployed: &[DeployedCertificate], now_ms: i64
                          Replace it in {CERTIFICATE_LIST}"
                     ),
                     (Half::Presented, false, false) => format!(
-                        "{what} {id:?} uses a certificate that expires in {days} days; replace it in \
+                        "{what} {id:?} uses a certificate that {when}; replace it in \
                          {CERTIFICATE_LIST} before then"
                     ),
                     (Half::Trusted, true, _) => format!(
@@ -790,7 +800,7 @@ pub(crate) fn certificate_expiring(deployed: &[DeployedCertificate], now_ms: i64
                          of them. Add their replacements to the {what}'s authorities"
                     ),
                     (Half::Trusted, false, false) => format!(
-                        "the last authority {what} {id:?} trusts expires in {days} days, and the {what} stops \
+                        "the last authority {what} {id:?} trusts {when}, and the {what} stops \
                          verifying then. Add its replacement to the {what}'s authorities"
                     ),
                 },
@@ -844,7 +854,7 @@ pub(crate) fn authority_aging(
         return Vec::new();
     }
     let expired = remaining <= 0;
-    let days = remaining / (24 * 60 * 60 * 1000);
+    let when = expiry(remaining);
     vec![Warning::new(
         Condition::AuthorityAging,
         SubjectKind::Leader,
@@ -857,20 +867,15 @@ pub(crate) fn authority_aging(
         // naming that would send them to a page that turns them away.
         match (expired, rotating) {
             (_, Rotating::Stuck(why) | Rotating::Unreadable(why)) => format!(
-                "this leader's certificate authority {} and the rotation meant to replace it cannot finish: {why} \
-                 Put that right, or abandon the rotation in {LEADER_CERTIFICATE_TAB} and start another",
-                if expired {
-                    "has expired".to_string()
-                } else {
-                    format!("expires in {days} days")
-                }
+                "this leader's certificate authority {when} and the rotation meant to replace it cannot finish: {why} \
+                 Put that right, or abandon the rotation in {LEADER_CERTIFICATE_TAB} and start another"
             ),
             (true, _) => format!(
                 "this leader's certificate authority has expired, and no worker given it can verify this leader any \
                  more. Rotate it in {LEADER_CERTIFICATE_TAB}"
             ),
             (false, _) => format!(
-                "this leader's certificate authority expires in {days} days. Rotate it in {LEADER_CERTIFICATE_TAB}: \
+                "this leader's certificate authority {when}. Rotate it in {LEADER_CERTIFICATE_TAB}: \
                  every worker has to take the new one before this leader signs under it"
             ),
         },
@@ -895,11 +900,7 @@ pub(crate) fn leader_certificate(serving: &Serving, now_ms: i64) -> Vec<Warning>
     let certificate = &serving.certificate;
     let remaining = certificate.not_after_millis - now_ms;
     let expired = remaining <= 0;
-    let when = if expired {
-        "has expired".to_string()
-    } else {
-        format!("expires in {} days", remaining / (24 * 60 * 60 * 1000))
-    };
+    let when = expiry(remaining);
     let acme = &serving.acme;
     let failing = match (
         acme.last_error.as_deref(),
@@ -2785,11 +2786,7 @@ pub(crate) fn issued_certificates_not_renewed(issued: &[IssuedChain], signing: &
             continue;
         }
         let remaining = chain[0].not_after_millis - now_ms;
-        let when = if remaining <= 0 {
-            "has expired".to_string()
-        } else {
-            format!("expires in {} days", remaining / (24 * 60 * 60 * 1000))
-        };
+        let when = expiry(remaining);
         out.push(Warning::new(
             Condition::IssuedCertificateNotRenewed,
             SubjectKind::Certificate,
@@ -2819,12 +2816,7 @@ fn api_key_expiring(account: &str, key: &ApiKeyRecord, now_ms: i64) -> Option<Wa
     if remaining > notice {
         return None;
     }
-    let (severity, when) = match remaining / (24 * 60 * 60 * 1000) {
-        _ if remaining <= 0 => (Severity::Failed, "has expired".to_string()),
-        0 => (Severity::Warning, "expires in less than a day".to_string()),
-        1 => (Severity::Warning, "expires in 1 day".to_string()),
-        days => (Severity::Warning, format!("expires in {days} days")),
-    };
+    let when = expiry(remaining);
     let name = match key.label.as_str() {
         "" => "a key".to_string(),
         label => format!("key {label:?}"),
@@ -2839,7 +2831,11 @@ fn api_key_expiring(account: &str, key: &ApiKeyRecord, now_ms: i64) -> Option<Wa
             SubjectKind::ApiKey,
             key.id.clone(),
             None,
-            severity,
+            if remaining <= 0 {
+                Severity::Failed
+            } else {
+                Severity::Warning
+            },
             Some(expires_at - notice),
             message,
         )
@@ -4037,15 +4033,9 @@ mod tests {
             "key \"deploys\" of account \"CI\" expires in 9 days. In Admin → Accounts, create a new key, switch the script to it, \
              then revoke the old one"
         );
-        for (remaining, severity, when) in [
-            (2 * DAY - 1, Severity::Warning, "expires in 1 day."),
-            (1, Severity::Warning, "expires in less than a day."),
-            (0, Severity::Failed, "has expired."),
-            (-40 * DAY, Severity::Failed, "has expired."),
-        ] {
-            let warning = said(remaining).unwrap();
-            assert_eq!(warning.severity, severity);
-            assert!(warning.message.contains(when), "{}", warning.message);
+        assert_eq!(said(1).unwrap().severity, Severity::Warning);
+        for remaining in [0, -40 * DAY] {
+            assert_eq!(said(remaining).unwrap().severity, Severity::Failed);
         }
 
         let unnamed = api_key_expiring("CI", &key("", Some(NOW)), NOW).unwrap();
@@ -4087,6 +4077,20 @@ mod tests {
             "{}",
             said[0].message
         );
+    }
+
+    /// Every message about something running out says the time left this way.
+    #[test]
+    fn the_last_days_are_said_as_a_person_says_them() {
+        const DAY: i64 = 24 * 60 * 60 * 1000;
+        for (remaining, said) in [
+            (2 * DAY, "expires in 2 days"),
+            (2 * DAY - 1, "expires in 1 day"),
+            (DAY - 1, "expires in less than a day"),
+            (0, "has expired"),
+        ] {
+            assert_eq!(expiry(remaining), said);
+        }
     }
 
     #[test]
