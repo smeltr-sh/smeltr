@@ -71,6 +71,10 @@
             "prs": [1723]
           },
           {
+            "text": "Log filters and routes that read `source` from `sign_in_refused` lines: the address that a refused sign-in came from is now in the `address` field. Update them to read `address`. Lines logged before the upgrade keep `source`, so a filter that spans the upgrade needs both.",
+            "prs": [1734]
+          },
+          {
             "text": "Log filters on the `source_poll_failed` or `source_poll_recovered` type: a source's failed read is now logged as `source_error`, and its end as `source_error_cleared`. Update filters and searches that match the old types. Lines logged before the upgrade keep the old types, so a filter that spans the upgrade needs both.",
             "prs": [1728]
           }
@@ -313,8 +317,16 @@
             "prs": [1723]
           },
           {
+            "text": "A new API key now starts with `smeltr_`. To find leaked keys, set your secret scanner to look for `smeltr_[0-9a-f]{64}`. Keys you already have keep working, but the pattern does not match them. Replace a key with a new one if you want the scanner to find it.",
+            "prs": [1743]
+          },
+          {
             "text": "Issues now warns administrators before an API key expires, in the last tenth of its life. For a 90-day key, that is its last 9 days. A key that has expired shows as a failure until you revoke it. After the upgrade, this includes keys that expired earlier. To send these issues to an alert channel, tick API key expiring for that channel.",
             "prs": [1730]
+          },
+          {
+            "text": "Status → Logs now warns when a revoked or expired API key is used. The warning names the key, its account and the address the request came from. For each key and address, it appears at most once a minute. Its `repeats` field says how many more requests were refused since the last warning. Before, a refused key was logged only at the debug level, without its name or address.",
+            "prs": [1734]
           },
           {
             "text": "The Map and the Routes page's worker column now say `assigned to w-1` for a source that one worker reads. Before, they said `held by w-1`.",

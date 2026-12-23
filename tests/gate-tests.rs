@@ -797,8 +797,20 @@ impl Leader {
     /// The security events this leader has logged, oldest first, each its fields by name, once `enough` holds of
     /// them. A leader writes its own logs into its store about once a second, so this waits for them.
     fn recorded(&self, session: &Session, enough: impl Fn(&[Recorded]) -> bool) -> Vec<Recorded> {
+        self.logged(session, "api", "recorded", enough)
+    }
+
+    /// The lines of `class` and `kind` this leader has logged, as [`Leader::recorded`] reads its own.
+    fn logged(
+        &self,
+        session: &Session,
+        class: &str,
+        kind: &str,
+        enough: impl Fn(&[Recorded]) -> bool,
+    ) -> Vec<Recorded> {
         let read = || {
-            let (_, page) = self.get_as(session, "/api/logs?class=api&type=recorded&typeExact=true&limit=1000");
+            let query = format!("/api/logs?class={class}&type={kind}&typeExact=true&limit=1000");
+            let (_, page) = self.get_as(session, &query);
             let mut events: Vec<Recorded> = page["rows"]
                 .as_array()
                 .map(|rows| rows.iter().map(recorded_fields).collect())
@@ -806,7 +818,7 @@ impl Leader {
             events.reverse();
             events
         };
-        match crate::harness::wait_for("the security events", std::time::Duration::from_secs(15), || {
+        match crate::harness::wait_for(&format!("the {kind} lines"), std::time::Duration::from_secs(15), || {
             Some(read()).filter(|events| enough(events))
         }) {
             Ok(events) => events,
@@ -2220,6 +2232,9 @@ fn a_refused_sign_in_records_a_bounded_subject() {
         "the recorded subject grew with the name that was sent"
     );
     assert!(subject < long.len() / 10, "a {subject}-byte subject was recorded");
+
+    let refused = leader.logged(&op.session, "accounts", "sign_in_refused", |lines| lines.len() == 2);
+    assert!(refused.iter().all(|line| line["address"] == "127.0.0.1"), "{refused:?}");
 }
 
 /// An origin carrying a path or a query can never equal what a browser sends, so accepting it would leave every
@@ -2503,6 +2518,9 @@ fn key_for(leader: &Leader, op: &Operator, id: &str) -> (String, String) {
         serde_json::json!({ "label": "ci" }),
     );
     assert_eq!(status, 201, "{created}");
+    // The pattern the Accounts page gives a secret scanner.
+    let documented = regex::Regex::new("^smeltr_[0-9a-f]{64}$").unwrap();
+    assert!(documented.is_match(created["key"].as_str().unwrap()), "{created}");
     (
         created["key"].as_str().unwrap().to_string(),
         created["id"].as_str().unwrap().to_string(),
@@ -2714,7 +2732,7 @@ fn a_revoked_key_and_a_disabled_accounts_keys_are_refused() {
         serde_json::json!({ "displayName": "exporter", "roles": ["administrator"] }),
     );
     let (first, first_id) = key_for(&leader, &op, &id);
-    let (second, _) = key_for(&leader, &op, &id);
+    let (second, second_id) = key_for(&leader, &op, &id);
 
     let (status, _) = with_key(&leader, &"0".repeat(64), "GET", "/api/accounts", None);
     assert_eq!(status, 401, "a key never made");
@@ -2727,8 +2745,10 @@ fn a_revoked_key_and_a_disabled_accounts_keys_are_refused() {
         leader.delete_as(&op, &format!("/api/accounts/{id}/keys/{first_id}")),
         404
     );
-    let (status, _) = with_key(&leader, &first, "GET", "/api/accounts", None);
-    assert_eq!(status, 403, "a revoked key");
+    for _ in 0..2 {
+        let (status, _) = with_key(&leader, &first, "GET", "/api/accounts", None);
+        assert_eq!(status, 403, "a revoked key");
+    }
     let (status, _) = with_key(&leader, &second, "GET", "/api/accounts", None);
     assert_eq!(status, 200, "revoking one key revoked another");
 
@@ -2765,6 +2785,15 @@ fn a_revoked_key_and_a_disabled_accounts_keys_are_refused() {
         !format!("{events:?}").contains(&second),
         "a security event carried a key"
     );
+    // The second key's line is the later one, so once it is there the first key's are too: one for its two requests.
+    let of = |lines: &[Recorded], id: &str| lines.iter().filter(|l| l["subject_id"] == id).count();
+    let refused = leader.logged(&op.session, "accounts", "key_refused", |lines| {
+        of(lines, &second_id) > 0
+    });
+    assert_eq!(of(&refused, &first_id), 1, "{refused:?}");
+    assert_eq!(refused[0]["subject"], "key \"ci\" of exporter");
+    assert_eq!(refused[0]["address"], "127.0.0.1");
+    assert_eq!(refused[0]["reason"], "revoked");
 }
 
 /// A key is a sign-in like a password or a provider's: what it reaches is what its account holds, accounts and
