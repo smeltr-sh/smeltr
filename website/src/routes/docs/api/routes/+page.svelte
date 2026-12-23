@@ -114,11 +114,11 @@
 
 <svelte:window onhashchange={reveal} />
 <GuideLayout
-  title="Route index"
+  title="API reference"
   description="Search Smeltr operator API methods, permissions, parameters and examples."
   sections={groups}
 >
-  <h1>Route index</h1>
+  <h1>API reference</h1>
   <p>
     Choose an operation to see its permissions and examples. <a href="/docs/api#key"
       >Set up your leader and key</a

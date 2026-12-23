@@ -78,7 +78,7 @@ smeltr "$leader/api/branches"`}</code
       leader and read conversation history.
     </li>
     <li>
-      <a href="/docs/api/routes">Route index</a> — Look up HTTP methods and paths by resource.
+      <a href="/docs/api/routes">API reference</a> — Look up HTTP methods and paths by resource.
     </li>
   </ul></GuideLayout
 >

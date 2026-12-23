@@ -86,7 +86,7 @@
         <p>Work on a branch, preview the result and open a review.</p>
       </li>
       <li>
-        <a href="/docs/api/routes">Browse API routes</a>
+        <a href="/docs/api/routes">API reference</a>
         <p>Find a method and path by resource.</p>
       </li>
     </ul>

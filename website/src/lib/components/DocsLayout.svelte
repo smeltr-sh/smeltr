@@ -91,7 +91,7 @@
         { href: '/docs/api/monitoring', title: 'Workers, logs and metrics' },
         { href: '/docs/api/admin', title: 'Keys, secrets and enrollment' },
         { href: '/docs/api/docs', title: 'Documentation and agents' },
-        { href: '/docs/api/routes', title: 'Route index' },
+        { href: '/docs/api/routes', title: 'API reference' },
       ],
     },
     {
