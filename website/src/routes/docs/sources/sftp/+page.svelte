@@ -54,8 +54,9 @@
       private key is an unencrypted RSA, ed25519 or ECDSA key in OpenSSH's format.
     </li>
     <li>
-      Ask the server's administrator for the fingerprint of its host key, such as
-      <code>SHA256:…</code>. You compare it with the one the form shows.
+      Ask the server's administrator for the fingerprint of each of its host keys, such as <code
+        >SHA256:…</code
+      >. A server can have several, and the form shows the fingerprint of one.
     </li>
   </ul>
 
@@ -67,8 +68,8 @@
   </p>
   <p>
     Under <strong>host key</strong>, choose <strong>Get key</strong>. A worker reads the key from
-    the server without signing in, and the form shows the key's fingerprint. Compare it with the one
-    from the server's administrator. If they differ, do not save. The worker may have reached
+    the server without signing in, and the form shows the key's fingerprint. Check that it is one
+    the server's administrator gave you. If it is not, do not save. The worker may have reached
     another server.
   </p>
   <p>
@@ -106,12 +107,11 @@
   <dl>
     <dt><strong>the server's host key is not the one configured</strong></dt>
     <dd>
-      The source did not sign in. Ask the server's administrator whether the key was replaced, and
-      for the new key's fingerprint. If the key was replaced, open the source and choose <strong
-        >Get key</strong
-      >. If the form shows the administrator's fingerprint, save and deploy. If the key was not
-      replaced, or the fingerprints differ, do not accept the new key. Check that <code>host</code> names
-      the right server.
+      The source did not sign in. Ask the server's administrator whether the server's host keys
+      changed, and for the fingerprint of each key it has now. If they changed, open the source and
+      choose <strong>Get key</strong>. If the form shows one of the administrator's fingerprints,
+      save and deploy. If the keys did not change, or the form shows another fingerprint, do not
+      accept the new key. Check that <code>host</code> names the right server.
     </dd>
     <dt><strong>the server refused the password given for user …</strong></dt>
     <dd>

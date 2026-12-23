@@ -245,7 +245,7 @@
             "prs": [1705, 1707]
           },
           {
-            "text": "SFTP source and destination forms can now get the server's host key for you. Choose Get key, then compare the fingerprint it shows with the one from the server's administrator before you save. When a server offers a key other than the one configured, the error now gives that key's fingerprint. Before, you had to copy the key from the server yourself, and the error did not give a fingerprint.",
+            "text": "SFTP source and destination forms can now get the server's host key for you. Choose Get key. Before you save, check that the fingerprint it shows is one the server's administrator gave you. When a server offers a key other than the one configured, the error now gives that key's fingerprint. Before, you had to copy the key from the server yourself, and the error did not give a fingerprint.",
             "prs": [1746]
           }
         ]

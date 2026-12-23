@@ -33,8 +33,8 @@
 
 <Field required field="hostKey" label="host key">
   {#snippet help()}
-    Get key reads this from the server. Before you save, compare its fingerprint with the one the
-    server's administrator gives you. You can also paste a key from one of the server's
+    Get key reads this from the server. Before you save, check that its fingerprint is one the
+    server's administrator gave you. You can also paste a key from one of the server's
     <code>/etc/ssh/ssh_host_*_key.pub</code> files. Smeltr connects only to a server that has this key.
   {/snippet}
   <input type="text" bind:value={value.hostKey} placeholder="ssh-ed25519 AAAA…" />

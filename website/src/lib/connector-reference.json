@@ -1942,7 +1942,7 @@
               "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID3o82ivVxzYDbjz/HQTXSvCvoEb7fBpGzXPVbqK+q63",
               "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBPT4vL5z8JYqEGtjsJtSoSPB1y5safkYlshfGequONZMPCxZoMdIKSdDTRHCSEUHpd/7wzV9jILPtC9O+qHxbZc="
             ],
-            "what": "The server's public key as OpenSSH writes it, `ssh-ed25519 AAAA…`, without a host name: it connects to that server and no other. Copy it from the server's `/etc/ssh/ssh_host_ed25519_key.pub`, or from `ssh-keyscan -t ed25519 sftp.example.com`, dropping the host name it starts with; keyscan trusts the network it asks over, so check its answer against the server's file."
+            "what": "The server's public key as OpenSSH writes it, `ssh-ed25519 AAAA…`, without a host name. Smeltr connects only to a server that has this key. Get key in the form reads it from the server. Before you save, check its fingerprint with the server's administrator. Without the form, copy a key from one of the server's `/etc/ssh/ssh_host_*_key.pub` files."
           },
           {
             "name": "directory",
@@ -7578,7 +7578,7 @@
             "examples": [
               "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID3o82ivVxzYDbjz/HQTXSvCvoEb7fBpGzXPVbqK+q63"
             ],
-            "what": "The server's public key as OpenSSH writes it, `ssh-ed25519 AAAA…`, without a host name: it connects to that server and no other. Copy it from the server's `/etc/ssh/ssh_host_ed25519_key.pub`, or from `ssh-keyscan -t ed25519 sftp.example.com`, dropping the host name it starts with; keyscan trusts the network it asks over, so check its answer against the server's file."
+            "what": "The server's public key as OpenSSH writes it, `ssh-ed25519 AAAA…`, without a host name. Smeltr connects only to a server that has this key. Get key in the form reads it from the server. Before you save, check its fingerprint with the server's administrator. Without the form, copy a key from one of the server's `/etc/ssh/ssh_host_*_key.pub` files."
           },
           {
             "name": "directory",
