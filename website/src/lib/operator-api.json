@@ -955,7 +955,7 @@
       "url": "https://docs.example.com/logs",
       "text": "# Log fields"
     },
-    "note": "A long page comes in parts. If the response has a next value, send that value as the from query parameter to read the next part. 403 when the address is not allowed: not https://, or its site is not listed. 409 when agents are off. 502 when the page cannot be read."
+    "note": "A long page comes in parts. If the response has a next value, send that value as the from query parameter to read the next part. 403 when the address is not allowed, such as when its site is not listed. 409 when agents are off. 502 when the page cannot be read."
   },
   {
     "group": "docs",

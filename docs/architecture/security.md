@@ -223,9 +223,11 @@ that data could do. A conversation is its person's alone.
 An agent also reads **web pages**, through the leader and only on the sites an
 administrator lists, with their subdomains. With no site listed, no agent reads
 the web, and no agent changes the list, whatever its permissions. The leader
-opens a page over HTTPS, sends no credentials, and hands back a redirect's
+opens a page over HTTPS or plain HTTP, sends no credentials, and hands back a redirect's
 address instead of following it, so each address is judged against the list.
-A site on the leader's own network is opened like any other once listed. Each
+A site on the leader's own network is opened like any other once listed, and may
+offer only plain HTTP, where anyone on the network between can read or
+change the page. Each
 page is recorded in the audit before it is opened. The agent writes the address
 it asks for, and an address can carry what it has read, so a listed site is one
 the administrator trusts with that.

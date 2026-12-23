@@ -4,7 +4,7 @@
 //! ```mermaid
 //! flowchart LR
 //!   A[the address] -->|on no listed site| X[refused]
-//!   A -->|on a listed site| F[fetched over HTTPS]
+//!   A -->|on a listed site| F[fetched]
 //!   F -->|redirect| R[refused, naming where it leads]
 //!   F -->|HTML| T[turned into text]
 //!   F -->|other text| P[as it is]
@@ -13,7 +13,7 @@
 use std::time::Duration;
 
 use reqwest::Url;
-use reqwest::header::{CONTENT_TYPE, LOCATION};
+use reqwest::header::{CONTENT_TYPE, LOCATION, USER_AGENT};
 
 use super::{blocking, outbound};
 
@@ -26,7 +26,8 @@ const MAX_PAGE: usize = 2 * 1024 * 1024;
 /// The most characters on a line of a page's text before it wraps, wide enough to keep a table's row on one line.
 const WIDTH: usize = 200;
 
-/// The address `url` names, or why no agent may open it: it is not `https://` to one of `sites` or a subdomain of one.
+/// The address `url` names, or why no agent may open it: it is not on one of `sites` or a subdomain of one. Plain
+/// HTTP is taken, since a site on the leader's own network may have nothing else.
 pub(crate) fn permitted(sites: &[String], url: &str) -> Result<Url, String> {
     let mut parsed = Url::parse(url).map_err(|e| format!("{url:?} is not a URL: {e}"))?;
     let host = parsed.host_str().unwrap_or_default();
@@ -37,9 +38,9 @@ pub(crate) fn permitted(sites: &[String], url: &str) -> Result<Url, String> {
     if !sites.iter().any(listed) {
         return Err(format!("{host:?} is not on a site agents may read"));
     }
-    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+    if !["http", "https"].contains(&parsed.scheme()) || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(format!(
-            "{url:?} must be an https:// address with no user name or password"
+            "{url:?} must be an http:// or https:// address with no user name or password"
         ));
     }
     parsed.set_fragment(None);
@@ -49,10 +50,16 @@ pub(crate) fn permitted(sites: &[String], url: &str) -> Result<Url, String> {
 /// The text of the page at `url`, which [`permitted`] gave. A redirect is not followed: where it leads is judged when
 /// it is asked for.
 pub(crate) async fn read(url: Url) -> Result<String, String> {
-    let origin = url.origin().ascii_serialization();
-    let client = outbound::client(&origin, "the site", TIMEOUT, reqwest::redirect::Policy::none())?;
+    let client = outbound::client_over(
+        url.scheme() == "https",
+        "the site",
+        TIMEOUT,
+        reqwest::redirect::Policy::none(),
+    )?;
     let response = client
         .get(url.clone())
+        // Some sites refuse a request that names no client.
+        .header(USER_AGENT, "smeltr")
         .send()
         .await
         .map_err(|e| format!("could not reach {url}: {e}"))?;
@@ -97,11 +104,13 @@ mod tests {
             "https://example.com/",
             "https://docs.EXAMPLE.com/logs?v=2",
             "https://wiki:8443/schemas",
+            "http://wiki/schemas",
         ] {
             assert!(permitted(&sites, url).is_ok(), "{url}");
         }
         for url in [
-            "http://example.com/",
+            "ftp://example.com/",
+            "http://badexample.com/",
             "https://badexample.com/",
             "https://example.com.evil.net/",
             "https://example.com@evil.net/",
@@ -119,7 +128,7 @@ mod tests {
     }
 
     /// What `read` makes of a site that sends `answer`, and the request the site got. The site is on this host, over
-    /// plain HTTP, which `permitted` refuses and `read` does not.
+    /// plain HTTP.
     async fn read_from(answer: &'static str) -> (Result<String, String>, String) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -149,11 +158,19 @@ mod tests {
         .await;
         let page = page.unwrap();
         assert!(asked.starts_with("GET /logs?v=2 HTTP/1.1\r\n"), "{asked}");
+        assert!(asked.contains("user-agent: smeltr\r\n"), "{asked}");
         assert!(page.contains("Traffic log"), "{page}");
         let row = page.lines().find(|l| l.starts_with("src")).expect(&page);
         assert!(row.contains("The source address"), "{page}");
         assert!(page.contains("/threat"), "{page}");
         assert!(!page.contains("run()") && !page.contains("p{}"), "{page}");
+    }
+
+    /// `outbound::client` allows plain HTTP to this host only.
+    #[tokio::test]
+    async fn a_page_on_another_host_is_asked_for_over_plain_http() {
+        let why = read("http://wiki.invalid/logs".parse().unwrap()).await.unwrap_err();
+        assert!(why.starts_with("could not reach") || why.contains("answered"), "{why}");
     }
 
     #[tokio::test]

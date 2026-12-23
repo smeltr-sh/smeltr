@@ -104,8 +104,8 @@
     <li>
       Under <strong>Sites agents may read</strong>, select <strong>+ site</strong> and enter the
       site's name, such as <code>docs.example.com</code>. Its subdomains are included. You can list
-      a site on your own network if the leader can reach it and the leader's host trusts its
-      certificate.
+      a site on your own network if the leader can reach it. If the site uses HTTPS, the leader's
+      host must trust its certificate.
     </li>
     <li>Select <strong>Save</strong>.</li>
   </ol>
@@ -116,7 +116,6 @@
   <ul>
     <li>search the web</li>
     <li>sign in to a site</li>
-    <li>open an address that starts with <code>http://</code></li>
     <li>read text that a page adds with JavaScript</li>
     <li>read a PDF or another file that is not text</li>
   </ul>

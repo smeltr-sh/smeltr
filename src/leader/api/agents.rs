@@ -150,9 +150,10 @@ pub async fn put_instructions(
 
 // -- web pages ----------------------------------------------------------------
 
-/// The most bytes of a page's text in one answer, so that with its JSON around it an agent reads it whole
+/// The most bytes of a page's text in one answer. It leaves room for the JSON around the text, and for JSON writing a
+/// quote, a backslash or a line break as two characters, so that an agent reads the answer whole
 /// (`agent::MAX_RESULT`).
-const MOST_PAGE: usize = 48 * 1024;
+const MOST_PAGE: usize = 30 * 1024;
 
 #[derive(serde::Deserialize)]
 pub struct WebPageQuery {
@@ -344,7 +345,11 @@ async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), R
         .map_or_else(|| was.instructions.clone(), |text| text.trim().to_string());
     let sites = request.sites.map_or_else(
         || was.sites.clone(),
-        |sites| sites.iter().map(|s| s.to_ascii_lowercase()).collect(),
+        |sites| {
+            let mut seen = std::collections::HashSet::new();
+            let named = sites.iter().map(|s| s.to_ascii_lowercase());
+            named.filter(|s| seen.insert(s.clone())).collect()
+        },
     );
     let mut context = request.context_tokens.unwrap_or(was.context);
     let will_hold = key.held(was.api_key.as_ref());

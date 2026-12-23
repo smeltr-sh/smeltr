@@ -281,8 +281,8 @@
         >
           {#snippet help()}
             List only sites you trust, because an agent could send a listed site what it has read in
-            Smeltr. Agents can open pages on these sites and their subdomains. With no site listed,
-            agents open no web pages.
+            Smeltr. Each site includes its subdomains, so example.com also covers docs.example.com.
+            With no site listed, agents open no web pages.
           {/snippet}
         </KeyedRows>
       </div>
