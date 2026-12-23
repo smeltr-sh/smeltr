@@ -3007,6 +3007,8 @@ struct ProviderState {
     refresh_tokens: Mutex<std::collections::HashSet<String>>,
     /// Set once the person's session here has ended: no refresh is taken after.
     grants_withdrawn: std::sync::atomic::AtomicBool,
+    /// How often its discovery document, then its keys, were read.
+    reads: [std::sync::atomic::AtomicUsize; 2],
 }
 
 /// An OpenID provider in this process: discovery, its key, an authorize endpoint that signs in [`Person`] at once,
@@ -3041,6 +3043,7 @@ impl Provider {
             codes: Mutex::new(std::collections::HashMap::new()),
             refresh_tokens: Mutex::new(std::collections::HashSet::new()),
             grants_withdrawn: std::sync::atomic::AtomicBool::new(false),
+            reads: Default::default(),
         });
         let app = axum::Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -3056,6 +3059,24 @@ impl Provider {
         }
     }
 
+    /// How often its discovery document, then its keys, were read.
+    fn reads(&self) -> [usize; 2] {
+        [0, 1].map(|i| self.state.reads[i].load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// The token a script here is given: `claims` over those of a good one, signed under the key id `kid`.
+    fn script_token(&self, kid: &str, claims: serde_json::Value) -> String {
+        let now = now_secs();
+        let mut all = serde_json::json!({
+            "iss": self.base, "sub": "deploy-job", "aud": "smeltr-api", "azp": "the-script",
+            "iat": now, "exp": now + 300,
+        });
+        for (name, value) in claims.as_object().unwrap() {
+            all[name] = value.clone();
+        }
+        signed(&self.state, kid, &all)
+    }
+
     fn becomes(&self, person: Person) {
         *self.state.person.lock() = person;
     }
@@ -3068,6 +3089,7 @@ impl Provider {
 }
 
 async fn discovery(axum::extract::State(p): axum::extract::State<Arc<ProviderState>>) -> axum::Json<serde_json::Value> {
+    p.reads[0].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     axum::Json(serde_json::json!({
         "issuer": p.issuer,
         "authorization_endpoint": format!("{}/authorize", p.issuer),
@@ -3081,6 +3103,7 @@ async fn discovery(axum::extract::State(p): axum::extract::State<Arc<ProviderSta
 
 async fn jwks(axum::extract::State(p): axum::extract::State<Arc<ProviderState>>) -> axum::Json<serde_json::Value> {
     use aws_lc_rs::signature::KeyPair;
+    p.reads[1].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // An uncompressed point: 0x04, then x, then y.
     let point = p.key.public_key().as_ref().to_vec();
     axum::Json(serde_json::json!({ "keys": [{
@@ -3158,15 +3181,33 @@ async fn token(
     axum::Json(tokens_for(&p, Some(&issued.nonce))).into_response()
 }
 
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// `claims` as a token the provider signs, saying it is under the key id `kid`.
+fn signed(p: &ProviderState, kid: &str, claims: &serde_json::Value) -> String {
+    let header = serde_json::json!({ "alg": "ES256", "kid": kid, "typ": "JWT" });
+    let signed = format!(
+        "{}.{}",
+        b64url(header.to_string().as_bytes()),
+        b64url(claims.to_string().as_bytes())
+    );
+    let signature = p
+        .key
+        .sign(&aws_lc_rs::rand::SystemRandom::new(), signed.as_bytes())
+        .unwrap();
+    format!("{signed}.{}", b64url(signature.as_ref()))
+}
+
 /// The token endpoint's answer for whoever [`Person`] is now: an ID token carrying `nonce` if given, and a fresh
 /// refresh token.
 fn tokens_for(p: &ProviderState, nonce: Option<&str>) -> serde_json::Value {
     let person = p.person.lock().clone();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let header = b64url(br#"{"alg":"ES256","kid":"k1","typ":"JWT"}"#);
+    let now = now_secs();
     let mut claims = serde_json::json!({
         "iss": p.issuer, "sub": person.subject, "aud": CLIENT_ID, "iat": now, "exp": now + 300,
         "name": person.name, "email": person.email, "email_verified": true, "groups": person.groups,
@@ -3174,12 +3215,7 @@ fn tokens_for(p: &ProviderState, nonce: Option<&str>) -> serde_json::Value {
     if let Some(nonce) = nonce {
         claims["nonce"] = nonce.into();
     }
-    let signed = format!("{header}.{}", b64url(claims.to_string().as_bytes()));
-    let signature = p
-        .key
-        .sign(&aws_lc_rs::rand::SystemRandom::new(), signed.as_bytes())
-        .unwrap();
-    let id_token = format!("{signed}.{}", b64url(signature.as_ref()));
+    let id_token = signed(p, "k1", &claims);
     let mut random = [0u8; 16];
     aws_lc_rs::rand::fill(&mut random).unwrap();
     let refresh_token = b64url(&random);
@@ -3244,6 +3280,149 @@ fn oidc_sign_in(leader: &Leader) -> (String, Option<String>) {
     let returned = browser.get(back).header("cookie", &binding).call().unwrap();
     assert_eq!(returned.status(), 303);
     (location(&returned), set_cookie(&returned, "smeltr_session"))
+}
+
+/// Somebody for a provider that only scripts are asked about.
+fn nobody() -> Person {
+    Person {
+        subject: "nobody".to_string(),
+        name: "Nobody".to_string(),
+        email: "nobody@example.com".to_string(),
+        groups: Vec::new(),
+    }
+}
+
+/// Have the key account `id` trust the provider's deploy job. The answer.
+fn trust(leader: &Leader, op: &Operator, id: &str, issuer: &str) -> (u16, serde_json::Value) {
+    leader.post_as(
+        op,
+        &format!("/api/accounts/{id}/keys"),
+        serde_json::json!({ "label": "deploys", "identity": {
+            "issuer": issuer, "subject": "deploy-job", "audience": "smeltr-api",
+        }}),
+    )
+}
+
+/// A script calls with its provider's token as the key account that trusts it, holding that account's roles, until
+/// the account stops trusting it.
+#[test]
+fn a_provider_token_calls_as_the_key_account_that_trusts_it() {
+    let leader = start("provider-token");
+    let op = operator(&leader);
+    let provider = Provider::start(nobody());
+    let (status, body) = leader.put_as(
+        &op,
+        "/api/roles/readers",
+        serde_json::json!({ "areas": { "shared": "viewer" } }),
+    );
+    assert_eq!(status, 200, "{body}");
+    let account = |name: &str| {
+        let body = serde_json::json!({ "displayName": name, "roles": ["readers"] });
+        key_account(&leader, &op, body)
+    };
+    let (id, other) = (account("deploys"), account("other"));
+    let good = provider.script_token("k1", serde_json::json!({}));
+    let call = |token: &str, path: &str| with_key(&leader, token, "GET", path, None).0;
+    assert_eq!(call(&good, "/api/areas/shared"), 401, "nobody trusts it yet");
+
+    let (status, made) = trust(&leader, &op, &id, &provider.base);
+    assert_eq!(status, 201, "{made}");
+    assert!(made.get("key").is_none(), "{made}");
+    assert_eq!(trust(&leader, &op, &other, &provider.base).0, 409);
+
+    assert_eq!(call(&good, "/api/areas/shared"), 200);
+    assert_eq!(call(&good, "/api/accounts"), 403, "more than its roles give");
+    let (_, roster) = leader.get_as(&op.session, "/api/accounts");
+    let listed = roster["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == id.as_str());
+    let key = &listed.unwrap()["keys"][0];
+    assert_eq!(key["identity"]["subject"], "deploy-job");
+    assert!(key["lastUsedAt"].is_i64(), "{key}");
+
+    for wrong in [
+        serde_json::json!({ "aud": "another-api" }),
+        serde_json::json!({ "sub": "another-job" }),
+        serde_json::json!({ "iss": "https://idp.example.com" }),
+        serde_json::json!({ "exp": now_secs() - 120 }),
+    ] {
+        let token = provider.script_token("k1", wrong.clone());
+        assert_eq!(call(&token, "/api/areas/shared"), 401, "{wrong}");
+    }
+    // Another provider's signature over the same claims.
+    let forged = Provider::start(nobody()).script_token("k1", serde_json::json!({ "iss": provider.base }));
+    assert_eq!(call(&forged, "/api/areas/shared"), 401);
+    // What finds the key in the store lets nobody in.
+    assert_eq!(
+        call(&format!("identity {} deploy-job", provider.base), "/api/areas/shared"),
+        401
+    );
+
+    let path = format!("/api/accounts/{id}/keys/{}", made["id"].as_str().unwrap());
+    assert_eq!(leader.delete_as(&op, &path), 200);
+    assert_eq!(call(&good, "/api/areas/shared"), 401, "still trusted once revoked");
+    assert_eq!(trust(&leader, &op, &other, &provider.base).0, 201);
+    assert_eq!(call(&good, "/api/areas/shared"), 200);
+    let (status, body) = leader.patch_as(
+        &op,
+        &format!("/api/accounts/{other}"),
+        serde_json::json!({ "enabled": false }),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(call(&good, "/api/areas/shared"), 401, "still trusted once disabled");
+}
+
+/// A token sends the leader to no provider but one an account trusts, and any number naming a key that does not exist
+/// read that provider's keys again once.
+#[test]
+fn bad_provider_tokens_do_not_flood_a_provider() {
+    let leader = start("provider-flood");
+    let op = operator(&leader);
+    let (trusted, stranger) = (Provider::start(nobody()), Provider::start(nobody()));
+    let id = key_account(
+        &leader,
+        &op,
+        serde_json::json!({ "displayName": "deploys", "roles": [] }),
+    );
+    assert_eq!(trust(&leader, &op, &id, &trusted.base).0, 201);
+    let saved = trusted.reads();
+    let unknown_key = trusted.script_token("gone", serde_json::json!({}));
+    std::thread::scope(|threads| {
+        for _ in 0..8 {
+            threads.spawn(|| {
+                for token in [&unknown_key, &stranger.script_token("k1", serde_json::json!({}))] {
+                    assert_eq!(with_key(&leader, token, "GET", "/api/areas/shared", None).0, 401);
+                }
+            });
+        }
+    });
+    assert_eq!(trusted.reads(), [saved[0] + 1, saved[1] + 2]);
+    assert_eq!(stranger.reads(), [0, 0]);
+}
+
+/// An identity whose provider cannot be read is refused as it is saved, as is one with a part missing.
+#[test]
+fn an_identity_that_cannot_work_is_refused() {
+    let leader = start("provider-unread");
+    let op = operator(&leader);
+    let id = key_account(
+        &leader,
+        &op,
+        serde_json::json!({ "displayName": "deploys", "roles": [] }),
+    );
+    for issuer in ["http://127.0.0.1:1", "http://idp.example.com", "idp"] {
+        let (status, body) = trust(&leader, &op, &id, issuer);
+        assert_eq!(status, 422, "{issuer}: {body}");
+    }
+    let (status, body) = leader.post_as(
+        &op,
+        &format!("/api/accounts/{id}/keys"),
+        serde_json::json!({ "identity": { "issuer": "http://127.0.0.1:1", "subject": "", "audience": "a" } }),
+    );
+    assert_eq!(status, 422);
+    assert!(body.to_string().contains("subject"), "{body}");
 }
 
 fn configure_oidc(leader: &Leader, op: &Operator, provider: &Provider, admin_group: &str) -> serde_json::Value {

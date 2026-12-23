@@ -5679,10 +5679,19 @@ export function deleteRole(name: string): Promise<{ ok: boolean; errors: ApiErro
 // A key account is an account a script calls the API as, with one of its keys (`api/key_accounts.rs`).
 // Administrators only, like the roster.
 
+/** Who a script is at an OpenID provider, and the audience its tokens must be made for. */
+export interface TrustedIdentityDto {
+  issuer: string;
+  subject: string;
+  audience: string;
+}
+
 /** A key not revoked, expired or not. Never the key itself, which only `createKey` answers. */
 export interface KeyDto {
   id: string;
   label: string;
+  /** The identity whose tokens the account is called with, in place of a key the leader made. */
+  identity?: TrustedIdentityDto;
   createdAt: number;
   /** Null for a key that never expires. */
   expiresAt: number | null;
@@ -5690,13 +5699,13 @@ export interface KeyDto {
   lastUsedAt: number | null;
 }
 
-/** A key just made: the one answer that carries it. */
+/** A key just made: the one answer that carries it. One that trusts an identity has none. */
 export interface CreatedKeyDto {
   id: string;
   label: string;
   createdAt: number;
   expiresAt: number | null;
-  key: string;
+  key?: string;
 }
 
 /** `expiresInDays` null makes a key that never expires. */
@@ -5704,10 +5713,11 @@ export function createKey(
   id: string,
   label: string,
   expiresInDays: number | null,
+  identity?: TrustedIdentityDto,
 ): Promise<CreatedKeyDto | AccountRefusal> {
   return accountCall(
     `/api/accounts/${encodeURIComponent(id)}/keys`,
-    json('POST', { label, expiresInDays }),
+    json('POST', { label, expiresInDays, identity }),
   );
 }
 

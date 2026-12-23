@@ -257,6 +257,10 @@
             "prs": [1585]
           },
           {
+            "text": "A script can now call the API with a token from your own OpenID Connect provider. The script then has no Smeltr key to store. To set this up, go to Admin → Accounts and choose Manage on a key account. Choose + New key, then Provider token.",
+            "prs": []
+          },
+          {
             "text": "The Map and the Routes page's worker column now say `assigned to w-1` for a source that one worker reads. Before, they said `held by w-1`.",
             "prs": [1648]
           }

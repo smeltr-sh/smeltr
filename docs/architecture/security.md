@@ -87,7 +87,8 @@ is how an ephemeral worker the leader forgot while it was away comes back.
 Identity and access are the leader's alone; nothing in the data plane
 learns a person exists. Whoever calls the operator API is an **account**, and an
 account signs in one way: a local account with a password, an OIDC account
-through the organization's OpenID provider, a key account with a key. How it
+through the organization's OpenID provider, a key account with a key or a token
+from a provider it trusts. How it
 signs in decides only how it proves who it is. What it reaches is what it
 holds, and renaming, disabling, its agent permissions and the audit are the
 same for every account. A local and an OIDC sign-in end in the same session,
@@ -221,6 +222,35 @@ once, when it is made, as it does a worker's token. A key may be made to expire
 after a number of days. A key account holds any number of keys, so one is
 replaced without a gap. A revoked or expired key is refused, and disabling a
 key account revokes every key it holds.
+
+A script that a provider already vouches for needs no secret of the leader's. An
+administrator gives its key account, in place of a key, a **trusted identity**:
+an issuer, a subject and an audience. The script sends the token its provider
+signed for it where it would send a key, on every request, and holds no session.
+The leader believes a token only if one of the issuer's published keys signed
+it, it is in force, and its issuer, subject and audience are exactly the trusted
+ones. An identity names one account at a time. It is listed, expires, is
+revoked and is recorded as a key is, and a request it lets in reaches what the
+account has. A provider is asked only about an identity some account trusts,
+and its keys are read again at most once every few seconds however many tokens
+name one it lacks, so nobody without an account can have the leader flood it.
+The cost is that a stolen token works until it expires or its identity is
+revoked, and that the leader has to reach the provider. If it cannot reach one
+it has read before, it keeps using the keys it had. For one it has never read,
+it refuses the request as unavailable.
+
+```mermaid
+sequenceDiagram
+  participant S as script
+  participant I as provider
+  participant L as leader
+  S->>I: asks for a token
+  I-->>S: a token: issuer, subject, audience, expiry
+  S->>L: a request, the token as its Bearer token
+  L->>I: the published keys, when it holds none it can use
+  I-->>L: the keys
+  L-->>S: the answer, as the key account that trusts that identity
+```
 
 What a key reaches is what its account holds, as a session reaches what
 its person holds. What a key account does is recorded as its own: by its id in

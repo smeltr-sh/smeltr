@@ -17,6 +17,7 @@ import {
 import { conversationLink, openAgent, openConversation } from '../moves/agent';
 import { fullChain } from '../moves/certificates';
 import { issuedFor } from '../acme';
+import { Provider } from '../oidc';
 import { openSettings, routeFrom, showExceptions } from '../moves/routes';
 
 test('an enrollment code minted under Enrollment codes brings a worker in', async ({
@@ -852,6 +853,51 @@ test('a key account made under Accounts calls with its key until the key is revo
   await expect(admin.getByRole('status')).toHaveText('key revoked');
   await expect(admin.getByText('No keys.')).toBeVisible();
   expect(await withKey(leader, key, 'GET', '/api/areas/shared')).toBe(403);
+});
+
+test('a key account calls with a provider token added under Accounts until it is revoked', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  const provider = await Provider.start({ subject: '', name: '', email: '', groups: [] });
+  try {
+    const token = provider.token('deploy-job', 'smeltr-api');
+    await api.put('/api/roles/smeltr-readers', { areas: { shared: 'viewer' } });
+    await api.post('/api/accounts', {
+      authSource: 'key',
+      displayName: 'deploys',
+      roles: ['smeltr-readers'],
+    });
+    await openAdmin(admin, 'Accounts');
+    await admin
+      .getByRole('row')
+      .filter({ hasText: 'deploys' })
+      .getByRole('button', { name: 'Manage' })
+      .click();
+    await admin.getByRole('button', { name: '+ New key' }).click();
+    await admin.getByRole('button', { name: 'Provider token', exact: true }).click();
+    await admin.getByRole('textbox', { name: /^Issuer URL\b/ }).fill(provider.base);
+    await admin.getByRole('textbox', { name: /^Subject\b/ }).fill('deploy-job');
+    await admin.getByRole('textbox', { name: /^Audience\b/ }).fill('smeltr-api');
+    await admin.getByRole('textbox', { name: /^Label\b/ }).fill('release pipeline');
+    await admin.getByRole('button', { name: 'Add provider token' }).click();
+    await expect(admin.getByRole('status')).toHaveText('provider token added');
+    const row = admin.getByRole('table', { name: 'Keys' }).getByRole('row');
+    await expect(row.filter({ hasText: 'release pipeline' })).toContainText('deploy-job');
+
+    expect(await withKey(leader, token, 'GET', '/api/areas/shared')).toBe(200);
+    expect(await withKey(leader, token, 'GET', '/api/accounts')).toBe(403);
+    await row.getByRole('button', { name: 'Revoke' }).click();
+    await admin
+      .getByRole('dialog', { name: 'revoke key' })
+      .getByRole('button', { name: 'Revoke key' })
+      .click();
+    await expect(admin.getByText('No keys.')).toBeVisible();
+    expect(await withKey(leader, token, 'GET', '/api/areas/shared')).toBe(401);
+  } finally {
+    await provider.stop();
+  }
 });
 
 test('a disabled account deleted under Accounts is gone, and its key with it', async ({

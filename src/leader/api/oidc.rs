@@ -22,8 +22,9 @@
 //! to fix a provider that is down or misconfigured.
 
 use crate::core::time::now_millis;
-use crate::sync::{Mutex, MutexGuard};
+use crate::sync::Mutex;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -33,10 +34,10 @@ use axum::response::{IntoResponse, Response};
 
 use crate::leader::access::{Role, given_by};
 use crate::leader::envelope::{self, Envelope, Refusal};
-use crate::leader::oidc::{self, Jwks, Provider, RefreshFailure};
+use crate::leader::oidc::{self, Jwks, Provider, RefreshFailure, SignIn};
 use crate::leader::secrets::Secret;
 use crate::leader::sessions::{Due, Grant};
-use crate::leader::store::{Actor, OidcSignIn, SecretSave, Store, StoreError, StoredSettings};
+use crate::leader::store::{Actor, OidcSignIn, SecretSave, Store, StoreError, StoredSettings, trusted_as};
 use crate::leader::{accounts, blocking};
 
 use crate::leader::api::accounts::unprintable;
@@ -117,53 +118,93 @@ struct Flow {
     started: Instant,
 }
 
+/// How long after a provider's keys are read again before a token naming a key they lack has them read once more.
+/// Anyone may send such a token, so the provider is not asked for each one.
+const KEYS_LIFE: Duration = Duration::from_secs(10);
+
 /// What discovery found, and the keys it named.
 #[derive(Clone)]
-struct Known {
-    issuer: String,
+pub(crate) struct Known {
     client: reqwest::Client,
     provider: Provider,
-    jwks: Jwks,
+    keys: Arc<Keys>,
     read_at: Instant,
 }
 
-/// The last read of a provider that failed.
-struct Failed {
-    issuer: String,
-    error: String,
-    at: Instant,
+/// The keys a provider signs with, as last read.
+struct Keys {
+    held: Mutex<Arc<Jwks>>,
+    /// When they were last read again, and how that went. Locked while they are, so whoever else needs them waits for
+    /// that read rather than making another.
+    again: tokio::sync::Mutex<Option<(Instant, Result<(), String>)>>,
+}
+
+impl Known {
+    fn jwks(&self) -> Arc<Jwks> {
+        self.keys.held.lock().clone()
+    }
+
+    /// Read the provider's keys again, unless they just were.
+    async fn read_keys_again(&self) -> Result<(), String> {
+        let mut again = self.keys.again.lock().await;
+        if let Some((at, read)) = &*again
+            && at.elapsed() < KEYS_LIFE
+        {
+            return read.clone();
+        }
+        let read = oidc::fetch_jwks(&self.client, &self.provider.jwks_uri).await;
+        let read = read.map(|jwks| *self.keys.held.lock() = Arc::new(jwks));
+        *again = Some((Instant::now(), read.clone()));
+        read
+    }
+}
+
+/// What is known of one provider.
+#[derive(Default)]
+struct Slot {
+    seen: Mutex<Seen>,
+    /// Held by the one request reading the provider.
+    reading: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
-struct Cache {
-    /// Moved by every settings change, so a read that began before one does not store what it found after it.
-    epoch: u64,
+struct Seen {
     known: Option<Known>,
-    failed: Option<Failed>,
+    /// The last read, if it failed.
+    failed: Option<(Instant, String)>,
 }
 
-/// The flows under way and the provider they go to. Lost on restart, like sessions: a sign-in in progress then
+impl Slot {
+    /// The provider without reading it, if it was read lately or a read failed a moment ago. A stale copy still
+    /// answers after a failure. `None` when it is to be read.
+    fn now(&self) -> Option<Result<Known, String>> {
+        let seen = self.seen.lock();
+        if let Some(known) = seen.known.as_ref().filter(|k| k.read_at.elapsed() < PROVIDER_LIFE) {
+            return Some(Ok(known.clone()));
+        }
+        let (_, error) = seen.failed.as_ref().filter(|(at, _)| at.elapsed() < FAILURE_LIFE)?;
+        Some(seen.known.clone().ok_or_else(|| error.clone()))
+    }
+}
+
+/// The flows under way, and the providers tokens come from. Lost on restart, like sessions: a sign-in in progress then
 /// starts again.
 ///
-/// No lock is held while the provider is read, so a provider that is slow or down holds up only the sign-ins that
-/// need it, never a settings change that would fix it.
+/// The lock over the providers is never held while one is read, so a provider that is slow or down holds up only the
+/// requests that need it, never a settings change that would fix it.
 #[derive(Default)]
 pub(crate) struct Oidc {
     flows: Mutex<HashMap<String, Flow>>,
-    cache: Mutex<Cache>,
+    /// By issuer: the one people sign in through, and those key accounts trust. Every one was named by an
+    /// administrator, so what a caller sends adds none.
+    providers: Mutex<HashMap<String, Arc<Slot>>>,
 }
 
 impl Oidc {
-    /// Forget the provider, so the next sign-in reads it again. What a settings change does.
+    /// Forget the providers, so the next sign-in reads its own again. What a settings change does. A read under way
+    /// ends in a slot nothing finds.
     pub(crate) fn forget(&self) {
-        let mut cache = self.cache();
-        cache.epoch += 1;
-        cache.known = None;
-        cache.failed = None;
-    }
-
-    fn cache(&self) -> MutexGuard<'_, Cache> {
-        self.cache.lock()
+        self.providers.lock().clear();
     }
 
     fn hold(&self, state: String, flow: Flow) {
@@ -185,81 +226,95 @@ impl Oidc {
     }
 
     /// The provider for `issuer`, read now if it is not known or is stale. A stale one is kept while it cannot be
-    /// read again, so a provider whose discovery is briefly down still signs people in with the keys it had.
+    /// read again, so a provider whose discovery is briefly down still signs people in with the keys it had, and is
+    /// answered at once while another request reads it.
     async fn provider(&self, issuer: &str) -> Result<Known, String> {
-        let (epoch, stale) = {
-            let cache = self.cache();
-            let held = cache.known.as_ref().filter(|k| k.issuer == issuer);
-            if let Some(k) = held.filter(|k| k.read_at.elapsed() < PROVIDER_LIFE) {
-                return Ok(k.clone());
-            }
-            if let Some(failed) = cache
-                .failed
-                .as_ref()
-                .filter(|f| f.issuer == issuer && f.at.elapsed() < FAILURE_LIFE)
-            {
-                return held.cloned().ok_or_else(|| failed.error.clone());
-            }
-            (cache.epoch, held.cloned())
+        let slot = self.providers.lock().entry(issuer.to_string()).or_default().clone();
+        if let Some(known) = slot.now() {
+            return known;
+        }
+        let stale = slot.seen.lock().known.clone();
+        let _reading = match (slot.reading.try_lock(), stale.clone()) {
+            (Ok(reading), _) => reading,
+            (Err(_), Some(stale)) => return Ok(stale),
+            (Err(_), None) => slot.reading.lock().await,
         };
+        // Whoever held the lock may have just read it.
+        if let Some(known) = slot.now() {
+            return known;
+        }
         let read = read_provider(issuer).await;
-        let mut cache = self.cache();
-        let current = cache.epoch == epoch;
+        let mut seen = slot.seen.lock();
         match read {
             Ok(known) => {
-                if current {
-                    cache.known = Some(known.clone());
-                    cache.failed = None;
-                }
+                *seen = Seen {
+                    known: Some(known.clone()),
+                    failed: None,
+                };
                 Ok(known)
             }
             Err(error) => {
-                if current {
-                    cache.failed = Some(Failed {
-                        issuer: issuer.to_string(),
-                        error: error.clone(),
-                        at: Instant::now(),
-                    });
-                }
-                match stale {
-                    Some(known) => {
-                        tracing::warn!(name: "provider", target: "accounts", issuer = %issuer, error = %error, "the OIDC provider could not be read again; its last keys are kept");
-                        Ok(known)
-                    }
-                    None => Err(error),
-                }
+                seen.failed = Some((Instant::now(), error.clone()));
+                let known = stale.ok_or_else(|| error.clone())?;
+                tracing::warn!(name: "provider", target: "accounts", issuer = %issuer, error = %error, "the OIDC provider could not be read again; its last keys are kept");
+                Ok(known)
             }
         }
     }
 
-    /// `token` checked against `known`'s keys, which are read again once if it names one they lack.
-    async fn verify(
-        &self,
-        known: &Known,
-        token: &str,
-        expect: &oidc::Expect<'_>,
-        groups_claim: &str,
-    ) -> Result<oidc::Claims, Unverified> {
-        match oidc::verify_id_token(token, &known.jwks, expect, groups_claim) {
-            Ok(claims) => return Ok(claims),
-            Err(oidc::Refusal::UnknownKey) => {}
-            Err(oidc::Refusal::Invalid(why)) => return Err(Unverified::Refused(why)),
-        }
-        let jwks = oidc::fetch_jwks(&known.client, &known.provider.jwks_uri)
-            .await
-            .map_err(Unverified::KeysUnavailable)?;
-        let checked = oidc::verify_id_token(token, &jwks, expect, groups_claim);
-        if let Some(held) = self.cache().known.as_mut().filter(|k| k.issuer == known.issuer) {
-            held.jwks = jwks;
-        }
-        checked.map_err(|refusal| {
-            Unverified::Refused(match refusal {
-                oidc::Refusal::UnknownKey => {
-                    "the ID token was signed with a key the provider does not publish".to_string()
-                }
-                oidc::Refusal::Invalid(why) => why,
-            })
-        })
+    /// The provider for `issuer`, as [`Oidc::provider`] reads it, and how it signs people in.
+    async fn sign_in_provider(&self, issuer: &str) -> Result<(Known, SignIn), String> {
+        let known = self.provider(issuer).await?;
+        let sign_in = known.provider.sign_in.clone()?;
+        Ok((known, sign_in))
+    }
+}
+
+/// A token checked by `check` against `known`'s keys, which are read again if it names one they lack.
+async fn verified<T>(known: &Known, check: impl Fn(&Jwks) -> Result<T, oidc::Refusal>) -> Result<T, Unverified> {
+    let mut checked = check(&known.jwks());
+    if let Err(oidc::Refusal::UnknownKey) = checked {
+        known.read_keys_again().await.map_err(Unverified::KeysUnavailable)?;
+        checked = check(&known.jwks());
+    }
+    checked.map_err(|refusal| Unverified::Refused(refusal.to_string()))
+}
+
+/// What finds the key account that trusts who `token` says it is (`store::trusted_as`), once the token is one that
+/// identity's provider signed for the audience the account names. The provider is asked only about an identity some
+/// account trusts, so a stranger's token sends the leader nowhere.
+pub(crate) async fn proven(auth: &Auth, token: &str) -> Result<String, Refusal> {
+    let unknown = |why: String| Refusal::new(StatusCode::UNAUTHORIZED, why);
+    let Some((issuer, subject)) = oidc::named_by(token) else {
+        return Err(unknown("this key is not known".to_string()));
+    };
+    let found_by = trusted_as(&issuer, &subject);
+    let (store, trusted) = (auth.store.clone(), found_by.clone());
+    let audience = blocking(move || store.trusted_audience(&trusted)).await?;
+    let Some(audience) = audience else {
+        return Err(unknown(format!(
+            "no key account trusts the subject {:?} from the issuer {:?}",
+            bounded(&subject),
+            bounded(&issuer)
+        )));
+    };
+    let unavailable = |why: String| {
+        tracing::warn!(name: "provider", target: "accounts", issuer = %issuer, error = %why, "a provider token could not be checked");
+        Refusal::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this token's provider could not be read",
+        )
+    };
+    let known = auth.oidc.provider(&issuer).await.map_err(unavailable)?;
+    let now_secs = now_millis() / 1000;
+    match verified(&known, |jwks| {
+        oidc::verify_token(token, jwks, &issuer, &audience, now_secs)
+    })
+    .await
+    {
+        Ok(_) => Ok(found_by),
+        Err(Unverified::Refused(why)) => Err(unknown(why)),
+        Err(Unverified::KeysUnavailable(why)) => Err(unavailable(why)),
     }
 }
 
@@ -280,15 +335,17 @@ impl std::fmt::Display for Unverified {
 }
 
 /// Discovery for `issuer`, and the keys it names.
-async fn read_provider(issuer: &str) -> Result<Known, String> {
+pub(crate) async fn read_provider(issuer: &str) -> Result<Known, String> {
     let client = oidc::client(issuer)?;
     let provider = oidc::discover(&client, issuer).await?;
     let jwks = oidc::fetch_jwks(&client, &provider.jwks_uri).await?;
     Ok(Known {
-        issuer: issuer.to_string(),
         client,
         provider,
-        jwks,
+        keys: Arc::new(Keys {
+            held: Mutex::new(Arc::new(jwks)),
+            again: Default::default(),
+        }),
         read_at: Instant::now(),
     })
 }
@@ -444,8 +501,8 @@ pub(crate) async fn start(State(auth): State<Auth>, headers: HeaderMap) -> Respo
             return back_to_gui(&auth, Ended::Unavailable, None);
         }
     };
-    let known = match auth.oidc.provider(&settings.issuer).await {
-        Ok(known) => known,
+    let (_, sign_in) = match auth.oidc.sign_in_provider(&settings.issuer).await {
+        Ok(read) => read,
         Err(e) => {
             tracing::warn!(name: "provider", target: "accounts", issuer = %settings.issuer, error = %e, "the OIDC provider could not be read");
             return back_to_gui(&auth, Ended::Provider, None);
@@ -456,7 +513,7 @@ pub(crate) async fn start(State(auth): State<Auth>, headers: HeaderMap) -> Respo
     let binding = oidc::random_token();
     let pkce = oidc::pkce();
     let url = oidc::authorize_url(
-        &known.provider,
+        &sign_in,
         &settings.client_id,
         &redirect_uri(&auth),
         &state,
@@ -537,8 +594,8 @@ pub(crate) async fn callback(
             return back_to_gui(&auth, Ended::Unavailable, Some(state));
         }
     };
-    let known = match auth.oidc.provider(&settings.issuer).await {
-        Ok(known) => known,
+    let (known, sign_in) = match auth.oidc.sign_in_provider(&settings.issuer).await {
+        Ok(read) => read,
         Err(e) => {
             tracing::warn!(name: "provider", target: "accounts", issuer = %settings.issuer, error = %e, "the OIDC provider could not be read");
             return back_to_gui(&auth, Ended::Provider, Some(state));
@@ -546,7 +603,7 @@ pub(crate) async fn callback(
     };
     let tokens = match oidc::exchange(
         &known.client,
-        &known.provider,
+        &sign_in,
         &settings.client_id,
         settings.client_secret.expose(),
         &redirect_uri(&auth),
@@ -568,10 +625,10 @@ pub(crate) async fn callback(
         nonce: oidc::Nonce::Is(&flow.nonce),
         now_secs: now_millis() / 1000,
     };
-    let claims = match auth
-        .oidc
-        .verify(&known, token.expose(), &expect, &settings.groups_claim)
-        .await
+    let claims = match verified(&known, |jwks| {
+        oidc::verify_id_token(token.expose(), jwks, &expect, &settings.groups_claim)
+    })
+    .await
     {
         Ok(claims) => claims,
         Err(e) => {
@@ -704,8 +761,8 @@ pub(crate) async fn refresh_due(auth: &Auth, every: Duration) {
     if due.is_empty() {
         return;
     }
-    let known = match auth.oidc.provider(&settings.issuer).await {
-        Ok(known) => known,
+    let (known, sign_in) = match auth.oidc.sign_in_provider(&settings.issuer).await {
+        Ok(read) => read,
         Err(e) => {
             tracing::warn!(name: "provider", target: "accounts", issuer = %settings.issuer, error = %e, "the OIDC provider could not be read");
             return retry_all(due);
@@ -723,7 +780,7 @@ pub(crate) async fn refresh_due(auth: &Auth, every: Duration) {
     while let Some(d) = due.next() {
         let refreshed = oidc::refresh(
             &known.client,
-            &known.provider,
+            &sign_in,
             &settings.client_id,
             settings.client_secret.expose(),
             d.grant.refresh_token.expose(),
@@ -762,10 +819,10 @@ async fn refreshed_one(
         nonce: oidc::Nonce::AbsentOr(&d.grant.nonce),
         now_secs: now_millis() / 1000,
     };
-    let claims = match auth
-        .oidc
-        .verify(known, token.expose(), &expect, &settings.groups_claim)
-        .await
+    let claims = match verified(known, |jwks| {
+        oidc::verify_id_token(token.expose(), jwks, &expect, &settings.groups_claim)
+    })
+    .await
     {
         Ok(claims) => claims,
         Err(Unverified::Refused(why)) => {
@@ -976,7 +1033,7 @@ async fn write(auth: &Auth, actor: Actor, request: PutSettings) -> Result<(), Re
         if issuer.is_empty() || client_id.is_empty() || secret.held(was.client_secret.as_ref()).is_none() {
             return invalid("OIDC needs an issuer, a client id and a client secret");
         }
-        if let Err(e) = read_provider(issuer).await {
+        if let Err(e) = read_provider(issuer).await.and_then(|known| known.provider.sign_in) {
             return invalid(&format!("the provider at {issuer} could not be read: {e}"));
         }
     }

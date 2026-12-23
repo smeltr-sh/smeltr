@@ -17,7 +17,8 @@
 //!
 //! A key account calls with one of its keys instead, as `Authorization: Bearer`. No browser attaches that header
 //! on its own, so a key needs neither protection. A key names its account, and the account decides, as any
-//! account does.
+//! account does. In place of a key it may send a token from a provider that vouches for an identity the account trusts
+//! (`api::oidc::proven`), and what follows is the same.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -37,6 +38,7 @@ use crate::leader::sessions::{Refused, Sessions};
 use crate::leader::store::{Actor, AuthSource, Recorded, Store, StoreError, UserRecord};
 use crate::leader::throttle::LoginThrottle;
 
+use crate::leader::api::oidc::proven;
 use crate::leader::api::policy;
 
 /// The header an unsafe request echoes its session's CSRF value in.
@@ -374,10 +376,17 @@ async fn admit(
 /// a revoked or expired key or a disabled account `403`, and a store that could not say is `503`, never either of
 /// them.
 async fn key_account_of(auth: &Auth, key: String, by_agent: bool) -> Result<(Actor, Access), Box<Response>> {
+    // A provider's token is parts joined by dots, which a key, being hex, never contains.
+    let found_by = match key.contains('.') {
+        true => proven(auth, &key)
+            .await
+            .map_err(|refusal| Box::new(refusal.into_response()))?,
+        false => hash_secret(&key),
+    };
     let store = auth.store.clone();
     let now = now_millis();
     let looked_up = blocking(move || {
-        let Some(presented) = store.api_key_by_hash(&hash_secret(&key))? else {
+        let Some(presented) = store.api_key_by_hash(&found_by)? else {
             return Ok(None);
         };
         let user = store.get_user(&presented.user_id)?;
@@ -1198,6 +1207,7 @@ mod tests {
                 id: key_id,
                 label: "",
                 token_hash: &hash,
+                identity: None,
                 created_at: 0,
                 expires_at,
             };

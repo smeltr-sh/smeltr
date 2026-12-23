@@ -3,7 +3,7 @@
 The leader answers three families of HTTP routes, all under `/api/` but the
 ACME challenge, told apart by the credential a caller holds. Workers call under `/api/worker/` with
 the token they enrolled for. People, through the GUI and their AI agent, and
-scripts with a key call the rest of `/api/` as operators. A few routes are open,
+scripts with a key or a provider's token call the rest of `/api/` as operators. A few routes are open,
 because they are how a caller gets a credential in the first place. The gate
 judges an operator request from its method and path alone, against one table
 of what each route needs, before any handler reads it. Every JSON answer of an
@@ -36,8 +36,9 @@ envelope: a failure is a status, with at most a line of text.
 
 **Operator.** Everything else under `/api/`, outside `/api/worker/`. A person
 calls with a session cookie, and an unsafe method also carries a matching
-Origin and the CSRF header. A key account calls with one of its keys as a
-Bearer token, and no request carries both a key and a session cookie.
+Origin and the CSRF header. A key account calls with one of its keys, or a token
+from a provider it trusts ([security.md](security.md), Identity and access), as a
+Bearer token, and no request carries both that and a session cookie.
 
 ## Who may call what
 

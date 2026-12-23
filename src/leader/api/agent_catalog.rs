@@ -630,8 +630,8 @@ pub const CATALOG: &[Route] = &[
     Route {
         method: "POST",
         path: "/api/accounts/:id/keys",
-        what: "Give a key account a new key. The answer holds the key itself, this once. No query.",
-        body: "{ label?: string, expiresInDays?: number (1 or more; left out, the key never expires) }",
+        what: "Give a key account a new key. The answer holds the key itself, this once. With identity, the leader makes no key: the account is called with the tokens that OpenID provider signs for that subject and audience. No query.",
+        body: "{ label?: string, expiresInDays?: number (1 or more; left out, the key never expires), identity?: { issuer: string, subject: string, audience: string } }",
     },
     Route {
         method: "DELETE",

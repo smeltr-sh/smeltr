@@ -72,6 +72,38 @@
     expired key is refused. <strong>Revoke</strong> stops a key from its next request. A key account holds
     any number of keys, so make the new one before you revoke the old.
   </p>
+  <h3 id="provider-tokens">Call with a provider's token instead</h3>
+  <p>
+    Use this when the script already gets signed tokens from an OpenID Connect provider, such as
+    your identity provider or CI service. The script then has no Smeltr key to store. The leader
+    must be able to reach the provider.
+  </p>
+  <ol>
+    <li>
+      Set the script up at the provider to get a signed token (a JWT) for an audience that only
+      Smeltr accepts. Otherwise, another service that receives the token could use it to call
+      Smeltr.
+    </li>
+    <li>
+      In Smeltr, choose <strong>Manage</strong> on the key account's row, then
+      <strong>+ New key</strong>.
+    </li>
+    <li>Under Script sends, choose <strong>Provider token</strong>.</li>
+    <li>
+      Enter the Issuer URL, Subject and Audience exactly as the token's <code>iss</code>,
+      <code>sub</code> and <code>aud</code> claims give them. If <code>aud</code> is a list, enter only
+      the audience for Smeltr.
+    </li>
+    <li>Choose <strong>Add provider token</strong>.</li>
+    <li>
+      Have the script send its token as <code>Authorization: Bearer &lt;token&gt;</code>. When a
+      token expires, the script must get a new one from the provider.
+    </li>
+  </ol>
+  <p>
+    You can add a subject from one issuer to only one key account at a time. <strong>Revoke</strong> stops
+    that subject's tokens from their next request.
+  </p>
   <h2 id="manage">Find, change, disable, delete or sign out</h2>
   <p>
     Search Accounts by display name, username or the provider's login, or choose

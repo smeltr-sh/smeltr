@@ -3,7 +3,7 @@
   does to it, which is what its kind of account has. Every account is renamed,
   disabled and, once disabled, deleted alike; a local or key account's access
   is given here, a local account's password is reset here, and a key account's
-  keys are made and revoked here. A new password or key goes up to the page with `onpassword`
+  keys and the provider tokens it trusts are added and revoked here. A new password or key goes up to the page with `onpassword`
   or `onkey`, which shows it once, until it is dismissed.
 -->
 <script lang="ts">
@@ -11,6 +11,7 @@
   import { reported } from './errors.svelte';
   import Field from './Field.svelte';
   import AccountAccess from './AccountAccess.svelte';
+  import Segmented from './Segmented.svelte';
   import { ask } from './Confirm.svelte';
   import { ago, expiry, localDateTime } from './time';
   import {
@@ -52,6 +53,8 @@
   let draftRoles = $state<string[]>([]);
   let draftLabel = $state('');
   let draftDays = $state<number | null | undefined>(null);
+  let draftKind = $state<'key' | 'token'>('key');
+  let draftIdentity = $state({ issuer: '', subject: '', audience: '' });
 
   const isKey = $derived(account.authSource === 'key');
   const keys = $derived(account.keys ?? []);
@@ -62,12 +65,23 @@
       (Number.isInteger(draftDays) && draftDays >= 1),
   );
 
+  /** What a script proves itself with: a key the leader makes, or a token its provider signs. */
+  const KINDS: { value: 'key' | 'token'; label: string }[] = [
+    { value: 'key', label: 'Key' },
+    { value: 'token', label: 'Provider token' },
+  ];
+  const keyReady = $derived(
+    daysValid && (draftKind === 'key' || Object.values(draftIdentity).every((v) => v !== '')),
+  );
+
   function startForm(which: 'rename' | 'access' | 'key') {
     form = which;
     draftName = account.displayName;
     draftRoles = [...account.roles];
     draftLabel = '';
     draftDays = null;
+    draftKind = 'key';
+    draftIdentity = { issuer: '', subject: '', audience: '' };
   }
 
   /** One change, answered with the account as it now stands. Whether it was made. */
@@ -193,13 +207,14 @@
 
   async function makeKey(event: SubmitEvent) {
     event.preventDefault();
-    if (!daysValid) return;
-    const result = await act(() => createKey(account.id, draftLabel, draftDays ?? null));
+    if (!keyReady) return;
+    const identity = draftKind === 'token' ? draftIdentity : undefined;
+    const result = await act(() => createKey(account.id, draftLabel, draftDays ?? null, identity));
     if (result === null) return;
     form = null;
     // Read again first, so the key is shown beside the row that lists it.
-    await onchanged('');
-    onkey(result);
+    await onchanged(identity ? 'provider token added' : '');
+    if (!identity) onkey(result);
   }
 
   async function revoke(key: { id: string; label: string }) {
@@ -291,6 +306,27 @@
   </form>
 {:else if form === 'key'}
   <form class="panel" onsubmit={makeKey}>
+    <Field label="Script sends">
+      <div><Segmented label="Script sends" options={KINDS} bind:value={draftKind} /></div>
+    </Field>
+    {#if draftKind === 'token'}
+      <Field required label="Issuer URL">
+        {#snippet help()}Copy it from the token's <code>iss</code> claim, exactly as written there.{/snippet}
+        <input bind:value={draftIdentity.issuer} autocomplete="off" required />
+      </Field>
+      <Field required label="Subject">
+        {#snippet help()}Copy it from the token's <code>sub</code> claim. Only a token with exactly this
+          subject is accepted.{/snippet}
+        <input bind:value={draftIdentity.subject} autocomplete="off" required />
+      </Field>
+      <Field required label="Audience">
+        {#snippet help()}Use an audience that only Smeltr accepts. Copy it from the token's <code
+            >aud</code
+          >
+          claim. If <code>aud</code> is a list, enter only the audience for Smeltr.{/snippet}
+        <input bind:value={draftIdentity.audience} autocomplete="off" required />
+      </Field>
+    {/if}
     <Field label="Label">
       {#snippet help()}Where the key is used, so you know which to revoke.{/snippet}
       <input bind:value={draftLabel} autocomplete="off" />
@@ -304,8 +340,8 @@
     </Field>
     <div class="actions">
       <button type="button" onclick={() => (form = null)}>Cancel</button>
-      <Button class="primary" type="submit" disabled={busy ? BUSY : !daysValid ? INCOMPLETE : ''}
-        >Create key</Button
+      <Button class="primary" type="submit" disabled={busy ? BUSY : !keyReady ? INCOMPLETE : ''}
+        >{draftKind === 'key' ? 'Create key' : 'Add provider token'}</Button
       >
     </div>
   </form>
@@ -328,7 +364,10 @@
       <tbody>
         {#each keys as key (key.id)}
           <tr>
-            <td>{key.label || '—'}</td>
+            <td
+              >{key.label || '—'}{#if key.identity}<div class="dim">{key.identity.subject}</div>
+                <div class="dim">{key.identity.issuer}</div>{/if}</td
+            >
             <td class="dim">{when(key.createdAt)}</td>
             <td
               class="dim"

@@ -104,21 +104,21 @@ export class Provider {
   }
 
   private idToken(nonce: string): string {
+    return this.token(this.person.subject, CLIENT_ID, {
+      name: this.person.name,
+      email: this.person.email,
+      email_verified: true,
+      groups: this.person.groups,
+      nonce,
+    });
+  }
+
+  /** A token this provider signs for `sub` to send to `aud`, claiming `more` besides. */
+  token(sub: string, aud: string, more: object = {}): string {
     const now = Math.floor(Date.now() / 1000);
     const header = b64url(JSON.stringify({ alg: 'ES256', kid: 'k1', typ: 'JWT' }));
     const claims = b64url(
-      JSON.stringify({
-        iss: this.base,
-        sub: this.person.subject,
-        aud: CLIENT_ID,
-        iat: now,
-        exp: now + 300,
-        name: this.person.name,
-        email: this.person.email,
-        email_verified: true,
-        groups: this.person.groups,
-        nonce,
-      }),
+      JSON.stringify({ iss: this.base, sub, aud, iat: now, exp: now + 300, ...more }),
     );
     const signed = `${header}.${claims}`;
     const signature = crypto.sign('sha256', Buffer.from(signed), {

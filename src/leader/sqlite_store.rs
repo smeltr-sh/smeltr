@@ -18,8 +18,8 @@ use super::store::{
     AccountError, AlertTold, ApiKeyRecord, AssignedSource, AuthSource, ConversationRecord, Custody,
     EnrollmentCodeRecord, Issued, Kept, KeyStanding, KeyState, LocalCredentialRecord, NewApiKey, NewEnrollmentCode,
     NewKeyAccount, NewLocalUser, OidcIdentityRecord, OidcSignIn, PresentedKey, SecretFormat, SecretRecord,
-    SecurityEvent, SourceAssignment, Spend, StoreError, StoredValue, Unopenable, UsableEnrollmentCode, UserRecord,
-    WorkerCredentialRecord, WorkerKind,
+    SecurityEvent, SourceAssignment, Spend, StoreError, StoredValue, TrustedIdentity, Unopenable, UsableEnrollmentCode,
+    UserRecord, WorkerCredentialRecord, WorkerKind,
 };
 use super::tls::KeyType;
 use crate::heartbeat::{AssignmentKey, AssignmentKind, LedgerEntry, SourceKey};
@@ -544,6 +544,12 @@ pub(crate) const STEPS: &[&str] = &[
     // 24 -- the type of key each issued certificate's versions take (`tls::KeyType`). A certificate issued before
     // this step takes P-384 from its next version on.
     "ALTER TABLE issued_certificates ADD COLUMN key_type TEXT NOT NULL DEFAULT 'p384';",
+    // 25 -- a key that trusts an identity at an OpenID provider (`store::TrustedIdentity`), all three columns filled or
+    // none. Its token_hash is `store::trusted_as`, which no key hashes to. Additive: an older build lists it as a key
+    // and lets nobody in by it.
+    "ALTER TABLE api_keys ADD COLUMN issuer TEXT;
+     ALTER TABLE api_keys ADD COLUMN subject TEXT;
+     ALTER TABLE api_keys ADD COLUMN audience TEXT;",
 ];
 
 fn conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationRecord> {
@@ -2554,7 +2560,7 @@ impl Store {
     pub fn api_keys_of(&self, user_id: &str) -> Result<Vec<ApiKeyRecord>, StoreError> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, label, created_at, expires_at, last_used_at FROM api_keys
+            "SELECT id, label, created_at, expires_at, last_used_at, issuer, subject, audience FROM api_keys
               WHERE user_id = ?1 AND revoked_at IS NULL
               ORDER BY created_at, id",
         )?;
@@ -2565,6 +2571,14 @@ impl Store {
                 created_at: row.get(2)?,
                 expires_at: row.get(3)?,
                 last_used_at: row.get(4)?,
+                identity: match (row.get(5)?, row.get(6)?, row.get(7)?) {
+                    (Some(issuer), Some(subject), Some(audience)) => Some(TrustedIdentity {
+                        issuer,
+                        subject,
+                        audience,
+                    }),
+                    _ => None,
+                },
             })
         })?;
         Ok(keys.collect::<Result<Vec<_>, _>>()?)
@@ -2592,10 +2606,28 @@ impl Store {
             Some(false) => return Ok(Err(AccountError::Disabled)),
             Some(true) => {}
         }
+        if key.identity.is_some() {
+            if trusted_audience(&tx, key.token_hash)?.is_some() {
+                return Ok(Err(AccountError::IdentityTaken));
+            }
+            // An identity trusted before and revoked since may be trusted again.
+            tx.execute("DELETE FROM api_keys WHERE token_hash = ?1", (key.token_hash,))?;
+        }
         tx.execute(
-            "INSERT INTO api_keys (id, user_id, auth_source, label, token_hash, created_at, expires_at)
-             VALUES (?1, ?2, 'key', ?3, ?4, ?5, ?6)",
-            rusqlite::params![key.id, id, key.label, key.token_hash, key.created_at, key.expires_at],
+            "INSERT INTO api_keys (id, user_id, auth_source, label, token_hash, created_at, expires_at, issuer, subject,
+                                   audience)
+             VALUES (?1, ?2, 'key', ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            rusqlite::params![
+                key.id,
+                id,
+                key.label,
+                key.token_hash,
+                key.created_at,
+                key.expires_at,
+                key.identity.map(|i| &i.issuer),
+                key.identity.map(|i| &i.subject),
+                key.identity.map(|i| &i.audience),
+            ],
         )?;
         tx.note(event);
         tx.commit()?;
@@ -2617,6 +2649,12 @@ impl Store {
         tx.note(event);
         tx.commit()?;
         Ok(true)
+    }
+
+    /// The audience a token must be made for, when a key not revoked trusts the identity `token_hash` names
+    /// ([`super::store::trusted_as`]).
+    pub fn trusted_audience(&self, token_hash: &str) -> Result<Option<String>, StoreError> {
+        Ok(trusted_audience(&self.conn(), token_hash)?)
     }
 
     /// The key whose hash is `token_hash`, revoked, expired or neither. `None` for a key never made.
@@ -3075,6 +3113,15 @@ fn shown(conn: &Connection, id: &str) -> (String, Option<String>) {
 
 // -- account helpers --------------------------------------------------------
 
+fn trusted_audience(conn: &Connection, token_hash: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT audience FROM api_keys WHERE token_hash = ?1 AND revoked_at IS NULL",
+        (token_hash,),
+        |row| row.get(0),
+    )
+    .optional()
+}
+
 /// Whether an account exists and whether it is local, which are different refusals: an OIDC account is present and
 /// simply has no password to operate on.
 enum Presence {
@@ -3226,7 +3273,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::leader::sessions::Lifetimes;
-    use crate::leader::store::StoredSettings;
+    use crate::leader::store::{StoredSettings, trusted_as};
 
     /// Its own key file per store: the key is a file, and two tests sharing one would not be independent.
     fn temp_key() -> PathBuf {
@@ -5290,6 +5337,7 @@ mod tests {
                     id,
                     label,
                     token_hash: id,
+                    identity: None,
                     created_at: NOW,
                     expires_at: None,
                 };
@@ -6083,6 +6131,7 @@ mod tests {
             id,
             label: "ci",
             token_hash,
+            identity: None,
             created_at: 5,
             expires_at,
         }
@@ -6247,6 +6296,47 @@ mod tests {
         );
         assert!(s.api_key_by_hash("hash-1").unwrap().unwrap().revoked);
         assert!(s.api_keys_of("i_1").unwrap().is_empty());
+    }
+
+    /// An identity names one account at a time, and is trusted again once the key that trusted it is revoked.
+    #[test]
+    fn an_identity_is_trusted_by_one_key_at_a_time() {
+        let s = store();
+        new_key_account(&s, "i_1", &[]);
+        new_key_account(&s, "i_2", &[]);
+        let identity = TrustedIdentity {
+            issuer: "https://idp.example.com".to_string(),
+            subject: "deploy job".to_string(),
+            audience: "smeltr".to_string(),
+        };
+        let found_by = trusted_as(&identity.issuer, &identity.subject);
+        let trust = |account: &str, id: &str| {
+            let key = NewApiKey {
+                identity: Some(&identity),
+                ..new_key(id, &found_by, None)
+            };
+            s.create_api_key(account, key, &key_account_event("key-create"))
+                .unwrap()
+        };
+        assert_eq!(s.trusted_audience(&found_by).unwrap(), None);
+        assert_eq!(trust("i_1", "k_1"), Ok(()));
+        assert_eq!(s.trusted_audience(&found_by).unwrap().as_deref(), Some("smeltr"));
+        assert_eq!(s.api_keys_of("i_1").unwrap()[0].identity.as_ref(), Some(&identity));
+        assert_eq!(trust("i_2", "k_2"), Err(AccountError::IdentityTaken));
+
+        assert!(
+            s.revoke_api_key("i_1", "k_1", 7, &key_account_event("key-revoke"))
+                .unwrap()
+        );
+        assert_eq!(s.trusted_audience(&found_by).unwrap(), None);
+        assert_eq!(trust("i_2", "k_2"), Ok(()));
+        assert_eq!(s.api_key_by_hash(&found_by).unwrap().unwrap().user_id, "i_2");
+    }
+
+    /// A build without the step still opens the store, and lists such a key as one nobody holds.
+    #[test]
+    fn the_trusted_identity_step_is_additive() {
+        assert!(super::super::steps::is_additive(STEPS[24]));
     }
 
     /// Model, point 5: only a key account holds keys, which the schema itself refuses to any other.

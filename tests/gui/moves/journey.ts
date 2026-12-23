@@ -117,7 +117,7 @@ export type World = {
   accounts: Map<string, boolean>;
   /** Each role the journey made, and the administrator role, with the provider groups that give it. */
   roles: Map<string, string[]>;
-  /** Each key account, by display name, and the key it holds in force. */
+  /** Each key account, by display name, and the key or provider token it calls with while one is in force. */
   keyAccounts: Map<string, string | null>;
   /** AI agents are turned on, against the journey's model endpoint. */
   agentsOn: boolean;
@@ -3060,7 +3060,7 @@ type Account = {
   roles: string[];
   groups: string[];
   access: { administrator: boolean };
-  keys?: { label: string; createdAt: number; expiresAt: number | null }[];
+  keys?: { label: string; createdAt: number; expiresAt: number | null; identity?: object }[];
 };
 
 /** A day, in the milliseconds a key's expiry is kept in. */
@@ -3204,9 +3204,13 @@ const addKeyAccount: Move = {
   leadsTo: ['revoke-key', 'change-access'],
   weight: (w) => (w.password && w.keyAccounts.size < 2 ? 1 : 0),
   run: async (j) => {
-    const { page, leader, rng, world } = j;
+    const { page, leader, provider, rng, world } = j;
     const name = `key-account-${world.made++}`;
     const days = rng.pick([null, 1, 30]);
+    const trusts = rng.pick([
+      null,
+      { issuer: provider.base, subject: name, audience: 'smeltr-api' },
+    ]);
     await openAdmin(page, 'Accounts');
     await page.getByRole('button', { name: '+ Add account' }).click();
     const dialog = page.getByRole('dialog', { name: 'new account' });
@@ -3222,12 +3226,25 @@ const addKeyAccount: Move = {
     await page.getByRole('textbox', { name: /^Label\b/ }).fill('journey');
     if (days !== null)
       await page.getByRole('spinbutton', { name: /^Expires in \(days\)/ }).fill(String(days));
-    await page.getByRole('button', { name: 'Create key' }).click();
-    const handover = page.locator('section.handover').filter({ hasText: name });
-    await expect(handover.getByText('it is shown only once')).toBeVisible();
-    const key = (await handover.locator('.secret code').innerText()).trim();
-    await handover.getByRole('button', { name: 'Done' }).click();
-    await expect(handover).toHaveCount(0);
+    let key: string;
+    if (trusts) {
+      await page.getByRole('button', { name: 'Provider token', exact: true }).click();
+      await page.getByRole('textbox', { name: /^Issuer URL\b/ }).fill(trusts.issuer);
+      await page.getByRole('textbox', { name: /^Subject\b/ }).fill(trusts.subject);
+      await page.getByRole('textbox', { name: /^Audience\b/ }).fill(trusts.audience);
+      await page.getByRole('button', { name: 'Add provider token' }).click();
+      await expect(page.getByRole('status')).toHaveText('provider token added');
+      // Later moves call with it too, so it outlives the journey.
+      const exp = Math.floor(Date.now() / 1000) + 86_400;
+      key = provider.token(trusts.subject, trusts.audience, { exp });
+    } else {
+      await page.getByRole('button', { name: 'Create key' }).click();
+      const handover = page.locator('section.handover').filter({ hasText: name });
+      await expect(handover.getByText('it is shown only once')).toBeVisible();
+      key = (await handover.locator('.secret code').innerText()).trim();
+      await handover.getByRole('button', { name: 'Done' }).click();
+      await expect(handover).toHaveCount(0);
+    }
     world.keyAccounts.set(name, key);
 
     const accounts: Account[] = await (
@@ -3238,11 +3255,12 @@ const addKeyAccount: Move = {
     const made = accounts.find((a) => a.displayName === name)!;
     expect(made).toMatchObject({ authSource: 'key', roles: access, keys: [{ label: 'journey' }] });
     const [held] = made.keys!;
+    expect(held.identity ?? null).toEqual(trusts);
     expect(held.expiresAt).toBe(days === null ? null : held.createdAt + days * DAY_MILLIS);
     // The accounts are the administrator's alone; a role reads no more than shared.
     expect(await withKey(leader, key, 'GET', '/api/accounts')).toBe(administrator ? 200 : 403);
     const lasts = days === null ? 'never expires' : `expires in ${days} days`;
-    return `add key account ${name}, ${said(access)}, with a key that ${lasts}`;
+    return `add key account ${name}, ${said(access)}, with a ${trusts ? 'provider token' : 'key'} that ${lasts}`;
   },
 };
 
@@ -3273,7 +3291,9 @@ const revokeKey: Move = {
       .get('/api/accounts')
       .then((a) => a.accounts);
     expect(accounts.find((a) => a.displayName === name)?.keys).toEqual([]);
-    expect(await withKey(leader, key, 'GET', '/api/accounts')).toBe(403);
+    // The leader made a key and knows it once revoked. It holds nothing of a provider's token, so that is unknown.
+    const refused = key.includes('.') ? 401 : 403;
+    expect(await withKey(leader, key, 'GET', '/api/accounts')).toBe(refused);
     return `revoke ${name}'s key`;
   },
 };

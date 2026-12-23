@@ -54,7 +54,7 @@ const MAX_TOKEN_ANSWER: usize = 64 * 1024;
 const LEEWAY_SECS: i64 = 60;
 
 /// The longest subject OpenID Connect allows.
-const MAX_SUBJECT: usize = 255;
+pub(crate) const MAX_SUBJECT: usize = 255;
 
 /// The scopes asked for: who the person is, their name and their address.
 const SCOPE: &str = "openid profile email";
@@ -87,24 +87,50 @@ pub fn client(issuer: &str) -> Result<reqwest::Client, String> {
 /// What discovery found out about a provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Provider {
-    issuer: String,
+    pub jwks_uri: String,
+    /// What signing a person in needs, or why the provider cannot. A provider whose tokens only scripts send may
+    /// sign nobody in.
+    pub sign_in: Result<SignIn, String>,
+}
+
+/// Where a provider signs a person in, and how its token endpoint takes the client secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignIn {
     authorization_endpoint: String,
     token_endpoint: String,
-    pub jwks_uri: String,
     token_auth: TokenAuth,
 }
 
-/// Reads `issuer`'s discovery document. Refused unless it names the same issuer exactly, every endpoint passes the
-/// issuer's URL rule over the issuer's scheme, and the provider can do what sign-in needs: the code flow, S256 PKCE
-/// when it lists its methods, a client secret, and a signature this module checks.
+/// Reads `issuer`'s discovery document. Refused unless it names the same issuer exactly, its key set passes the
+/// issuer's URL rule over the issuer's scheme, and it signs with an algorithm this module checks.
 pub async fn discover(client: &reqwest::Client, issuer: &str) -> Result<Provider, String> {
     check_url(issuer, false)?;
     let body = get(client, &discovery::address(issuer), MAX_DISCOVERY).await?;
     let document = discovery::read(issuer, &body)?;
     let found = &document.found;
+    let jwks_uri = document.endpoint("jwks_uri", found.jwks_uri.clone())?;
+    if found
+        .id_token_signing_alg_values_supported
+        .as_ref()
+        .is_some_and(|algs| !algs.iter().any(|a| Alg::named(a).is_some()))
+    {
+        return Err(format!(
+            "{issuer} signs ID tokens with none of RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384"
+        ));
+    }
+    Ok(Provider {
+        jwks_uri,
+        sign_in: sign_in(issuer, &document),
+    })
+}
+
+/// What `issuer`'s document says of signing a person in. Refused unless every endpoint passes the issuer's URL rule
+/// over the issuer's scheme, and the provider offers the code flow, S256 PKCE when it lists its methods, and a client
+/// secret.
+fn sign_in(issuer: &str, document: &discovery::Document) -> Result<SignIn, String> {
+    let found = &document.found;
     let authorization_endpoint = document.endpoint("authorization_endpoint", found.authorization_endpoint.clone())?;
     let token_endpoint = document.endpoint("token_endpoint", found.token_endpoint.clone())?;
-    let jwks_uri = document.endpoint("jwks_uri", found.jwks_uri.clone())?;
     if !found.response_types_supported.iter().any(|t| t == "code") {
         return Err(format!("{issuer} does not offer the authorization code flow"));
     }
@@ -115,21 +141,10 @@ pub async fn discover(client: &reqwest::Client, issuer: &str) -> Result<Provider
     {
         return Err(format!("{issuer} does not offer S256 PKCE"));
     }
-    if found
-        .id_token_signing_alg_values_supported
-        .as_ref()
-        .is_some_and(|algs| !algs.iter().any(|a| Alg::named(a).is_some()))
-    {
-        return Err(format!(
-            "{issuer} signs ID tokens with none of RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384"
-        ));
-    }
     let token_auth = discovery::secret_auth(issuer, found.token_endpoint_auth_methods_supported.as_deref())?;
-    Ok(Provider {
-        issuer: issuer.to_string(),
+    Ok(SignIn {
         authorization_endpoint,
         token_endpoint,
-        jwks_uri,
         token_auth,
     })
 }
@@ -255,7 +270,7 @@ pub fn random_token() -> String {
 
 /// Where the browser is sent to sign in.
 pub fn authorize_url(
-    provider: &Provider,
+    provider: &SignIn,
     client_id: &str,
     redirect_uri: &str,
     state: &str,
@@ -293,7 +308,7 @@ pub struct Tokens {
 /// Trades the code the browser brought back for tokens.
 pub async fn exchange(
     client: &reqwest::Client,
-    provider: &Provider,
+    provider: &SignIn,
     client_id: &str,
     client_secret: &str,
     redirect_uri: &str,
@@ -349,7 +364,7 @@ impl std::fmt::Display for RefreshFailure {
 /// Trades a refresh token for fresh tokens (RFC 6749 6).
 pub async fn refresh(
     client: &reqwest::Client,
-    provider: &Provider,
+    provider: &SignIn,
     client_id: &str,
     client_secret: &str,
     refresh_token: &str,
@@ -378,7 +393,7 @@ struct TokenFailure {
 /// a success. `what` names what was sent, for the message when it is refused.
 async fn post_token(
     client: &reqwest::Client,
-    provider: &Provider,
+    provider: &SignIn,
     client_id: &str,
     client_secret: &str,
     fields: &[(&str, &str)],
@@ -483,7 +498,7 @@ impl Claims {
     }
 }
 
-/// Why an ID token was not believed.
+/// Why a token was not believed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// Signed by a key the key set held does not have. The provider may have rotated its keys: fetch the set again,
@@ -495,13 +510,13 @@ pub enum Refusal {
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Refusal::UnknownKey => f.write_str("the ID token is signed by a key the provider does not publish"),
-            Refusal::Invalid(why) => write!(f, "the ID token is not valid: {why}"),
+            Refusal::UnknownKey => f.write_str("the token is signed by a key the provider does not publish"),
+            Refusal::Invalid(why) => write!(f, "the token is not valid: {why}"),
         }
     }
 }
 
-/// The signature algorithms an ID token may be signed with. `none` and the HMAC family are absent: HMAC would make
+/// The signature algorithms a token may be signed with. `none` and the HMAC family are absent: HMAC would make
 /// the client secret a signing key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Alg {
@@ -572,11 +587,24 @@ impl Alg {
     }
 }
 
-/// Checks an ID token as OpenID Connect Core 3.1.3.7 says: signed by a key in `jwks` with an allowed algorithm, then
-/// issuer, audience, authorized party, times and nonce as `expect` says. `groups_claim` names the claim that lists the
-/// person's groups, a list of strings or one string; an empty name reads none. Keys a token's header points to by URL
-/// (the jku, x5u and jwk header parameters) are never followed: only the provider's published set is trusted.
-pub fn verify_id_token(token: &str, jwks: &Jwks, expect: &Expect<'_>, groups_claim: &str) -> Result<Claims, Refusal> {
+/// The issuer and subject `token` names, before anything of it is checked: what finds the identity to check it
+/// against ([`verify_token`]). `None` when it is no token.
+pub fn named_by(token: &str) -> Option<(String, String)> {
+    let claims = object(token.split('.').nth(1)?)?;
+    let text = |field: &str| claims.get(field)?.as_str().map(str::to_string);
+    Some((text("iss")?, text("sub")?))
+}
+
+/// Checks a token any holder may send: signed by a key in `jwks` with an allowed algorithm, issued by `issuer` for
+/// `audience`, in force at `now_secs`, and naming a subject. Gives what it claims. Keys a token's header points to by
+/// URL (the jku, x5u and jwk header parameters) are never followed: only the provider's published set is trusted.
+pub fn verify_token(
+    token: &str,
+    jwks: &Jwks,
+    issuer: &str,
+    audience: &str,
+    now_secs: i64,
+) -> Result<serde_json::Map<String, serde_json::Value>, Refusal> {
     let invalid = |why: &str| Refusal::Invalid(why.to_string());
     if token.len() > MAX_TOKEN_ANSWER {
         return Err(invalid("it is longer than any token this leader reads"));
@@ -612,26 +640,14 @@ pub fn verify_id_token(token: &str, jwks: &Jwks, expect: &Expect<'_>, groups_cla
 
     let claims = object(payload).ok_or_else(|| invalid("its payload is not a base64url JSON object"))?;
     let text = |field: &str| claims.get(field).and_then(|v| v.as_str());
-    if text("iss") != Some(expect.issuer) {
+    if text("iss") != Some(issuer) {
         return Err(invalid("it was issued by another issuer"));
     }
-    let audience: Vec<&str> = match claims.get("aud") {
-        Some(serde_json::Value::String(one)) => vec![one.as_str()],
-        Some(serde_json::Value::Array(many)) => many.iter().filter_map(|v| v.as_str()).collect(),
-        _ => return Err(invalid("it names no audience")),
-    };
-    if !audience.contains(&expect.client_id) {
-        return Err(invalid("it was issued for another client"));
-    }
-    match text("azp") {
-        Some(azp) if azp != expect.client_id => return Err(invalid("it was issued to another authorized party")),
-        None if audience.len() > 1 => {
-            return Err(invalid("it names several audiences and no authorized party"));
-        }
-        _ => {}
+    if !audiences(&claims).contains(&audience) {
+        return Err(invalid("it was issued for another audience"));
     }
     let time = |field: &str| claims.get(field).and_then(seconds);
-    let now = expect.now_secs;
+    let now = now_secs;
     let exp = time("exp").ok_or_else(|| invalid("it has no expiry"))?;
     if now >= exp.saturating_add(LEEWAY_SECS) {
         return Err(invalid("it has expired"));
@@ -646,16 +662,42 @@ pub fn verify_id_token(token: &str, jwks: &Jwks, expect: &Expect<'_>, groups_cla
             return Err(invalid("it is not valid yet; check this host's clock"));
         }
     }
+    let subject = text("sub").unwrap_or_default();
+    if subject.is_empty() || subject.len() > MAX_SUBJECT {
+        return Err(invalid("its subject is empty or longer than 255 characters"));
+    }
+    Ok(claims)
+}
+
+/// The audiences a token names, one or a list.
+fn audiences(claims: &serde_json::Map<String, serde_json::Value>) -> Vec<&str> {
+    match claims.get("aud") {
+        Some(serde_json::Value::String(one)) => vec![one.as_str()],
+        Some(serde_json::Value::Array(many)) => many.iter().filter_map(|v| v.as_str()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Checks an ID token as OpenID Connect Core 3.1.3.7 says: as [`verify_token`] does with the client as the audience,
+/// then authorized party and nonce as `expect` says. `groups_claim` names the claim that lists the person's groups, a
+/// list of strings or one string; an empty name reads none.
+pub fn verify_id_token(token: &str, jwks: &Jwks, expect: &Expect<'_>, groups_claim: &str) -> Result<Claims, Refusal> {
+    let invalid = |why: &str| Refusal::Invalid(why.to_string());
+    let claims = verify_token(token, jwks, expect.issuer, expect.client_id, expect.now_secs)?;
+    let text = |field: &str| claims.get(field).and_then(|v| v.as_str());
+    match text("azp") {
+        Some(azp) if azp != expect.client_id => return Err(invalid("it was issued to another authorized party")),
+        None if audiences(&claims).len() > 1 => {
+            return Err(invalid("it names several audiences and no authorized party"));
+        }
+        _ => {}
+    }
     let nonce_holds = match expect.nonce {
         Nonce::Is(nonce) => text("nonce") == Some(nonce),
         Nonce::AbsentOr(nonce) => !claims.contains_key("nonce") || text("nonce") == Some(nonce),
     };
     if !nonce_holds {
         return Err(invalid("its nonce is not this sign-in's"));
-    }
-    let subject = text("sub").unwrap_or_default();
-    if subject.is_empty() || subject.len() > MAX_SUBJECT {
-        return Err(invalid("its subject is empty or longer than 255 characters"));
     }
 
     let groups = match (groups_claim, claims.get(groups_claim)) {
@@ -667,7 +709,7 @@ pub fn verify_id_token(token: &str, jwks: &Jwks, expect: &Expect<'_>, groups_cla
         _ => Vec::new(),
     };
     Ok(Claims {
-        subject: subject.to_string(),
+        subject: text("sub").unwrap_or_default().to_string(),
         name: text("name").map(str::to_string),
         preferred_username: text("preferred_username").map(str::to_string),
         // An address the provider has not verified is one the person typed, so it names nobody.
@@ -961,7 +1003,7 @@ mod tests {
 
         let mut c = claims();
         c["aud"] = "another-app".into();
-        assert!(refusal(&c).contains("another client"));
+        assert!(refusal(&c).contains("another audience"));
 
         let mut c = claims();
         c["aud"] = json!(["another-app", CLIENT]);
@@ -970,6 +1012,39 @@ mod tests {
         assert!(refusal(&c).contains("another authorized party"));
         c["azp"] = CLIENT.into();
         assert!(verify_id_token(&es256(&c), &jwks(), &expect(), "groups").is_ok());
+    }
+
+    /// A script's token is made for the audience its account names, whichever client asked for it, and carries no nonce.
+    #[test]
+    fn a_scripts_token_needs_its_audience_and_no_authorized_party_or_nonce() {
+        let mut c = claims();
+        c.as_object_mut().unwrap().remove("nonce");
+        c["aud"] = json!(["another-api", "smeltr-api"]);
+        c["azp"] = "the-script".into();
+        let check = |c: &serde_json::Value| verify_token(&es256(c), &jwks(), ISSUER, "smeltr-api", NOW);
+        assert_eq!(check(&c).unwrap()["sub"], "248289761001");
+        for (claim, value, why) in [
+            ("aud", json!("another-api"), "another audience"),
+            ("aud", json!(null), "another audience"),
+            ("iss", json!("https://idp.example.com"), "another issuer"),
+            ("exp", json!(NOW - 61), "expired"),
+            ("sub", json!(""), "subject"),
+        ] {
+            let mut wrong = c.clone();
+            wrong[claim] = value;
+            assert!(check(&wrong).unwrap_err().to_string().contains(why), "{claim}");
+        }
+    }
+
+    #[test]
+    fn a_token_names_its_issuer_and_subject_before_it_is_checked() {
+        assert_eq!(
+            named_by(&es256(&claims())),
+            Some((ISSUER.to_string(), "248289761001".to_string()))
+        );
+        for bad in ["", ".", "a.b.c", "a.e30.c"] {
+            assert_eq!(named_by(bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -1115,12 +1190,10 @@ mod tests {
         assert!(check_url("https://idp.example.com/auth?tenant=1", true).is_ok());
     }
 
-    fn provider(token_auth: TokenAuth) -> Provider {
-        Provider {
-            issuer: ISSUER.into(),
+    fn provider(token_auth: TokenAuth) -> SignIn {
+        SignIn {
             authorization_endpoint: format!("{ISSUER}/auth"),
             token_endpoint: format!("{ISSUER}/token"),
-            jwks_uri: format!("{ISSUER}/certs"),
             token_auth,
         }
     }
@@ -1217,7 +1290,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn discovery_reads_the_provider() {
-        let provider = discovered(|_| {}).await.unwrap();
+        let provider = discovered(|_| {}).await.unwrap().sign_in.unwrap();
         assert_eq!(provider.token_auth, TokenAuth::Post);
         assert!(provider.token_endpoint.ends_with("/token"));
 
@@ -1229,22 +1302,30 @@ mod tests {
             })
             .await
             .unwrap()
+            .sign_in
+            .unwrap()
             .token_auth,
             TokenAuth::Basic
         );
         assert!(
             discovered(|d| d["code_challenge_methods_supported"] = json!(["plain"]))
                 .await
+                .unwrap()
+                .sign_in
                 .is_err()
         );
         assert!(
             discovered(|d| d["response_types_supported"] = json!(["id_token"]))
                 .await
+                .unwrap()
+                .sign_in
                 .is_err()
         );
         assert!(
             discovered(|d| d["token_endpoint"] = "http://idp.example.com/token".into())
                 .await
+                .unwrap()
+                .sign_in
                 .is_err()
         );
         assert!(
@@ -1255,8 +1336,23 @@ mod tests {
         assert!(
             discovered(|d| d["token_endpoint_auth_methods_supported"] = json!(["private_key_jwt"]))
                 .await
+                .unwrap()
+                .sign_in
                 .is_err()
         );
+    }
+
+    /// A provider that signs nobody in still publishes the keys a script's token is checked against.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn discovery_reads_a_provider_that_signs_nobody_in() {
+        let provider = discovered(|d| {
+            for field in ["authorization_endpoint", "token_endpoint", "response_types_supported"] {
+                d.as_object_mut().unwrap().remove(field);
+            }
+        })
+        .await
+        .unwrap();
+        assert!(provider.sign_in.unwrap_err().contains("authorization_endpoint"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

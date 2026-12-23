@@ -321,6 +321,38 @@ describe('the Accounts tab', () => {
     expect(calls[1].body).toEqual({ label: '', expiresInDays: null });
   });
 
+  it('adds a provider token once its issuer, subject and audience are filled', async () => {
+    await accountsTab();
+    await manage('exporter');
+    button('+ New key')!.click();
+    flushSync();
+    button('Provider token')!.click();
+    flushSync();
+    const fields = [...form().querySelectorAll<HTMLInputElement>('input[required]')];
+    expect(fields).toHaveLength(3);
+    const values = ['https://idp.example.com', 'deploy-job', 'smeltr-api'];
+    fields.forEach((field, i) => {
+      expect(button('Add provider token')!.disabled).toBe(true);
+      field.value = values[i];
+      field.dispatchEvent(new Event('input'));
+      flushSync();
+    });
+    button('Add provider token')!.click();
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].body).toEqual({
+      label: '',
+      expiresInDays: null,
+      identity: {
+        issuer: 'https://idp.example.com',
+        subject: 'deploy-job',
+        audience: 'smeltr-api',
+      },
+    });
+    // Nothing to copy, so nothing is shown once.
+    await vi.waitFor(() => expect(button('Add provider token')).toBeFalsy());
+    expect(target.querySelector('.handover')).toBeNull();
+  });
+
   it('finds an account by its display name, username or provider login', async () => {
     await accountsTab();
     const search = target.querySelector<HTMLInputElement>('input[aria-label="Search accounts"]')!;

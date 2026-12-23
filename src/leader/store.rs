@@ -463,6 +463,8 @@ pub enum AccountError {
     HeldByProvider,
     /// The account is disabled, and takes no key until it is enabled.
     Disabled,
+    /// A key account already trusts the identity, which names one account.
+    IdentityTaken,
     /// A local-credential operation named an account that is not local.
     WrongAuthSource,
     /// The account moved on since the caller read it: disabled, or its generation bumped by a reset or a
@@ -485,6 +487,9 @@ impl std::fmt::Display for AccountError {
                 "roles are not given here: an OIDC account holds the roles its provider's groups give"
             ),
             AccountError::Disabled => write!(f, "that account is disabled"),
+            AccountError::IdentityTaken => {
+                write!(f, "a key account already trusts that subject from that issuer")
+            }
             AccountError::WrongAuthSource => write!(f, "that account does not sign in with a password"),
             AccountError::Superseded => write!(f, "that account changed since it was read"),
             AccountError::Enabled => write!(f, "disable the account before deleting it"),
@@ -533,11 +538,30 @@ pub struct OidcIdentityRecord {
     pub(crate) last_sign_in: i64,
 }
 
+/// Who a script is at an OpenID provider. An account that trusts it is called with the provider's tokens in place of
+/// a key the leader made.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedIdentity {
+    pub issuer: String,
+    pub subject: String,
+    /// The audience a token must be made for.
+    pub audience: String,
+}
+
+/// What finds the key that trusts `subject` at `issuer` ([`Store::api_key_by_hash`]). It is no SHA-256 in hex, so
+/// nothing sent as a key finds it, and an issuer holds no space, so no two identities share one.
+pub fn trusted_as(issuer: &str, subject: &str) -> String {
+    format!("identity {issuer} {subject}")
+}
+
 /// One key an account holds, as its roster shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiKeyRecord {
     pub id: String,
     pub label: String,
+    /// The identity it trusts, for a key the leader did not make.
+    pub identity: Option<TrustedIdentity>,
     pub created_at: i64,
     /// When it stops letting anyone in. `None` for a key that never expires.
     pub expires_at: Option<i64>,
@@ -561,11 +585,13 @@ pub struct NewKeyAccount<'a> {
     pub display_name: &'a str,
 }
 
-/// A new key. The key itself is never here: the leader answers it once and keeps the hash.
+/// A new key. The key itself is never here: the leader answers it once and keeps the hash, or, for one that trusts an
+/// identity, [`trusted_as`].
 pub struct NewApiKey<'a> {
     pub id: &'a str,
     pub label: &'a str,
     pub token_hash: &'a str,
+    pub identity: Option<&'a TrustedIdentity>,
     pub created_at: i64,
     pub expires_at: Option<i64>,
 }

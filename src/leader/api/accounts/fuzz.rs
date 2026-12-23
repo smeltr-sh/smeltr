@@ -891,6 +891,7 @@ async fn key(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Covera
                     id: &key_id,
                     label: "expired",
                     token_hash: &tokens::hash_secret(&secret),
+                    identity: None,
                     created_at,
                     expires_at: Some(created_at + DAY_MILLIS),
                 },

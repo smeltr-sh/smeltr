@@ -101,7 +101,8 @@ pub fn account_error(e: AccountError) -> Response {
         AccountError::UsernameTaken
         | AccountError::LastAdministrator
         | AccountError::HeldByProvider
-        | AccountError::Disabled => StatusCode::CONFLICT,
+        | AccountError::Disabled
+        | AccountError::IdentityTaken => StatusCode::CONFLICT,
         AccountError::NoSuchUser => StatusCode::NOT_FOUND,
         AccountError::WrongAuthSource | AccountError::Superseded | AccountError::Enabled | AccountError::Recovery => {
             StatusCode::CONFLICT
