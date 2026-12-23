@@ -177,6 +177,7 @@ export function reads(s: SourceDto): string {
   if (s.type === 'metrics') return `every ${s.bucketSeconds}s`;
   if (s.type === 'httpApi') return s.url;
   if (s.type === 'oktaLogs') return 'System Log';
+  if (s.type === 'delta') return s.unityCatalog?.table ?? s.location ?? '';
   if (isSql(s)) return `${s.database}: ${s.mode.type}`;
   if (isReceiver(s)) return `:${s.port}${RECEIVER_PATHS[s.type](s)}`;
   return `${readLevel(s.minLevel)} and above`;
@@ -198,6 +199,7 @@ export const SOURCE_TYPES: CatalogType<SourceType, SourceKind>[] = (
     ['oktaLogs', 'Identity'],
     ['postgres', 'Databases'],
     ['mysql', 'Databases'],
+    ['delta', 'Tables'],
     ['httpReceiver', 'Web'],
     ['hecReceiver', 'Log analytics'],
     ['s2sReceiver', 'Log analytics'],
@@ -231,6 +233,7 @@ export function blankSource(type: SourceType, taken: string[]): SourceDto {
   if (type === 'sftp') return { id, type, host: '', username: '', password: '', hostKey: '' };
   if (type === 'httpApi') return { id, type, url: '' };
   if (type === 'oktaLogs') return { id, type, org: '', clientId: '', privateKey: '' };
+  if (type === 'delta') return { id, type, location: '', fields: [] };
   if (type === 'postgres' || type === 'mysql')
     return {
       id,

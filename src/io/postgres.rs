@@ -95,7 +95,7 @@ impl PostgresDriver {
         secrets: &HeldSecrets,
     ) -> Result<PostgresDriver, IoError> {
         Ok(PostgresDriver {
-            shell: Shell::new(opening(&connection, tls, secrets, "the PostgreSQL source")?)?,
+            shell: Shell::new(opening(&connection, tls, secrets, "the PostgreSQL source")?),
         })
     }
 }
@@ -205,22 +205,13 @@ impl Driver for PostgresDriver {
                 let params = params(&values);
                 let found = tx.query_raw(&prepared, bound(&params)).await.map_err(failed)?;
                 let mut found = std::pin::pin!(found);
-                let mut rows = Vec::new();
-                let mut held = held.attempt();
+                let names = prepared.columns().iter().map(|c| c.name().to_string()).collect();
+                let mut attempt = held.attempt(names, cast.unwrap_or_default())?;
                 while let Some(row) = found.next().await {
-                    let row = read_row(&row.map_err(failed)?)?;
-                    held.hold(&row).await?;
-                    rows.push(row);
+                    attempt.push(read_row(&row.map_err(failed)?)?).await?;
                 }
-                let columns = prepared.columns().iter().map(|c| c.name().to_string()).collect();
                 tx.commit().await.map_err(failed)?;
-                let rows = Rows {
-                    columns,
-                    rows,
-                    as_text: cast.into_iter().flatten().collect(),
-                };
-                held.answered();
-                Ok(rows)
+                Ok(attempt.answered())
             })
         })
     }

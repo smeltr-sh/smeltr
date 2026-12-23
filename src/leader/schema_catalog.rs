@@ -1,8 +1,8 @@
 //! A schema brought in from a file a standard publishes (JSON Schema, ECS, OCSF, a CSV of fields), from an
 //! OpenTelemetry signal's records, or by an importer pipeline, and handed out in an export format. The leader's
-//! `/api/preview/schema-read`, `/api/preview/schema-export` and `/api/areas/:area/preview/schema-import`, and
+//! `/api/preview/schema-read`, `/api/preview/schema-export` and `/api/areas/{area}/preview/schema-import`, and
 //! the website demo's service, answer from here. A bundle's schemas are config like any other: read with
-//! `GET /api/areas/:area`, saved with `PUT /api/areas/:area/schemas`.
+//! `GET /api/areas/{area}`, saved with `PUT /api/areas/{area}/schemas`.
 
 use serde_json::Value;
 

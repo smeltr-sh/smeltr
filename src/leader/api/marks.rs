@@ -12,7 +12,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use serde::Deserialize;
 
-/// `PUT /api/areas/:area/sources/:id/senders/fields`: the source's sender fields an editor unchecked, added and,
+/// `PUT /api/areas/{area}/sources/{id}/senders/fields`: the source's sender fields an editor unchecked, added and,
 /// once new fields are not watched, kept watched, whole. Its workers count them from their next heartbeat. Refused
 /// for an added field that is not a field name.
 pub(crate) async fn put_sender_fields(
@@ -87,7 +87,7 @@ pub(crate) async fn put_sender_fields(
         .await
 }
 
-/// `POST /api/areas/:area/sources/:id/reset-history`: resets the source's history, so its normal is learned again
+/// `POST /api/areas/{area}/sources/{id}/reset-history`: resets the source's history, so its normal is learned again
 /// from now.
 pub(crate) async fn reset_history(
     State(state): State<AppState>,
@@ -122,7 +122,7 @@ pub(crate) struct Picking {
     pub(crate) senders: Option<Preset>,
 }
 
-/// `PUT /api/areas/:area/sources/:id/preset`: picks the preset the source is judged at, the one its senders are, or
+/// `PUT /api/areas/{area}/sources/{id}/preset`: picks the preset the source is judged at, the one its senders are, or
 /// both. The one not named stays as it was.
 pub(crate) async fn put_preset(
     State(state): State<AppState>,
@@ -162,7 +162,7 @@ pub(crate) struct SenderMarked {
     marked: Marked,
 }
 
-/// `POST /api/areas/:area/sources/:id/mark`: answers what one of the source's below-normal warnings of the past year
+/// `POST /api/areas/{area}/sources/{id}/mark`: answers what one of the source's below-normal warnings of the past year
 /// was, in place of any answer before. Refused when none began then.
 pub(crate) async fn mark(
     State(state): State<AppState>,
@@ -179,7 +179,7 @@ pub(crate) async fn mark(
     marking.write_mark(state, actor, marked).await
 }
 
-/// `POST /api/areas/:area/sources/:id/senders/mark`: [`mark`] for one sender of the source.
+/// `POST /api/areas/{area}/sources/{id}/senders/mark`: [`mark`] for one sender of the source.
 pub(crate) async fn mark_sender(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
@@ -195,7 +195,7 @@ pub(crate) async fn mark_sender(
     marking.write_mark(state, actor, marked).await
 }
 
-/// `GET /api/areas/:area/sources/:id/past`: the source's warnings and quiet spells of the past year, for an editor to
+/// `GET /api/areas/{area}/sources/{id}/past`: the source's warnings and quiet spells of the past year, for an editor to
 /// mark ([`throughput::past`]).
 pub(crate) async fn past(
     State(state): State<AppState>,
@@ -204,7 +204,7 @@ pub(crate) async fn past(
     past_of(state, group, source, None).await
 }
 
-/// `GET /api/areas/:area/sources/:id/senders/past?field=&value=`: [`past`] for one sender of the source.
+/// `GET /api/areas/{area}/sources/{id}/senders/past?field=&value=`: [`past`] for one sender of the source.
 pub(crate) async fn past_sender(
     State(state): State<AppState>,
     Path((group, source)): Path<(String, String)>,
@@ -223,7 +223,7 @@ pub(crate) struct ChartQuery {
     window_millis: Option<i64>,
 }
 
-/// `GET /api/areas/:area/sources/:id/chart?fromMillis=&toMillis=&windowMillis=`: the source's rows against its range
+/// `GET /api/areas/{area}/sources/{id}/chart?fromMillis=&toMillis=&windowMillis=`: the source's rows against its range
 /// over a span, as History draws it around a warning ([`throughput::chart`]).
 pub(crate) async fn chart(
     State(state): State<AppState>,
@@ -233,7 +233,7 @@ pub(crate) async fn chart(
     chart_of(state, group, source, None, asked).await
 }
 
-/// `GET /api/areas/:area/sources/:id/senders/chart?field=&value=&fromMillis=&toMillis=`: [`chart`] for one sender of
+/// `GET /api/areas/{area}/sources/{id}/senders/chart?field=&value=&fromMillis=&toMillis=`: [`chart`] for one sender of
 /// the source.
 pub(crate) async fn chart_sender(
     State(state): State<AppState>,

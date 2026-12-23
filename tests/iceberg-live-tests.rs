@@ -472,3 +472,43 @@ fn live_twenty_workers_create_a_table_change_it_and_commit_at_once() {
     let table = polaris.table(std::slice::from_ref(&namespace), "shared");
     assert_eq!(summary(&table)["total-records"], "40", "every row once");
 }
+
+/// Twenty workers each add a column of their own to one table at once: each change waits its turn, and none gives up.
+#[test]
+fn live_twenty_workers_each_add_a_column_at_once() {
+    let Some(polaris) = live::polaris("live_twenty_workers_each_add_a_column_at_once") else {
+        return;
+    };
+    let namespace = harness::unique("smeltr");
+    polaris.make_namespace(std::slice::from_ref(&namespace));
+    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
+    let plan = |fields: &str| {
+        harness::compile_ok(vec![harness::code(
+            0,
+            &format!("{fields} Object.assign($, json(_raw));"),
+        )])
+    };
+    let open = |plan: &Plan| open(&polaris, writer.clone(), &namespace, "columns", &[], plan);
+    let first = plan("n: i64;");
+    deliver(open(&first).as_mut(), 1, rows(&first, &[r#"{"n":1}"#]));
+
+    let plans: Vec<Plan> = (0..20).map(|i| plan(&format!("n: i64; c{i}: str;"))).collect();
+    harness::at_once(plans, |plan| {
+        let d = open(&plan);
+        d.prepare(&rows(&plan, &[r#"{"n":2}"#])).expect("its column added");
+    });
+
+    let table = polaris.table(std::slice::from_ref(&namespace), "columns");
+    let schemas = table["metadata"]["schemas"].as_array().unwrap();
+    let current = (schemas.iter())
+        .find(|s| s["schema-id"] == table["metadata"]["current-schema-id"])
+        .unwrap();
+    let mut names: Vec<&str> = (current["fields"].as_array().unwrap().iter())
+        .map(|f| f["name"].as_str().unwrap())
+        .filter(|name| name.starts_with('c'))
+        .collect();
+    names.sort();
+    let mut added: Vec<String> = (0..20).map(|i| format!("c{i}")).collect();
+    added.sort();
+    assert_eq!(names, added);
+}

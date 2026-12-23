@@ -6458,7 +6458,7 @@ fn a_postgres_source_loads_with_the_defaults() {
             start: Start::Now,
         })
     );
-    assert_eq!(sql.source.batch, 5000);
+    assert_eq!(sql.source.batch, 100_000);
     assert_eq!(sql.source.poll_interval, std::time::Duration::from_secs(60));
     assert_eq!(&*sql.source.place, "db.internal:5432/auth");
     assert_eq!(

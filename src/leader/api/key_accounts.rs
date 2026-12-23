@@ -2,7 +2,7 @@
 //!
 //! A key account holds what an administrator gives it, as a local account does. A key is answered once, when it is
 //! made, and kept only as its hash, and may be made to expire. Disabling the account revokes every key it holds
-//! (`Store::set_user_enabled`), so enabling it again brings none of them back.
+//! (`Store::change_account`), so enabling it again brings none of them back.
 //!
 //! Reached through `/api/accounts` (`api::accounts`), behind the gate and needing an administrator.
 
@@ -101,7 +101,7 @@ pub struct CreateKeyRequest {
     pub expires_in_days: Option<u32>,
 }
 
-/// `POST /api/accounts/:id/keys`: a new key for an enabled key account, answered this once.
+/// `POST /api/accounts/{id}/keys`: a new key for an enabled key account, answered this once.
 pub async fn create_key(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
@@ -163,7 +163,7 @@ pub async fn create_key(
         .into_response()
 }
 
-/// `DELETE /api/accounts/:id/keys/:key`: the key stops letting anyone in from the next request.
+/// `DELETE /api/accounts/{id}/keys/{key}`: the key stops letting anyone in from the next request.
 pub async fn revoke_key(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,

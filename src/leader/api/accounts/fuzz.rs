@@ -86,6 +86,8 @@ const OPTIONS: &[&str] = &[
     "disable",
     "disable-last-administrator-refused",
     "enable",
+    "several-changed",
+    "several-refused",
     "reset-password",
     "reset-password-not-local-refused",
     "revoke-sessions",
@@ -311,25 +313,25 @@ async fn reached() -> &'static str {
 
 fn routes(auth: Auth) -> Router {
     Router::new()
-        .route("/api/areas/:area", get(reached))
-        .route("/api/areas/:area/sources-and-routes", put(reached))
+        .route("/api/areas/{area}", get(reached))
+        .route("/api/areas/{area}/sources-and-routes", put(reached))
         .route(
             "/api/accounts",
             get(api::accounts::list_accounts).post(api::accounts::create_account),
         )
         .route(
-            "/api/accounts/:id",
+            "/api/accounts/{id}",
             patch(api::accounts::patch_account).delete(api::accounts::delete_account),
         )
-        .route("/api/accounts/:id/reset-password", post(api::accounts::reset_password))
+        .route("/api/accounts/{id}/reset-password", post(api::accounts::reset_password))
         .route(
-            "/api/accounts/:id/revoke-sessions",
+            "/api/accounts/{id}/revoke-sessions",
             post(api::accounts::revoke_sessions),
         )
-        .route("/api/accounts/:id/keys", post(api::key_accounts::create_key))
-        .route("/api/accounts/:id/keys/:key", delete(api::key_accounts::revoke_key))
+        .route("/api/accounts/{id}/keys", post(api::key_accounts::create_key))
+        .route("/api/accounts/{id}/keys/{key}", delete(api::key_accounts::revoke_key))
         .route(
-            "/api/roles/:name",
+            "/api/roles/{name}",
             put(api::roles::put_role).delete(api::roles::delete_role),
         )
         .with_state(auth.clone())
@@ -691,13 +693,25 @@ fn oidc_sign_in(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Cov
     Ok(())
 }
 
+/// The model's account `i` enabled, or disabled with its keys revoked and its sessions ended.
+fn enable(model: &mut Model, i: usize, enabled: bool) {
+    model.accounts[i].enabled = enabled;
+    if !enabled {
+        for key in &mut model.accounts[i].keys {
+            key.revoked = true;
+        }
+        let id = model.accounts[i].id.clone();
+        model.end_sessions(&id);
+    }
+}
+
 /// One change to any account, by an administrator: what it is, and what the model says of it.
 async fn change(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Coverage) -> Result<(), String> {
     let (by, credential) = actor(leader, model, rng, cov);
     let i = rng.below(model.accounts.len());
     let (id, kind) = (model.accounts[i].id.clone(), model.accounts[i].kind);
     let target = format!("/api/accounts/{id}");
-    match rng.below(4) {
+    match rng.below(5) {
         0 => {
             let name = rng.pick(&NAMES).to_string();
             let body = json!({ "displayName": name });
@@ -769,6 +783,28 @@ async fn change(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Cov
             audited(leader, model, &by, "account-access", model.name(&id))?;
             model.accounts[i].roles = kept(roles);
         }
+        3 => {
+            let name = rng.pick(&NAMES).to_string();
+            let mut roles = some_roles(rng);
+            roles.retain(|r| r != "ghost");
+            let enabled = rng.chance(2);
+            let body = json!({ "displayName": name, "roles": roles, "enabled": enabled });
+            let (status, answer) = leader.send(false, &credential, "PATCH", &target, Some(&body)).await;
+            let administers = enabled && roles.iter().any(|r| r == ADMINISTRATOR);
+            if kind == Kind::Oidc || !known(model, &roles) || !administers && model.other_local_administrators(&id) == 0
+            {
+                cov.reach("several-refused");
+                let refused = if known(model, &roles) { 409 } else { 422 };
+                return expect("several changes, one of them refused", status, refused, &answer);
+            }
+            expect("several changes", status, 200, &answer)?;
+            cov.reach("several-changed");
+            model.accounts[i].display_name = name.clone();
+            model.accounts[i].roles = kept(roles);
+            let action = if enabled { "account-enable" } else { "account-disable" };
+            audited(leader, model, &by, action, &name)?;
+            enable(model, i, enabled);
+        }
         _ => {
             let enabled = rng.chance(2);
             let body = json!({ "enabled": enabled });
@@ -781,13 +817,7 @@ async fn change(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Cov
             let action = if enabled { "account-enable" } else { "account-disable" };
             cov.reach(if enabled { "enable" } else { "disable" });
             audited(leader, model, &by, action, model.name(&id))?;
-            model.accounts[i].enabled = enabled;
-            if !enabled {
-                for key in &mut model.accounts[i].keys {
-                    key.revoked = true;
-                }
-                model.end_sessions(&id);
-            }
+            enable(model, i, enabled);
         }
     }
     Ok(())
@@ -876,7 +906,7 @@ async fn key(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Covera
 
     let i = rng.below(model.accounts.len());
     let id = model.accounts[i].id.clone();
-    if model.accounts[i].kind == Kind::Key && model.accounts[i].enabled && rng.chance(4) {
+    if model.accounts[i].kind == Kind::Key && model.accounts[i].enabled && rng.chance(2) {
         // Made already past its expiry, through the store: the API makes none that expires in under a day.
         let secret = tokens::generate_secret();
         let key_id = format!("key_expired_{}", model.made);
@@ -1109,7 +1139,8 @@ async fn role(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Cover
         cov.reach("administrator-delete-refused");
         return expect("the administrator role deleted", status, 409, &answer);
     }
-    if name != ADMINISTRATOR && rng.chance(4) {
+    // A role already gone is deleted more often than one that stands, or few seeds would delete one twice.
+    if name != ADMINISTRATOR && rng.chance(if model.stands[r] { 4 } else { 2 }) {
         let (status, answer) = leader.send(false, &credential, "DELETE", &target, None).await;
         if !model.stands[r] {
             cov.reach("role-deleted-again-refused");

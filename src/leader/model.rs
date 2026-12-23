@@ -1713,7 +1713,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn anthropic_says_how_much_its_model_holds() {
         let app = axum::Router::new().route(
-            "/v1/models/:id",
+            "/v1/models/{id}",
             axum::routing::get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
                 axum::Json(json!({"type": "model", "id": id, "max_input_tokens": 1_000_000}))
             }),

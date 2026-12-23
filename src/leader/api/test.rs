@@ -86,7 +86,7 @@ pub(crate) async fn list_tests(
     blocking_answer(move || list_in(&leader_data_dir(), q.name(), &Covers::Area(area), &access)).await
 }
 
-/// The tests of every area the change on branch `:name` reaches.
+/// The tests of every area the change on branch `{name}` reaches.
 pub(crate) async fn list_change_tests(
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
@@ -279,7 +279,7 @@ pub(crate) async fn run_tests(
     blocking_answer(move || run_as(&leader_data_dir(), q.name(), &covers, &access, req)).await
 }
 
-/// [`run_tests`] over every area the change on branch `:name` reaches.
+/// [`run_tests`] over every area the change on branch `{name}` reaches.
 pub(crate) async fn run_change_tests(
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,

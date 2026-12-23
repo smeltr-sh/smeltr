@@ -165,8 +165,8 @@ impl Session {
                         (Filter::none(meta.clone(), &source.id), Some(CaptureEnd::Failed(e)))
                     }
                 };
-                // A record's identity is the source's to declare. Where one is declared it is `(topic, partition,
-                // offset)`, which is intrinsic to the record rather than to whoever read it, so two readers agree
+                // A record's identity is the source's to declare. Where one is declared it is an offset in a partition
+                // or an object, which is intrinsic to the record rather than to whoever read it, so two readers agree
                 // on it.
                 let seen = meta
                     .source_fields()
@@ -265,7 +265,15 @@ impl Session {
             && !held
         {
             let at = |name: &str| columns.iter().position(|c| c.name == name).map(|c| &row.values[c]);
-            let identity = ["__source.topic", "__source.partition", "__source.offset"].map(at);
+            // An object's rows are counted from its own start, so its name is part of it.
+            let identity = [
+                "__source.topic",
+                "__source.partition",
+                "__source.bucket",
+                "__source.key",
+                "__source.offset",
+            ]
+            .map(at);
             if !seen.insert(serde_json::json!(identity).to_string()) {
                 return true;
             }

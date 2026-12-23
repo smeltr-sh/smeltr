@@ -6,15 +6,16 @@ use arrow_array::types::{
     Date32Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, TimestampMicrosecondType,
 };
 use arrow_array::{Array, ArrayRef, RecordBatch};
-use arrow_schema::{DataType as Arrow, Field, TimeUnit};
+use arrow_schema::{DataType as Arrow, Field, FieldRef, Fields, Schema, TimeUnit};
 use object_store::path::Path;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
-use parquet::basic::{LogicalType, TimeUnit as ParquetTimeUnit};
+use parquet::basic::{LogicalType, TimeUnit as ParquetTimeUnit, Type as PhysicalType};
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::statistics::Statistics;
+use parquet::schema::types::ColumnDescPtr;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -351,12 +352,23 @@ pub(crate) fn batches<E: From<String>>(
     mut hold: impl FnMut(usize) -> Result<(), E>,
     mut each: impl FnMut(RecordBatch) -> Result<(), E>,
 ) -> Result<(), E> {
-    let bad = |e: ParquetError| format!("{path} is no Parquet file this writer reads: {e}");
+    let bad = |e: ParquetError| format!("{path} is no Parquet file Smeltr reads: {e}");
     let metadata = Arc::new(footer(objects, path, size, &mut hold)?);
     // A column reads as its Parquet type says, whatever Arrow type a writer embedded: a string is always `Utf8`.
     let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
     let reader_metadata = ArrowReaderMetadata::try_new(metadata.clone(), options).map_err(bad)?;
     let descr = metadata.file_metadata().schema_descr();
+    let reader_metadata = match descr.columns().iter().any(|c| c.physical_type() == PhysicalType::INT96) {
+        true => {
+            let mut leaves = descr.columns().iter();
+            let fields: Fields = (reader_metadata.schema().fields().iter())
+                .map(|field| int96_as_micros(field, &mut leaves))
+                .collect();
+            let options = ArrowReaderOptions::new().with_schema(Arc::new(Schema::new(fields)));
+            ArrowReaderMetadata::try_new(metadata.clone(), options).map_err(bad)?
+        }
+        false => reader_metadata,
+    };
     let picked: Vec<usize> = (reader_metadata.schema().fields().iter().enumerate())
         .filter(|(_, field)| wanted(field))
         .map(|(i, _)| i)
@@ -394,6 +406,21 @@ pub(crate) fn batches<E: From<String>>(
     Ok(())
 }
 
+/// Returns `field`, a file's column, with each INT96 timestamp in microseconds: in nanoseconds, as it reads otherwise,
+/// a date after 2262 wraps around to another. `leaves` are the columns of values in `field`, in order.
+fn int96_as_micros<'a>(field: &FieldRef, leaves: &mut impl Iterator<Item = &'a ColumnDescPtr>) -> FieldRef {
+    let ty = match field.data_type() {
+        Arrow::Struct(fields) => Arrow::Struct(fields.iter().map(|f| int96_as_micros(f, leaves)).collect()),
+        Arrow::List(element) => Arrow::List(int96_as_micros(element, leaves)),
+        Arrow::Map(entries, sorted) => Arrow::Map(int96_as_micros(entries, leaves), *sorted),
+        ty => match leaves.next().map(|leaf| leaf.physical_type()) {
+            Some(PhysicalType::INT96) => Arrow::Timestamp(TimeUnit::Microsecond, None),
+            _ => ty.clone(),
+        },
+    };
+    Arc::new(field.as_ref().clone().with_data_type(ty))
+}
+
 /// The footer of the Parquet file at `path`, `size` bytes long; `hold` is told the bytes it holds.
 pub(crate) fn footer<E: From<String>>(
     objects: &Objects,
@@ -419,7 +446,7 @@ pub(crate) fn footer<E: From<String>>(
             Err(ParquetError::NeedMoreData(needed)) if (needed as u64) > tail && (needed as u64) <= size => {
                 tail = needed as u64;
             }
-            Err(e) => return Err(format!("{path} is no Parquet file this writer reads: {e}").into()),
+            Err(e) => return Err(format!("{path} is no Parquet file Smeltr reads: {e}").into()),
         }
     }
 }

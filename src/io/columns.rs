@@ -27,12 +27,13 @@ fn object_prefix(key: &[u8]) -> std::borrow::Cow<'_, str> {
 impl SourceMeta {
     /// What its kind files `record` under, for the leader to tell one stream reaching a source from another
     /// (`heartbeat::UnmatchedStreams`): a HEC or S2S sender's sourcetype, an Elasticsearch sender's index, an
-    /// object's bucket and directory prefix (`object_prefix`), and otherwise the record's topic, which a receiver
-    /// fills with the sender's address and Kafka with the topic read. `None` where a sender named nothing.
+    /// object's bucket and directory prefix (`object_prefix`), a table's name, and otherwise the record's topic, which
+    /// a receiver fills with the sender's address and Kafka with the topic read. `None` where a sender named nothing.
     pub(crate) fn stream_key<'r>(&self, record: &'r crate::io::SourceRecord) -> Option<std::borrow::Cow<'r, str>> {
         match self.kind {
             "hecReceiver" | "s2sReceiver" => record.text("__source.sourcetype"),
             "elasticReceiver" => record.text("__source.index"),
+            "delta" => record.text("__source.bucket"),
             _ if self.source.iter().any(|(f, _)| *f == "__source.key") => {
                 let (bucket, key) = (record.text("__source.bucket"), record.text("__source.key"));
                 let prefix = object_prefix(key.as_deref().unwrap_or_default().as_bytes()).into_owned();
@@ -52,6 +53,7 @@ impl SourceMeta {
         match self.kind {
             "hecReceiver" | "s2sReceiver" => Some("__source.sourcetype"),
             "elasticReceiver" => Some("__source.index"),
+            "delta" => Some("__source.bucket"),
             _ if declares("__source.key") => Some("__source.key"),
             _ => TOPIC_FIELDS.into_iter().find(|f| declares(f)),
         }
@@ -72,6 +74,7 @@ impl SourceMeta {
         match self.kind {
             "hecReceiver" | "s2sReceiver" => Some(filed_as("__source.sourcetype", key)),
             "elasticReceiver" => Some(filed_as("__source.index", key)),
+            "delta" => Some(filed_as("__source.bucket", key)),
             _ if declares("__source.key") => {
                 let (bucket, prefix) = key.split_once('/').unwrap_or((key, ""));
                 let bucket = format!("__source.bucket == {}", literal(bucket));
