@@ -39,6 +39,9 @@
     update();
     return { destroy: () => observer.disconnect() };
   }
+  const inApi = $derived(
+    page.url.pathname === '/docs/api' || page.url.pathname.startsWith('/docs/api/'),
+  );
 </script>
 
 <svelte:head>
@@ -74,11 +77,15 @@
       >
       <a
         href="/docs"
-        aria-current={page.url.pathname === '/docs' || page.url.pathname.startsWith('/docs/')
+        aria-current={!inApi &&
+        (page.url.pathname === '/docs' || page.url.pathname.startsWith('/docs/'))
           ? 'page'
           : undefined}>Docs</a
       >
-      <a href="/get" aria-current={page.url.pathname === '/get' ? 'page' : undefined}>Get smeltr</a>
+      <a href="/docs/api" aria-current={inApi ? 'page' : undefined}>API</a><a
+        href="/get"
+        aria-current={page.url.pathname === '/get' ? 'page' : undefined}>Get smeltr</a
+      >
     </div>
     <div class="theme-control"><ThemeToggle /></div>
   </nav>

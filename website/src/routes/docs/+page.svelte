@@ -5,6 +5,7 @@
     { id: 'what-is-smeltr', title: 'What is Smeltr?' },
     { id: 'start', title: 'Get started' },
     { id: 'workflow', title: 'Build and deploy pipelines' },
+    { id: 'api', title: 'API' },
     { id: 'manual', title: 'Operate Smeltr' },
     { id: 'reference', title: 'Reference' },
   ];
@@ -71,6 +72,24 @@
       <a href="/docs/schemas">Share a schema across pipelines</a> ·
       <a href="/docs/git/configuration">How workers get configuration from Git</a>
     </p>
+  </section>
+
+  <section>
+    <h2 id="api">API</h2>
+    <ul class="topics">
+      <li>
+        <a href="/docs/api">Make your first request</a>
+        <p>Connect a script to your leader and check its access.</p>
+      </li>
+      <li>
+        <a href="/docs/api/configuration">Edit a pipeline</a>
+        <p>Work on a branch, preview the result and open a review.</p>
+      </li>
+      <li>
+        <a href="/docs/api/routes">API reference</a>
+        <p>Find a method and path by resource.</p>
+      </li>
+    </ul>
   </section>
 
   <section>
