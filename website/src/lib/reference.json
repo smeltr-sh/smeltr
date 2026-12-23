@@ -3496,19 +3496,19 @@
       "name": "__source.offset",
       "type": "i64",
       "setBy": "source",
-      "what": "The record's offset in its Kafka or Event Hubs partition, or its record number in its object, from 0."
+      "what": "The record's offset in its Kafka or Event Hubs partition, or its number in the object or data file it was read from, counted from 0."
     },
     {
       "name": "__source.bucket",
       "type": "str",
       "setBy": "source",
-      "what": "The bucket, or Azure container, the record's object is in."
+      "what": "The bucket, or Azure container, the record's object is in. For a table source, the table: its location, or its Unity Catalog name."
     },
     {
       "name": "__source.key",
       "type": "str",
       "setBy": "source",
-      "what": "The key, or Azure blob name, of the object the record was read from."
+      "what": "The key, or Azure blob name, of the object the record was read from. For a table source, the path of the data file the row was read from."
     },
     {
       "name": "__source.url",

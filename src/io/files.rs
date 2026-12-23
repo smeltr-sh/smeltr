@@ -48,10 +48,11 @@ use object_store::{
     UploadPart, WriteMultipart,
 };
 use parquet::file::metadata::ParquetMetaData;
+use parquet::file::properties::WriterProperties;
 use tokio_util::bytes::Bytes;
 
 use super::other_keys::Parts;
-use super::parquet::{Columns, FileWriter, Schema, WriteOptions};
+use super::parquet::{Columns, FileWriter, Schema};
 use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, Unsent};
 use crate::core::column::DataType;
 use crate::io::settings::Records;
@@ -120,10 +121,6 @@ pub(crate) fn zstd_bytes(level: i32, block: Option<usize>) -> usize {
     ASKED.lock().push(((level, block), bytes));
     bytes
 }
-
-/// How many times creating a table or changing its schema is tried again, at once, after another writer changed the
-/// table first.
-pub(crate) const MAX_CONFLICT_RETRIES: usize = 8;
 
 /// Bytes of one multipart part. A file that ends within one goes up as a single put.
 const PART_BYTES: usize = 8 * 1024 * 1024;
@@ -219,6 +216,15 @@ pub enum CommitError {
     /// again, in the layout [`FileConfig::reopen`] returns, and deletes the files, unless an earlier try of the commit
     /// was `Unknown`, when the table may name them.
     Unfit(String),
+}
+
+impl std::fmt::Display for CommitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CommitError::Conflict => f.write_str("other writers committed first"),
+            CommitError::Transient(why) | CommitError::Unknown(why) | CommitError::Unfit(why) => f.write_str(why),
+        }
+    }
 }
 
 /// Commits of one set of files whose answers were lost. Any of them may still land, so each commit of those files
@@ -394,7 +400,7 @@ pub struct ParquetFormat {
     /// the route schema of each record type. A row is cut to its route schema, and its other keys are read by it
     /// (`keys_of_row`). A record type Parquet cannot write has no route schema, and its part refuses its rows.
     widen: Option<(Widen, Vec<Option<Schema>>)>,
-    options: WriteOptions,
+    options: WriterProperties,
     /// What a file of the part whose schema has the most columns holds in its columns' codecs.
     codec_bytes: AtomicUsize,
 }
@@ -407,7 +413,7 @@ type Widen = Box<dyn Fn(usize, &DataType) -> Result<Schema, Refused> + Send + Sy
 
 impl ParquetFormat {
     /// The format of `schemas`, one for each record type, which never widen.
-    pub fn new(schemas: Vec<Schema>, options: WriteOptions) -> ParquetFormat {
+    pub fn new(schemas: Vec<Schema>, options: WriterProperties) -> ParquetFormat {
         let codec_bytes = (schemas.iter())
             .map(|schema| super::parquet::codec_bytes(schema, &options))
             .max()
@@ -423,7 +429,7 @@ impl ParquetFormat {
     /// The format of `records`, each widened by the keys its rows bring (`OtherKeys::Each`): `widen` builds record
     /// type `i`'s schema for its record widened. A widening's columns raise the codecs the destination's buffer holds
     /// (`CodecBytes::buffer`).
-    pub fn widening(records: &[&DataType], widen: Widen, options: WriteOptions) -> ParquetFormat {
+    pub fn widening(records: &[&DataType], widen: Widen, options: WriterProperties) -> ParquetFormat {
         let codec_bytes = AtomicUsize::new(0);
         let mut at = 0;
         let parts = Parts::new(records, true, |record| {
@@ -1402,16 +1408,8 @@ impl Writer {
                 }
                 None => {
                     let why = match error {
-                        CommitError::Conflict => {
-                            format!(
-                                "commit did not land within {:?}: other writers committed first",
-                                config.stall_after
-                            )
-                        }
-                        CommitError::Transient(why) | CommitError::Unknown(why) => {
-                            format!("commit did not land within {:?}: {why}", config.stall_after)
-                        }
                         CommitError::Unfit(why) => self.unread.insert((target, why)).1.clone(),
+                        error => format!("commit did not land within {:?}: {error}", config.stall_after),
                     };
                     // Only this line can say the rows may land twice: the stall that follows says the commit failed.
                     tracing::error!(

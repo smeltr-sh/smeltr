@@ -7,6 +7,7 @@
 //! Password verifiers live here too, so this file is the reason `leader.db` needs the filesystem protection the
 //! secrets encryption key already has: a copy of it can be attacked offline.
 
+use super::access::ADMINISTRATOR;
 use super::envelope::ErrorKind;
 use super::secrets::Secret;
 use crate::heartbeat::SourceKey;
@@ -445,6 +446,35 @@ impl Actor {
             id: id.to_string(),
             display_name: format!("{display_name} (agent)"),
             recorded: Recorded::default(),
+        }
+    }
+}
+
+/// One change an administrator makes to an account ([`Store::change_account`]).
+pub enum AccountChange {
+    DisplayName(String),
+    /// Every role the account is given from now on, by name.
+    Roles(Vec<String>),
+    Enabled(bool),
+}
+
+impl AccountChange {
+    /// What a security event calls this change.
+    pub fn action(&self) -> &'static str {
+        match self {
+            AccountChange::DisplayName(_) => "account-rename",
+            AccountChange::Roles(_) => "account-access",
+            AccountChange::Enabled(true) => "account-enable",
+            AccountChange::Enabled(false) => "account-disable",
+        }
+    }
+
+    /// Whether an administrator's account no longer administers after this change.
+    pub(crate) fn ends_administering(&self) -> bool {
+        match self {
+            AccountChange::DisplayName(_) => false,
+            AccountChange::Roles(roles) => !roles.iter().any(|role| role == ADMINISTRATOR),
+            AccountChange::Enabled(enabled) => !enabled,
         }
     }
 }

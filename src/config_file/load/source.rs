@@ -3,6 +3,7 @@
 
 use super::shared::*;
 
+mod delta;
 mod elastic_receiver;
 mod event_hubs;
 mod hec_receiver;
@@ -22,6 +23,7 @@ mod socket_receiver;
 mod sql;
 
 pub use self::{
+    delta::DeltaSourceDto,
     elastic_receiver::ElasticReceiverSourceDto,
     event_hubs::EventHubsSourceDto,
     hec_receiver::HecReceiverSourceDto,
@@ -143,6 +145,7 @@ impl SourceKindDto {
             SourceKindDto::ElasticReceiver(k) => k,
             SourceKindDto::SocketReceiver(k) => k,
             SourceKindDto::Postgres(k) | SourceKindDto::MySql(k) => k,
+            SourceKindDto::Delta(k) => k,
         }
     }
 
@@ -169,6 +172,7 @@ impl SourceKindDto {
             SourceKindDto::ElasticReceiver(k) => k,
             SourceKindDto::SocketReceiver(k) => k,
             SourceKindDto::Postgres(k) | SourceKindDto::MySql(k) => k,
+            SourceKindDto::Delta(k) => k,
         }
     }
 

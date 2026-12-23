@@ -372,6 +372,18 @@ export type SourceSettings =
       })
   | (SqlRead & { type: 'postgres' })
   | (SqlRead & { type: 'mysql' })
+  | (DeltaTable & {
+      id: string;
+      type: 'delta';
+      /** Each field of the record, read from the table's column of the same name. */
+      fields: SqlField[];
+      /** Where it starts the first time it runs, a time being when rows were committed. Absent is `earliest`. */
+      start?: StartPosition;
+      /** What it sends of a commit that replaces files, when the table does not track rows. Absent is `read`. */
+      rewrittenFiles?: 'read' | 'skip';
+      /** Absent is 60. */
+      pollIntervalSecs?: number;
+    })
   | { id: string; type: 'metrics'; bucketSeconds: number }
   | {
       id: string;
@@ -809,27 +821,22 @@ export type DestinationSettings =
         fileIntervalSecs?: number;
       } & OtherKeys &
       TableChanges)
-  | (TlsDto &
-      S3Access & {
-        id: string;
-        type: 'delta';
-        exceptions?: ExceptionsDto;
-        /** The table's root, `s3://bucket/path`. Exactly one of `location` and `unityCatalog`. */
-        location?: string;
-        /** A Unity Catalog external table, whose root and storage credentials the catalog gives. */
-        unityCatalog?: UnityCatalog;
-        /** The columns a created table is partitioned by, each a top-level column of the record. */
-        partitionBy?: string[];
-        /** How each Parquet file compresses its columns. Absent is `zstd`. */
-        compression?: Compression;
-        compressionLevel?: number;
-        /** Parts of one file uploading at once. */
-        inFlight?: number;
-        maxObjectBytes?: ByteCount;
-        stallAfterSecs?: number;
-        /** Seconds files stay open before they are committed. Within `LIMITS.fileIntervalSecs`. */
-        fileIntervalSecs?: number;
-      } & OtherKeys &
+  | (DeltaTable & {
+      id: string;
+      type: 'delta';
+      exceptions?: ExceptionsDto;
+      /** The columns a created table is partitioned by, each a top-level column of the record. */
+      partitionBy?: string[];
+      /** How each Parquet file compresses its columns. Absent is `zstd`. */
+      compression?: Compression;
+      compressionLevel?: number;
+      /** Parts of one file uploading at once. */
+      inFlight?: number;
+      maxObjectBytes?: ByteCount;
+      stallAfterSecs?: number;
+      /** Seconds files stay open before they are committed. Within `LIMITS.fileIntervalSecs`. */
+      fileIntervalSecs?: number;
+    } & OtherKeys &
       TableChanges)
   | (SqlConnection & {
       type: 'postgres';
@@ -855,6 +862,16 @@ export interface OtherKeys {
   otherKeys?: 'column' | 'drop' | 'each';
   otherKeysColumn?: string;
 }
+
+/** Where a Delta table is, and how its storage is reached and signed for, as the Delta source and destination both
+ * name it. */
+export type DeltaTable = TlsDto &
+  S3Access & {
+    /** The table's root, `s3://bucket/path`. Exactly one of `location` and `unityCatalog`. */
+    location?: string;
+    /** A Unity Catalog external table, whose root and storage credentials the catalog gives. */
+    unityCatalog?: UnityCatalog;
+  };
 
 /** A Databricks Unity Catalog table, signed in to as a service principal with OAuth client credentials. */
 export interface UnityCatalog {
@@ -4768,7 +4785,7 @@ export type NodeReadingDto = {
    * reading. */
   lastSeenMillis?: number;
   queue?: QueueSummaryDto;
-  /** A source's Kafka lag in records, over its partitions reporting now. */
+  /** A source's lag, in what its system counts (`LAG_COUNTS`), summed over the partitions reporting now. */
   lag?: number;
   /** The worker a single-worker source is assigned to, which alone reads it. Absent when it is assigned to none. */
   assignedWorker?: string;
@@ -4930,7 +4947,7 @@ export type SourceStatsDto = {
   bytesRate?: SpreadDto;
   /** Microseconds inside the source's own read per row read, over the buckets that read a row. */
   pollPerRow?: SpreadDto;
-  /** Its lag in records, bucket by bucket: each partition's highest reading, summed. Absent for a
+  /** Its lag, bucket by bucket: each partition's highest reading, summed. Absent for a
    * source that reports no lag. */
   lag?: SpreadDto;
   /** What the source was expected to read per second, span by span, oldest first. Absent while it
@@ -5612,8 +5629,7 @@ export function createKeyAccount(
   return accountCall('/api/accounts', json('POST', { authSource: 'key', displayName, roles }));
 }
 
-/** One change to an account: the leader takes one field per request, and roles only for a local or
- * key account. */
+/** One change to an account. Roles are only for a local or key account. */
 export type AccountChange = { displayName: string } | { enabled: boolean } | { roles: string[] };
 
 export function changeAccount(

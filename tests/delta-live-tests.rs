@@ -546,6 +546,79 @@ fn live_rows_naming_unity_catalog_tables_are_each_written_to_their_own() {
     );
 }
 
+/// Another writer's changes, as a source that reads the table meanwhile sends them. Without row tracking, an update
+/// that rewrites a file sends its other rows again, or with `skip` nothing; one that marks rows deleted sends the new
+/// rows only. A delete and a compaction send nothing.
+#[test]
+fn live_a_source_sends_what_trino_changes_in_a_table() {
+    use crate::harness::delta_source;
+    let name = "live_a_source_sends_what_trino_changes_in_a_table";
+    let (Some(trino), Some(s3)) = (live::trino(name), live::seaweedfs(name)) else {
+        return;
+    };
+    live::bucket(&s3, BUCKET);
+    let query = |sql: &str| live::trino_query(&trino, sql).unwrap_or_else(|e| panic!("Trino: {e}"));
+    query("CREATE SCHEMA IF NOT EXISTS delta.source");
+    const FIELDS: [(&str, &str); 4] = [("id", "i64"), ("host", "str"), ("n", "i64"), ("at", "datetime")];
+    // Trino stores it in milliseconds with no zone. The same in microseconds since the epoch.
+    const AT: &str = "timestamp '2026-01-05 09:30:00.250 UTC'";
+    const AT_MICROS: i64 = 1_767_605_400_250_000;
+    for (vectors, mapping, rewritten, updated) in [
+        (true, "name", "read", vec![2]),
+        (false, "none", "read", vec![1, 2, 3]),
+        (false, "id", "skip", vec![]),
+    ] {
+        let case = format!("deletion vectors {vectors}, column mapping {mapping}, rewritten files {rewritten}");
+        let table = unique("changed");
+        query(&format!(
+            "CREATE TABLE delta.source.{table} (id bigint, host varchar, n integer, at timestamp(3) with time zone) WITH (\
+             location = 's3://{BUCKET}/{table}', partitioned_by = ARRAY['host'], \
+             deletion_vectors_enabled = {vectors}, column_mapping_mode = '{mapping}')"
+        ));
+        query(&format!(
+            "INSERT INTO delta.source.{table} VALUES (1, 'a', 10, {AT}), (2, 'a', 20, {AT}), (3, 'a', 30, {AT}), \
+             (4, 'b', NULL, NULL)"
+        ));
+        let config = serde_json::json!({"location": format!("s3://{BUCKET}/{table}"), "rewrittenFiles": rewritten});
+        let mut source = delta_source::open(&s3, config, &FIELDS, "earliest");
+        let mut next = |rows: usize| {
+            let mut read = delta_source::read(source.as_mut(), &FIELDS, rows, Duration::from_secs(60));
+            read.sort_by_key(|row| row[0].as_i64());
+            read
+        };
+        let ids = |rows: &[Vec<serde_json::Value>]| rows.iter().map(|r| r[0].as_i64().unwrap()).collect::<Vec<_>>();
+        let first = next(4);
+        assert_eq!(
+            serde_json::json!(first[1]),
+            serde_json::json!([2, "a", 20, AT_MICROS]),
+            "{case}"
+        );
+        assert_eq!(
+            serde_json::json!(first[3]),
+            serde_json::json!([4, "b", null, null]),
+            "{case}"
+        );
+        assert_eq!(first.len(), 4, "{case}: {first:?}");
+
+        query(&format!("UPDATE delta.source.{table} SET n = 21 WHERE id = 2"));
+        query(&format!("INSERT INTO delta.source.{table} VALUES (5, 'c', 50, {AT})"));
+        let changed = next(updated.len() + 1);
+        assert_eq!(ids(&changed), [updated, vec![5]].concat(), "{case}: {changed:?}");
+        assert!(
+            changed.iter().all(|row| row[0] != 2 || row[2] == 21),
+            "{case}: {changed:?}"
+        );
+
+        query(&format!("DELETE FROM delta.source.{table} WHERE id = 4"));
+        query(&format!("INSERT INTO delta.source.{table} VALUES (6, 'c', 60, {AT})"));
+        query(&format!("ALTER TABLE delta.source.{table} EXECUTE optimize"));
+        query(&format!("INSERT INTO delta.source.{table} VALUES (7, 'c', 70, {AT})"));
+        let last = next(2);
+        assert_eq!(ids(&last), [6, 7], "{case}: {last:?}");
+        query(&format!("DROP TABLE delta.source.{table}"));
+    }
+}
+
 /// Twenty workers start on a table that is not there yet, and later a configuration that adds a column reaches ten
 /// more while ten of the first still commit. A log takes one commit at a time, so each worker's lands after others' do.
 #[test]
@@ -591,4 +664,41 @@ fn live_twenty_workers_create_a_table_change_it_and_commit_at_once() {
             assert_eq!(files, 40, "every row once, one to a file");
         },
     );
+}
+
+/// Twenty workers each add a column of their own to one table at once: each change waits its turn, and none gives up.
+#[test]
+fn live_twenty_workers_each_add_a_column_at_once() {
+    live::each_s3("live_twenty_workers_each_add_a_column_at_once", |s3| {
+        live::bucket(s3, BUCKET);
+        let root = unique("columns");
+        let plan = |fields: &str| {
+            harness::compile_ok(vec![harness::code(
+                0,
+                &format!("{fields} Object.assign($, json(_raw));"),
+            )])
+        };
+        let first = plan("n: i64;");
+        let mut d = s3_table(s3, &root, &[], &first);
+        deliver(d.as_mut(), 1, rows(&first, &[r#"{"n":1}"#]));
+
+        let plans: Vec<Plan> = (0..20).map(|i| plan(&format!("n: i64; c{i}: str;"))).collect();
+        harness::at_once(plans, |plan| {
+            let d = s3_table(s3, &root, &[], &plan);
+            d.prepare(&rows(&plan, &[r#"{"n":2}"#])).expect("its column added");
+        });
+
+        let versions = keys(s3, &format!("{root}/_delta_log/"))
+            .into_iter()
+            .filter(|k| k.ends_with(".json"))
+            .count() as u64;
+        let schema = (0..versions)
+            .flat_map(|v| commit(s3, &root, v))
+            .filter_map(|a| Some(a.get("metaData")?["schemaString"].as_str()?.to_string()))
+            .next_back()
+            .unwrap();
+        for i in 0..20 {
+            assert!(schema.contains(&format!(r#""name":"c{i}""#)), "c{i} in {schema}");
+        }
+    });
 }

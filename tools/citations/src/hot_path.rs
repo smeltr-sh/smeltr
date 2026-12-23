@@ -63,6 +63,10 @@ const ALLOWED: &[(&str, &str)] = &[
         "src/io/sql_source.rs",
         "a stored position, read once as the source resumes",
     ),
+    (
+        "src/io/table_source.rs",
+        "a table source's position, once per commit read",
+    ),
     ("src/io/delta/", "the Delta log, once per commit"),
     ("src/io/iceberg/", "Iceberg's metadata, once per commit"),
     ("src/io/avro.rs", "a route's record as an Avro schema, once per schema"),

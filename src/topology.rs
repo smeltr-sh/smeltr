@@ -748,6 +748,13 @@ mod tests {
             fields.extend(filed.map(|(name, value)| (name, Meta::Str(value.as_bytes()))));
             crate::io::SourceRecord::with_fields(b"{}", &fields)
         };
+        let table_row = |table: &'static str| {
+            let fields = [
+                ("__source.bucket", Meta::Str(table.as_bytes())),
+                ("__source.key", Meta::Str(b"day=1/a.parquet")),
+            ];
+            crate::io::SourceRecord::with_fields(b"{}", &fields)
+        };
         let filed = |key: &'static str, value: &'static str| match key {
             "sourcetype" => Some(("__source.sourcetype", value)),
             _ => Some(("__source.index", value)),
@@ -785,6 +792,13 @@ mod tests {
                 SourceMeta::S3_SQS,
                 [record("landing/2026/a.json", None), record("other/a.json", None)],
             ),
+            (
+                SourceMeta::DELTA,
+                [
+                    table_row("s3://lake/tables/access_log"),
+                    table_row("s3://lake/tables/audit_log"),
+                ],
+            ),
             (SourceMeta::KAFKA, [record("orders", None), record("returns", None)]),
             (
                 SourceMeta::HTTP_RECEIVER,
@@ -794,12 +808,11 @@ mod tests {
         for (meta, records) in cases {
             // As `Streams::saw_unmatched` keys a record its kind files under nothing.
             let key = meta.stream_key(&records[0]).unwrap_or_default().into_owned();
-            assert_eq!(
-                taken_by_stream(meta.clone(), &key, &records),
-                [true, false],
-                "{key} on {}",
-                meta.kind
-            );
+            // Each a batch of its own, as a batch of a table's rows is of one chunk.
+            let taken = records
+                .each_ref()
+                .map(|r| taken_by_stream(meta.clone(), &key, std::slice::from_ref(r)));
+            assert_eq!(taken.concat(), [true, false], "{key} on {}", meta.kind);
         }
     }
 
