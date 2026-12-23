@@ -202,7 +202,7 @@ impl Lake {
         let IcebergCommitter {
             fit, catalog, config, ..
         } = &mut self.committer;
-        fit.commit_snapshot(catalog, config, snapshot).unwrap();
+        fit.commit_snapshot(catalog, "lake", config, snapshot, None).unwrap();
         version
     }
 
@@ -215,8 +215,7 @@ impl Lake {
     /// Rewrites the table's small files as smeltr's own compaction does, and gives how many files it wrote.
     pub(crate) fn compact(&mut self) -> usize {
         self.committer.reload().unwrap();
-        let until = std::time::Instant::now() + Duration::from_secs(3600);
-        compaction(&mut self.committer, Maintenance::Daily, until).unwrap()
+        compaction(&mut self.committer, Maintenance::Daily).unwrap()
     }
 
     /// Points main at its snapshot of sequence number `version`, as a rollback does.

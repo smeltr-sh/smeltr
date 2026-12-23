@@ -12,6 +12,7 @@
     { id: 'example', title: 'Configure the destination' },
     { id: 'verify', title: 'Verify the first write' },
     { id: 'maintenance', title: 'Manage retention, cleanup and compaction' },
+    { id: 'distinct-value-counts', title: 'Distinct-value counts' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'settings', title: 'Settings' },
     { id: 'fields-it-reads', title: 'Choose the target table' },
@@ -72,8 +73,8 @@
   </ol>
   <h3>Decide what Smeltr can change</h3>
   <p>
-    All three options are on by default. If your team manages tables separately, turn off the
-    options that apply.
+    All four options are on by default. If your team manages tables separately, turn off the options
+    that apply.
   </p>
   <ul>
     <li>
@@ -88,6 +89,10 @@
     <li>
       <code>maintainTable</code> expires snapshots, compacts small files and removes orphan files. Turn
       it off if another tool maintains the table.
+    </li>
+    <li>
+      <code>countDistinctValues</code> adds the table's distinct-value counts to its statistics. Turn
+      it off if no query engine uses them.
     </li>
   </ul>
   <h2 id="sign-in">Grant access</h2>
@@ -211,11 +216,12 @@
   <p>
     Setting <code>gc.enabled</code> to <code>false</code> stops snapshot expiry and orphan removal.
     Smeltr can still compact files. To stop all three tasks, turn off <code>maintainTable</code>.
-    Smeltr skips every task for
+    Smeltr skips all three tasks for
     <a
       href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html"
       >Amazon S3 Tables, which manages its own maintenance</a
-    >.
+    >. With <code>countDistinctValues</code> on, Smeltr still updates the distinct-value counts of those
+    tables.
   </p>
   <h3>Compaction</h3>
   <p>
@@ -282,6 +288,45 @@
     > after one day. Smeltr uses multipart uploads for files larger than 8 MiB. A worker crash or a timeout
     during an abort can leave an upload unfinished.
   </p>
+  <h2 id="distinct-value-counts">Distinct-value counts</h2>
+  <p>
+    A distinct-value count estimates how many different values a column contains. For example, if
+    <code>region</code> contains <code>east</code>, <code>west</code>, and <code>east</code>, it has
+    two distinct values. With <code>countDistinctValues</code> on, Smeltr updates these counts as it commits
+    rows. Query engines can use them to plan queries.
+  </p>
+  <p>
+    If the table held rows before Smeltr began counting, recompute the table’s statistics once with
+    your query engine. In Trino, run
+    <a href="https://trino.io/docs/current/sql/analyze.html"><code>ANALYZE</code></a>. Smeltr logs a
+    warning when a table needs this.
+  </p>
+  <ul>
+    <li>
+      Smeltr stores the counts in the table’s
+      <a href="https://iceberg.apache.org/spec/#table-statistics">statistics</a>.
+    </li>
+    <li>
+      Smeltr counts distinct values in up to 100 top-level columns, in table order. It skips
+      structs, lists, maps, variants, geometries and geographies.
+    </li>
+    <li>Counts are estimates.</li>
+    <li>
+      If rows are deleted from the table, drop its statistics, then recompute them. In Trino, run
+      <a href="https://trino.io/docs/current/connector/iceberg.html#drop-extended-stats"
+        ><code>drop_extended_stats</code></a
+      >, then <code>ANALYZE</code>. Until then, the counts include the deleted rows.
+    </li>
+    <li>If another tool adds rows without updating the statistics, recompute the statistics.</li>
+    <li>
+      If you roll the table back to an older snapshot, recompute the statistics. Only the current
+      snapshot has counts.
+    </li>
+    <li>
+      Each commit replaces the table’s statistics file. If Smeltr maintains the table,
+      <a href="#maintenance">orphan removal</a> deletes the replaced file.
+    </li>
+  </ul>
   <h2 id="troubleshooting">Troubleshooting</h2>
   <h3>Catalog and storage access</h3>
   <dl>
@@ -354,7 +399,7 @@
     <dt><strong>another writer changed the table's partition spec</strong></dt>
     <dd>Smeltr reloads the partition scheme and rewrites the records automatically.</dd>
   </dl>
-  <h3>Cleanup warnings</h3>
+  <h3>Maintenance warnings</h3>
   <dl>
     <dt>
       <strong
@@ -376,6 +421,75 @@
     <dd>
       Set <code>write.metadata.delete-after-commit.enabled</code> to <code>true</code> on the table.
       If another tool manages cleanup, disable <code>maintainTable</code>.
+    </dd>
+    <dt>
+      <strong
+        >the table's maintenance ran for more than an hour, so its next run and the other tables'
+        runs on this worker started late</strong
+      >
+    </dt>
+    <dd>
+      You do not need to do anything. The run finished. The assigned worker maintains one table at a
+      time. The other tables it maintains waited for this run.
+    </dd>
+  </dl>
+  <h3>Distinct-value count warnings</h3>
+  <dl>
+    <dt>
+      <strong
+        >recompute the table's statistics with a query engine, in Trino with ANALYZE: the table may
+        hold rows that its distinct-value counts do not include</strong
+      >
+    </dt>
+    <dd>
+      Recompute the table’s statistics with your query engine. Rows can be missing from the counts
+      if they were added:
+      <ul>
+        <li>before Smeltr began counting</li>
+        <li>while <code>countDistinctValues</code> was off</li>
+        <li>by another tool that does not update the statistics</li>
+      </ul>
+    </dd>
+    <dt>
+      <strong
+        >the commit's distinct-value counts could not be added to the table's: the commit goes on
+        without them</strong
+      >
+    </dt>
+    <dd>
+      The rows are written. Check that the destination can read and write the table’s metadata path.
+      Then recompute the table’s statistics, because the counts do not include that commit’s rows.
+    </dd>
+    <dt>
+      <strong
+        >recompute the table's statistics with a query engine, in Trino with ANALYZE: a statistics
+        file is missing or damaged, so the distinct-value counts are too low</strong
+      >
+    </dt>
+    <dd>
+      Recompute the table’s statistics once with your query engine. The rows are written. Smeltr no
+      longer uses the missing or damaged file.
+    </dd>
+    <dt>
+      <strong
+        >a statistics file of the table could not be read, so the distinct-value counts are too low
+        until a later commit reads it</strong
+      >
+    </dt>
+    <dd>
+      If this warning repeats, check that the destination can read the table’s metadata path. The
+      rows are written. Each commit tries to read the file again.
+    </dd>
+    <dt>
+      <strong
+        >if the table's statistics were recomputed at about the time of this warning, recompute them
+        again: this commit may have removed them</strong
+      >
+    </dt>
+    <dd>
+      The rows are written. If the table’s statistics were recomputed at about the time of this
+      warning, recompute them again. Smeltr’s commit may have removed them, and Smeltr could not
+      restore them. Otherwise, you don’t need to do anything.
     </dd>
   </dl>
   <h2 id="settings">Settings</h2>
