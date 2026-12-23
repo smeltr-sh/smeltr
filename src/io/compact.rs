@@ -385,7 +385,9 @@ pub(crate) fn rewrite(
         let hold = |bytes| objects.resize(&mut read, bytes);
         reading.rows(objects, hold, |batch| {
             writer.write_batch(batch);
-            if writer.row_group_room() == 0 {
+            // A row group also ends once it holds a quarter of the memory, whatever its table asks, because a grant past
+            // what the worker can hold fails the rewrite every time. The upload and the input take the rest.
+            if writer.row_group_room() == 0 || writer.in_progress_bytes() >= objects.memory.most() / 4 {
                 let group = writer.take_row_group();
                 size += group.len();
                 upload.write(group)?;
@@ -429,6 +431,7 @@ mod tests {
     use object_store::ObjectStoreExt;
 
     use super::*;
+    use crate::io::parquet::RowGroups;
     use crate::io::table::ROW_GROUPS;
 
     #[test]
@@ -928,6 +931,37 @@ mod tests {
         let int96 = Arc::new(arrow_array::TimestampNanosecondArray::from(vec![7])) as ArrayRef;
         assert!(!widens(&delta, int96.clone(), Arrow::Timestamp(Microsecond, None)));
         assert!(!widens(&iceberg, int96, Arrow::Timestamp(Microsecond, None)));
+    }
+
+    #[test]
+    fn a_row_group_larger_than_the_memory_ends_early() {
+        let objects = Objects {
+            memory: crate::memory_bank::MemoryBank::new(32 << 20).open(0),
+            ..objects()
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new("v", Arrow::Binary, true)]));
+        // Bytes no codec shrinks: 48 MiB of them, half again what the worker may hold.
+        let mut rng = crate::fuzz::Rng::seeded(1);
+        let inputs = [(); 4].map(|()| {
+            let values: Vec<Vec<u8>> = (0..48 << 10)
+                .map(|_| (0..32).flat_map(|_| rng.next_u64().to_le_bytes()).collect())
+                .collect();
+            let values = arrow_array::BinaryArray::from_iter_values(values);
+            let file = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+            put(&objects, &format!("t/{}.parquet", objects::object_id()), &file)
+        });
+        let row_groups = RowGroups {
+            bytes: 1 << 30,
+            uncompressed: false,
+        };
+        let codec = &crate::io::settings::Compression::None.into();
+        let writer = FileWriter::of_table(schema.clone(), codec, &[], None, row_groups);
+        let by = By::Name {
+            initial: HashMap::new(),
+        };
+        let written = rewrite(&objects, &inputs, &schema, &by, |_, _| Ok(None), writer, "lake").unwrap();
+        assert_eq!(written.rows, 4 * (48 << 10));
+        assert!(written.metadata.num_row_groups() > 1);
     }
 
     #[test]

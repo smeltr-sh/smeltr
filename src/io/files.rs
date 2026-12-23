@@ -529,6 +529,14 @@ impl FileFormat for ParquetFormat {
 /// A Parquet file being written, and its format's `codec_bytes`; `take` ends a row group.
 struct ParquetEncoder(FileWriter, Arc<AtomicUsize>);
 
+impl ParquetEncoder {
+    /// Shapes the file by the rows it has, before it ends a row group, so that its codecs are counted.
+    fn shape(&mut self) {
+        self.0.shape();
+        self.1.fetch_max(self.0.codec_bytes(), Ordering::Relaxed);
+    }
+}
+
 impl FileEncoder for ParquetEncoder {
     fn write(&mut self, rows: &[FileRow]) {
         self.0.write(rows.iter().map(|row| match row {
@@ -551,6 +559,7 @@ impl FileEncoder for ParquetEncoder {
     }
 
     fn take(&mut self) -> Vec<u8> {
+        self.shape();
         self.0.take_row_group()
     }
 
@@ -562,7 +571,8 @@ impl FileEncoder for ParquetEncoder {
         self.0.rows()
     }
 
-    fn finish(self: Box<Self>) -> (Vec<u8>, Option<ParquetMetaData>) {
+    fn finish(mut self: Box<Self>) -> (Vec<u8>, Option<ParquetMetaData>) {
+        self.shape();
         let (tail, metadata) = self.0.finish();
         (tail, Some(metadata))
     }
@@ -2039,12 +2049,8 @@ mod tests {
         use crate::format::tag::{self, Tag};
         use crate::io::parquet::{Shredding, columns_codec_bytes};
         let record = DataType::Struct(vec![("v".into(), DataType::Variant)], false);
-        let shredding = Shredding { rows: 1, columns: 600 };
-        let schema = (Schema::new(&record).unwrap().with_native_variants()).with_shredding(Some(shredding));
+        let schema = Schema::new(&record).unwrap().with_native_variants();
         let options: WriterProperties = Compression::Zstd(3).into();
-        let format = ParquetFormat::new(vec![schema.clone()], options.clone());
-        assert_eq!(format.codec_bytes().file, columns_codec_bytes(2, &options));
-
         let mut pool = crate::core::buffer::BufferPool::default();
         let v = tag::encode_column(&[Some(Tag::Object(vec![("a".into(), Tag::I64(1))]))], &mut pool);
         let view = crate::format::record::RecordView::from_named([("v", &v)]);
@@ -2056,14 +2062,32 @@ mod tests {
         ));
         drop(view);
         v.reclaim(&mut pool);
-        let mut file = format.open(&Partition {
+        let partition = Partition {
             table: None,
             part: 0,
             path: Vec::new(),
             values: Vec::new(),
-        });
-        file.write(&[FileRow::Columns(Columns { chunk, row: 0 })]);
-        assert_eq!(format.codec_bytes().file, columns_codec_bytes(4, &options));
+        };
+        enum Ends {
+            Sample,
+            RowGroup,
+            File,
+        }
+        // The one row is all of a sample of 1. A sample of 2 is cut short when a row group or the file ends.
+        for (rows, ends) in [(1, Ends::Sample), (2, Ends::RowGroup), (2, Ends::File)] {
+            let schema = (schema.clone()).with_shredding(Some(Shredding { rows, columns: 600 }));
+            let format = ParquetFormat::new(vec![schema], options.clone());
+            assert_eq!(format.codec_bytes().file, columns_codec_bytes(2, &options));
+            let mut file = format.open(&partition);
+            let chunk = chunk.clone();
+            file.write(&[FileRow::Columns(Columns { chunk, row: 0 })]);
+            match ends {
+                Ends::Sample => (),
+                Ends::RowGroup => drop(file.take()),
+                Ends::File => drop(file.finish()),
+            }
+            assert_eq!(format.codec_bytes().file, columns_codec_bytes(4, &options));
+        }
     }
 
     /// Under `each`, a row cut to a record other than its part's is refused, by its route's check alone.

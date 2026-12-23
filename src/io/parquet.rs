@@ -1539,8 +1539,8 @@ impl FileWriter {
     }
 
     /// A writer of a table's own files, of `schema`, each column whose field id `annotations` names taking its logical
-    /// type, for rows already in that schema (`write_batch`), its variants shredded as `shredding` says and its row groups
-    /// ended as `row_groups` says.
+    /// type, for rows already in that schema (`write_batch`), its variants shredded as `shredding` says and its
+    /// row groups ended as `row_groups` says.
     pub(crate) fn of_table(
         schema: Arc<ArrowSchema>,
         props: &WriterProperties,
@@ -1668,7 +1668,7 @@ impl FileWriter {
 
     /// Chooses how the file's variants are shredded from the rows held so far, when it is not yet chosen, and writes
     /// those rows.
-    fn shape(&mut self) {
+    pub(crate) fn shape(&mut self) {
         let Variants::Sampling(shredding, sample) = &mut self.variants else {
             return;
         };
