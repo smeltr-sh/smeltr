@@ -149,6 +149,16 @@ impl Objects {
         let Some(room) = &self.room else {
             return run();
         };
+        // `run` may be inside a step that also waits, as writing statistics is inside a compaction. Keep what that outer
+        // step was refused, so that it still runs again.
+        let outer = {
+            let mut held = room.lock();
+            Room {
+                claim: None,
+                refused: std::mem::take(&mut held.refused),
+                asked: held.asked,
+            }
+        };
         let ran = loop {
             let ran = run();
             let mut held = room.lock();
@@ -165,7 +175,7 @@ impl Objects {
             }
         };
         // The room the claim still holds goes back to the bank.
-        *room.lock() = Room::default();
+        *room.lock() = outer;
         ran
     }
     /// Lists the objects under `prefix` whose keys sort after `after`, in key order, until `more` says to stop. A prefix is
@@ -1737,6 +1747,36 @@ mod tests {
         drop(delivering);
         assert_eq!(run.join().unwrap(), Ok(50));
         assert_eq!(runs.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(bank.borrowed(), 0, "the claim's room went back to the bank");
+    }
+
+    /// A compaction refused memory for one group still runs again, though the next group's commit writes statistics, which
+    /// waits on its own.
+    #[test]
+    fn a_step_refused_room_runs_again_though_a_part_of_it_waited_since() {
+        let bank = crate::memory_bank::MemoryBank::new(100);
+        let objects = Objects {
+            store: Arc::new(object_store::memory::InMemory::new()),
+            runtime: runtime().unwrap(),
+            stall_after: Duration::from_secs(10),
+            memory: bank.open(0),
+            room: None,
+        }
+        .maintaining();
+        let grown = |bytes: usize| {
+            let mut held = objects.memory.grant();
+            objects.grow(&mut held, bytes).map(|()| held)
+        };
+        let mut delivering = Some(bank.open(0).try_take(90).unwrap().expect("the bank is empty"));
+        let mut runs = 0;
+        let ran = objects.waiting(|| {
+            runs += 1;
+            let first = grown(50).map(|held| held.bytes());
+            delivering = None;
+            objects.waiting(|| grown(10)).expect("room for this part");
+            first
+        });
+        assert_eq!((ran, runs), (Ok(50), 2));
         assert_eq!(bank.borrowed(), 0, "the claim's room went back to the bank");
     }
 
