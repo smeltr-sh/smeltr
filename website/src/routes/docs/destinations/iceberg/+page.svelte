@@ -300,6 +300,7 @@
     Name the columns in a <a href="/docs/steps/code">Code step</a> of the pipeline that writes the
     table. Name a nested column by its path, such as <code>source.ip</code>.
   </p>
+  <pre><code>{@html highlight('__destination.bloomFilters = ["src_ip", "dst_ip"];')}</code></pre>
   <p>
     The pipeline editor can suggest columns. Open a pipeline that a route sends to this destination,
     and choose a sample in which at least 20 records hold the field. The suggestion appears below
@@ -308,7 +309,6 @@
     <code>__destination.bloomFilters</code> yourself. For no filters, set it to
     <code>[] as array&lt;str&gt;</code>.
   </p>
-  <pre><code>{@html highlight('__destination.bloomFilters = ["src_ip", "dst_ip"];')}</code></pre>
   <ul>
     <li>When Smeltr creates a table, it adds the filters that its first records name.</li>
     <li>
