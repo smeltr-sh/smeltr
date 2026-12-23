@@ -74,16 +74,22 @@ struct PoolHandle {
 
 /// A deployment thread's stop request, carrying the instant a reader's drain must end by.
 #[derive(Default)]
-struct Stop(std::sync::OnceLock<Instant>);
+struct Stop(Mutex<Option<Instant>>, crate::sync::Condvar);
 
 impl Stop {
     fn raise(&self, drain_by: Instant) {
-        let _ = self.0.set(drain_by);
+        self.0.lock().get_or_insert(drain_by);
+        self.1.notify_all();
     }
 
     /// `None` until raised.
     fn drain_by(&self) -> Option<Instant> {
-        self.0.get().copied()
+        *self.0.lock()
+    }
+
+    /// Waits for `within`, or until raised.
+    fn wait(&self, within: Duration) {
+        let _ = (self.1).wait_timeout_while(self.0.lock(), within, |raised| raised.is_none());
     }
 }
 
@@ -235,7 +241,7 @@ fn run_reader_loop(
                 released = false;
             }
             Err(_) => {
-                std::thread::sleep(backoff.min(TICK_RETRY_MAX));
+                stop.wait(backoff.min(TICK_RETRY_MAX));
                 backoff = (backoff * 2).min(TICK_RETRY_MAX);
             }
         }
@@ -292,7 +298,7 @@ fn run_transform_loop(mut transform: Transform, stop: Arc<Stop>) {
         match transform.step(TICK_TIMEOUT) {
             Ok(_) => backoff = TICK_RETRY_MIN,
             Err(_) => {
-                std::thread::sleep(backoff.min(TICK_RETRY_MAX));
+                stop.wait(backoff.min(TICK_RETRY_MAX));
                 backoff = (backoff * 2).min(TICK_RETRY_MAX);
             }
         }
@@ -341,54 +347,55 @@ struct Shared {
     kafka: Arc<crate::io::kafka::Clients>,
 }
 
-/// A reader thread for `config`, and the lane the pool takes its batches from. A single-worker source is read through a
-/// [`assigned::SingleWorkerSource`] on the same thread and lane, so it is opened only while the leader assigns it here.
+/// A reader thread for `config`, and the lane the pool takes its batches from. The source is read through a
+/// [`assigned::DeployedSource`]: one that cannot be opened is tried again, and a single-worker source is open only
+/// while the leader assigns it here.
 fn spawn_reader(
     topology: &crate::topology::CompiledTopology,
     config: &crate::io::settings::SourceConfig,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     depth: Depth,
     secrets: &crate::io::secrets::HeldSecrets,
 ) -> Result<(ReaderHandle, Arc<Lane>), String> {
     let (source_id, source_name, kind) = (config.id, config.name.as_str(), &config.kind);
     // Every thread the source and its reader start runs inside this, so each line they log names the source.
     let _about = tracing::trace_span!(target: "sources", "a source", source = source_name).entered();
-    let mut source: Box<dyn crate::io::Source> = match kind.single_worker() {
-        Some(place) => {
-            let key = heartbeat::SourceKey {
+    let open: assigned::Opener = {
+        let (config, shared, secrets) = (config.clone(), shared.clone(), secrets.clone());
+        Box::new(move || {
+            let mut source: Box<dyn crate::io::Source> = match &config.kind {
+                crate::io::settings::SourceKind::Kafka(kafka) => {
+                    let tls = config.tls.as_ref();
+                    Box::new(crate::io::kafka::KafkaSource::open(
+                        kafka,
+                        tls,
+                        &secrets,
+                        &shared.kafka,
+                    )?)
+                }
+                _ => crate::io::build_source(
+                    &config,
+                    &shared.registry,
+                    &shared.subjects,
+                    &secrets,
+                    &shared.sources,
+                    &shared.ledgers,
+                )?,
+            };
+            source.tap_raw(shared.captures.raw_tap(&config.name));
+            Ok(source)
+        })
+    };
+    let source = match kind.single_worker() {
+        Some(place) => shared.assigned.source(
+            heartbeat::SourceKey {
                 source: source_name.to_string(),
                 place,
-            };
-            let (config, registry, subjects, secrets, sources, ledgers) = (
-                config.clone(),
-                shared.registry.clone(),
-                shared.subjects.clone(),
-                secrets.clone(),
-                shared.sources.clone(),
-                shared.ledgers.clone(),
-            );
-            Box::new(shared.assigned.source(
-                key,
-                Box::new(move || crate::io::build_source(&config, &registry, &subjects, &secrets, &sources, &ledgers)),
-            ))
-        }
-        None => match kind {
-            crate::io::settings::SourceKind::Kafka(kafka) => Box::new(
-                crate::io::kafka::KafkaSource::open(kafka, config.tls.as_ref(), secrets, &shared.kafka)
-                    .map_err(|e| e.to_string())?,
-            ),
-            _ => crate::io::build_source(
-                config,
-                &shared.registry,
-                &shared.subjects,
-                secrets,
-                &shared.sources,
-                &shared.ledgers,
-            )
-            .map_err(|e| e.to_string())?,
-        },
+            },
+            open,
+        ),
+        None => assigned::DeployedSource::unassigned(open),
     };
-    source.tap_raw(shared.captures.raw_tap(source_name));
     let stops_last = matches!(kind, crate::io::settings::SourceKind::Metrics(_));
     let stop = Arc::new(Stop::default());
     let thread_id = format!("reader-{source_id}");
@@ -401,7 +408,7 @@ fn spawn_reader(
     let of = crate::runtime::LaneSource {
         id: source_id,
         name: Some(source_name),
-        source,
+        source: Box::new(source),
         captures: Some(&shared.captures),
         writers: kind.avro_writers(),
     };
@@ -436,8 +443,9 @@ fn signs_in(system: &LoadedSystem, d: &crate::io::settings::DestinationConfig) -
 /// Start every destination, then one reader per source, then the transform pool: `thread_limit` threads draining
 /// every reader's lane.
 ///
-/// A deployment starts whole or not at all. A missing destination would have its rows masked off and committed past
-/// uncounted; a source whose reader failed to open would be silently unread.
+/// Every destination must be built, or the deployment does not start: a missing one would have its rows masked off and
+/// committed past uncounted. A source that cannot be opened does not stop the others: its reader reports why and tries
+/// again.
 ///
 /// `topology` arrives compiled because compiling is the one failure the caller must find before it tears the running
 /// deployment down -- see [`redeploy`]. It is read-only afterward, and every thread in the pool runs the same plans.
@@ -572,7 +580,7 @@ pub(crate) fn deploy(
             .map(|r| (r.id.clone(), r.name.clone()))
             .collect(),
     });
-    let shared = Shared {
+    let shared = Arc::new(Shared {
         ready: ready.clone(),
         registry: registry.clone(),
         refusals: refusals.clone(),
@@ -583,7 +591,7 @@ pub(crate) fn deploy(
         ledgers: ledgers.clone(),
         // Each Kafka source has a fill queue for each transform thread that fills its batches.
         kafka: Arc::new(crate::io::kafka::Clients::with_fill_queues(thread_limit)),
-    };
+    });
     let depth = lane_depth(thread_limit, system.topology.sources.len());
     // The deployment fills as its threads start, so a thread that fails to start stops every thread started before it.
     let mut deployment = Deployment {
@@ -598,7 +606,6 @@ pub(crate) fn deploy(
         registry,
     };
     let mut lanes = Vec::new();
-    let mut failed = None;
     for source_cfg in &system.topology.sources {
         match spawn_reader(
             &topology,
@@ -616,18 +623,16 @@ pub(crate) fn deploy(
                 lanes.push(lane);
             }
             Err(e) => {
-                failed = Some(format!(
+                stop_deployment(deployment);
+                return Err(format!(
                     "the reader for source {:?} did not start: {e}",
                     source_cfg.name
                 ));
-                break;
             }
         }
     }
 
-    // The transform threads start even when a source failed to: the drain then delivers what the other sources took,
-    // which a receiver may already have acknowledged. With no lanes, no source started, and a pool over no lanes would
-    // spin.
+    // No lanes means nothing authored: a pool over no lanes would spin.
     if !lanes.is_empty() {
         for i in 0..thread_limit {
             let thread_id = format!("transform-{i}");
@@ -655,15 +660,11 @@ pub(crate) fn deploy(
                     thread: h,
                 }),
                 Err(e) => {
-                    failed.get_or_insert(format!("transform thread {i} did not start: {e}"));
-                    break;
+                    stop_deployment(deployment);
+                    return Err(format!("transform thread {i} did not start: {e}"));
                 }
             }
         }
-    }
-    if let Some(why) = failed {
-        stop_deployment(deployment);
-        return Err(why);
     }
 
     let Deployment {
@@ -973,54 +974,26 @@ mod tests {
         (taken, port)
     }
 
-    /// A reader that fails to start stops the readers started before it: none keeps running, so none still holds the
-    /// runtime's registry.
+    /// A source that cannot open leaves the rest of its deployment running and says why, and is read once it can open.
     #[test]
-    fn a_reader_that_fails_to_start_stops_those_started_before_it() {
-        let (_taken, port) = taken_port();
-        let spec = unanswered(
-            "reader-fails-to-start",
-            &format!(
-                r#"[{{"id":"m","type":"metrics","bucketSeconds":1}},
-                    {{"id":"s","type":"socketReceiver","framing":"syslog","port":{port},"allowFrom":["127.0.0.0/8"]}}]"#
-            ),
-            r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]},
-                {"id":"r2","source":"s","pipeline":"p","deliver":[{"to":["d"]}]}]"#,
-        );
-        let runtime = child::Runtime::default();
-
-        let refused = crate::worker::supervisor::start_deployment(&spec, &runtime).err();
-
-        let refused = refused.expect("a port already taken refuses the deployment");
-        assert!(
-            refused.contains("the reader for source \"s\" did not start"),
-            "{refused}"
-        );
-        assert_eq!(
-            Arc::strong_count(&runtime.registry),
-            1,
-            "a thread of the deployment still runs"
-        );
-    }
-
-    /// What a source took before another failed to start is delivered: a receiver may have answered its sender already.
-    #[test]
-    fn a_failed_start_delivers_what_a_receiver_acknowledged() {
+    fn a_source_that_cannot_open_is_retried_while_the_others_run() {
         install_crypto_provider();
-        let (_taken, taken_port) = taken_port();
+        let (taken, taken_port) = taken_port();
         let port = {
             let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             free.local_addr().unwrap().port()
         };
         let (es, delivered) = elasticsearch();
+        let receiver = |id: &str, port: u16| {
+            format!(
+                r#"{{"id":"{id}","type":"httpReceiver","port":{port},"tokens":{{"t":{{"secret":"t","version":1}}}}}}"#
+            )
+        };
         let mut spec = unanswered(
-            "failed-start-delivers",
-            &format!(
-                r#"[{{"id":"in","type":"httpReceiver","port":{port},"tokens":{{"t":{{"secret":"t","version":1}}}}}},
-                    {{"id":"s","type":"socketReceiver","framing":"syslog","port":{taken_port},"allowFrom":["127.0.0.0/8"]}}]"#
-            ),
-            r#"[{"id":"r","source":"in","pipeline":"p","deliver":[{"to":["d"]}]},
-                {"id":"r2","source":"s","pipeline":"p","deliver":[{"to":["d"]}]}]"#,
+            "source-cannot-open",
+            &format!("[{},{}]", receiver("shut", taken_port), receiver("open", port)),
+            r#"[{"id":"r","source":"shut","pipeline":"p","deliver":[{"to":["d"]}]},
+                {"id":"r2","source":"open","pipeline":"p","deliver":[{"to":["d"]}]}]"#,
         );
         write(
             &spec.repo_dir,
@@ -1028,33 +1001,69 @@ mod tests {
             &format!(r#"[{{"id":"d","type":"elasticsearch","url":"{es}","defaultIndex":"i","compression":"none"}}]"#),
         );
         spec.commit = commit(&spec.repo_dir, "a destination that answers");
-        let sender = std::thread::spawn(move || {
-            let sent = || {
-                ureq::post(format!("http://127.0.0.1:{port}/"))
-                    .header("Authorization", "Bearer T")
-                    .send("acknowledged")
-            };
-            while sent().is_err() {}
+        let mut runtime = child::Runtime::default();
+        runtime.secrets.set_stored([("t".to_string(), 1, "T".to_string())]);
+
+        let deployment = crate::worker::supervisor::start_deployment(&spec, &runtime)
+            .unwrap_or_else(|e| panic!("a source that cannot open refused the deployment: {e}"));
+
+        let eventually = |what: &str, holds: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !holds() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let sent = |port: u16, body: &str| {
+            ureq::post(format!("http://127.0.0.1:{port}/"))
+                .header("Authorization", "Bearer T")
+                .send(body)
+                .is_ok()
+        };
+        let arrived = |record: &str| delivered.lock().iter().any(|body| body.contains(record));
+        let errors = || -> Vec<Option<String>> {
+            let reports = deployment
+                .readers
+                .iter()
+                .map(|r| r.report.lock().connection_error.clone());
+            reports.map(|e| e.map(|fact| format!("{:?}", fact.value))).collect()
+        };
+        assert!(sent(port, "beside"), "the source that opened took no request");
+        eventually("the record of the source that opened was not delivered", &|| {
+            arrived("beside")
         });
-        // The receiver listens only until the other source fails, so a start may end before a request arrives.
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let mut starts = 0;
-        while !sender.is_finished() {
-            assert!(
-                Instant::now() < deadline,
-                "no request was acknowledged in {starts} starts"
-            );
-            let mut runtime = child::Runtime::default();
-            runtime.secrets.set_stored([("t".to_string(), 1, "T".to_string())]);
-            crate::worker::supervisor::start_deployment(&spec, &runtime)
-                .err()
-                .expect("a port already taken refuses the deployment");
-            starts += 1;
-        }
-        assert!(
-            delivered.lock().iter().any(|body| body.contains("acknowledged")),
-            "a record its receiver acknowledged was not delivered"
-        );
+        eventually("the source that cannot open did not say why", &|| {
+            errors()[0]
+                .as_ref()
+                .is_some_and(|e| e.contains(&taken_port.to_string()))
+        });
+        assert_eq!(errors()[1], None);
+
+        drop(taken);
+        eventually("the source was not opened once its port was free", &|| {
+            sent(taken_port, "after")
+        });
+        eventually("the record of the source opened late was not delivered", &|| {
+            arrived("after")
+        });
+        eventually("the source that opened still says it cannot", &|| errors()[0].is_none());
+        stop_deployment(deployment);
+    }
+
+    /// A thread waiting to try again stops at once, so a source that cannot open does not hold up the next deployment.
+    #[test]
+    fn a_stop_ends_the_wait_before_a_retry() {
+        let stop = Arc::new(Stop::default());
+        let waiting = std::thread::spawn({
+            let stop = stop.clone();
+            move || {
+                let began = Instant::now();
+                stop.wait(Duration::from_secs(60));
+                began.elapsed()
+            }
+        });
+        stop.raise(Instant::now());
+        assert!(waiting.join().unwrap() < Duration::from_secs(30));
     }
 
     /// An Elasticsearch that takes every document, at the URL returned, and the bodies of the requests it was sent.

@@ -586,8 +586,8 @@ pub trait Source: Send {
         None
     }
 
-    /// How transform threads fill this source's batches themselves, in place of its reader polling them. Asked once,
-    /// before the first `poll_batch`. The default is none: its reader polls every batch.
+    /// How transform threads fill this source's batches themselves, in place of its reader polling them. Asked before
+    /// each `poll_batch` until it answers. The default is none: its reader polls every batch.
     fn filler(&self) -> Option<std::sync::Arc<dyn Fill>> {
         None
     }
