@@ -498,7 +498,7 @@ pub(crate) fn footer<E: From<String>>(
             Err(ParquetError::NeedMoreData(needed)) if (needed as u64) > tail && (needed as u64) <= size => {
                 tail = needed as u64;
             }
-            Err(e) => return Err(format!("{path} is no Parquet file Smeltr reads: {e}").into()),
+            Err(e) => return Err(unread(path, e).into()),
         }
     }
 }
@@ -522,7 +522,6 @@ impl Fetched {
                 }
             }
         }
-        // The footer reader asks for more than was fetched to learn how much it needs.
         Err(ParquetError::NeedMoreData((self.len - start) as usize))
     }
 }

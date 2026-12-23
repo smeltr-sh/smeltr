@@ -73,14 +73,18 @@ fn keys(metadata: &TableMetadata, id: i32, schema: &Schema) -> Result<Arc<[SortK
     (declared.fields.into_iter())
         // It sorts by nothing: its column was dropped from the order.
         .filter(|field| field.transform != Transform::Void)
-        .map(|field| key(field, schema).map_err(|why| format!("sort order {id}: {why}")))
+        .filter_map(|field| key(field, schema).transpose())
+        .map(|key| key.map_err(|why| format!("sort order {id}: {why}")))
         .collect()
 }
 
-fn key(field: DeclaredField, schema: &Schema) -> Result<SortKey, String> {
+/// None when `schema` lacks the column. The column then has the same value in every row of a file written with `schema`,
+/// so it sorts nothing.
+fn key(field: DeclaredField, schema: &Schema) -> Result<Option<SortKey>, String> {
     let id = (field.source_id).ok_or_else(|| format!("{} is a transform of several columns", field.transform))?;
-    let (names, ty) = source_path(&schema.fields, id, &mut Vec::new())?
-        .ok_or_else(|| format!("the table's schema lacks column id {id}"))?;
+    let Some((names, ty)) = source_path(&schema.fields, id, &mut Vec::new())? else {
+        return Ok(None);
+    };
     let Type::Primitive(source) = ty else {
         return Err(format!("{} is a {ty} column", names.join(".")));
     };
@@ -93,14 +97,14 @@ fn key(field: DeclaredField, schema: &Schema) -> Result<SortKey, String> {
             names: names.clone(),
         })),
     };
-    Ok(SortKey {
+    Ok(Some(SortKey {
         names,
         options: SortOptions {
             descending: field.direction == Direction::Desc,
             nulls_first: field.null_order == NullOrder::NullsFirst,
         },
         transform,
-    })
+    }))
 }
 
 /// A sort field's transform of its source column.
@@ -201,7 +205,14 @@ pub(crate) mod tests {
         declare(
             &mut table,
             1,
-            vec![field(6, "identity"), size, field(2, "void"), field(1, "day")],
+            // The files lack column 99, so it does not sort them.
+            vec![
+                field(6, "identity"),
+                size,
+                field(2, "void"),
+                field(99, "identity"),
+                field(1, "day"),
+            ],
         );
         assert_eq!(default_id(&table), 1);
         let order = order(&table, 1, &schema, "t");
@@ -230,7 +241,6 @@ pub(crate) mod tests {
         several.as_object_mut().unwrap().remove("source-id");
         several["source-ids"] = json!([2, 3]);
         for (fields, why) in [
-            (vec![field(99, "identity")], "lacks column id 99"),
             (vec![field(5, "identity")], "http is a"),
             (vec![field(12, "identity")], "inside the list calls"),
             (vec![field(9, "identity")], "geometry"),

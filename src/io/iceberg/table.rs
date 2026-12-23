@@ -1219,9 +1219,7 @@ impl IcebergCommitter {
         (fit.spec, fit.partition_types) = default_spec(&fit.metadata, &fit.schema)?;
         fit.metrics = Metrics::of(&fit.metadata.properties, &fit.schema, &self.config.table.name);
         let order = sort::default_id(&fit.metadata);
-        // The table may have a column that these files lack. Such a column sorts nothing.
-        let schema = fit.metadata.schema().unwrap_or(&fit.schema);
-        fit.order = sort::order(&fit.metadata, order, schema, &self.config.table.name);
+        fit.order = sort::order(&fit.metadata, order, &fit.schema, &self.config.table.name);
         Ok(())
     }
 }
@@ -4443,6 +4441,55 @@ mod tests {
         assert!(schema(&committer).is_sorted());
         committer.commit(&[file(&committer, &[], 7)]).unwrap();
         assert_eq!(marks(&committer)[5..], [(6, None), (7, Some(3))]);
+
+        // An order of a column that another writer renames after the destination opened the table: the files keep its
+        // name of before.
+        {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().unwrap();
+            let mut schema = table.schema().unwrap().clone();
+            schema.schema_id += 1;
+            schema.fields[0].name = "hostname".into();
+            table.current_schema_id = schema.schema_id;
+            declare(table, 4, vec![field(schema.fields[0].id, "identity")]);
+            table.schemas.push(schema);
+        }
+        committer.reopen().unwrap();
+        assert_eq!(hosts_written(&schema(&committer), &["b", "c", "a"]), ["a", "b", "c"]);
+    }
+
+    /// The `host` of each row of a file written with `schema` from rows of `hosts`.
+    fn hosts_written(schema: &parquet::Schema, hosts: &[&str]) -> Vec<String> {
+        use crate::core::buffer::BufferPool;
+        use crate::format::record::RecordView;
+        use crate::io::columns::str_column;
+        use crate::io::parquet::{Chunk, Columns};
+        use arrow_array::cast::AsArray;
+        let mut pool = BufferPool::new();
+        let column = str_column(&mut pool, hosts.iter().map(|host| Some(host.as_bytes())));
+        let view = RecordView::from_named([("host", &column), ("zone", &column)]);
+        let at: Vec<u32> = (0..hosts.len() as u32).collect();
+        let chunk = Arc::new(Chunk::cut(schema, &[(&view, &at)], 0, &mut pool));
+        drop(view);
+        column.reclaim(&mut pool);
+        let rows: Vec<_> = (at.iter())
+            .map(|&row| Columns {
+                chunk: chunk.clone(),
+                row,
+            })
+            .collect();
+        let file = parquet::write(schema, &rows, Compression::Snappy);
+        ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(tokio_util::bytes::Bytes::from(file))
+            .unwrap()
+            .build()
+            .unwrap()
+            .flat_map(|batch| {
+                let hosts = batch.unwrap().column_by_name("host").unwrap().clone();
+                (hosts.as_string::<i32>().iter())
+                    .map(|host| host.unwrap().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     #[test]
