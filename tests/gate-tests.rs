@@ -3880,6 +3880,31 @@ fn turning_oidc_off_ends_a_sign_in_under_way() {
     assert_eq!(set_cookie(&returned, "smeltr_session"), None);
 }
 
+/// A script that saves the provider without `groupsClaim` keeps the stored name. An empty name goes back to the
+/// default.
+#[test]
+fn a_groups_claim_left_out_keeps_the_stored_one() {
+    let leader = start("oidc-groups-claim");
+    let op = operator(&leader);
+    for (sent, stored) in [
+        (serde_json::json!({}), "groups"),
+        (serde_json::json!({ "groupsClaim": "memberOf" }), "memberOf"),
+        (serde_json::json!({}), "memberOf"),
+        (serde_json::json!({ "groupsClaim": "" }), "groups"),
+    ] {
+        let mut request = serde_json::json!({
+            "enabled": false, "issuer": "https://id.example.com", "clientId": CLIENT_ID,
+        });
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(sent.as_object().unwrap().clone());
+        let (_, body) = leader.put_as(&op, "/api/settings/oidc", request);
+        assert_eq!(body["ok"], true, "{sent}: {body}");
+        assert_eq!(body["settings"]["groupsClaim"], stored, "{sent}: {body}");
+    }
+}
+
 /// The provider sends a person back to the configured origin, where a cookie set under an alias would not be
 /// sent. A sign-in started at an alias moves to the configured origin before it begins.
 #[test]
