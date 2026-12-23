@@ -1,4 +1,4 @@
-//! The Delta source over a table in an S3 emulator, configured as an administrator's file has it, and the rows it
+//! A source of a table in an S3 emulator, configured as an administrator's file has it, and the rows it
 //! reads.
 
 use std::time::{Duration, Instant};
@@ -9,40 +9,67 @@ use smeltr::io::secrets::HeldSecrets;
 
 use super::fake;
 
+/// How long a source may take to open: until the table is made.
+const OPEN_WITHIN: Duration = Duration::from_secs(60);
+
 /// How long a test polls to show that no more rows come.
 const QUIET: Duration = Duration::from_millis(500);
 
-/// A source that reads `fields`, each a column of the table and its type, of the table `table` names by `location` or
-/// `unityCatalog`, in the S3 at `s3`. It reads from the start position `start`, and looks for a commit each second.
-pub fn open(s3: &str, table: Value, fields: &[(&str, &str)], start: &str) -> Box<dyn Source> {
+/// A Delta table in the S3 at `s3`, which `table` names by `location` or `unityCatalog`, as a source's file names it.
+pub fn delta(s3: &str, table: Value) -> Value {
+    let source = match table.get("location") {
+        Some(_) => with_keys(s3, table),
+        None => extended(json!({"region": "us-east-1", "endpoint": s3}), table),
+    };
+    extended(json!({"type": "delta"}), source)
+}
+
+/// `source`, reaching its storage at `s3` with the emulator's keys.
+pub fn with_keys(s3: &str, source: Value) -> Value {
+    let keys = json!({"region": "us-east-1", "endpoint": s3, "accessKeyId": {"secret": "key-id", "version": 1},
+                      "secretAccessKey": {"secret": "key", "version": 1}});
+    extended(keys, source)
+}
+
+fn extended(mut source: Value, more: Value) -> Value {
+    let members = source.as_object_mut().expect("an object");
+    members.extend(more.as_object().expect("an object").clone());
+    source
+}
+
+/// A source that reads `fields`, each a column of the table and its type, of `table`, from the start position `start`,
+/// and looks for a commit each second. `client_secret` signs it in to a catalog. It is opened again until its catalog
+/// holds the table, as a worker does.
+pub fn open(table: Value, fields: &[(&str, &str)], start: &str, client_secret: &str) -> Box<dyn Source> {
     let fields: Vec<Value> = (fields.iter())
         .map(|(name, ty)| json!({"name": name, "type": ty}))
         .collect();
-    let mut source = json!({"id": "s", "type": "delta", "region": "us-east-1", "endpoint": s3, "fields": fields,
-                            "start": {"type": start}, "pollIntervalSecs": 1});
-    if table.get("location").is_some() {
-        source["accessKeyId"] = json!({"secret": "key-id", "version": 1});
-        source["secretAccessKey"] = json!({"secret": "key", "version": 1});
-    }
-    let members = source.as_object_mut().expect("an object");
-    members.extend(table.as_object().expect("an object").clone());
+    let source = extended(
+        json!({"id": "s", "fields": fields, "start": {"type": start}, "pollIntervalSecs": 1}),
+        table,
+    );
     let file = json!({"version": smeltr::config_file::CURRENT_VERSION, "sources": [source]});
     let system = smeltr::config_file::load_str(&file.to_string()).unwrap_or_else(|e| panic!("{e}: {file}"));
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([
         ("key-id".to_string(), 1, "test".to_string()),
         ("key".to_string(), 1, "test".to_string()),
-        ("client-secret".to_string(), 1, "s3cr3t".to_string()),
+        ("client-secret".to_string(), 1, client_secret.to_string()),
     ]);
-    smeltr::io::build_source(
-        &system.topology.sources[0],
-        &std::sync::Arc::new(smeltr::metrics::Metrics::new()),
-        &std::sync::Arc::new(smeltr::metrics::Subjects::default()),
-        &secrets,
-        &smeltr::memory_bank::MemoryBank::new(1 << 30),
-        &super::ledgers(),
-    )
-    .expect("opens")
+    let mut failed = String::new();
+    let open = || {
+        smeltr::io::build_source(
+            &system.topology.sources[0],
+            &std::sync::Arc::new(smeltr::metrics::Metrics::new()),
+            &std::sync::Arc::new(smeltr::metrics::Subjects::default()),
+            &secrets,
+            &smeltr::memory_bank::MemoryBank::new(1 << 30),
+            &super::ledgers(),
+        )
+        .map_err(|e| failed = e.message)
+        .ok()
+    };
+    super::wait_for("the source to open", OPEN_WITHIN, open).unwrap_or_else(|late| panic!("{late}: {failed}"))
 }
 
 /// The next rows `source` hands over, each committed: at least `rows` of them, and every one that comes soon after.

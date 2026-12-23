@@ -23,6 +23,7 @@ use tokio_util::bytes::Bytes;
 use crate::io::files::Upload;
 use crate::io::objects::{self, Objects};
 use crate::io::parquet::{FileWriter, variant_group};
+use crate::io::parquet_variant;
 use crate::io::table::{self, Maintenance};
 use crate::memory_bank::MemoryGrant;
 
@@ -177,8 +178,8 @@ pub(crate) fn conform(
         return Ok(array.clone());
     }
     match (array.data_type(), to) {
-        (Arrow::Struct(_), Arrow::Struct(fields)) if *to == variant_group() => {
-            crate::io::parquet_variant::whole(array, fields).map_err(|e| format!("a variant column: {e}"))
+        (Arrow::Struct(_), Arrow::Struct(_)) if *to == variant_group() => {
+            parquet_variant::whole(array).map_err(|e| format!("a variant column: {e}"))
         }
         (Arrow::Struct(from), Arrow::Struct(fields)) => {
             let s = array.as_struct();
@@ -417,7 +418,7 @@ pub(crate) fn rewrite(
         })?;
     }
     let rows = writer.rows();
-    let (tail, metadata) = writer.finish();
+    let (tail, written) = writer.finish();
     size += tail.len();
     upload.write(tail)?;
     upload.finish()?;
@@ -428,7 +429,7 @@ pub(crate) fn rewrite(
         key,
         size: size as u64,
         rows,
-        metadata,
+        metadata: written.metadata,
     })
 }
 
@@ -456,7 +457,7 @@ mod tests {
 
     #[test]
     fn variants_another_engine_shredded_are_made_whole() {
-        use parquet_variant::{Variant, VariantBuilderExt};
+        use ::parquet_variant::{Variant, VariantBuilderExt};
         use parquet_variant_compute::{VariantArray, VariantArrayBuilder, shred_variant};
         let mut variants = VariantArrayBuilder::new(4);
         // `a` fits its typed column, and `b` stays in the value beside it.

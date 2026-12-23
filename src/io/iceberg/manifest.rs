@@ -246,7 +246,7 @@ pub struct DataFileEntry {
     pub(crate) sequence_number: Option<i64>,
     file_sequence_number: Option<i64>,
     pub file_path: String,
-    file_format: String,
+    pub(super) file_format: String,
     /// One value per partition field, in the spec's order.
     pub partition: Vec<Option<Literal>>,
     pub record_count: i64,
@@ -301,6 +301,12 @@ impl DataFileEntry {
             carried: Vec::new(),
         }
     }
+
+    /// The entry without its statistics and the other fields that only a manifest written again needs.
+    pub(super) fn without_stats(mut self) -> DataFileEntry {
+        (self.stats, self.carried) = (Stats::default(), Vec::new());
+        self
+    }
 }
 
 /// What a manifest holds: data files, or delete files, which this writer never writes but keeps in a list.
@@ -323,7 +329,7 @@ pub struct ManifestFile {
     sequence_number: Option<i64>,
     /// The least data sequence number of the manifest's live files; `None` when that is the snapshot's own.
     min_sequence_number: Option<i64>,
-    added_snapshot_id: i64,
+    pub(super) added_snapshot_id: i64,
     pub(crate) added_files_count: Option<i32>,
     pub(crate) existing_files_count: Option<i32>,
     pub(crate) deleted_files_count: Option<i32>,
@@ -335,6 +341,13 @@ pub struct ManifestFile {
     /// The row id of the first row of the manifest's first file without one of its own; `None` until a snapshot of a
     /// table that tracks row lineage assigns it (`assign_row_ids`).
     first_row_id: Option<i64>,
+}
+
+impl ManifestFile {
+    /// Whether it lists delete files, and no data files.
+    pub(super) fn lists_deletes(&self) -> bool {
+        self.content == Content::Deletes
+    }
 }
 
 /// The values one partition field takes across a manifest's entries. Bounds are single-value serialized.

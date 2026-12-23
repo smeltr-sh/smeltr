@@ -1516,7 +1516,7 @@ impl FileEncoder for LineEncoder {
         self.rows
     }
 
-    fn finish(self: Box<Self>) -> (Vec<u8>, Option<ParquetMetaData>) {
+    fn finish(self: Box<Self>) -> (Vec<u8>, Option<smeltr::io::parquet::Written>) {
         (self.buffered, None)
     }
 }

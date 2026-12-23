@@ -16,6 +16,7 @@
   import {
     changeAccount,
     createKey,
+    DEFAULT_KEY_DAYS,
     deleteAccount,
     refused,
     resetAccountPassword,
@@ -51,7 +52,7 @@
   let draftName = $state('');
   let draftRoles = $state<string[]>([]);
   let draftLabel = $state('');
-  let draftDays = $state<number | null | undefined>(null);
+  let draftDays = $state<number | null | undefined>(DEFAULT_KEY_DAYS);
 
   const isKey = $derived(account.authSource === 'key');
   const keys = $derived(account.keys ?? []);
@@ -67,7 +68,7 @@
     draftName = account.displayName;
     draftRoles = [...account.roles];
     draftLabel = '';
-    draftDays = null;
+    draftDays = DEFAULT_KEY_DAYS;
   }
 
   /** One change, answered with the account as it now stands. Whether it was made. */
@@ -299,7 +300,7 @@
       label="Expires in (days)"
       error={daysValid ? null : 'A whole number of days, 1 or more.'}
     >
-      {#snippet help()}Leave it empty for a key that never expires.{/snippet}
+      {#snippet help()}Clear it for a key that never expires.{/snippet}
       <input type="number" min="1" step="1" bind:value={draftDays} autocomplete="off" />
     </Field>
     <div class="actions">
