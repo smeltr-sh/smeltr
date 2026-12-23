@@ -1944,8 +1944,9 @@ fn a_batch_naming_a_table_not_open_waits_until_prepare_opens_it_and_each_table_c
     assert_eq!(rows_in(&opened.commits("other")), 2);
 }
 
-/// A table is asked once for each bloom filter its rows name, those of the rows it is opened for first. A batch naming
-/// one it was not asked for waits until `prepare` adds it, and the files opened from then on carry it.
+/// A table is asked once for each list its rows name, starting with the lists of the rows it is opened for. A batch that
+/// names a list the table was not asked for waits until `prepare` asks for it. Files opened from then on carry its bloom
+/// filters.
 #[test]
 fn a_table_is_asked_once_for_each_bloom_filter_and_sort_order_its_rows_name() {
     let (mut t, opened) = many(&[], |_| Ok(Vec::new()));

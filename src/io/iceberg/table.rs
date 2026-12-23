@@ -583,11 +583,10 @@ fn create(
     let refused = |why: String| IoError::rejected(format!("creating the iceberg table {}: {why}", config.table.name));
     let fresh = table_schema(record, &config.other_keys, None, 0, config.format_version).map_err(refused)?;
     let spec = spec_of(&config.partition_by, &fresh.schema).map_err(refused)?;
-    let sorted_by = &config.listed.sort_order;
-    let order = (!sorted_by.is_empty())
-        .then(|| sort::ascending(sorted_by, &fresh.schema))
-        .transpose()
-        .map_err(refused)?;
+    // The rows that name the order may have a column that `record` lacks. The table is then created unsorted.
+    let order = Some(&config.listed.sort_order)
+        .filter(|columns| !columns.is_empty())
+        .and_then(|columns| sort::ascending(columns, &fresh.schema).ok());
     let mut properties = filters_on(&config.listed.bloom_filters);
     properties.extend([
         ("format-version".to_string(), config.format_version.to_string()),
@@ -1267,7 +1266,7 @@ impl IcebergCommitter {
         let mut filters = BTreeMap::new();
         let added = self.change(|table| {
             filters = missing_filters(table, columns);
-            Ok((!filters.is_empty()).then(|| (Vec::new(), vec![Update::SetProperties(filters.clone())])))
+            (!filters.is_empty()).then(|| (Vec::new(), vec![Update::SetProperties(filters.clone())]))
         })?;
         if added {
             tracing::info!(name: "bloom_filters_added", target: "destinations", destination = %self.subject, table = %self.config.table.name, properties = ?filters.keys(), "an Iceberg table's new files carry the bloom filters its rows name");
@@ -1282,26 +1281,19 @@ impl IcebergCommitter {
             return Ok(());
         }
         let evolves = self.config.changes.evolve_schema;
-        let mut kept = false;
+        let order = sort::ascending(columns, &self.fit.schema)?;
         let set = self.change(|table| {
-            let order = sort::ascending(columns, table.schema().ok_or("the table has no current schema")?)?;
-            let held = sort::is_default(table, &order);
-            kept = !held && (sort::was_given(table) || !evolves);
-            if held || kept {
-                return Ok(None);
-            }
-            // So that of two workers that give the table an order, the first to commit does.
-            let first = vec![Requirement::DefaultSortOrderId(sort::default_id(table))];
-            Ok(Some((
-                first,
-                vec![Update::AddSortOrder(order), Update::SetDefaultSortOrder(-1)],
-            )))
+            (evolves && !sort::was_given(table)).then(|| {
+                // So that of two workers that give the table an order, the first to commit does.
+                let first = vec![Requirement::DefaultSortOrderId(sort::default_id(table))];
+                let updates = vec![Update::AddSortOrder(order.clone()), Update::SetDefaultSortOrder(-1)];
+                (first, updates)
+            })
         })?;
-        if kept {
-            tracing::warn!(name: "sort_order_kept", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?columns, "an Iceberg table was not given the sort order its rows name, because it already had one or evolve schema is off");
-        }
         if set {
             tracing::info!(name: "sort_order_set", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?columns, "an Iceberg table's new files are sorted by the columns its rows name");
+        } else if !sort::is_default(&self.fit.metadata, &order) {
+            tracing::warn!(name: "sort_order_kept", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?columns, "an Iceberg table was not given the sort order its rows name, because it already had one or evolve schema is off");
         }
         Ok(())
     }
@@ -1310,16 +1302,16 @@ impl IcebergCommitter {
     /// whether it did: false when `needed` returns none. A table that needs none as last read is not read again.
     fn change(
         &mut self,
-        mut needed: impl FnMut(&TableMetadata) -> Result<Option<(Vec<Requirement>, Vec<Update>)>, String>,
+        mut needed: impl FnMut(&TableMetadata) -> Option<(Vec<Requirement>, Vec<Update>)>,
     ) -> Result<bool, String> {
-        if needed(&self.fit.metadata)?.is_none() {
+        if needed(&self.fit.metadata).is_none() {
             return Ok(false);
         }
         let mut retry = Retry::new(Instant::now(), self.catalog.stall_after());
         loop {
             // Another writer may have changed the table since it was last read, or an answer was lost.
             self.reload()?;
-            let Some((mut requirements, updates)) = needed(&self.fit.metadata)? else {
+            let Some((mut requirements, updates)) = needed(&self.fit.metadata) else {
                 return Ok(false);
             };
             requirements.push(Requirement::TableUuid(self.fit.metadata.table_uuid.clone()));
@@ -2911,6 +2903,12 @@ mod tests {
                     sort::was_given(&table) || table.properties.contains_key(&format!("{BLOOM_FILTER}a"))
                 };
                 assert_eq!(holds, event != Some(denied), "{listed:?}");
+                if holds {
+                    // With the table gone, a catalog that was asked would answer with a refusal.
+                    let gone = fake.lock().table.take();
+                    assert!(asked(&mut table, &listed).is_empty(), "the table has {listed:?}");
+                    fake.lock().table = gone;
+                }
                 let files = [file(&table, &[], 1)];
                 table.commit(&files).unwrap();
             }
@@ -2975,6 +2973,22 @@ mod tests {
                 assert!(order_of(&fake).is_empty());
             }
         }
+    }
+
+    /// The order may come from rows of another record type than the one the table is created for.
+    #[test]
+    fn a_table_whose_record_lacks_a_column_of_the_sort_order_is_created_unsorted() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let config = IcebergDestinationConfig {
+            listed: sorted_by(&["a", "b"]),
+            ..config(&url, &[])
+        };
+        let mut table = committer(&url, &config, &st(&[("a", DataType::Str)]), &Arc::new(InMemory::new()));
+        assert_eq!(asked(&mut table, &config.listed), ["sort_order_not_set"]);
+        assert!(order_of(&fake).is_empty());
+        let files = [file(&table, &[], 1)];
+        table.commit(&files).unwrap();
     }
 
     /// Two workers that open one table name different orders: the first to commit gives it, and the other keeps that.
