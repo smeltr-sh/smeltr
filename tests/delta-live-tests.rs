@@ -20,6 +20,7 @@ use smeltr::io::settings::{
     AccessKey, AwsSignIn, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef, TableChanges,
 };
 use smeltr::io::{Destination, OwnedRecord};
+use smeltr::plan::compile::Plan;
 
 const BUCKET: &str = "delta-live";
 
@@ -39,6 +40,61 @@ fn stored(name: &str) -> SecretRef {
         name: name.to_string(),
         version: 1,
     }
+}
+
+/// A destination writing `plan`'s record to the table at `root` in the bucket at `s3`.
+fn s3_table(s3: &str, root: &str, partition_by: &[&str], plan: &Plan) -> Box<dyn Destination> {
+    let config = DeltaDestinationConfig {
+        other_keys: Default::default(),
+        changes: TableChanges::ALL,
+        location: format!("s3://{BUCKET}/{root}"),
+        unity_catalog: None,
+        partition_by: partition_by.iter().map(|t| t.to_string()).collect(),
+        storage: S3Access {
+            region: Some("us-east-1".to_string()),
+            endpoint: Some(s3.to_string()),
+            auth_endpoint: None,
+            sign_in: AwsSignIn::Key(AccessKey {
+                id: stored("key-id"),
+                secret: stored("key"),
+            }),
+        },
+        compression: Compression::Zstd(3),
+        in_flight: 2,
+        max_object_bytes: 1024 * 1024,
+        file_interval: Duration::from_secs(60),
+    };
+    let mut secrets = HeldSecrets::default();
+    secrets.set_stored([
+        ("key-id".to_string(), 1, "test".to_string()),
+        ("key".to_string(), 1, "test".to_string()),
+    ]);
+    let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
+    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), harness::record(plan))]);
+    smeltr::io::build_destination(
+        &crate::harness::destination(DestinationKind::Delta(config)),
+        &crate::harness::queue_account(),
+        metrics,
+        &secrets,
+        Some(&records),
+    )
+    .expect("built")
+}
+
+/// `texts` as egress hands them over, each of `plan`'s one record type.
+fn rows(plan: &Plan, texts: &[&str]) -> Vec<OwnedRecord> {
+    let chunk = harness::cut(plan, texts);
+    (0..texts.len() as u32)
+        .map(|row| OwnedRecord {
+            payload: smeltr::plan::config::Payload::Record,
+            columns: Some(Columns {
+                chunk: chunk.clone(),
+                row,
+            }),
+            record_of: Some(smeltr::io::RecordOf::Route(0)),
+            ..OwnedRecord::default()
+        })
+        .collect()
 }
 
 /// Opens the table `rows` write, hands them over as batch `batch`, commits, and waits until the commit lands.
@@ -101,59 +157,9 @@ fn live_rows_are_committed_to_a_delta_log_it_creates() {
             0,
             "host: str; n: i64; Object.assign($, json(_raw));",
         )]);
-        let record = harness::record(&plan);
-        let config = DeltaDestinationConfig {
-            other_keys: Default::default(),
-            changes: TableChanges::ALL,
-            location: format!("s3://{BUCKET}/{root}"),
-            unity_catalog: None,
-            partition_by: vec!["host".to_string()],
-            storage: S3Access {
-                region: Some("us-east-1".to_string()),
-                endpoint: Some(s3.to_string()),
-                auth_endpoint: None,
-                sign_in: AwsSignIn::Key(AccessKey {
-                    id: stored("key-id"),
-                    secret: stored("key"),
-                }),
-            },
-            compression: Compression::Zstd(3),
-            in_flight: 2,
-            max_object_bytes: 1024 * 1024,
-            file_interval: Duration::from_secs(60),
-        };
-        let mut secrets = HeldSecrets::default();
-        secrets.set_stored([
-            ("key-id".to_string(), 1, "test".to_string()),
-            ("key".to_string(), 1, "test".to_string()),
-        ]);
-        let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-        let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
-        let build = || {
-            smeltr::io::build_destination(
-                &crate::harness::destination(DestinationKind::Delta(config.clone())),
-                &crate::harness::queue_account(),
-                metrics.clone(),
-                &secrets,
-                Some(&records),
-            )
-            .expect("built")
-        };
+        let build = || s3_table(s3, &root, &["host"], &plan);
         let mut d = build();
-        let rows = |texts: &[&str]| {
-            let chunk = harness::cut(&plan, texts);
-            (0..texts.len() as u32)
-                .map(|row| OwnedRecord {
-                    payload: smeltr::plan::config::Payload::Record,
-                    columns: Some(Columns {
-                        chunk: chunk.clone(),
-                        row,
-                    }),
-                    record_of: Some(smeltr::io::RecordOf::Route(0)),
-                    ..OwnedRecord::default()
-                })
-                .collect::<Vec<_>>()
-        };
+        let rows = |texts: &[&str]| rows(&plan, texts);
         deliver(
             d.as_mut(),
             1,
@@ -611,4 +617,51 @@ fn live_a_source_sends_what_trino_changes_in_a_table() {
         assert_eq!(ids(&last), [6, 7], "{case}: {last:?}");
         query(&format!("DROP TABLE delta.source.{table}"));
     }
+}
+
+/// Twenty workers start on a table that is not there yet, and later a configuration that adds a column reaches ten
+/// more while ten of the first still commit. A log takes one commit at a time, so each worker's lands after others' do.
+#[test]
+fn live_twenty_workers_create_a_table_change_it_and_commit_at_once() {
+    live::each_s3(
+        "live_twenty_workers_create_a_table_change_it_and_commit_at_once",
+        |s3| {
+            live::bucket(s3, BUCKET);
+            let root = unique("shared");
+            let plan = |fields: &str| {
+                harness::compile_ok(vec![harness::code(
+                    0,
+                    &format!("{fields} Object.assign($, json(_raw));"),
+                )])
+            };
+            let (narrow, wide) = (plan("n: i64;"), plan("n: i64; host: str;"));
+            let open = |plan: &Plan| s3_table(s3, &root, &[], plan);
+
+            let first = harness::at_once(0..20, |_| open(&narrow));
+            let first = harness::at_once(first, |mut d| {
+                deliver(d.as_mut(), 1, rows(&narrow, &[r#"{"n":1}"#]));
+                d
+            });
+            harness::at_once(
+                first.into_iter().take(10).map(Some).chain((0..10).map(|_| None)),
+                |running| match running {
+                    Some(mut d) => deliver(d.as_mut(), 2, rows(&narrow, &[r#"{"n":2}"#])),
+                    None => {
+                        let mut d = open(&wide);
+                        deliver(d.as_mut(), 1, rows(&wide, &[r#"{"n":3,"host":"a"}"#]));
+                    }
+                },
+            );
+
+            let versions = keys(s3, &format!("{root}/_delta_log/"))
+                .into_iter()
+                .filter(|k| k.ends_with(".json"))
+                .count() as u64;
+            let files = (0..versions)
+                .flat_map(|v| commit(s3, &root, v))
+                .filter(|a| a.get("add").is_some())
+                .count();
+            assert_eq!(files, 40, "every row once, one to a file");
+        },
+    );
 }

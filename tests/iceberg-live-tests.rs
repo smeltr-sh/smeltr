@@ -463,3 +463,42 @@ fn live_a_source_sends_what_trino_changes_in_a_table() {
         query(&format!("DROP TABLE {table}"));
     }
 }
+
+/// Twenty workers start on a table that is not there yet, and later a configuration that adds a column reaches ten
+/// more while ten of the first still commit. A table takes one commit at a time, so each worker's lands after others'
+/// do.
+#[test]
+fn live_twenty_workers_create_a_table_change_it_and_commit_at_once() {
+    let name = "live_twenty_workers_create_a_table_change_it_and_commit_at_once";
+    let Some(polaris) = live::polaris(name) else { return };
+    let namespace = harness::unique("smeltr");
+    polaris.make_namespace(std::slice::from_ref(&namespace));
+    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
+    let plan = |fields: &str| {
+        harness::compile_ok(vec![harness::code(
+            0,
+            &format!("{fields} Object.assign($, json(_raw));"),
+        )])
+    };
+    let (narrow, wide) = (plan("n: i64;"), plan("n: i64; host: str;"));
+    let open = |plan: &Plan| open(&polaris, writer.clone(), &namespace, "shared", &[], plan);
+
+    let first = harness::at_once(0..20, |_| open(&narrow));
+    let first = harness::at_once(first, |mut d| {
+        deliver(d.as_mut(), 1, rows(&narrow, &[r#"{"n":1}"#]));
+        d
+    });
+    harness::at_once(
+        first.into_iter().take(10).map(Some).chain((0..10).map(|_| None)),
+        |running| match running {
+            Some(mut d) => deliver(d.as_mut(), 2, rows(&narrow, &[r#"{"n":2}"#])),
+            None => {
+                let mut d = open(&wide);
+                deliver(d.as_mut(), 1, rows(&wide, &[r#"{"n":3,"host":"a"}"#]));
+            }
+        },
+    );
+
+    let table = polaris.table(std::slice::from_ref(&namespace), "shared");
+    assert_eq!(summary(&table)["total-records"], "40", "every row once");
+}
