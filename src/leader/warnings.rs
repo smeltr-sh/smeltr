@@ -2384,8 +2384,7 @@ const FOLDS: &[Fold] = &[
 ];
 
 /// Log lines, by class and type, whose warning a catalog warning already gives in full, reason and all, read off
-/// the heartbeat. They raise nothing of their own and tell nothing on it: their `subject` is the positional id,
-/// which no catalog warning is named by.
+/// the heartbeat. They raise nothing of their own and tell nothing on it.
 const REPEATED: &[(&str, &str)] = &[
     ("pipelines", "source_blocked"),
     ("pipelines", "source_error"),
@@ -5354,7 +5353,13 @@ mod tests {
     #[test]
     fn a_repeated_line_raises_nothing() {
         let store = RegistryStore::open(Path::new(":memory:")).unwrap();
-        for (seq, (class, kind)) in (0..).zip(REPEATED) {
+        let repeated = [
+            ("pipelines", "source_blocked"),
+            ("pipelines", "source_error"),
+            ("pipelines", "rows_rejected"),
+            ("sources", "receiver_not_bound"),
+        ];
+        for (seq, (class, kind)) in (0..).zip(repeated) {
             let mut event = log_event(seq, NOW - 60_000, "warn", "a source error");
             event.class = Some(class.to_string());
             event.r#type = kind.to_string();
@@ -5362,9 +5367,6 @@ mod tests {
         }
 
         assert!(log_warnings(&store).is_empty());
-        for line in [("pipelines", "source_error"), ("sources", "receiver_not_bound")] {
-            assert!(REPEATED.contains(&line), "{line:?}");
-        }
     }
 
     #[test]
