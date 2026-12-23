@@ -65,10 +65,13 @@
   <h2 id="gui">Read them in the GUI</h2>
   <ul>
     <li>
-      <strong>Status → Logs</strong> shows the fleet's logs, newest first. Choose levels, a worker,
-      a worker group, a class, a type, a service, or text in the message. A level is not a minimum:
-      choose <code>error</code> and <code>warn</code> to see both. Select a row's fields to open them.
-      The filters are in the page's address, so you can share a view as a link.
+      <strong>Status → Logs</strong> shows the fleet's logs, newest first. Choose the levels to
+      show. A level is not a minimum: choose <code>error</code> and <code>warn</code> to see both.
+      In the search box, enter text from the message, or terms such as
+      <code>worker:w-1 class:sources</code>. The terms are <code>worker:</code>,
+      <code>group:</code>, <code>source:</code>, <code>pipeline:</code>, <code>destination:</code>,
+      <code>class:</code>, <code>type:</code> and <code>service:</code>. Select a row's fields to
+      open them. The filters are in the page's address, so you can share a view as a link.
     </li>
     <li>
       <strong>Status</strong> shows Rows in and out, Errors and Furthest from normal, from the metrics
