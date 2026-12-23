@@ -67,12 +67,12 @@
   }
   afterNavigate(async () => {
     const asked = new URLSearchParams(location.search).get('release') ?? '';
-    const address = location.href;
+    const address = location.pathname + location.search;
     const opened = await opening(asked, location.hash.slice(1), releases, (release) =>
       recorded[`/src/lib/api-releases/${release}.json`](),
     );
     // The reader has moved on while the release loaded.
-    if (location.href !== address) return;
+    if (location.pathname + location.search !== address) return;
     // The site's search and permalinks can link to an operation the newest release does not have yet.
     if (opened.release === unreleased && asked !== unreleased && releases.length)
       return goto(`?release=${unreleased}${location.hash}`, { replace: true, reset: false });
