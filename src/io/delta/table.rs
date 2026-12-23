@@ -3527,7 +3527,7 @@ mod tests {
     }
 
     #[test]
-    fn compaction_leaves_the_files_of_a_table_whose_every_column_is_a_partition_column() {
+    fn compaction_keeps_the_rows_of_a_table_whose_every_column_is_a_partition_column() {
         let table = Table::new();
         let mut committer = table.open(&st(&[("p", DataType::Str)]), &["p"]).unwrap();
         committer.rewrites = Some(Rewrites {
@@ -3544,8 +3544,15 @@ mod tests {
             .snapshot
             .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
 
-        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(0));
-        assert!(table.commit(3).is_none(), "the two files hold their rows");
+        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        let actions = table.commit(3).unwrap();
+        let path = Path::from(format!("tbl/{}", adds(&actions)[0]["path"].as_str().unwrap()));
+        let bytes = table
+            .runtime
+            .block_on(async { table.store.inner.get(&path).await.unwrap().bytes().await })
+            .unwrap();
+        let file = ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+        assert_eq!(file.metadata().file_metadata().num_rows(), 2);
     }
 
     #[test]

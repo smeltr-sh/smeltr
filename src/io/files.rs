@@ -28,8 +28,8 @@
 //!
 //! Every open file closes at the commit, so the batches a commit completes are exactly the ones delivered before it
 //! began. The commit happens when the interval has passed since the last one, when the bytes held since the last one
-//! reach [`commit_at`] of the egress budget, or once the destination is told to finish. The first interval is shorter by
-//! [`FileConfig::head_start`].
+//! reach [`commit_at`] of the egress budget, or once the destination is told to finish. The first interval is shorter
+//! by [`FileConfig::head_start`].
 
 use crate::io::settings::{Compression, DestinationConfig, GzipLevel};
 use crate::memory_bank::MemoryAccount;

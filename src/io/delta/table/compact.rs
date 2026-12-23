@@ -148,20 +148,15 @@ impl DeltaMaintainer {
                 live,
             ));
         }
-        // The table's columns, in its order, as its files hold them. A partition column's values are in the log, and
-        // in each file too when the table materializes them. A file another writer wrote may not hold them.
+        // The table's columns, in its order, partition columns too, as the destination's own files hold them. A file
+        // another writer wrote may lack a partition column, so that column's value is taken from the log.
         let partitions = &fit.snapshot.metadata.partition_columns;
-        let materialized = (fit.snapshot.protocol.writer_features.iter().flatten())
-            .any(|f| ["materializePartitionColumns", "icebergCompatV2"].contains(&f.as_str()));
         let values = &group[0].0.partition_values;
         let mut initial = HashMap::new();
         let mut fields = Vec::new();
         for column in fit.schema.fields.iter() {
             let field = file_field(column)?;
             if partitions.contains(&column.name) {
-                if !materialized {
-                    continue;
-                }
                 let value = values.get(column.physical_name()).cloned().flatten();
                 let parsed = partition_value(value.as_deref(), field.data_type())
                     .map_err(|e| format!("the partition value of {}: {e}", column.name))?;
@@ -171,10 +166,6 @@ impl DeltaMaintainer {
         }
         for name in [&row_id, &row_version].into_iter().flatten() {
             fields.push(Field::new(name, Arrow::Int64, true));
-        }
-        // A Parquet file of no columns holds no rows, so the group's rows would be lost.
-        if fields.is_empty() {
-            return Ok(false);
         }
         let schema = Arc::new(ArrowSchema::new(fields));
         let at = |name: &Option<String>| name.as_ref().and_then(|n| schema.index_of(n).ok());

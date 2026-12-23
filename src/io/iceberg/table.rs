@@ -915,7 +915,8 @@ impl Committer for IcebergCommitter {
         // Judged before the table is read again: a table holds files of its earlier specs, so files of a spec that was
         // just replaced still commit. Rows written after the table is reopened go by its current default spec.
         let respecified = self.fit.metadata.default_spec_id != self.fit.spec.spec_id;
-        // Other writers may have committed since the table was last read, and a commit lands only on its newest snapshot.
+        // Other writers may have committed since the table was last read, and a commit lands only on its newest
+        // snapshot.
         self.reload().map_err(CommitError::Transient)?;
         if self.landed() {
             tracing::debug!(name: "commit_found", target: "destinations", destination = %self.subject, table = %self.config.table, "a commit whose answer was lost had landed");
