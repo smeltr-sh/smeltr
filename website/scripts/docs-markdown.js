@@ -199,7 +199,7 @@ function sections(page) {
 const all = pages();
 for (const page of all) {
   for (const [, path, place] of page.markdown.matchAll(/\]\((\/docs[^)#]*)?#([^)]+)\)/g)) {
-    if (!all.find((p) => p.path === (path ?? page.path)).places.includes(place))
+    if (!all.find((p) => p.path === (path ?? page.path))?.places.includes(place))
       throw new Error(`${page.path} links to ${path ?? ''}#${place}, not a heading or a startup setting`);
   }
 }
