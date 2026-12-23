@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { byCategory, type Connection, type SourceGroup } from '#lib/connections.ts';
+  import { byCategory, type Connection, type SourceGroup } from '#lib/docs-nav/connections.ts';
   /** A step has no category: its index is one table with no heading. */
   type Entry = Omit<Connection, 'category'> & { category?: string };
   /** `groups` orders the categories and gives each heading its anchor and help. Without it, they are in order of

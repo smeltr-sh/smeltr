@@ -12,6 +12,7 @@
   import Ticked from './Ticked.svelte';
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import StateMark from './StateMark.svelte';
+  import { follow, SITE } from './docs.svelte';
   import { reported, unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
   import InlineSaveBar from './InlineSaveBar.svelte';
@@ -862,7 +863,7 @@
             {#if cover.loopback}
               Public authorities don't issue certificates for {cover.loopback}. To use a public
               certificate, see
-              <a href="https://smeltr.sh/docs/certificates#names" target="_blank" rel="noopener"
+              <a href="{SITE}/docs/certificates#names" onclick={follow}
                 >Names a certificate must cover</a
               >.
             {/if}

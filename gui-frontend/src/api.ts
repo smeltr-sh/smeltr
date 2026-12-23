@@ -3025,6 +3025,8 @@ export interface WarningDto {
     | 'certificate';
   /** Unique only within `group`, not fleet-wide -- a worker's own id is the exception. */
   subjectId: string;
+  /** What a reader calls the subject, where that is not `subjectId`: a pipeline's name. */
+  subjectName?: string;
   /** Which group this is about, or null where there is none to report -- an enrolled worker
    * that never heartbeated has never said which group it belongs to. */
   group: string | null;
@@ -6406,4 +6408,38 @@ export function branchSchemaFindings(
  * receiver's sender fingerprints take, and a syslog sender pins. */
 export function shownFingerprint(fingerprint: string): string {
   return `sha-256:${(fingerprint.toUpperCase().match(/../g) ?? []).join(':')}`;
+}
+
+// -- the docs ---------------------------------------------------------------
+
+/** One heading's Markdown, or the page's opening (`level` 1, no `id`). */
+export interface DocsSectionDto {
+  id: string;
+  level: number;
+  heading: string;
+  text: string;
+}
+
+export interface DocsPageDto {
+  path: string;
+  title: string;
+  sections: DocsSectionDto[];
+}
+
+/** A section a search matched. `section` is the id to open it at, empty for the page's opening. */
+export interface DocsHitDto {
+  path: string;
+  title: string;
+  section: string;
+  heading: string;
+  /** Markdown, cut around the first word that matched. */
+  snippet: string;
+}
+
+export function docsPage(path: string): Promise<DocsPageDto> {
+  return readJson(`/api/docs/page?whole=true&path=${encodeURIComponent(path)}`);
+}
+
+export async function searchDocs(query: string): Promise<DocsHitDto[]> {
+  return (await readJson<{ hits: DocsHitDto[] }>(`/api/docs?q=${encodeURIComponent(query)}`)).hits;
 }

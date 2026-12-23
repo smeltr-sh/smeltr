@@ -59,11 +59,16 @@ impl Swung {
     }
 }
 
+/// The middle one of `speeds`, or the faster of the middle two; `None` when `speeds` is empty.
+fn median(speeds: &[f64]) -> Option<f64> {
+    let mut sorted = speeds.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    sorted.get(sorted.len() / 2).copied()
+}
+
 /// The slice of `slices`, each a timed slice's speed, furthest from their median, if it is past `SLICE_WITHIN` of it.
 pub(crate) fn swung(slices: &[f64]) -> Option<Swung> {
-    let mut sorted = slices.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let median = *sorted.get(sorted.len() / 2)?;
+    let median = median(slices)?;
     // A slice that moved while the median slice moved nothing is as far off as a slice can be.
     let off = |s: f64| {
         if median > 0.0 {
@@ -90,20 +95,19 @@ pub(crate) fn swung(slices: &[f64]) -> Option<Swung> {
 pub(crate) const FIRST_ROWS: u64 = 100_000;
 
 /// What a run gives a later run of its case to size its input by: it read `rate` input records a second after a warm-up
-/// of `warm`. A run whose input ran out records the fastest speed it reached, and `WARM` as `warm`, so the later run is
-/// sized for the short warm-up.
+/// of `warm`. A run whose input ran out records the speed it sustained, and `WARM` as `warm`, so the later run is sized
+/// for the short warm-up.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Speed {
     pub rate: f64,
     pub warm: Duration,
 }
 
-/// The records a finite input holds for a run on `cores`, from `last`, an earlier run of the same case and the cores it
-/// had: what [`seeded`] gives at its speed scaled to these cores, and `FIRST_ROWS` with no run before it.
-pub(crate) fn foretold(last: Option<(Speed, usize)>, cores: usize) -> u64 {
-    last.map_or(FIRST_ROWS, |(Speed { rate, warm }, then)| {
-        seeded(rate * cores as f64 / then as f64, warm)
-    })
+/// The records a finite input holds for a run, from `last`, an earlier run of the same case: what [`seeded`] gives at
+/// its speed, and `FIRST_ROWS` with no run before it. The speed is taken as it was, however many cores each run has: an
+/// input too small costs a rerun, and one sized for a scaling the case lacks takes longer to load than to read.
+pub(crate) fn foretold(last: Option<Speed>) -> u64 {
+    last.map_or(FIRST_ROWS, |Speed { rate, warm }| seeded(rate, warm))
 }
 
 /// The records a run reads at `speed` input records a second over a warm-up of `warm` plus one `STEADY` window and
@@ -113,18 +117,17 @@ pub(crate) fn seeded(speed: f64, warm: Duration) -> u64 {
 }
 
 /// The extra share of records a finite input holds beyond what its speed gives over its run, since a run can outlast
-/// or outpace that: each slice ends on the first poll after `SLICE`, and a run on fewer cores than the run it was
-/// scaled from does more on each core than scaling by cores gives.
+/// or outpace that: each slice ends on the first poll after `SLICE`, and no two runs go at one speed.
 const SEEDED_MARGIN: f64 = 1.25;
 
 /// The size of the input `run` reruns on after its finite input of `rows` ran out before its clock stopped on try
-/// `tries`. It is `sized` of [`seeded`] at the fastest speed the run `reached`. The first rerun sizes for `WARM`, or
+/// `tries`. It is `sized` of [`seeded`] at the speed the run `sustained`. The first rerun sizes for `WARM`, or
 /// for `MOST_WARM` if `WARM` gives no more than `rows`. The second sizes for `MOST_WARM`. It fails on a third try, or
 /// when the rerun would hold no more than `rows`.
 pub(crate) fn again(
     run: &str,
     tries: usize,
-    reached: f64,
+    sustained: f64,
     rows: u64,
     sized: impl Fn(u64) -> u64,
 ) -> Result<u64, String> {
@@ -135,31 +138,31 @@ pub(crate) fn again(
         ));
     }
     (warms[tries - 1..].iter())
-        .map(|warm| sized(seeded(reached, *warm)))
+        .map(|warm| sized(seeded(sustained, *warm)))
         .find(|more| *more > rows)
         .ok_or_else(|| {
             format!(
-                "{run}'s input of {rows} records ran out before its clock stopped, and the speed it reached, \
-                 {reached:.0} records/s, would not hold more records"
+                "{run}'s input of {rows} records ran out before its clock stopped, and the speed it sustained, \
+                 {sustained:.0} records/s, would not hold more records"
             )
         })
 }
 
-/// The speed a run whose input ran out reports: its fastest window (`reached`), or if more, the records it delivered
+/// The speed a run whose input ran out reports: its median window's (`sustained`), or if more, the records it delivered
 /// per second over the whole run (`records` over `took`). An input can run out before its first window starts, as when
 /// one stored object holds it all.
-pub(crate) fn ran_out_at(reached: f64, records: f64, took: Duration) -> f64 {
-    reached.max(records / took.as_secs_f64())
+pub(crate) fn ran_out_at(sustained: f64, records: f64, took: Duration) -> f64 {
+    sustained.max(records / took.as_secs_f64())
 }
 
 /// How a run ended: timed for `TIMED`, giving `T`, or out of input before its clock stopped, which leaves no speed to
 /// report.
 pub(crate) enum Ran<T> {
     Timed(T),
-    /// What [`ran_out_at`] gives: the speed of the fastest window, or of the whole run if that is faster, in input
+    /// What [`ran_out_at`] gives: the speed of the median window, or of the whole run if that is faster, in input
     /// records a second.
     RanOut {
-        reached: f64,
+        sustained: f64,
     },
 }
 
@@ -191,8 +194,8 @@ pub(crate) struct Clocked<S> {
     pub swung: Option<Swung>,
     /// Its input ran out before its clock stopped.
     pub ran_out: bool,
-    /// Its fastest window or slice, in input records a second.
-    pub reached: f64,
+    /// The speed of its median window or slice, or of its timing if that is faster, in input records a second.
+    pub sustained: f64,
     pub from: S,
     pub to: S,
 }
@@ -226,11 +229,11 @@ pub(crate) fn clock<S>(
         crate::enough_disk(run);
         (count() - from) as f64 / gauge.kept / at.elapsed().as_secs_f64()
     };
-    let (mut reached, mut before) = (0.0_f64, None);
+    let (mut speeds, mut before) = (Vec::new(), None);
     let mut held = gauge.held.map(|read| read());
     let mut ran_out = loop {
         let now = speed(STEADY, &mut *each);
-        reached = reached.max(now);
+        speeds.push(now);
         if !left() {
             break true;
         }
@@ -258,20 +261,20 @@ pub(crate) fn clock<S>(
             Some(interval) => ran_out = commit(run, count, interval, &left, &mut *each),
             None => {
                 let now = speed(SLICE, &mut *each);
-                reached = reached.max(now);
                 ran_out = !left();
                 slices.push(now);
             }
         }
     }
     let (wall, records, to) = (at.elapsed(), count() - counted, snapshot());
+    speeds.extend(&slices);
     Clocked {
         began,
         warm: at - began,
         records,
         swung: swung(&slices),
         ran_out,
-        reached: reached.max(records as f64 / gauge.kept / wall.as_secs_f64()),
+        sustained: (median(&speeds).unwrap_or(0.0)).max(records as f64 / gauge.kept / wall.as_secs_f64()),
         from,
         to,
     }
@@ -368,12 +371,12 @@ impl Sweep {
                         // `max_by_key` returns the last of equal keys, so this is the subject's last run at these
                         // threads, or else its last run at any.
                         let runs = speeds.iter().filter(|p| p.0 == (c, i));
-                        let last = runs.max_by_key(|p| p.1 == n).map(|p| (p.2, p.1));
-                        let mut records = sized(s, foretold(last, n));
+                        let last = runs.max_by_key(|p| p.1 == n).map(|p| p.2);
+                        let mut records = sized(s, foretold(last));
                         let named = name(s, n, round);
                         let mut tries = 0;
                         let result = loop {
-                            // A rerun is a run of its own, with its own topic, table or bucket and its own group:
+                            // A rerun is a run of its own, with its own topic or bucket and its own group:
                             // the last run's engine was stopped without leaving its group, and Kafka refuses a commit
                             // to a group that still has members.
                             let run = match tries {
@@ -381,20 +384,20 @@ impl Sweep {
                                 _ => format!("{named}-{tries}"),
                             };
                             tries += 1;
-                            let reached = match time(s, &run, records, n) {
+                            let sustained = match time(s, &run, records, n) {
                                 Ok(Ran::Timed(t)) => {
                                     speeds.extend(t.speed().map(|speed| ((c, i), n, speed)));
                                     break Ok(t);
                                 }
-                                Ok(Ran::RanOut { reached }) => reached,
+                                Ok(Ran::RanOut { sustained }) => sustained,
                                 Err(why) => break Err(why),
                             };
                             let speed = Speed {
-                                rate: reached,
+                                rate: sustained,
                                 warm: WARM,
                             };
                             speeds.push(((c, i), n, speed));
-                            match again(&run, tries, reached, records, |more| sized(s, more)) {
+                            match again(&run, tries, sustained, records, |more| sized(s, more)) {
                                 Ok(more) => {
                                     println!("{run}: ran out of {records} records, again on {more}");
                                     records = more;
@@ -425,8 +428,8 @@ mod tests {
 
     /// A sweep runs a case's subjects one after another at each thread count, and its next round runs the thread counts
     /// the other way from the case's next subject. Each run's input is sized by what the subject's last run at this
-    /// run's thread count gave, or else by its last run at any, scaled to this run's thread count; a run whose input
-    /// ran out runs again under a name of its own; and a run that fails ends as it failed.
+    /// run's thread count gave, or else by its last run at any; a run whose input ran out runs again under a name of
+    /// its own; and a run that fails ends as it failed.
     #[test]
     fn a_sweep_runs_each_subject_in_turn_sized_by_its_last_run() {
         let sweep = Sweep {
@@ -441,10 +444,10 @@ mod tests {
             |s, run, records, n| {
                 ran.push((run.to_string(), records));
                 match (s, n, run) {
-                    (_, _, "a2r0") => Ok(Ran::RanOut { reached: 1_000.0 }),
-                    (_, _, "b4r0") => Ok(Ran::RanOut { reached: 10_000.0 }),
+                    (_, _, "a2r0") => Ok(Ran::RanOut { sustained: 1_000.0 }),
+                    (_, _, "b4r0") => Ok(Ran::RanOut { sustained: 10_000.0 }),
                     ('b', 4, _) => Err(format!("{run} failed")),
-                    // A speed that does not scale with threads, so that scaling one and reusing one differ.
+                    // The case's speed differs at each thread count, so the sizes tell which run set them.
                     _ => Ok(Ran::Timed(if n == 4 { 300.0 } else { 200.0 })),
                 }
             },
@@ -459,8 +462,8 @@ mod tests {
                 ("a2r0", FIRST_ROWS),
                 ("a2r0-1", reran),
                 ("b2r0", FIRST_ROWS),
-                ("a4r0", sized(400.0)),
-                ("b4r0", sized(400.0)),
+                ("a4r0", sized(200.0)),
+                ("b4r0", sized(200.0)),
                 ("b4r0-1", seeded(10_000.0, WARM)),
                 // Its rerun gave nothing, so its last run at these threads is the one that ran out.
                 ("b4r1", seeded(10_000.0, WARM)),
@@ -506,6 +509,27 @@ mod tests {
         assert_eq!(swung(&[1_000.0, 0.0, 0.0]).map(|s| s.slice), Some(1));
     }
 
+    /// A run whose input ran out sustained its median window's speed, not its fastest window's.
+    #[test]
+    fn a_run_that_spikes_sustained_its_median_window() {
+        let began = Instant::now();
+        // 1,000 records a second, but for a jump of 50,000 in the second window.
+        let count = || {
+            let ms = began.elapsed().as_millis() as u64;
+            ms + if ms > 7_000 { 50_000 } else { 0 }
+        };
+        let gauge = Gauge {
+            count: &count,
+            kept: 1.0,
+            most: 61_500,
+            stepped: None,
+            held: None,
+        };
+        let c = clock("spikes", 0, &gauge, &mut || {}, || ());
+        assert!(c.ran_out);
+        assert!((900.0..1_100.0).contains(&c.sustained), "sustained {}", c.sustained);
+    }
+
     /// A window's speed is steady when it is within `STEADY_WITHIN` of the window's before it, and never after a window
     /// that delivered nothing.
     #[test]
@@ -526,16 +550,16 @@ mod tests {
         assert!(!settled(size / 2, size / 2 + size / 10, size));
     }
 
-    /// A finite input holds what an earlier run of the case gives, scaled to its cores: its speed over its warm-up, a
-    /// `STEADY` window and `TIMED`, and `SEEDED_MARGIN` more. The case's first run holds `FIRST_ROWS`.
+    /// A finite input holds what an earlier run of the case gives: its speed over its warm-up, a `STEADY` window and
+    /// `TIMED`, and `SEEDED_MARGIN` more. The case's first run holds `FIRST_ROWS`.
     #[test]
     fn a_finite_input_holds_what_its_last_run_gives() {
-        assert_eq!(foretold(None, 2), FIRST_ROWS);
+        assert_eq!(foretold(None), FIRST_ROWS);
         let timed = Speed {
             rate: 1_000.0,
             warm: Duration::from_secs(60),
         };
-        assert_eq!(foretold(Some((timed, 2)), 4), 237_500);
+        assert_eq!(foretold(Some(timed)), 118_750);
     }
 
     /// A count that moves a file at a time commits once it moves after resting, and a run whose input ran out waits
@@ -553,9 +577,9 @@ mod tests {
         assert!(commit("r", &count, interval, &|| false, &mut || {}));
     }
 
-    /// A run whose finite input ran out before its clock stopped runs again on what `seeded` gives at the fastest
-    /// speed the run reached, over `WARM` and then over `MOST_WARM`; it fails when the rerun would hold no more than
-    /// the input that ran out, or when it ran out on both reruns.
+    /// A run whose finite input ran out before its clock stopped runs again on what `seeded` gives at the speed the
+    /// run sustained, over `WARM` and then over `MOST_WARM`; it fails when the rerun would hold no more than the input
+    /// that ran out, or when it ran out on both reruns.
     #[test]
     fn a_run_whose_input_ran_out_runs_again_twice_on_its_own_speed() {
         let all = |n| n;

@@ -217,6 +217,7 @@ mod tests {
         // Each talks to no outside service.
         const NONE: &[&str] = &[
             "arn",
+            "arrow_values",
             "avro",
             "batch_wait",
             "chunk",

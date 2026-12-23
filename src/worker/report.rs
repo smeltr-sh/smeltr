@@ -487,30 +487,6 @@ pub(crate) fn build_heartbeat_request(
     }
 }
 
-/// Whether a heartbeat body of `bytes` has crossed [`heartbeat::HEARTBEAT_BODY_WARNING`] of
-/// [`heartbeat::HEARTBEAT_BODY_LIMIT`].
-fn heartbeat_body_is_large(bytes: usize) -> bool {
-    bytes as f64 > heartbeat::HEARTBEAT_BODY_LIMIT as f64 * heartbeat::HEARTBEAT_BODY_WARNING
-}
-
-/// Warns once a heartbeat's body has grown past [`heartbeat::HEARTBEAT_BODY_WARNING`] of what the leader will
-/// accept. A window's parts each have their share of the limit; what the beat says of the threads running does not,
-/// so this is the operator's notice of a deployment whose state alone heads toward the limit, well before a beat
-/// is ever refused.
-pub(crate) fn warn_if_heartbeat_body_large(req: &HeartbeatRequest) {
-    let Ok(bytes) = serde_json::to_vec(req) else {
-        return;
-    };
-    if heartbeat_body_is_large(bytes.len()) {
-        tracing::warn!(
-            name: "body_large", target: "heartbeats",
-            bytes = bytes.len(),
-            limit = heartbeat::HEARTBEAT_BODY_LIMIT,
-            "a heartbeat has grown past half of what the leader will accept"
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::worker::tests::beat_from;
@@ -822,21 +798,6 @@ mod tests {
             counted(&third, "capture"),
             3,
             "this process's counts that waited were lost"
-        );
-    }
-
-    /// The boundary `warn_if_heartbeat_body_large` acts on: nothing bounds what a beat says of the threads running,
-    /// so this share of the limit is the only thing standing between silence and an operator's notice.
-    #[test]
-    fn a_heartbeat_body_past_the_warning_share_is_flagged_and_the_share_itself_is_not() {
-        let warn_at = (heartbeat::HEARTBEAT_BODY_LIMIT as f64 * heartbeat::HEARTBEAT_BODY_WARNING) as usize;
-        assert!(
-            !heartbeat_body_is_large(warn_at),
-            "the share itself was already flagged, so the warning fires before its own threshold"
-        );
-        assert!(
-            heartbeat_body_is_large(warn_at + 1),
-            "one byte past the warning share was not flagged"
         );
     }
 

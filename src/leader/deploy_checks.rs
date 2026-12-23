@@ -9,12 +9,12 @@
 //! last failures known stand, so a test still failing after a deploy is not reported as having started again.
 
 use crate::sync::Mutex;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use super::git;
-use crate::config_file::SchemaFinding;
+use crate::config_file::{SHARED_DIR, SchemaFinding};
 
 /// A test that ran and did not produce what it locked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,14 +44,40 @@ pub(crate) struct Findings {
     pub(crate) commit: String,
     /// The groups `commit` holds.
     pub(crate) groups: HashSet<String>,
-    /// The pipelines `commit` declares in `shared/`.
-    pub(crate) shared_pipelines: HashSet<String>,
+    pub(crate) pipelines: PipelineNames,
     pub(crate) not_loading: Vec<NotLoading>,
     /// Each group's schema findings (`LoadedSystem::schema_findings`), with the group.
     pub(crate) schemas: Vec<(String, SchemaFinding)>,
     /// The commit `failing` was found at. Behind `commit` while that commit's tests are still running.
     pub(crate) tests_at: String,
     pub(crate) failing: Vec<FailingTest>,
+}
+
+/// What a reader calls each pipeline, keyed by the area that declares it and then by id. A pipeline the deployed commit
+/// deleted keeps the area and name it last had, for the issues that end with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PipelineNames(pub(crate) HashMap<String, BTreeMap<String, String>>);
+
+impl PipelineNames {
+    /// The area that declares pipeline `id` as `group` runs it, and the pipeline's name. None when neither
+    /// `shared/` nor `group` has a pipeline with that id.
+    pub(crate) fn find(&self, group: Option<&str>, id: &str) -> Option<(&str, &str)> {
+        [Some(SHARED_DIR), group].into_iter().flatten().find_map(|area| {
+            let (area, names) = self.0.get_key_value(area)?;
+            Some((area.as_str(), names.get(id)?.as_str()))
+        })
+    }
+
+    /// Adds each pipeline of `before` that no area here declares.
+    fn keep_deleted(&mut self, before: PipelineNames) {
+        for (area, names) in before.0 {
+            for (id, name) in names {
+                if !self.0.values().any(|now| now.contains_key(&id)) {
+                    self.0.entry(area.clone()).or_default().insert(id, name);
+                }
+            }
+        }
+    }
 }
 
 impl Findings {
@@ -116,9 +142,10 @@ impl DeployChecks {
         }
         state.loading = None;
         // A commit whose groups could not be listed is not known to be clean, so the next reader tries again.
-        let Ok(read) = read else {
+        let Ok(mut read) = read else {
             return state.known.clone();
         };
+        read.pipelines.keep_deleted(std::mem::take(&mut state.known.pipelines));
         state.known = Findings {
             tests_at: std::mem::take(&mut state.known.tests_at),
             failing: std::mem::take(&mut state.known.failing),
@@ -156,17 +183,21 @@ fn read(repo: &Path, commit: &str) -> Result<Findings, git::GitError> {
             }
         }
     }
-    let mut shared = super::tree::TreeFiles::new(repo, commit, crate::config_file::SHARED_DIR);
-    let shared_pipelines = (crate::config_file::read_raw_from(&mut shared)
-        .file
-        .pipelines
-        .into_iter())
-    .map(|p| p.id)
-    .collect();
+    let names_in = |area: String, dir: &str| {
+        let mut files = super::tree::TreeFiles::new(repo, commit, dir);
+        (
+            area,
+            crate::config_file::read_raw_from(&mut files).file.pipeline_names(),
+        )
+    };
+    let pipelines = (groups.iter())
+        .filter_map(|group| Some(names_in(group.clone(), &crate::config_file::group_subtree(group).ok()?)))
+        .chain([names_in(SHARED_DIR.to_string(), SHARED_DIR)])
+        .collect();
     Ok(Findings {
         commit: commit.to_string(),
         groups: groups.into_iter().collect(),
-        shared_pipelines,
+        pipelines: PipelineNames(pipelines),
         not_loading,
         schemas,
         ..Findings::default()
@@ -247,7 +278,7 @@ mod tests {
 
     /// One reading of the deployed commit answers what it holds as well as what is wrong with it.
     #[test]
-    fn the_deployed_commit_s_groups_and_shared_pipelines_come_with_its_findings() {
+    fn the_deployed_commit_s_groups_and_pipeline_names_come_with_its_findings() {
         let data = std::env::temp_dir().join(format!("smeltr-deploy-checks-holds-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         let edits = [
@@ -255,7 +286,11 @@ mod tests {
             ("groups/west/system.json", "not json"),
             (
                 "shared/pipelines/enrich.json",
-                r#"{"id":"enrich","name":"enrich","steps":[]}"#,
+                r#"{"id":"enrich","name":"Enrich","steps":[]}"#,
+            ),
+            (
+                "groups/east/pipelines/p-1.json",
+                r#"{"id":"p-1","name":"Parse logins","steps":[]}"#,
             ),
         ]
         .map(|(path, content)| git::FileEdit {
@@ -266,7 +301,33 @@ mod tests {
 
         let found = DeployChecks::default().findings(&data);
         assert_eq!(found.groups, HashSet::from(["east".to_string(), "west".to_string()]));
-        assert_eq!(found.shared_pipelines, HashSet::from(["enrich".to_string()]));
+        assert_eq!(
+            found.pipelines.find(Some("east"), "p-1"),
+            Some(("east", "Parse logins"))
+        );
+        assert_eq!(found.pipelines.find(Some("west"), "p-1"), None, "another group's");
+        assert_eq!(
+            found.pipelines.find(Some("west"), "enrich"),
+            Some((SHARED_DIR, "Enrich")),
+            "a group runs what shared declares"
+        );
+        assert_eq!(found.pipelines.find(None, "enrich"), Some((SHARED_DIR, "Enrich")));
+    }
+
+    /// An issue that ends because its pipeline was deleted still names it, and a pipeline renamed or moved goes by what
+    /// the deployed commit says.
+    #[test]
+    fn a_deleted_pipeline_keeps_its_name() {
+        let names = |of: &[(&str, &[(&str, &str)])]| {
+            let area = |pairs: &[(&str, &str)]| pairs.iter().map(|(i, n)| (i.to_string(), n.to_string())).collect();
+            PipelineNames(of.iter().map(|(a, pairs)| (a.to_string(), area(pairs))).collect())
+        };
+        let before = names(&[("east", &[("gone", "Old"), ("renamed", "Before"), ("moved", "Moved")])]);
+        let mut now = names(&[("east", &[("renamed", "After")]), (SHARED_DIR, &[("moved", "Moved")])]);
+        now.keep_deleted(before);
+        assert_eq!(now.find(Some("east"), "gone"), Some(("east", "Old")));
+        assert_eq!(now.find(Some("east"), "renamed"), Some(("east", "After")));
+        assert_eq!(now.find(Some("east"), "moved"), Some((SHARED_DIR, "Moved")));
     }
 
     #[test]
