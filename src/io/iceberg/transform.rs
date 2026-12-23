@@ -264,6 +264,24 @@ fn path_text(value: Option<&Literal>, result: &Primitive, transform: &Transform)
     url_encode(&human)
 }
 
+/// The path of the partition of `spec` that holds `values`, as Iceberg's own writer names it: `dt=2026-10-10/host=a`.
+/// `types` has each field's value type and transform. Empty for an unpartitioned table.
+pub(crate) fn partition_path(
+    spec: &PartitionSpec,
+    types: &[(Primitive, Transform)],
+    values: &[Option<Literal>],
+) -> String {
+    let fields = spec.fields.iter().zip(types).zip(values);
+    let segments = fields.map(|((field, (result, transform)), value)| {
+        format!(
+            "{}={}",
+            url_encode(&field.name),
+            path_text(value.as_ref(), result, transform)
+        )
+    });
+    segments.collect::<Vec<_>>().join("/")
+}
+
 /// What a null partition value reads as.
 const NULL: &str = "null";
 
