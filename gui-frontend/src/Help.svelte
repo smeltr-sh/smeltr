@@ -1,6 +1,7 @@
 <!--
   The explainer register (STYLE_GUIDE.md, "Text"): a `?` beside a label
   that opens the long form on demand, in a `Popover`. A warning's mark opens the warning the same way.
+  Under a `?`'s text, Read more opens the docs of where it stands, at the entry for `field` where they have one.
 
   The `?` is a span with a button's role, not a `<button>`: a button is
   labelable, so inside a `<label>` it would become the label's control,
@@ -16,19 +17,24 @@
   import type { Snippet } from 'svelte';
   import Popover from './Popover.svelte';
   import StateMark from './StateMark.svelte';
+  import { docsHere, follow, SITE } from './docs.svelte';
 
   let {
     label,
     warning = false,
+    field,
     children,
   }: {
     label: string;
     /** Shows a warning's mark in place of the `?`; `label` names it. */
     warning?: boolean;
+    /** The setting's name in the file, where the `?` is about one. */
+    field?: string;
     children: Snippet;
   } = $props();
 
   const id = `help-${++seq}`;
+  const path = docsHere();
   let ask: HTMLSpanElement;
   let pop: Popover;
   let open = $state(false);
@@ -61,7 +67,16 @@
   >{#if warning}<StateMark state="warning" size={15} />{:else}?{/if}</span
 >
 <Popover bind:this={pop} bind:open {id} anchor={() => ask}>
-  {@render children()}
+  {@render children()}{#if !warning && path()}
+    <a
+      class="link"
+      href="{SITE}{path()}"
+      onclick={(e) => {
+        follow(e, field);
+        pop.toggle(false);
+      }}>Read more</a
+    >
+  {/if}
 </Popover>
 
 <style>
@@ -84,6 +99,12 @@
     font-weight: 400;
     line-height: 1;
     cursor: help;
+  }
+
+  a {
+    display: block;
+    width: fit-content;
+    margin-top: 0.4rem;
   }
 
   .ask:hover {

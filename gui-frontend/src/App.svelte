@@ -51,7 +51,7 @@
   import Version from './Version.svelte';
   import AgentPanel from './AgentPanel.svelte';
   import DocsPanel from './DocsPanel.svelte';
-  import { docs, docsFor } from './docs.svelte';
+  import { docs, docsFor, provideDocs } from './docs.svelte';
   import ChatIcon from './ChatIcon.svelte';
   import PersonIcon from './PersonIcon.svelte';
   import {
@@ -187,6 +187,7 @@
   let shellShown = $derived(
     asked && reachable && who.authenticated && !who.mustChangePassword && !changingPassword,
   );
+  provideDocs(() => (shellShown ? docsFor(route) : undefined));
   // Behind a sign-in screen the page is not showing, so there is nothing for
   // Escape to leave, and leaving would lose the link that was followed.
   let exit = $derived(shellShown ? exitOf(route, crumbs) : undefined);

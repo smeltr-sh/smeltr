@@ -141,3 +141,94 @@ test('a docs link in the text of a page opens its section', async ({ admin, lead
   await admin.getByRole('link', { name: 'Names a certificate must cover' }).click();
   await expect(admin.locator('#docs-names')).toBeInViewport();
 });
+
+test("Read more under a setting's help opens its entry, beside the form", async ({
+  admin,
+  leader,
+}) => {
+  await goto(admin, leader, '#/build/routes');
+  await admin.getByRole('button', { name: /Add source/ }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'About Pull, all workers' }).click();
+  await dialog.getByRole('link', { name: 'Read more' }).filter({ visible: true }).click();
+  await expect(title(admin, 'Sources')).toBeVisible();
+
+  await dialog.getByRole('button', { name: /^Pull, all workers/ }).click();
+  await dialog.getByRole('button', { name: 'Kafka', exact: true }).click();
+  await dialog.getByRole('button', { name: 'About topics' }).click();
+  await dialog.getByRole('link', { name: 'Read more' }).click();
+  await expect(dialog.getByRole('link', { name: 'Read more' })).toBeHidden();
+  await expect(admin.locator('[id="docs-setting:topics"]')).toBeInViewport();
+  await expect(title(admin, 'Kafka')).not.toBeInViewport();
+  await admin.keyboard.press('Escape');
+  await expect(panel(admin)).toHaveCount(0);
+  await expect(dialog).toBeVisible();
+});
+
+test("Read more under a page's help opens the page's docs", async ({ admin, leader }) => {
+  await goto(admin, leader, '#/admin/secrets');
+  await admin.getByRole('button', { name: 'About Secrets' }).click();
+  await admin.getByRole('link', { name: 'Read more' }).click();
+  await expect(title(admin, 'Secrets & credentials')).toBeInViewport();
+});
+
+test("Read more on the map and on AI agents opens each one's docs", async ({ admin, leader }) => {
+  await goto(admin, leader, '#/map');
+  await admin.getByRole('button', { name: 'About Map', exact: true }).click();
+  await admin.getByRole('link', { name: 'Read more' }).click();
+  await expect(title(admin, 'Map')).toBeInViewport();
+
+  await goto(admin, leader, '#/admin/system/agents');
+  await admin.getByRole('button', { name: 'About AI agents', exact: true }).click();
+  await admin.getByRole('link', { name: 'Read more' }).click();
+  await expect(admin.locator('#docs-turn-on')).toBeInViewport();
+});
+
+test("a step's help and its functions open their docs", async ({ admin, api, leader }) => {
+  await api.put('/api/areas/shared/pipelines/orders?branch=work', {
+    id: 'orders',
+    name: 'orders',
+    steps: [{ type: 'drop', id: 'drop-1', disabled: false, condition: 'false' }],
+  });
+  await goto(admin, leader, '#/build/pipelines/orders');
+  const step = admin.locator('#step-drop-1');
+  await step.getByRole('button', { name: 'Drop drop where false' }).click();
+  await step.getByRole('button', { name: 'About drop when this is true' }).click();
+  await step.getByRole('link', { name: 'Read more' }).click();
+  await expect(admin.locator('[id="docs-setting:condition"]')).toBeInViewport();
+
+  const condition = step.getByRole('textbox', { name: 'drop when this is true' });
+  await condition.fill('isNul');
+  const option = step.getByRole('option', { name: /isNull/ });
+  await option.getByRole('link', { name: 'Docs' }).click();
+  await expect(admin.locator('#docs-isNull')).toBeInViewport();
+  await expect(condition).toHaveValue('isNul');
+});
+
+test("a parser's help opens the entry under its format", async ({ admin, api, leader }) => {
+  await api.put('/api/areas/shared/pipelines/orders?branch=work', {
+    id: 'orders',
+    name: 'orders',
+    steps: [
+      {
+        type: 'parser',
+        id: 'parser-1',
+        disabled: false,
+        input: '_raw',
+        into: '$',
+        filter: 'true',
+        kind: { type: 'keyValue', pairSep: ' ', kvSep: '=', rebuild: true },
+        declared: [{ name: 'user', type: 'str' }],
+      },
+    ],
+  });
+  await goto(admin, leader, '#/build/pipelines/orders');
+  const step = admin.locator('#step-parser-1');
+  await step.getByRole('button', { name: /^Parser/ }).click();
+  await step.getByRole('button', { name: 'About rebuild the line' }).click();
+  await step.getByRole('link', { name: 'Read more' }).filter({ visible: true }).click();
+  const entries = admin.locator('[id="docs-setting:rebuild"]');
+  await expect(entries).toHaveCount(2);
+  await expect(entries.last()).toBeInViewport();
+  await expect(entries.first()).not.toBeInViewport();
+});

@@ -193,8 +193,12 @@
             "prs": [1645]
           },
           {
-            "text": "You can now upgrade an Iceberg table to format version 3 while a destination is writing to it. The first commit after the upgrade may fail. The destination then reads the table again and retries. Before, its commits could keep failing until the worker restarted.",
-            "prs": [1705]
+            "text": "When many workers write to one Iceberg or Delta table, their commits now collide less often. Each worker makes its first timed commit at a random time within `fileIntervalSecs`. When another writer commits first, the worker waits a random time and tries again, for up to `stallAfterSecs`. Before, it tried again immediately, up to 8 times, then wrote its records again. S3, GCS, Azure Blob and SFTP destinations also close their first files at a random time within `fileIntervalSecs`.",
+            "prs": [1707]
+          },
+          {
+            "text": "You can now upgrade an Iceberg table to format version 3 while a destination is writing to it. Before, its commits could keep failing until the worker restarted.",
+            "prs": [1705, 1707]
           }
         ]
       },
@@ -204,6 +208,14 @@
           {
             "text": "You can now read these docs in the GUI, without internet access. Choose Docs in the top bar to open the page about what is on your screen. Choose Docs beside a source's, destination's or step's type to open the page about that type. The panel stays open as you work, and you can search the docs in it.",
             "prs": [1689]
+          },
+          {
+            "text": "Choose Read more in a ? popup to open the docs beside your form or page. A setting's popup opens them at that setting.",
+            "prs": [1692]
+          },
+          {
+            "text": "The docs now have pages about the Map and the AI agent.",
+            "prs": [1702]
           }
         ]
       },
