@@ -193,8 +193,8 @@
             "prs": [1707]
           },
           {
-            "text": "You can now upgrade an Iceberg table to format version 3 while a destination is writing to it. The first commit after the upgrade may fail. The destination then reads the table again and retries. Before, its commits could keep failing until the worker restarted.",
-            "prs": [1705]
+            "text": "You can now upgrade an Iceberg table to format version 3 while a destination is writing to it. Before, its commits could keep failing until the worker restarted.",
+            "prs": [1705, 1707]
           }
         ]
       },
