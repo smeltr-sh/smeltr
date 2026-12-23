@@ -75,9 +75,9 @@ fn parts(group: &ArrayRef) -> Result<[BinaryArray; 2], ArrowError> {
     Ok([part("metadata")?, part("value")?])
 }
 
-/// The variants of `group` as `convert` makes them, but for each the library cannot read, which stays whole. The
-/// library panics on a time past the year 262142, which Parquet and smeltr hold. Err when it cannot read what a
-/// shredded variant holds beside its typed columns.
+/// The variants of `group` as `convert` makes them. One the library cannot read stays whole. The library panics on a
+/// time past the year 262142, which Parquet and smeltr hold. Err when it cannot read what a shredded variant holds
+/// beside its typed columns.
 fn converted(
     group: &ArrayRef,
     convert: impl Fn(&VariantArray) -> Result<VariantArray, ArrowError>,
@@ -91,7 +91,7 @@ fn converted(
     let typed = |row| read.typed_value_column().is_some_and(|typed| typed.is_valid(row));
     if let Some(row) = (0..group.len()).find(|&row| unread.value(row) && typed(row)) {
         return Err(ArrowError::CastError(format!(
-            "the shredded variant of row {row} does not read"
+            "the shredded variant of row {row} cannot be read"
         )));
     }
     let (fields, mut columns, _) = convert(&read)?.into_inner().into_parts();
@@ -524,7 +524,7 @@ pub(crate) mod tests {
                 variant::end(o, object, 2);
             })
         };
-        // The year 294247 is past the last the library's time holds, and Parquet holds it.
+        // The year 294247 is past the last year the library's time type holds, and Parquet holds it.
         let rows = [object(1, 0), object(2, i64::MAX), object(3, i64::MIN)];
         let (metadata, value): (Vec<_>, Vec<_>) = rows.iter().map(|b| encode(Encoded::check(b))).unzip();
         let column =
@@ -559,7 +559,7 @@ pub(crate) mod tests {
         }
         assert!(whole.is_null(3));
 
-        // Beside typed columns, which would be lost if it stayed whole, it is refused.
+        // One with typed columns beside it is refused, as keeping it whole would lose them.
         let (fields_of, mut columns, nulls) = shredded.as_struct().clone().into_parts();
         let (at, field) = fields_of.find("value").unwrap();
         let unread = column(&[value[1].clone(), value[1].clone(), value[1].clone()]);
