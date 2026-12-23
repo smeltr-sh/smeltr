@@ -8,6 +8,7 @@ use crate::io::table_source::{self, SourceTable};
 use crate::io::{DecodedBatch, SourceRecord};
 use crate::plan::fields::SourceMeta;
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::session::{Admitted, Captures, RawAt, RawCapture};
 
@@ -195,11 +196,15 @@ pub fn run_cold_capture(
     drive(&cold, source.as_mut(), &meta, writers, &metrics, None);
 }
 
+/// How long a server is given to offer its key: less than the form that asked waits, so the form hears of a server that
+/// does not answer.
+const KEY_WITHIN: Duration = Duration::from_secs(15);
+
 /// Reports the key `server` offers. It needs no credential, since it hangs up before signing in.
 fn read_host_key(cold: &Cold, server: &crate::config_file::SftpAccessDto) {
     let read = u16::try_from(server.port)
         .map_err(|e| e.to_string())
-        .and_then(|port| crate::io::sftp::server_key(server.host.trim(), port));
+        .and_then(|port| crate::io::sftp::server_key(server.host.trim(), port, KEY_WITHIN));
     match read {
         Ok(key) => {
             cold.captures.offered_key(cold.admitted, key);

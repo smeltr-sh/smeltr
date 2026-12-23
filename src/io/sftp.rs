@@ -101,28 +101,24 @@ impl client::Handler for Pinned {
 
     async fn check_server_key(&mut self, offered: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
         match offered {
-            PublicKeyOrCertificate::PublicKey { key, .. } => {
-                if self
-                    .0
-                    .as_ref()
-                    .is_some_and(|pinned| pinned.key_data() == key.key_data())
-                {
-                    Ok(true)
-                } else {
-                    Err(Unconnected::OtherKey(key.clone()))
-                }
+            PublicKeyOrCertificate::PublicKey { key, .. }
+                if self.0.as_ref().map(PublicKey::key_data) == Some(key.key_data()) =>
+            {
+                Ok(true)
             }
+            PublicKeyOrCertificate::PublicKey { key, .. } => Err(Unconnected::OtherKey(key.clone())),
             PublicKeyOrCertificate::Certificate(_) => Ok(false),
         }
     }
 }
 
-/// The key the server at `host` and `port` offers. It hangs up once it has the key, so nothing signs in. Blocking.
-pub(crate) fn server_key(host: &str, port: u16) -> Result<HostKey, String> {
+/// The key the server at `host` and `port` offers `within` that long. It hangs up once it has the key, so nothing signs
+/// in. Blocking.
+pub(crate) fn server_key(host: &str, port: u16, within: Duration) -> Result<HostKey, String> {
     let runtime = super::objects::runtime().map_err(|e| e.to_string())?;
     let connected = runtime.block_on(async {
         let connecting = client::connect(Arc::default(), (host, port), Pinned(None));
-        tokio::time::timeout(CONNECT_TIMEOUT, connecting).await
+        tokio::time::timeout(within, connecting).await
     });
     match connected {
         Ok(Err(Unconnected::OtherKey(key))) => Ok(HostKey {
@@ -133,7 +129,7 @@ pub(crate) fn server_key(host: &str, port: u16) -> Result<HostKey, String> {
         }),
         Ok(Err(Unconnected::Failed(e))) => Err(format!("{host}:{port}: {e}")),
         Ok(Ok(_)) => Err(format!("{host}:{port} offered no host key")),
-        Err(_) => Err(format!("{host}:{port}: no connection within {CONNECT_TIMEOUT:?}")),
+        Err(_) => Err(format!("{host}:{port}: no connection within {within:?}")),
     }
 }
 
@@ -915,7 +911,7 @@ pub(crate) mod tests {
     #[test]
     fn a_servers_key_is_read_without_signing_in() {
         let (_runtime, port, tried) = ssh_server();
-        let offered = server_key("127.0.0.1", port).unwrap();
+        let offered = server_key("127.0.0.1", port, CONNECT_TIMEOUT).unwrap();
         let pinned = host_key(SERVER_KEY).unwrap();
         assert_eq!(host_key(&offered.key).unwrap().key_data(), pinned.key_data());
         assert_eq!(offered.key.split_whitespace().count(), 2, "{:?}", offered.key);
@@ -944,8 +940,17 @@ pub(crate) mod tests {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
-        let error = server_key("127.0.0.1", port).unwrap_err();
+        let error = server_key("127.0.0.1", port, CONNECT_TIMEOUT).unwrap_err();
         assert!(error.starts_with(&format!("127.0.0.1:{port}: ")), "{error}");
+    }
+
+    /// A server that never answers is given up on in the time allowed, so the form that asked hears why.
+    #[test]
+    fn a_server_that_never_answers_is_given_up_on() {
+        let silent = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let error = server_key("127.0.0.1", port, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(error, format!("127.0.0.1:{port}: no connection within 200ms"));
     }
 
     /// A server that holds a file at every path until it is removed, and records what it is asked to do.
