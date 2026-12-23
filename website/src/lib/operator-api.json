@@ -949,7 +949,7 @@
     "method": "GET",
     "path": "/api/docs",
     "summary": "List documentation pages or search their sections",
-    "access": "Signed-in account",
+    "access": "Public",
     "query": "q=worker",
     "result": {
       "hits": []
@@ -961,7 +961,7 @@
     "method": "GET",
     "path": "/api/docs/page",
     "summary": "Read a page introduction or a named section",
-    "access": "Signed-in account",
+    "access": "Public",
     "query": "path=%2Fdocs%2Fapi&section=key",
     "result": {
       "path": "/docs/api",

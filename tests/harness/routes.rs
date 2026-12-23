@@ -11,6 +11,8 @@ pub const UNGATED: &[(&str, &str)] = &[
     ("GET", "/api/auth/oidc"),
     ("GET", "/api/auth/oidc/start"),
     ("GET", "/api/auth/oidc/callback"),
+    ("GET", "/api/docs"),
+    ("GET", "/api/docs/page"),
     ("POST", "/api/worker/heartbeat"),
     ("POST", "/api/worker/capture-report"),
     ("GET", "/api/worker/lookup-store/{oid}"),

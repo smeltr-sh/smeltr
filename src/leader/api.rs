@@ -210,9 +210,7 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         .route(
             "/api/areas/{area}/{section}/{id}/connections",
             get(connections::get_connections),
-        )
-        .route("/api/docs", get(docs::list))
-        .route("/api/docs/page", get(docs::page));
+        );
 
     // Account administration needs `State<Auth>` of its own, so it is merged here rather than declared with the
     // config routes above -- and it must be inside the gate, which is what `route_layer` below covers.
@@ -272,6 +270,8 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         .merge(certificates::router(auth.clone(), certificates.clone(), state.clone()))
         .merge(acme::router(auth.clone(), certificates.clone()))
         .merge(auth_router(auth.clone()))
+        .route("/api/docs", get(docs::list))
+        .route("/api/docs/page", get(docs::page))
         // Before the SPA fallback, so an API path nobody serves answers as an API. Without it a mistyped route
         // returns `index.html` with a `200`, and a caller parses a login page as its data.
         .route("/api/{*rest}", axum::routing::any(unknown_api))

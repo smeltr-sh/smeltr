@@ -12,11 +12,7 @@
   description="Search the documentation shipped with the leader and read conversation history."
   {sections}
   ><h1>Documentation and agents</h1>
-  <p>
-    Search the documentation shipped with the leader and read conversation history. <a
-      href="/docs/api#key">Set up the curl helper</a
-    > before running the examples.
-  </p>
+  <p>Search the documentation shipped with the leader and read conversation history.</p>
   <h2 id="search">Find a section for this build</h2>
   <p>
     Use the leader’s copy of the documentation when the installed version differs from the website. <code
@@ -24,10 +20,10 @@
     >
     returns <code>pages</code>, each with a <code>path</code>, <code>title</code> and
     <code>headings</code>. With <code>q</code>, the response instead contains <code>hits</code> for sections
-    matching every query word.
+    matching every query word. Reading the documentation needs no API key.
   </p>
   <pre><code
-      >{'smeltr -G "$leader/api/docs" --data-urlencode "q=worker group" | jq \'.hits\'\nsmeltr "$leader/api/docs" | jq \'.pages[] | {path,title}\' '}</code
+      >{'leader=https://leader.example.org\ncurl -sS -G "$leader/api/docs" --data-urlencode "q=worker group" | jq \'.hits\'\ncurl -sS "$leader/api/docs" | jq \'.pages[] | {path,title}\' '}</code
     ></pre>
   <h2 id="read">Read by path and heading ID</h2>
   <p>
@@ -37,7 +33,7 @@
     from that list as <code>section</code> to read the corresponding text.
   </p>
   <pre><code
-      >{'path=REPLACE_WITH_PAGE_PATH\nsmeltr -G "$leader/api/docs/page" --data-urlencode "path=$path" | jq \'.headings\'\nsection=REPLACE_WITH_HEADING_ID\nsmeltr -G "$leader/api/docs/page" --data-urlencode "path=$path" --data-urlencode "section=$section" | jq -r \'.text\' '}</code
+      >{'path=REPLACE_WITH_PAGE_PATH\ncurl -sS -G "$leader/api/docs/page" --data-urlencode "path=$path" | jq \'.headings\'\nsection=REPLACE_WITH_HEADING_ID\ncurl -sS -G "$leader/api/docs/page" --data-urlencode "path=$path" --data-urlencode "section=$section" | jq -r \'.text\' '}</code
     ></pre>
   <h2 id="agent">Inspect an agent conversation</h2>
   <p>

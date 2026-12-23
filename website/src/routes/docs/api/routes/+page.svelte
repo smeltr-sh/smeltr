@@ -87,7 +87,7 @@
         args.push('-b cookies.txt');
         if (op.method !== 'GET') args.push('-H "Origin: $leader"', '-H "x-smeltr-csrf: $csrf"');
       }
-    } else args.push('-H "Authorization: Bearer $SMELTR_KEY"');
+    } else if (op.access !== 'Public') args.push('-H "Authorization: Bearer $SMELTR_KEY"');
     if (op.save) args.push('-H "x-smeltr-base-commit: $base"');
     if (op.file) args.push('-F "file=@' + op.file + '"');
     if (op.answers) args.push("-F 'answers={}'");
@@ -216,15 +216,15 @@
                 ></pre>
             {/if}
           {/if}
-          <p>
-            <strong>Errors</strong> · {op.path.startsWith('/api/auth/')
-              ? 'Check the browser session and Origin.'
-              : '401 for missing or unknown credentials. 403 for denied access.'}
-            {op.path.includes(':') ? 'Check resource identifiers on 404.' : ''}
-            {op.body !== undefined
-              ? 'Check the JSON content type on 415 and validation messages on 422.'
-              : ''} <a href="/docs/api/access#errors">Status reference</a>
-          </p>
+          {#if op.access !== 'Public'}<p>
+              <strong>Errors</strong> · {op.path.startsWith('/api/auth/')
+                ? 'Check the browser session and Origin.'
+                : '401 for missing or unknown credentials. 403 for denied access.'}
+              {op.path.includes(':') ? 'Check resource identifiers on 404.' : ''}
+              {op.body !== undefined
+                ? 'Check the JSON content type on 415 and validation messages on 422.'
+                : ''} <a href="/docs/api/access#errors">Status reference</a>
+            </p>{/if}
           <p>
             <a href={'/docs/api/' + group.id}>Read the guide</a>{#each related(op) as link}
               · <a href={'#' + link.id}>{link.method} {link.path}</a>{/each}

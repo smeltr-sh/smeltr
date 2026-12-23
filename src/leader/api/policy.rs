@@ -155,8 +155,6 @@ pub fn need(method: &Method, path: &str) -> Need {
         (Method::GET | Method::HEAD | Method::POST, ["agent", "conversations"])
         | (Method::GET | Method::HEAD | Method::DELETE, ["agent", "conversations", _])
         | (Method::POST, ["agent", "conversations", _, "messages" | "stop" | "context"]) => Need::Anyone,
-        // The user docs, which are public.
-        (Method::GET | Method::HEAD, ["docs"]) | (Method::GET | Method::HEAD, ["docs", "page"]) => Need::Anyone,
 
         _ => Need::Administrator,
     }
@@ -513,13 +511,6 @@ mod tests {
         ] {
             assert_eq!(need(&method, path), Need::Anyone, "{method} {path}");
         }
-    }
-
-    #[test]
-    fn the_docs_are_anyone_s_to_read() {
-        assert_eq!(get("/api/docs"), Need::Anyone);
-        assert_eq!(get("/api/docs/page"), Need::Anyone);
-        assert_eq!(need(&Method::PUT, "/api/docs/page"), Need::Administrator);
     }
 
     #[test]
