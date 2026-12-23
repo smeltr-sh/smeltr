@@ -13,6 +13,8 @@
   import HeldEdit from './HeldEdit.svelte';
   import { SectionEditor } from './sectionEditor.svelte';
   import { sharedConfig, kafkaFacts, NO_KAFKA_FACTS, type KafkaFacts } from './api';
+  import DocsLink from './DocsLink.svelte';
+  import { docsOfType } from './docs.svelte';
   import ObjectList from './ObjectList.svelte';
   import Field from './Field.svelte';
   import ExceptionsFold from './ExceptionsFold.svelte';
@@ -206,7 +208,12 @@
               <Field required field="id" label="id">
                 <input type="text" bind:value={destination.id} />
               </Field>
-              <Field label="type"><span class="fixed">{typeLabel(destination.type)}</span></Field>
+              <Field label="type"
+                ><span class="fixed"
+                  >{typeLabel(destination.type)}
+                  <DocsLink path={docsOfType('destination', destination.type)} /></span
+                ></Field
+              >
             </div>
             <DestinationFields {destination} {kafka} />
             <ExceptionsFold

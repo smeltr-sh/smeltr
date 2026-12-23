@@ -2567,3 +2567,28 @@ fn a_note_with_an_unknown_key_is_refused() {
         .expect("an unknown key is refused");
     assert!(err.to_string().contains("unknown field `pr`"), "{err}");
 }
+
+/// A docs link the GUI or the sidebar holds names a page the site has, and a heading on it.
+#[test]
+fn every_docs_link_has_its_page_and_heading() {
+    let site = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/routes");
+    let link = regex::Regex::new(r##"['}](/docs[\w/-]*)(?:#([\w-]+))?['"]"##).unwrap();
+    let mut links = 0;
+    for source in [
+        include_str!("../gui-frontend/src/docs.svelte.ts"),
+        include_str!("../gui-frontend/src/CertificatesSettings.svelte"),
+        include_str!("../website/src/lib/docs-nav/connections.ts"),
+        include_str!("../website/src/lib/docs-nav/nav.ts"),
+    ] {
+        for found in link.captures_iter(source) {
+            links += 1;
+            let file = site.join(&found[1][1..]).join("+page.svelte");
+            let page = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", &found[0]));
+            if let Some(id) = found.get(2) {
+                let heading = format!("id=\"{}\"", id.as_str());
+                assert!(page.contains(&heading), "{} has no {heading}", &found[1]);
+            }
+        }
+    }
+    assert!(links > 80, "found only {links} links");
+}

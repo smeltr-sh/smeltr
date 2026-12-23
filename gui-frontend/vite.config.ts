@@ -35,7 +35,8 @@ export default defineConfig({
     testTimeout: 20_000,
   },
   server: {
-    // Read from the website: its code tokenizer, the palette and controls both share, and what each metric counts.
+    // Read from the website: its code tokenizer, the palette and controls both share, the docs sidebar, and what
+    // each metric counts.
     fs: {
       allow: [
         '.',
@@ -44,6 +45,7 @@ export default defineConfig({
         '../website/src/lib/reference.json',
         '../website/src/lib/code-language.json',
         '../website/src/lib/metrics.json',
+        '../website/src/lib/docs-nav',
       ],
     },
     proxy: {

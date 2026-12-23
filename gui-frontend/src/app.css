@@ -3,7 +3,8 @@
   box-sizing: border-box;
 }
 
-/* What is held over the page at its edges -- the agent panel and a bar below, a bar above -- publishes its height.
+/* What is held over the page at its edges -- the agent panel and a bar below, a bar above, the docs panel at the
+   right -- publishes its size.
    The page scrolls its end out from under them, and stops what it brings into view short of them. */
 html {
   scroll-padding-top: var(--clear-top, 0px);
@@ -12,6 +13,7 @@ html {
 
 body {
   margin: 0;
+  padding-right: var(--docs-panel, 0px);
   padding-bottom: calc(var(--agent-panel, 0px) + var(--clear-bottom, 0px));
 }
 
