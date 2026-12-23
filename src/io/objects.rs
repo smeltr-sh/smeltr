@@ -151,7 +151,8 @@ impl Objects {
         };
         // `run` may be inside a step that also waits, as writing statistics is inside a compaction. Keep what that outer
         // step was refused, so that it still runs again.
-        let refused = std::mem::take(&mut room.lock().refused);
+        let mut outer = std::mem::take(&mut *room.lock());
+        room.lock().claim = outer.claim.take();
         let ran = loop {
             let ran = run();
             let mut held = room.lock();
@@ -168,10 +169,7 @@ impl Objects {
             }
         };
         // The room the claim still holds goes back to the bank.
-        *room.lock() = Room {
-            refused,
-            ..Room::default()
-        };
+        *room.lock() = outer;
         ran
     }
     /// Lists the objects under `prefix` whose keys sort after `after`, in key order, until `more` says to stop. A prefix is
@@ -1764,15 +1762,15 @@ mod tests {
             objects.grow(&mut held, bytes).map(|()| held)
         };
         let mut delivering = Some(bank.open(0).try_take(90).unwrap().expect("the bank is empty"));
-        let mut runs = 0;
+        let mut asked = Vec::new();
         let ran = objects.waiting(|| {
-            runs += 1;
             let first = grown(50).map(|held| held.bytes());
             delivering = None;
             objects.waiting(|| grown(10)).expect("room for this part");
+            asked.push(objects.room.as_ref().unwrap().lock().asked);
             first
         });
-        assert_eq!((ran, runs), (Ok(50), 2));
+        assert_eq!((ran, asked), (Ok(50), vec![0, 50]), "it asks for more each time");
         assert_eq!(bank.borrowed(), 0, "the claim's room went back to the bank");
     }
 
