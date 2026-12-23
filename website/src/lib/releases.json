@@ -43,7 +43,7 @@
             "prs": [1640]
           },
           {
-            "text": "If an Iceberg table has a sort order, check before you upgrade that your workers have CPU to spare. If they don't, add CPU or remove the sort order. Smeltr now sorts each file it writes to these tables. In our tests, sorting raised the CPU time to encode a file by 60% to 67%. The files are also smaller. Keep maintain table on, or check that another tool compacts them.",
+            "text": "If an Iceberg table has a sort order, check before you upgrade that your workers have CPU to spare. If they don't, add CPU or remove the sort order. Smeltr now sorts each file it writes to these tables. Sorting uses more CPU. The files are also smaller. Keep maintain table on, or check that another tool compacts them.",
             "prs": [1737]
           },
           {

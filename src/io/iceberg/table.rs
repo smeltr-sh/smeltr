@@ -1219,7 +1219,9 @@ impl IcebergCommitter {
         (fit.spec, fit.partition_types) = default_spec(&fit.metadata, &fit.schema)?;
         fit.metrics = Metrics::of(&fit.metadata.properties, &fit.schema, &self.config.table.name);
         let order = sort::default_id(&fit.metadata);
-        fit.order = sort::order(&fit.metadata, order, &fit.schema, &self.config.table.name);
+        // The table may have a column that these files lack. Such a column sorts nothing.
+        let schema = fit.metadata.schema().unwrap_or(&fit.schema);
+        fit.order = sort::order(&fit.metadata, order, schema, &self.config.table.name);
         Ok(())
     }
 }
@@ -4416,6 +4418,31 @@ mod tests {
             marks(&committer),
             [(1, None), (2, Some(1)), (3, Some(1)), (4, None), (5, None)]
         );
+
+        // An order of a column that another writer adds after the destination opened the table.
+        {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().unwrap();
+            let mut schema = table.schema().unwrap().clone();
+            schema.schema_id += 1;
+            table.last_column_id += 1;
+            let added = NestedField {
+                id: table.last_column_id,
+                name: "added".into(),
+                ..schema.fields[1].clone()
+            };
+            let host = schema.fields[0].id;
+            table.current_schema_id = schema.schema_id;
+            declare(table, 3, vec![field(added.id, "identity"), field(host, "identity")]);
+            schema.fields.push(added);
+            table.schemas.push(schema);
+        }
+        committer.commit(&[file(&committer, &[], 6)]).unwrap();
+        committer.commit(&[file(&committer, &[], 7)]).unwrap_err();
+        committer.reopen().unwrap();
+        assert!(schema(&committer).is_sorted());
+        committer.commit(&[file(&committer, &[], 7)]).unwrap();
+        assert_eq!(marks(&committer)[5..], [(6, None), (7, Some(3))]);
     }
 
     #[test]

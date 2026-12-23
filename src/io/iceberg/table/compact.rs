@@ -44,18 +44,19 @@ impl IcebergMaintainer {
             .filter(|l| l.spec_id == fit.spec.spec_id)
             .map(|l| ((l.partition(), fit.sorted(&l)), l.entry.file_size_in_bytes as u64, l));
         let groups = compact::rewrites(small, target, maintenance);
+        let columns = with_field_ids(&ArrowSchema::empty(), &fit.schema)?
+            .0
+            .flattened_fields()
+            .len();
         let most = |group: &[Listed]| {
+            if !fit.sorted(&group[0]) {
+                return group.len();
+            }
             let largest = group.iter().map(|l| l.entry.file_size_in_bytes as u64).max();
-            compact::merged_files(&fit.objects.memory, fit.schema.fields.len(), largest.unwrap_or(0))
+            compact::merged_files(&fit.objects.memory, columns, largest.unwrap_or(0))
         };
         let groups: Vec<&[Listed]> = (groups.iter())
-            .flat_map(|group| {
-                group.chunks(if fit.sorted(&group[0]) {
-                    most(group)
-                } else {
-                    group.len()
-                })
-            })
+            .flat_map(|group| group.chunks(most(group)))
             // A file left over alone waits for the next run.
             .filter(|group| group.len() > 1)
             .collect();
@@ -907,6 +908,49 @@ pub(super) mod tests {
             files,
             [(None, some(&[1, 2, 3, 4, 6, 8, 9, 10, 11])), (Some(2), some(&[12]))]
         );
+    }
+
+    #[test]
+    fn sorted_files_a_worker_cannot_hold_together_stay_as_they_are_and_the_others_are_rewritten() {
+        use super::super::super::sort::tests::{declare, field};
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let store = Arc::new(InMemory::new());
+        let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
+        commit_rows(&mut committer, &store, "a", &[9, 2]);
+        commit_rows(&mut committer, &store, "a", &[8, 1]);
+        {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().unwrap();
+            let column = table.schemas[0].fields.iter().find(|f| f.name == "id").unwrap().id;
+            declare(table, 1, vec![field(column, "identity")]);
+        }
+        committer.reopen().unwrap();
+        commit_rows(&mut committer, &store, "a", &[3, 6]);
+        commit_rows(&mut committer, &store, "a", &[4, 5]);
+        let marks = |committer: &IcebergCommitter| {
+            let live = live_files(committer);
+            let mut marks: Vec<_> = data_of(&live, "a").iter().map(|e| e.sort_order_id).collect();
+            marks.sort();
+            marks
+        };
+
+        // Two columns of a MiB decoded in each of two files are more than this.
+        committer.fit.objects.memory = crate::memory_bank::MemoryBank::new(3 << 20).open(0);
+        let said = crate::logs::said(|| committer.maintainer().maintain(Maintenance::Daily));
+        let too_large =
+            |fields: &[(String, String)]| fields.iter().any(|(_, v)| v.contains("more than the 3145728 bytes"));
+        assert!(
+            (said.iter()).any(|(_, _, name, fields)| name == "files_not_compacted" && too_large(fields)),
+            "{said:?}"
+        );
+        committer.reload().unwrap();
+        assert_eq!(marks(&committer), [None, Some(1), Some(1)]);
+
+        committer.fit.objects.memory = crate::memory_bank::ample();
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
+        assert_eq!(marks(&committer), [None, Some(1)]);
     }
 
     #[test]

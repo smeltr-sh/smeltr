@@ -1008,9 +1008,11 @@ struct OpenFile {
 
 impl OpenFile {
     /// Whether the file takes no more rows: it is within a 64th of `max_bytes`, where a slice would be a few rows at a
-    /// time, or it ended at its take.
+    /// time, or it ended at its take. A file with no rows is never full, so every file gets at least one row, whatever
+    /// `max_bytes` is.
     fn is_full(&self, max_bytes: usize) -> bool {
-        self.encoder.bytes_written() + max_bytes / 64 >= max_bytes || (self.encoder.ends_at_take() && self.uploaded > 0)
+        let ended = self.encoder.ends_at_take() && self.uploaded > 0;
+        self.encoder.rows() > 0 && (ended || self.encoder.bytes_written() + max_bytes / 64 >= max_bytes)
     }
 }
 

@@ -304,17 +304,14 @@
   </p>
   <ul>
     <li>Smeltr sorts each new file.</li>
-    <li>
-      Sorting uses more worker CPU. In our tests, it raised the CPU time to encode a file by 60% to
-      67%.
-    </li>
+    <li>Sorting uses more worker CPU.</li>
     <li>
       Keep <code>maintainTable</code> on, or have another tool compact the files. Smeltr sorts each
       file in memory, which makes the files smaller. <a href="#maintenance">Compaction</a> then merges
       them into larger sorted files.
     </li>
     <li>
-      Compaction does not sort files that are not in the table's current sort order, such as files
+      Compaction does not sort files that are not in the table’s current sort order, such as files
       written before you set or changed it. To sort them, rewrite them with your query engine.
     </li>
   </ul>

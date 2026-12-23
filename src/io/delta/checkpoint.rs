@@ -973,7 +973,6 @@ pub(crate) mod tests {
     use crate::io::delta::log::commit_name;
     use crate::io::objects::{Objects, runtime};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    use parquet::file::metadata::PageIndexPolicy;
     use tokio_util::bytes::Bytes;
 
     const ME: &str = "me";
@@ -1330,8 +1329,7 @@ pub(crate) mod tests {
         let checkpoint = write(&log, &load(&log)).unwrap();
         let file = &checkpoint.files[0];
         let uncounted = |_| Ok::<_, String>(());
-        let path = log.path(&file.name).unwrap();
-        let footer = table::footer(log.objects(), &path, file.size, PageIndexPolicy::Skip, uncounted).unwrap();
+        let footer = table::footer(log.objects(), &log.path(&file.name).unwrap(), file.size, uncounted).unwrap();
         assert_eq!(footer.num_row_groups(), 1);
 
         let mut batches = Vec::new();

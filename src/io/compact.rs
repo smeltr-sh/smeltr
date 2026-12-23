@@ -1,9 +1,9 @@
 //! Compaction, as every table format does it: which of a table's small data files to rewrite together, and the rewrite
 //! itself. A rewrite reads the files, leaves out their deleted rows, fills in the row lineage their rows inherit,
 //! conforms their columns to the table's, and writes the rows through the destination's own Parquet writer. It reads
-//! sorted files side by side, a few pages of each at a time, and merges them into one sorted file (`io::sort`). It reads
-//! any others one after another, a row group at a time. Each format finds the files, reads their deletes and commits the
-//! files that replace them. A table source reads its data files the same way ([`Reading`]) and rewrites none.
+//! sorted files side by side, a row group of each at a time, and merges them into one sorted file (`io::sort`). It reads
+//! any others one after another. Each format finds the files, reads their deletes and commits the files that replace
+//! them. A table source reads its data files the same way ([`Reading`]) and rewrites none.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -18,7 +18,6 @@ use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema};
 use object_store::path::Path;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::file::metadata::ParquetMetaData;
-use parquet::file::properties::DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT;
 use roaring::RoaringTreemap;
 use tokio_util::bytes::Bytes;
 
@@ -303,19 +302,17 @@ impl<K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>> Reading<'_, K>
         mut hold: impl FnMut(usize) -> Result<(), E>,
         mut each: impl FnMut(RecordBatch) -> Result<(), E>,
     ) -> Result<(), E> {
-        let mut live = self.open(objects, None, &mut hold)?;
+        let mut live = self.open(objects, &mut hold)?;
         while let Some(batch) = live.next(&mut hold)? {
             each(batch)?;
         }
         Ok(())
     }
 
-    /// Opens the file for its live rows to be read as [`Reading::rows`] reads them, `fetch_bytes` fetched at a time, in
-    /// whole pages ([`Batches::open`]).
+    /// Opens the file for its live rows to be read as [`Reading::rows`] reads them.
     fn open<'a, E: From<String>>(
         &'a self,
         objects: &'a Objects,
-        fetch_bytes: Option<usize>,
         hold: &mut impl FnMut(usize) -> Result<(), E>,
     ) -> Result<Live<'a, K>, E> {
         // A column with no key is read, so `conform` refuses the file rather than lose its values.
@@ -325,7 +322,7 @@ impl<K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>> Reading<'_, K>
         };
         let (path, size) = (&self.input.path, self.input.size);
         Ok(Live {
-            batches: Batches::open(objects, path, size, wanted, self.rows_per_batch, fetch_bytes, hold)?,
+            batches: Batches::open(objects, path, size, wanted, self.rows_per_batch, hold)?,
             reading: self,
             table: Arrow::Struct(self.schema.fields().clone()),
             position: 0,
@@ -399,21 +396,18 @@ pub(crate) struct Rewritten {
 /// The most sorted files one rewrite merges.
 const MERGED_FILES: usize = 32;
 
-/// What a merge fetches of one file at a time, in whole pages.
-const MERGE_FETCH_BYTES: usize = 4 * 1024 * 1024;
-
-/// An estimate of the memory a merge uses for one file of `columns` columns and `size` bytes: what it fetched, the pages
-/// and rows decoded of it, and its dictionaries, which are held whole.
-fn merge_bytes(columns: usize, size: u64) -> usize {
-    let dictionaries = columns * DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT;
-    4 * MERGE_FETCH_BYTES + dictionaries.min(usize::try_from(size).unwrap_or(usize::MAX))
-}
+/// An estimate of the memory that reading a file uses for each column, nested ones included, besides what it fetched:
+/// one decoded page and one decoded dictionary.
+const DECODED_COLUMN_BYTES: usize = 1024 * 1024;
 
 /// How many sorted files of `columns` columns and at most `largest` bytes one rewrite merges: as many as `memory` could
 /// hold beside the file being written, from two to [`MERGED_FILES`].
 pub(crate) fn merged_files(memory: &MemoryAccount, columns: usize, largest: u64) -> usize {
     let room = memory.largest().saturating_sub(2 * ROW_GROUP_BYTES);
-    (room / merge_bytes(columns, largest)).clamp(2, MERGED_FILES)
+    let each = usize::try_from(largest)
+        .unwrap_or(usize::MAX)
+        .saturating_add(columns * DECODED_COLUMN_BYTES);
+    (room / each).clamp(2, MERGED_FILES)
 }
 
 /// A rewrite of `inputs` into one file: their live rows, as rows of `schema` matched by `by`, without each row `kept`
@@ -516,22 +510,18 @@ impl<K: Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>> Rewrite
         let readings: Vec<_> = (0..self.inputs.len())
             .map(|at| self.reading(at, rows_per_batch))
             .collect();
-        // Decoding holds more than the read says it does.
-        let hold = |read: &mut MemoryGrant, input: &Input, bytes: usize| {
-            let least = merge_bytes(self.schema.fields().len(), input.size);
-            self.objects.resize(read, bytes.max(least))
-        };
+        let decoded = self.schema.flattened_fields().len() * DECODED_COLUMN_BYTES;
+        let hold = |read: &mut MemoryGrant, bytes: usize| self.objects.resize(read, bytes + decoded);
         let mut inputs = (readings.iter())
             .map(|reading| {
                 let mut read = self.objects.memory.grant();
-                let mut hold = |bytes| hold(&mut read, reading.input, bytes);
-                let live = reading.open(self.objects, Some(MERGE_FETCH_BYTES), &mut hold)?;
+                let live = reading.open(self.objects, &mut |bytes| hold(&mut read, bytes))?;
                 Ok((live, read))
             })
             .collect::<Result<Vec<_>, String>>()?;
         let next = |at: usize| {
             let (live, read) = &mut inputs[at];
-            live.next(&mut |bytes| hold(read, readings[at].input, bytes))
+            live.next(&mut |bytes| hold(read, bytes))
         };
         sorter.merge(readings.len(), next, write)
     }
@@ -1117,27 +1107,18 @@ mod tests {
         rows
     }
 
-    /// Sorted files of `rows` rows, each of several row groups of small pages: one without dictionaries, one with them,
-    /// and one without an index of its pages.
+    /// Three sorted files of `rows` rows, each of three row groups.
     fn sorted_files(objects: &Objects, schema: &Arc<ArrowSchema>, rows: i64) -> Vec<Input> {
         (0..3i64)
             .map(|file| {
                 let properties = parquet::file::properties::WriterProperties::builder()
                     .set_max_row_group_row_count(Some(rows as usize * 2 / 5))
-                    .set_data_page_row_count_limit(1_000)
-                    .set_write_batch_size(100)
-                    .set_dictionary_enabled(file > 0)
-                    .set_offset_index_disabled(file == 2)
-                    .set_statistics_enabled(match file {
-                        2 => parquet::file::properties::EnabledStatistics::Chunk,
-                        _ => parquet::file::properties::EnabledStatistics::Page,
-                    })
                     .build();
                 let mut bytes = Vec::new();
                 let mut writer =
                     parquet::arrow::ArrowWriter::try_new(&mut bytes, schema.clone(), Some(properties)).unwrap();
-                // Every key is in each file, twice in a row. The keys are too far apart to pack into a few bytes.
-                let v: Int64Array = (0..rows).map(|i| (i / 2).pow(3)).collect();
+                // Every key is in each file, twice in a row.
+                let v: Int64Array = (0..rows).map(|i| i / 2).collect();
                 let none = arrow_array::new_null_array(&Arrow::Int64, rows as usize);
                 writer
                     .write(&RecordBatch::try_new(schema.clone(), vec![Arc::new(v), none]).unwrap())
@@ -1153,50 +1134,6 @@ mod tests {
                 input
             })
             .collect()
-    }
-
-    #[test]
-    fn a_file_read_a_part_at_a_time_gives_the_rows_it_gives_read_whole_and_holds_less() {
-        let objects = objects();
-        let schema = Arc::new(ArrowSchema::new(vec![longs("v"), longs("row_id")]));
-        let by = By::Name {
-            initial: HashMap::new(),
-        };
-        // Enough rows that a row group's columns are too far apart in the file to be fetched together.
-        for (file, input) in sorted_files(&objects, &schema, 500_000).iter().enumerate() {
-            let reading = Reading {
-                input,
-                schema: &schema,
-                by: &by,
-                rows_per_batch: 1024,
-                any_timestamp: false,
-                kept: |_: &RecordBatch| Ok(None),
-            };
-            let read = |fetch_bytes| {
-                let (mut rows, mut most) = (Vec::new(), 0);
-                let mut hold = |bytes| {
-                    most = most.max(bytes);
-                    Ok::<_, String>(())
-                };
-                let mut opening = |_| Ok::<_, String>(());
-                let mut live = reading.open(&objects, fetch_bytes, &mut opening).unwrap();
-                while let Some(batch) = live.next(&mut hold).unwrap() {
-                    let column = |c: usize| batch.column(c).as_primitive::<Int64Type>().values().to_vec();
-                    rows.extend(column(0).into_iter().zip(column(1)));
-                }
-                (rows, most)
-            };
-            let (whole, all) = read(None);
-            let (parts, part) = read(Some(1024));
-            assert_eq!(parts, whole);
-            match file {
-                0 => assert!(part < all, "{part} of {all} bytes"),
-                // Its dictionary, most of it, is held whole.
-                1 => {}
-                // It has no index of its pages, so it is read whole either way.
-                _ => assert_eq!(part, all),
-            }
-        }
     }
 
     #[test]
@@ -1246,11 +1183,11 @@ mod tests {
             merged_files(&crate::memory_bank::MemoryBank::new(bytes).open(0), columns, largest)
         };
         assert_eq!(most(64 << 20, 1, 0), 2);
-        let room_for_ten = 2 * ROW_GROUP_BYTES + 10 * merge_bytes(0, 0);
-        assert_eq!(most(room_for_ten, 100, 0), 10);
-        // A file's dictionaries are held whole: a MiB for each column at most, and never more than the file.
-        assert_eq!(most(room_for_ten, 16, 1 << 30), 5);
-        assert_eq!(most(room_for_ten, 100, 16 << 20), 5);
+        let room_for_ten = 2 * ROW_GROUP_BYTES + 10 * (16 << 20);
+        // A file takes its own size and a MiB for each column.
+        assert_eq!(most(room_for_ten, 4, 12 << 20), 10);
+        assert_eq!(most(room_for_ten, 20, 12 << 20), 5);
+        assert_eq!(most(room_for_ten, 4, 28 << 20), 5);
         assert_eq!(most(8 << 30, 1, 0), MERGED_FILES);
     }
 
