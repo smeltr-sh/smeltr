@@ -14,7 +14,6 @@ use std::io::{BufRead, Read};
 use std::sync::Arc;
 
 use apache_avro::reader::datum::GenericDatumReader;
-use parquet::file::metadata::ParquetMetaData;
 
 use super::Parsed;
 use super::row::RowSchema;
@@ -521,7 +520,7 @@ impl FileEncoder for AvroEncoder {
         self.rows
     }
 
-    fn finish(mut self: Box<Self>) -> (Vec<u8>, Option<ParquetMetaData>) {
+    fn finish(mut self: Box<Self>) -> (Vec<u8>, Option<crate::io::parquet::Written>) {
         (self.take(), None)
     }
 }

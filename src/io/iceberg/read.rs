@@ -14,7 +14,7 @@ use roaring::RoaringTreemap;
 use super::manifest::{self, DataFileEntry, FileContent, ManifestFile};
 use super::metadata::{Snapshot, TableMetadata};
 use crate::io::compact::{self, By, Inherited, Input};
-use crate::io::files::wait;
+use crate::io::object_source;
 use crate::io::objects::{Location, Objects};
 use crate::io::table::{self, Literal};
 use crate::memory_bank::MemoryGrant;
@@ -159,6 +159,23 @@ impl EqualityDeleted {
 /// Every column of a delete file.
 const EVERY: fn(&Field) -> bool = |_| true;
 
+/// Why an object of the table could not be read.
+#[derive(Debug)]
+pub(crate) enum ReadFailure {
+    /// It is missing or damaged, so no later read can succeed.
+    Lost(String),
+    /// A later read may succeed.
+    Later(String),
+}
+
+impl From<ReadFailure> for String {
+    fn from(failure: ReadFailure) -> String {
+        match failure {
+            ReadFailure::Lost(why) | ReadFailure::Later(why) => why,
+        }
+    }
+}
+
 /// A table's files, in the store its location is in.
 #[derive(Clone, Copy)]
 pub(super) struct Files<'a> {
@@ -168,27 +185,33 @@ pub(super) struct Files<'a> {
 
 impl Files<'_> {
     /// The object at `uri`, whole; its bytes are added to what `held` counts.
-    pub(super) fn get(&self, uri: &str, held: &mut MemoryGrant) -> Result<Vec<u8>, String> {
-        let path = self.location.key_of(uri)?;
+    pub(super) fn get(&self, uri: &str, held: &mut MemoryGrant) -> Result<Vec<u8>, ReadFailure> {
+        let path = self.location.key_of(uri).map_err(ReadFailure::Later)?;
         let store = self.objects.store.clone();
-        let got = wait(&self.objects.runtime, self.objects.stall_after, async {
-            let got = store.get(&path).await?;
+        let reading = |why: &dyn std::fmt::Display| format!("reading {uri}: {why}");
+        let read = async {
+            let got = store.get(&path).await.map_err(|e| match e {
+                object_store::Error::NotFound { .. } => ReadFailure::Lost(reading(&e)),
+                _ => ReadFailure::Later(reading(&e)),
+            })?;
             if got.meta.size > MAX_METADATA_BYTES {
                 let too_large = format!(
                     "holds {} bytes, more than the {MAX_METADATA_BYTES} a manifest may",
                     got.meta.size
                 );
-                return Ok::<_, object_store::Error>(Err(too_large));
+                return Err(ReadFailure::Lost(reading(&too_large)));
             }
             // `size as usize` is exact: it is at most MAX_METADATA_BYTES.
-            if let Err(why) = self.objects.grow(held, got.meta.size as usize) {
-                return Ok(Err(why));
-            }
-            got.bytes().await.map(Ok)
-        })
-        .map_err(|e| format!("reading {uri}: {e}"))?;
-        got.map(|bytes| bytes.to_vec())
-            .map_err(|why| format!("reading {uri}: {why}"))
+            let grown = self.objects.grow(held, got.meta.size as usize);
+            grown.map_err(|why| ReadFailure::Later(reading(&why)))?;
+            let bytes = got.bytes().await.map_err(|e| ReadFailure::Later(reading(&e)))?;
+            Ok(bytes.to_vec())
+        };
+        let answered = self
+            .objects
+            .runtime
+            .block_on(object_source::within(self.objects.stall_after, read));
+        answered.unwrap_or_else(|why| Err(ReadFailure::Later(reading(&why))))
     }
 
     /// The manifests `snapshot` lists.

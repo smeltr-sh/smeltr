@@ -819,7 +819,7 @@ impl DeltaMaintainer {
 }
 
 impl Maintain for DeltaMaintainer {
-    fn maintain(&mut self, maintenance: Maintenance, until: Instant) {
+    fn maintain(&mut self, maintenance: Maintenance) {
         let (subject, objects) = (self.log.subject().to_string(), self.log.objects().clone());
         let mut fit = match objects.waiting(|| self.read()) {
             Ok(fit) => fit,
@@ -836,7 +836,7 @@ impl Maintain for DeltaMaintainer {
         {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = subject, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
         }
-        if let Err(why) = objects.waiting(|| self.compact(&mut fit, maintenance, until)) {
+        if let Err(why) = objects.waiting(|| self.compact(&mut fit, maintenance)) {
             tracing::warn!(name: "files_not_compacted", target: "destinations", destination = subject, error = %why, "the table's small files could not all be rewritten: the worker tries again in an hour");
         }
     }
@@ -1844,6 +1844,7 @@ mod tests {
             size_bytes: 100,
             record_count: 2,
             metadata,
+            sketches: Vec::new(),
         }
     }
 
@@ -2381,7 +2382,7 @@ mod tests {
 
         // The data commit reads the reservation first. Plenty is left, so it reserves no more, and its stats count the
         // column.
-        let mut data = file(&committer, &[], &[], Some(Arc::new(footer)));
+        let mut data = file(&committer, &[], &[], Some(Arc::new(footer.metadata)));
         data.record_count = 3;
         let files = [data];
         committer.commit(&files).unwrap();
@@ -2577,7 +2578,7 @@ mod tests {
         assert_eq!(p.iter().collect::<Vec<_>>(), [Some("x"); 3]);
 
         // Its stats are the file's own.
-        let mut data = file(&committer, &["p=x"], &[("p", "x")], Some(Arc::new(footer)));
+        let mut data = file(&committer, &["p=x"], &[("p", "x")], Some(Arc::new(footer.metadata)));
         data.record_count = 3;
         committer.commit(&[data]).unwrap();
         let actions = table.commit(1).unwrap();
@@ -3229,7 +3230,7 @@ mod tests {
             .block_on(table.store.inner.put(&orphan, vec![0].into()))
             .unwrap();
 
-        maintainer(&committer).maintain(Maintenance::Daily, an_hour());
+        maintainer(&committer).maintain(Maintenance::Daily);
 
         assert!(
             table.runtime.block_on(table.store.inner.head(&orphan)).is_ok(),
@@ -3287,9 +3288,9 @@ mod tests {
 
     /// The table's small files rewritten as a run of `committer`'s maintenance rewrites them, on the table as it is
     /// now.
-    fn compact(committer: &DeltaCommitter, maintenance: Maintenance, until: Instant) -> Result<usize, String> {
+    fn compact(committer: &DeltaCommitter, maintenance: Maintenance) -> Result<usize, String> {
         let maintainer = maintainer(committer);
-        maintainer.compact(&mut maintainer.read()?, maintenance, until)
+        maintainer.compact(&mut maintainer.read()?, maintenance)
     }
 
     /// The maintainer `committer` lists.
@@ -3304,11 +3305,6 @@ mod tests {
     /// `file`'s add action, as `committer` commits it.
     fn add(committer: &DeltaCommitter, file: &DataFile, now: i64) -> Result<Value, String> {
         add_action(&committer.root, &committer.snapshot, &committer.schema, file, now)
-    }
-
-    /// A deadline an hour from now, which no test reaches.
-    fn an_hour() -> Instant {
-        Instant::now() + Duration::from_secs(60 * 60)
     }
 
     /// A data file of `values` in column `a` under the table's root, as `committer` commits it.
@@ -3397,16 +3393,11 @@ mod tests {
             .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
 
         assert_eq!(
-            compact(&committer, Maintenance::Hourly, an_hour()),
+            compact(&committer, Maintenance::Hourly),
             Ok(0),
             "three small files short of the target"
         );
-        assert_eq!(
-            compact(&committer, Maintenance::Daily, Instant::now()),
-            Ok(0),
-            "past its deadline"
-        );
-        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
         let actions = table.commit(version + 2).unwrap();
         let removed: Vec<&Value> = actions.iter().filter_map(|a| a.get("remove")).collect();
         assert_eq!(removed.len(), 3);
@@ -3481,7 +3472,7 @@ mod tests {
             .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
 
         let version = committer.snapshot.version;
-        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
         let actions = table.commit(version + 1).unwrap();
         assert_eq!(actions.iter().filter(|a| a.get("remove").is_some()).count(), 2);
         assert!(adds(&actions).is_empty(), "{actions:?}");
@@ -3553,7 +3544,7 @@ mod tests {
             .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
 
         let version = committer.snapshot.version;
-        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
         let actions = table.commit(version + 1).unwrap();
         let path = Path::from(format!("tbl/{}", adds(&actions)[0]["path"].as_str().unwrap()));
         let bytes = table
@@ -3596,7 +3587,7 @@ mod tests {
             .snapshot
             .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
 
-        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
         let actions = table.commit(3).unwrap();
         let path = Path::from(format!("tbl/{}", adds(&actions)[0]["path"].as_str().unwrap()));
         let bytes = table
@@ -3663,7 +3654,7 @@ mod tests {
             .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
 
         let version = committer.snapshot.version;
-        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
         let actions = table.commit(version + 1).unwrap();
         let path = Path::from(format!("tbl/{}", adds(&actions)[0]["path"].as_str().unwrap()));
         let bytes = table
@@ -3731,7 +3722,7 @@ mod tests {
             .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
 
         let version = committer.snapshot.version;
-        let failed = compact(&committer, Maintenance::Daily, an_hour()).unwrap_err();
+        let failed = compact(&committer, Maintenance::Daily).unwrap_err();
         assert!(failed.contains("Timestamp(µs)"), "{failed}");
         assert!(table.commit(version + 1).is_none());
     }
@@ -3761,7 +3752,7 @@ mod tests {
             .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
 
         let version = committer.snapshot.version;
-        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
         let actions = table.commit(version + 1).unwrap();
         let path = Path::from(format!("tbl/{}", adds(&actions)[0]["path"].as_str().unwrap()));
         let bytes = table
@@ -3811,7 +3802,7 @@ mod tests {
             .snapshot
             .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
         let version = committer.snapshot.version;
-        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(1));
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
         let actions = table.commit(version + 1).unwrap();
         // The first commit took ids 10 and 11 at version 1, the second 12 at version 2; the rewrite takes fresh ones.
         assert_eq!(adds(&actions)[0]["baseRowId"], json!(13));
@@ -3863,7 +3854,7 @@ mod tests {
         table.runtime.block_on(table.store.inner.delete(&gone)).unwrap();
         let version = committer.snapshot.version;
 
-        let failed = compact(&committer, Maintenance::Daily, an_hour()).unwrap_err();
+        let failed = compact(&committer, Maintenance::Daily).unwrap_err();
 
         assert!(failed.contains(gone.as_ref()), "{failed}");
         let actions = table
@@ -3905,7 +3896,7 @@ mod tests {
             version + 1,
             &[json!({"remove": {"path": add["path"], "dataChange": true, "deletionTimestamp": 1}})],
         );
-        assert_eq!(compact(&committer, Maintenance::Daily, an_hour()), Ok(0));
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(0));
         assert_eq!(table.commit(version + 2), None);
     }
 

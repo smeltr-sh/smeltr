@@ -841,7 +841,7 @@ test('a key account made under Accounts calls with its key until the key is revo
     .getByRole('row')
     .filter({ hasText: 'ci' });
   // Expires, then Last used.
-  await expect(keyRow.getByRole('cell').nth(2)).toHaveText('never');
+  await expect(keyRow.getByRole('cell').nth(2)).toHaveText(/^in (3 months|89 days)$/);
   await expect(keyRow.getByRole('cell').nth(3)).toHaveText(/ago$/);
 
   await keyRow.getByRole('button', { name: 'Revoke' }).click();
