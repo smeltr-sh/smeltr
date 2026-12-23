@@ -193,6 +193,10 @@
             "prs": [1606]
           },
           {
+            "text": "The memory that an Iceberg table's bloom filters use now counts toward the destination's share of the worker's memory. A table with several filters and many partitions can get more, smaller files after the upgrade. With maintain table on, compaction merges them. Before, this memory was not counted.",
+            "prs": [1744]
+          },
+          {
             "text": "A pipeline can now add bloom filters to the Iceberg tables it writes. Set `__destination.bloomFilters` to the columns that people search for one exact value, such as `[\"src_ip\", \"dst_ip\"]`. A query engine can then skip the parts of a file that do not hold the value. An existing table gets the filters only if evolve schema is on. Before, you had to set the table's properties with another tool.",
             "prs": [1744]
           },

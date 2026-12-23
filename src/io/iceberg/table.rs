@@ -1261,7 +1261,7 @@ impl IcebergCommitter {
     /// Adds a bloom filter on each of `columns`, when `evolve schema` lets the destination change the table. A column
     /// whose property the table already sets keeps it, on or off.
     fn add_filters(&mut self, columns: &[String]) -> Result<(), String> {
-        if columns.is_empty() || !self.config.changes.evolve_schema {
+        if !self.config.changes.evolve_schema {
             return Ok(());
         }
         let mut filters = BTreeMap::new();
