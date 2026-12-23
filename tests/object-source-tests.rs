@@ -276,7 +276,7 @@ fn lines_become_records_whatever_their_compression() {
     }
     s.announce("empty", &["empty.log"]);
     let mut source = s.source(Framing::Lines, HOUR);
-    // Read by one poll, however many it takes the fetch to arrive, and deleted by a later one.
+    // Read by the first poll after the queue has answered the receive, and deleted by a later one.
     crate::harness::wait_until("an empty object to be read and deleted", WAIT, || {
         assert!(poll_briefly(&mut source).is_empty());
         s.deleted() == ["empty"]
