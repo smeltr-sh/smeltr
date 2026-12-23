@@ -11,8 +11,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, ArrayRef, BooleanArray, StructArray};
+use arrow_array::{Array, ArrayRef, BinaryArray, BooleanArray, StructArray};
 use arrow_schema::{ArrowError, DataType as Arrow, Field, Fields, TimeUnit};
+use arrow_select::nullif::nullif;
+use arrow_select::zip::zip;
 use parquet_variant::Variant;
 use parquet_variant_compute::{VariantArray, shred_variant, unshred_variant};
 
@@ -58,53 +60,43 @@ pub(crate) fn encode(b: Encoded) -> (Vec<u8>, Vec<u8>) {
 /// hold them shredded, a part of each value in typed columns
 /// (<https://github.com/apache/parquet-format/blob/master/VariantShredding.md>).
 pub(crate) fn whole(group: &ArrayRef, fields: &Fields) -> Result<ArrayRef, ArrowError> {
-    let variants = converted(group, |variants| unshred_variant(variants))?;
+    let variants = converted(group, unshred_variant)?;
     let nulls = variants.nulls().cloned();
-    Ok(Arc::new(StructArray::try_new(
-        fields.clone(),
-        parts(&variants)?.to_vec(),
-        nulls,
-    )?))
+    let parts = parts(&(Arc::new(variants) as ArrayRef))?.map(|part| Arc::new(part) as ArrayRef);
+    Ok(Arc::new(StructArray::try_new(fields.clone(), parts.into(), nulls)?))
 }
 
-/// The metadata and value of `group`, a variant group.
-fn parts(group: &StructArray) -> Result<[ArrayRef; 2], ArrowError> {
-    let part = |name| {
-        let part = group.column_by_name(name);
-        part.map_or_else(
-            || Ok(arrow_array::new_null_array(&Arrow::Binary, group.len())),
-            |part| arrow_cast::cast(part, &Arrow::Binary),
-        )
+/// The metadata and value of each variant of `group`.
+fn parts(group: &ArrayRef) -> Result<[BinaryArray; 2], ArrowError> {
+    let part = |name| match group.as_struct().column_by_name(name) {
+        Some(part) => arrow_cast::cast(part, &Arrow::Binary).map(|part| part.as_binary().clone()),
+        None => Ok(BinaryArray::new_null(group.len())),
     };
     Ok([part("metadata")?, part("value")?])
 }
 
 /// The variants of `group` as `convert` makes them, but for each the library cannot read, which stays whole. The
-/// library panics on a time past the year 262142, which Parquet and smeltr hold.
+/// library panics on a time past the year 262142, which Parquet and smeltr hold. Err when it cannot read what a
+/// shredded variant holds beside its typed columns.
 fn converted(
     group: &ArrayRef,
     convert: impl Fn(&VariantArray) -> Result<VariantArray, ArrowError>,
 ) -> Result<StructArray, ArrowError> {
-    let [metadata, value] = parts(group.as_struct())?;
-    let (keys, values) = (metadata.as_binary::<i32>(), value.as_binary::<i32>());
-    let unread: Vec<bool> = (0..group.len())
-        .map(|row| {
-            group.is_valid(row) && values.is_valid(row) && Variant::try_new(keys.value(row), values.value(row)).is_err()
-        })
+    let [metadata, value] = parts(group)?;
+    let reads = |row| Variant::try_new(metadata.value(row), value.value(row)).is_ok();
+    let unread: BooleanArray = (0..group.len())
+        .map(|row| Some(group.is_valid(row) && value.is_valid(row) && !reads(row)))
         .collect();
-    let unread = BooleanArray::from(unread);
-    let read = VariantArray::try_new(&arrow_select::nullif::nullif(group, &unread)?)?;
-    if (read.typed_value_column())
-        .is_some_and(|typed| (0..typed.len()).any(|row| unread.value(row) && typed.is_valid(row)))
-    {
-        return Err(ArrowError::NotYetImplemented(
-            "part of a shredded variant does not read".into(),
-        ));
+    let read = VariantArray::try_new(&nullif(group, &unread)?)?;
+    let typed = |row| read.typed_value_column().is_some_and(|typed| typed.is_valid(row));
+    if let Some(row) = (0..group.len()).find(|&row| unread.value(row) && typed(row)) {
+        return Err(ArrowError::CastError(format!(
+            "the shredded variant of row {row} does not read"
+        )));
     }
     let (fields, mut columns, _) = convert(&read)?.into_inner().into_parts();
     let (at, field) = fields.find("value").expect("a variant group's value");
-    let whole = arrow_cast::cast(&value, field.data_type())?;
-    columns[at] = arrow_select::zip::zip(&unread, &whole, &columns[at])?;
+    columns[at] = zip(&unread, &arrow_cast::cast(&value, field.data_type())?, &columns[at])?;
     StructArray::try_new(fields, columns, group.nulls().cloned())
 }
 
@@ -121,8 +113,7 @@ pub(crate) fn shape<'a>(groups: impl Iterator<Item = &'a ArrayRef>, rows: usize,
     let mut seen = Seen::default();
     let mut left = rows;
     for group in groups {
-        let [metadata, value] = parts(group.as_struct()).expect("a variant group");
-        let (metadata, value) = (metadata.as_binary::<i32>(), value.as_binary::<i32>());
+        let [metadata, value] = parts(group).expect("a variant group");
         for row in (0..left.min(group.len())).filter(|&row| group.is_valid(row)) {
             // One the library cannot read stays whole (`converted`).
             if let Ok(v) = Variant::try_new(metadata.value(row), value.value(row)) {
@@ -535,44 +526,46 @@ pub(crate) mod tests {
         };
         // The year 294247 is past the last the library's time holds, and Parquet holds it.
         let rows = [object(1, 0), object(2, i64::MAX), object(3, i64::MIN)];
-        let encoded: Vec<_> = rows.iter().map(|b| encode(Encoded::check(b))).collect();
-        let column = |part: fn(&(Vec<u8>, Vec<u8>)) -> &[u8]| -> ArrayRef {
-            Arc::new(arrow_array::BinaryArray::from_iter(
-                encoded.iter().map(|e| Some(part(e))).chain([None]),
-            ))
-        };
+        let (metadata, value): (Vec<_>, Vec<_>) = rows.iter().map(|b| encode(Encoded::check(b))).unzip();
+        let column =
+            |part: &[Vec<u8>]| -> ArrayRef { Arc::new(BinaryArray::from_iter(part.iter().map(Some).chain([None]))) };
         let Arrow::Struct(fields) = crate::io::parquet::variant_group() else {
             unreachable!("a variant group is a struct")
         };
         let nullable: Fields = fields.iter().map(|f| f.as_ref().clone().with_nullable(true)).collect();
         let group: ArrayRef = Arc::new(StructArray::new(
             nullable,
-            vec![column(|e| &e.0), column(|e| &e.1)],
+            vec![column(&metadata), column(&value)],
             Some(vec![true, true, true, false].into()),
         ));
         let shape = shape([&group].into_iter(), 4, &mut 100).expect("the shape of the row that reads");
         let shredded = shredded(&group, &shape);
-        let parts = shredded.as_struct();
-        let typed = parts.column_by_name("typed_value").unwrap();
-        let value = parts.column_by_name("value").unwrap();
+        let typed = shredded.as_struct().column_by_name("typed_value").unwrap();
+        let left = shredded.as_struct().column_by_name("value").unwrap();
         assert_eq!(
             (0..4).map(|row| typed.is_valid(row)).collect::<Vec<_>>(),
             [true, false, false, false]
         );
         assert_eq!(
-            (0..4).map(|row| value.is_valid(row)).collect::<Vec<_>>(),
+            (0..4).map(|row| left.is_valid(row)).collect::<Vec<_>>(),
             [false, true, true, false]
         );
 
         let whole = whole(&shredded, &fields).unwrap();
-        let (metadata, value) = (
-            whole.as_struct().column(0).as_binary::<i32>(),
-            whole.as_struct().column(1).as_binary::<i32>(),
-        );
-        for (row, (m, v)) in encoded.iter().enumerate() {
-            assert_eq!(read(metadata.value(row), value.value(row)), read(m, v));
+        let [read_metadata, read_value] = parts(&whole).unwrap();
+        for row in 0..3 {
+            let back = read(read_metadata.value(row), read_value.value(row));
+            assert_eq!(back, read(&metadata[row], &value[row]));
         }
         assert!(whole.is_null(3));
+
+        // Beside typed columns, which would be lost if it stayed whole, it is refused.
+        let (fields_of, mut columns, nulls) = shredded.as_struct().clone().into_parts();
+        let (at, field) = fields_of.find("value").unwrap();
+        let unread = column(&[value[1].clone(), value[1].clone(), value[1].clone()]);
+        columns[at] = arrow_cast::cast(&unread, field.data_type()).unwrap();
+        let mixed: ArrayRef = Arc::new(StructArray::new(fields_of.clone(), columns, nulls));
+        assert!(super::whole(&mixed, &fields).is_err());
     }
 
     fn shape_of(sample: ArrayRef) -> Option<Arrow> {
