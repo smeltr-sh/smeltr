@@ -19,11 +19,12 @@
 //! on its own, so a key needs neither protection. A key names its account, and the account decides, as any
 //! account does.
 
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
@@ -34,13 +35,16 @@ use crate::leader::auth::hash_secret;
 use crate::leader::blocking;
 use crate::leader::envelope::{Reason, Refusal, log_refused};
 use crate::leader::sessions::{Refused, Sessions};
-use crate::leader::store::{Actor, AuthSource, Recorded, Store, StoreError, UserRecord};
-use crate::leader::throttle::LoginThrottle;
+use crate::leader::store::{Actor, AuthSource, PresentedKey, Recorded, Store, StoreError, UserRecord};
+use crate::leader::throttle::{LoginThrottle, client};
 
 use crate::leader::api::policy;
+use crate::logs::PerMinute;
 
 /// The header an unsafe request echoes its session's CSRF value in.
 pub(crate) const CSRF_HEADER: &str = "x-smeltr-csrf";
+
+pub(crate) const SECURE_COOKIE: &str = "__Host-smeltr_session";
 
 /// How many password hashes run at once. Each takes [`crate::leader::accounts`]'s memory for as long as it runs,
 /// so this number times that memory is what a login flood can occupy.
@@ -135,7 +139,7 @@ impl Origin {
     /// leader reached over plain HTTP uses the bare name -- the prefix would be ignored and the cookie dropped.
     pub(crate) fn cookie_name(&self) -> &'static str {
         match self.secure {
-            true => "__Host-smeltr_session",
+            true => SECURE_COOKIE,
             false => "smeltr_session",
         }
     }
@@ -238,7 +242,8 @@ pub(crate) async fn require_principal(
             return refuse(StatusCode::BAD_REQUEST, "send a key or a session, not both");
         }
         let by_agent = req.extensions().get::<ByAgent>().is_some();
-        return match key_account_of(&auth, key, by_agent).await {
+        let address = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|peer| peer.ip());
+        return match key_account_of(&auth, key, by_agent, address).await {
             Ok((actor, access)) => admit(&auth, req, next, &method, &path, actor, access).await,
             Err(response) => *response,
         };
@@ -373,7 +378,14 @@ async fn admit(
 /// Three refusals, as a worker's token has, because a caller acts on each differently: a key never made is `401`,
 /// a revoked or expired key or a disabled account `403`, and a store that could not say is `503`, never either of
 /// them.
-async fn key_account_of(auth: &Auth, key: String, by_agent: bool) -> Result<(Actor, Access), Box<Response>> {
+///
+/// A revoked or expired key is logged with the `address` it came from. Behind a proxy, that is the proxy's.
+async fn key_account_of(
+    auth: &Auth,
+    key: String,
+    by_agent: bool,
+    address: Option<IpAddr>,
+) -> Result<(Actor, Access), Box<Response>> {
     let store = auth.store.clone();
     let now = now_millis();
     let looked_up = blocking(move || {
@@ -391,6 +403,9 @@ async fn key_account_of(auth: &Auth, key: String, by_agent: bool) -> Result<(Act
             }
             _ => None,
         };
+        if access.is_none() {
+            log_refused_key(&store, &presented, address);
+        }
         // A minute at most behind, which is all a roster that asks whether a key is in use needs. Its failing to be
         // written refuses nothing: the key is good.
         if access.is_some()
@@ -420,6 +435,19 @@ async fn key_account_of(auth: &Auth, key: String, by_agent: bool) -> Result<(Act
             &e,
         ))),
     }
+}
+
+/// Logs that a revoked or expired key was sent from `address`: at most once a minute for each key and client, so that
+/// a script that keeps sending one does not log every request.
+fn log_refused_key(store: &Store, key: &PresentedKey, address: Option<IpAddr>) {
+    static LOGGED: LazyLock<PerMinute<(String, Option<String>)>> = LazyLock::new(Default::default);
+    let sent = (key.id.clone(), address.map(client));
+    let Some(repeats) = LOGGED.due(sent, Instant::now()) else {
+        return;
+    };
+    let (subject, subject_id) = store.shown(&key.id);
+    let reason = if key.revoked { "revoked" } else { "expired" };
+    tracing::warn!(name: "key_refused", target: "accounts", subject, subject_id, address = address.map(tracing::field::display), reason, repeats, "a revoked or expired API key was refused");
 }
 
 /// What every answer carries for the browser, GUI and API alike: a served body is never sniffed into a script, no
@@ -1243,6 +1271,60 @@ mod tests {
 
             assert_eq!(ask_with_key(direct, &expired, "GET", "/api/accounts").await, 403);
             assert_eq!(ask_with_key(direct, &current, "GET", "/api/accounts").await, 200);
+        }
+
+        /// Makes the key account `u_int`, called exporter.
+        fn exporter(store: &Store) -> crate::leader::store::SecurityEvent {
+            let event = accounts::event_for(&Actor::system(), "account-create", "u_int", "ok");
+            let account = NewKeyAccount {
+                id: "u_int",
+                display_name: "exporter",
+            };
+            store.create_key_account(account, &[], &event).unwrap();
+            event
+        }
+
+        /// The warning names the key, its account, the address it came from and why it was refused.
+        #[test]
+        fn a_refused_key_is_logged_by_name() {
+            let store = store();
+            let event = exporter(&store);
+            let key = key_of(store.as_ref(), "u_int", "key_1", Some(1));
+            let presented = || store.api_key_by_hash(&hash_secret(&key)).unwrap().unwrap();
+            let said = crate::logs::said(|| {
+                log_refused_key(&store, &presented(), Some([192, 0, 2, 7].into()));
+                store.revoke_api_key("u_int", "key_1", 2, &event).unwrap();
+                log_refused_key(&store, &presented(), None);
+            });
+            let refused: Vec<_> = said.iter().filter(|(_, _, kind, _)| kind == "key_refused").collect();
+            let field = |i: usize, name: &str| refused[i].3.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+            assert_eq!(refused.len(), 2);
+            assert_eq!(refused[0].0, tracing::Level::WARN);
+            assert_eq!(field(0, "subject"), Some("key of exporter"));
+            assert_eq!(field(0, "subject_id"), Some("key_1"));
+            assert_eq!(
+                (field(0, "address"), field(0, "reason")),
+                (Some("192.0.2.7"), Some("expired"))
+            );
+            assert_eq!((field(1, "address"), field(1, "reason")), (None, Some("revoked")));
+        }
+
+        /// An IPv6 client is its /64, so it cannot have a line for each of its addresses.
+        #[test]
+        fn a_refused_key_is_logged_once_for_each_client() {
+            let store = store();
+            exporter(&store);
+            let key = key_of(store.as_ref(), "u_int", "key_clients", Some(1));
+            let presented = store.api_key_by_hash(&hash_secret(&key)).unwrap().unwrap();
+            let lines = |address: &str| {
+                crate::logs::said(|| log_refused_key(&store, &presented, Some(address.parse().unwrap()))).len()
+            };
+            assert_eq!(lines("192.0.2.1"), 1);
+            assert_eq!(lines("192.0.2.1"), 0);
+            assert_eq!(lines("192.0.2.2"), 1);
+            assert_eq!(lines("2001:db8::1"), 1);
+            assert_eq!(lines("2001:db8::2"), 0);
+            assert_eq!(lines("2001:db8:0:1::1"), 1);
         }
 
         /// An administrator's agent is no administrator until its permissions name the administrator role.

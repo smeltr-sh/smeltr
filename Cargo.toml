@@ -28,6 +28,8 @@ regex-syntax = "0.8"
 # The config file's DTOs. The hot-path JSON parser for `_raw` is hand-rolled.
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+# The JSON Schema of what an operator route takes and answers, for the API reference and the AI agent.
+schemars = "1.2"
 # `registeredDomain`'s public suffixes, compiled in, so two workers built from one commit read a host alike.
 psl = "2"
 # `lookup::mmdb` and `lookup::cidr`.
@@ -256,6 +258,8 @@ apache-avro = { version = "0.22", default-features = false, features = ["snappy"
 # The fuzzers read the Iceberg tables smeltr writes back through Apache Iceberg's Rust implementation, a reader smeltr
 # did not write.
 iceberg = "0.11"
+# Holds what the leader answers to the schemas the API reference gives.
+jsonschema = { version = "0.67", default-features = false }
 # The tests compress and inflate with zlib-rs, an implementation independent of `io::gzip`. Already in the graph
 # under zip.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }

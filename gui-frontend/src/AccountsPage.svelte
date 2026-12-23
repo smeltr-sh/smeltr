@@ -958,7 +958,7 @@
     color: var(--comment-ink);
     padding: 1rem 1.1rem;
     margin-bottom: 1.2rem;
-    max-width: 44rem;
+    max-width: 46rem;
   }
 
   .handover h2 {

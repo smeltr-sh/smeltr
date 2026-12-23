@@ -233,7 +233,7 @@ pub(crate) async fn login(
         // recording it whole would let an unauthenticated caller write a body-sized row per attempt and fill the
         // leader's disk through the throttle.
         let subject = bounded(&canonical);
-        tracing::warn!(name: "sign_in_refused", target: "accounts", subject = %subject, source = %address, "a sign-in was refused");
+        tracing::warn!(name: "sign_in_refused", target: "accounts", subject = %subject, %address, "a sign-in was refused");
         accounts::record_async(auth.store.clone(), &Actor::anonymous(), "login", &subject, "refused").await;
         return refuse(StatusCode::UNAUTHORIZED, GENERIC_REFUSAL);
     };
@@ -279,7 +279,7 @@ pub(crate) async fn login(
     // was verified. Refused like any other sign-in that no longer matches: the next attempt is judged afresh.
     if current.generation != verified {
         let subject = bounded(&canonical);
-        tracing::warn!(name: "sign_in_refused", target: "accounts", subject = %subject, source = %address, "a sign-in was refused");
+        tracing::warn!(name: "sign_in_refused", target: "accounts", subject = %subject, %address, "a sign-in was refused");
         accounts::record_async(auth.store.clone(), &Actor::anonymous(), "login", &subject, "refused").await;
         return refuse(StatusCode::UNAUTHORIZED, GENERIC_REFUSAL);
     }

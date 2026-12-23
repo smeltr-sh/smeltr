@@ -27,7 +27,6 @@ const NOT_DEFINED_HERE: &[(&str, &str)] = &[
         "jemalloc's arena index that stands for every arena",
     ),
     ("allOf", "a JSON Schema keyword"),
-    ("anyOf", "a JSON Schema keyword"),
     // librdkafka and the rdkafka crate.
     ("RD_KAFKA_EVENT_ERROR", "librdkafka's event type"),
     (

@@ -121,7 +121,7 @@ fn ms(d: Duration) -> u64 {
 ///
 /// An IPv4 client on a dual-stack socket arrives as an IPv4-mapped IPv6 address. It is counted by its IPv4
 /// address, because every mapped address has the same /64.
-fn client(ip: IpAddr) -> String {
+pub(crate) fn client(ip: IpAddr) -> String {
     match ip.to_canonical() {
         IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 64)).to_string(),
         v4 => v4.to_string(),
