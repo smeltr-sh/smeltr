@@ -25,6 +25,10 @@
     >. An optional <code>source</code> identifies the source they represent. Use synthetic data and the
     same account for the entire preview. Replace the group and pipeline IDs with ones you can read.
   </p>
+  <p>
+    Save any records you still need before you paste. An account holds one capture at a time.
+    Pasting replaces it, even if it is still running or belongs to another group.
+  </p>
   <pre><code
       >{'group=payments\npipeline=parse-logs\narea="$leader/api/areas/$group"\npayload=$(jq -n --arg group "$group" \'{group:$group,records:[{message:"test",status:200}]}\')\nsession=$(smeltr --json "$payload" "$leader/api/captures/paste" | jq -er \'.capture.session\')'}</code
     ></pre>

@@ -1395,25 +1395,23 @@
     "body": {
       "id": "example",
       "name": "Example",
-      "table": {
-        "columns": [
-          {
-            "name": "message",
-            "type": "String"
-          }
-        ],
-        "rows": [
-          {
-            "values": ["test"]
-          }
-        ]
-      }
+      "columns": [
+        {
+          "name": "message",
+          "type": "string"
+        }
+      ],
+      "rows": [
+        {
+          "values": ["test"]
+        }
+      ]
     },
     "result": {
       "commit": "REV"
     },
-    "note": "Each values array follows column order. Preserve source when present.",
-    "schema": "id: string, name: string, table: object, source?: string"
+    "note": "Each values array follows column order. If a column has a value, every row has that value. Leave that column out of the values arrays. Preserve source when present.",
+    "schema": "id: string, name: string, columns: object[], rows: object[], source?: string"
   },
   {
     "group": "configuration",

@@ -4471,3 +4471,47 @@ fn only_an_administrator_reads_the_alert_settings() {
     let (status, body) = with_key(&leader, &key, "GET", "/api/settings/alerts", None);
     assert_eq!(status, 403, "{body}");
 }
+
+/// The API reference's example body for `method` on `path`.
+fn reference_example(method: &str, path: &str) -> serde_json::Value {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/operator-api.json");
+    let operations: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let named = |op: &&serde_json::Value| op["method"] == method && op["path"] == path;
+    operations.iter().find(named).expect("the reference has it")["body"].clone()
+}
+
+/// The API reference's example of a saved sample is one the leader saves. A column with its own `value` has it in
+/// every row, and the rows skip it.
+#[test]
+fn the_references_sample_is_one_a_leader_saves() {
+    let leader = start("reference-sample");
+    let op = operator(&leader);
+    assert_eq!(
+        leader
+            .post_as(&op, "/api/branches", serde_json::json!({ "name": "rename-logs" }))
+            .0,
+        200
+    );
+    let path = "/api/areas/shared/samples/example?branch=rename-logs";
+    // Its first column and that column's values. The leader adds the time of capture after them.
+    let kept = |sample: serde_json::Value| {
+        let (status, saved) = leader.put_as(&op, path, sample);
+        assert_eq!(status, 200, "{saved}");
+        let sample = leader.get_as(&op.session, path).1["sample"].take();
+        let values: Vec<_> = (sample["rows"].as_array().unwrap().iter())
+            .map(|row| row["values"][0].clone())
+            .collect();
+        (sample["columns"][0].clone(), values)
+    };
+    let mut sample = reference_example("PUT", "/api/areas/:area/samples/:id");
+    let first = (
+        sample["columns"][0].clone(),
+        vec![sample["rows"][0]["values"][0].clone()],
+    );
+    assert_eq!(kept(sample.clone()), first);
+
+    let host = serde_json::json!({ "name": "host", "type": "string", "value": "web1" });
+    sample["columns"].as_array_mut().unwrap().insert(0, host.clone());
+    sample["rows"] = serde_json::json!([{ "values": ["one"] }, { "values": ["two"] }]);
+    assert_eq!(kept(sample), (host, vec!["one".into(), "two".into()]));
+}
