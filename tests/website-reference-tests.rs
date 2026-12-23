@@ -2577,6 +2577,7 @@ fn every_docs_link_has_its_page_and_heading() {
     for source in [
         include_str!("../gui-frontend/src/docs.svelte.ts"),
         include_str!("../gui-frontend/src/CertificatesSettings.svelte"),
+        include_str!("../gui-frontend/src/stdlib.ts"),
         include_str!("../website/src/lib/docs-nav/connections.ts"),
         include_str!("../website/src/lib/docs-nav/nav.ts"),
     ] {

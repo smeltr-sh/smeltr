@@ -2548,12 +2548,8 @@ pub(crate) fn backoff(failures: u32) -> Duration {
     }
     let grown = REDEPLOY_RETRY_MIN.saturating_mul(1u32 << failures.min(6));
     let capped = grown.min(REDEPLOY_RETRY_MAX);
-    // A cheap spread rather than a random one: the nanosecond the wait starts on is not something two workers
-    // agree about, and a quarter of the delay is enough to break a fleet out of lockstep.
-    let spread = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::from(d.subsec_nanos()));
-    capped + Duration::from_nanos(spread % (capped.as_nanos() as u64 / 4).max(1))
+    // A quarter of the delay is enough to break a fleet out of lockstep.
+    capped + crate::crypto::random_up_to(capped / 4)
 }
 
 /// Load and compile what `group_id` runs at `commit`. Everything here is this process's own CPU and the object

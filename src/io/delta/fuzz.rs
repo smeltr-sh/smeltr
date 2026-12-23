@@ -368,6 +368,16 @@ fn top_level(record: &DataType, other_keys: &OtherKeys) -> Vec<(String, DataType
     columns
 }
 
+/// The `commitInfo` another writer's commit on `snapshot` opens with.
+fn other_info(snapshot: &Snapshot) -> Value {
+    let mut info = json!({"commitInfo": {"operation": "WRITE", "engineInfo": OTHER}});
+    if snapshot.in_commit_timestamps() {
+        let now = now_millis();
+        info["commitInfo"]["inCommitTimestamp"] = json!(snapshot.in_commit_timestamp.map_or(now, |t| now.max(t + 1)));
+    }
+    info
+}
+
 /// What a seed's writer writes of an object's other keys.
 fn other_keys(rng: &mut Rng) -> OtherKeys {
     match rng.below(3) {
@@ -2151,9 +2161,14 @@ impl Run {
         if self.rng.chance(3) {
             self.arm();
         }
+        if self.rng.chance(4) {
+            self.table.take_next(&[other_info(&self.load()?)]);
+        }
         let before = self.latest();
         let committer = self.committer.as_mut().expect("checked above");
         let committed = committer.commit(&files);
+        // A commit refused before it wrote leaves the other writer's unwritten, and its timestamp would go stale.
+        *self.table.store.taken.lock() = None;
         self.harvest()?;
         // Files that leave out the default another writer gave a column no longer fit the table.
         if committed.is_ok() && self.default_changed && self.latest() > before {
@@ -2434,12 +2449,7 @@ impl Run {
         let mut metadata = snapshot.metadata.clone();
         let mut schema = StructType::parse(&metadata.schema_string)?;
         let rng = &mut self.rng;
-        let mut lines = vec![json!({"commitInfo": {"operation": "WRITE", "engineInfo": OTHER}})];
-        if snapshot.in_commit_timestamps() {
-            let now = now_millis();
-            lines[0]["commitInfo"]["inCommitTimestamp"] =
-                json!(snapshot.in_commit_timestamp.map_or(now, |t| now.max(t + 1)));
-        }
+        let mut lines = vec![other_info(&snapshot)];
         // A column another writer may widen: one not partitioning a table that knows type widening.
         let knows = (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == "typeWidening");
         let widenable = schema.fields.iter().position(|f| {

@@ -10,6 +10,7 @@
 //! answers for a choice it did not make.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use rustls::crypto::CryptoProvider;
 
@@ -54,6 +55,13 @@ pub(crate) fn random_bytes(n: usize) -> Vec<u8> {
         .fill(&mut bytes)
         .expect("the OS random number generator");
     bytes
+}
+
+/// A random time from zero to `most`. Processes that would otherwise act at the same moment each wait one, so they act
+/// at different moments.
+pub(crate) fn random_up_to(most: Duration) -> Duration {
+    let drawn = u32::from_le_bytes(random_bytes(4).try_into().expect("asked for 4 bytes"));
+    most.mul_f64(f64::from(drawn) / f64::from(u32::MAX))
 }
 
 #[cfg(test)]

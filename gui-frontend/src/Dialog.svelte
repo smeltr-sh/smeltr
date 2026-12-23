@@ -22,7 +22,7 @@
   import { untrack } from 'svelte';
   import DocsPanel from './DocsPanel.svelte';
   import DocsLink from './DocsLink.svelte';
-  import { docs } from './docs.svelte';
+  import { docs, provideDocs } from './docs.svelte';
   import ErrorBar from './ErrorBar.svelte';
   import { errors } from './errors.svelte';
 
@@ -55,6 +55,7 @@
   } = $props();
 
   setContext(INSIDE, true);
+  provideDocs(() => docsPath);
 
   let dialog: HTMLDialogElement | undefined = $state();
   const titleId = $props.id();

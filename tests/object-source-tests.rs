@@ -276,13 +276,11 @@ fn lines_become_records_whatever_their_compression() {
     }
     s.announce("empty", &["empty.log"]);
     let mut source = s.source(Framing::Lines, HOUR);
-    // Read in one poll, and deleted by a later one.
-    assert!(poll_briefly(&mut source).is_empty());
-    assert_eq!(
-        s.deleted_once(&mut source, 1),
-        ["empty"],
-        "an empty object is done once read"
-    );
+    // Read by the first poll after the queue has answered the receive, and deleted by a later one.
+    crate::harness::wait_until("an empty object to be read and deleted", WAIT, || {
+        assert!(poll_briefly(&mut source).is_empty());
+        s.deleted() == ["empty"]
+    });
 }
 
 #[test]

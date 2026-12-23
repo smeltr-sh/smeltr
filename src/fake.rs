@@ -14,7 +14,7 @@ use super::plan::config::Payload;
 use super::sync::Mutex;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct SourceState {
@@ -266,22 +266,24 @@ struct DestinationState {
     ready: Vec<BatchCompletion>,
 }
 
-/// How long [`answered`] waits for a destination's completions.
+/// How long [`hand_over`] waits for a destination to take a batch, and [`answered`] for its completions.
 pub const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 
-/// Hands `rows` to `dest` as `batch`, preparing them first when the hand-over would wait, as the egress thread does.
+/// Hands `rows` to `dest` as `batch`, preparing them each time the hand-over would wait, as the egress thread does. Errs
+/// once [`ANSWER_WITHIN`] has passed. Preparing once may not be enough: at each commit, a file destination closes a
+/// named table that took no rows since the last commit, and any table it could not open.
 pub fn hand_over(dest: &dyn Destination, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, IoError> {
-    let unsent = match dest.send(batch, rows) {
-        Err(Unsent::Waits) => {
-            dest.prepare(rows)?;
-            dest.send(batch, rows)
+    let deadline = Instant::now() + ANSWER_WITHIN;
+    loop {
+        match dest.send(batch, rows) {
+            Ok(refused) => return Ok(refused),
+            Err(Unsent::Failed(e)) => return Err(e),
+            Err(Unsent::Waits) if Instant::now() >= deadline => {
+                return Err(IoError::transient("a prepared hand-over would still wait"));
+            }
+            Err(Unsent::Waits) => dest.prepare(rows)?,
         }
-        sent => sent,
-    };
-    unsent.map_err(|unsent| match unsent {
-        Unsent::Waits => IoError::transient("a prepared hand-over would still wait"),
-        Unsent::Failed(e) => e,
-    })
+    }
 }
 
 /// The completions `dest` reports until `n` batches are answered, or the first failure it reports. Errs once
