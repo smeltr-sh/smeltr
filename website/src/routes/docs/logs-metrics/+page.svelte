@@ -91,8 +91,8 @@
     </li>
     <li>
       A sign-in, or a change to accounts, secrets, certificates, workers or settings, is a line in
-      the log. In Status → Logs, choose the class <code>api</code> and enter <code>recorded</code> as
-      the type. Each line names who did it and what they did.
+      the log. In Status → Logs, enter <code>class:api type:recorded</code> in the search box. Each line
+      names who did it and what they did.
     </li>
   </ul>
 
