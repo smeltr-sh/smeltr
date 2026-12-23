@@ -172,6 +172,7 @@ tower-http = { version = "0.6", default-features = false, features = [
     "compression-zstd",
     "decompression-gzip",
     "decompression-zstd",
+    "timeout",
 ] }
 # What smeltr gzips itself, ISA-L compresses, with several times less CPU than zlib-rs at level 6, and somewhat
 # larger output; and what smeltr inflates, ISA-L inflates, with less CPU than zlib-rs.
