@@ -4529,10 +4529,7 @@ pub(crate) mod tests {
 
     fn docs(writer: &FileWriter, docs: &[&str]) -> RecordBatch {
         let whole = crate::io::parquet_variant::tests::docs(docs);
-        let Arrow::Struct(parts) = variant_group() else {
-            unreachable!("a variant group is a struct")
-        };
-        let whole = crate::io::parquet_variant::whole(&whole, &parts).unwrap();
+        let whole = crate::io::parquet_variant::whole(&whole).unwrap();
         RecordBatch::try_new(writer.file.clone(), vec![whole]).unwrap()
     }
 

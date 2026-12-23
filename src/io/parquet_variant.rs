@@ -19,6 +19,7 @@ use parquet_variant::Variant;
 use parquet_variant_compute::{VariantArray, shred_variant, unshred_variant};
 
 use crate::core::variant::{self, Encoded, Value};
+use crate::io::parquet::variant_group;
 
 /// The encoding's version this writes.
 const VERSION: u8 = 1;
@@ -56,14 +57,12 @@ pub(crate) fn encode(b: Encoded) -> (Vec<u8>, Vec<u8>) {
     (metadata, value)
 }
 
-/// The variants of `group`, a file's variant group, whole, as a group of `fields` (`parquet::variant_group`). A file may
-/// hold them shredded, a part of each value in typed columns
+/// The variants of `group`, a file's variant group, whole (`parquet::variant_group`). A file may hold them shredded, a
+/// part of each value in typed columns
 /// (<https://github.com/apache/parquet-format/blob/master/VariantShredding.md>).
-pub(crate) fn whole(group: &ArrayRef, fields: &Fields) -> Result<ArrayRef, ArrowError> {
-    let variants = converted(group, unshred_variant)?;
-    let nulls = variants.nulls().cloned();
-    let parts = parts(&(Arc::new(variants) as ArrayRef))?.map(|part| Arc::new(part) as ArrayRef);
-    Ok(Arc::new(StructArray::try_new(fields.clone(), parts.into(), nulls)?))
+pub(crate) fn whole(group: &ArrayRef) -> Result<ArrayRef, ArrowError> {
+    let variants: ArrayRef = Arc::new(converted(group, unshred_variant)?);
+    arrow_cast::cast(&variants, &variant_group())
 }
 
 /// The metadata and value of each variant of `group`.
@@ -529,7 +528,7 @@ pub(crate) mod tests {
         let (metadata, value): (Vec<_>, Vec<_>) = rows.iter().map(|b| encode(Encoded::check(b))).unzip();
         let column =
             |part: &[Vec<u8>]| -> ArrayRef { Arc::new(BinaryArray::from_iter(part.iter().map(Some).chain([None]))) };
-        let Arrow::Struct(fields) = crate::io::parquet::variant_group() else {
+        let Arrow::Struct(fields) = variant_group() else {
             unreachable!("a variant group is a struct")
         };
         let nullable: Fields = fields.iter().map(|f| f.as_ref().clone().with_nullable(true)).collect();
@@ -551,7 +550,7 @@ pub(crate) mod tests {
             [false, true, true, false]
         );
 
-        let whole = whole(&shredded, &fields).unwrap();
+        let whole = whole(&shredded).unwrap();
         let [read_metadata, read_value] = parts(&whole).unwrap();
         for row in 0..3 {
             let back = read(read_metadata.value(row), read_value.value(row));
@@ -565,7 +564,7 @@ pub(crate) mod tests {
         let unread = column(&[value[1].clone(), value[1].clone(), value[1].clone()]);
         columns[at] = arrow_cast::cast(&unread, field.data_type()).unwrap();
         let mixed: ArrayRef = Arc::new(StructArray::new(fields_of.clone(), columns, nulls));
-        assert!(super::whole(&mixed, &fields).is_err());
+        assert!(super::whole(&mixed).is_err());
     }
 
     fn shape_of(sample: ArrayRef) -> Option<Arrow> {
