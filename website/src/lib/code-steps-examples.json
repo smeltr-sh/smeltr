@@ -578,6 +578,45 @@
           ]
         }
       ]
+    },
+    "searchValues": {
+      "code": "let ts = parseTime(time);\nlet pieces = split(message, /[^0-9A-Fa-f.:]+/).concat(split(message, /[^0-9.]+/));\nvalue = pieces.filter(x => isIp(x)).map(x => ipNormalize(x));\nunroll(value);\ntable = \"firewall\";\nday = formatTime(ts, \"%Y-%m-%d\");\n__destination.id = sha256(`${value} ${table} ${day}`);\n__destination.index = `search-${day}`;\ntime = null;\nmessage = null;",
+      "declared": {
+        "message": "str",
+        "time": "str"
+      },
+      "input": [
+        {
+          "message": "deny 10.1.2.3 -> 203.0.113.77:443, seen from 2001:DB8::1",
+          "time": "2026-12-22T14:03:11Z"
+        },
+        {
+          "message": "link up",
+          "time": "2026-12-22T14:03:12Z"
+        }
+      ],
+      "output": [
+        {
+          "value": "10.1.2.3",
+          "table": "firewall",
+          "day": "2026-12-22"
+        },
+        {
+          "value": "2001:db8::1",
+          "table": "firewall",
+          "day": "2026-12-22"
+        },
+        {
+          "value": "10.1.2.3",
+          "table": "firewall",
+          "day": "2026-12-22"
+        },
+        {
+          "value": "203.0.113.77",
+          "table": "firewall",
+          "day": "2026-12-22"
+        }
+      ]
     }
   },
   "errors": {

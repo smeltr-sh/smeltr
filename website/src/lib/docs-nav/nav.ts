@@ -75,6 +75,7 @@ export const docsGroups: Group[] = [
       },
       { href: '/docs/capture-sample', title: 'Capture a sample' },
       { href: '/docs/schemas', title: 'Schemas' },
+      { href: '/docs/find-a-value', title: 'Find a value in every table' },
       {
         title: 'Routing',
         links: [
