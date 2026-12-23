@@ -65,8 +65,8 @@
       "id": "key_1",
       "key": "REDACTED"
     },
-    "note": "201. Both fields are optional. Omit expiry for no expiration. Copy key once.",
-    "schema": "label?: string, expiresInDays?: integer"
+    "note": "201. Both fields are optional. Set expiresInDays to the number of days the key works, 1 or more. If you omit it, the key expires after 90 days. Set it to null for a key that never expires. Copy key once.",
+    "schema": "label?: string, expiresInDays?: integer|null"
   },
   {
     "group": "access",
