@@ -2814,13 +2814,7 @@ mod tests {
         produce_range(&mock, topic, 0);
         produce_range(&mock, topic, 1);
 
-        let mut config = range_config(&mock, &[topic], "range-shared-group");
-        // When both join at once, librdkafka's mock broker can refuse the second member's SyncGroup, and it holds the
-        // rejoin that follows open for the session timeout less a second. Shortened, that ends within the deadline.
-        config
-            .props
-            .literal
-            .push(("session.timeout.ms".to_string(), "6000".to_string()));
+        let config = range_config(&mock, &[topic], "range-shared-group");
         let mut first = KafkaSource::new(&config, None, &Default::default()).unwrap();
         let mut second = KafkaSource::new(&config, None, &Default::default()).unwrap();
         // Held until each owns a partition, so neither reads what the group is about to hand the other.
