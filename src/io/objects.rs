@@ -151,14 +151,7 @@ impl Objects {
         };
         // `run` may be inside a step that also waits, as writing statistics is inside a compaction. Keep what that outer
         // step was refused, so that it still runs again.
-        let outer = {
-            let mut held = room.lock();
-            Room {
-                claim: None,
-                refused: std::mem::take(&mut held.refused),
-                asked: held.asked,
-            }
-        };
+        let refused = std::mem::take(&mut room.lock().refused);
         let ran = loop {
             let ran = run();
             let mut held = room.lock();
@@ -175,7 +168,10 @@ impl Objects {
             }
         };
         // The room the claim still holds goes back to the bank.
-        *room.lock() = outer;
+        *room.lock() = Room {
+            refused,
+            ..Room::default()
+        };
         ran
     }
     /// Lists the objects under `prefix` whose keys sort after `after`, in key order, until `more` says to stop. A prefix is
