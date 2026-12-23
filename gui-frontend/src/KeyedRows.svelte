@@ -1,9 +1,8 @@
 <!--
-  A map edited as rows: each row a key and the columns `cells` draws for its value. A list of names is rows
-  with a key and no value. The rows are the editing state
-  and the caller rebuilds its map from them on `onchange`: a key mid-edit is briefly blank or a duplicate, and must
-  not lose its row. A row whose key an earlier row already names is not written, and says so under the row, where
-  `refusal` says why else a row cannot be saved.
+  A map edited as rows: each row a key and the columns `cells` draws for its value. A list of names is rows with a key
+  and no value. The rows are the editing state and the caller rebuilds its map from them on `onchange`: a key mid-edit
+  is briefly blank or a duplicate, and must not lose its row. A row whose key an earlier row already names is not
+  written, and says so under the row, where `refusal` says why else a row cannot be saved.
 -->
 <script module lang="ts">
   /** Whether `rows[i]` names a key an earlier row already names, and so is not written. */
