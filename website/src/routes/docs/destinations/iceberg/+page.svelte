@@ -343,7 +343,7 @@
   </p>
   <pre><code>{@html highlight('__destination.sortOrder = ["host", "time"];')}</code></pre>
   <ul>
-    <li>When Smeltr creates a table, it sets the first sort order that its first records name.</li>
+    <li>When Smeltr creates a table, it sets the sort order that the first records name.</li>
     <li>
       To set the sort order of a table that already exists, keep <code>evolveSchema</code> on. Smeltr
       then sets the order when a record first names one. It does this only if the table never had a sort
