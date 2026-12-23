@@ -520,6 +520,8 @@ with. They match its build, and reading them needs no internet access.
   on. A setting's `?` opens them at that setting.
 - The panel stays open as the person moves around the GUI. A dialog
   draws the panel beside itself, since nothing behind a dialog can be used.
+- Dragging the panel's left edge changes its width, which the browser remembers.
+  Unless the window is narrow, the page keeps at least 40% of it.
 - Its contents are the website sidebar's, from one list both read
   (`website/src/lib/docs-nav`). Its search is the agent's, over `/api/docs`.
 - The panel shows no images. Each page links to its copy on the website.

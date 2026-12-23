@@ -3,7 +3,6 @@
 
 use super::shared::*;
 
-mod delta;
 mod elastic_receiver;
 mod event_hubs;
 mod hec_receiver;
@@ -21,9 +20,9 @@ mod s2s_receiver;
 mod sftp;
 mod socket_receiver;
 mod sql;
+mod table;
 
 pub use self::{
-    delta::DeltaSourceDto,
     elastic_receiver::ElasticReceiverSourceDto,
     event_hubs::EventHubsSourceDto,
     hec_receiver::HecReceiverSourceDto,
@@ -42,6 +41,7 @@ pub use self::{
     s2s_receiver::S2sReceiverSourceDto,
     sftp::SftpSourceDto,
     socket_receiver::SocketReceiverSourceDto,
+    table::{DeltaSourceDto, IcebergSourceDto},
 };
 
 /// What one kind of source answers about itself. Each kind implements it in its own file, beside its struct.
@@ -146,6 +146,7 @@ impl SourceKindDto {
             SourceKindDto::SocketReceiver(k) => k,
             SourceKindDto::Postgres(k) | SourceKindDto::MySql(k) => k,
             SourceKindDto::Delta(k) => k,
+            SourceKindDto::Iceberg(k) => k,
         }
     }
 
@@ -173,6 +174,7 @@ impl SourceKindDto {
             SourceKindDto::SocketReceiver(k) => k,
             SourceKindDto::Postgres(k) | SourceKindDto::MySql(k) => k,
             SourceKindDto::Delta(k) => k,
+            SourceKindDto::Iceberg(k) => k,
         }
     }
 

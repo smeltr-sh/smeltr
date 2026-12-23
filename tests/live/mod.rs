@@ -137,6 +137,13 @@ impl Polaris {
         format!("{}/api/catalog", self.address)
     }
 
+    /// The table `name` of `namespace`, as the file of a source that signs in as `client_id` names it.
+    pub fn source(&self, client_id: &str, namespace: &[String], name: &str) -> serde_json::Value {
+        serde_json::json!({"type": "iceberg", "catalog": self.catalog(), "warehouse": POLARIS_CATALOG,
+                           "clientId": client_id, "clientSecret": {"secret": "client-secret", "version": 1},
+                           "scope": POLARIS_SCOPE, "namespace": namespace.join("."), "table": name})
+    }
+
     /// Polaris's status and JSON answer to `body` sent to `path`.
     pub fn call(&self, method: &str, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
         let request = ureq::http::Request::builder()

@@ -6,6 +6,7 @@
 <script lang="ts">
   import Conversation from './Conversation.svelte';
   import CrossButton from './CrossButton.svelte';
+  import Divider from './Divider.svelte';
   import { reported } from './errors.svelte';
   import { store, stored } from './stored';
   import { firstLineText } from './markdown';
@@ -60,30 +61,17 @@
     root.setProperty('--agent-panel', `${height * 100}vh`);
     return () => root.removeProperty('--agent-panel');
   });
-
-  function drag(e: PointerEvent) {
-    const handle = e.currentTarget as HTMLElement;
-    handle.setPointerCapture(e.pointerId);
-    const move = (m: PointerEvent) => {
-      height = Math.min(MOST, Math.max(LEAST, 1 - m.clientY / innerHeight));
-    };
-    const up = () => {
-      handle.removeEventListener('pointermove', move);
-      store(HEIGHT_KEY, String(height));
-    };
-    handle.addEventListener('pointermove', move);
-    handle.addEventListener('pointerup', up, { once: true });
-  }
 </script>
 
 <aside class="panel" style:height="{height * 100}vh" aria-label="Agent">
-  <div
-    class="handle"
-    role="separator"
-    aria-orientation="horizontal"
-    aria-label="Resize the agent panel"
-    onpointerdown={drag}
-  ></div>
+  <Divider
+    level
+    label="Resize the agent panel"
+    onmove={(e) => {
+      height = Math.min(MOST, Math.max(LEAST, 1 - e.clientY / innerHeight));
+      store(HEIGHT_KEY, String(height));
+    }}
+  />
   <div class="bar">
     <select aria-label="Conversation" bind:value={open} disabled={!conversations.length}>
       <option value="">New conversation</option>
@@ -121,14 +109,6 @@
     background: var(--bg);
     border-top: 1px solid var(--border);
     box-shadow: 0 -6px 18px rgb(0 0 0 / 0.12);
-  }
-  .handle {
-    height: 5px;
-    cursor: ns-resize;
-    touch-action: none;
-  }
-  .handle:hover {
-    background: var(--border);
   }
   .bar {
     display: flex;

@@ -140,17 +140,14 @@ impl Maintenance {
     }
 }
 
-/// How long one run starts rewrites for, so each table gets its turn: what is left waits for the table's next run.
-const REWRITING_FOR: Duration = Duration::from_secs(30);
-
 /// How long the maintenance thread waits between its runs.
 const MAINTENANCE_PAUSE: Duration = Duration::from_secs(60);
 
 /// Maintains one table with a copy of its committer, which commits as another writer of the table would, so no commit
 /// of the destination waits on maintenance.
 pub(crate) trait Maintain: Send {
-    /// Runs `maintenance` on the table as it is now, starting no rewrite after `until`. What it leaves undone it logs.
-    fn maintain(&mut self, maintenance: Maintenance, until: Instant);
+    /// Runs `maintenance` on the table as it is now, to the end. What it leaves undone it logs.
+    fn maintain(&mut self, maintenance: Maintenance);
 }
 
 /// What this process knows of one table it may maintain.
@@ -260,17 +257,27 @@ fn maintain_each(mut due: impl FnMut(&mut MaintainedTable) -> Option<Maintenance
         };
         // A panic fails this table's run only. The keeper reads the table again at the start of each run, so it is
         // kept for the next.
-        let run = std::panic::AssertUnwindSafe(|| keeper.maintain(maintenance, Instant::now() + REWRITING_FOR));
+        let started = Instant::now();
+        let run = std::panic::AssertUnwindSafe(|| keeper.maintain(maintenance));
         if let Err(panic) = std::panic::catch_unwind(run) {
             let panic = crate::logs::panic_text(&*panic);
             tracing::error!(name: "table_maintenance_panicked", target: "destinations", destination = %key.destination, place = %key.place, %panic, "the table's maintenance failed: the worker tries again at its next run");
         }
+        ran(&key, started.elapsed());
         if let Some(table) = TABLES.lock().get_mut(&key)
             && table.open > 0
             && table.keeper.is_none()
         {
             table.keeper = Some(keeper);
         }
+    }
+}
+
+/// Warns when one run on `key` took longer than an hour: the table's next run, and every other table's on this worker,
+/// started late.
+fn ran(key: &TableKey, took: Duration) {
+    if took > Maintenance::Hourly.every() {
+        tracing::warn!(name: "table_maintenance_slow", target: "destinations", destination = %key.destination, place = %key.place, took_secs = took.as_secs(), "the table's maintenance ran for more than an hour, so its next run and the other tables' runs on this worker started late");
     }
 }
 
@@ -988,8 +995,7 @@ mod tests {
     struct Noted(Arc<crate::sync::Mutex<Vec<Maintenance>>>);
 
     impl Maintain for Noted {
-        fn maintain(&mut self, maintenance: Maintenance, until: Instant) {
-            assert!(until > Instant::now(), "a run of maintenance is given time to rewrite");
+        fn maintain(&mut self, maintenance: Maintenance) {
             self.0.lock().push(maintenance);
         }
     }
@@ -1044,10 +1050,23 @@ mod tests {
     struct Panics(Arc<crate::sync::Mutex<usize>>);
 
     impl Maintain for Panics {
-        fn maintain(&mut self, _: Maintenance, _: Instant) {
+        fn maintain(&mut self, _: Maintenance) {
             *self.0.lock() += 1;
             panic!("a file no rule reads");
         }
+    }
+
+    #[test]
+    fn a_run_longer_than_an_hour_is_warned_of_and_one_within_the_hour_is_not() {
+        let key = table("s3://b/slow");
+        let slow = |took| {
+            crate::logs::said(|| ran(&key, took))
+                .iter()
+                .filter(|(level, _, name, _)| *level == tracing::Level::WARN && name == "table_maintenance_slow")
+                .count()
+        };
+        assert_eq!(slow(Duration::from_secs(60 * 60 + 1)), 1);
+        assert_eq!(slow(Duration::from_secs(60 * 60)), 0);
     }
 
     #[test]

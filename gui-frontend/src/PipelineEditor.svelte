@@ -108,6 +108,7 @@
     type ShownCut,
   } from './api';
   import ChipPicker from './ChipPicker.svelte';
+  import Divider from './Divider.svelte';
   import JumpLinks from './JumpLinks.svelte';
   import { setFunctionUsage } from './usage.svelte';
   import { ask } from './Confirm.svelte';
@@ -1129,25 +1130,10 @@
   // between the two. `null` is the half. The width is the reader's, remembered in this browser.
 
   const STEPS_NARROW = 240;
-  const STEPS_MIN = 200;
+  const COLUMN_MIN = 200;
   const STEPS_WIDTH_KEY = 'smeltr-workspace-steps-width';
   let stepsWidth = $state<number | null>(Number(stored(STEPS_WIDTH_KEY)) || null);
   $effect(() => store(STEPS_WIDTH_KEY, stepsWidth === null ? null : String(stepsWidth)));
-
-  function drag(e: PointerEvent) {
-    const bar = e.currentTarget as HTMLElement;
-    const left = bar.parentElement?.getBoundingClientRect().left ?? 0;
-    bar.setPointerCapture(e.pointerId);
-    const move = (m: PointerEvent) => {
-      stepsWidth = Math.max(STEPS_MIN, m.clientX - left);
-    };
-    const stop = () => {
-      bar.removeEventListener('pointermove', move);
-      bar.removeEventListener('pointerup', stop);
-    };
-    bar.addEventListener('pointermove', move);
-    bar.addEventListener('pointerup', stop);
-  }
 
   function snap(e: MouseEvent) {
     const half = ((e.currentTarget as HTMLElement).parentElement?.clientWidth ?? 0) / 2;
@@ -1668,7 +1654,7 @@
 
       <div
         class="columns"
-        style={`grid-template-columns: ${stepsWidth === null ? `minmax(${STEPS_MIN}px, 1fr)` : `${stepsWidth}px`} 11px minmax(0, 1fr)`}
+        style={`grid-template-columns: minmax(${COLUMN_MIN}px, ${stepsWidth === null ? '1fr' : `${stepsWidth}px`}) 11px minmax(${COLUMN_MIN}px, 1fr)`}
       >
         <section class="editor">
           {#if proposed}<p class="proposed">{proposed}</p>{/if}
@@ -1736,17 +1722,15 @@
           <InlineError message={requestError} />
         </section>
 
-        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-        <div
-          class="divider"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize the columns"
-          onpointerdown={drag}
+        <Divider
+          grip
+          label="Resize the columns"
+          onmove={(e) => {
+            const left = e.currentTarget.parentElement?.getBoundingClientRect().left ?? 0;
+            stepsWidth = Math.max(COLUMN_MIN, e.clientX - left);
+          }}
           ondblclick={snap}
-        >
-          <span class="grip" aria-hidden="true">&#8596;</span>
-        </div>
+        />
 
         <RecordsPane
           bind:this={records}
@@ -1901,48 +1885,6 @@
     border-color: var(--border);
   }
 
-  .divider {
-    cursor: col-resize;
-    justify-self: center;
-    display: flex;
-    justify-content: center;
-    width: 11px;
-    height: 100%;
-    min-height: 4rem;
-    background: linear-gradient(var(--border), var(--border)) center / 1px 100% no-repeat;
-  }
-
-  .divider:hover {
-    background: linear-gradient(var(--accent), var(--accent)) center / 3px 100% no-repeat;
-  }
-
-  /* A line nobody knows to pull is a line. The mark says which way it goes,
-     faintly, and follows the page down so it is there wherever the reader is
-     in a long pipeline. */
-  .grip {
-    position: sticky;
-    top: 1.25rem;
-    align-self: flex-start;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 15px;
-    height: 22px;
-    margin-left: -2px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--bg);
-    color: var(--dim);
-    font-size: var(--text-micro);
-    line-height: 1;
-    user-select: none;
-  }
-
-  .divider:hover .grip {
-    border-color: var(--ink);
-    color: var(--ink);
-  }
-
   .columns {
     display: grid;
     gap: 0.75rem;
@@ -1956,7 +1898,7 @@
       grid-template-columns: 1fr !important;
     }
 
-    .divider {
+    .columns > :global(.divider) {
       display: none;
     }
   }

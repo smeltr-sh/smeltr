@@ -149,6 +149,7 @@ const COVERED: &[&str] = &[
     "table gc off",
     "snapshots expired",
     "files compacted",
+    "distinct values counted",
     "compacted after a deletion vector",
     "compacted after a position delete file",
     "compacted after an equality delete",
@@ -842,7 +843,7 @@ fn drive(
 
 /// A catalog client signed in as `config` says, with no proxy: the environment's would carry a loopback call away.
 fn client(config: &IcebergDestinationConfig, d: &DestinationConfig, secrets: &HeldSecrets) -> Catalog {
-    let auth = match &config.sign_in {
+    let auth = match &config.table.sign_in {
         CatalogSignIn::None => Auth::None,
         CatalogSignIn::Bearer(token) => Auth::Bearer(secrets.value(token).unwrap()),
         CatalogSignIn::ClientCredentials {
@@ -860,8 +861,8 @@ fn client(config: &IcebergDestinationConfig, d: &DestinationConfig, secrets: &He
     };
     let agent = ureq::Agent::config_builder().proxy(None).build().new_agent();
     Catalog::new(
-        config.catalog.clone(),
-        config.warehouse.clone(),
+        config.table.catalog.clone(),
+        config.table.warehouse.clone(),
         auth,
         agent,
         d.stall_after,
@@ -940,7 +941,7 @@ fn committer(
 ) -> Result<IcebergCommitter, IoError> {
     let mut catalog = client(config, d, secrets);
     let (loaded, schema) = open(&mut catalog, "d", config, record)?;
-    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
+    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table.name));
     // An open record's other keys are a column of the table under the setting's name, or none.
     let names: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
     let column = match (record, &config.other_keys) {
@@ -1037,7 +1038,10 @@ fn key_arrives(
 fn spec_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
     let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
     let config = IcebergDestinationConfig {
-        catalog: serve(fake.clone()),
+        table: IcebergTable {
+            catalog: serve(fake.clone()),
+            ..w.config.table.clone()
+        },
         file_interval: SHORT_INTERVAL,
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
@@ -1105,7 +1109,10 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
     use crate::io::iceberg::manifest::FileContent;
     let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
     let config = IcebergDestinationConfig {
-        catalog: serve(fake.clone()),
+        table: IcebergTable {
+            catalog: serve(fake.clone()),
+            ..w.config.table.clone()
+        },
         file_interval: SHORT_INTERVAL,
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
@@ -1186,7 +1193,7 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
     };
     commit_deletes(&mut other, &store, vec![delete]);
 
-    let rewritten = super::tests::compaction(&mut other, Maintenance::Daily, Instant::now() + Duration::from_secs(60))?;
+    let rewritten = super::tests::compaction(&mut other, Maintenance::Daily)?;
     if rewritten == 0 {
         return Err(format!("no files were compacted after {how}"));
     }
@@ -1217,7 +1224,10 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
         Arc::new(crate::io::delta::Aged::default()),
     );
     let config = IcebergDestinationConfig {
-        catalog: serve(fake.clone()),
+        table: IcebergTable {
+            catalog: serve(fake.clone()),
+            ..w.config.table.clone()
+        },
         file_interval: SHORT_INTERVAL,
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
@@ -1266,7 +1276,7 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
     other.fit.objects.store = aged.clone();
     // After compaction, only older snapshots reference the files it replaced.
     if rng.chance(2) {
-        super::tests::compaction(&mut other, Maintenance::Daily, Instant::now() + Duration::from_secs(60))?;
+        super::tests::compaction(&mut other, Maintenance::Daily)?;
     }
 
     let fit = &other.fit;
@@ -1318,9 +1328,7 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
     let ages = aged.aged.lock().clone();
     let kept_old = (listed.iter()).any(|key| !unreached.iter().any(|(k, _)| k == key) && ages[key] >= 3);
 
-    other
-        .maintainer()
-        .maintain(Maintenance::Daily, Instant::now() + Duration::from_secs(60));
+    other.maintainer().maintain(Maintenance::Daily);
 
     let after: Vec<String> = (w.runtime.block_on(store.list(None).try_collect::<Vec<_>>()))
         .map_err(|e| e.to_string())?
@@ -1524,7 +1532,10 @@ impl Asked {
         let fake = Arc::new(Mutex::new(fake));
         let store = Arc::new(InMemory::new());
         let config = IcebergDestinationConfig {
-            catalog: serve(fake.clone()),
+            table: IcebergTable {
+                catalog: serve(fake.clone()),
+                ..w.config.table.clone()
+            },
             other_keys: OtherKeys::default(),
             changes: TableChanges::ALL,
             partition_by: partition_by.iter().map(|term| term.to_string()).collect(),
@@ -1851,8 +1862,11 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                 .or_insert_with(|| (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new())))
                 .clone();
             let config = IcebergDestinationConfig {
-                table: table.to_string(),
-                catalog: serve(fake),
+                table: IcebergTable {
+                    name: table.to_string(),
+                    catalog: serve(fake),
+                    ..config.table.clone()
+                },
                 changes: TableChanges {
                     auto_create: table != "gone",
                     ..config.changes
@@ -1864,7 +1878,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
         }
     };
     let tables = Tables {
-        default: config.table.clone(),
+        default: config.table.name.clone(),
         records: Records::from([(RecordOf::Route(0), record.clone())]),
         open: Box::new(open),
     };
@@ -1882,7 +1896,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
     let mut next_id = 1i64;
     // The third batch names `two` again after a batch that did not, which closed it. The first names each table.
     let plans: [&[Option<&str>]; 3] = [
-        &[None, Some(&config.table), Some("two"), Some("three"), Some("gone")],
+        &[None, Some(&config.table.name), Some("two"), Some("three"), Some("gone")],
         &[None, Some("three")],
         &[Some("two")],
     ];
@@ -1899,7 +1913,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             if name == Some("gone") {
                 refused.push(i);
             } else {
-                let table = taken.entry(name.unwrap_or(&config.table).to_string()).or_default();
+                let table = taken.entry(name.unwrap_or(&config.table.name).to_string()).or_default();
                 table.insert(next_id, row.clone());
             }
             next_id += 1;
@@ -1937,7 +1951,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             "`two`, closed after a batch without it, was not opened again: {asked:?}"
         ));
     }
-    if asked.iter().filter(|t| **t == config.table).count() != 1 {
+    if asked.iter().filter(|t| **t == config.table.name).count() != 1 {
         return Err(format!("a row naming the default table opened it again: {asked:?}"));
     }
     for (table, rows) in &taken {
@@ -2334,6 +2348,38 @@ fn mapped<F: std::borrow::Borrow<iceberg::spec::MappedField>>(
     Ok(())
 }
 
+/// Checks that the newest statistics count `rows` distinct values in `id`. Every row written has a different `id`, so
+/// each commit added its rows' sketch to the counts before it.
+fn counted_as_written(
+    table: &TableMetadata,
+    schema: &Schema,
+    get: &impl Fn(&str) -> Result<Vec<u8>, String>,
+    rows: usize,
+    reached: &mut Vec<String>,
+) -> Result<(), String> {
+    let current = table.current_snapshot().map(|s| s.snapshot_id);
+    let listed = statistics::listed(table, current);
+    let Some(path) = listed.first().map(|entry| entry.path.as_str()) else {
+        return Ok(());
+    };
+    let id = (schema.fields.iter())
+        .find(|f| f.name == "id")
+        .ok_or("the table has no id column")?
+        .id;
+    let blobs = puffin::read(&get(path)?).map_err(|e| format!("{path}: {e}"))?;
+    let blob = (blobs.iter().find(|b| b.metadata.fields == [id])).ok_or(format!("{path}: no sketch of id"))?;
+    let ndv: f64 = (blob.metadata.properties.get("ndv").and_then(|n| n.parse().ok()))
+        .ok_or(format!("{path}: the sketch of id has no ndv"))?;
+    // A sketch is exact up to its 4096 entries, and within a few percent past them.
+    if (ndv - rows as f64).abs() > rows as f64 * 0.05 {
+        return Err(format!(
+            "the table's statistics count {ndv} distinct ids, and {rows} rows were written"
+        ));
+    }
+    reached.push("distinct values counted".into());
+    Ok(())
+}
+
 fn check_table(
     fake: &Arc<Mutex<Fake>>,
     store: &Arc<InMemory>,
@@ -2392,6 +2438,7 @@ fn check_table(
             .map(|b| b.to_vec())
             .map_err(|e| format!("{uri}: {e}"))
     };
+    counted_as_written(&table, schema, &get, taken.len(), reached)?;
     let mut seen: BTreeMap<i64, usize> = BTreeMap::new();
     // Each live file's row ids, where the table tracks row lineage: [first, end).
     let mut row_ids: Vec<(i64, i64, String)> = Vec::new();
@@ -2685,13 +2732,15 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let each = matches!(other_keys, OtherKeys::Each);
     let mut config = IcebergDestinationConfig {
         other_keys,
-        catalog: url.clone(),
-        warehouse,
-        sign_in,
-        namespace,
-        table: rng.pick(&["web", "t", "Web Logs", "ünï", "x+y"]).to_string(),
+        table: IcebergTable {
+            catalog: url.clone(),
+            warehouse,
+            sign_in,
+            namespace,
+            name: rng.pick(&["web", "t", "Web Logs", "ünï", "x+y"]).to_string(),
+            storage: None,
+        },
         partition_by: partition_by.clone(),
-        storage: None,
         compression,
         in_flight,
         max_object_bytes,
@@ -2705,6 +2754,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             // snapshot.
             maintain_table: seed % 10 != 6,
         },
+        count_distinct_values: seed % 9 != 4,
     };
     let mut d = DestinationConfig {
         id: crate::core::id::DestId::new(0),
@@ -3319,6 +3369,23 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         .map(|(leaf, kind)| (leaf.clone(), narrow.get(leaf).copied().unwrap_or(kind)))
         .collect();
     check_table(&fake, &store, &runtime, &read, &lacked, &taken, reached)?;
+    if config.count_distinct_values && !taken.is_empty() {
+        let fake = fake.lock();
+        let table = fake.table.as_ref().ok_or("no table was made")?;
+        // Every snapshot the destination commits has an entry, a compaction's too, and its commit removes the entry
+        // it read.
+        let current = table.current_snapshot().map(|s| s.snapshot_id);
+        let entries = table.other.get("statistics").and_then(serde_json::Value::as_array);
+        let on: Vec<Option<i64>> = (entries.into_iter().flatten())
+            .map(|entry| entry["snapshot-id"].as_i64())
+            .collect();
+        if on != [current] {
+            return Err(format!(
+                "the table's statistics entries are on the snapshots {on:?}, and only the current one, {current:?}, \
+                 should have one"
+            ));
+        }
+    }
     if !config.changes.maintain_table || !assigned {
         let fake = fake.lock();
         let table = fake.table.as_ref().ok_or("no table was made")?;
@@ -3385,7 +3452,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         }
         reached.push("scope".into());
     }
-    if let Some(warehouse) = &config.warehouse {
+    if let Some(warehouse) = &config.table.warehouse {
         if !fake
             .configs
             .iter()

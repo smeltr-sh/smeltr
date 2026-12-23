@@ -77,7 +77,9 @@ end that takes whatever the worker gives it.
   read files of 5,000 lines, compressed with zstd at level 3. Uncompressed, a row's files at 2 threads came to 22 GB,
   which Azurite served from disk, so the row timed the disk: its disk reads tracked its slices. Compressed, they fit in
   the memory of a host with 15 GB. Not measured at more threads. The Kafka source reads the end of one topic that all
-  its rows share; the topic grows to the largest input any row reads.
+  its rows share; the topic grows to the largest input any row reads. A SQL source reads a table of 1 million rows over
+  and over, so its input never runs out. Its query starts again at the first row after the last, and counts the laps in
+  a column of its own.
 - **A receiver row** sends from the harness's host through a relay container to the worker, which delivers to a sink on
   that host. On the shaped link the relay's link is shaped, so each request and its answer cross the link once.
 - **A destination row** sends to an HTTP receiver on this host, which answers each request once the destination has its
@@ -88,8 +90,7 @@ end that takes whatever the worker gives it.
   multipart upload, so its rate is not like for like with the S3 and Azure Blob rows, whose files go up to 512 MiB.
 - **Cleanup.** When a row ends, whether it succeeds or fails, the harness deletes the topic, bucket, container, queue,
   directory, table or index that the row made. The Kafka source's shared topic is kept on purpose, so later runs do not
-  seed it again. A SQL source keeps one table for a whole run. Each row of the run adds only the table rows that are
-  missing. The harness deletes the table when the last of those rows ends.
+  seed it again.
 - **Services.** A run pauses every live service that none of its rows uses, and unpauses them when it ends, so only the
   services its rows use share the cores the worker is not on. When the next run starts, it unpauses the services that a
   killed run left paused.
