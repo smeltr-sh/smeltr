@@ -1504,7 +1504,8 @@ fn time_receiver(
     let sink = Sink::start();
     let port = free_loopback().port();
     // A syslog record is the whole message, not a line in `_raw`.
-    let pipeline = pipeline(matches!(sending, Sending::Requests(_)).then_some(0), rows);
+    let runs_json_app = matches!(sending, Sending::Requests(_)) && std::env::var_os("CONNECTOR_NO_PIPELINE").is_none();
+    let pipeline = pipeline(runs_json_app.then_some(0), rows);
     let worker = Smeltr::start(run, cores);
     worker.deploy(
         declare(port),

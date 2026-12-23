@@ -454,7 +454,36 @@ impl<P: Protocol> HttpDestinationBuilder<P> {
     }
 }
 
-impl<P: Protocol, T: Transport> HttpDestination<P, T> {
+/// A batch's rows as requests, being cut.
+struct Requests<P: Protocol> {
+    protocol: P,
+    max_request_bytes: usize,
+    refused: Vec<Rejection>,
+    groups: Vec<Group<P::Item>>,
+    full: Vec<Group<P::Item>>,
+    // Each route's groups, by part, so neither a batch spanning many routes nor a part per row is searched once
+    // per row.
+    by_route: FoldHashMap<String, FoldHashMap<usize, usize>>,
+    rows: usize,
+    bytes: usize,
+    sending: usize,
+}
+
+impl<P: Protocol> Requests<P> {
+    fn new(protocol: P, max_request_bytes: usize) -> Self {
+        Requests {
+            protocol,
+            max_request_bytes,
+            refused: Vec::new(),
+            groups: Vec::new(),
+            full: Vec::new(),
+            by_route: FoldHashMap::default(),
+            rows: 0,
+            bytes: 0,
+            sending: 0,
+        }
+    }
+
     /// What `item` adds to `group` as its next item.
     fn sized(&self, group: &Group<P::Item>, item: &P::Item) -> usize {
         self.protocol.size(item, group.pending.last())
@@ -464,6 +493,101 @@ impl<P: Protocol, T: Transport> HttpDestination<P, T> {
     /// item larger than that goes alone.
     fn overflows(&self, group: &Group<P::Item>, size: usize) -> bool {
         !group.pending.is_empty() && group.bytes + size > self.max_request_bytes
+    }
+
+    /// Adds row `i` of `rows`.
+    fn push(&mut self, rows: &[OwnedRecord], i: usize) {
+        let row = &rows[i];
+        if let Some(why) = &row.unfit {
+            self.refused.push(Rejection::of(rows, i, why.clone()));
+            return;
+        }
+        let item = match self.protocol.item(Sent::of(row)) {
+            Ok(item) => item,
+            Err(why) => {
+                self.refused.push(Rejection::of(rows, i, why));
+                return;
+            }
+        };
+        let route = self.protocol.route(&item);
+        let part = self.protocol.part(&item);
+        let found = self.by_route.get(route).and_then(|at| at.get(&part)).copied();
+        let at = match found {
+            Some(at) => at,
+            None => {
+                self.by_route
+                    .entry(route.to_string())
+                    .or_default()
+                    .insert(part, self.groups.len());
+                self.groups.push(Group {
+                    route: route.to_string(),
+                    part,
+                    pending: Vec::new(),
+                    sent_index: Vec::new(),
+                    bytes: 0,
+                });
+                self.groups.len() - 1
+            }
+        };
+        let size = self.sized(&self.groups[at], &item);
+        let size = match self.overflows(&self.groups[at], size) {
+            true => {
+                self.full.push(self.groups[at].cut());
+                self.protocol.size(&item, None)
+            }
+            false => size,
+        };
+        let group = &mut self.groups[at];
+        group.bytes += size;
+        group.sent_index.push(i);
+        group.pending.push(item);
+    }
+
+    fn cut(self) -> (Vec<Group<P::Item>>, Vec<Rejection>) {
+        let mut full = self.full;
+        full.extend(self.groups.into_iter().filter(|g| !g.pending.is_empty()));
+        (full, self.refused)
+    }
+}
+
+impl<P: Protocol> super::Built for Requests<P> {
+    fn add(&mut self, rows: &[OwnedRecord]) {
+        let new = &rows[self.rows..];
+        self.bytes += super::held_bytes(new);
+        self.sending += new.iter().map(|row| self.protocol.held(Sent::of(row))).sum::<usize>();
+        for i in self.rows..rows.len() {
+            self.push(rows, i);
+        }
+        self.rows = rows.len();
+    }
+
+    fn rows(&self) -> usize {
+        self.rows
+    }
+
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn sending(&self) -> usize {
+        self.sending
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
+impl<P: Protocol, T: Transport> HttpDestination<P, T> {
+    fn submit(&self, batch: BatchId, requests: Requests<P>) -> Vec<Rejection> {
+        let (full, refused) = requests.cut();
+        // A batch with nothing to send is answered at the next poll.
+        if full.is_empty() {
+            self.ready.lock().push(BatchCompletion::answered(batch, Vec::new()));
+            return refused;
+        }
+        self.pool.submit(batch, full);
+        refused
     }
 }
 
@@ -704,65 +828,25 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
     /// Rows are grouped by route and cut into requests within `max_request_bytes`. Every request goes to the pool, each
     /// to a sender of its own, and the batch completes when the last is answered.
     fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> {
-        let mut refused = Vec::new();
-        let mut groups: Vec<Group<P::Item>> = Vec::new();
-        let mut full: Vec<Group<P::Item>> = Vec::new();
-        // Each route's groups, by part, so neither a batch spanning many routes nor a part per row is searched once
-        // per row.
-        let mut by_route: FoldHashMap<String, FoldHashMap<usize, usize>> = FoldHashMap::default();
-        for (i, row) in rows.iter().enumerate() {
-            if let Some(why) = &row.unfit {
-                refused.push(Rejection::of(rows, i, why.clone()));
-                continue;
-            }
-            let item = match self.protocol.item(Sent::of(row)) {
-                Ok(item) => item,
-                Err(why) => {
-                    refused.push(Rejection::of(rows, i, why));
-                    continue;
-                }
-            };
-            let route = self.protocol.route(&item);
-            let part = self.protocol.part(&item);
-            let found = by_route.get(route).and_then(|at| at.get(&part)).copied();
-            let at = match found {
-                Some(at) => at,
-                None => {
-                    by_route
-                        .entry(route.to_string())
-                        .or_default()
-                        .insert(part, groups.len());
-                    groups.push(Group {
-                        route: route.to_string(),
-                        part,
-                        pending: Vec::new(),
-                        sent_index: Vec::new(),
-                        bytes: 0,
-                    });
-                    groups.len() - 1
-                }
-            };
-            let size = self.sized(&groups[at], &item);
-            let size = match self.overflows(&groups[at], size) {
-                true => {
-                    full.push(groups[at].cut());
-                    self.protocol.size(&item, None)
-                }
-                false => size,
-            };
-            let group = &mut groups[at];
-            group.bytes += size;
-            group.sent_index.push(i);
-            group.pending.push(item);
+        let mut requests = Requests::new(self.protocol.clone(), self.max_request_bytes);
+        for i in 0..rows.len() {
+            requests.push(rows, i);
         }
-        full.extend(groups.into_iter().filter(|g| !g.pending.is_empty()));
-        // A batch with nothing to send is answered at the next poll.
-        if full.is_empty() {
-            self.ready.lock().push(BatchCompletion::answered(batch, Vec::new()));
-            return Ok(refused);
-        }
-        self.pool.submit(batch, full);
-        Ok(refused)
+        Ok(self.submit(batch, requests))
+    }
+
+    fn begin(&self) -> Option<Box<dyn super::Built>> {
+        Some(Box::new(Requests::new(self.protocol.clone(), self.max_request_bytes)))
+    }
+
+    fn send_built(
+        &self,
+        batch: BatchId,
+        _: &[OwnedRecord],
+        built: Box<dyn super::Built>,
+    ) -> Result<Vec<Rejection>, Unsent> {
+        let built = built.into_any().downcast::<Requests<P>>().expect("what `begin` made");
+        Ok(self.submit(batch, *built))
     }
 
     /// Requests the pool has open.

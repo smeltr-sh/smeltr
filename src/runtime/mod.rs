@@ -264,6 +264,7 @@ struct Processed {
     /// The destinations still to be handed their rows, in hand-off order.
     dests: Vec<DestId>,
     rows: FoldHashMap<DestId, Vec<OwnedRecord>>,
+    built: FoldHashMap<DestId, Box<dyn crate::io::Built>>,
     outcomes: Outcomes,
 }
 
@@ -695,6 +696,8 @@ pub enum Polled {
 struct Output {
     /// Each destination's rows, in the order the routes produced them.
     rows: FoldHashMap<DestId, Vec<OwnedRecord>>,
+    /// Each destination's delivery unit, built as each slice finishes. Empty unless `SMELTR_SLICE_HANDOVER=1`.
+    built: FoldHashMap<DestId, Box<dyn crate::io::Built>>,
     outcomes: Outcomes,
     /// For a turn that ends in a block: each record of the batch that blocked, by its index, and why. What a capture
     /// of the blocked source is shown (`Lane::park_held`).

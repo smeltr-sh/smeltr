@@ -282,6 +282,7 @@ impl Transform {
                         Processed {
                             dests: lane.destinations.clone(),
                             rows: out.rows,
+                            built: out.built,
                             outcomes: out.outcomes,
                         }
                     }
@@ -374,6 +375,7 @@ impl Transform {
         let Processed {
             dests,
             mut rows,
+            built: mut all_built,
             outcomes,
         } = processed;
         for (at, &dest_id) in dests.iter().enumerate() {
@@ -396,11 +398,20 @@ impl Transform {
             if these.is_empty() {
                 continue;
             }
+            let mut built = all_built.remove(&dest_id);
+            if let Some(b) = built.as_mut().filter(|b| b.rows() != these.len()) {
+                b.add(&these);
+            }
             loop {
-                let bytes = crate::io::held_bytes(&these);
+                let bytes = built
+                    .as_ref()
+                    .map_or_else(|| crate::io::held_bytes(&these), |b| b.bytes());
                 let room = match taken.take_if(|r| r.bytes == bytes) {
                     Some(r) => Ok(Some(r.grant)),
-                    None => self.destinations[i].destination.try_take(&these),
+                    None => match &built {
+                        Some(b) => self.destinations[i].destination.try_take_built(&**b),
+                        None => self.destinations[i].destination.try_take(&these),
+                    },
                 };
                 let grant = match room {
                     Ok(Some(grant)) => grant,
@@ -422,9 +433,13 @@ impl Transform {
                             hold_reported: false,
                         };
                         rows.insert(dest_id, these);
+                        if let Some(b) = built.take() {
+                            all_built.insert(dest_id, b);
+                        }
                         let processed = Some(Processed {
                             dests: dests[at..].to_vec(),
                             rows,
+                            built: all_built,
                             outcomes,
                         });
                         self.lanes[lane].park_waiting(id, records, waiting, unprocessable, processed);
@@ -434,6 +449,8 @@ impl Transform {
                     // waiting for room like any delivery unit. A row too large on its own meets the `Unprocessable`
                     // answer, alone.
                     Err(too_large) => {
+                        // What was built is of the whole, not of a part.
+                        built = None;
                         let fits = fitting(&these, too_large.most);
                         let mut tail = these.split_off(fits.max(1));
                         tail.append(&mut rest);
@@ -452,7 +469,10 @@ impl Transform {
                 let count = these.len() as u64;
                 let reports = &self.lanes[lane].reports;
                 reports.send(Report::Unit { batch: id });
-                match self.destinations[i].destination.send(id, these, grant, reports) {
+                match self.destinations[i]
+                    .destination
+                    .send_built(id, these, grant, reports, built.take())
+                {
                     Ok(()) => {}
                     Err(e) => {
                         // Never handed over, so nothing will acknowledge it: its report is taken back.
@@ -782,7 +802,10 @@ impl Transform {
         while let Some(mut attempt) = pending.pop() {
             attempt.now.get_or_insert_with(DateTime::now);
             let Refused { resume_from, over } = match self.run_attempt(lane, records, &attempt, id_fields, out)? {
-                None => continue,
+                None => {
+                    self.build(out);
+                    continue;
+                }
                 Some(refused) => refused,
             };
             if attempt.end - attempt.start <= 1 {
@@ -822,6 +845,28 @@ impl Transform {
             fault();
         }
         Ok(())
+    }
+
+    /// Adds the rows a slice just finished to each destination's delivery unit.
+    fn build(&self, out: &mut Output) {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            let on = std::env::var("SMELTR_SLICE_HANDOVER").is_ok_and(|v| v == "1");
+            eprintln!("slice hand-over prototype: {on}");
+            on
+        });
+        if !*ON {
+            return;
+        }
+        for (&dest, rows) in &out.rows {
+            if let Some(built) = out.built.get_mut(&dest) {
+                built.add(rows);
+            } else if let Some(mut built) =
+                (self.destinations.iter().find(|d| d.id == dest)).and_then(|d| d.destination.begin())
+            {
+                built.add(rows);
+                out.built.insert(dest, built);
+            }
+        }
     }
 
     /// One range of records through routing and every route it still owes, or the refusal that stopped it.
@@ -1423,6 +1468,7 @@ impl Transform {
                 let processed = Processed {
                     dests: to.clone(),
                     rows: out.rows,
+                    built: out.built,
                     outcomes: out.outcomes,
                 };
                 let outcomes = match self.hand_off(turn, processed) {

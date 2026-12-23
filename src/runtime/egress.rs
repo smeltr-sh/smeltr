@@ -79,6 +79,8 @@ struct DeliveryUnit {
     /// Set once the delivery unit was not delivered: the wait before this attempt, doubling up to [`RETRY_MAX`]. The
     /// destination is not recovered while any delivery unit has one.
     retry: Option<Duration>,
+    /// What its first hand-over sends, when transform built it slice by slice.
+    built: Option<Box<dyn crate::io::Built>>,
 }
 
 /// What is known of a batch whose refusals are being sent again.
@@ -243,9 +245,13 @@ impl Queue {
     /// gives an empty grant, so the hand-over reaches the refusal that says so. `TooLarge` is a delivery unit its account
     /// could never hold, in the bytes of its rows.
     fn try_take(&self, rows: &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge> {
-        let account = &self.account;
         let bytes = crate::io::held_bytes(rows);
-        let charged = self.charged(rows, bytes);
+        self.try_take_counted(bytes, self.charged(rows, bytes))
+    }
+
+    /// `try_take`, for rows whose bytes and charge are already counted.
+    fn try_take_counted(&self, bytes: usize, charged: usize) -> Result<Option<MemoryGrant>, TooLarge> {
+        let account = &self.account;
         // The most bytes of rows like these that `of` bytes of the account can hold: no more than `of`, since rows
         // charge at least their bytes.
         let in_rows = |of: usize| (of as u128 * bytes as u128 / charged.max(1) as u128) as usize;
@@ -711,9 +717,12 @@ fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
 
 /// Hand `delivery_unit` to the destination on the calling thread, without waiting on the network: a hand-over that
 /// would wait is left for the egress thread to prepare, and one that failed for it to hand over again.
-fn hand_over(queue: &Queue, delivery_unit: DeliveryUnit) {
+fn hand_over(queue: &Queue, mut delivery_unit: DeliveryUnit) {
     let local = queue.ledger.lock().begin(delivery_unit.grant.bytes());
-    let sent = queue.destination.send(local, &delivery_unit.rows);
+    let sent = match delivery_unit.built.take() {
+        Some(built) => queue.destination.send_built(local, &delivery_unit.rows, built),
+        None => queue.destination.send(local, &delivery_unit.rows),
+    };
     let mut ledger = queue.ledger.lock();
     if ledger.stopped {
         ledger.unsent(queue, local);
@@ -817,6 +826,7 @@ fn finish(
             held: Some(Box::new(Held { backoff, why, shown })),
             carried,
             retry: None,
+            built: None,
         },
     ));
 }
@@ -1112,14 +1122,37 @@ impl EgressHandle {
         self.queue.try_take(rows)
     }
 
-    /// Hand `batch`'s rows, with the room taken for them, to the destination as one delivery unit whose answer goes to
-    /// `to`. Never waits on the network. The caller has reported the delivery unit to `to`'s reader first.
+    /// A delivery unit to be built a slice at a time.
+    pub(crate) fn begin(&self) -> Option<Box<dyn crate::io::Built>> {
+        self.queue.destination.begin()
+    }
+
+    /// `try_take`, for the rows `built` holds.
+    pub(crate) fn try_take_built(&self, built: &dyn crate::io::Built) -> Result<Option<MemoryGrant>, TooLarge> {
+        self.queue
+            .try_take_counted(built.bytes(), built.bytes() + built.sending())
+    }
+
+    /// `send_built`, for rows nothing was built of.
     pub fn send(
         &mut self,
         batch: BatchId,
         rows: Vec<OwnedRecord>,
         room: MemoryGrant,
         to: &Reports,
+    ) -> Result<(), IoError> {
+        self.send_built(batch, rows, room, to, None)
+    }
+
+    /// Hand `batch`'s rows, with the room taken for them, to the destination as one delivery unit whose answer goes to
+    /// `to`. Never waits on the network. The caller has reported the delivery unit to `to`'s reader first.
+    pub(crate) fn send_built(
+        &mut self,
+        batch: BatchId,
+        rows: Vec<OwnedRecord>,
+        room: MemoryGrant,
+        to: &Reports,
+        built: Option<Box<dyn crate::io::Built>>,
     ) -> Result<(), IoError> {
         if self.queue.is_closed() {
             return Err(IoError::transient("destination is shutting down"));
@@ -1132,6 +1165,7 @@ impl EgressHandle {
             held: None,
             carried: Vec::new(),
             retry: None,
+            built,
         };
         hand_over(&self.queue, delivery_unit);
         Ok(())
@@ -1183,6 +1217,7 @@ mod tests {
             held: None,
             carried: Vec::new(),
             retry: None,
+            built: None,
         }
     }
 

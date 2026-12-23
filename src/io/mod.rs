@@ -960,6 +960,21 @@ pub trait Destination: Send + Sync {
     /// already in flight is still answered for by `poll_completions`, by a completion or by its `Err`.
     fn send(&self, batch: BatchId, records: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent>;
 
+    /// A delivery unit to be built a slice at a time, for `send_built`. `None` from a destination that builds none.
+    fn begin(&self) -> Option<Box<dyn Built>> {
+        None
+    }
+
+    /// `send`, for `records` that `built` already holds what sending them needs of.
+    fn send_built(
+        &self,
+        batch: BatchId,
+        records: &[OwnedRecord],
+        _built: Box<dyn Built>,
+    ) -> Result<Vec<Rejection>, Unsent> {
+        self.send(batch, records)
+    }
+
     /// Does what a hand-over of `records` would wait on the network for, so the next `send` of them need not, such as
     /// registering a new Avro schema. Run by the egress thread. The default does nothing: a destination whose `send`
     /// never waits has nothing to prepare.
@@ -1009,6 +1024,18 @@ pub trait Destination: Send + Sync {
     fn connection_error(&self) -> Option<String> {
         None
     }
+}
+
+/// What sending a delivery unit needs of its rows, added as each slice's rows are finished.
+pub trait Built: Send {
+    /// Adds `rows[self.rows()..]`.
+    fn add(&mut self, rows: &[OwnedRecord]);
+    fn rows(&self) -> usize;
+    /// [`held_bytes`] of the rows added.
+    fn bytes(&self) -> usize;
+    /// [`Destination::sending_cost`] of the rows added.
+    fn sending(&self) -> usize;
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any>;
 }
 
 /// Why [`Destination::send`] did not hand a batch over.
