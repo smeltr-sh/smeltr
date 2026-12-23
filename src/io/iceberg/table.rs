@@ -1234,7 +1234,7 @@ impl IcebergCommitter {
     /// table. A column whose property the table already sets keeps it, on or off. Err when the table is gone, replaced,
     /// or no longer fits (`fits`), or the catalog did not take the change.
     fn add_filters(&mut self, columns: &BTreeSet<String>) -> Result<(), String> {
-        if !self.config.changes.evolve_schema {
+        if !self.config.changes.evolve_schema || self.missing_filters(columns).is_empty() {
             return Ok(());
         }
         let mut retry = Retry::new(Instant::now(), self.catalog.stall_after());
@@ -2783,6 +2783,10 @@ mod tests {
         assert_eq!(asked("a"), (true, logged("bloom_filters_added", "a")));
         fake.lock().faults = vec![Fault::Denied];
         assert_eq!(asked("b"), (false, logged("bloom_filters_not_added", "b")));
+        // With the table gone, a catalog that was asked would answer with a refusal.
+        let gone = fake.lock().table.take();
+        assert_eq!(asked("a"), (true, vec![]), "a filter the table has is not asked for");
+        fake.lock().table = gone;
         let files = [file(&table.lock(), &[], 1)];
         table.lock().commit(&files).unwrap();
     }

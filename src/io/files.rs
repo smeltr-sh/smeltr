@@ -411,8 +411,9 @@ pub struct ParquetFormat {
     /// (`keys_of_row`). A record type Parquet cannot write has no route schema, and its part refuses its rows.
     widen: Option<(Widen, Vec<Option<Schema>>)>,
     options: RwLock<WriterProperties>,
-    /// The memory that one file's column codecs hold, for the part whose schema has the most columns. Shredding a file's
-    /// variants raises it as the file gains columns.
+    /// The memory that one file's column codecs and bloom filters use, taken from the record type whose files use the
+    /// most. It rises when shredding a file's variants gives the file more columns, and when the table gains a bloom
+    /// filter.
     codec_bytes: Arc<AtomicUsize>,
 }
 

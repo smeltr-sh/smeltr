@@ -323,6 +323,11 @@
       Each filter takes up to 1 MiB in each row group of a file. To change the limit, set
       <code>write.parquet.bloom-filter-max-bytes</code> on the table.
     </li>
+    <li>
+      Each filter also uses up to that much of the worker's memory in each file it has open. With
+      several filters and many partitions, a table can get more, smaller files. To avoid that, name
+      fewer columns or lower the limit.
+    </li>
   </ul>
   <h2 id="distinct-value-counts">Distinct-value counts</h2>
   <p>
