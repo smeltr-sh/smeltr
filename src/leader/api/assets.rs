@@ -1,4 +1,5 @@
-//! Serves the GUI baked into the binary by `build.rs`.
+//! Serves the GUI baked into the binary by `build.rs`, and the search index that the GUI's docs panel
+//! searches.
 
 use axum::body::Body;
 use axum::http::{StatusCode, Uri, header};
@@ -35,7 +36,8 @@ pub async fn serve(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     let path = if path.is_empty() { "index.html" } else { path };
 
-    if let Some(bytes) = embedded::file("gui", path) {
+    let frontend = if path.starts_with("pagefind/") { "docs" } else { "gui" };
+    if let Some(bytes) = embedded::file(frontend, path) {
         return (
             StatusCode::OK,
             [(header::CONTENT_TYPE, content_type(path))],

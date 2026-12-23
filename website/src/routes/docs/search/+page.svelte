@@ -2,7 +2,7 @@
   import { browser, dev } from '$app/env';
   import { page } from '$app/state';
   import DocsLayout from '#lib/components/DocsLayout.svelte';
-  import { search, type Result } from '#lib/pagefind.ts';
+  import { search, type Result } from '#lib/docs-nav/pagefind.ts';
 
   let query = $derived(browser ? (page.url.searchParams.get('q') ?? '').trim() : '');
   let results = $state<Result[]>([]);
@@ -93,7 +93,11 @@
           </ul>
           {#if sections.length > 3}
             <details>
-              <summary>{sections.length - 3} more matching sections</summary>
+              <summary
+                >{sections.length - 3} more matching section{sections.length > 4
+                  ? 's'
+                  : ''}</summary
+              >
               <ul class="sub-results">
                 {#each sections.slice(3) as section (section.url)}
                   <li><a href={section.url}>{section.title}</a></li>

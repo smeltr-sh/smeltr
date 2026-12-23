@@ -4,12 +4,13 @@
 // `docs/x.md`), `llms.txt`, which lists them, and `leader-docs/docs.json`, each page cut into its sections at its
 // headings, which build.rs embeds in the leader.
 
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { Window } from 'happy-dom';
 import TurndownService from 'turndown';
 
 const BUILD = new URL('../build/', import.meta.url);
 const LEADER = new URL('../leader-docs/', import.meta.url);
+const GUI = new URL('../../gui-frontend/src/', import.meta.url);
 
 const turndown = new TurndownService({
   headingStyle: 'atx',
@@ -160,6 +161,8 @@ function pages() {
         description,
         markdown,
         headings,
+        // What the leader's docs panel can open at: each heading and each startup setting.
+        places: [...body.querySelectorAll('h1, h2, h3, h4, h5, h6, .setting')].map((e) => e.id),
       };
     })
     .filter(Boolean)
@@ -195,6 +198,21 @@ function sections(page) {
 }
 
 const all = pages();
+// The texts whose links to a place in the docs are checked, each with its name: each docs page, and each file of the
+// GUI's source. In the GUI's source, only a link written out in full is found.
+const texts = [
+  ...all.map((p) => [p.path, p.markdown]),
+  ...readdirSync(GUI, { recursive: true })
+    .filter((file) => /(?<!\.test)\.(svelte|ts)$/.test(file))
+    .map((file) => [file, readFileSync(new URL(file, GUI), 'utf8')]),
+];
+const LINK = /(?:\]\(|['"}](?=\/docs))(\/docs[^)'"#]*)?#([^)'"]+)/g;
+for (const [from, text] of texts) {
+  for (const [, path = from, place] of text.matchAll(LINK)) {
+    if (!all.find((p) => p.path === path)?.places.includes(place))
+      throw new Error(`${from} links to ${path}#${place}, not a heading or a startup setting`);
+  }
+}
 for (const page of all)
   writeFileSync(new URL(page.file.replace(/\.html$/, '.md'), BUILD), page.markdown);
 writeFileSync(
@@ -211,7 +229,14 @@ writeFileSync(
   ].join('\n'),
 );
 
+// The leader serves the site's own search index to its docs panel. Pagefind names the index's files by their content, so
+// an earlier build's files would stay beside the new ones. The folder is emptied first.
+rmSync(LEADER, { recursive: true, force: true });
 mkdirSync(LEADER, { recursive: true });
+cpSync(new URL('pagefind/', BUILD), new URL('pagefind/', LEADER), {
+  recursive: true,
+  filter: (file) => !/-(ui|highlight)\.(css|js)$/.test(file),
+});
 writeFileSync(
   new URL('docs.json', LEADER),
   JSON.stringify(all.map((p) => ({ path: p.path, title: p.title, sections: sections(p) }))),

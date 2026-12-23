@@ -460,6 +460,10 @@
           {
             "text": "When a receiver, a Kafka source or a source that reads a queue can't start, the worker now runs the rest of the deployment. For example, a receiver can't start while its port is taken. The worker keeps trying to start the source. Until the source starts, a Source error on the Issues page gives the reason. Before, the worker went back to its last working deployment. It tried the new one again only after another deploy or a restart.",
             "prs": [1728]
+          },
+          {
+            "text": "A script that configures single sign-on with `PUT /api/settings/oidc` can now omit `groupsClaim` to keep the stored value. To go back to `groups`, send an empty `groupsClaim`. Before, omitting it reset the groups claim to `groups`.",
+            "prs": [1753]
           }
         ]
       }

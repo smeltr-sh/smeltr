@@ -18,6 +18,8 @@ RUN npm --prefix website ci
 COPY website/ website/
 # The site's license page shows it.
 COPY COMMERCIAL-LICENSE.md ./
+# The build checks the GUI's links to the docs.
+COPY gui-frontend/src/ gui-frontend/src/
 RUN npm --prefix website run build
 
 FROM scratch AS builder
