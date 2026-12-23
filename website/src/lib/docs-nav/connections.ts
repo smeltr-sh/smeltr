@@ -93,6 +93,14 @@ export const sources: Connection[] = [
     href: '/docs/sources/event-hubs',
   },
   {
+    id: 'delta',
+    type: 'delta',
+    name: 'Delta Lake',
+    summary: 'Read the rows of a Delta table, then the rows each new commit adds.',
+    category: 'Pull, one worker',
+    href: '/docs/sources/delta',
+  },
+  {
     id: 'gcsList',
     type: 'gcsList',
     name: 'Google Cloud Storage',

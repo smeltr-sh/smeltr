@@ -321,11 +321,11 @@ pub struct Rows {
     pub(crate) as_text: Vec<String>,
 }
 
-/// One column of a result, as the database describes it without running the query.
+/// One column of a query's result, as the database describes it without running the query, or of a table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Described {
     pub name: String,
-    /// The database's own name for the column's type.
+    /// The database's or the table's own name for the column's type.
     pub database_type: String,
     /// What the column is declared as by default; `None` for a type a record cannot hold yet.
     pub suggested: Option<DataType>,
@@ -1313,7 +1313,7 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
             self.ledger.remove(&item).map_err(IoError::transient)?;
         }
         let added = from.added.iter().map(|e| (e.item.as_str(), e.entry.as_str()));
-        self.ledger.keep(added, self.generation).map_err(IoError::transient)
+        self.ledger.keep(added, |_| self.generation).map_err(IoError::transient)
     }
 }
 

@@ -1214,10 +1214,10 @@ impl CaptureInvitation {
     }
 
     /// Whether this capture reads its source itself on a worker whose deployment already reads it, rather than
-    /// tapping what the deployment reads: an SQL Run, which reads its query as its author has it now, or a capture
-    /// that starts somewhere other than the latest.
+    /// tapping what the deployment reads: an SQL source's Run or a table source's Read columns, or a capture that
+    /// starts somewhere other than the latest.
     pub(crate) fn reads_source_itself(&self) -> bool {
-        self.start.is_some() || self.source.as_ref().is_some_and(|s| s.kind.runs_its_own_query())
+        self.start.is_some() || self.source.as_ref().is_some_and(|s| s.kind.describes_its_columns())
     }
 
     /// The source a deployment reading it serves this capture from, by tapping its records. None for a capture that
@@ -1291,7 +1291,8 @@ pub struct CaptureReport {
     pub seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished: Option<CaptureEnd>,
-    /// What Run found out about an SQL source's query, beyond its rows. `None` from any other source.
+    /// What the capture found out about an SQL source's query or a source's table, beyond its rows. `None` from any
+    /// other source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sql: Option<SqlRun>,
     /// The fields the newest Avro writer's schema among the records offered the session declares, its filter's or
@@ -1311,23 +1312,23 @@ pub struct AvroField {
     pub(crate) suggested: String,
 }
 
-/// What Run found out about an SQL source's query: the columns its result has, and what the database plans for a
-/// poll.
+/// What a capture found out about an SQL source's query or a source's table: its columns, and what the database plans
+/// for a poll of a query.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SqlRun {
     pub columns: Vec<SqlColumn>,
-    /// `None` until the plan is known, and for a mode that reads the whole result every poll.
+    /// `None` until the plan is known, for a mode that reads the whole result every poll, and for a table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<SqlVerdict>,
 }
 
-/// One column of a query's result.
+/// One column of a query's result or of a table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SqlColumn {
     pub name: String,
-    /// The database's own name for its type.
+    /// The database's or the table's own name for its type.
     pub database_type: String,
     /// The type a field reads it as, spelled as a pipeline declares one.
     pub suggested: String,

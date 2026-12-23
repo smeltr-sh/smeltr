@@ -19,9 +19,9 @@ use super::fuzz_loader::{
     self, Fuzzed, Pool, ROLES_ANYWHERE, TABLE_CHANGES, Verdict, garbage_value, parse, random_text, random_value,
     table_bundle,
 };
-use crate::fuzz::Rng;
+use crate::fuzz::{Coverage, Rng};
 use crate::io::objects::Location;
-use crate::io::settings::{AwsSignIn, DestinationKind, MAX_SENDERS};
+use crate::io::settings::{AwsSignIn, DestinationKind, MAX_SENDERS, S3Access, UnityCatalogTable};
 
 /// The destination's id in every generated file.
 const LAKE: &str = "lake";
@@ -108,47 +108,15 @@ const ROLES: Pool = &[
 
 const EXTERNAL_IDS: Pool = &[(r#""ext-1""#, false), (r#""""#, true)];
 
-/// An address a credential is sent to: the endpoint, and the authEndpoint.
-struct Address {
-    json: &'static str,
-    https: bool,
-}
-
-impl Address {
-    fn blank(&self) -> bool {
-        serde_json::from_str::<String>(self.json).unwrap().trim().is_empty()
-    }
-}
-
-const ADDRESSES: &[Address] = &[
-    Address {
-        json: r#""https://s3.us-west-2.amazonaws.com""#,
-        https: true,
-    },
-    Address {
-        json: r#""HTTPS://S3.example.com""#,
-        https: true,
-    },
-    Address {
-        json: r#""http://localhost:9000""#,
-        https: false,
-    },
-    Address {
-        json: r#""http://127.0.0.1:9000""#,
-        https: false,
-    },
-    Address {
-        json: r#""http://minio.internal:9000""#,
-        https: false,
-    },
-    Address {
-        json: r#""""#,
-        https: false,
-    },
-    Address {
-        json: r#""  ""#,
-        https: false,
-    },
+/// An address a credential is sent to: the endpoint, and the authEndpoint. A blank one is refused.
+const ADDRESSES: Pool = &[
+    (r#""https://s3.us-west-2.amazonaws.com""#, false),
+    (r#""HTTPS://S3.example.com""#, false),
+    (r#""http://localhost:9000""#, false),
+    (r#""http://127.0.0.1:9000""#, false),
+    (r#""http://minio.internal:9000""#, false),
+    (r#""""#, true),
+    (r#""  ""#, true),
 ];
 
 /// A partition column is a top-level column's name.
@@ -238,19 +206,30 @@ impl Fuzzed for Case {
     }
 }
 
-/// A destination of known values, and the fields among them the loader must refuse.
-fn known(rng: &mut Rng) -> Case {
-    let mut dest = json!({ "id": LAKE, "type": "delta" });
-    let fields = dest.as_object_mut().unwrap();
-    let mut refused = BTreeSet::new();
-    // A clean case keeps every value inside its own field's rules, so whole configs are accepted often enough to
-    // check what the loader builds from them.
-    let clean = rng.chance(2);
-    let take = |rng: &mut Rng, pool: Pool| -> (Value, bool) {
-        let good: Vec<_> = pool.iter().filter(|(_, bad)| !clean || !bad).collect();
-        let (json, bad) = rng.pick(&good);
-        (parse(json), *bad)
-    };
+/// One of `pool`'s values, only a good one when `clean`, and whether the loader must refuse it.
+pub(super) fn draw(rng: &mut Rng, clean: bool, pool: Pool) -> (Value, bool) {
+    let good: Vec<_> = pool.iter().filter(|(_, bad)| !clean || !bad).collect();
+    let (json, bad) = rng.pick(&good);
+    (parse(json), *bad)
+}
+
+/// Whether the address `field` holds negotiates TLS. `None` when it is not set.
+pub(super) fn https(fields: &serde_json::Map<String, Value>, field: &str) -> Option<bool> {
+    let url = fields.get(field)?.as_str().unwrap();
+    Some(url.to_ascii_lowercase().starts_with("https://"))
+}
+
+/// Sets, of known values, the fields that name a Delta table and say how its storage is reached, which a source has
+/// as well as a destination. Adds to `refused` those the loader must refuse. A `clean` case keeps every value inside
+/// its own field's rules, so whole configs are accepted often enough to check what the loader builds from them. A
+/// certificate beside an address without TLS is left to the caller: a destination and a source differ on it.
+pub(super) fn known_table(
+    rng: &mut Rng,
+    clean: bool,
+    fields: &mut serde_json::Map<String, Value>,
+    refused: &mut BTreeSet<&'static str>,
+) {
+    let take = |rng: &mut Rng, pool: Pool| draw(rng, clean, pool);
     // Present one time in `n`.
     let field = |rng: &mut Rng, n: usize, pool: Pool| rng.chance(n).then(|| take(rng, pool));
 
@@ -317,15 +296,10 @@ fn known(rng: &mut Rng) -> Case {
         refused.insert("certificate");
     }
 
-    let endpoint = rng.chance(2).then(|| rng.pick(ADDRESSES));
-    let endpoint_https = endpoint.is_none_or(|a| a.https);
-    if let Some(a) = endpoint
-        && a.blank()
-    {
-        refused.insert("endpoint");
-    }
-    // A certificate is presented only over TLS.
-    if certificate.is_some() && !endpoint_https {
+    // Drawn from every address, clean or not: a clean case with a blank one is still refused at it.
+    let address = |rng: &mut Rng, n: usize| rng.chance(n).then(|| draw(rng, false, ADDRESSES));
+    let endpoint = address(rng, 2);
+    if let Some((_, true)) = &endpoint {
         refused.insert("endpoint");
     }
 
@@ -354,7 +328,7 @@ fn known(rng: &mut Rng) -> Case {
 
     let role = (credentials > 0 && rng.chance(2)).then(|| take(rng, ROLES));
     let external_id = (credentials > 0 && rng.chance(credentials)).then(|| take(rng, EXTERNAL_IDS));
-    let auth_endpoint = (credentials > 0 && rng.chance(credentials)).then(|| rng.pick(ADDRESSES));
+    let auth_endpoint = (credentials > 0).then(|| address(rng, credentials)).flatten();
     if role.as_ref().is_some_and(|(_, bad)| *bad || uc_only)
         || (role.is_none() && (external_id.is_some() || auth_endpoint.is_some()))
     {
@@ -363,9 +337,7 @@ fn known(rng: &mut Rng) -> Case {
     if external_id.as_ref().is_some_and(|(_, bad)| *bad) {
         refused.insert("externalId");
     }
-    if let Some(a) = auth_endpoint
-        && (a.blank() || uc_only)
-    {
+    if auth_endpoint.as_ref().is_some_and(|(_, bad)| *bad || uc_only) {
         refused.insert("authEndpoint");
     }
     let drawn = credentials > 0 && rng.chance(credentials);
@@ -374,13 +346,12 @@ fn known(rng: &mut Rng) -> Case {
         ("secretAccessKey", secret_key.is_some()),
         ("externalId", external_id.is_some()),
     ];
-    let roles_anywhere =
-        fuzz_loader::draw_roles_anywhere(rng, drawn, clean, uc_only, role.is_some(), &beside, &mut refused);
+    let roles_anywhere = fuzz_loader::draw_roles_anywhere(rng, drawn, clean, uc_only, role.is_some(), &beside, refused);
 
     let storage = [
         ("region", region.map(|(v, _)| v)),
-        ("endpoint", endpoint.map(|a| parse(a.json))),
-        ("authEndpoint", auth_endpoint.map(|a| parse(a.json))),
+        ("endpoint", endpoint.map(|(v, _)| v)),
+        ("authEndpoint", auth_endpoint.map(|(v, _)| v)),
         ("accessKeyId", key_id.map(|(v, _)| v)),
         ("secretAccessKey", secret_key.map(|(v, _)| v)),
         ("roleArn", role.map(|(v, _)| v)),
@@ -395,12 +366,25 @@ fn known(rng: &mut Rng) -> Case {
     for (key, value) in roles_anywhere {
         fields.insert(key.into(), value);
     }
+}
+
+/// A destination of known values, and the fields among them the loader must refuse.
+fn known(rng: &mut Rng) -> Case {
+    let mut dest = json!({ "id": LAKE, "type": "delta" });
+    let fields = dest.as_object_mut().unwrap();
+    let mut refused = BTreeSet::new();
+    let clean = rng.chance(2);
+    known_table(rng, clean, fields, &mut refused);
+    // A certificate is presented only over TLS, and to the endpoint.
+    if fields.contains_key("certificate") && !https(fields, "endpoint").unwrap_or(true) {
+        refused.insert("endpoint");
+    }
 
     if rng.chance(2) {
         let mut columns = Vec::new();
         let mut seen = BTreeSet::new();
         for _ in 0..rng.below(4) {
-            let (column, bad) = take(rng, COLUMNS);
+            let (column, bad) = draw(rng, clean, COLUMNS);
             if clean && seen.contains(&column.to_string()) {
                 continue;
             }
@@ -422,7 +406,8 @@ fn known(rng: &mut Rng) -> Case {
     .into_iter()
     .chain(TABLE_CHANGES)
     {
-        if let Some((v, bad)) = field(rng, 2, pool) {
+        if rng.chance(2) {
+            let (v, bad) = draw(rng, clean, pool);
             fields.insert(key.into(), v);
             if bad {
                 refused.insert(key);
@@ -439,7 +424,7 @@ fn known(rng: &mut Rng) -> Case {
 }
 
 /// Text cut from what breaks URL, size and name parsers.
-const PIECES: &[&str] = &[
+pub(super) const PIECES: &[&str] = &[
     "s3://",
     "s3a://",
     "gs://",
@@ -492,13 +477,15 @@ const PIECES: &[&str] = &[
     "\"",
 ];
 
-/// A destination whose fields hold random text and values of any type.
-fn garbage(rng: &mut Rng) -> Case {
-    let mut dest = json!({ "id": LAKE, "type": "delta" });
-    let fields = dest.as_object_mut().unwrap();
+/// Sets the fields `known_table` does, and `more`, to random text and values of any type.
+pub(super) fn garbage_table(
+    rng: &mut Rng,
+    density: usize,
+    fields: &mut serde_json::Map<String, Value>,
+    more: &[(&'static str, Pool)],
+) {
     let address: Pool = &[(r#""https://s3.us-west-2.amazonaws.com""#, false)];
     let declared: Pool = &[(r#""lake-client""#, false), (r#"" ""#, true)];
-    let density = 1 + rng.below(6);
     let rows = [
         ("location", LOCATIONS),
         ("region", REGIONS),
@@ -511,25 +498,12 @@ fn garbage(rng: &mut Rng) -> Case {
     ]
     .into_iter()
     .chain(ROLES_ANYWHERE)
-    .chain([
-        ("certificate", declared),
-        ("compression", COMPRESSIONS),
-        ("inFlight", IN_FLIGHTS),
-        ("maxObjectBytes", OBJECT_BYTES),
-        ("stallAfterSecs", STALL_AFTERS),
-        ("fileIntervalSecs", FILE_INTERVALS),
-    ])
-    .chain(TABLE_CHANGES);
+    .chain([("certificate", declared)])
+    .chain(more.iter().copied());
     for (key, pool) in rows {
         if rng.chance(2) {
             fields.insert(key.into(), garbage_value(rng, PIECES, pool, density));
         }
-    }
-    if rng.chance(2) {
-        let columns = (0..rng.below(4))
-            .map(|_| garbage_value(rng, PIECES, COLUMNS, density))
-            .collect();
-        fields.insert("partitionBy".into(), Value::Array(columns));
     }
     if rng.chance(2) {
         let mut uc = serde_json::Map::new();
@@ -551,6 +525,30 @@ fn garbage(rng: &mut Rng) -> Case {
     if rng.chance(16) {
         fields.insert(random_text(rng, PIECES), random_value(rng, PIECES));
     }
+}
+
+/// A destination whose fields hold random text and values of any type.
+fn garbage(rng: &mut Rng) -> Case {
+    let mut dest = json!({ "id": LAKE, "type": "delta" });
+    let fields = dest.as_object_mut().unwrap();
+    let density = 1 + rng.below(6);
+    let own: Vec<(&str, Pool)> = [
+        ("compression", COMPRESSIONS),
+        ("inFlight", IN_FLIGHTS),
+        ("maxObjectBytes", OBJECT_BYTES),
+        ("stallAfterSecs", STALL_AFTERS),
+        ("fileIntervalSecs", FILE_INTERVALS),
+    ]
+    .into_iter()
+    .chain(TABLE_CHANGES)
+    .collect();
+    garbage_table(rng, density, fields, &own);
+    if rng.chance(2) {
+        let columns = (0..rng.below(4))
+            .map(|_| garbage_value(rng, PIECES, COLUMNS, density))
+            .collect();
+        fields.insert("partitionBy".into(), Value::Array(columns));
+    }
     Case {
         dest,
         routed: rng.chance(2),
@@ -563,6 +561,34 @@ fn bundle(case: &Case) -> String {
     table_bundle(&case.dest, case.routed)
 }
 
+/// The table and the storage access built from `item`, held to the rules they were accepted under.
+pub(super) fn table_built(
+    item: &Value,
+    location: &str,
+    unity_catalog: Option<&UnityCatalogTable>,
+    storage: &S3Access,
+) -> Result<(), String> {
+    let has_uc = item.get("unityCatalog").is_some();
+    match unity_catalog {
+        Some(uc) if has_uc && location.is_empty() => {
+            let parts: Vec<_> = uc.table.split('.').collect();
+            if parts.len() != 3 || parts.iter().any(|p| p.trim().is_empty()) || uc.client_id.trim().is_empty() {
+                return Err(format!("built a Unity Catalog table it should have refused: {uc:?}"));
+            }
+            if !matches!(storage.sign_in, AwsSignIn::Host) || storage.auth_endpoint.is_some() {
+                return Err(format!("built storage credentials beside Unity Catalog: {storage:?}"));
+            }
+        }
+        None if !has_uc && Location::parse(location).is_ok() && location == location.trim() => {}
+        _ => {
+            return Err(format!(
+                "built location {location:?} and unityCatalog {unity_catalog:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// What a worker's egress is handed for the accepted destination, held to the rules it was accepted under.
 fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     let dest = (system.topology.destinations.iter())
@@ -571,28 +597,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     let DestinationKind::Delta(c) = &dest.kind else {
         return Err(format!("built {:?}, not a Delta destination", dest.kind));
     };
-    let has_uc = case.dest.get("unityCatalog").is_some();
-    match &c.unity_catalog {
-        Some(uc) if has_uc && c.location.is_empty() => {
-            let parts: Vec<_> = uc.table.split('.').collect();
-            if parts.len() != 3 || parts.iter().any(|p| p.trim().is_empty()) || uc.client_id.trim().is_empty() {
-                return Err(format!("built a Unity Catalog table it should have refused: {uc:?}"));
-            }
-            if !matches!(c.storage.sign_in, AwsSignIn::Host) || c.storage.auth_endpoint.is_some() {
-                return Err(format!(
-                    "built storage credentials beside Unity Catalog: {:?}",
-                    c.storage
-                ));
-            }
-        }
-        None if !has_uc && Location::parse(&c.location).is_ok() && c.location == c.location.trim() => {}
-        _ => {
-            return Err(format!(
-                "built location {:?} and unityCatalog {:?}",
-                c.location, c.unity_catalog
-            ));
-        }
-    }
+    table_built(&case.dest, &c.location, c.unity_catalog.as_ref(), &c.storage)?;
     let in_range = (1..=MAX_SENDERS).contains(&c.in_flight)
         && (ObjectBytes::MIN..=ObjectBytes::MAX).contains(&c.max_object_bytes)
         && (StallAfter::MIN..=StallAfter::MAX).contains(&dest.stall_after.as_secs())
@@ -645,39 +650,48 @@ const OPTIONS: [&str; 26] = [
     "maintainTable",
 ];
 
-/// The options `case` sets.
-fn options_set(case: &Case) -> Vec<String> {
-    let mut set: Vec<String> = case.dest.as_object().unwrap().keys().cloned().collect();
-    if let Some(Value::Object(uc)) = case.dest.get("unityCatalog") {
-        set.extend(uc.keys().map(|k| format!("unityCatalog.{k}")));
+/// Marks each option `item` sets, and its verdict with how it names its table.
+pub(super) fn reached(item: &Value, verdict: Verdict, coverage: &mut Coverage) {
+    for option in item.as_object().unwrap().keys() {
+        coverage.reach(option.clone());
     }
-    set
+    if let Some(Value::Object(uc)) = item.get("unityCatalog") {
+        for option in uc.keys() {
+            coverage.reach(format!("unityCatalog.{option}"));
+        }
+    }
+    let mode = match (item.get("location"), item.get("unityCatalog")) {
+        (Some(_), None) => "location",
+        (None, Some(_)) => "unityCatalog",
+        _ => "location and unityCatalog both or neither",
+    };
+    coverage.reach(match verdict {
+        Verdict::Shape => "refused by shape".to_string(),
+        Verdict::Refused => format!("refused with {mode}"),
+        Verdict::Accepted => format!("accepted with {mode}"),
+    });
 }
+
+/// The verdicts known values reach between the seeds, and those random ones do.
+pub(super) const KNOWN_VERDICTS: [&str; 5] = [
+    "accepted with location",
+    "accepted with unityCatalog",
+    "refused with location",
+    "refused with unityCatalog",
+    "refused with location and unityCatalog both or neither",
+];
+pub(super) const GARBAGE_VERDICTS: [&str; 3] =
+    ["refused by shape", "refused with location", "refused with unityCatalog"];
 
 /// Runs `generate` over the seeds (`fuzz_loader::run`), marking what each case reaches besides its refusals.
 fn run(seeds: std::ops::Range<u64>, generate: fn(&mut Rng) -> Case, expected: Vec<String>) {
-    let bundle = |case: &Case| bundle(case);
     fuzz_loader::run(
         seeds,
         generate,
         &OPTIONS,
         expected,
         bundle,
-        |case, verdict, coverage| {
-            for option in options_set(case) {
-                coverage.reach(option);
-            }
-            let mode = match (case.dest.get("location"), case.dest.get("unityCatalog")) {
-                (Some(_), None) => "location",
-                (None, Some(_)) => "unityCatalog",
-                _ => "location and unityCatalog both or neither",
-            };
-            coverage.reach(match verdict {
-                Verdict::Shape => "refused by shape".to_string(),
-                Verdict::Refused => format!("refused with {mode}"),
-                Verdict::Accepted => format!("accepted with {mode}"),
-            });
-        },
+        |case, verdict, coverage| reached(&case.dest, verdict, coverage),
     );
 }
 
@@ -692,18 +706,14 @@ fn known_delta_configs_get_the_verdict_their_check_gives() {
             )
         })
         .map(|o| format!("refused at {o}"));
-    let verdicts = [
-        "accepted with location",
-        "accepted with unityCatalog",
-        "refused with location",
-        "refused with unityCatalog",
-        "refused with location and unityCatalog both or neither",
-    ];
-    run(1..1_500, known, refusals.chain(verdicts.map(String::from)).collect());
+    run(
+        1..1_500,
+        known,
+        refusals.chain(KNOWN_VERDICTS.map(String::from)).collect(),
+    );
 }
 
 #[test]
 fn random_delta_configs_never_panic_and_every_refusal_names_a_field() {
-    let verdicts = ["refused by shape", "refused with location", "refused with unityCatalog"];
-    run(1..3_000, garbage, verdicts.map(String::from).to_vec());
+    run(1..3_000, garbage, GARBAGE_VERDICTS.map(String::from).to_vec());
 }

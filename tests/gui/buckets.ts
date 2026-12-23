@@ -1,9 +1,14 @@
 // Sources a test stands up in its own process, so a source can read without the store it reads running.
+import fs from 'node:fs';
 import http from 'node:http';
 import type net from 'node:net';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-/** A fake S3 on loopback that answers what a listing source asks (`src/io/listing.rs`): ListObjectsV2 and
- * GetObject, path style, over `objects`. It checks no signature, so any key signs in. */
+/** A fake S3 on loopback that answers what a source that lists a bucket or reads a Delta table asks: ListObjectsV2
+ * and GetObject, path style, over `objects`. It checks no signature, but a worker signs with something: the keys
+ * `start` leaves in this process's environment for the workers started after it, rather than the host's instance
+ * metadata, which is not here to answer. */
 export class FakeS3 {
   private constructor(
     private server: http.Server,
@@ -13,6 +18,8 @@ export class FakeS3 {
   ) {}
 
   static async start(objects: Map<string, Map<string, Buffer>>): Promise<FakeS3> {
+    process.env.AWS_ACCESS_KEY_ID = 'gui-tests';
+    process.env.AWS_SECRET_ACCESS_KEY = 'gui-tests';
     let store: FakeS3;
     const server = http.createServer((req, res) => store.answer(req, res));
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
@@ -32,8 +39,9 @@ export class FakeS3 {
     }
     if (key === '') {
       const prefix = url.searchParams.get('prefix') ?? '';
+      const after = url.searchParams.get('start-after') ?? '';
       const contents = [...objects]
-        .filter(([k]) => k.startsWith(prefix))
+        .filter(([k]) => k.startsWith(prefix) && k > after)
         .sort(([a], [b]) => a.localeCompare(b))
         .map(
           ([k, body]) =>
@@ -81,6 +89,29 @@ const etag = (key: string) => Buffer.from(key).toString('hex').slice(0, 32);
 const escape = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const error = (code: string) =>
   `<?xml version="1.0" encoding="UTF-8"?><Error><Code>${code}</Code></Error>`;
+
+/** The bucket `DELTA_OBJECTS` holds, and its Delta table's location. */
+export const DELTA_LOCATION = 's3://lake/orders';
+
+/** A Delta table of three orders that Trino wrote in two commits (`fixtures/delta-orders`), as a bucket's objects. */
+export const DELTA_OBJECTS: [string, Map<string, Buffer>] = (() => {
+  const root = fileURLToPath(new URL('./fixtures/delta-orders', import.meta.url));
+  const files = (fs.readdirSync(root, { recursive: true }) as string[])
+    .map((f) => [f, path.join(root, f)])
+    .filter(([, at]) => fs.statSync(at).isFile())
+    .map(([f, at]) => [`orders/${f.split(path.sep).join('/')}`, fs.readFileSync(at)] as const);
+  return ['lake', new Map(files)];
+})();
+
+/** The fields Read columns fills from that table. */
+export const DELTA_FIELDS = [
+  { name: 'order_id', type: 'i64' },
+  { name: 'placed_at', type: 'datetime' },
+  { name: 'customer', type: 'variant' },
+  { name: 'total', type: 'f64' },
+  { name: 'tags', type: 'variant' },
+  { name: 'paid', type: 'bool' },
+];
 
 /** A value as an Avro `long`: zigzag, then seven bits a byte. */
 function long(n: number): Buffer {

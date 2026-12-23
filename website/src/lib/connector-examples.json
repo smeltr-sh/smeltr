@@ -339,6 +339,16 @@
     "table": "access_log",
     "signingName": "glue"
   },
+  "deltaSource": {
+    "id": "access-rows",
+    "type": "delta",
+    "location": "s3://lake/tables/access_log",
+    "fields": [
+      { "name": "time", "type": "datetime" },
+      { "name": "host", "type": "str" },
+      { "name": "status", "type": "i64" }
+    ]
+  },
   "deltaDestination": {
     "id": "lake-access",
     "type": "delta",

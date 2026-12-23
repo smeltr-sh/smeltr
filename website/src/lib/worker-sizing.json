@@ -59,12 +59,13 @@
         "azureBlobList",
         "sftp",
         "azureBlobQueue",
-        "gcsPubSub"
+        "gcsPubSub",
+        "delta"
       ],
       "least": "64 MiB",
       "most": "the shared memory for sources",
       "each": "source",
-      "what": "A record of 64 MiB is reserved for it, with its decoder and a copy of the record. A larger record borrows from the shared memory for sources, and one larger than the worker can hold makes its object unreadable."
+      "what": "A record of 64 MiB is reserved for it, with its decoder and a copy of the record. A larger record borrows from the shared memory for sources, and one larger than the worker can hold makes its object unreadable. A Delta source holds one row group of a data file in place of a record, and is reserved 16 MiB more to read the table's log."
     },
     {
       "id": "apiAnswer",
