@@ -447,6 +447,7 @@ impl<K: Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>> Rewrite
         // The row group in progress and its codecs, and in the upload the one before it and a part that is not full yet.
         let row_group = writer.row_group_room().min(most_of_row_group(&objects.memory));
         let file_holds = 2 * row_group + writer.most_codec_bytes() + PART_BYTES;
+        let room = (objects.memory.largest()).saturating_sub(objects.memory.held() + file_holds);
         let write = |batch: RecordBatch| {
             writer.write_batch(batch);
             if writer.row_group_room() == 0 || writer.in_progress_bytes() >= most_of_row_group(&objects.memory) {
@@ -458,7 +459,7 @@ impl<K: Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>> Rewrite
             objects.resize(&mut held, holds)
         };
         let (inputs, sorted) = match self.sorter {
-            Some(sorter) => self.merge(sorter, objects.memory.largest().saturating_sub(file_holds), write)?,
+            Some(sorter) => self.merge(sorter, room, write)?,
             None => self.append(write).map(|()| (self.inputs.len(), false))?,
         };
         let rows = writer.rows();
@@ -522,22 +523,18 @@ impl<K: Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>> Rewrite
         let mut inputs = Vec::new();
         for reading in &readings {
             let mut read = self.objects.memory.grant();
-            let mut live = reading.open(self.objects, &mut |bytes| self.objects.resize(&mut read, bytes))?;
-            let decoded = live.batches.decoded_bytes();
-            let first = live.next(&mut |bytes| self.objects.resize(&mut read, bytes + decoded))?;
-            if inputs.len() >= 2 && read.bytes() > room {
+            let live = reading.open(self.objects, &mut |bytes| self.objects.resize(&mut read, bytes))?;
+            let (decoded, most) = (live.batches.decoded_bytes(), live.batches.most_bytes());
+            if inputs.len() >= 2 && most > room {
                 break;
             }
-            room = room.saturating_sub(read.bytes());
-            inputs.push((live, read, decoded, first));
+            room = room.saturating_sub(most);
+            inputs.push((live, read, decoded));
         }
         let merged = inputs.len();
         let next = |at: usize| {
-            let (live, read, decoded, first) = &mut inputs[at];
-            match first.take() {
-                Some(first) => Ok(Some(first)),
-                None => live.next(&mut |bytes| self.objects.resize(read, bytes + *decoded)),
-            }
+            let (live, read, decoded) = &mut inputs[at];
+            live.next(&mut |bytes| self.objects.resize(read, bytes + *decoded))
         };
         Ok((merged, sorter.merge(merged, next, write)?))
     }
@@ -1246,10 +1243,12 @@ mod tests {
 
     #[test]
     fn a_worker_merges_as_many_sorted_files_as_its_memory_holds_two_at_the_least() {
+        use crate::io::settings::Compression;
         /// How many of six files of `columns` columns, each over a MiB, a worker with `mib` MiB merges into row groups
-        /// of `row_group` MiB.
-        fn merged(mib: usize, row_group: usize, columns: usize) -> usize {
+        /// of `row_group` MiB written with `codec`, while it holds `others` MiB for something else.
+        fn merged(mib: usize, row_group: usize, codec: Compression, columns: usize, others: usize) -> usize {
             let memory = crate::memory_bank::MemoryBank::new(mib << 20).open(0);
+            let _others = memory.try_take(others << 20).unwrap().unwrap();
             let objects = Objects { memory, ..objects() };
             let fields: Vec<Field> = (0..columns).map(|c| longs(&format!("c{c}"))).collect();
             let schema = Arc::new(ArrowSchema::new(fields));
@@ -1279,20 +1278,31 @@ mod tests {
                 bytes: row_group << 20,
                 uncompressed: false,
             };
-            let codec = &crate::io::settings::Compression::Zstd(3).into();
             let written = rewrite
-                .write(FileWriter::of_table(schema.clone(), codec, &[], None, row_groups))
+                .write(FileWriter::of_table(
+                    schema.clone(),
+                    &codec.into(),
+                    &[],
+                    None,
+                    row_groups,
+                ))
                 .unwrap();
             assert!(written.sorted);
             assert_eq!(written.rows, written.inputs as u64 * (160 << 10));
             written.inputs
         }
-        let found = [(64, 128, 4), (64, 1, 4), (64, 128, 1)].map(|(mib, group, columns)| merged(mib, group, columns));
+        let (zstd, snappy) = (Compression::Zstd(3), Compression::Snappy);
+        assert_eq!(merged(64, 128, zstd, 4, 0), 2);
+        assert_eq!(merged(64, 1, zstd, 4, 0), 4, "smaller row groups leave more room");
+        assert_eq!(merged(64, 1, snappy, 4, 0), 5, "so does a codec that holds nothing");
         assert_eq!(
-            found,
-            [2, 4, 6],
-            "smaller row groups or fewer columns leave room for more files"
+            merged(64, 1, zstd, 4, 20),
+            2,
+            "what the worker already holds is no room"
         );
+        assert_eq!(merged(64, 128, zstd, 1, 0), 6, "narrower files take less");
+        // Reading one of these takes more than writing the new file, so there is no room to try a third.
+        assert_eq!(merged(58, 1, snappy, 8, 0), 2);
     }
 
     #[test]
