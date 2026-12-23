@@ -115,7 +115,7 @@ impl IcebergLog {
     fn read(&self) -> Result<Table, String> {
         let metadata = load(&mut self.catalog.lock(), &self.config.table)?.metadata;
         if metadata.table_uuid != self.uuid {
-            return Err(REPLACED.into());
+            return Err("another table replaced it".to_string());
         }
         supported(&metadata, &self.config.table, "read")?;
         let columns = Arc::new(Columns::of(schema_of(&metadata)?, &self.config.fields)?);
@@ -257,9 +257,6 @@ fn schema_of(metadata: &TableMetadata) -> Result<&Schema, String> {
         .ok_or_else(|| "the table has no current schema".into())
 }
 
-/// Why a source cannot go on when its table's name is another table's.
-const REPLACED: &str = "another table replaced it";
-
 /// Why a source cannot go on when the table no longer keeps the snapshot of `version`.
 fn expired(version: i64) -> String {
     format!(
@@ -336,6 +333,14 @@ impl SourceTable for IcebergLog {
 impl TableLog for IcebergLog {
     type File = File;
 
+    fn id(&self) -> Result<String, String> {
+        Ok(load(&mut self.catalog.lock(), &self.config.table)?.metadata.table_uuid)
+    }
+
+    fn had_id(&self, _: &str, _: i64) -> Result<bool, String> {
+        Ok(false)
+    }
+
     fn start(&self) -> Result<Option<Read>, String> {
         let now = self.read()?;
         Ok(match self.config.start {
@@ -345,7 +350,7 @@ impl TableLog for IcebergLog {
         })
     }
 
-    fn files(&self, read: Read, each: &mut dyn FnMut(&str, File)) -> Result<bool, String> {
+    fn files(&self, read: Read, each: &mut dyn FnMut(&str, File)) -> Result<Option<String>, String> {
         let (Read::Table(version) | Read::Commit(version)) = read;
         let mut held = self.table.lock();
         // A failed read keeps no table, so the next read asks the catalog what became of its snapshot.
@@ -371,13 +376,11 @@ impl TableLog for IcebergLog {
                     self.commit(&table, snapshot, each)?;
                     true
                 }
-                // A table never takes back a sequence number.
-                None if version > table.metadata.last_sequence_number + 1 => return Err(REPLACED.into()),
                 None => version < table.version(),
             },
         };
         *held = Some(table);
-        Ok(there)
+        Ok(there.then(|| self.uuid.clone()))
     }
 
     fn open(&self, file: &File) -> Result<TableFile, String> {
@@ -485,7 +488,7 @@ mod tests {
     use super::*;
     use crate::fuzz::{Coverage, Rng};
     use crate::io::object_source::ObjectSource;
-    use crate::io::table_source::tests::{POLL, at_commit, keep, lapsing, read, stopped};
+    use crate::io::table_source::tests::{POLL, at_commit, keep, lapsing, read, replaced, stopped};
     use crate::io::{Progress, Source};
 
     /// Reads `id` and `body` of `lake`'s table from the start position `start`.
@@ -522,7 +525,7 @@ mod tests {
 
         let mut progress = Progress::default();
         keep(&mut progress, source.take_progress());
-        assert_eq!(progress.cursor.as_deref(), Some(r#"{"commit":3}"#));
+        assert_eq!(progress.cursor.as_deref(), Some(r#"{"commit":3,"id":"t"}"#));
         assert!(progress.added.is_empty(), "{:?}", progress.added);
         drop(source);
         lake.append(&[6]);
@@ -731,13 +734,15 @@ mod tests {
         let path = two.file_path.clone();
         lake.commit("append", vec![two], &[], &[]);
         lake.append(&[3]);
-        let replaced = stopped(log(&lake), at_commit(9));
-        assert!(replaced.contains("another table replaced it"), "{replaced}");
         lake.remove(&path);
         let gone = stopped(log(&lake), at_commit(2));
         assert!(gone.contains("of version 2 was deleted"), "{gone}");
         lake.expire(3);
-        for cursor in [json!({"commit": 2}), json!({"table": 2}), json!({"table": 0})] {
+        for cursor in [
+            json!({"commit": 2, "id": "t"}),
+            json!({"table": 2, "id": "t"}),
+            json!({"table": 0, "id": "t"}),
+        ] {
             let at = Progress {
                 cursor: Some(cursor.to_string()),
                 ..Progress::default()
@@ -745,10 +750,27 @@ mod tests {
             let expired = stopped(log(&lake), at);
             assert!(expired.contains("no longer keeps the snapshot"), "{cursor}: {expired}");
         }
-        let opened = log(&lake);
+    }
+
+    #[test]
+    fn a_table_recreated_while_its_source_is_off_is_read_as_a_new_one() {
+        let mut lake = Lake::new(FORMAT_VERSION);
+        lake.append(&[7]);
+        lake.append(&[8]);
         lake.change(|table| table.table_uuid = "another".to_string());
-        let replaced = stopped(opened, at_commit(4));
-        assert!(replaced.contains("another table replaced it"), "{replaced}");
+        let mut source = earliest(&lake);
+        source.resume(at_commit(2)).unwrap();
+        assert_eq!(read(&mut source, 2), [7, 8]);
+    }
+
+    #[test]
+    fn a_source_is_opened_again_when_its_table_is_recreated_while_it_reads() {
+        let mut lake = Lake::new(FORMAT_VERSION);
+        lake.append(&[1]);
+        let mut source = earliest(&lake);
+        assert_eq!(read(&mut source, 1), [1]);
+        lake.change(|table| table.table_uuid = "another".to_string());
+        replaced(&mut source);
     }
 
     #[test]

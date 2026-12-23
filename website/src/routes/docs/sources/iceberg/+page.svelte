@@ -161,8 +161,6 @@
       again. To reduce the chance of this happening again,
       <a href="#before-you-start">keep the table's snapshots longer</a>.
     </dd>
-    <dt><strong>another table replaced it</strong></dt>
-    <dd>A different table now has this name. Add a new source to read it and remove this one.</dd>
     <dt><strong>the table has no column …, which the source declares</strong></dt>
     <dd>
       The column was dropped or renamed. Open the source, click <strong>Read columns</strong> again and
@@ -291,6 +289,11 @@
       >catalog</code
     >, <code>warehouse</code>, <code>namespace</code> or <code>table</code>, and it starts again
     from <code>start</code>. Changing any other setting keeps its progress.
+  </p>
+  <p>
+    If the table is deleted and created again, the source reads the new table from <code>start</code
+    >, as a new source does. With <code>latest</code>, it does not send the rows committed before it
+    finds the new table.
   </p>
   <p>
     Once you remove the source and deploy, the leader forgets its progress. If you bring the source

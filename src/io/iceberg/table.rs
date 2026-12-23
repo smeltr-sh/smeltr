@@ -1721,7 +1721,7 @@ mod tests {
                 let table = TableMetadata {
                     next_row_id: None,
                     format_version: 2,
-                    table_uuid: "6f1c3c2e-8d4a-4b7e-9f1d-2a5b8c7e4d10".into(),
+                    table_uuid: "t".into(),
                     location: location.clone(),
                     last_sequence_number: 0,
                     last_column_id: max_id(&serde_json::to_value(&schema).unwrap()),
