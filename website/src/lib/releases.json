@@ -297,6 +297,10 @@
             "prs": [1723]
           },
           {
+            "text": "Issues now warns administrators before an API key expires, in the last tenth of its life. For a 90-day key, that is its last 9 days. A key that has expired shows as a failure until you revoke it. After the upgrade, this includes keys that expired earlier. To send these issues to an alert channel, tick API key expiring for that channel.",
+            "prs": []
+          },
+          {
             "text": "The Map and the Routes page's worker column now say `assigned to w-1` for a source that one worker reads. Before, they said `held by w-1`.",
             "prs": [1648]
           }
