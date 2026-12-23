@@ -22,7 +22,7 @@ use crate::plan::output::{RaisedIn, answer_rows, tag_column, tag_or_not};
 use crate::topology::{CompiledRoute, CompiledTopology};
 
 use super::DECLINED_MESSAGE;
-use super::capture_copy::{copy_for_captures, read_text};
+use super::capture_copy::{copy_for_captures, read_text, read_texts};
 use crate::io::DecodedBatch;
 use crate::plan::fields::SOURCE_BYTES;
 
@@ -91,6 +91,8 @@ pub(crate) struct EncodedRecord {
     pub(crate) placements: [Option<String>; Placement::ALL.len()],
     /// The pipeline's `__destination.id`, if set.
     pub(crate) doc_id: Option<String>,
+    /// The pipeline's `__destination.bloomFilters`, if set: one copy for all the batch's rows with the same list.
+    pub(crate) bloom_filters: Option<Arc<[String]>>,
     /// Each interested destination that names its own `id_field`, and that field's value on this row. Per destination
     /// because the field name is per-destination config.
     pub(crate) doc_id_by_dest: Vec<(DestId, Option<String>)>,
@@ -489,6 +491,8 @@ pub(crate) fn run_and_encode(
     let schemas = egress.columns.and_then(|c| c.rows).map(|rows| &**rows);
     let mut plain_forms = Forms::new(&plain, rows, schemas, now.as_micros());
     let mut tagged_forms = None;
+    // The lists of bloom filters the batch's rows name, each once.
+    let mut bloom_filters: Vec<Arc<[String]>> = Vec::new();
     for row in 0..rows {
         if !is_live(row) || answers[row] == Answer::Drop {
             continue;
@@ -521,6 +525,12 @@ pub(crate) fn run_and_encode(
                 .placement_slots
                 .map(|slot| slot.and_then(|slot| read_text(&batch, slot, row))),
             doc_id: plan.id_out_slot.and_then(|slot| read_text(&batch, slot, row)),
+            bloom_filters: (plan.bloom_filters_slot)
+                .and_then(|slot| read_texts(&batch, slot, row))
+                .map(|names| match bloom_filters.iter().find(|held| ***held == *names) {
+                    Some(held) => held.clone(),
+                    None => bloom_filters.push_mut(names.into()).clone(),
+                }),
             doc_id_by_dest: (id_fields.iter())
                 .map(|(dest, name)| (*dest, encoder.text(name, row)))
                 .collect(),

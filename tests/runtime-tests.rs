@@ -1030,6 +1030,42 @@ fn pipeline_set_placement_and_id_reach_the_destination_unserialized() {
     );
 }
 
+/// Each row carries the bloom filters its own branch names, and rows naming the same ones share one list.
+#[test]
+fn pipeline_set_bloom_filters_reach_the_destination_with_each_row() {
+    let body = r#"
+        a = _raw; b = _raw;
+        if (_raw == "both") { __destination.bloomFilters = ["a", "b"]; }
+        else if (_raw == "one") { __destination.bloomFilters = ["b"]; }"#;
+    let texts = ["both", "none", "one", "both"];
+    let src = FakeSource::new((0..).zip(texts).map(|(offset, text)| record(text, offset, 0)));
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![code(0, body)])], &src);
+    let dest = FakeDestination::new();
+    w.add_destination(keyed(DestId::new(0), dest.clone()));
+
+    tick(&mut w).unwrap();
+
+    let sent = dest.sent();
+    let named: Vec<Option<Vec<String>>> = sent
+        .iter()
+        .map(|r| r.bloom_filters.as_ref().map(|l| l.to_vec()))
+        .collect();
+    let list = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+    assert_eq!(named, [list(&["a", "b"]), None, list(&["b"]), list(&["a", "b"])]);
+    assert!(
+        std::sync::Arc::ptr_eq(
+            sent[0].bloom_filters.as_ref().unwrap(),
+            sent[3].bloom_filters.as_ref().unwrap()
+        ),
+        "one copy for both rows"
+    );
+    assert!(
+        !text(&sent[0].value).contains("bloomFilters"),
+        "{}",
+        text(&sent[0].value)
+    );
+}
+
 /// A row an exception answer delivers carries its placement and id like a row the delivery rules placed.
 #[test]
 fn a_row_an_exception_delivers_keeps_its_placement_and_id() {

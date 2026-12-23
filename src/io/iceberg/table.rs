@@ -22,7 +22,7 @@
 use crate::core::time::now_millis;
 use crate::format::bytes_text::BytesForm;
 use crate::sync::Mutex;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -54,8 +54,8 @@ use crate::core::column::DataType;
 use crate::heartbeat::TableKey;
 use crate::io::IoError;
 use crate::io::files::{
-    CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, ParquetFormat, Partition, Reopen,
-    Retry, Tables, Target, Writes, wait,
+    AddFilters, CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, ParquetFormat, Partition,
+    Reopen, Retry, Tables, Target, Writes, wait,
 };
 use crate::io::gzip::{Inflating, Wrap};
 use crate::io::objects::{self, Credentials, Location, Objects, RENEW_BEFORE, S3_SCHEMES, Signing, Store};
@@ -126,9 +126,10 @@ pub(crate) fn destination(
             secrets.clone(),
             runtime.clone(),
         );
-        move |table: &str, record: &DataType| {
+        move |table: &str, record: &DataType, bloom_filters: &BTreeSet<String>| {
             let mut config = config.clone();
             config.table.name = table.to_string();
+            config.bloom_filters = bloom_filters.clone();
             target(&config, &d, &account, record, &secrets, &runtime, &signed_in)
         }
     };
@@ -232,6 +233,14 @@ fn assemble(
             layout(&table, &record, &config)
         }
     });
+    let add_filters: AddFilters = Box::new({
+        let (table, config) = (committer.clone(), config.clone());
+        move |columns| {
+            let mut held = table.lock();
+            held.add_filters(columns).map_err(IoError::transient)?;
+            Ok(WriteSettings::of(&held.fit.metadata.properties, &config).options)
+        }
+    });
     let layout = layout(&committer, record, config).map_err(refused)?;
     Ok(Target::new(
         layout,
@@ -240,7 +249,8 @@ fn assemble(
         Box::new(committer),
         settings.file_bytes,
         settings.row_group_bytes,
-    ))
+    )
+    .filtering(add_filters))
 }
 
 /// Returns how `record`'s rows become files of the table, as it was last read.
@@ -537,6 +547,13 @@ fn codec(name: &str, destination: Compression) -> Option<Compression> {
         .find(|c| codec_name(*c) == name || c.as_property() == name)
 }
 
+/// Returns the properties that ask for a bloom filter on each of `columns`.
+fn filters_on(columns: &BTreeSet<String>) -> BTreeMap<String, String> {
+    (columns.iter())
+        .map(|column| (format!("{BLOOM_FILTER}{column}"), "true".to_string()))
+        .collect()
+}
+
 /// Creates the table with the record as its schema and `partitionBy` as its spec. A table another writer created
 /// first is loaded instead.
 fn create(
@@ -548,7 +565,8 @@ fn create(
     let refused = |why: String| IoError::rejected(format!("creating the iceberg table {}: {why}", config.table.name));
     let fresh = table_schema(record, &config.other_keys, None, 0, config.format_version).map_err(refused)?;
     let spec = spec_of(&config.partition_by, &fresh.schema).map_err(refused)?;
-    let properties = BTreeMap::from([
+    let mut properties = filters_on(&config.bloom_filters);
+    properties.extend([
         ("format-version".to_string(), config.format_version.to_string()),
         ("write.format.default".to_string(), "parquet".to_string()),
         // So that every writer after this one writes as it does.
@@ -1180,6 +1198,37 @@ impl IcebergCommitter {
         fit.metrics = Metrics::of(&fit.metadata.properties, &table, &self.config.table.name);
         fit.schema = table;
         self.file_schema(schema)
+    }
+
+    /// Asks the table for a bloom filter on each of `columns`, when `evolve schema` lets the destination change the
+    /// table. A column whose property the table already sets keeps it, on or off. Err when the table is gone, replaced,
+    /// or no longer fits (`fits`), or the catalog did not take the change.
+    fn add_filters(&mut self, columns: &BTreeSet<String>) -> Result<(), String> {
+        if !self.config.changes.evolve_schema {
+            return Ok(());
+        }
+        // Another writer may have set one since the table was last read.
+        self.reload()?;
+        let mut filters = filters_on(columns);
+        filters.retain(|key, _| !self.fit.metadata.properties.contains_key(key));
+        if filters.is_empty() {
+            return Ok(());
+        }
+        let table = &self.config.table;
+        let requirements = [Requirement::TableUuid(self.fit.metadata.table_uuid.clone())];
+        let updates = [Update::SetProperties(filters)];
+        let committed = (self
+            .catalog
+            .commit(&table.namespace, &table.name, &requirements, &updates))
+        .map_err(|failure| match failure {
+            CommitFailure::Conflict => "another writer changed the table first".to_string(),
+            CommitFailure::Unknown(why) | CommitFailure::Failed(why) => why,
+        })
+        .map_err(|why| format!("iceberg table {}: adding bloom filters: {why}", table.name))?;
+        tracing::info!(name: "bloom_filters_added", target: "destinations", destination = %self.subject, table = %table.name, "an Iceberg table's new files carry the bloom filters its rows name");
+        self.fit.metadata = committed.metadata;
+        self.fit.metadata_location = Some(committed.metadata_location);
+        Ok(())
     }
 
     /// Whether a lost commit is in the table as last read.
@@ -2263,6 +2312,7 @@ mod tests {
             max_object_bytes: 1 << 20,
             file_interval: Duration::from_secs(60),
             count_distinct_values: true,
+            bloom_filters: BTreeSet::new(),
         }
     }
 
@@ -2584,6 +2634,70 @@ mod tests {
             panic!("a column of another type must be refused");
         };
         assert!(e.message.contains('a'), "{e}");
+    }
+
+    /// A created table asks for the bloom filters its first rows name, whether or not its schema may change. A later
+    /// one is added beside them where it may, and a property the table sets is kept, `false` too.
+    #[test]
+    fn a_table_gains_the_bloom_filters_rows_name_and_keeps_what_it_sets() {
+        let record = st(&[
+            ("a", DataType::Str),
+            ("b", DataType::Str),
+            ("c", DataType::Str),
+            ("source", st(&[("ip", DataType::Str)])),
+        ]);
+        let columns = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<BTreeSet<_>>();
+        for evolve_schema in [true, false] {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let url = serve(fake.clone());
+            let store = Arc::new(InMemory::new());
+            let asked = |fake: &Mutex<Fake>| -> Vec<(String, String)> {
+                let properties = fake.lock().table.clone().unwrap().properties;
+                (properties.iter())
+                    .filter_map(|(k, v)| Some((k.strip_prefix(BLOOM_FILTER)?.to_string(), v.clone())))
+                    .collect()
+            };
+            let pairs = |set: &[(&str, &str)]| -> Vec<(String, String)> {
+                set.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+            };
+            let config = IcebergDestinationConfig {
+                bloom_filters: columns(&["a", "source.ip"]),
+                changes: TableChanges {
+                    evolve_schema,
+                    ..TableChanges::ALL
+                },
+                ..config(&url, &[])
+            };
+            let mut open = committer(&url, &config, &record, &store);
+            let created = pairs(&[("a", "true"), ("source.ip", "true")]);
+            assert_eq!(asked(&fake), created);
+
+            // Another writer turns one off after the destination last read the table.
+            let off = (format!("{BLOOM_FILTER}b"), "false".to_string());
+            fake.lock().table.as_mut().unwrap().properties.extend([off]);
+            let commits = fake.lock().commits;
+            open.add_filters(&columns(&["a", "b"])).unwrap();
+            assert_eq!(fake.lock().commits, commits, "nothing to add");
+            open.add_filters(&columns(&["a", "b", "c"])).unwrap();
+            let (now, added) = match evolve_schema {
+                true => (
+                    pairs(&[("a", "true"), ("b", "false"), ("c", "true"), ("source.ip", "true")]),
+                    1,
+                ),
+                false => (pairs(&[("a", "true"), ("b", "false"), ("source.ip", "true")]), 0),
+            };
+            assert_eq!(asked(&fake), now);
+            assert_eq!(fake.lock().commits, commits + added);
+
+            // The table still takes files, and a table already there is not given the list a creation takes.
+            open.commit(&[file(&open, &[], 1)]).unwrap();
+            let config = IcebergDestinationConfig {
+                bloom_filters: columns(&["b"]),
+                ..config
+            };
+            committer(&url, &config, &record, &store);
+            assert_eq!(asked(&fake), now);
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The settings of every kind of source and destination, as they are loaded from the config file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::core::column::DataType;
 use crate::core::id::{DestId, SourceId};
@@ -724,6 +724,9 @@ pub struct IcebergDestinationConfig {
     pub changes: TableChanges,
     /// Whether each data commit adds its rows to the table's distinct-value counts.
     pub count_distinct_values: bool,
+    /// The columns a created table asks for a bloom filter on: those named by the rows it is created for
+    /// (`__destination.bloomFilters`). Set as a table is opened, as its name is.
+    pub bloom_filters: BTreeSet<String>,
 }
 
 /// What a table destination may change of its table. When the table needs a change the destination may not make, the

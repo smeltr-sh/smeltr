@@ -181,6 +181,10 @@
             "prs": [1606]
           },
           {
+            "text": "A pipeline can now add bloom filters to the Iceberg tables it writes. Set `__destination.bloomFilters` to the columns that people search for one exact value, such as `[\"src_ip\", \"dst_ip\"]`. A query engine can then skip the parts of a file that do not hold the value. An existing table gets the filters only if evolve schema is on. Before, you had to set the table's properties with another tool.",
+            "prs": []
+          },
+          {
             "text": "An Iceberg destination now follows six more of the table's properties: `write.parquet.page-size-bytes`, `write.parquet.page-row-limit`, `write.parquet.page-version`, `write.parquet.dict-size-bytes`, `write.parquet.dict-encoding-enabled.column.<name>` and `write.parquet.stats-enabled.column.<name>`. Before, it ignored them. A table that does not set `write.parquet.dict-size-bytes` now gets dictionaries of up to 2 MiB. Before, they were up to 1 MiB.",
             "prs": [1697]
           },

@@ -78,6 +78,7 @@ const COVERED: &[&str] = &[
     "location abfss",
     "tables named",
     "table named as the default",
+    "bloom filters named",
     "named table refused",
     "named table closed and opened again",
     "open record, other keys Column(\"rest\")",
@@ -1857,7 +1858,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             runtime.clone(),
         );
         let (opened, asked) = (opened.clone(), asked.clone());
-        move |table: &str, _: &DataType| {
+        move |table: &str, _: &DataType, bloom_filters: &BTreeSet<String>| {
             asked.lock().push(table.to_string());
             let (fake, store) = (opened.lock().entry(table.to_string()))
                 .or_insert_with(|| (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new())))
@@ -1872,6 +1873,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                     auto_create: table != "gone",
                     ..config.changes
                 },
+                bloom_filters: bloom_filters.clone(),
                 ..config.clone()
             };
             let committer = committer(&config, &d, &secrets, &record, &store, &runtime)?;
@@ -1894,6 +1896,12 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
     );
     // The rows each table must hold, by id.
     let mut taken: BTreeMap<String, BTreeMap<i64, BTreeMap<String, Val>>> = BTreeMap::new();
+    // The bloom filters each table's rows name.
+    let mut filters: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let filterable: Vec<&String> = (leaves.iter())
+        .filter(|(_, kind)| ["str", "i64", "f64", "datetime", "duration", "bytes"].contains(kind))
+        .map(|(leaf, _)| leaf)
+        .collect();
     let mut next_id = 1i64;
     // The third batch names `two` again after a batch that did not, which closed it. The first names each table.
     let plans: [&[Option<&str>]; 3] = [
@@ -1923,6 +1931,17 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
         }
         let mut rows = delivered(record, leaves, &rows);
         for (row, name) in rows.iter_mut().zip(named) {
+            if rng.chance(3) {
+                let table = name.clone().unwrap_or_else(|| config.table.name.clone());
+                let held = filters.entry(table).or_default();
+                // A file written before a filter was added lacks it, so only the batch each table opens for adds any.
+                let mut named: Vec<String> = held.iter().cloned().collect();
+                if batch == 1 {
+                    named = (0..rng.below(4)).map(|_| rng.pick(&filterable).to_string()).collect();
+                    held.extend(named.iter().cloned());
+                }
+                row.bloom_filters = Some(named.into());
+            }
             row.placement = name;
             row.record_of = Some(RecordOf::Route(0));
         }
@@ -1962,6 +1981,19 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             .cloned()
             .ok_or(format!("{table} was not opened"))?;
         check_table(&fake, &store, runtime, leaves, &[], rows, reached).map_err(|e| format!("table {table}: {e}"))?;
+        let asked = fake.lock().table.clone().expect("created above").properties;
+        let held: BTreeSet<String> = (asked.iter())
+            .filter_map(|(key, on)| Some(key.strip_prefix(BLOOM_FILTER).filter(|_| on == "true")?.to_string()))
+            .collect();
+        let named = filters.remove(table).unwrap_or_default();
+        if held != named {
+            return Err(format!(
+                "table {table} asks bloom filters on {held:?}, and its rows named {named:?}"
+            ));
+        }
+        if !held.is_empty() {
+            reached.push("bloom filters named".into());
+        }
     }
     reached.extend(
         [
@@ -2774,6 +2806,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             maintain_table: seed % 10 != 6,
         },
         count_distinct_values: seed % 9 != 4,
+        bloom_filters: Default::default(),
     };
     let mut d = DestinationConfig {
         id: crate::core::id::DestId::new(0),

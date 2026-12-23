@@ -21,6 +21,7 @@
 
 use crate::core::time::now_millis;
 use crate::sync::Mutex;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -131,7 +132,7 @@ pub(crate) fn destination(
             secrets.clone(),
             runtime.clone(),
         );
-        move |table: &str, record: &DataType| {
+        move |table: &str, record: &DataType, _: &BTreeSet<String>| {
             let mut config = config.clone();
             if let Some(unity) = &mut config.table.unity_catalog {
                 unity.table = table.to_string();
