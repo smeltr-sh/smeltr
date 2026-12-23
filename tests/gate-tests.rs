@@ -2932,7 +2932,8 @@ fn the_last_local_administrator_keeps_the_role() {
     assert_eq!(status, 409, "{body}");
 }
 
-/// Point 5: a key may be made to expire in whole days, answered with when; only a key account holds one.
+/// Point 5: a key expires in whole days, 90 unless asked otherwise, or never, answered with when; only a key account
+/// holds one.
 #[test]
 fn a_key_is_made_to_expire_in_days_and_only_for_a_key_account() {
     let leader = start("model-expiry");
@@ -2963,6 +2964,17 @@ fn a_key_is_made_to_expire_in_days_and_only_for_a_key_account() {
         serde_json::json!({ "expiresInDays": 0 }),
     );
     assert_eq!(status, 422, "{body}");
+    for (asked, days) in [
+        (serde_json::json!({}), Some(90)),
+        (serde_json::json!({ "expiresInDays": null }), None),
+    ] {
+        let (status, made) = leader.post_as(&op, &format!("/api/accounts/{id}/keys"), asked);
+        assert_eq!(status, 201, "{made}");
+        let lasts = made["expiresAt"]
+            .as_i64()
+            .map(|at| at - made["createdAt"].as_i64().unwrap());
+        assert_eq!(lasts, days.map(|d: i64| d * 86_400_000), "{made}");
+    }
     let admin = roster["accounts"][0]["id"].as_str().unwrap().to_string();
     let (status, body) = leader.post_as(&op, &format!("/api/accounts/{admin}/keys"), serde_json::json!({}));
     assert_eq!(status, 404, "a local account was given a key: {body}");

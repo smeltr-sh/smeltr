@@ -27,6 +27,9 @@ const MAX_LABEL_CHARS: usize = 128;
 /// A day, in the milliseconds a key's expiry is kept in.
 const DAY_MILLIS: i64 = 86_400_000;
 
+/// How long a key lasts when whoever makes it does not say. The GUI's form starts at the same.
+const DEFAULT_DAYS: u32 = 90;
+
 /// A key not revoked, as the roster shows it, expired or not.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,8 +100,14 @@ pub async fn create_key_account(auth: &Auth, actor: &Actor, display_name: &str, 
 pub struct CreateKeyRequest {
     #[serde(default)]
     pub label: String,
-    /// Days from now until the key stops letting anyone in. Absent for a key that never expires.
+    /// Days from now until the key stops letting anyone in: [`DEFAULT_DAYS`] when absent, and null for a key that
+    /// never expires.
+    #[serde(default = "default_days")]
     pub expires_in_days: Option<u32>,
+}
+
+fn default_days() -> Option<u32> {
+    Some(DEFAULT_DAYS)
 }
 
 /// `POST /api/accounts/{id}/keys`: a new key for an enabled key account, answered this once.

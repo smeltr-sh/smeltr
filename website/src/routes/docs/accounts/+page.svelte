@@ -59,8 +59,8 @@
       Choose <strong>Manage</strong> on the key account's row, then <strong>+ New key</strong>.
     </li>
     <li>
-      Enter a Label that says where the key is used. To have it stop working on its own, enter how
-      many days it lasts in Expires in (days); leave that empty for a key that never expires.
+      Enter a Label that says where the key is used. In Expires in (days), enter how many days the
+      key works. It starts at 90. Clear it for a key that never expires.
     </li>
     <li>
       Choose <strong>Create key</strong>, and copy the key before dismissing the panel: it is shown

@@ -3253,7 +3253,7 @@ const addKeyAccount: Move = {
   run: async (j) => {
     const { page, leader, rng, world } = j;
     const name = `key-account-${world.made++}`;
-    const days = rng.pick([null, 1, 30]);
+    const days = rng.pick([null, 1, 30, 90]);
     await openAdmin(page, 'Accounts');
     await page.getByRole('button', { name: '+ Add account' }).click();
     const dialog = page.getByRole('dialog', { name: 'new account' });
@@ -3267,8 +3267,9 @@ const addKeyAccount: Move = {
     // The new account's row opens on its own, and a key is made there.
     await page.getByRole('button', { name: '+ New key' }).click();
     await page.getByRole('textbox', { name: /^Label\b/ }).fill('journey');
-    if (days !== null)
-      await page.getByRole('spinbutton', { name: /^Expires in \(days\)/ }).fill(String(days));
+    // The form starts at 90.
+    if (days !== 90)
+      await page.getByRole('spinbutton', { name: /^Expires in \(days\)/ }).fill(String(days ?? ''));
     await page.getByRole('button', { name: 'Create key' }).click();
     const handover = page.locator('section.handover').filter({ hasText: name });
     await expect(handover.getByText('it is shown only once')).toBeVisible();
