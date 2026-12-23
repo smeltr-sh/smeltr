@@ -300,16 +300,9 @@ impl SourceTable for DeltaLog {
         sources: &Arc<MemoryBank>,
         runtime: Arc<tokio::runtime::Runtime>,
     ) -> Result<DeltaLog, IoError> {
-        let (location, grant) = match &config.table.unity_catalog {
-            None => (config.table.location.clone(), None),
-            Some(table) => {
-                let catalog = table::unity_catalog(table, "the delta source", Operation::Read, STALL_AFTER, secrets)?;
-                let (location, grant) = table::unity_table(catalog, table)?;
-                (location, Some(grant))
-            }
-        };
-        let root = Location::parse(&location).map_err(IoError::rejected)?;
-        let store = root.open(&config.table.storage, grant, tls, STALL_AFTER, secrets, &runtime)?;
+        let table = &config.table;
+        let signed_in = table::signed_in(table, "the delta source", Operation::Read, STALL_AFTER, secrets)?;
+        let (root, store) = table::opened(table, signed_in.as_ref(), tls, STALL_AFTER, secrets, &runtime)?;
         let objects = Objects {
             store,
             runtime,

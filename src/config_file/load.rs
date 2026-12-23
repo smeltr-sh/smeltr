@@ -3597,10 +3597,10 @@ mod tests {
         let DestinationKind::Delta(c) = &dest.kind else {
             panic!("expected a Delta destination, got {:?}", dest.kind);
         };
-        assert_eq!(c.location, "s3://lake/tables/web");
+        assert_eq!(c.table.location, "s3://lake/tables/web");
         assert!(c.partition_by.is_empty() && dest.tls.is_none());
-        assert!(c.storage.region.is_none() && c.storage.endpoint.is_none());
-        assert!(matches!(c.storage.sign_in, AwsSignIn::Host));
+        assert!(c.table.storage.region.is_none() && c.table.storage.endpoint.is_none());
+        assert!(matches!(c.table.storage.sign_in, AwsSignIn::Host));
         assert_eq!(c.compression, crate::io::settings::Compression::Zstd(1));
         assert_eq!(c.in_flight, InFlight::default().0);
         assert_eq!(c.max_object_bytes, ObjectBytes::default().0);
@@ -3829,14 +3829,14 @@ mod tests {
         let DestinationKind::Delta(c) = &dest.kind else {
             panic!("expected a Delta destination, got {:?}", dest.kind);
         };
-        assert_eq!(c.location, "");
-        let uc = c.unity_catalog.as_ref().expect("a Unity Catalog table");
+        assert_eq!(c.table.location, "");
+        let uc = c.table.unity_catalog.as_ref().expect("a Unity Catalog table");
         assert_eq!(uc.workspace, "https://dbc-1234.cloud.databricks.com");
         assert_eq!(uc.table, "main.logs.web");
         assert_eq!(uc.client_id, "6f1c2a3b");
         let secret = crate::io::settings::SecretRef::WorkerLocal("DATABRICKS_CLIENT_SECRET".to_string());
         assert_eq!(uc.client_secret, secret);
-        assert_eq!(c.storage.region.as_deref(), Some("us-west-2"));
+        assert_eq!(c.table.storage.region.as_deref(), Some("us-west-2"));
         let named: Vec<_> = (system.topology.named_secrets.iter())
             .map(|n| (n.reference.clone(), n.field))
             .collect();

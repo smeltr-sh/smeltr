@@ -42,8 +42,8 @@ use serde_json::{Map, Value, json};
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    AccessKey, AwsSignIn, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef, TableChanges,
-    UnityCatalogTable,
+    AccessKey, AwsSignIn, Compression, DeltaDestinationConfig, DeltaTable, DestinationKind, S3Access, SecretRef,
+    TableChanges, UnityCatalogTable,
 };
 use smeltr::io::table::Maintenance;
 use smeltr::io::{Destination, OwnedRecord};
@@ -732,31 +732,33 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
     let record = harness::record(&plan);
     let config = DeltaDestinationConfig {
         other_keys: Default::default(),
-        location: if case.unity {
-            String::new()
-        } else {
-            format!("s3://{BUCKET}/{root}")
-        },
-        unity_catalog: case.unity.then(|| UnityCatalogTable {
-            workspace: workspace(format!("s3://{BUCKET}/{root}")),
-            table: "catalog.web.access".to_string(),
-            client_id: "app".to_string(),
-            client_secret: stored("client-secret"),
-        }),
-        partition_by: case.partition_by.clone(),
-        storage: S3Access {
-            region: Some("us-east-1".to_string()),
-            endpoint: Some(s3.to_string()),
-            auth_endpoint: None,
-            sign_in: if case.unity {
-                AwsSignIn::Host
+        table: DeltaTable {
+            location: if case.unity {
+                String::new()
             } else {
-                AwsSignIn::Key(AccessKey {
-                    id: stored("key-id"),
-                    secret: stored("key"),
-                })
+                format!("s3://{BUCKET}/{root}")
+            },
+            unity_catalog: case.unity.then(|| UnityCatalogTable {
+                workspace: workspace(format!("s3://{BUCKET}/{root}")),
+                table: "catalog.web.access".to_string(),
+                client_id: "app".to_string(),
+                client_secret: stored("client-secret"),
+            }),
+            storage: S3Access {
+                region: Some("us-east-1".to_string()),
+                endpoint: Some(s3.to_string()),
+                auth_endpoint: None,
+                sign_in: if case.unity {
+                    AwsSignIn::Host
+                } else {
+                    AwsSignIn::Key(AccessKey {
+                        id: stored("key-id"),
+                        secret: stored("key"),
+                    })
+                },
             },
         },
+        partition_by: case.partition_by.clone(),
         compression: case.compression,
         in_flight: 2,
         max_object_bytes: case.max_object_bytes,
@@ -951,11 +953,11 @@ fn read_by_source(
     fields: &[(String, Ty)],
     delivered: &BTreeMap<i64, Map<String, Value>>,
 ) {
-    let table = match &config.unity_catalog {
+    let table = match &config.table.unity_catalog {
         Some(unity) => json!({"unityCatalog": {
             "workspace": unity.workspace, "table": unity.table, "clientId": unity.client_id,
             "clientSecret": {"secret": "client-secret", "version": 1}}}),
-        None => json!({"location": config.location}),
+        None => json!({"location": config.table.location}),
     };
     let read_as = |ty: &Ty| match ty {
         Ty::Bool => "bool",

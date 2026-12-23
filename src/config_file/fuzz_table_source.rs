@@ -186,13 +186,7 @@ impl Fuzzed for Case {
             .ok_or("the accepted source is not in the topology")?;
         match &source.kind {
             SourceKind::Delta(c) => {
-                let table = &c.table;
-                fuzz_delta::table_built(
-                    &self.source,
-                    &table.location,
-                    table.unity_catalog.as_ref(),
-                    &table.storage,
-                )?;
+                fuzz_delta::table_built(&self.source, &c.table)?;
                 self.read(c)?;
             }
             SourceKind::Iceberg(c) => {

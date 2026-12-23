@@ -21,7 +21,7 @@ use super::fuzz_loader::{
 };
 use crate::fuzz::{Coverage, Rng};
 use crate::io::objects::Location;
-use crate::io::settings::{AwsSignIn, DestinationKind, MAX_SENDERS, S3Access, UnityCatalogTable};
+use crate::io::settings::{AwsSignIn, DeltaTable, DestinationKind, MAX_SENDERS};
 
 /// The destination's id in every generated file.
 const LAKE: &str = "lake";
@@ -562,12 +562,12 @@ fn bundle(case: &Case) -> String {
 }
 
 /// The table and the storage access built from `item`, held to the rules they were accepted under.
-pub(super) fn table_built(
-    item: &Value,
-    location: &str,
-    unity_catalog: Option<&UnityCatalogTable>,
-    storage: &S3Access,
-) -> Result<(), String> {
+pub(super) fn table_built(item: &Value, table: &DeltaTable) -> Result<(), String> {
+    let DeltaTable {
+        location,
+        unity_catalog,
+        storage,
+    } = table;
     let has_uc = item.get("unityCatalog").is_some();
     match unity_catalog {
         Some(uc) if has_uc && location.is_empty() => {
@@ -597,7 +597,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     let DestinationKind::Delta(c) = &dest.kind else {
         return Err(format!("built {:?}, not a Delta destination", dest.kind));
     };
-    table_built(&case.dest, &c.location, c.unity_catalog.as_ref(), &c.storage)?;
+    table_built(&case.dest, &c.table)?;
     let in_range = (1..=MAX_SENDERS).contains(&c.in_flight)
         && (ObjectBytes::MIN..=ObjectBytes::MAX).contains(&c.max_object_bytes)
         && (StallAfter::MIN..=StallAfter::MAX).contains(&dest.stall_after.as_secs())

@@ -17,7 +17,8 @@ use smeltr::core::time::now_millis;
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    AccessKey, AwsSignIn, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef, TableChanges,
+    AccessKey, AwsSignIn, Compression, DeltaDestinationConfig, DeltaTable, DestinationKind, S3Access, SecretRef,
+    TableChanges,
 };
 use smeltr::io::{Destination, OwnedRecord};
 use smeltr::plan::compile::Plan;
@@ -47,18 +48,20 @@ fn s3_table(s3: &str, root: &str, partition_by: &[&str], plan: &Plan) -> Box<dyn
     let config = DeltaDestinationConfig {
         other_keys: Default::default(),
         changes: TableChanges::ALL,
-        location: format!("s3://{BUCKET}/{root}"),
-        unity_catalog: None,
-        partition_by: partition_by.iter().map(|t| t.to_string()).collect(),
-        storage: S3Access {
-            region: Some("us-east-1".to_string()),
-            endpoint: Some(s3.to_string()),
-            auth_endpoint: None,
-            sign_in: AwsSignIn::Key(AccessKey {
-                id: stored("key-id"),
-                secret: stored("key"),
-            }),
+        table: DeltaTable {
+            location: format!("s3://{BUCKET}/{root}"),
+            unity_catalog: None,
+            storage: S3Access {
+                region: Some("us-east-1".to_string()),
+                endpoint: Some(s3.to_string()),
+                auth_endpoint: None,
+                sign_in: AwsSignIn::Key(AccessKey {
+                    id: stored("key-id"),
+                    secret: stored("key"),
+                }),
+            },
         },
+        partition_by: partition_by.iter().map(|t| t.to_string()).collect(),
         compression: Compression::Zstd(3),
         in_flight: 2,
         max_object_bytes: 1024 * 1024,
@@ -316,20 +319,22 @@ fn write_through_unity(location: String, endpoint: &str, vended: serde_json::Val
     let config = DeltaDestinationConfig {
         other_keys: Default::default(),
         changes: TableChanges::ALL,
-        location: String::new(),
-        unity_catalog: Some(smeltr::io::settings::UnityCatalogTable {
-            workspace: workspace(location, vended),
-            table: "catalog.web.access".to_string(),
-            client_id: "app".to_string(),
-            client_secret: stored("client-secret"),
-        }),
-        partition_by: Vec::new(),
-        storage: S3Access {
-            region: Some("us-east-1".to_string()),
-            endpoint: Some(endpoint.to_string()),
-            auth_endpoint: None,
-            sign_in: AwsSignIn::Host,
+        table: DeltaTable {
+            location: String::new(),
+            unity_catalog: Some(smeltr::io::settings::UnityCatalogTable {
+                workspace: workspace(location, vended),
+                table: "catalog.web.access".to_string(),
+                client_id: "app".to_string(),
+                client_secret: stored("client-secret"),
+            }),
+            storage: S3Access {
+                region: Some("us-east-1".to_string()),
+                endpoint: Some(endpoint.to_string()),
+                auth_endpoint: None,
+                sign_in: AwsSignIn::Host,
+            },
         },
+        partition_by: Vec::new(),
         compression: Compression::Zstd(3),
         in_flight: 2,
         max_object_bytes: 1024 * 1024,
@@ -454,20 +459,22 @@ fn live_rows_naming_unity_catalog_tables_are_each_written_to_their_own() {
     let config = DeltaDestinationConfig {
         other_keys: Default::default(),
         changes: TableChanges::ALL,
-        location: String::new(),
-        unity_catalog: Some(smeltr::io::settings::UnityCatalogTable {
-            workspace: workspace(format!("s3://{BUCKET}/{root}"), localstack_keys()),
-            table: "catalog.web.access".to_string(),
-            client_id: "app".to_string(),
-            client_secret: stored("client-secret"),
-        }),
-        partition_by: Vec::new(),
-        storage: S3Access {
-            region: Some("us-east-1".to_string()),
-            endpoint: Some(s3.clone()),
-            auth_endpoint: None,
-            sign_in: AwsSignIn::Host,
+        table: DeltaTable {
+            location: String::new(),
+            unity_catalog: Some(smeltr::io::settings::UnityCatalogTable {
+                workspace: workspace(format!("s3://{BUCKET}/{root}"), localstack_keys()),
+                table: "catalog.web.access".to_string(),
+                client_id: "app".to_string(),
+                client_secret: stored("client-secret"),
+            }),
+            storage: S3Access {
+                region: Some("us-east-1".to_string()),
+                endpoint: Some(s3.clone()),
+                auth_endpoint: None,
+                sign_in: AwsSignIn::Host,
+            },
         },
+        partition_by: Vec::new(),
         compression: Compression::Zstd(3),
         in_flight: 2,
         max_object_bytes: 1024 * 1024,

@@ -33,11 +33,7 @@ impl TableDto for DeltaTableDto {
     }
 
     fn to_table(&self, access: &S3AccessDto) -> DeltaTable {
-        DeltaTable {
-            location: self.location(),
-            unity_catalog: self.unity_catalog(),
-            storage: to_s3_access(access),
-        }
+        self.to_plan(access)
     }
 
     fn to_kind(table: TableSourceConfig<DeltaTable>) -> SourceKind {

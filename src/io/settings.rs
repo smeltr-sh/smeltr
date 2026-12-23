@@ -476,7 +476,7 @@ impl DestinationKind {
             DestinationKind::Elasticsearch(_) | DestinationKind::SplunkHec(_) => Some(Placement::Index),
             DestinationKind::Objects(_) => Some(Placement::Prefix),
             DestinationKind::Iceberg(_) => Some(Placement::Table),
-            DestinationKind::Delta(c) => c.unity_catalog.as_ref().map(|_| Placement::Table),
+            DestinationKind::Delta(c) => c.table.unity_catalog.as_ref().map(|_| Placement::Table),
             DestinationKind::Http(_)
             | DestinationKind::Prometheus(_)
             | DestinationKind::LogAnalytics(_)
@@ -748,17 +748,10 @@ impl TableChanges {
 /// route's record is the table's schema.
 #[derive(Clone, Debug)]
 pub struct DeltaDestinationConfig {
-    /// The table's root, `s3://bucket/path`. Empty when the table is reached through `unity_catalog`, which gives its
-    /// root.
-    pub location: String,
-    /// The Unity Catalog table this writes, whose root and storage credentials the catalog gives. `None` writes the
-    /// table at `location`.
-    pub unity_catalog: Option<UnityCatalogTable>,
+    pub table: DeltaTable,
     /// The columns a created table is partitioned by, each a top-level column of the record. An existing table's own
     /// are followed.
     pub partition_by: Vec<String>,
-    /// How the bucket is reached and signed for.
-    pub storage: S3Access,
     pub compression: Compression,
     /// Parts of one file uploading at once.
     pub in_flight: usize,
@@ -785,11 +778,14 @@ pub struct TableSourceConfig<T> {
     pub poll_interval: std::time::Duration,
 }
 
-/// Where a Delta source's table is.
+/// Where a Delta table is.
 #[derive(Clone, Debug)]
 pub struct DeltaTable {
-    /// The table's root. Empty when the table is reached through `unity_catalog`, which gives its root.
+    /// The table's root, `s3://bucket/path`. Empty when the table is reached through `unity_catalog`, which gives its
+    /// root.
     pub location: String,
+    /// Where the table is in Unity Catalog, which gives its root and storage credentials. `None` means the table is at
+    /// `location`.
     pub unity_catalog: Option<UnityCatalogTable>,
     /// How the bucket is reached and signed for.
     pub storage: S3Access,
