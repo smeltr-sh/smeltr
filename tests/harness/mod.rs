@@ -112,6 +112,17 @@ pub fn destination(kind: DestinationKind) -> DestinationConfig {
     }
 }
 
+/// Runs `work` on each of `items` at the same moment, one thread for each, and gives what each run gave.
+pub fn at_once<T: Send, R: Send>(items: impl IntoIterator<Item = T>, work: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let work = &work;
+    std::thread::scope(|scope| {
+        let running: Vec<_> = (items.into_iter())
+            .map(|item| scope.spawn(move || work(item)))
+            .collect();
+        running.into_iter().map(|run| run.join().unwrap()).collect()
+    })
+}
+
 pub fn func(id: u32, kind: FunctionKind) -> Step {
     let id = FunctionId::new(id);
     Step::Function(FunctionConfig::new(id, kind))

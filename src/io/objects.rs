@@ -131,7 +131,7 @@ impl Objects {
         self.resize(held, held.bytes() + bytes)
     }
 
-    /// What the store says of the object at `path`, or None when it holds none.
+    /// The size and time of the object at `path`, or None when the store holds none.
     pub(crate) fn head(&self, path: &Path) -> Result<Option<ObjectMeta>, String> {
         super::files::wait(&self.runtime, self.stall_after, async {
             match self.store.head(path).await {
