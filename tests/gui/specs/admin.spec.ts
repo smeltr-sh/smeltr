@@ -966,14 +966,14 @@ test('an administrator instructs every agent, and a person adds instructions for
     const instructions = admin.getByRole('form', { name: 'Instructions' });
     await expect(instructions.getByText('Map every source to ECS.')).toBeVisible();
     const save = instructions.getByRole('button', { name: 'Save', exact: true });
-    await expect(save).toBeDisabled();
+    await expect(save).toHaveCount(0);
     const own = instructions.getByRole('textbox', { name: /^Yours\b/ });
     await own.fill('é'.repeat(8 * 1024 + 1));
     await expect(instructions.getByText('16 KiB or less')).toBeVisible();
     await expect(save).toBeDisabled();
     await own.fill('Answer in French.');
     await save.click();
-    await expect(save).toBeDisabled();
+    await expect(save).toHaveCount(0);
     expect(await api.get('/api/me/agent-instructions')).toEqual({
       ok: true,
       errors: [],

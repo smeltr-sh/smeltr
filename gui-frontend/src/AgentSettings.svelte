@@ -236,9 +236,10 @@
       <div class="fields">
         <InstructionsField label="For every agent" bind:value={instructions}>
           {#snippet help()}
-            Leave out passwords and keys: these instructions are sent to the model provider. Write
-            what your team would otherwise repeat, such as the steps to onboard a dataset, the
-            schema to use or the addresses of your systems. Every person’s agent follows them.
+            Leave out passwords and keys. These instructions are sent to the model provider, and
+            everyone who signs in can read them. Write what your team would otherwise repeat, such
+            as the steps to onboard a dataset, the schema to use or the addresses of your systems.
+            Every person’s agent follows them.
           {/snippet}
         </InstructionsField>
       </div>

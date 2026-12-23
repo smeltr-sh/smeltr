@@ -205,3 +205,8 @@ test('a visitor reads and searches the docs', async ({ page }) => {
   await panel.getByRole('searchbox').fill('consumer group');
   await expect(panel.locator('mark').first()).toBeVisible();
 });
+
+test("a visitor opens the AI agents' settings", async ({ page }) => {
+  await open(page, '#/admin/system/agents');
+  await expect(page.getByRole('textbox', { name: /^For every agent\b/ })).toBeVisible();
+});

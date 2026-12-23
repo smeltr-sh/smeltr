@@ -80,7 +80,8 @@
   <ul>
     <li>
       As an administrator, open Admin → System → AI agents to instruct every person's agent. Write
-      under <strong>For every agent</strong> and select <strong>Save</strong>.
+      under <strong>For every agent</strong> and select <strong>Save</strong>. Everyone who signs in
+      can read what you write there.
     </li>
     <li>
       To instruct only your own agent, open <strong>My agent</strong> from the account menu at the

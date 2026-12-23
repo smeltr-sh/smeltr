@@ -5,8 +5,9 @@
 <script lang="ts">
   import { Busy } from './busy.svelte';
   import { Baseline } from './baseline.svelte';
-  import Button, { BUSY, INCOMPLETE, UNCHANGED } from './Button.svelte';
+  import { BUSY, INCOMPLETE } from './Button.svelte';
   import Field from './Field.svelte';
+  import InlineSaveBar from './InlineSaveBar.svelte';
   import InstructionsField, { tooLong } from './InstructionsField.svelte';
   import Panel from './Panel.svelte';
   import {
@@ -57,19 +58,12 @@
         every conversation.
       {/snippet}
     </InstructionsField>
-    <div class="actions">
-      <Button
-        class="primary"
-        type="submit"
-        disabled={busy.on
-          ? BUSY
-          : !form.isDirty
-            ? UNCHANGED
-            : tooLong(instructions)
-              ? INCOMPLETE
-              : ''}>Save</Button
-      >
-    </div>
+    <InlineSaveBar
+      dirty={form.isDirty}
+      label="Save"
+      disabled={busy.on ? BUSY : tooLong(instructions) ? INCOMPLETE : ''}
+      ondiscard={() => form.discard()}
+    />
   </Panel>
 {/if}
 
@@ -80,9 +74,5 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     color: var(--dim);
-  }
-
-  .actions {
-    justify-self: end;
   }
 </style>

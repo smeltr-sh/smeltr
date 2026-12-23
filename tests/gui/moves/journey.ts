@@ -3581,7 +3581,7 @@ const setAgentInstructions: Move = {
     await form.getByRole('textbox', { name: /^Yours\b/ }).fill(text);
     const save = form.getByRole('button', { name: 'Save', exact: true });
     await save.click();
-    await expect(save).toBeDisabled();
+    await expect(save).toHaveCount(0);
     expect(await (await j.truth()).get('/api/me/agent-instructions')).toMatchObject({
       instructions: text,
     });
