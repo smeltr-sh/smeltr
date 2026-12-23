@@ -158,6 +158,9 @@ const COVERED: &[&str] = &[
     "table manifests merged at its count",
     "table manifests past its target size",
     "table data and metadata paths",
+    "table object storage off",
+    "table object storage with partitions",
+    "table object storage without partitions",
     "table snapshots kept at its count",
     "table tag expired",
     "table tag kept",
@@ -1504,11 +1507,13 @@ struct Asked {
 }
 
 impl Asked {
-    /// Makes a table of an id and `columns` at `location`, sets `properties` on it, and writes each of `batches` as a
-    /// commit of its own, dated two hours back. `Err` when the table does not then hold each row once.
+    /// Makes a table of an id and `columns` at `location`, partitioned by `partition_by`, sets `properties` on it, and
+    /// writes each of `batches` as a commit of its own, dated two hours back. `Err` when the table does not then hold
+    /// each row once.
     fn written(
         w: &Writing,
         columns: &[(&str, &'static str)],
+        partition_by: &[&str],
         location: &str,
         properties: &[(&str, String)],
         batches: &[Vec<Option<BTreeMap<String, Val>>>],
@@ -1522,7 +1527,7 @@ impl Asked {
             catalog: serve(fake.clone()),
             other_keys: OtherKeys::default(),
             changes: TableChanges::ALL,
-            partition_by: Vec::new(),
+            partition_by: partition_by.iter().map(|term| term.to_string()).collect(),
             // Past any size a table asks for here, so only its properties end a file.
             max_object_bytes: 64 << 20,
             file_interval: SHORT_INTERVAL,
@@ -1587,6 +1592,7 @@ fn files_as_asked(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resu
     let sized = Asked::written(
         w,
         &columns,
+        &[],
         location,
         &[
             ("write.parquet.row-group-size-bytes", group_bytes.to_string()),
@@ -1645,7 +1651,7 @@ fn files_as_asked(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resu
         ("write.parquet.stats-enabled.column.id", "false"),
     ]
     .map(|(key, value)| (key, value.to_string()));
-    let asked = Asked::written(w, &columns, location, &properties, &rows)?;
+    let asked = Asked::written(w, &columns, &[], location, &properties, &rows)?;
     for (uri, bytes) in (asked.objects(w)?.iter()).filter(|(uri, _)| uri.ends_with(".parquet")) {
         laid_out_as_asked(bytes, &asked.table()?.properties).map_err(|e| format!("{uri}: {e}, of {properties:?}"))?;
     }
@@ -1677,7 +1683,7 @@ fn files_as_asked(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resu
             (CODEC, codec.to_string()),
             ("write.parquet.compression-level", level.to_string()),
         ]);
-        let asked = Asked::written(w, &columns, location, &properties, &rows)?;
+        let asked = Asked::written(w, &columns, &[], location, &properties, &rows)?;
         let mut files = asked.objects(w)?;
         files.retain(|(uri, _)| uri.ends_with(".parquet"));
         for (uri, bytes) in &files {
@@ -1695,7 +1701,7 @@ fn files_as_asked(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resu
 
 /// Commits several small batches to a table that keeps its files at paths of its own, then expires its snapshots, and
 /// holds the table to its properties:
-/// - every file is under its path;
+/// - every file is under its path, and a data file is behind a hash and under its partition as the table asks;
 /// - manifests are merged once there are as many as the table asks, and no manifest is merged once each is past the
 ///   target size;
 /// - the newest snapshots stay, as many as the table asks, though every one is past its age;
@@ -1718,10 +1724,16 @@ fn commits_as_asked(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Re
     if !merges {
         properties.push(("commit.manifest.target-size-bytes", "1".to_string()));
     }
+    let hashed = rng.chance(2);
+    // Iceberg names the partition unless told not to.
+    let named = *rng.pick(&[None, Some(true), Some(false)]);
+    properties.push(("write.object-storage.enabled", hashed.to_string()));
+    properties.extend(named.map(|named| ("write.object-storage.partitioned-paths", named.to_string())));
+    let named = !hashed || named.unwrap_or(true);
     if tag_expires {
         properties.push(("history.expire.max-ref-age-ms", "1".to_string()));
     }
-    let asked = Asked::written(w, &[], location, &properties, &batches)?;
+    let asked = Asked::written(w, &[], &["id"], location, &properties, &batches)?;
 
     let objects = asked.objects(w)?;
     let [data, metadata] = &paths;
@@ -1730,8 +1742,29 @@ fn commits_as_asked(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Re
         if !uri.starts_with(&format!("{path}/")) {
             return Err(format!("{uri} is written, and the table's {key} is {path}"));
         }
+        if uri.ends_with(".parquet") {
+            let mut name = &uri[path.len() + 1..];
+            // Four folders of the hash's bits, the last of them a prefix of the file when no partition follows.
+            for (bits, end) in [(4, '/'), (4, '/'), (4, '/'), (8, if named { '/' } else { '-' })] {
+                let folder = name.split_once(end).filter(|_| hashed);
+                name = match folder {
+                    Some((hash, rest)) if hash.len() == bits && hash.bytes().all(|b| matches!(b, b'0' | b'1')) => rest,
+                    None if !hashed => name,
+                    _ => return Err(format!("{uri} is not behind a hash, and the table sets {properties:?}")),
+                };
+            }
+            let partition = name.strip_prefix("id=").and_then(|name| name.split_once('/'));
+            if partition.is_some() != named || partition.map_or(name, |(_, file)| file).contains('/') {
+                return Err(format!("{uri} is not under its partition as {properties:?} ask"));
+            }
+        }
     }
     reached.push("table data and metadata paths".into());
+    reached.push(match (hashed, named) {
+        (false, _) => "table object storage off".into(),
+        (true, true) => "table object storage with partitions".into(),
+        (true, false) => "table object storage without partitions".into(),
+    });
 
     let table = asked.table()?;
     let list = &table

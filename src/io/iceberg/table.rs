@@ -46,7 +46,7 @@ use super::metadata::{
     ROW_LINEAGE_VERSION, Schema, Snapshot, SnapshotRef, TableMetadata, Transform, Type,
 };
 use super::schema::{NAME_MAPPING, name_mapping, parquet_annotations, table_schema, with_field_ids};
-use super::transform::{TablePartitioner, literal_of, partition_name, partition_term, result_type};
+use super::transform::{TablePartitioner, literal_of, murmur3_x86_32, partition_name, partition_term, result_type};
 use crate::core::column::DataType;
 use crate::heartbeat::TableKey;
 use crate::io::IoError;
@@ -874,6 +874,8 @@ struct Fit {
     location: Location,
     /// Where data files go.
     data: Location,
+    /// The hash data files' keys start with under `data`, when the table asks for one.
+    hashed: Option<Hashed>,
     /// Where manifests and manifest lists go.
     meta: Location,
     /// The table as read, or as committed since.
@@ -889,6 +891,13 @@ struct Fit {
     /// How much of each column's statistics its files' entries carry, as the table set it when `schema` or `spec` was
     /// last taken.
     metrics: Metrics,
+}
+
+/// Data files' keys start with a hash of their names. An object store scales by how keys start, and a new partition's
+/// files then start as the others' do.
+struct Hashed {
+    /// Whether the partition's folders follow the hash.
+    partitioned: bool,
 }
 
 /// Maintains a table for this worker: another writer of the table, with a catalog client of its own, that reads the
@@ -914,7 +923,12 @@ fn default_spec(
     Ok((spec, types))
 }
 
-/// The longest name a data file takes under the table's data location: a partition's digest folder, then the file.
+fn property_on(metadata: &TableMetadata, key: &str, default: bool) -> bool {
+    (metadata.properties.get(key)).map_or(default, |v| v.eq_ignore_ascii_case("true"))
+}
+
+/// The longest name a data file takes under the table's data location, after any hash: a partition's digest
+/// folder, then the file.
 const LONGEST_DATA_NAME: usize = "partition-".len() + 32 + 1 + 32 + ".parquet".len();
 
 /// The longest name a manifest or manifest list takes under the table's metadata location: a snapshot's list, whose
@@ -923,12 +937,15 @@ const LONGEST_META_NAME: usize = "snap-".len() + "9223372036854775807".len() + "
 
 impl Committer for IcebergCommitter {
     fn file_path(&self, partition: &Partition, id: &str) -> String {
-        let folder = partition.path.join("/");
+        let folder = match self.fit.hashed {
+            Some(Hashed { partitioned: false }) => String::new(),
+            _ => partition.path.join("/"),
+        };
         let file = format!("{id}.parquet");
         let key = if folder.is_empty() {
-            self.fit.data.key(&file)
+            self.fit.data_key(&file)
         } else {
-            self.fit.data.key(&format!("{folder}/{file}"))
+            self.fit.data_key(&format!("{folder}/{file}"))
         };
         if key.len() <= objects::MAX_KEY_BYTES {
             return key;
@@ -937,7 +954,7 @@ impl Committer for IcebergCommitter {
         // name in a key goes under its digest, its files still together.
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, folder.as_bytes());
         let hex = BytesForm::Hex.text(&digest.as_ref()[..16]);
-        self.fit.data.key(&format!("partition-{hex}/{file}"))
+        self.fit.data_key(&format!("partition-{hex}/{file}"))
     }
 
     fn commit(&mut self, files: &[DataFile]) -> Result<(), CommitError> {
@@ -1020,10 +1037,7 @@ impl IcebergCommitter {
         schema: Schema,
         objects: Objects,
     ) -> Result<IcebergCommitter, String> {
-        let deleting = metadata
-            .properties
-            .get(DELETE_AFTER_COMMIT)
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let deleting = property_on(&metadata, DELETE_AFTER_COMMIT, false);
         let fit = Fit::of(objects, metadata, metadata_location, schema, config)?;
         // S3 Tables maintains its tables itself (https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html),
         // and its buckets are recognized by their names, which end in `--table-s3`.
@@ -1186,9 +1200,13 @@ impl Fit {
         let (spec, partition_types) = default_spec(&metadata, &schema)?;
         let location = Location::parse(&metadata.location)?;
         let (data, meta) = places(&location, &metadata)?;
+        let hashed = property_on(&metadata, "write.object-storage.enabled", false).then(|| Hashed {
+            partitioned: property_on(&metadata, "write.object-storage.partitioned-paths", true),
+        });
+        let hash_bytes = hashed.as_ref().map_or(0, |_| "0000/0000/0000/00000000/".len());
         // Every file would be refused by the store, and its write retried until the destination stalls.
         for (place, what, longest) in [
-            (&data, "data", LONGEST_DATA_NAME),
+            (&data, "data", hash_bytes + LONGEST_DATA_NAME),
             (&meta, "manifest", LONGEST_META_NAME),
         ] {
             if place.key("").len() + 1 + longest > objects::MAX_KEY_BYTES {
@@ -1205,6 +1223,7 @@ impl Fit {
             objects,
             location,
             data,
+            hashed,
             meta,
             metadata,
             metadata_location,
@@ -1213,6 +1232,18 @@ impl Fit {
             partition_types,
             metrics,
         })
+    }
+
+    /// The key of the data file `name`, behind its hash when the table asks for one: the last 20 bits of its Murmur3
+    /// hash, as Iceberg's own writer spells them.
+    fn data_key(&self, name: &str) -> String {
+        let Some(Hashed { partitioned }) = self.hashed else {
+            return self.data.key(name);
+        };
+        let bits = format!("{:032b}", murmur3_x86_32(name.as_bytes()));
+        let (a, b, c, d) = (&bits[12..16], &bits[16..20], &bits[20..24], &bits[24..]);
+        let end = if partitioned { '/' } else { '-' };
+        self.data.key(&format!("{a}/{b}/{c}/{d}{end}{name}"))
     }
 
     /// Deletes the files under the table's data and metadata locations that were last written before `before` and that
@@ -2099,14 +2130,15 @@ mod tests {
         let mut catalog = client(&url);
         let (loaded, schema) = open(&mut catalog, "d", &config, &st(&[("a", DataType::Str)])).unwrap();
         // A location whose key leaves a name exactly the room it needs, or a byte less.
-        let at = |property: &str, short: usize| {
+        let at = |property: &str, hashed: bool, short: usize| {
             let mut metadata = loaded.metadata.clone();
             // The key is the bucket's own, after `s3://bucket/`; its name follows a `/`.
-            let longest = if property == "write.data.path" {
-                LONGEST_DATA_NAME
-            } else {
-                LONGEST_META_NAME
+            let longest = match property {
+                "write.data.path" if hashed => "0000/0000/0000/00000000/".len() + LONGEST_DATA_NAME,
+                "write.data.path" => LONGEST_DATA_NAME,
+                _ => LONGEST_META_NAME,
             };
+            (metadata.properties).insert("write.object-storage.enabled".into(), hashed.to_string());
             let key = "k".repeat(objects::MAX_KEY_BYTES - 1 - longest + short);
             metadata
                 .properties
@@ -2128,13 +2160,51 @@ mod tests {
                 },
             )
         };
-        for property in ["write.data.path", "write.metadata.path"] {
-            assert!(at(property, 0).is_ok(), "{property} with a name's room");
-            let Err(e) = at(property, 1) else {
+        for (property, hashed) in [
+            ("write.data.path", false),
+            ("write.data.path", true),
+            ("write.metadata.path", false),
+        ] {
+            assert!(at(property, hashed, 0).is_ok(), "{property} with a name's room");
+            let Err(e) = at(property, hashed, 1) else {
                 panic!("{property} a byte short of a name's room is refused");
             };
             assert!(e.contains("no room"), "{e}");
         }
+    }
+
+    #[test]
+    fn a_table_that_asks_for_object_storage_paths_has_its_files_behind_a_hash() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let config = config(&url, &["host"]);
+        let open = |properties: &[(&str, &str)]| {
+            if let Some(table) = &mut fake.lock().table {
+                table.properties = (properties.iter().map(|(k, v)| (k.to_string(), v.to_string()))).collect();
+            }
+            let record = st(&[("host", DataType::Str)]);
+            committer(&url, &config, &record, &Arc::new(InMemory::new()))
+        };
+        let path = |committer: &IcebergCommitter, host: &str| {
+            committer.file_path(&file(committer, &[("host", host)], 1).partition, "f")
+        };
+        let enabled = ("write.object-storage.enabled", "true");
+        let bare = ("write.object-storage.partitioned-paths", "false");
+        open(&[]);
+
+        // The hash Iceberg's own tests expect of this name.
+        let hashed = open(&[enabled]);
+        assert_eq!(hashed.fit.data_key("a"), "wh/t/data/0101/0110/1001/10110010/a");
+        assert_eq!(path(&hashed, "a"), hashed.fit.data_key("host=a/f.parquet"));
+        // A partition too long to name in a key.
+        let long = path(&hashed, &"h".repeat(objects::MAX_KEY_BYTES));
+        assert_eq!(long, hashed.fit.data_key(&long[long.find("partition-").unwrap()..]));
+
+        let unpartitioned = open(&[enabled, bare]);
+        assert_eq!(unpartitioned.fit.data_key("a"), "wh/t/data/0101/0110/1001/10110010-a");
+        assert_eq!(path(&unpartitioned, "a"), unpartitioned.fit.data_key("f.parquet"));
+
+        assert_eq!(path(&open(&[bare]), "a"), "wh/t/data/host=a/f.parquet");
     }
 
     #[test]
