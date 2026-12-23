@@ -31,8 +31,8 @@ use super::ledger::{Generation, Ledger, Seen};
 use super::pacer::Pacer;
 use super::reads::Reads;
 use super::sql::{Bind, Dialect, Poll, Query, ReadFrom, Statement, quote};
-use super::values::{Value, column, spell, stored, unbuilt};
-use super::{BatchId, IoError, Meta, Progress, RecordChunk, Source, SourceRecord};
+use super::values::{Value, chunk, stored, unbuilt};
+use super::{BatchId, IoError, Meta, Progress, Source, SourceRecord};
 use crate::core::column::DataType;
 use crate::core::variant;
 use crate::format::bytes_text::BytesForm;
@@ -936,7 +936,15 @@ impl<D: Driver + 'static> SqlSource<D> {
             self.pending = None;
         }
         let columns = self.columns.as_ref().expect("a poll matched the fields");
-        let chunk = chunk(&self.config.fields, columns, &mut rows);
+        // Taken out of the rows, so a column is built without copying every value.
+        let columns = (columns.iter())
+            .map(|&at| {
+                rows.iter_mut()
+                    .map(|r| std::mem::replace(&mut r[at], Value::Null))
+                    .collect()
+            })
+            .collect();
+        let chunk = chunk(&self.config.fields, columns);
         let chunk = Arc::new(chunk.with_constant("__source.database", Meta::Str(self.config.place.as_bytes())));
         let reached = Reached { cursor, added, removed };
         self.reads.open_whole(batch, self.config.place.clone(), reached);
@@ -1183,55 +1191,6 @@ fn hash(row: &[&Value]) -> String {
     let text = stored_row(row.iter().copied());
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &text);
     BytesForm::Hex.text(digest.as_ref())
-}
-
-/// `rows` as a chunk with a column per field the record declares, each read from result column `columns[i]`: a field
-/// declared as an object is its leaves (`SourceMeta::declaring`), each read from inside the column's value. A value
-/// that cannot be its field's type is null and counted failed, and so is a leaf under a value that is no object.
-/// Takes each cell a field reads whole out of `rows`, leaving null in its place, so a column is built without copying
-/// every value.
-fn chunk(fields: &[(String, DataType)], columns: &[usize], rows: &mut [Vec<Value>]) -> RecordChunk {
-    use crate::plan::tree;
-    let mut pool = crate::core::buffer::BufferPool::new();
-    let mut failed = Vec::new();
-    let mut out = Vec::with_capacity(fields.len());
-    for ((name, ty), &at) in fields.iter().zip(columns) {
-        let mut leaves = Vec::new();
-        crate::plan::fields::leaves(name, ty, &mut leaves).expect("the record declared these fields");
-        // Each leaf by its keys below the column's value, and whether it is the unclaimed fields of the object there.
-        let depth = tree::object_keys(name).count();
-        let below: Vec<(Vec<String>, bool)> = (leaves.iter())
-            .map(|(leaf, _)| (leaf.keys().split_off(depth), leaf.field().is_none()))
-            .collect();
-        for ((keys, unclaimed), (_, ty)) in below.iter().zip(&leaves) {
-            let f = out.len();
-            let claimed = |key: &str| {
-                let under = |k: &&(Vec<String>, bool)| k.0.len() > keys.len() && k.0.starts_with(keys);
-                below.iter().filter(under).any(|k| k.0[keys.len()] == key)
-            };
-            let values: Vec<Value> = (rows.iter_mut().enumerate())
-                .map(|(row, r)| {
-                    if keys.is_empty() && !unclaimed {
-                        return std::mem::replace(&mut r[at], Value::Null);
-                    }
-                    let held = crate::io::values::at(&r[at], keys);
-                    let held = match (held, unclaimed) {
-                        (Ok(object), true) => crate::io::values::rest(&object, claimed).map_err(spell),
-                        (held, _) => held.map_err(spell),
-                    };
-                    held.unwrap_or_else(|unfit| {
-                        failed.push((row as u32, f, unfit));
-                        Value::Null
-                    })
-                })
-                .collect();
-            let (column, refused) =
-                column(&mut pool, ty, &values).expect("match_fields refuses a type no column is built as");
-            failed.extend(refused.into_iter().map(|row| (row as u32, f, spell(&values[row]))));
-            out.push(column);
-        }
-    }
-    RecordChunk::new(out, failed)
 }
 
 /// The SQL that reads a column smeltr cannot read as its text: an expression over the column's quoted name, with `q.`

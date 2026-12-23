@@ -9,6 +9,8 @@
   destination made from a route card is saved to `destinations.json` on Add.
 -->
 <script lang="ts">
+  import DocsLink from './DocsLink.svelte';
+  import { docsOfType } from './docs.svelte';
   import ObjectList from './ObjectList.svelte';
   import {
     isStream,
@@ -713,7 +715,10 @@
                         onrename={(to) => renameSource(mine.id, to)}
                       />
                       <Field label="type"
-                        ><span class="fixed">{typeLabel(typeOf(mine))}</span></Field
+                        ><span class="fixed"
+                          >{typeLabel(typeOf(mine))}
+                          <DocsLink path={docsOfType('source', typeOf(mine))} /></span
+                        ></Field
                       >
                     </div>
                     <SourceFields

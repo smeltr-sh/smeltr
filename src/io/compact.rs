@@ -1,7 +1,8 @@
 //! Compaction, as every table format does it: which of a table's small data files to rewrite together, and the rewrite
 //! itself. A rewrite reads each file a row group at a time, leaves out its deleted rows, fills in the row lineage its
 //! rows inherit, conforms its columns to the table's, and writes the rows through the destination's own Parquet writer.
-//! Each format finds the files, reads their deletes and commits the files that replace them.
+//! Each format finds the files, reads their deletes and commits the files that replace them. A table source reads its
+//! data files the same way ([`Reading`]) and rewrites none.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -259,7 +260,7 @@ pub(crate) fn stored_vector(
     Ok((bytes.get(..4) == Some(&size.to_be_bytes()[..])).then(|| bytes.slice(4..)))
 }
 
-/// One data file a rewrite reads.
+/// One data file to read.
 pub(crate) struct Input {
     pub(crate) path: Path,
     pub(crate) size: u64,
@@ -267,6 +268,72 @@ pub(crate) struct Input {
     pub(crate) deleted: RoaringTreemap,
     /// The columns whose nulls the file's rows inherit a value for.
     pub(crate) inherited: Vec<Inherited>,
+}
+
+/// How a table reads one of its data files.
+pub(crate) struct Reading<'a, K> {
+    pub(crate) input: &'a Input,
+    /// The columns to read, as the table types them.
+    pub(crate) schema: &'a Arc<ArrowSchema>,
+    /// How the file's columns are matched to `schema`'s.
+    pub(crate) by: &'a By,
+    /// The most rows a batch holds.
+    pub(crate) rows_per_batch: usize,
+    /// Which rows of a batch of `schema` to keep of those `input` does not delete, or None for all of them.
+    pub(crate) kept: K,
+}
+
+impl<K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>> Reading<'_, K> {
+    /// Calls `each` with the file's live rows, a batch at a time, as rows of `schema`: neither deleted nor dropped by
+    /// `kept`. A batch may be empty. `hold` is told what the read holds, as [`table::batches`] says. Err when the file
+    /// cannot be read or conformed.
+    pub(crate) fn rows<E: From<String>>(
+        &self,
+        objects: &Objects,
+        hold: impl FnMut(usize) -> Result<(), E>,
+        mut each: impl FnMut(RecordBatch) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let table = Arrow::Struct(self.schema.fields().clone());
+        // A column with no key is read, so `conform` refuses the file rather than lose its values.
+        let wanted = |column: &Field| {
+            let key = self.by.key(column);
+            key.is_none() || self.schema.fields().iter().any(|f| self.by.key(f) == key)
+        };
+        let mut position = 0u64;
+        table::batches(
+            objects,
+            &self.input.path,
+            self.input.size,
+            wanted,
+            self.rows_per_batch,
+            hold,
+            |batch| {
+                let from = position;
+                position += batch.num_rows() as u64;
+                each(self.live(batch, from, &table)?)
+            },
+        )
+    }
+
+    /// The live rows of `batch`, whose first row is at position `from` of its file, as rows of `table`.
+    fn live(&self, batch: RecordBatch, from: u64, table: &Arrow) -> Result<RecordBatch, String> {
+        let batch = (self.by).conform(&(Arc::new(StructArray::from(batch)) as ArrayRef), table)?;
+        let mut columns = batch.as_struct().columns().to_vec();
+        for inherited in &self.input.inherited {
+            columns[inherited.column] = filled(&columns[inherited.column], inherited, from);
+        }
+        let options = RecordBatchOptions::new().with_row_count(Some(batch.len()));
+        let batch =
+            RecordBatch::try_new_with_options(self.schema.clone(), columns, &options).map_err(|e| e.to_string())?;
+        let kept = (self.kept)(&batch)?;
+        let live: BooleanArray = (0..batch.num_rows())
+            .map(|row| {
+                let deleted = self.input.deleted.contains(from + row as u64);
+                Some(!deleted && kept.as_ref().is_none_or(|k| k.value(row)))
+            })
+            .collect();
+        arrow_select::filter::filter_record_batch(&batch, &live).map_err(|e| e.to_string())
+    }
 }
 
 /// A file a rewrite wrote: its key, size, rows and Parquet metadata.
@@ -304,31 +371,19 @@ pub(crate) fn rewrite(
         subject,
         &key,
     )?;
-    let table = Arrow::Struct(schema.fields().clone());
     let mut held = objects.memory.grant();
     let mut size = 0;
     for (at, input) in inputs.iter().enumerate() {
-        let mut position = 0u64;
-        table::for_each_batch(objects, &input.path, input.size, None, |batch| {
-            let rows = batch.num_rows() as u64;
-            let from = position;
-            position += rows;
-            let batch = by.conform(&(Arc::new(StructArray::from(batch)) as ArrayRef), &table)?;
-            let mut columns = batch.as_struct().columns().to_vec();
-            for inherited in &input.inherited {
-                columns[inherited.column] = filled(&columns[inherited.column], inherited, from);
-            }
-            let options = RecordBatchOptions::new().with_row_count(Some(batch.len()));
-            let batch =
-                RecordBatch::try_new_with_options(schema.clone(), columns, &options).map_err(|e| e.to_string())?;
-            let kept = kept(at, &batch)?;
-            let live: BooleanArray = (0..batch.num_rows())
-                .map(|row| {
-                    let deleted = input.deleted.contains(from + row as u64);
-                    Some(!deleted && kept.as_ref().is_none_or(|k| k.value(row)))
-                })
-                .collect();
-            let batch = arrow_select::filter::filter_record_batch(&batch, &live).map_err(|e| e.to_string())?;
+        let reading = Reading {
+            input,
+            schema,
+            by,
+            rows_per_batch: table::ROWS_PER_BATCH,
+            kept: |batch: &RecordBatch| kept(at, batch),
+        };
+        let mut read = objects.memory.grant();
+        let hold = |bytes| objects.resize(&mut read, bytes);
+        reading.rows(objects, hold, |batch| {
             writer.write_batch(batch);
             if writer.in_progress_bytes() >= ROW_GROUP_BYTES {
                 let group = writer.take_row_group();
@@ -690,6 +745,81 @@ mod tests {
         assert_eq!(column(0), [1, 3, 4, 6]);
         assert_eq!(column(1), [100, 102, 40, 202]);
         assert_eq!(column(2), [3, 3, 7, 8]);
+    }
+
+    /// The rows `reading` gives, and the most bytes it held at once.
+    fn read<K>(objects: &Objects, reading: Reading<K>) -> (Vec<RecordBatch>, usize)
+    where
+        K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>,
+    {
+        let (mut batches, mut most) = (Vec::new(), 0);
+        let hold = |bytes| {
+            most = most.max(bytes);
+            Ok::<_, String>(())
+        };
+        let each = |batch| {
+            batches.push(batch);
+            Ok(())
+        };
+        reading.rows(objects, hold, each).unwrap();
+        (batches, most)
+    }
+
+    #[test]
+    fn only_the_columns_asked_for_are_fetched() {
+        const UNREAD: usize = 1 << 20;
+        let objects = objects();
+        // Random bytes, so the file holds them at their size.
+        let mut unread = vec![0; UNREAD];
+        aws_lc_rs::rand::fill(&mut unread).unwrap();
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(arrow_array::BinaryArray::from(vec![unread.as_slice()])),
+            Arc::new(Int64Array::from(vec![7])),
+        ];
+        let fields = vec![Field::new("unread", Arrow::Binary, true), longs("v")];
+        let file = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+        let input = put(&objects, "t/a.parquet", &file);
+        let (batches, most) = read(
+            &objects,
+            Reading {
+                input: &input,
+                schema: &Arc::new(ArrowSchema::new(vec![longs("v")])),
+                by: &By::Name {
+                    initial: HashMap::new(),
+                },
+                rows_per_batch: table::ROWS_PER_BATCH,
+                kept: |_: &RecordBatch| Ok(None),
+            },
+        );
+        assert_eq!(batches[0].num_columns(), 1);
+        assert_eq!(batches[0].column(0).as_primitive::<Int64Type>().values().to_vec(), [7]);
+        assert!(most < UNREAD, "it held {most} bytes, so it fetched the other column");
+    }
+
+    #[test]
+    fn a_file_with_none_of_the_columns_still_gives_its_live_rows() {
+        let objects = objects();
+        let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![1, 2, 3]))];
+        let file = RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![longs("old")])), columns).unwrap();
+        let mut input = put(&objects, "t/a.parquet", &file);
+        input.deleted.insert(1);
+        let nine = Arc::new(Int64Array::from(vec![9])) as ArrayRef;
+        let (batches, _) = read(
+            &objects,
+            Reading {
+                input: &input,
+                schema: &Arc::new(ArrowSchema::new(vec![longs("new")])),
+                by: &By::Name {
+                    initial: HashMap::from([("new".to_string(), nine)]),
+                },
+                rows_per_batch: table::ROWS_PER_BATCH,
+                kept: |_: &RecordBatch| Ok(None),
+            },
+        );
+        assert_eq!(
+            batches[0].column(0).as_primitive::<Int64Type>().values().to_vec(),
+            [9, 9]
+        );
     }
 
     #[test]
