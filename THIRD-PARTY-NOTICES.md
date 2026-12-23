@@ -1548,7 +1548,7 @@ requirements of the license of GCC.
 
 ## Rust crates
 
-- Apache License 2.0 (405)
+- Apache License 2.0 (406)
 - MIT License (97)
 - Unicode License v3 (21)
 - BSD 3-Clause "New" or "Revised" License (15)
