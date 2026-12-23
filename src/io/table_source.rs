@@ -233,7 +233,7 @@ impl<L: TableLog> TableQueue<L> {
         IoError::transient(format!("table {}: {why}", self.name))
     }
 
-    /// Whether another table has taken the place of the one whose id was `id` when `next` was its next read.
+    /// Whether the table with id `id`, from which `next` was to be read, has been replaced.
     fn replaced(&self, id: &str, next: Read) -> Result<bool, String> {
         let done = match next {
             Read::Table(version) => version,
@@ -242,7 +242,8 @@ impl<L: TableLog> TableQueue<L> {
         Ok(self.log.id()? != id && !self.log.had_id(id, done)?)
     }
 
-    /// Why the source cannot read on: `why`, unless the table was replaced, and is to be opened as a new source does.
+    /// Why the source cannot read on: `why`, or that the table was replaced, in which case the source opens it as a new
+    /// source does.
     fn stuck(&self, why: &str) -> IoError {
         let (id, next) = {
             let state = self.state();

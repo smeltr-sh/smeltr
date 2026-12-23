@@ -131,6 +131,17 @@ impl Objects {
         self.resize(held, held.bytes() + bytes)
     }
 
+    /// What the store says of the object at `path`, or None when it holds none.
+    pub(crate) fn head(&self, path: &Path) -> Result<Option<ObjectMeta>, String> {
+        super::files::wait(&self.runtime, self.stall_after, async {
+            match self.store.head(path).await {
+                Ok(found) => Ok(Some(found)),
+                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                Err(e) => Err(e),
+            }
+        })
+    }
+
     /// Runs `run`, a step of a maintenance run, and runs it again each time one of its grants was refused room, once
     /// the claim holds all the run has asked for: on a busy worker, waiting in line is what lets the step run at all.
     /// `run` gives back what it holds when it returns. Without a room it runs once.

@@ -16,7 +16,6 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema};
-use object_store::ObjectStoreExt;
 
 use super::log::{
     Action, FileAction, Live, Log, Metadata, Protocol, Snapshot, commit_name, commits, each_since, in_commit_timestamp,
@@ -29,7 +28,6 @@ use super::{checkpoint, table};
 use crate::core::column::DataType;
 use crate::io::arrow_values;
 use crate::io::compact::{By, Inherited};
-use crate::io::files::wait;
 use crate::io::object_source::{Contents, ObjectSource, TableFile};
 use crate::io::objects::{self, Location, Objects};
 use crate::io::secrets::HeldSecrets;
@@ -113,7 +111,7 @@ struct Table {
     columns: Arc<Columns>,
     /// While the table is read whole, what its files are listed from.
     whole: Option<Snapshot>,
-    /// When the commit the source read last was written, by which another table's log is told from this one.
+    /// When the commit the source read last was written. It tells another table's log from this one.
     made: Option<i64>,
 }
 
@@ -219,14 +217,8 @@ impl DeltaLog {
 
     /// When the commit `version` was written, in milliseconds since the epoch, or None when the log does not hold it.
     fn made(&self, version: i64) -> Result<Option<i64>, String> {
-        let (objects, path) = (self.log.objects(), self.log.path(&commit_name(version))?);
-        wait(&objects.runtime, objects.stall_after, async {
-            match objects.store.head(&path).await {
-                Ok(found) => Ok(Some(found.last_modified.timestamp_millis())),
-                Err(object_store::Error::NotFound { .. }) => Ok(None),
-                Err(e) => Err(e),
-            }
-        })
+        let found = self.log.objects().head(&self.log.path(&commit_name(version))?)?;
+        Ok(found.map(|found| found.last_modified.timestamp_millis()))
     }
 
     /// The read that starts at the first commit made at `millis` or later: the whole table when the log no longer goes
@@ -476,17 +468,12 @@ impl TableLog for DeltaLog {
         let data = checkpoint::object(&self.root, &file.live.path).ok();
         let vector =
             (file.live.deletion_vector.as_ref()).and_then(|dv| checkpoint::dv_file(&self.root, dv).ok().flatten());
-        let objects = self.log.objects();
-        wait(&objects.runtime, objects.stall_after, async {
-            for path in data.iter().chain(&vector) {
-                match objects.store.head(path).await {
-                    Ok(_) => {}
-                    Err(object_store::Error::NotFound { .. }) => return Ok(Some(path.to_string())),
-                    Err(e) => return Err(e),
-                }
+        for path in data.iter().chain(&vector) {
+            if self.log.objects().head(path)?.is_none() {
+                return Ok(Some(path.to_string()));
             }
-            Ok(None)
-        })
+        }
+        Ok(None)
     }
 
     fn commits_from(&self, from: i64) -> Result<usize, String> {
@@ -541,6 +528,7 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+    use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use roaring::RoaringTreemap;
@@ -981,7 +969,7 @@ pub(crate) mod tests {
         renewed
     }
 
-    /// Deletes `lake`'s table and creates another in its place, of a commit for each of `ids`.
+    /// Deletes `lake`'s table and creates another in its place, with a commit for each of `ids`.
     fn recreate(lake: &mut Lake, ids: &[i64]) {
         for version in 0..lake.next {
             lake.delete(&format!("_delta_log/{}", commit_name(version)));

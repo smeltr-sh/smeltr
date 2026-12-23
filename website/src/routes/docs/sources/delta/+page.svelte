@@ -272,7 +272,8 @@
   </p>
   <p>
     If the table is deleted and created again, the source reads the new table from <code>start</code
-    >, as a new source does.
+    >, as a new source does. With <code>latest</code>, it does not send the rows committed before it
+    finds the new table.
   </p>
   <p>
     Once you remove the source and deploy, the leader forgets its progress. If you bring the source

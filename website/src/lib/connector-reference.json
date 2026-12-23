@@ -3683,7 +3683,7 @@
                 "type": "latest"
               }
             ],
-            "what": "Where the source starts the first time it runs. A later change has no effect.",
+            "what": "Where the source starts the first time it runs, and whenever it starts again. A change to it has no effect until then.",
             "values": [
               {
                 "value": {
