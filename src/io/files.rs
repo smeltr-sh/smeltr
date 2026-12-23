@@ -538,7 +538,8 @@ impl FileFormat for ParquetFormat {
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {
         let schema = (self.parts.schema(partition.part)).expect("`admit` let through only parts with a schema");
         let (options, order) = &*self.options.read();
-        // A widened schema may sort by a column that `order` was read without, so it keeps its own of the same id.
+        // A widened schema may sort by a column that was missing when `order` was read, so it keeps its own order of
+        // the same id.
         let sorted = (order.as_ref())
             .filter(|order| schema.sort_order() != Some(order.id))
             .and_then(|order| (*schema).clone().with_sorted(order).ok());
@@ -1465,7 +1466,8 @@ impl Writer {
                 match target.committer.lock().commit(files) {
                     Ok(()) => {
                         landed.push(table.clone());
-                        // The commit read the table, so its next files are written by what another writer changed.
+                        // The commit read the table, so the next files follow a sort order or property another writer
+                        // changed.
                         if let Some(ask) = &target.ask {
                             ask(&ListedColumns::default(), &*target.layout().format);
                         }

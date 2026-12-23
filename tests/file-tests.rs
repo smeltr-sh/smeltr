@@ -1901,7 +1901,7 @@ fn many_of(
             Target::new(layout, None, store, committer, 64 * 1024 * 1024).asking(Box::new({
                 let (added, name) = (asked.listed.clone(), name.to_string());
                 move |listed, format| {
-                    // After a commit it is asked for nothing, so that the next files follow the table.
+                    // After a commit, the table is asked for nothing, so that the next files follow the table.
                     if *listed == ListedColumns::default() {
                         return;
                     }

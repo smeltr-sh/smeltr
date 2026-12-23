@@ -4884,8 +4884,8 @@ mod tests {
         );
     }
 
-    /// A sorted file is marked with the order it is sorted by. Once another writer gives the table a new default one, the
-    /// files written after the next commit are sorted by it, and those written before still commit.
+    /// A sorted file is marked with the order it is sorted by. Once another writer gives the table a new default order,
+    /// the files written after the next commit are sorted by it, and those written before still commit.
     #[test]
     fn a_sort_order_another_writer_gives_the_table_is_written_by_after_the_next_commit() {
         use super::super::sort::tests::{declare, field};
