@@ -1,0 +1,92 @@
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { flushSync, mount, unmount, type ComponentProps } from 'svelte';
+import type { CaptureStatus } from './api';
+
+const api = vi.hoisted(() => ({
+  captureStatus: vi.fn(),
+  startCapture: vi.fn(),
+  stopCapture: vi.fn(),
+  discardCapture: vi.fn(),
+  sqlStatement: vi.fn(),
+}));
+vi.mock('./api', async (actual) => ({
+  ...(await actual<typeof import('./api')>()),
+  ...api,
+  currentScope: () => 'default',
+}));
+
+const { default: SqlSourceFields } = await import('./SqlSourceFields.svelte');
+
+/** What the leader says of a Run whose worker has described the query and waits for its first row. */
+const described: CaptureStatus = {
+  session: 's1',
+  revision: 0,
+  done: false,
+  stopped: false,
+  maxMatches: 20,
+  workers: [{ worker: 'w-a', state: 'filling' }],
+  columns: [{ name: 'user', type: 'str' }],
+  records: [],
+  ended: [],
+  secondsLeft: 290,
+  waitingOn: ['w-a'],
+  truncated: false,
+  sql: { columns: [{ name: 'user', databaseType: 'text', suggested: 'str', unique: false }] },
+};
+
+let shown: ReturnType<typeof mount> | undefined;
+beforeEach(() => {
+  vi.useFakeTimers();
+  api.startCapture.mockReset().mockResolvedValue({ ok: true, session: 's1' });
+  api.captureStatus.mockReset().mockResolvedValue({ ok: true, capture: described });
+  api.stopCapture.mockReset().mockImplementation(() => {
+    const capture = { ...described, done: true, stopped: true };
+    api.captureStatus.mockResolvedValue({ ok: true, capture });
+    return Promise.resolve({ ok: true, capture });
+  });
+  api.discardCapture.mockReset().mockResolvedValue({ ok: true });
+  api.sqlStatement.mockReset().mockResolvedValue({ ok: true });
+});
+afterEach(() => {
+  if (shown) unmount(shown);
+  shown = undefined;
+  document.body.innerHTML = '';
+  vi.useRealTimers();
+});
+
+const button = (name: string) =>
+  [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === name);
+
+it('stops a Run that waits for its first row, keeping the columns the worker found', async () => {
+  const source = $state({
+    id: 'orders',
+    type: 'postgres',
+    host: 'db',
+    database: 'shop',
+    user: 'reader',
+    query: 'SELECT user FROM orders',
+    mode: { type: 'everyPoll' },
+    fields: [] as { name: string }[],
+  });
+  const props = { source } as unknown as ComponentProps<typeof SqlSourceFields>;
+  shown = mount(SqlSourceFields, { target: document.body, props });
+  flushSync();
+  expect(button('Stop')).toBeUndefined();
+
+  button('Run')!.click();
+  await vi.advanceTimersByTimeAsync(40_000);
+  flushSync();
+  expect(button('Running…')!.disabled).toBe(true);
+
+  button('Stop')!.click();
+  await vi.advanceTimersByTimeAsync(0);
+  flushSync();
+  expect(button('Stop')).toBeUndefined();
+  expect(button('Run')!.disabled).toBe(false);
+  expect(document.querySelector('[role="alert"]')).toBeNull();
+  expect(document.body.textContent).toMatch(
+    /Ran on worker w-a in group default · 0 rows · .* · stopped/,
+  );
+  expect(source.fields.map((f) => f.name)).toEqual(['user']);
+});

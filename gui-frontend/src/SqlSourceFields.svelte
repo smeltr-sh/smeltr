@@ -276,13 +276,16 @@
   >
     {run.running ? 'Running…' : 'Run'}
   </Button>
+  {#if run.running}
+    <Button type="button" onclick={() => void run.capture.stop()}>Stop</Button>
+  {/if}
   <span class="dim">
     {#if run.running}
       Asking a worker in {run.group}…
     {:else if ran}
       Ran on worker {ran.worker || '?'} in group {run.group} · {ran.rows.length} rows · {seconds(
         ran.ms,
-      )}
+      )}{run.capture.status?.stopped ? ' · stopped' : ''}
     {:else if run.failed && run.error}
       Ran on worker {run.failed.worker || '?'} in group {run.group} · failed after {seconds(
         run.failed.ms,
@@ -503,6 +506,9 @@
       <Button type="button" onclick={() => void startRun()} disabled={run.running ? BUSY : ''}
         >Run again</Button
       >
+      {#if run.running}
+        <Button type="button" onclick={() => void run.capture.stop()}>Stop</Button>
+      {/if}
       <span class="dim">
         {checked ? "ran: the plan below is this poll's" : "checks this poll's plan; not run yet"}
       </span>

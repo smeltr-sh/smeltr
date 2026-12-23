@@ -8,6 +8,9 @@ import type { SourceDto, SqlColumn, SqlVerdict } from './api';
 /** How many rows it reads. */
 export const RUN_ROWS = 20;
 
+/** How long a read may take, in seconds: the longest the leader allows a capture. */
+const RUN_SECS = 300;
+
 /** What a read answered. */
 export interface Ran extends ReadOn {
   verdict?: SqlVerdict;
@@ -49,6 +52,6 @@ export class ColumnRun extends WorkerRead {
     this.ran = null;
     this.columns = [];
     this.#of = of;
-    await this.start(source, RUN_ROWS);
+    await this.start(source, RUN_ROWS, RUN_SECS);
   }
 }

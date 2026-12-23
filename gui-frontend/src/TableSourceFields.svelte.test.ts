@@ -7,6 +7,7 @@ const api = vi.hoisted(() => ({
   captureStatus: vi.fn(),
   startCapture: vi.fn(),
   discardCapture: vi.fn(),
+  stopCapture: vi.fn(),
 }));
 vi.mock('./api', async (actual) => ({
   ...(await actual<typeof import('./api')>()),
@@ -69,7 +70,7 @@ const alert = () => document.querySelector('[role="alert"]')?.textContent;
 it('ends a read whose time is up before a row came, keeping the columns the worker found', async () => {
   const button = await read(cutShort({}));
   expect(button.disabled).toBe(false);
-  expect(alert()).toContain('No row came within 30 s (worker w-a)');
+  expect(alert()).toContain('No row came within 300 s (worker w-a)');
   expect(document.body.textContent).toContain('user');
 });
 
@@ -85,10 +86,55 @@ it('says nothing failed when the worker read all there is and there was no row',
   expect(alert()).toBeUndefined();
 });
 
-it('says no worker answered when the time is up and none did', async () => {
-  const button = await read(
-    cutShort({ workers: [{ worker: 'w-a', state: 'waiting' }], sql: undefined }),
-  );
+const reading = (over: Partial<CaptureStatus> = {}) => cutShort({ done: false, ...over });
+const silent = (over: Partial<CaptureStatus> = {}) =>
+  reading({ workers: [{ worker: 'w-a', state: 'waiting' }], sql: undefined, ...over });
+/** The leader answers a stop with `capture`, and each poll after it. */
+const stopsWith = (capture: CaptureStatus) =>
+  api.stopCapture.mockReset().mockImplementation(() => {
+    api.captureStatus.mockResolvedValue({ ok: true, capture });
+    return Promise.resolve({ ok: true, capture });
+  });
+const wait = async (ms: number) => {
+  await vi.advanceTimersByTimeAsync(ms);
+  flushSync();
+};
+const stop = () =>
+  [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Stop');
+
+it('waits up to 5 minutes for a worker that is reading', async () => {
+  const button = await read(reading());
+  expect(api.startCapture.mock.calls[0][0].deadlineSecs).toBe(300);
+  await wait(290_000);
+  expect(button.disabled).toBe(true);
+});
+
+it('stops when asked, keeping the columns, and calls it no failure', async () => {
+  stopsWith(cutShort({ stopped: true }));
+  const button = await read(reading());
+  stop()!.click();
+  await wait(0);
+  expect(button.disabled).toBe(false);
+  expect(stop()).toBeUndefined();
+  expect(alert()).toBeUndefined();
+  expect(document.body.textContent).toContain('user');
+  expect(document.body.textContent).toContain(', stopped');
+});
+
+it('says nothing failed when stopped before a worker answers', async () => {
+  stopsWith(silent({ done: true, stopped: true }));
+  await read(silent());
+  stop()!.click();
+  await wait(0);
+  expect(alert()).toBeUndefined();
+});
+
+it('gives up after 30 s when no worker answers', async () => {
+  stopsWith(silent({ done: true, stopped: true }));
+  const button = await read(silent());
+  await wait(29_000);
+  expect(button.disabled).toBe(true);
+  await wait(2_000);
   expect(button.disabled).toBe(false);
   expect(alert()).toContain('No worker in the group answered.');
 });
@@ -96,5 +142,5 @@ it('says no worker answered when the time is up and none did', async () => {
 it('says no row came, not that no worker answered, when the worker is still connecting', async () => {
   const button = await read(cutShort({ sql: undefined }));
   expect(button.disabled).toBe(false);
-  expect(alert()).toContain('No row came within 30 s (worker w-a)');
+  expect(alert()).toContain('No row came within 300 s (worker w-a)');
 });

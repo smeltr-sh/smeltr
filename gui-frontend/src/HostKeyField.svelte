@@ -7,7 +7,7 @@
   import Field from './Field.svelte';
   import InlineError from './InlineError.svelte';
   import type { HostKey, SftpAccess } from './api';
-  import { WorkerRead } from './workerRead.svelte';
+  import { ANSWER_SECS, WorkerRead } from './workerRead.svelte';
 
   let { value }: { value: SftpAccess } = $props();
 
@@ -27,7 +27,8 @@
   function start() {
     asked = server;
     const { host, port } = $state.snapshot(value);
-    void read.start({ id: 'host-key', type: 'sftp', host, port, username: '', hostKey: '' }, 1);
+    const source = { id: 'host-key', type: 'sftp' as const, host, port, username: '', hostKey: '' };
+    void read.start(source, 1, ANSWER_SECS);
   }
 </script>
 

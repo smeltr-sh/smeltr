@@ -5,8 +5,8 @@ import { onDestroy } from 'svelte';
 import { CaptureSession, groupToAsk } from './captureSession.svelte';
 import type { CaptureStatus, SourceDto } from './api';
 
-/** How long it waits for a worker before it gives up. */
-const READ_SECS = 30;
+/** How long a read waits for a worker to answer before it gives up. */
+export const ANSWER_SECS = 30;
 
 /** Which worker a read ran on, and for how long. */
 export interface ReadOn {
@@ -26,6 +26,8 @@ export class WorkerRead {
    * not wait for it. */
   running = $derived(this.capture.session !== '' && !this.capture.status?.done);
   #started = 0;
+  /** How long the read may take. */
+  #secs = 0;
   /** The session whose answer was read: a status polled again is not read twice. */
   #read = '';
 
@@ -39,29 +41,31 @@ export class WorkerRead {
     onDestroy(() => this.capture.destroy());
     $effect(() => {
       const status = this.capture.status;
-      if (!status?.done || this.#read === this.capture.session) return;
+      if (!status || this.#read === this.capture.session) return;
+      const ms = performance.now() - this.#started;
+      const silent = ms >= ANSWER_SECS * 1000 && status.workers.every((w) => w.state === 'waiting');
+      if (!status.done) {
+        if (silent) void this.capture.stop();
+        return;
+      }
       this.#read = this.capture.session;
-      const on = {
-        worker: status.workers[0]?.worker ?? '',
-        ms: performance.now() - this.#started,
-      };
+      const on = { worker: status.workers[0]?.worker ?? '', ms };
       const ends = status.ended.map(([, end]) => end).filter((end) => end !== 'deadline');
       const failed = ends.find((end) => typeof end !== 'string');
       const found = took(status, on);
       if (failed) {
         this.error = failed.failed.trim();
         this.failed = on;
-      } else if (!found && status.workers.every((w) => w.state === 'waiting'))
-        this.error = 'No worker in the group answered.';
-      else if (ends.length === 0 && status.records.length === 0) {
-        this.error = `No row came within ${READ_SECS} s`;
+      } else if (!found && silent) this.error = 'No worker in the group answered.';
+      else if (!status.stopped && ends.length === 0 && status.records.length === 0) {
+        this.error = `No row came within ${this.#secs} s`;
         this.failed = on;
       }
     });
   }
 
-  /** Reads `source`, at most `maxMatches` records of it. */
-  async start(source: SourceDto, maxMatches: number) {
+  /** Reads `source`, at most `maxMatches` records of it, for at most `deadlineSecs`. */
+  async start(source: SourceDto, maxMatches: number, deadlineSecs: number) {
     this.error = '';
     this.failed = null;
     await this.capture.discard();
@@ -70,6 +74,7 @@ export class WorkerRead {
       return;
     }
     this.#started = performance.now();
-    await this.capture.start({ group: this.group, source, maxMatches, deadlineSecs: READ_SECS });
+    this.#secs = deadlineSecs;
+    await this.capture.start({ group: this.group, source, maxMatches, deadlineSecs });
   }
 }
