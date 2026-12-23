@@ -269,7 +269,7 @@ pub const CATALOG: &[Route] = &[
     Route {
         method: "POST",
         path: "/api/branches/{name}/threads/{id}",
-        what: "Resolve or reopen the thread that comment :id started. No query.",
+        what: "Resolve or reopen the thread that comment {id} started. No query.",
         body: "{ resolved: boolean }",
     },
     Route {
