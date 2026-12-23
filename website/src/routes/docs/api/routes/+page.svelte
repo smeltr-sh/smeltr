@@ -9,21 +9,21 @@
     { id: 'deployment', title: 'Review and deployment' },
     { id: 'preview', title: 'Samples and previews' },
   ];
-  import { current, newestFirst, type Operation } from '#lib/api-reference.ts';
+  import { current, opening, slug, unreleased, type Operation } from '#lib/api-reference.ts';
+  import { newestFirst } from '#lib/release.ts';
   import { afterNavigate, goto } from '$app/navigation';
   import { tick } from 'svelte';
 
   const recorded = import.meta.glob<Operation[]>('/src/lib/api-releases/*.json', {
     import: 'default',
   });
-  const releases = newestFirst(Object.keys(recorded));
+  const releases = Object.keys(recorded)
+    .map((file) => file.replace(/^.*\/|\.json$/g, ''))
+    .sort(newestFirst);
   // The leader's docs panel and the site's search read the prerendered page, so that page shows this commit's API.
-  const unreleased = 'Unreleased';
   let release = $state(unreleased);
   let catalog = $state.raw(current);
   const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
-  const slug = (op: Operation) =>
-    op.method.toLowerCase() + op.path.slice(4).replace(/[:*]/g, '').replaceAll('/', '-');
   const entries = $derived(
     catalog.map((op) => ({
       ...op,
@@ -65,20 +65,19 @@
       requestAnimationFrame(() => panel.scrollIntoView({ block: 'start' }));
     }
   }
-  function choose(release: string, replace = false) {
-    return goto(`?release=${release}${location.hash}`, { replace, reset: false });
-  }
   afterNavigate(async () => {
     const asked = new URLSearchParams(location.search).get('release') ?? '';
-    const chosen = asked === unreleased || releases.includes(asked);
-    const shown = chosen ? asked : (releases[0] ?? unreleased);
-    const operations = (await recorded[`/src/lib/api-releases/${shown}.json`]?.()) ?? current;
-    // A guide can link to an operation the newest release does not have yet.
-    const linked = (op: Operation) => slug(op) === location.hash.slice(1);
-    if (!chosen && !operations.some(linked) && current.some(linked))
-      return choose(unreleased, true);
-    release = shown;
-    catalog = operations;
+    const address = location.href;
+    const opened = await opening(asked, location.hash.slice(1), releases, (release) =>
+      recorded[`/src/lib/api-releases/${release}.json`](),
+    );
+    // The reader has moved on while the release loaded.
+    if (location.href !== address) return;
+    // The site's search and permalinks can link to an operation the newest release does not have yet.
+    if (opened.release === unreleased && asked !== unreleased && releases.length)
+      return goto(`?release=${unreleased}${location.hash}`, { replace: true, reset: false });
+    release = opened.release;
+    catalog = opened.operations;
     ready = true;
     void reveal();
   });
@@ -158,7 +157,9 @@
   {#if ready}
     <div class="filters" data-pagefind-ignore>
       <label
-        >Release<select value={release} onchange={(event) => choose(event.currentTarget.value)}
+        >Release<select
+          value={release}
+          onchange={(event) => goto(`?release=${event.currentTarget.value}`, { reset: false })}
           >{#each [...releases, unreleased] as version (version)}<option value={version}
               >{version}</option
             >{/each}</select

@@ -4,7 +4,8 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import catalog from '../src/lib/operator-api.json' with { type: 'json' };
 import openapi from '../src/lib/openapi.json' with { type: 'json' };
 import { listed } from '../src/lib/openapi.ts';
-import { newestFirst } from '../src/lib/api-reference.ts';
+import { current, opening, slug, unreleased } from '../src/lib/api-reference.ts';
+import { newestFirst } from '../src/lib/release.ts';
 
 const read = (file) => readFileSync(new URL('../../src/leader/' + file, import.meta.url), 'utf8');
 const oidc = read('api/oidc.rs');
@@ -56,18 +57,38 @@ for (const [path, operations] of Object.entries(openapi.paths))
         throw Error('No default shown for ' + field + ' of ' + method.toUpperCase() + ' ' + path);
     }
   }
-// The API reference opens on the first of these.
-if (
-  newestFirst(['a/1.9.0.json', 'a/1.10.0.json', 'a/1.10.1.json']).join() !== '1.10.1,1.10.0,1.9.0'
-)
+// What the API reference opens, by the release asked for and the operation linked to.
+const older = current.slice(1);
+const added = slug(current[0]);
+for (const [asked, linked, releases, release] of [
+  ['', '', ['1.10.0', '1.9.0'], '1.10.0'],
+  ['1.9.0', added, ['1.10.0', '1.9.0'], '1.9.0'],
+  ['1.8.0', '', ['1.10.0', '1.9.0'], '1.10.0'],
+  [unreleased, '', ['1.10.0'], unreleased],
+  ['', slug(current[1]), ['1.10.0'], '1.10.0'],
+  ['', 'access', ['1.10.0'], '1.10.0'],
+  ['', added, ['1.10.0'], unreleased],
+  ['', '', [], unreleased],
+]) {
+  const opened = await opening(asked, linked, releases, async () => older);
+  const operations = release === unreleased ? current : older;
+  if (opened.release !== release || opened.operations !== operations)
+    throw Error(`Asked for "${asked}" and linked to "${linked}", it opens ${opened.release}`);
+}
+if (['1.9.0', '1.10.0', '1.10.1'].sort(newestFirst).join() !== '1.10.1,1.10.0,1.9.0')
   throw Error('Releases are not newest first');
 // Each release since 1.5.1, the first with an API reference, keeps the operations it shipped with.
 const at = (path) => new URL('../' + path, import.meta.url);
 const kept = at('src/lib/api-releases/');
-const recorded = existsSync(kept) ? newestFirst(readdirSync(kept)) : [];
-const shipped = newestFirst(
-  readFileSync(at('../tests/fixtures/releases/releases.txt'), 'utf8').trim().split(/\s+/),
-);
+const recorded = existsSync(kept)
+  ? readdirSync(kept)
+      .map((file) => file.replace('.json', ''))
+      .sort(newestFirst)
+  : [];
+const shipped = readFileSync(at('../tests/fixtures/releases/releases.txt'), 'utf8')
+  .trim()
+  .split(/\s+/)
+  .sort(newestFirst);
 const expected = shipped.slice(0, shipped.indexOf('1.5.0'));
 if (recorded.join() !== expected.join())
   throw Error(`API references are kept for [${recorded}], and [${expected}] were released`);

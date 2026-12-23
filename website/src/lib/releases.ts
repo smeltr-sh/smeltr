@@ -1,5 +1,5 @@
 import notes from './releases.json';
-import { source } from './release.ts';
+import { newestFirst, source } from './release.ts';
 import { categories } from './release-categories.js';
 import type { Group, Link } from './docs-nav/nav.ts';
 
@@ -58,18 +58,10 @@ export function anchor(...titles: string[]): string {
     .replace(/[^a-z0-9]+/g, '-');
 }
 
-/** A release's major, minor and patch: `just cut-release` names every release so. */
-function parts(release: Release): number[] {
-  return release.version.split('.').map(Number);
-}
-
 /** Every shipped release, newest first, whatever order the file holds them in. */
 export const releases: Release[] = (notes as Release[])
   .filter((r) => r.date)
-  .sort((a, b) => {
-    const [x, y] = [parts(a), parts(b)];
-    return y[0] - x[0] || y[1] - x[1] || y[2] - x[2];
-  });
+  .sort((a, b) => newestFirst(a.version, b.version));
 
 /** The newest release that has shipped: the one the download links serve. */
 export const latest: Release | undefined = releases[0];
