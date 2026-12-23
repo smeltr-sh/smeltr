@@ -936,30 +936,19 @@ fn row_json(row: &BTreeMap<String, Val>, tags: bool) -> String {
 /// destination.
 const REACH_DESTINATION: Duration = Duration::from_secs(120);
 
-/// Hands `batches` over as egress would, and waits until every one has landed. Batches that fail because another
-/// engine gave the table a sort order are sent again.
+/// Hands `batches` over as egress would, and waits until every one has landed.
 fn drive(d: &mut dyn Destination, plan: &smeltr::plan::compile::Plan, tags: bool, batches: &[Batch]) {
     let mut waiting = HashSet::new();
-    let send = |d: &dyn Destination, batch: &Batch| {
-        let refused = harness::fake::hand_over(d, batch.id, &handed(plan, tags, batch)).expect("delivered");
-        assert!(refused.is_empty(), "{refused:?}");
-    };
-    let take = |d: &mut dyn Destination, waiting: &mut HashSet<u64>| match d.poll_completions() {
-        Ok(completed) => {
-            for c in completed {
-                assert!(c.rejections.is_empty(), "{:?}", c.rejections);
-                assert!(waiting.remove(&c.batch), "batch {} completed unasked", c.batch);
-            }
-        }
-        Err(e) => {
-            assert!(e.message.contains("changed the table's sort order"), "landed: {e:?}");
-            for batch in batches.iter().filter(|b| waiting.contains(&b.id)) {
-                send(d, batch);
-            }
+    let take = |d: &mut dyn Destination, waiting: &mut HashSet<u64>| {
+        for c in d.poll_completions().expect("landed") {
+            assert!(c.rejections.is_empty(), "{:?}", c.rejections);
+            assert!(waiting.remove(&c.batch), "batch {} completed unasked", c.batch);
         }
     };
     for batch in batches {
-        send(d, batch);
+        let rows = handed(plan, tags, batch);
+        let refused = harness::fake::hand_over(d, batch.id, &rows).expect("delivered");
+        assert!(refused.is_empty(), "{refused:?}");
         waiting.insert(batch.id);
         take(d, &mut waiting);
     }

@@ -375,6 +375,11 @@ impl Schema {
         Ok(Schema { sorter, ..self })
     }
 
+    /// The table's sort order that its files are in; None when they are in none.
+    pub(crate) fn sort_order(&self) -> Option<i32> {
+        self.sorter.as_ref()?.order().applied()
+    }
+
     #[cfg(test)]
     pub(crate) fn is_sorted(&self) -> bool {
         self.sorter.is_some()
@@ -1813,7 +1818,7 @@ impl FileWriter {
 
     /// Ends the file: the remaining bytes (the last row group and the footer), and what was written.
     pub(crate) fn finish(mut self) -> (Vec<u8>, Written) {
-        let sort_order = self.sorter().and_then(|sorter| sorter.order().applied());
+        let sort_order = self.schema.as_ref().and_then(Schema::sort_order);
         let Open { writer, sink, .. } = self.opened();
         let metadata = writer.finish().expect("writing to memory");
         writer.sync().expect("writing to memory");

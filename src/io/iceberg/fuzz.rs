@@ -1247,8 +1247,8 @@ fn spec_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
     Ok(())
 }
 
-/// Another writer gives the table a sort order between batches, twice. The rows of the first file written by each are
-/// written again in it, and every row is in the table once. Once compaction merges the table's files, each file still
+/// Another writer gives the table a sort order between batches, twice. No batch is written again: the files after the
+/// commit that read the new order are in it, and every row is in the table once. Once compaction merges the table's files, each file still
 /// is in the order its entry says, and the files of the table's last order are one.
 fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
     let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
@@ -1281,9 +1281,11 @@ fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resul
                 Some(row)
             })
             .collect();
-        let (refused, _) = drive_one(&mut dest, w.record, w.leaves, batch, &rows)?;
-        if !refused.is_empty() {
-            return Err(format!("batch {batch}: rows {refused:?} were refused"));
+        let (refused, resent) = drive_one(&mut dest, w.record, w.leaves, batch, &rows)?;
+        if !refused.is_empty() || resent {
+            return Err(format!(
+                "batch {batch}: rows {refused:?} were refused, or it was sent again"
+            ));
         }
     }
     drop(dest);
@@ -1311,7 +1313,7 @@ fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resul
         let last = sorted_by(&table);
         let of_last = read.files.iter().filter(|f| f.sort_order_id == last).count();
         match (last, compacted) {
-            // The batch that met the new order was written again by it, and so were the ones after.
+            // The batch whose commit read the new order was written before it, and the two after are in it.
             (Some(_), false) if of_last < 2 => {
                 return Err(format!("{of_last} files are of the table's sort order {last:?}"));
             }

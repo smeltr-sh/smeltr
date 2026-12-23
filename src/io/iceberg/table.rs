@@ -1069,7 +1069,6 @@ impl Committer for IcebergCommitter {
         // Judged before the table is read again: a table holds files of its earlier specs, so files of a spec that was
         // just replaced still commit. Rows written after the table is reopened go by its current default spec.
         let respecified = self.fit.metadata.default_spec_id != self.fit.spec.spec_id;
-        let reordered = sort::default_id(&self.fit.metadata) != self.fit.order.id;
         // Other writers may have committed since the table was last read, and a commit lands only on its newest
         // snapshot.
         self.reload().map_err(CommitError::Transient)?;
@@ -1080,11 +1079,6 @@ impl Committer for IcebergCommitter {
         if respecified {
             return Err(CommitError::Unfit(
                 "another writer changed the table's partition spec".into(),
-            ));
-        }
-        if reordered {
-            return Err(CommitError::Unfit(
-                "another writer changed the table's sort order".into(),
             ));
         }
         let snapshot = self.fit.write_snapshot(files).map_err(CommitError::Transient)?;
@@ -4890,10 +4884,10 @@ mod tests {
         );
     }
 
-    /// A sorted file is marked with the order it is sorted by. Files of the sort order the destination opened with are
-    /// refused as unfit once another writer gives the table a new default one.
+    /// A sorted file is marked with the order it is sorted by. Once another writer gives the table a new default one, the
+    /// files written after the next commit are sorted by it, and those written before still commit.
     #[test]
-    fn a_sort_order_another_writer_gives_the_table_is_written_by_once_it_is_reopened() {
+    fn a_sort_order_another_writer_gives_the_table_is_written_by_after_the_next_commit() {
         use super::super::sort::tests::{declare, field};
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
@@ -4918,12 +4912,7 @@ mod tests {
 
         // The commit that reads the new order still succeeds: its files are in no order, and say so.
         committer.commit(&[file(&committer, &[], 1)]).unwrap();
-        let refused = committer.commit(&[file(&committer, &[], 2)]);
-        assert!(
-            matches!(&refused, Err(CommitError::Unfit(why)) if why.contains("sort order")),
-            "{refused:?}"
-        );
-        committer.reopen().unwrap();
+        committer.ask(&ListedColumns::default());
         let schema = |committer: &IcebergCommitter| {
             let schema = parquet::Schema::route(&record).unwrap();
             committer.file_schema(schema).unwrap()
@@ -4935,8 +4924,7 @@ mod tests {
         // A file sorted by the order before keeps that order's mark.
         order(2, "zorder");
         committer.commit(&[file(&committer, &[], 3)]).unwrap();
-        committer.commit(&[file(&committer, &[], 4)]).unwrap_err();
-        committer.reopen().unwrap();
+        committer.ask(&ListedColumns::default());
         // Smeltr cannot sort by this one, and writes on without it.
         assert!(!schema(&committer).is_sorted());
         committer.commit(&[file(&committer, &[], 4)]).unwrap();
@@ -4965,8 +4953,7 @@ mod tests {
             table.schemas.push(schema);
         }
         committer.commit(&[file(&committer, &[], 6)]).unwrap();
-        committer.commit(&[file(&committer, &[], 7)]).unwrap_err();
-        committer.reopen().unwrap();
+        committer.ask(&ListedColumns::default());
         assert!(schema(&committer).is_sorted());
         committer.commit(&[file(&committer, &[], 7)]).unwrap();
         assert_eq!(marks(&committer)[5..], [(6, None), (7, Some(3))]);

@@ -538,11 +538,11 @@ impl FileFormat for ParquetFormat {
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {
         let schema = (self.parts.schema(partition.part)).expect("`admit` let through only parts with a schema");
         let (options, order) = &*self.options.read();
-        let file = match order.as_ref().map(|order| (*schema).clone().with_sorted(order)) {
-            // A column whose type has no order leaves the file unsorted, as an order that cannot be applied does.
-            Some(Ok(sorted)) => FileWriter::of_partition(&sorted, options, &partition.values),
-            _ => FileWriter::of_partition(&schema, options, &partition.values),
-        };
+        // A widened schema may sort by a column that `order` was read without, so it keeps its own of the same id.
+        let sorted = (order.as_ref())
+            .filter(|order| schema.sort_order() != Some(order.id))
+            .and_then(|order| (*schema).clone().with_sorted(order).ok());
+        let file = FileWriter::of_partition(sorted.as_ref().unwrap_or(&schema), options, &partition.values);
         Box::new(ParquetEncoder(file, self.codec_bytes.clone()))
     }
 
@@ -1463,7 +1463,13 @@ impl Writer {
                 let table = &files[0].partition.table;
                 let target = self.shared.target(table).expect(STAY_OPEN);
                 match target.committer.lock().commit(files) {
-                    Ok(()) => landed.push(table.clone()),
+                    Ok(()) => {
+                        landed.push(table.clone());
+                        // The commit read the table, so its next files are written by what another writer changed.
+                        if let Some(ask) = &target.ask {
+                            ask(&ListedColumns::default(), &*target.layout().format);
+                        }
+                    }
                     Err(e) => {
                         if matches!(e, CommitError::Unknown(_)) {
                             unsure.insert(table.clone());
