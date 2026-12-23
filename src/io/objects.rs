@@ -48,7 +48,7 @@ use super::avro::container::AvroFormat;
 use super::csv::CsvFormat;
 use super::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, ParquetFormat, Partition,
-    Partitioner, TAKE_BYTES, Target, UNKNOWN_RECORD, Writes,
+    Partitioner, Target, UNKNOWN_RECORD, Writes,
 };
 use super::http::percent_encode;
 use super::lines::LineFormat;
@@ -426,7 +426,7 @@ pub fn destination(
     let committer = Box::new(ObjectsCommitter {
         extension: extension(&config.format, config.compression),
     });
-    let bucket = Target::new(layout, None, store, committer, config.max_object_bytes, TAKE_BYTES);
+    let bucket = Target::new(layout, None, store, committer, config.max_object_bytes);
     let attributes = attributes(
         content_type(&config.format, config.compression),
         config.storage_class.as_deref(),

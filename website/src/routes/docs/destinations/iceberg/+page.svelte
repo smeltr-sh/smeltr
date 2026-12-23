@@ -461,7 +461,7 @@
     <dd>Use a table where each partition transform takes a single column.</dd>
     <dt><strong>another writer changed the table's partition spec</strong></dt>
     <dd>Smeltr reloads the partition scheme and rewrites the records automatically.</dd>
-    <dt><strong>the table's sort order changed</strong></dt>
+    <dt><strong>another writer changed the table's sort order</strong></dt>
     <dd>
       You do not need to do anything. Smeltr reads the new sort order and writes the records again.
     </dd>

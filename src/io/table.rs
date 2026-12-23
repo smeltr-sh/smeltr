@@ -30,7 +30,7 @@ use crate::core::column::DataType;
 use crate::format::bytes_text::BytesForm;
 use crate::heartbeat::TableKey;
 use crate::io::objects::{Objects, fetched_bytes};
-use crate::io::parquet::OTHER_KEYS;
+use crate::io::parquet::{OTHER_KEYS, RowGroups};
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, valid_date_days};
 use crate::plan::config::OtherKeys;
 
@@ -40,8 +40,11 @@ pub(crate) const ROWS_PER_BATCH: usize = 8192;
 /// Bytes read from a Parquet file's end in the hope of its whole footer.
 const FOOTER_GUESS: u64 = 64 * 1024;
 
-/// A row group's size where a table sets none: Iceberg's default, and Spark's for Delta.
-pub(crate) const ROW_GROUP_BYTES: usize = 128 * 1024 * 1024;
+/// Where a file's row groups end when its table does not say: Iceberg's default, and Spark's for Delta.
+pub(crate) const ROW_GROUPS: RowGroups = RowGroups {
+    bytes: 128 * 1024 * 1024,
+    uncompressed: false,
+};
 
 /// A primitive column type, as both formats have it.
 #[derive(Clone, Debug, PartialEq)]

@@ -66,7 +66,7 @@ use crate::io::settings::{
     S3Access, Tls,
 };
 use crate::io::sort::SortOrder;
-use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUP_BYTES, not_evolved, sweep};
+use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, not_evolved, sweep};
 use crate::io::vended::{self, Credential};
 use crate::io::{IoError, ListedColumns};
 use crate::memory_bank::MemoryGrant;
@@ -191,11 +191,7 @@ fn target(
         },
     )
     .map_err(refused)?;
-    // Before any file is written, so none has to be written again for a sort order the table gets here.
     committer.ask(&config.listed);
-    if committer.is_reordered() {
-        committer.reopen().map_err(IoError::transient)?;
-    }
     assemble(config, record, committer, store)
 }
 
@@ -243,21 +239,14 @@ fn assemble(
     let layout = layout(&committer, record, config).map_err(refused)?;
     let ask: Ask = Box::new({
         let (table, config) = (committer.clone(), config.clone());
-        move |listed| {
+        move |listed, format| {
             let mut held = table.lock();
             held.ask(listed);
-            WriteSettings::of(&held.fit.metadata.properties, &config).options
+            let options = WriteSettings::of(&held.fit.metadata.properties, &config).options;
+            format.set_options(options, Some(held.fit.order.clone()));
         }
     });
-    Ok(Target::new(
-        layout,
-        Some(reopen),
-        store,
-        Box::new(committer),
-        settings.file_bytes,
-        settings.row_group_bytes,
-    )
-    .asking(ask))
+    Ok(Target::new(layout, Some(reopen), store, Box::new(committer), settings.file_bytes).asking(ask))
 }
 
 /// Returns how `record`'s rows become files of the table, as it was last read.
@@ -439,7 +428,9 @@ fn fits(table: &TableMetadata, config: &IcebergDestinationConfig) -> Result<(), 
 /// destination's config, or Iceberg's own default where the config has no say.
 struct WriteSettings {
     options: WriterProperties,
-    row_group_bytes: usize,
+    /// How many of a file's first rows the shredded keys are chosen from; `None` when variants are written whole.
+    shred_by: Option<usize>,
+    row_groups: parquet::RowGroups,
     file_bytes: usize,
 }
 
@@ -459,6 +450,13 @@ const SKETCHED_COLUMNS: usize = 100;
 /// Iceberg's default for `write.parquet.dict-size-bytes`, used when a table sets none
 /// (https://iceberg.apache.org/docs/latest/configuration/#write-properties).
 const DICT_SIZE_BYTES: usize = 2 << 20;
+
+/// Iceberg's default for `write.parquet.variant-inference-buffer-size`, used when a table sets none.
+const SHRED_BY_ROWS: usize = 100;
+
+/// The most columns shredding adds to a file: two for each of 300 keys, a typed column and one for the values that do
+/// not fit it. Iceberg's own writer shreds at most 300 keys of one object.
+const MOST_SHREDDED_COLUMNS: usize = 600;
 
 const CODEC: &str = "write.parquet.compression-codec";
 const BLOOM_FILTER: &str = "write.parquet.bloom-filter-enabled.column.";
@@ -480,7 +478,7 @@ impl WriteSettings {
             }),
         };
         let max_bytes = positive("write.parquet.bloom-filter-max-bytes").unwrap_or(BLOOM_FILTER_MAX_BYTES);
-        let row_group_bytes = positive("write.parquet.row-group-size-bytes").unwrap_or(ROW_GROUP_BYTES);
+        let row_group_bytes = positive("write.parquet.row-group-size-bytes").unwrap_or(ROW_GROUPS.bytes);
         let level = property("write.parquet.compression-level").and_then(|v| v.parse().ok());
         let page_bytes = positive("write.parquet.page-size-bytes").unwrap_or(DEFAULT_PAGE_SIZE);
         let dictionary_bytes = positive("write.parquet.dict-size-bytes").unwrap_or(DICT_SIZE_BYTES);
@@ -519,7 +517,14 @@ impl WriteSettings {
         }
         WriteSettings {
             options: options.build(),
-            row_group_bytes,
+            shred_by: property("write.parquet.shred-variants")
+                .filter(|v| v.eq_ignore_ascii_case("true"))
+                .map(|_| positive("write.parquet.variant-inference-buffer-size").unwrap_or(SHRED_BY_ROWS)),
+            row_groups: parquet::RowGroups {
+                bytes: row_group_bytes,
+                uncompressed: property("write.parquet.row-group-size-track-uncompressed")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true")),
+            },
             file_bytes: positive("write.target-file-size-bytes").unwrap_or(config.max_object_bytes),
         }
     }
@@ -1056,7 +1061,7 @@ impl Committer for IcebergCommitter {
         // Judged before the table is read again: a table holds files of its earlier specs, so files of a spec that was
         // just replaced still commit. Rows written after the table is reopened go by its current default spec.
         let respecified = self.fit.metadata.default_spec_id != self.fit.spec.spec_id;
-        let reordered = self.is_reordered();
+        let reordered = sort::default_id(&self.fit.metadata) != self.fit.order.id;
         // Other writers may have committed since the table was last read, and a commit lands only on its newest
         // snapshot.
         self.reload().map_err(CommitError::Transient)?;
@@ -1070,7 +1075,9 @@ impl Committer for IcebergCommitter {
             ));
         }
         if reordered {
-            return Err(CommitError::Unfit("the table's sort order changed".into()));
+            return Err(CommitError::Unfit(
+                "another writer changed the table's sort order".into(),
+            ));
         }
         let snapshot = self.fit.write_snapshot(files).map_err(CommitError::Transient)?;
         let id = snapshot.snapshot_id;
@@ -1187,8 +1194,11 @@ impl IcebergCommitter {
     /// `schema`, its files carrying the table's field ids, the table's columns it lacks taking their write defaults.
     fn file_schema(&self, schema: parquet::Schema) -> Result<parquet::Schema, String> {
         let (written, defaults) = with_field_ids(schema.named(), &self.fit.schema)?;
+        let settings = WriteSettings::of(&self.fit.metadata.properties, &self.config);
         (schema.with_written(written).with_defaults(defaults))
             .with_annotations(parquet_annotations(&self.fit.schema))
+            .with_shredding(self.fit.shredding(&settings))
+            .with_row_groups(settings.row_groups)
             .with_sketched(self.sketched())
             .with_sorted(&self.fit.order)
     }
@@ -1229,11 +1239,16 @@ impl IcebergCommitter {
         if let Err(why) = self.add_sort_order(&listed.sort_order) {
             tracing::warn!(name: "sort_order_not_set", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?listed.sort_order, error = %why, "an Iceberg table could not be given a sort order, so its new files are written unsorted; the destination tries again when it next opens the table");
         }
+        self.take_order();
     }
 
-    /// Whether the table has another sort order than the one its files are written in.
-    fn is_reordered(&self) -> bool {
-        sort::default_id(&self.fit.metadata) != self.fit.order.id
+    /// Sorts the files written from now on by the table's default sort order.
+    fn take_order(&mut self) {
+        let fit = &mut self.fit;
+        let id = sort::default_id(&fit.metadata);
+        if id != fit.order.id {
+            fit.order = sort::order(&fit.metadata, id, &fit.schema, &self.config.table.name);
+        }
     }
 
     /// Adds a bloom filter on each of `columns`, when `evolve schema` lets the destination change the table. A column
@@ -1338,8 +1353,7 @@ impl IcebergCommitter {
         let fit = &mut self.fit;
         (fit.spec, fit.partition_types) = default_spec(&fit.metadata, &fit.schema)?;
         fit.metrics = Metrics::of(&fit.metadata.properties, &fit.schema, &self.config.table.name);
-        let order = sort::default_id(&fit.metadata);
-        fit.order = sort::order(&fit.metadata, order, &fit.schema, &self.config.table.name);
+        self.take_order();
         Ok(())
     }
 }
@@ -1454,6 +1468,16 @@ impl Fit {
         let (a, b, c, d) = (&bits[12..16], &bits[16..20], &bits[20..24], &bits[24..]);
         let end = if partitioned { '/' } else { '-' };
         self.data.key(&format!("{a}/{b}/{c}/{d}{end}{name}"))
+    }
+
+    /// How files written as `settings` say hold their variants shredded. Each column that shredding adds holds a
+    /// codec. A file gains only as many columns as an eighth of the destination's memory holds codecs for.
+    fn shredding(&self, settings: &WriteSettings) -> Option<parquet::Shredding> {
+        let codec = parquet::columns_codec_bytes(1, &settings.options).max(1);
+        settings.shred_by.map(|rows| parquet::Shredding {
+            rows,
+            columns: (self.objects.memory.most() / 8 / codec).min(MOST_SHREDDED_COLUMNS),
+        })
     }
 
     /// Deletes the files under the table's data and metadata locations that were last written before `before` and that
@@ -1746,7 +1770,7 @@ impl Fit {
             file.size_bytes as i64,
             stats,
         );
-        entry.sort_order_id = self.order.applied();
+        entry.sort_order_id = file.sort_order;
         Ok(entry)
     }
 
@@ -2327,9 +2351,10 @@ mod tests {
 
         let unsaid = of(&[]);
         assert_eq!(
-            (unsaid.row_group_bytes, unsaid.file_bytes),
-            (ROW_GROUP_BYTES, config.max_object_bytes)
+            (unsaid.row_groups.bytes, unsaid.file_bytes),
+            (ROW_GROUPS.bytes, config.max_object_bytes)
         );
+        assert!(!unsaid.row_groups.uncompressed);
         let unsaid = unsaid.options;
         assert_eq!(unsaid.compression(&id), own.compression(&id));
         assert_eq!(unsaid.data_page_size_limit(), 1 << 20);
@@ -2344,6 +2369,7 @@ mod tests {
             (CODEC, "ZSTD"),
             ("write.parquet.compression-level", "7"),
             ("write.parquet.row-group-size-bytes", "8388608"),
+            ("write.parquet.row-group-size-track-uncompressed", "True"),
             ("write.target-file-size-bytes", "268435456"),
             ("write.parquet.page-size-bytes", "65536"),
             ("write.parquet.page-row-limit", "500"),
@@ -2360,7 +2386,8 @@ mod tests {
             ("write.parquet.bloom-filter-enabled.column.id", "true"),
             ("write.parquet.bloom-filter-enabled.column.off", "false"),
         ]);
-        assert_eq!((said.row_group_bytes, said.file_bytes), (8 << 20, 256 << 20));
+        assert_eq!((said.row_groups.bytes, said.file_bytes), (8 << 20, 256 << 20));
+        assert!(said.row_groups.uncompressed);
         let said = said.options;
         let zstd = ::parquet::basic::ZstdLevel::try_new(7).unwrap();
         assert_eq!(said.compression(&id), ::parquet::basic::Compression::ZSTD(zstd));
@@ -2485,6 +2512,7 @@ mod tests {
             record_count: rows,
             metadata: None,
             sketches: Vec::new(),
+            sort_order: committer.fit.order.applied(),
         }
     }
 
@@ -2858,9 +2886,6 @@ mod tests {
                     sort::was_given(&table) || table.properties.contains_key(&format!("{BLOOM_FILTER}a"))
                 };
                 assert_eq!(holds, event != Some(denied), "{listed:?}");
-                if table.is_reordered() {
-                    table.reopen().unwrap();
-                }
                 let files = [file(&table, &[], 1)];
                 table.commit(&files).unwrap();
             }
@@ -2903,14 +2928,15 @@ mod tests {
                 true => ("sort_order_set", &["a"]),
                 false => ("sort_order_kept", &[]),
             };
+            let before = file(&open, &[], 1);
             assert_eq!(asked(&mut open, &sorted_by(&["a"])), [event]);
             assert_eq!(order_of(&fake), order);
             if evolve_schema {
-                // Files written before the order was set are not marked as sorted: their rows are written again.
-                let unmarked = open.commit(&[file(&open, &[], 1)]);
-                assert!(matches!(unmarked, Err(CommitError::Unfit(_))), "{unmarked:?}");
-                open.reopen().unwrap();
-                open.commit(&[file(&open, &[], 1)]).unwrap();
+                // A file written before the order was set commits, and is not marked as sorted.
+                open.commit(&[file(&open, &[], 1), before]).unwrap();
+                let mut marks: Vec<_> = live_files(&open).iter().map(|f| f.sort_order_id).collect();
+                marks.sort();
+                assert_eq!(marks, [None, Some(1)]);
 
                 // Someone removes the order: it stays removed.
                 fake.lock()

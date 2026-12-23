@@ -7,7 +7,7 @@ use crate::plan::config::TimeSource;
 use crate::ops::{BinOp, UnOp};
 
 /// Byte offsets into the source text.
-#[derive(Copy, Clone, PartialEq, Eq, Debug, Default, serde::Serialize)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default, serde::Serialize, schemars::JsonSchema)]
 pub struct Span {
     pub(crate) start: u32,
     pub(crate) end: u32,

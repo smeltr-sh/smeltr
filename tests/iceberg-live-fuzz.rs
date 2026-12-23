@@ -952,7 +952,7 @@ fn drive(d: &mut dyn Destination, plan: &smeltr::plan::compile::Plan, tags: bool
             }
         }
         Err(e) => {
-            assert!(e.message.contains("the table's sort order changed"), "landed: {e:?}");
+            assert!(e.message.contains("changed the table's sort order"), "landed: {e:?}");
             for batch in batches.iter().filter(|b| waiting.contains(&b.id)) {
                 send(d, batch);
             }

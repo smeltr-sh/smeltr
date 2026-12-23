@@ -22,7 +22,7 @@ use crate::io::delta::log::{Action, Checkpoint, DomainMetadata, Live, Snapshot, 
 use crate::io::delta::schema::file_field;
 use crate::io::files::{CommitError, DataFile, Partition, Retry};
 use crate::io::parquet::FileWriter;
-use crate::io::table::Maintenance;
+use crate::io::table::{Maintenance, ROW_GROUPS};
 use crate::memory_bank::MemoryGrant;
 
 /// The options the destination writes the table's files with, which its rewrites use too.
@@ -148,7 +148,7 @@ impl DeltaMaintainer {
                 input
             })
             .collect();
-        let writer = FileWriter::of_table(schema.clone(), options, &[]);
+        let writer = FileWriter::of_table(schema.clone(), options, &[], None, ROW_GROUPS);
         let rewrite = Rewrite {
             objects: &objects,
             inputs: &inputs,
@@ -174,6 +174,7 @@ impl DeltaMaintainer {
             record_count: written.rows,
             metadata: Some(Arc::new(written.metadata)),
             sketches: Vec::new(),
+            sort_order: None,
         });
         let paths: Vec<&str> = group.iter().map(|(live, _)| live.path.as_str()).collect();
         let mut retry = Retry::new(Instant::now(), self.log.stall_after());
