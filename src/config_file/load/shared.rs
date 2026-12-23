@@ -760,7 +760,7 @@ pub(super) fn check_sftp_access(a: &SftpAccessDto, what: &str, errors: &mut Item
     if let Err(e) = russh::keys::PublicKey::from_openssh(a.host_key.trim()) {
         errors.at("hostKey").push(format!(
             "{what} has a `host key` that is not a public key as OpenSSH writes it (\"ssh-ed25519 AAAA…\"): {e}. \
-             Copy the server's line from its known_hosts entry or from ssh-keyscan, without the host name"
+             Choose Get key in the form, or copy a key from one of the server's /etc/ssh/ssh_host_*_key.pub files"
         ));
     }
 }

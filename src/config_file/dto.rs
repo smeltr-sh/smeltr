@@ -513,6 +513,15 @@ impl SourceKindDto {
         self.sql().is_some() || matches!(self, SourceKindDto::Delta(_) | SourceKindDto::Iceberg(_))
     }
 
+    /// The server of an SFTP source that names no host key yet. A capture of it reads the key that server offers, and
+    /// nothing else: it signs in to nothing. `None` for any other source.
+    pub(crate) fn keyless_server(&self) -> Option<&SftpAccessDto> {
+        match self {
+            SourceKindDto::Sftp(s) if s.access.host_key.trim().is_empty() => Some(&s.access),
+            _ => None,
+        }
+    }
+
     /// An SQL source's settings, with which SQL source it is. `None` for a kind that is not one.
     pub fn sql(&self) -> Option<(SqlKind, &SqlSourceDto)> {
         match self {

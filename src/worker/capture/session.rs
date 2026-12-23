@@ -119,14 +119,15 @@ struct Session {
     end: Option<CaptureEnd>,
     /// Whether its final report is out: made, and not since found unsent ([`Captures::unsent`]).
     final_out: bool,
-    /// What Run found out about an SQL source's query, and whether a report has carried it since it changed.
+    /// What Run found out about an SQL source's query.
     sql: Option<crate::heartbeat::SqlRun>,
-    sql_reported: bool,
-    /// The newest Avro writer's schema among the records it was offered, the fields that schema declares, and whether
-    /// a report has carried them since they changed.
+    /// The newest Avro writer's schema among the records it was offered, and the fields that schema declares.
     avro_writer: Option<Arc<crate::io::avro::Parsed>>,
     avro: Vec<crate::heartbeat::AvroField>,
-    avro_reported: bool,
+    /// The key an SFTP source's server offered.
+    host_key: Option<crate::heartbeat::HostKey>,
+    /// Whether a report has carried `sql`, `avro` and `host_key` since one of them changed.
+    found_reported: bool,
     /// Set while this worker holds rows a block keeps for what the session captures and has not shown them yet. Until
     /// they are shown the session takes no other row and sends no report: the leader waits for this worker's first,
     /// and the rows it holds are what the capture is opened to see.
@@ -197,10 +198,10 @@ impl Session {
             end,
             final_out: false,
             sql: None,
-            sql_reported: true,
             avro_writer: None,
             avro: Vec::new(),
-            avro_reported: true,
+            host_key: None,
+            found_reported: true,
             awaiting_held: false,
             reported_once: false,
         }
@@ -321,7 +322,7 @@ impl Session {
         if self.final_out || (finished.is_none() && self.awaiting_held) {
             return None;
         }
-        let quiet = self.reported_once && self.batches.is_empty() && self.sql_reported && self.avro_reported;
+        let quiet = self.reported_once && self.batches.is_empty() && self.found_reported;
         if finished.is_none() && quiet {
             return None;
         }
@@ -329,8 +330,7 @@ impl Session {
         let rows: usize = batches.iter().flat_map(|b| &b.rows).map(CapturedRow::size).sum();
         drop(self.memory.split(rows.min(self.memory.bytes())));
         self.reported_once = true;
-        self.sql_reported = true;
-        self.avro_reported = true;
+        self.found_reported = true;
         self.final_out = finished.is_some();
         Some(CaptureReport {
             session: session.to_string(),
@@ -340,6 +340,7 @@ impl Session {
             finished,
             sql: self.sql.clone(),
             avro: self.avro.clone(),
+            host_key: self.host_key.clone(),
         })
     }
 
@@ -350,7 +351,7 @@ impl Session {
         }
         self.avro = crate::io::avro::fields_of(writer);
         self.avro_writer = Some(writer.clone());
-        self.avro_reported = false;
+        self.found_reported = false;
     }
 }
 
@@ -876,7 +877,16 @@ impl Captures {
             }
         }
         s.sql = Some(run);
-        s.sql_reported = false;
+        s.found_reported = false;
+    }
+
+    /// Keep the key `admitted`'s server offered.
+    pub(crate) fn offered_key(&self, admitted: &Admitted, key: crate::heartbeat::HostKey) {
+        let mut sessions = self.sessions.lock();
+        if let Some(s) = admitted_session(&mut sessions, &admitted.invitation.session, admitted.admission) {
+            s.host_key = Some(key);
+            s.found_reported = false;
+        }
     }
 
     /// Mark `admitted` finished with `reason`, for a source that would not open or a poll that failed. A later
