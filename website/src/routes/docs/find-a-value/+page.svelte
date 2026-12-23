@@ -1,11 +1,13 @@
 <script lang="ts">
   import { highlight } from '#lib/highlight/highlight.ts';
-  import CodeExample from '#lib/components/CodeExample.svelte';
   import GuideLayout from '#lib/components/GuideLayout.svelte';
   import examplesText from '#lib/code-steps-examples.json?raw';
   import { parse } from '#lib/json-text.ts';
   // The example is run against the engine by `tests/website-reference-tests.rs`.
-  const blocks = parse(examplesText).blocks;
+  const example = parse(examplesText).blocks.searchValues;
+  const indexed = [
+    ...new Map(example.output.map((row: Record<string, string>) => [row.value, row])).values(),
+  ] as Record<string, string>[];
   const sections = [
     { id: 'how-it-works', title: 'How it works' },
     { id: 'index', title: 'Prepare the search index' },
@@ -41,7 +43,7 @@
   <h1>Find a value in every table</h1>
   <p class="lede">
     Send the values people search for, such as IP addresses, to a small search index. The index says
-    which tables and days hold a value, so a search reads only those.
+    which tables and days hold each value. A search then reads only those.
   </p>
 
   <h2 id="how-it-works">How it works</h2>
@@ -61,26 +63,68 @@
     The index keeps one document for each value, table and day, however many records hold the value.
   </p>
 
+  <p>
+    Before you start, check that each table is
+    <a href="/docs/destinations/iceberg#columns">partitioned</a> by day on the event's time. A search
+    can then read one day without reading the rest of the table.
+  </p>
+
   <h2 id="index">Prepare the search index</h2>
   <p>
-    Create the index template before you send any records. It makes <code>value</code> a
-    <code>keyword</code>, which matches whole values.
+    Before you send any records, create an
+    <a href="https://www.elastic.co/docs/manage-data/data-store/templates">index template</a> named
+    <code>search</code>. It makes <code>value</code> a <code>keyword</code>, which matches whole
+    values.
   </p>
   <pre><code>{@html highlight(template)}</code></pre>
   <p>
-    The pipeline below writes one index per day. To limit how long you can search, delete the older
+    The pipeline below writes one index per day. To keep the search index small, delete older
     indexes, for example with
     <a href="https://www.elastic.co/docs/manage-data/lifecycle/index-lifecycle-management"
       >index lifecycle management</a
     >.
   </p>
+  <p>
+    Then add an <a href="/docs/destinations/elasticsearch">Elasticsearch destination</a>. Keep its
+    action set to <code>create</code>, the default.
+  </p>
 
   <h2 id="pipeline">Write the search pipeline</h2>
   <p>
     Create a pipeline with a JSON parser that declares <code>time</code> and <code>message</code> as
-    <code>str</code>. Then add this <a href="/docs/steps/code">Code step</a>:
+    <code>str</code>. Then add this <a href="/docs/steps/code">Code step</a>. Change
+    <code>firewall</code>
+    to the name of the table that this source's records go to.
   </p>
-  <CodeExample {...blocks.searchValues} />
+  <pre><code>{@html highlight(example.code)}</code></pre>
+  <p>For example, take a record with this message:</p>
+  <pre><code>{example.input[0].message}</code></pre>
+  <p>It adds these documents to the search index:</p>
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr>
+          <th scope="col"><code>value</code></th>
+          <th scope="col"><code>table</code></th>
+          <th scope="col"><code>day</code></th>
+          <th scope="col">Index</th>
+        </tr>
+      </thead>
+      <tbody>
+        {#each indexed as row (row.value)}
+          <tr>
+            <td><code>{row.value}</code></td>
+            <td><code>{row.table}</code></td>
+            <td><code>{row.day}</code></td>
+            <td><code>search-{row.day}</code></td>
+          </tr>
+        {/each}
+      </tbody>
+    </table>
+  </div>
+  <p>
+    The code finds <code>10.1.2.3</code> twice. Both have the same document ID. The index keeps only one.
+  </p>
   <ul>
     <li>
       <strong>Find the values.</strong> The code splits the message twice, because an IPv6 address
@@ -88,8 +132,8 @@
       that are addresses.
     </li>
     <li>
-      <strong>Use one spelling.</strong> <code>ipNormalize</code> writes each address one way, so one
-      search finds every spelling of it.
+      <strong>Use one spelling.</strong> <code>ipNormalize</code> writes each address one way. One search
+      then finds every spelling of it.
     </li>
     <li>
       <strong>Keep one document.</strong> <code>__destination.id</code> is the same each time a
@@ -97,14 +141,11 @@
       first document.
     </li>
     <li>
-      <strong>Match the table's days.</strong> Take <code>day</code> from the field the table is partitioned
-      by, so the day in the index is the day to read in the table.
+      <strong>Match the table's days.</strong> Take <code>day</code> from the field that partitions the
+      table. The day in the index is then the day to read in the table.
     </li>
   </ul>
-  <p>
-    A message with no address sends nothing. In each source's pipeline, set <code>table</code> to the
-    table that source's records go to.
-  </p>
+  <p>A message with no address sends nothing.</p>
 
   <h2 id="route">Send both copies</h2>
   <ol>
@@ -118,8 +159,8 @@
     <li>Preview the search pipeline on a sample, then deploy.</li>
   </ol>
   <p>
-    The index covers records that arrive after you deploy. To search older records, load their
-    values into the index from the tables.
+    The index covers only records that arrive after you deploy. For older records, query the tables
+    directly.
   </p>
 
   <h2 id="search">Search</h2>
