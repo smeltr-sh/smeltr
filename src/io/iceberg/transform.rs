@@ -465,7 +465,7 @@ fn lacked_from(schema: &ArrowSchema, names: &[String]) -> Option<usize> {
 
 /// The names leading to column `id` among `fields`, and its type. Err when it is inside a list, which has no one
 /// value per row.
-fn source_path<'s>(
+pub(super) fn source_path<'s>(
     fields: &'s [NestedField],
     id: i32,
     at: &mut Vec<String>,

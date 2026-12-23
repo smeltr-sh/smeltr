@@ -388,6 +388,10 @@ pub trait FileEncoder: Send {
     fn codec_bytes(&self) -> usize;
     /// Every encoded byte not yet taken, ending a Parquet row group. Empty when nothing is buffered.
     fn take(&mut self) -> Vec<u8>;
+    /// Whether the file ends at its first take: each take is sorted by itself, so a second would leave the file unsorted.
+    fn ends_at_take(&self) -> bool {
+        false
+    }
     /// The bytes the finished file will have had so far: taken, plus an estimate of what is buffered.
     fn bytes_written(&self) -> usize;
     /// Rows written, buffered included.
@@ -559,6 +563,10 @@ impl FileEncoder for ParquetEncoder {
 
     fn take(&mut self) -> Vec<u8> {
         self.0.take_row_group()
+    }
+
+    fn ends_at_take(&self) -> bool {
+        self.0.is_sorted()
     }
 
     fn bytes_written(&self) -> usize {
@@ -1050,6 +1058,16 @@ struct OpenFile {
     uploaded: usize,
     last_written: Instant,
     _slot: Slot,
+}
+
+impl OpenFile {
+    /// Whether the file takes no more rows: it is within a 64th of `max_bytes`, where a slice would be a few rows at a
+    /// time, or it ended at its take. A file with no rows is never full, so every file gets at least one row, whatever
+    /// `max_bytes` is.
+    fn is_full(&self, max_bytes: usize) -> bool {
+        let ended = self.encoder.ends_at_take() && self.uploaded > 0;
+        self.encoder.rows() > 0 && (ended || self.encoder.bytes_written() + max_bytes / 64 >= max_bytes)
+    }
 }
 
 /// What the writer and its encoders share.
@@ -1661,6 +1679,10 @@ impl Encoder {
                 self.open.insert(partition.clone(), file);
             }
             let pooled = self.make_room(&partition)?;
+            // Making room took what the file held, which ends a file whose takes are each sorted.
+            if self.close_full(target, &partition)? {
+                continue;
+            }
             let file = self.open.get_mut(&partition).expect("opened above");
             file.last_written = Instant::now();
             let room = (target.take_bytes.saturating_sub(file.encoder.in_progress_bytes()))
@@ -1678,18 +1700,23 @@ impl Encoder {
             if file.encoder.in_progress_bytes() >= target.take_bytes {
                 upload_taken(file)?;
             }
-            // Within a 64th of its limit a file is full: a slice there would be a few rows at a time.
-            let full = |f: &OpenFile| f.encoder.bytes_written() + target.max_file_bytes / 64 >= target.max_file_bytes;
             // The estimate counts what a codec still holds as written; a take measures it.
-            if full(file) && file.encoder.in_progress_bytes() > 0 {
+            if file.is_full(target.max_file_bytes) && file.encoder.in_progress_bytes() > 0 {
                 upload_taken(file)?;
             }
-            if full(file) {
-                let file = self.open.remove(&partition).expect("opened above");
-                self.close(vec![file])?;
-            }
+            self.close_full(target, &partition)?;
         }
         Ok(())
+    }
+
+    /// Closes the open file of `partition` when it is full, and returns whether it did.
+    fn close_full(&mut self, target: &Target, partition: &Partition) -> Result<bool, String> {
+        if !self.open[partition].is_full(target.max_file_bytes) {
+            return Ok(false);
+        }
+        let file = self.open.remove(partition).expect("found just now");
+        self.close(vec![file])?;
+        Ok(true)
     }
 
     /// How much more this encoder's open files may hold, within its share of the destination's room for open files

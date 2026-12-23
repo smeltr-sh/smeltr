@@ -1,7 +1,8 @@
 //! Compaction of an Iceberg table. The table's assigned worker reads the live data files of its current snapshot that
 //! its default spec partitions, and the delete files that apply to them, as the spec's scan planning says. It rewrites
 //! each group of a partition's small files (`compact::rewrites`) into one file without their deleted rows, and commits
-//! it in a `replace` snapshot that deletes the group's files and their deletion vectors. The new file takes the data
+//! it in a `replace` snapshot that deletes the group's files and their deletion vectors. Files marked with the table's
+//! sort order are grouped apart from the others and merged into a file in that order. The new file takes the data
 //! sequence number of the snapshot it read, so a delete committed after it still applies to its rows. When the table
 //! tracks row lineage, each row keeps its row id and last updated sequence number in the file's own columns for them. A
 //! group another writer changed meanwhile is left as it is; the file written for it is an orphan file, which
@@ -15,7 +16,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema as ArrowSchema};
 
 use super::{Fit, IcebergMaintainer, WriteSettings, add_totals, snapshot_id};
-use crate::io::compact::{self, By, Input};
+use crate::io::compact::{self, By, Input, Rewrite};
 use crate::io::files::{CommitError, Retry};
 use crate::io::iceberg::catalog::CommitFailure;
 use crate::io::iceberg::manifest::{self, DataFileEntry, FileContent, Status};
@@ -23,6 +24,7 @@ use crate::io::iceberg::metadata::Snapshot;
 use crate::io::iceberg::read::{Deletes, EqualityDeleted, Listed, last_updated, row_id};
 use crate::io::iceberg::schema::{initial_defaults, parquet_annotations, with_field_ids};
 use crate::io::parquet::FileWriter;
+use crate::io::sort::Sorter;
 use crate::io::table::Maintenance;
 use crate::memory_bank::MemoryGrant;
 
@@ -40,13 +42,30 @@ impl IcebergMaintainer {
         let target = WriteSettings::of(&fit.metadata.properties, &self.config).file_bytes as u64;
         let small = (data.into_iter())
             .filter(|l| l.spec_id == fit.spec.spec_id)
-            .map(|l| (l.partition(), l.entry.file_size_in_bytes as u64, l));
+            .map(|l| ((l.partition(), fit.sorted(&l)), l.entry.file_size_in_bytes as u64, l));
+        let groups = compact::rewrites(small, target, maintenance);
+        let columns = with_field_ids(&ArrowSchema::empty(), &fit.schema)?
+            .0
+            .flattened_fields()
+            .len();
+        let most = |group: &[Listed]| {
+            if !fit.sorted(&group[0]) {
+                return group.len();
+            }
+            let largest = group.iter().map(|l| l.entry.file_size_in_bytes as u64).max();
+            compact::merged_files(&fit.objects.memory, columns, largest.unwrap_or(0))
+        };
+        let groups: Vec<&[Listed]> = (groups.iter())
+            .flat_map(|group| group.chunks(most(group)))
+            // A file left over alone waits for the next run.
+            .filter(|group| group.len() > 1)
+            .collect();
         let (mut rewritten, mut failed) = (0, None);
-        for group in compact::rewrites(small, target, maintenance) {
+        for group in groups {
             let applying = (group.iter())
                 .map(|file| deletes.of(file))
                 .collect::<Result<Vec<_>, _>>();
-            match applying.and_then(|applying| self.rewrite(fit, &read, &group, &applying)) {
+            match applying.and_then(|applying| self.rewrite(fit, &read, group, &applying)) {
                 Ok(committed) => rewritten += usize::from(committed),
                 // A group that fails does not stop the others.
                 Err(why) => failed = failed.or(Some(why)),
@@ -81,10 +100,24 @@ impl IcebergMaintainer {
         let (inputs, equality): (Vec<Input>, Vec<EqualityDeleted>) = (group.iter().zip(deletes))
             .map(|(file, deletes)| fit.files().input(&file.entry, deletes, &schema, &by, &mut held))
             .collect::<Result<_, String>>()?;
-        let kept = |at: usize, batch: &RecordBatch| equality[at].kept(batch);
+        // Another writer may have changed the table's sort order since the files were grouped.
+        let sorter = match group.iter().all(|file| fit.sorted(file)) {
+            true => Some(Sorter::new(&fit.order, &schema)?),
+            false => None,
+        };
         let settings = WriteSettings::of(&fit.metadata.properties, &self.config);
         let writer = FileWriter::of_table(schema.clone(), &settings.options, &parquet_annotations(&fit.schema));
-        let written = compact::rewrite(&fit.objects, &inputs, &schema, &by, kept, writer, &self.subject)?;
+        let rewrite = Rewrite {
+            objects: &fit.objects,
+            inputs: &inputs,
+            schema: &schema,
+            by: &by,
+            kept: |at: usize, batch: &RecordBatch| equality[at].kept(batch),
+            sorter: sorter.as_ref(),
+            subject: &self.subject,
+        };
+        let written = rewrite.write(writer)?;
+        let sort_order_id = written.sorted.then_some(fit.order.id);
         let uri = fit.location.at(&written.key);
         let inputs: HashSet<&str> = group.iter().map(|f| f.entry.file_path.as_str()).collect();
         let mut retry = Retry::new(Instant::now(), fit.objects.stall_after);
@@ -101,6 +134,7 @@ impl IcebergMaintainer {
                     manifest::stats(&written.metadata, &fit.schema, &fit.metrics),
                 );
                 entry.sequence_number = Some(read.sequence_number);
+                entry.sort_order_id = sort_order_id;
                 entry
             });
             let Some(snapshot) = fit.replace(snapshot_id, read, &inputs, entry, group)? else {
@@ -122,6 +156,11 @@ impl IcebergMaintainer {
 }
 
 impl Fit {
+    /// Whether the rows of `file` are in the table's sort order.
+    fn sorted(&self, file: &Listed) -> bool {
+        self.order.applied().is_some() && file.entry.sort_order_id == self.order.applied()
+    }
+
     /// The live files of `snapshot`, data and deletes, and the grant that holds them.
     pub(super) fn live(&self, snapshot: &Snapshot) -> Result<(Vec<Listed>, MemoryGrant), String> {
         let mut held = self.objects.memory.grant();
@@ -806,6 +845,112 @@ pub(super) mod tests {
         assert_eq!(summary["operation"], "replace");
         assert_eq!(summary["deleted-data-files"], "2");
         assert_eq!(summary["removed-delete-files"], "1");
+    }
+
+    #[test]
+    fn files_in_the_tables_sort_order_are_merged_in_it_apart_from_the_others() {
+        use super::super::super::sort::tests::{declare, field};
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &["host"]);
+        let mut committer = committer(&url, &config, &record, &store);
+        // Written before the table had a sort order.
+        commit_rows(&mut committer, &store, "a", &[9, 2]);
+        commit_rows(&mut committer, &store, "a", &[8, 1]);
+        let order = |id| {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().unwrap();
+            let column = table.schemas[0].fields.iter().find(|f| f.name == "id").unwrap().id;
+            declare(table, id, vec![field(column, "identity")]);
+        };
+        order(1);
+        committer.reopen().unwrap();
+        commit_rows(&mut committer, &store, "a", &[3, 6, 10]);
+        let second = commit_rows(&mut committer, &store, "a", &[4, 5, 11]);
+        let dv = equality_delete(&committer, host("a"), &[5]);
+        commit_deletes(&mut committer, &store, vec![dv]);
+        // Another partition's one sorted file waits for a second.
+        commit_rows(&mut committer, &store, "b", &[7]);
+
+        let files = |committer: &IcebergCommitter, of: &str| {
+            let live = live_files(committer);
+            let mut files: Vec<_> = (data_of(&live, of).iter())
+                .map(|e| {
+                    let mut ids = rows(committer, &store, &e.file_path)["id"].clone();
+                    // Files in no order are rewritten one after another, in any order.
+                    if e.sort_order_id.is_none() {
+                        ids.sort();
+                    }
+                    (e.sort_order_id, ids)
+                })
+                .collect();
+            files.sort();
+            files
+        };
+        let some = |ids: &[i64]| ids.iter().copied().map(Some).collect::<Vec<_>>();
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(2));
+        assert_eq!(
+            files(&committer, "a"),
+            [(None, some(&[1, 2, 8, 9])), (Some(1), some(&[3, 4, 6, 10, 11]))]
+        );
+        assert_eq!(files(&committer, "b"), [(Some(1), some(&[7]))]);
+        assert!(live_files(&committer).iter().all(|e| e.file_path != second));
+
+        // Files of an order the table no longer uses are rewritten with the files in no order.
+        order(2);
+        committer.reopen().unwrap();
+        commit_rows(&mut committer, &store, "a", &[12]);
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
+        let files = files(&committer, "a");
+        assert_eq!(
+            files,
+            [(None, some(&[1, 2, 3, 4, 6, 8, 9, 10, 11])), (Some(2), some(&[12]))]
+        );
+    }
+
+    #[test]
+    fn sorted_files_a_worker_cannot_hold_together_stay_as_they_are_and_the_others_are_rewritten() {
+        use super::super::super::sort::tests::{declare, field};
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let store = Arc::new(InMemory::new());
+        let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
+        commit_rows(&mut committer, &store, "a", &[9, 2]);
+        commit_rows(&mut committer, &store, "a", &[8, 1]);
+        {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().unwrap();
+            let column = table.schemas[0].fields.iter().find(|f| f.name == "id").unwrap().id;
+            declare(table, 1, vec![field(column, "identity")]);
+        }
+        committer.reopen().unwrap();
+        commit_rows(&mut committer, &store, "a", &[3, 6]);
+        commit_rows(&mut committer, &store, "a", &[4, 5]);
+        let marks = |committer: &IcebergCommitter| {
+            let live = live_files(committer);
+            let mut marks: Vec<_> = data_of(&live, "a").iter().map(|e| e.sort_order_id).collect();
+            marks.sort();
+            marks
+        };
+
+        // Two columns of a MiB decoded in each of two files are more than this.
+        committer.fit.objects.memory = crate::memory_bank::MemoryBank::new(3 << 20).open(0);
+        let said = crate::logs::said(|| committer.maintainer().maintain(Maintenance::Daily));
+        let too_large =
+            |fields: &[(String, String)]| fields.iter().any(|(_, v)| v.contains("more than the 3145728 bytes"));
+        assert!(
+            (said.iter()).any(|(_, _, name, fields)| name == "files_not_compacted" && too_large(fields)),
+            "{said:?}"
+        );
+        committer.reload().unwrap();
+        assert_eq!(marks(&committer), [None, Some(1), Some(1)]);
+
+        committer.fit.objects.memory = crate::memory_bank::ample();
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
+        assert_eq!(marks(&committer), [None, Some(1)]);
     }
 
     #[test]

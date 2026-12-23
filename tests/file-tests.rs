@@ -1392,6 +1392,10 @@ const ONE_ENCODER_COMMITS: Duration = Duration::from_secs(60);
 /// `Lines`, each file's codec holding this many bytes while it is open.
 struct HeavyCodecLines(usize);
 
+/// `Lines` whose files may each end at their first take, as a sorted Parquet file does. Two files' codecs leave 4 KiB of
+/// the open files' room for rows.
+struct LinesEndingAtTake(bool);
+
 /// `HeavyCodecLines` whose writes take `SLOW_WRITE`, as `SlowLines`.
 struct SlowHeavyCodecLines(usize);
 
@@ -1401,6 +1405,7 @@ struct LineEncoder {
     pause: Duration,
     /// What its codec holds.
     codec: usize,
+    ends_at_take: bool,
     buffered: Vec<u8>,
     taken: usize,
     rows: u64,
@@ -1421,6 +1426,27 @@ impl FileFormat for HeavyCodecLines {
     fn codec_bytes(&self) -> CodecBytes {
         CodecBytes {
             file: self.0,
+            encoder: 0,
+        }
+    }
+}
+
+impl FileFormat for LinesEndingAtTake {
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, Refused> {
+        Lines.admit(row, partition)
+    }
+
+    fn open(&self, _partition: &Partition) -> Box<dyn FileEncoder> {
+        Box::new(LineEncoder {
+            ends_at_take: self.0,
+            codec: SHARE / 2 - 2 * 1024,
+            ..LineEncoder::default()
+        })
+    }
+
+    fn codec_bytes(&self) -> CodecBytes {
+        CodecBytes {
+            file: SHARE / 2,
             encoder: 0,
         }
     }
@@ -1481,6 +1507,7 @@ impl FileFormat for SlowLines {
 impl FileEncoder for LineEncoder {
     fn write(&mut self, rows: &[FileRow]) {
         std::thread::sleep(self.pause);
+        assert!(!self.ends_at_take || self.taken == 0, "rows after the file's one take");
         for row in rows {
             let FileRow::Line(line) = row else {
                 panic!("Lines admits only lines")
@@ -1497,6 +1524,10 @@ impl FileEncoder for LineEncoder {
 
     fn codec_bytes(&self) -> usize {
         self.codec
+    }
+
+    fn ends_at_take(&self) -> bool {
+        self.ends_at_take
     }
 
     fn take(&mut self) -> Vec<u8> {
@@ -1564,6 +1595,32 @@ fn an_open_files_codec_filling_the_room_closes_it_before_another_partition_is_wr
     let mut partitions: Vec<String> = commits[0].iter().map(|f| f.partition.path.join("/")).collect();
     partitions.sort();
     assert_eq!(partitions, ["k=a", "k=a", "k=b"]);
+}
+
+/// Two partitions' rows fill the open files' room many times, and each time the rows of one file are taken to make room.
+/// A file that ends at its take gets no more rows, so its partition's next row opens another.
+#[test]
+fn a_file_that_ends_at_its_take_gets_no_rows_after_one_that_makes_room() {
+    let schema = raw_schema();
+    let row = "x".repeat(1024);
+    let files = |ends_at_take| {
+        let mut c = config(&schema, Arc::new(ByFirstChar));
+        c.layout.format = Arc::new(LinesEndingAtTake(ends_at_take));
+        c.commit_interval = LONG;
+        let mut t = table(c, &[]);
+        for batch in 1..=32 {
+            let partition = ["a", "b"][usize::from(batch % 2 == 0)];
+            let rows = partitioned_rows(&schema, &[&format!("{partition}{row}")]);
+            assert!(t.deliver(batch, &rows).is_empty());
+        }
+        t.d.finish();
+        assert_eq!(t.completed(32), (1..=32).collect::<Vec<_>>());
+        let files = t.commits().concat();
+        assert_eq!(files.iter().map(|f| f.record_count).sum::<u64>(), 32);
+        files.len()
+    };
+    assert_eq!(files(false), 2, "one file for each partition");
+    assert!(files(true) > 2, "a file that is taken from ends");
 }
 
 /// The codec of the file being written counts too: four files whose codecs each hold under a third of the share close

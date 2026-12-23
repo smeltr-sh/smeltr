@@ -81,6 +81,7 @@ pub mod settings;
 pub mod sftp;
 pub(crate) mod sketch;
 mod socket_receiver;
+pub(crate) mod sort;
 pub mod splunk;
 pub mod sql;
 pub mod sql_connection;

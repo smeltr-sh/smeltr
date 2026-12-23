@@ -230,6 +230,8 @@ parquet-variant = "60"
 arrow-cast = "60"
 arrow-schema = "60"
 arrow-buffer = "60"
+# Compares rows of several columns to sort a table's files.
+arrow-row = "60"
 arrow-select = "60"
 # Compaction reassembles a variant that another engine shredded across typed columns.
 parquet-variant-compute = "60"

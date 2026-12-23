@@ -265,13 +265,15 @@ pub struct DataFileEntry {
     pub(crate) content_size_in_bytes: Option<i64>,
     /// For equality deletes: the field ids of the columns whose values they hold.
     pub(crate) equality_ids: Vec<i32>,
+    /// The table's sort order the file's rows are in; None when they are in none.
+    pub sort_order_id: Option<i32>,
     /// The data file's fields this writer does not make and another writer set, by name, their union's branch taken:
     /// a merge writes them back unchanged. Each is one of [`CARRIED`].
     carried: Vec<(String, Value)>,
 }
 
 /// The data file's optional fields this writer never fills, which a merge carries from the manifest it read.
-const CARRIED: [&str; 4] = ["nan_value_counts", "key_metadata", "split_offsets", "sort_order_id"];
+const CARRIED: [&str; 3] = ["nan_value_counts", "key_metadata", "split_offsets"];
 
 impl DataFileEntry {
     /// A Parquet file the snapshot `snapshot_id` adds. Its sequence numbers are the snapshot's, assigned at commit.
@@ -300,6 +302,7 @@ impl DataFileEntry {
             content_offset: None,
             content_size_in_bytes: None,
             equality_ids: Vec::new(),
+            sort_order_id: None,
             carried: Vec::new(),
         }
     }
@@ -846,6 +849,9 @@ pub fn read_manifest(bytes: &[u8], manifest: &ManifestFile) -> Result<Vec<DataFi
                         .collect::<Result<_, _>>()?,
                     _ => Vec::new(),
                 },
+                sort_order_id: (field(file, "sort_order_id"))
+                    .map(|v| int(Some(v), "sort_order_id"))
+                    .transpose()?,
                 carried: CARRIED
                     .iter()
                     .filter_map(|&name| Some((name.to_string(), field(file, name)?.clone())))
@@ -1132,7 +1138,7 @@ fn entry_value(
                 )),
             },
         ),
-        ("sort_order_id".into(), carried(entry, "sort_order_id")),
+        ("sort_order_id".into(), nullable(entry.sort_order_id.map(Value::Int))),
     ];
     data_file.push((
         "referenced_data_file".into(),
@@ -2281,13 +2287,11 @@ mod tests {
     fn fields_another_writer_set_are_written_back_by_a_merge() {
         let (schema, spec) = (table_schema(), spec());
         let entry = DataFileEntry {
-            carried: vec![
-                (
-                    "split_offsets".into(),
-                    Value::Array(vec![Value::Long(4), Value::Long(1024)]),
-                ),
-                ("sort_order_id".into(), Value::Int(0)),
-            ],
+            carried: vec![(
+                "split_offsets".into(),
+                Value::Array(vec![Value::Long(4), Value::Long(1024)]),
+            )],
+            sort_order_id: Some(0),
             ..existing_entry()
         };
         let manifest = write_manifest(2, &schema, &spec, &types(), std::slice::from_ref(&entry)).unwrap();

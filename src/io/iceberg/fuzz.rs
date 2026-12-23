@@ -11,6 +11,7 @@
 //! - every unfit row is refused in its batch, and none is written, and every row that leaves a required column null is
 //!   refused too;
 //! - each data file's row count and partition values are its rows', and it lies under the table's location;
+//! - in a table with a sort order, each data file's rows are in it, and its entry says so;
 //! - the table's schema holds every column of the record, the earlier table's ids kept;
 //! - every data file holds every column the earlier table has and the record lacks, as another engine may have added
 //!   it, at any depth and of any type, all null, or where a version 3 table gives it a write default, holding that in
@@ -109,6 +110,22 @@ const COVERED: &[&str] = &[
     "partition truncate",
     "partition nested",
     "spec changed by another writer",
+    "sort order identity",
+    "sort order year",
+    "sort order month",
+    "sort order day",
+    "sort order hour",
+    "sort order bucket",
+    "sort order truncate",
+    "sort order unknown",
+    "sort order nested",
+    "sort order of several columns",
+    "sort order descending",
+    "sort order nulls last",
+    "file in the sort order",
+    "file in no order",
+    "sort order changed by another writer",
+    "sorted files merged",
     "partition null",
     "partition path shortened",
     "partitioning refused",
@@ -686,6 +703,113 @@ fn term(rng: &mut Rng, columns: &[(&str, &str)]) -> (String, bool) {
     }
 }
 
+/// Gives `table` the sort order `id`, of one to three of `leaves`, as another engine does. Some are of a transform no
+/// version defines, which sorts nothing.
+fn declare_order(
+    rng: &mut Rng,
+    table: &mut TableMetadata,
+    id: i32,
+    leaves: &[(String, &str)],
+    reached: &mut Vec<String>,
+) -> Result<(), String> {
+    let schema = table.schema().ok_or("the table has no current schema")?;
+    let columns: Vec<(&str, i32, &Primitive)> = (leaves.iter())
+        .filter_map(|(leaf, _)| {
+            let path: Vec<&str> = leaf.split('.').collect();
+            match field_at(&schema.fields, &path).map(|f| (f.id, &f.field_type)) {
+                Some((id, Type::Primitive(ty))) if ty.kind().is_some() => Some((leaf.as_str(), id, ty)),
+                _ => None,
+            }
+        })
+        .collect();
+    let mut fields = Vec::new();
+    for _ in 0..1 + rng.below(3) {
+        let time = (columns.iter()).find(|(_, _, ty)| matches!(ty, Primitive::Timestamp | Primitive::Timestamptz));
+        // A time takes the most transforms, and few seeds hold one.
+        let (leaf, source, ty) = match time {
+            Some(time) if rng.chance(2) => *time,
+            _ => *rng.pick(&columns),
+        };
+        let transforms: Vec<Transform> = [
+            Transform::Identity,
+            Transform::Year,
+            Transform::Month,
+            Transform::Day,
+            Transform::Hour,
+            Transform::Bucket(1 + rng.below(16) as u32),
+            Transform::Truncate(1 + rng.below(8) as u32),
+        ]
+        .into_iter()
+        .filter(|transform| result_type(transform, ty).is_ok())
+        .collect();
+        let transform = match rng.chance(12) {
+            true => "unknown".to_string(),
+            false => rng.pick(&transforms).to_string(),
+        };
+        let (descending, nulls_last) = (rng.chance(2), rng.chance(2));
+        reached.push(format!(
+            "sort order {}",
+            transform.split('[').next().unwrap_or_default()
+        ));
+        for (what, drawn) in [
+            ("nested", leaf.contains('.')),
+            ("of several columns", !fields.is_empty()),
+            ("descending", descending),
+            ("nulls last", nulls_last),
+        ] {
+            if drawn {
+                reached.push(format!("sort order {what}"));
+            }
+        }
+        fields.push(serde_json::json!({
+            "source-id": source,
+            "transform": transform,
+            "direction": if descending { "desc" } else { "asc" },
+            "null-order": if nulls_last { "nulls-last" } else { "nulls-first" },
+        }));
+    }
+    super::super::sort::tests::declare(table, id, fields);
+    Ok(())
+}
+
+/// The table's default sort order, when smeltr sorts files by it.
+fn sorted_by(table: &TableMetadata) -> Option<i32> {
+    let id = super::super::sort::default_id(table);
+    let orders = table.other.get("sort-orders")?.as_array()?;
+    let order = orders.iter().find(|order| order["order-id"] == id)?;
+    let known = !order["fields"]
+        .as_array()?
+        .iter()
+        .any(|field| field["transform"] == "unknown");
+    (id != 0 && known).then_some(id)
+}
+
+/// Err when `file` says its rows are in one of the table's sort orders, and `rows`, the file's own, are not.
+fn in_its_order(
+    table: &iceberg::spec::TableMetadata,
+    file: &read_back::LiveFile,
+    rows: &[BTreeMap<String, Val>],
+    leaves: &[(String, &str)],
+    reached: &mut Vec<String>,
+) -> Result<(), String> {
+    let Some(order) = file.sort_order_id else {
+        reached.push("file in no order".into());
+        return Ok(());
+    };
+    let kinds: BTreeMap<&str, &str> = leaves.iter().map(|(leaf, kind)| (leaf.as_str(), *kind)).collect();
+    let source = |row: usize, path: &str| literal_as(rows[row].get(path)?, kinds.get(path)?);
+    if let Some(row) = read_back::out_of_order(table, order, rows.len(), source)? {
+        return Err(format!(
+            "{} is of sort order {order}, and its row {row} comes before the one ahead of it",
+            file.path
+        ));
+    }
+    if rows.len() > 1 {
+        reached.push("file in the sort order".into());
+    }
+    Ok(())
+}
+
 /// One writer's batches: rows by id, each refused or taken.
 struct Batch {
     id: u64,
@@ -1100,6 +1224,85 @@ fn spec_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
         return Err(format!("no batch was written again by the new spec: {ids:?}"));
     }
     reached.push("spec changed by another writer".into());
+    Ok(())
+}
+
+/// Another writer gives the table a sort order between batches, twice. The rows of the first file written by each are
+/// written again in it, and every row is in the table once. Once compaction merges the table's files, each file still
+/// is in the order its entry says, and the files of the table's last order are one.
+fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
+    let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
+    let config = IcebergDestinationConfig {
+        table: IcebergTable {
+            catalog: serve(fake.clone()),
+            ..w.config.table.clone()
+        },
+        file_interval: SHORT_INTERVAL,
+        changes: TableChanges::ALL,
+        partition_by: Vec::new(),
+        ..w.config.clone()
+    };
+    let mut dest = writer(&config, w.d, w.secrets, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
+    let mut taken = Vec::new();
+    for batch in 1..=6u64 {
+        if matches!(batch, 2 | 4) {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().ok_or("no table was made")?;
+            declare_order(rng, table, batch as i32, w.leaves, reached)?;
+        }
+        let rows: Vec<_> = (0..1 + rng.below(20))
+            .map(|i| {
+                let id = batch as i64 * 100 + i as i64;
+                let mut row = BTreeMap::from([("id".to_string(), Val::Long(id))]);
+                for (leaf, kind) in w.leaves.iter().skip(1) {
+                    row.insert(leaf.clone(), value(rng, kind));
+                }
+                taken.push(id);
+                Some(row)
+            })
+            .collect();
+        let (refused, _) = drive_one(&mut dest, w.record, w.leaves, batch, &rows)?;
+        if !refused.is_empty() {
+            return Err(format!("batch {batch}: rows {refused:?} were refused"));
+        }
+    }
+    drop(dest);
+    let mut committer =
+        committer(&config, w.d, w.secrets, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
+    for compacted in [false, true] {
+        if compacted {
+            super::tests::compaction(&mut committer, Maintenance::Daily)?;
+        }
+        let ids: Vec<i64> = (live_ids(&fake, &store, w.runtime, w.leaves)?.into_iter())
+            .map(|(id, _)| id)
+            .collect();
+        if ids != taken {
+            return Err(format!("after the sort order changed, the table holds rows {ids:?}"));
+        }
+        let table = fake.lock().table.clone().ok_or("no table was made")?;
+        let objects = objects_in(&store, w.runtime, &committer.fit.location.at(""))?;
+        let bytes: BTreeMap<String, Vec<u8>> = objects.iter().cloned().collect();
+        let metadata = serde_json::to_value(&table).map_err(|e| e.to_string())?;
+        let read = read_back::read(&metadata, objects)?;
+        for file in &read.files {
+            let rows = file_rows(bytes[&file.path].clone(), w.leaves)?;
+            in_its_order(&read.metadata, file, &rows, w.leaves, reached)?;
+        }
+        let last = sorted_by(&table);
+        let of_last = read.files.iter().filter(|f| f.sort_order_id == last).count();
+        match (last, compacted) {
+            // The batch that met the new order was written again by it, and so were the ones after.
+            (Some(_), false) if of_last < 2 => {
+                return Err(format!("{of_last} files are of the table's sort order {last:?}"));
+            }
+            (Some(_), true) if of_last != 1 => {
+                return Err(format!("compaction left {of_last} files of the table's sort order"));
+            }
+            (Some(_), true) => reached.push("sorted files merged".into()),
+            _ => {}
+        }
+    }
+    reached.push("sort order changed by another writer".into());
     Ok(())
 }
 
@@ -2521,6 +2724,15 @@ fn check_table(
         written_as_asked(&bytes, &table.properties).map_err(|e| format!("{}: {e}", entry.path))?;
         holds_lacked(&bytes, lacked).map_err(|e| format!("{}: {e}", entry.path))?;
         let rows = file_rows(bytes, leaves)?;
+        if entry.sort_order_id != sorted_by(&table) {
+            return Err(format!(
+                "{} is of sort order {:?}, and the table's is {:?}",
+                entry.path,
+                entry.sort_order_id,
+                sorted_by(&table)
+            ));
+        }
+        in_its_order(&read.metadata, entry, &rows, leaves, reached)?;
         if let Some(read) = &entry.entry {
             metrics_as_asked(read, &rows, leaves, theirs, &table.properties)
                 .map_err(|e| format!("{}: {e}", entry.path))?;
@@ -2639,6 +2851,8 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut apart = Rng::seeded(seed.rotate_left(23));
     // The stream that draws an `unknown` column the record writes, apart from the seed's other draws.
     let mut typing = Rng::seeded(seed.rotate_left(31));
+    // The stream that draws the table's sort orders, apart from the seed's other draws.
+    let mut orders = Rng::seeded(seed.rotate_left(37));
     // The earlier table's column that the record writes and the table holds as `unknown`.
     let mut typed: Option<&str> = None;
     let mut columns: Vec<(&str, &str)> = Vec::new();
@@ -3235,6 +3449,16 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 reached.push("table gc off".into());
             }
         }
+        // As another engine set it: a sort order, before any row is written.
+        if orders.chance(2) {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
+            let held: Vec<(String, &str)> = (leaves.iter())
+                .filter(|(leaf, _)| !matches!(narrow.get(leaf), Some(&"text" | &"map")))
+                .cloned()
+                .collect();
+            declare_order(&mut orders, table, 1, &held, reached)?;
+        }
     } else {
         reached.push("new table".into());
     }
@@ -3475,6 +3699,9 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     }
     if rng.chance(4) {
         deletes_compacted(&mut rng, &w, reached)?;
+    }
+    if orders.chance(4) {
+        order_changes(&mut orders, &w, reached)?;
     }
     if rng.chance(4) {
         tables_named(&mut rng, &w, reached)?;

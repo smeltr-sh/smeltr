@@ -3,7 +3,8 @@
 //! A `Schema` is a route's record (`plan::dictionary::record_type`) as Arrow columns, every one nullable. `Chunk::cut`
 //! reads the rows a route sends to Parquet off the batch's record view (`format::record`), once per batch, while the
 //! columns are still alive; each row leaves egress as its place in that chunk (`Columns`). `FileWriter` gathers rows
-//! from their chunks into one Parquet file, a row group at a time; `write` is the whole file in one call.
+//! from their chunks into one Parquet file, a row group at a time, sorted when its table has a sort order (`io::sort`);
+//! `write` is the whole file in one call.
 //!
 //! What a type is written as, where the engine and Parquet differ:
 //! - `datetime` is `Timestamp(µs, UTC)`; `duration` is `Int64` microseconds.
@@ -57,6 +58,7 @@ use crate::format::record::{self, RecordView};
 use crate::format::tag;
 use crate::io::settings::Compression;
 use crate::io::sketch::{Sketch, Sketching};
+use crate::io::sort::{SortOrder, Sorter};
 use crate::io::table::uuid_bytes;
 use crate::plan::config::OtherKeys;
 
@@ -92,6 +94,8 @@ pub struct Schema {
     native_variants: bool,
     /// The field ids of the top-level columns whose distinct values its files sketch.
     sketched: Vec<i32>,
+    /// What sorts each of its files (`with_sorted`); None when they keep the order their rows came in.
+    sorter: Option<Arc<Sorter>>,
 }
 
 /// What a field of a written schema takes in each row where the record does not write it.
@@ -239,6 +243,7 @@ impl Schema {
             variants,
             native_variants: false,
             sketched: Vec::new(),
+            sorter: None,
         })
     }
 
@@ -330,6 +335,20 @@ impl Schema {
     /// `sketched`.
     pub(crate) fn with_sketched(self, sketched: Vec<i32>) -> Schema {
         Schema { sketched, ..self }
+    }
+
+    /// This schema, each of its files sorted by `order`. Err when a column's type has no order.
+    pub(crate) fn with_sorted(self, order: &SortOrder) -> Result<Schema, String> {
+        let sorter = match order.applied() {
+            None => None,
+            Some(_) => Some(Arc::new(Sorter::new(order, &file_schema(&self))?)),
+        };
+        Ok(Schema { sorter, ..self })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_sorted(&self) -> bool {
+        self.sorter.is_some()
     }
 
     /// This schema, its files holding each of the record's variants as Parquet's variant, each value of its own type
@@ -1297,6 +1316,9 @@ pub(crate) struct FileWriter {
     /// What its columns' codecs hold while a row group is in progress; each row group's codecs are its own.
     codec_bytes: usize,
     sketching: Sketching,
+    /// For a file that is sorted, its rows until they are written, and their bytes.
+    unsorted: Vec<RecordBatch>,
+    unsorted_bytes: usize,
 }
 
 /// A finished file's footer metadata, from which a format derives its statistics, and its columns' sketches.
@@ -1517,6 +1539,8 @@ impl FileWriter {
             file,
             nulled: Vec::new(),
             codec_bytes,
+            unsorted: Vec::new(),
+            unsorted_bytes: 0,
         }
     }
 
@@ -1581,9 +1605,36 @@ impl FileWriter {
             columns.extend(computed);
             batch = RecordBatch::try_new(self.file.clone(), columns).expect("computed columns of their fields' types");
         }
-        self.writer.write(&batch).expect("a batch of the writer's own schema");
-        self.sketching.update(&batch);
-        self.rows += at.len() as u64;
+        if self.is_sorted() {
+            self.sketching.update(&batch);
+            self.rows += batch.num_rows() as u64;
+            self.unsorted_bytes += batch.get_array_memory_size();
+            self.unsorted.push(batch);
+        } else {
+            self.write_batch(&batch);
+        }
+    }
+
+    /// Whether the file's rows are sorted. Rows are sorted one row group at a time, so the whole file is sorted only when
+    /// it has a single row group.
+    pub(crate) fn is_sorted(&self) -> bool {
+        self.sorter().is_some()
+    }
+
+    fn sorter(&self) -> Option<&Arc<Sorter>> {
+        self.schema.as_ref()?.sorter.as_ref()
+    }
+
+    /// Sorts the rows held and writes them to the row group in progress.
+    fn write_sorted(&mut self) {
+        let unsorted = std::mem::take(&mut self.unsorted);
+        self.unsorted_bytes = 0;
+        if let Some(sorter) = self.sorter().cloned() {
+            let write = |batch| self.writer.write(&batch).expect("a batch of the writer's own schema");
+            sorter
+                .sort(&unsorted, write)
+                .expect("columns of the types the sorter was made for");
+        }
     }
 
     /// Appends `batch`, of the writer's own schema, to the row group in progress.
@@ -1593,15 +1644,16 @@ impl FileWriter {
         self.rows += batch.num_rows() as u64;
     }
 
-    /// Bytes of the row group in progress, uncompressed, as Arrow holds them.
+    /// Bytes of the row group in progress: its rows as Arrow holds them until they are sorted, or what the writer has
+    /// encoded of them.
     pub(crate) fn in_progress_bytes(&self) -> usize {
-        self.writer.in_progress_size()
+        self.unsorted_bytes + self.writer.in_progress_size()
     }
 
     /// What its columns' codecs hold, besides the bytes they have encoded, until the row group in progress is taken,
     /// and what its sketches hold until the file is finished.
     pub fn codec_bytes(&self) -> usize {
-        let codecs = match self.writer.in_progress_rows() {
+        let codecs = match self.in_progress_bytes() {
             0 => 0,
             _ => self.codec_bytes,
         };
@@ -1611,6 +1663,7 @@ impl FileWriter {
     /// Ends the row group in progress and hands back every byte written so far and not yet taken. Empty if nothing is
     /// in progress and nothing is pending.
     pub(crate) fn take_row_group(&mut self) -> Vec<u8> {
+        self.write_sorted();
         // Only the file's magic is pending before the first row, and it goes out with the first row group.
         if self.writer.in_progress_rows() == 0 {
             return Vec::new();
@@ -1625,7 +1678,7 @@ impl FileWriter {
     /// (an estimate for the row group in progress).
     pub(crate) fn bytes_written(&self) -> usize {
         // The writer counts every byte it has encoded, taken or still buffered on its way to the sink.
-        self.writer.bytes_written() + self.writer.in_progress_size()
+        self.writer.bytes_written() + self.in_progress_bytes()
     }
 
     /// Row count written, in progress included.
@@ -1635,6 +1688,7 @@ impl FileWriter {
 
     /// Ends the file: the remaining bytes (the last row group and the footer), and what was written.
     pub(crate) fn finish(mut self) -> (Vec<u8>, Written) {
+        self.write_sorted();
         let metadata = self.writer.finish().expect("writing to memory");
         self.writer.sync().expect("writing to memory");
         let sketches = self.sketching.finish();
@@ -2501,6 +2555,36 @@ pub(crate) mod tests {
             read_back("two-groups", &file),
             (2, ["a", "b", "c", "a", "b"].map(String::from).to_vec())
         );
+    }
+
+    #[test]
+    fn a_sorted_file_holds_its_rows_until_its_row_group_ends() {
+        let schema = raw_schema()
+            .with_sorted(&crate::io::sort::tests::ascending(1, &["_raw"]))
+            .unwrap();
+        let mut w = FileWriter::open(&schema, &Compression::Zstd(3).into());
+        assert!(w.is_sorted());
+        w.write(&rows(&schema, &["d", "b"]));
+        let one = w.in_progress_bytes();
+        assert!(one > 0 && w.bytes_written() >= one);
+        assert!(w.codec_bytes() > 0, "its codecs count from its first row");
+        w.write(&rows(&schema, &["a", "c"]));
+        assert!(w.in_progress_bytes() > one);
+        assert_eq!(w.rows(), 4);
+        let mut file = w.take_row_group();
+        assert_eq!((w.in_progress_bytes(), w.bytes_written()), (0, file.len()));
+        file.extend(w.finish().0);
+        assert_eq!(
+            read_back("sorted", &file),
+            (1, ["a", "b", "c", "d"].map(String::from).to_vec())
+        );
+
+        // One that is never taken is sorted when it ends.
+        let mut w = FileWriter::open(&schema, &Compression::Snappy.into());
+        w.write(&rows(&schema, &["b", "a"]));
+        let (file, Written { metadata, .. }) = w.finish();
+        assert_eq!(metadata.file_metadata().num_rows(), 2);
+        assert_eq!(read_back("sorted-at-end", &file).1, ["a", "b"]);
     }
 
     #[test]
