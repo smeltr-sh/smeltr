@@ -161,7 +161,7 @@ russh = { version = "0.66", default-features = false, features = [
     "key-encryption",
     "key-rsa",
 ] }
-russh-sftp = "3.0"
+russh-sftp = "4.0"
 futures-util = "0.3"
 async-trait = "0.1"
 http = "1"

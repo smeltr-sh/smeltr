@@ -1549,7 +1549,7 @@ requirements of the license of GCC.
 ## Rust crates
 
 - Apache License 2.0 (405)
-- MIT License (95)
+- MIT License (97)
 - Unicode License v3 (21)
 - BSD 3-Clause "New" or "Revised" License (15)
 - ISC License (7)
@@ -5502,7 +5502,7 @@ Used by:
 
 Used by:
 
-- [russh-sftp 3.0.1](https://github.com/AspectUnk/russh-sftp)
+- [russh-sftp 4.0.0](https://github.com/AspectUnk/russh-sftp)
 
 ```
                                  Apache License
@@ -16538,9 +16538,11 @@ Used by:
 - [aho-corasick 1.1.5](https://github.com/BurntSushi/aho-corasick)
 - [byteorder 1.5.1](https://github.com/BurntSushi/byteorder)
 - [jiff-core 0.1.8](https://github.com/BurntSushi/jiff)
+- [jiff-core 1.1.0](https://github.com/BurntSushi/jiff)
 - [jiff-tzdb-platform 0.1.3](https://github.com/BurntSushi/jiff)
 - [jiff-tzdb 0.1.10](https://github.com/BurntSushi/jiff)
 - [jiff 0.2.46](https://github.com/BurntSushi/jiff)
+- [jiff 1.1.0](https://github.com/BurntSushi/jiff)
 - [memchr 2.8.4](https://github.com/BurntSushi/memchr)
 - [walkdir 2.5.1](https://github.com/BurntSushi/walkdir)
 
