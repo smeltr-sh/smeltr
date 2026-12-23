@@ -11384,7 +11384,7 @@ limitations under the License.
 
 Used by:
 
-- [aws-lc-sys 0.47.0](https://github.com/aws/aws-lc-rs)
+- [aws-lc-sys 0.48.0](https://github.com/aws/aws-lc-rs)
 
 ```
 AWS Libcrypto (AWS-LC)
@@ -12994,7 +12994,7 @@ pub(crate) static GB18030_2022_OVERRIDE_BYTES: [[u8; 2]; 18] = [
 
 Used by:
 
-- [aws-lc-sys 0.47.0](https://github.com/aws/aws-lc-rs)
+- [aws-lc-sys 0.48.0](https://github.com/aws/aws-lc-rs)
 
 ```
 AWS Libcrypto (AWS-LC)
@@ -13806,7 +13806,7 @@ Used by:
 
 Used by:
 
-- [aws-lc-sys 0.47.0](https://github.com/aws/aws-lc-rs)
+- [aws-lc-sys 0.48.0](https://github.com/aws/aws-lc-rs)
 
 ```
 AWS Libcrypto (AWS-LC)
@@ -14186,7 +14186,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 Used by:
 
-- [aws-lc-rs 1.19.0](https://github.com/aws/aws-lc-rs)
+- [aws-lc-rs 1.20.0](https://github.com/aws/aws-lc-rs)
 
 ```
 SPDX-License-Identifier: ISC AND (Apache-2.0 OR ISC)
@@ -14398,7 +14398,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 Used by:
 
-- [aws-lc-fips-sys 0.14.4](https://github.com/aws/aws-lc-rs)
+- [aws-lc-fips-sys 0.14.6](https://github.com/aws/aws-lc-rs)
 
 ```
 SPDX-License-Identifier: ISC AND (Apache-2.0 OR ISC) AND OpenSSL
@@ -14897,7 +14897,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 Used by:
 
-- [aws-lc-sys 0.47.0](https://github.com/aws/aws-lc-rs)
+- [aws-lc-sys 0.48.0](https://github.com/aws/aws-lc-rs)
 
 ```
 AWS Libcrypto (AWS-LC)
@@ -17639,7 +17639,7 @@ defined by the Mozilla Public License, v. 2.0.
 
 Used by:
 
-- [aws-lc-fips-sys 0.14.4](https://github.com/aws/aws-lc-rs)
+- [aws-lc-fips-sys 0.14.6](https://github.com/aws/aws-lc-rs)
 
 ```
 SPDX-License-Identifier: ISC AND (Apache-2.0 OR ISC) AND OpenSSL
