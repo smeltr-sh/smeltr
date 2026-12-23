@@ -169,13 +169,7 @@ impl Deployment {
 
 /// Signals stop, waits for the buffers to drain, commit to the source, and the threads to shut down.
 pub(crate) fn stop_deployment(mut deployment: Deployment) {
-    // Without a transform thread, as when a source fails to start, nothing the readers handed over will land.
-    let drain = if deployment.pool.is_empty() {
-        Duration::ZERO
-    } else {
-        DRAIN_TIMEOUT
-    };
-    let drain_by = Instant::now() + drain;
+    let drain_by = Instant::now() + DRAIN_TIMEOUT;
     // Before the readers wait on their commits: a destination that finishes on an interval would not commit inside
     // the drain otherwise.
     for e in &deployment.egress {
@@ -604,6 +598,7 @@ pub(crate) fn deploy(
         registry,
     };
     let mut lanes = Vec::new();
+    let mut failed = None;
     for source_cfg in &system.topology.sources {
         match spawn_reader(
             &topology,
@@ -621,16 +616,17 @@ pub(crate) fn deploy(
                 lanes.push(lane);
             }
             Err(e) => {
-                stop_deployment(deployment);
-                return Err(format!(
+                failed = Some(format!(
                     "the reader for source {:?} did not start: {e}",
                     source_cfg.name
                 ));
+                break;
             }
         }
     }
 
-    // No lanes means nothing authored: a pool over no lanes would spin.
+    // The transform threads start even when a source failed to: the drain then delivers what the other sources took, which
+    // a receiver may already have acknowledged. With no lanes, no source started, and a pool over no lanes would spin.
     if !lanes.is_empty() {
         for i in 0..thread_limit {
             let thread_id = format!("transform-{i}");
@@ -658,11 +654,15 @@ pub(crate) fn deploy(
                     thread: h,
                 }),
                 Err(e) => {
-                    stop_deployment(deployment);
-                    return Err(format!("transform thread {i} did not start: {e}"));
+                    failed.get_or_insert(format!("transform thread {i} did not start: {e}"));
+                    break;
                 }
             }
         }
+    }
+    if let Some(why) = failed {
+        stop_deployment(deployment);
+        return Err(why);
     }
 
     let Deployment {
@@ -764,8 +764,12 @@ mod tests {
     use crate::worker::report::thread_reports;
     use crate::worker::supervisor::arrived_unchecked;
     use crate::worker::tests::beat_from;
+    use crate::worker::tests::commit;
+    use crate::worker::tests::install_crypto_provider;
     use crate::worker::tests::sample;
     use crate::worker::tests::started_unanswered;
+    use crate::worker::tests::unanswered;
+    use crate::worker::tests::write;
 
     use std::sync::Arc;
 
@@ -955,19 +959,25 @@ mod tests {
         );
     }
 
-    /// A reader that fails to start stops the readers started before it, without waiting for what they read to land: none
-    /// keeps running, so none still holds the runtime's registry.
-    #[test]
-    fn a_reader_that_fails_to_start_stops_those_started_before_it() {
+    /// A port no receiver can listen on while the socket is held.
+    fn taken_port() -> (socket2::Socket, u16) {
         // Held where the receiver listens: Windows binds an address beside a socket that holds its port on 0.0.0.0.
         let address = (crate::startup_config::worker_listen_address(), 0).into();
-        let listen = crate::io::settings::Listen {
+        let taken = crate::io::receiver::bind(crate::io::settings::Listen {
             transport: crate::io::settings::Transport::Tcp,
             address,
-        };
-        let taken = crate::io::receiver::bind(listen).unwrap();
+        })
+        .unwrap();
         let port = taken.local_addr().unwrap().as_socket().unwrap().port();
-        let spec = crate::worker::tests::unanswered(
+        (taken, port)
+    }
+
+    /// A reader that fails to start stops the readers started before it: none keeps running, so none still holds the
+    /// runtime's registry.
+    #[test]
+    fn a_reader_that_fails_to_start_stops_those_started_before_it() {
+        let (_taken, port) = taken_port();
+        let spec = unanswered(
             "reader-fails-to-start",
             &format!(
                 r#"[{{"id":"m","type":"metrics","bucketSeconds":1}},
@@ -978,15 +988,9 @@ mod tests {
         );
         let runtime = child::Runtime::default();
 
-        let starting = Instant::now();
         let refused = crate::worker::supervisor::start_deployment(&spec, &runtime).err();
-        let took = starting.elapsed();
 
         let refused = refused.expect("a port already taken refuses the deployment");
-        assert!(
-            took < DRAIN_TIMEOUT,
-            "the refusal took {took:?}: it waited for records no transform thread was there to take"
-        );
         assert!(
             refused.contains("the reader for source \"s\" did not start"),
             "{refused}"
@@ -996,6 +1000,81 @@ mod tests {
             1,
             "a thread of the deployment still runs"
         );
+    }
+
+    /// What a source took before another failed to start is delivered: a receiver may have answered its sender already.
+    #[test]
+    fn a_failed_start_delivers_what_a_receiver_acknowledged() {
+        install_crypto_provider();
+        let (_taken, taken_port) = taken_port();
+        let port = {
+            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            free.local_addr().unwrap().port()
+        };
+        let (es, delivered) = elasticsearch();
+        let mut spec = unanswered(
+            "failed-start-delivers",
+            &format!(
+                r#"[{{"id":"in","type":"httpReceiver","port":{port},"tokens":{{"t":{{"secret":"t","version":1}}}}}},
+                    {{"id":"s","type":"socketReceiver","framing":"syslog","port":{taken_port},"allowFrom":["127.0.0.0/8"]}}]"#
+            ),
+            r#"[{"id":"r","source":"in","pipeline":"p","deliver":[{"to":["d"]}]},
+                {"id":"r2","source":"s","pipeline":"p","deliver":[{"to":["d"]}]}]"#,
+        );
+        write(
+            &spec.repo_dir,
+            "groups/west/destinations.json",
+            &format!(r#"[{{"id":"d","type":"elasticsearch","url":"{es}","defaultIndex":"i","compression":"none"}}]"#),
+        );
+        spec.commit = commit(&spec.repo_dir, "a destination that answers");
+        let sender = std::thread::spawn(move || {
+            let sent = || {
+                ureq::post(format!("http://127.0.0.1:{port}/"))
+                    .header("Authorization", "Bearer T")
+                    .send("acknowledged")
+            };
+            while sent().is_err() {}
+        });
+        // The receiver listens only until the other source fails, so a start may end before a request arrives.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut starts = 0;
+        while !sender.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "no request was acknowledged in {starts} starts"
+            );
+            let mut runtime = child::Runtime::default();
+            runtime.secrets.set_stored([("t".to_string(), 1, "T".to_string())]);
+            crate::worker::supervisor::start_deployment(&spec, &runtime)
+                .err()
+                .expect("a port already taken refuses the deployment");
+            starts += 1;
+        }
+        assert!(
+            delivered.lock().iter().any(|body| body.contains("acknowledged")),
+            "a record its receiver acknowledged was not delivered"
+        );
+    }
+
+    /// An Elasticsearch that takes every document, at the URL returned, and the bodies of the requests it was sent.
+    fn elasticsearch() -> (String, Arc<Mutex<Vec<String>>>) {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let taken = bodies.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let router = axum::Router::new().fallback(move |body: String| async move {
+                let items = vec![serde_json::json!({"create": {"status": 201}}); body.lines().count() / 2];
+                taken.lock().push(body);
+                axum::Json(serde_json::json!({"errors": false, "items": items}))
+            });
+            (tokio::runtime::Runtime::new().unwrap()).block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(listener, router).await.unwrap();
+            });
+        });
+        (url, bodies)
     }
 
     /// A destination that never answers holds the stop for the readers' drain and no longer: the pool behind them
