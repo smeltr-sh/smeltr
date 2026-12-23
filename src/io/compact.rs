@@ -24,7 +24,7 @@ use crate::io::files::Upload;
 use crate::io::objects::{self, Objects};
 use crate::io::parquet::{FileWriter, variant_group};
 use crate::io::parquet_variant;
-use crate::io::table::{self, Maintenance, ROW_GROUP_BYTES};
+use crate::io::table::{self, Maintenance};
 use crate::memory_bank::MemoryGrant;
 
 /// The data files to rewrite together, each group into one file filled up to `target` bytes, from `files`: each one's
@@ -406,7 +406,9 @@ pub(crate) fn rewrite(
         let hold = |bytes| objects.resize(&mut read, bytes);
         reading.rows(objects, hold, |batch| {
             writer.write_batch(batch);
-            if writer.in_progress_bytes() >= ROW_GROUP_BYTES {
+            // A row group also ends once it takes a quarter of the memory, whatever the table asks, because asking for
+            // more memory than the worker has would fail the rewrite every time. The upload and the input take the rest.
+            if writer.row_group_room() == 0 || writer.in_progress_bytes() >= objects.memory.most() / 4 {
                 let group = writer.take_row_group();
                 size += group.len();
                 upload.write(group)?;
@@ -450,6 +452,8 @@ mod tests {
     use object_store::ObjectStoreExt;
 
     use super::*;
+    use crate::io::parquet::RowGroups;
+    use crate::io::table::ROW_GROUPS;
 
     #[test]
     fn variants_another_engine_shredded_are_made_whole() {
@@ -724,6 +728,7 @@ mod tests {
             &crate::io::settings::Compression::Snappy.into(),
             &[],
             None,
+            ROW_GROUPS,
         );
         // An equality delete drops v = 5.
         let kept = |_: usize, batch: &RecordBatch| {
@@ -943,6 +948,7 @@ mod tests {
             &crate::io::settings::Compression::Snappy.into(),
             &[],
             None,
+            ROW_GROUPS,
         );
         let written = rewrite(
             &objects,
@@ -1034,6 +1040,37 @@ mod tests {
     }
 
     #[test]
+    fn a_row_group_larger_than_the_memory_ends_early() {
+        let objects = Objects {
+            memory: crate::memory_bank::MemoryBank::new(32 << 20).open(0),
+            ..objects()
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new("v", Arrow::Binary, true)]));
+        // Bytes no codec shrinks: 48 MiB of them, half again what the worker may hold.
+        let mut rng = crate::fuzz::Rng::seeded(1);
+        let inputs = [(); 4].map(|()| {
+            let values: Vec<Vec<u8>> = (0..48 << 10)
+                .map(|_| (0..32).flat_map(|_| rng.next_u64().to_le_bytes()).collect())
+                .collect();
+            let values = arrow_array::BinaryArray::from_iter_values(values);
+            let file = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+            put(&objects, &format!("t/{}.parquet", objects::object_id()), &file)
+        });
+        let row_groups = RowGroups {
+            bytes: 1 << 30,
+            uncompressed: false,
+        };
+        let codec = &crate::io::settings::Compression::None.into();
+        let writer = FileWriter::of_table(schema.clone(), codec, &[], None, row_groups);
+        let by = By::Name {
+            initial: HashMap::new(),
+        };
+        let written = rewrite(&objects, &inputs, &schema, &by, |_, _| Ok(None), writer, "lake").unwrap();
+        assert_eq!(written.rows, 4 * (48 << 10));
+        assert!(written.metadata.num_row_groups() > 1);
+    }
+
+    #[test]
     fn a_column_of_a_type_that_does_not_widen_to_the_tables_fails_the_rewrite() {
         let objects = objects();
         let file = RecordBatch::try_new(
@@ -1048,6 +1085,7 @@ mod tests {
             &crate::io::settings::Compression::Snappy.into(),
             &[],
             None,
+            ROW_GROUPS,
         );
         let Err(refused) = rewrite(
             &objects,
