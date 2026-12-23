@@ -308,7 +308,7 @@ impl Drop for Attempt {
 
 /// Why a driver stops reading a result its source could never hold.
 pub(crate) fn too_large(e: &TooLarge) -> String {
-    format!("this poll's result is too large: {e}; read fewer or narrower fields, or filter out rows in the query")
+    format!("this poll's result is too large: {e}; give the worker more memory, or make each poll smaller")
 }
 
 /// A result: its columns' names, and each row's values in that order.
@@ -2354,7 +2354,7 @@ mod tests {
         assert!(poll(&mut s, 10).is_empty());
         let error = s.connection_error().unwrap();
         assert!(
-            error.contains("read fewer or narrower fields, or filter out rows"),
+            error.contains("give the worker more memory, or make each poll smaller"),
             "{error}"
         );
     }
