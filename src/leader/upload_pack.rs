@@ -610,7 +610,7 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = axum::Router::new().route(
-            "/api/worker/repo/*path",
+            "/api/worker/repo/{*path}",
             any(
                 move |method: axum::http::Method,
                       axum::extract::Path(path): axum::extract::Path<String>,

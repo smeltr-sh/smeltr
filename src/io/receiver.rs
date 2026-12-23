@@ -213,7 +213,9 @@ pub(crate) fn open(
                 }
             };
             let router = axum::Router::new()
-                .route(&http.path, post(receive))
+                // Braces in the configured path are doubled, so the router matches them literally and reads no
+                // parameter.
+                .route(&http.path.replace('{', "{{").replace('}', "}}"), post(receive))
                 .route(HEALTH_PATH, get(health))
                 .fallback(encoded);
             (Speaks::Http(http.framing.clone()), router)
@@ -252,8 +254,8 @@ pub(crate) fn open(
                 // Elasticsearch takes a path with a slash after it, as Fluent Bit sends one naming a pipeline.
                 .route("/_bulk", post(elastic_bulk).put(elastic_bulk))
                 .route("/_bulk/", post(elastic_bulk).put(elastic_bulk))
-                .route("/:index/_bulk", post(elastic_bulk_into).put(elastic_bulk_into))
-                .route("/:index/_bulk/", post(elastic_bulk_into).put(elastic_bulk_into))
+                .route("/{index}/_bulk", post(elastic_bulk_into).put(elastic_bulk_into))
+                .route("/{index}/_bulk/", post(elastic_bulk_into).put(elastic_bulk_into))
                 .route(HEALTH_PATH, get(health))
                 .fallback(elastic_unknown),
         ),

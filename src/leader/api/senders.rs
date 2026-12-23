@@ -8,7 +8,7 @@ use crate::leader::senders::{Now, SourceSenders};
 use crate::leader::throughput::{self};
 use axum::extract::{Path, State};
 
-/// `GET /api/areas/:area/sources/:id/senders`: the source's sender fields and their senders.
+/// `GET /api/areas/{area}/sources/{id}/senders`: the source's sender fields and their senders.
 pub(crate) async fn get(
     State(state): State<AppState>,
     Path((group, source)): Path<(String, String)>,
