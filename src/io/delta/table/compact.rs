@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use arrow_array::{Array, ArrayRef, StringArray};
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
+use parquet::file::properties::WriterProperties;
 use serde_json::{Value, json};
 
 use super::{DeltaMaintainer, Fit, add_action, fits, high_water_mark, size_bytes};
@@ -20,14 +21,14 @@ use crate::io::delta::checkpoint;
 use crate::io::delta::log::{Action, Checkpoint, DomainMetadata, Live, Snapshot, commit_name, each_since, line};
 use crate::io::delta::schema::file_field;
 use crate::io::files::{CommitError, DataFile, Partition, Retry};
-use crate::io::parquet::{FileWriter, WriteOptions};
+use crate::io::parquet::FileWriter;
 use crate::io::table::Maintenance;
 use crate::memory_bank::MemoryGrant;
 
 /// The options the destination writes the table's files with, which its rewrites use too.
 #[derive(Clone)]
 pub(super) struct Rewrites {
-    pub(super) options: WriteOptions,
+    pub(super) options: WriterProperties,
     /// The files' size when the table sets no `delta.targetFileSize`.
     pub(super) file_bytes: usize,
 }
@@ -95,7 +96,7 @@ impl DeltaMaintainer {
 
     /// Rewrites `group`, each file with its add action, into one file, and commits it in their place. Gives whether
     /// the commit succeeded: false when another writer changed one of the files first.
-    fn rewrite(&self, fit: &mut Fit, group: &[(Live, Value)], options: &WriteOptions) -> Result<bool, String> {
+    fn rewrite(&self, fit: &mut Fit, group: &[(Live, Value)], options: &WriterProperties) -> Result<bool, String> {
         let objects = self.log.objects().clone();
         let (row_id, row_version) = materialized(&fit.snapshot);
         let mut inputs = Vec::new();
