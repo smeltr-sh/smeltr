@@ -349,6 +349,22 @@
       { "name": "status", "type": "i64" }
     ]
   },
+  "icebergSource": {
+    "id": "access-rows",
+    "type": "iceberg",
+    "catalog": "https://polaris.example.com/api/catalog",
+    "warehouse": "analytics",
+    "namespace": "analytics.web",
+    "table": "access_log",
+    "clientId": "smeltr",
+    "clientSecret": "CATALOG_CLIENT_SECRET",
+    "scope": "PRINCIPAL_ROLE:ALL",
+    "fields": [
+      { "name": "time", "type": "datetime" },
+      { "name": "host", "type": "str" },
+      { "name": "status", "type": "i64" }
+    ]
+  },
   "deltaDestination": {
     "id": "lake-access",
     "type": "delta",

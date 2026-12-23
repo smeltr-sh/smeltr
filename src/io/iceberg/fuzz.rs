@@ -158,6 +158,9 @@ const COVERED: &[&str] = &[
     "table manifests merged at its count",
     "table manifests past its target size",
     "table data and metadata paths",
+    "table object storage off",
+    "table object storage with partitions",
+    "table object storage without partitions",
     "table snapshots kept at its count",
     "table tag expired",
     "table tag kept",
@@ -839,7 +842,7 @@ fn drive(
 
 /// A catalog client signed in as `config` says, with no proxy: the environment's would carry a loopback call away.
 fn client(config: &IcebergDestinationConfig, d: &DestinationConfig, secrets: &HeldSecrets) -> Catalog {
-    let auth = match &config.sign_in {
+    let auth = match &config.table.sign_in {
         CatalogSignIn::None => Auth::None,
         CatalogSignIn::Bearer(token) => Auth::Bearer(secrets.value(token).unwrap()),
         CatalogSignIn::ClientCredentials {
@@ -857,8 +860,8 @@ fn client(config: &IcebergDestinationConfig, d: &DestinationConfig, secrets: &He
     };
     let agent = ureq::Agent::config_builder().proxy(None).build().new_agent();
     Catalog::new(
-        config.catalog.clone(),
-        config.warehouse.clone(),
+        config.table.catalog.clone(),
+        config.table.warehouse.clone(),
         auth,
         agent,
         d.stall_after,
@@ -937,7 +940,7 @@ fn committer(
 ) -> Result<IcebergCommitter, IoError> {
     let mut catalog = client(config, d, secrets);
     let (loaded, schema) = open(&mut catalog, "d", config, record)?;
-    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
+    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table.name));
     // An open record's other keys are a column of the table under the setting's name, or none.
     let names: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
     let column = match (record, &config.other_keys) {
@@ -1034,7 +1037,10 @@ fn key_arrives(
 fn spec_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
     let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
     let config = IcebergDestinationConfig {
-        catalog: serve(fake.clone()),
+        table: IcebergTable {
+            catalog: serve(fake.clone()),
+            ..w.config.table.clone()
+        },
         file_interval: SHORT_INTERVAL,
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
@@ -1102,7 +1108,10 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
     use crate::io::iceberg::manifest::FileContent;
     let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
     let config = IcebergDestinationConfig {
-        catalog: serve(fake.clone()),
+        table: IcebergTable {
+            catalog: serve(fake.clone()),
+            ..w.config.table.clone()
+        },
         file_interval: SHORT_INTERVAL,
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
@@ -1214,7 +1223,10 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
         Arc::new(crate::io::delta::Aged::default()),
     );
     let config = IcebergDestinationConfig {
-        catalog: serve(fake.clone()),
+        table: IcebergTable {
+            catalog: serve(fake.clone()),
+            ..w.config.table.clone()
+        },
         file_interval: SHORT_INTERVAL,
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
@@ -1504,11 +1516,13 @@ struct Asked {
 }
 
 impl Asked {
-    /// Makes a table of an id and `columns` at `location`, sets `properties` on it, and writes each of `batches` as a
-    /// commit of its own, dated two hours back. `Err` when the table does not then hold each row once.
+    /// Makes a table of an id and `columns` at `location`, partitioned by `partition_by`, sets `properties` on it, and
+    /// writes each of `batches` as a commit of its own, dated two hours back. `Err` when the table does not then hold
+    /// each row once.
     fn written(
         w: &Writing,
         columns: &[(&str, &'static str)],
+        partition_by: &[&str],
         location: &str,
         properties: &[(&str, String)],
         batches: &[Vec<Option<BTreeMap<String, Val>>>],
@@ -1519,10 +1533,13 @@ impl Asked {
         let fake = Arc::new(Mutex::new(fake));
         let store = Arc::new(InMemory::new());
         let config = IcebergDestinationConfig {
-            catalog: serve(fake.clone()),
+            table: IcebergTable {
+                catalog: serve(fake.clone()),
+                ..w.config.table.clone()
+            },
             other_keys: OtherKeys::default(),
             changes: TableChanges::ALL,
-            partition_by: Vec::new(),
+            partition_by: partition_by.iter().map(|term| term.to_string()).collect(),
             // Past any size a table asks for here, so only its properties end a file.
             max_object_bytes: 64 << 20,
             file_interval: SHORT_INTERVAL,
@@ -1587,6 +1604,7 @@ fn files_as_asked(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resu
     let sized = Asked::written(
         w,
         &columns,
+        &[],
         location,
         &[
             ("write.parquet.row-group-size-bytes", group_bytes.to_string()),
@@ -1645,7 +1663,7 @@ fn files_as_asked(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resu
         ("write.parquet.stats-enabled.column.id", "false"),
     ]
     .map(|(key, value)| (key, value.to_string()));
-    let asked = Asked::written(w, &columns, location, &properties, &rows)?;
+    let asked = Asked::written(w, &columns, &[], location, &properties, &rows)?;
     for (uri, bytes) in (asked.objects(w)?.iter()).filter(|(uri, _)| uri.ends_with(".parquet")) {
         laid_out_as_asked(bytes, &asked.table()?.properties).map_err(|e| format!("{uri}: {e}, of {properties:?}"))?;
     }
@@ -1677,7 +1695,7 @@ fn files_as_asked(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resu
             (CODEC, codec.to_string()),
             ("write.parquet.compression-level", level.to_string()),
         ]);
-        let asked = Asked::written(w, &columns, location, &properties, &rows)?;
+        let asked = Asked::written(w, &columns, &[], location, &properties, &rows)?;
         let mut files = asked.objects(w)?;
         files.retain(|(uri, _)| uri.ends_with(".parquet"));
         for (uri, bytes) in &files {
@@ -1695,7 +1713,7 @@ fn files_as_asked(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resu
 
 /// Commits several small batches to a table that keeps its files at paths of its own, then expires its snapshots, and
 /// holds the table to its properties:
-/// - every file is under its path;
+/// - every file is under its path, and a data file is behind a hash and under its partition as the table asks;
 /// - manifests are merged once there are as many as the table asks, and no manifest is merged once each is past the
 ///   target size;
 /// - the newest snapshots stay, as many as the table asks, though every one is past its age;
@@ -1718,10 +1736,16 @@ fn commits_as_asked(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Re
     if !merges {
         properties.push(("commit.manifest.target-size-bytes", "1".to_string()));
     }
+    let hashed = rng.chance(2);
+    // Iceberg names the partition unless told not to.
+    let named = *rng.pick(&[None, Some(true), Some(false)]);
+    properties.push(("write.object-storage.enabled", hashed.to_string()));
+    properties.extend(named.map(|named| ("write.object-storage.partitioned-paths", named.to_string())));
+    let named = !hashed || named.unwrap_or(true);
     if tag_expires {
         properties.push(("history.expire.max-ref-age-ms", "1".to_string()));
     }
-    let asked = Asked::written(w, &[], location, &properties, &batches)?;
+    let asked = Asked::written(w, &[], &["id"], location, &properties, &batches)?;
 
     let objects = asked.objects(w)?;
     let [data, metadata] = &paths;
@@ -1730,8 +1754,29 @@ fn commits_as_asked(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Re
         if !uri.starts_with(&format!("{path}/")) {
             return Err(format!("{uri} is written, and the table's {key} is {path}"));
         }
+        if uri.ends_with(".parquet") {
+            let mut name = &uri[path.len() + 1..];
+            // Four folders of the hash's bits, the last of them a prefix of the file when no partition follows.
+            for (bits, end) in [(4, '/'), (4, '/'), (4, '/'), (8, if named { '/' } else { '-' })] {
+                let folder = name.split_once(end).filter(|_| hashed);
+                name = match folder {
+                    Some((hash, rest)) if hash.len() == bits && hash.bytes().all(|b| matches!(b, b'0' | b'1')) => rest,
+                    None if !hashed => name,
+                    _ => return Err(format!("{uri} is not behind a hash, and the table sets {properties:?}")),
+                };
+            }
+            let partition = name.strip_prefix("id=").and_then(|name| name.split_once('/'));
+            if partition.is_some() != named || partition.map_or(name, |(_, file)| file).contains('/') {
+                return Err(format!("{uri} is not under its partition as {properties:?} ask"));
+            }
+        }
     }
     reached.push("table data and metadata paths".into());
+    reached.push(match (hashed, named) {
+        (false, _) => "table object storage off".into(),
+        (true, true) => "table object storage with partitions".into(),
+        (true, false) => "table object storage without partitions".into(),
+    });
 
     let table = asked.table()?;
     let list = &table
@@ -1818,8 +1863,11 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                 .or_insert_with(|| (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new())))
                 .clone();
             let config = IcebergDestinationConfig {
-                table: table.to_string(),
-                catalog: serve(fake),
+                table: IcebergTable {
+                    name: table.to_string(),
+                    catalog: serve(fake),
+                    ..config.table.clone()
+                },
                 changes: TableChanges {
                     auto_create: table != "gone",
                     ..config.changes
@@ -1831,7 +1879,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
         }
     };
     let tables = Tables {
-        default: config.table.clone(),
+        default: config.table.name.clone(),
         records: Records::from([(RecordOf::Route(0), record.clone())]),
         open: Box::new(open),
     };
@@ -1849,7 +1897,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
     let mut next_id = 1i64;
     // The third batch names `two` again after a batch that did not, which closed it. The first names each table.
     let plans: [&[Option<&str>]; 3] = [
-        &[None, Some(&config.table), Some("two"), Some("three"), Some("gone")],
+        &[None, Some(&config.table.name), Some("two"), Some("three"), Some("gone")],
         &[None, Some("three")],
         &[Some("two")],
     ];
@@ -1866,7 +1914,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             if name == Some("gone") {
                 refused.push(i);
             } else {
-                let table = taken.entry(name.unwrap_or(&config.table).to_string()).or_default();
+                let table = taken.entry(name.unwrap_or(&config.table.name).to_string()).or_default();
                 table.insert(next_id, row.clone());
             }
             next_id += 1;
@@ -1904,7 +1952,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             "`two`, closed after a batch without it, was not opened again: {asked:?}"
         ));
     }
-    if asked.iter().filter(|t| **t == config.table).count() != 1 {
+    if asked.iter().filter(|t| **t == config.table.name).count() != 1 {
         return Err(format!("a row naming the default table opened it again: {asked:?}"));
     }
     for (table, rows) in &taken {
@@ -2652,13 +2700,15 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let each = matches!(other_keys, OtherKeys::Each);
     let mut config = IcebergDestinationConfig {
         other_keys,
-        catalog: url.clone(),
-        warehouse,
-        sign_in,
-        namespace,
-        table: rng.pick(&["web", "t", "Web Logs", "ünï", "x+y"]).to_string(),
+        table: IcebergTable {
+            catalog: url.clone(),
+            warehouse,
+            sign_in,
+            namespace,
+            name: rng.pick(&["web", "t", "Web Logs", "ünï", "x+y"]).to_string(),
+            storage: None,
+        },
         partition_by: partition_by.clone(),
-        storage: None,
         compression,
         in_flight,
         max_object_bytes,
@@ -3352,7 +3402,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         }
         reached.push("scope".into());
     }
-    if let Some(warehouse) = &config.warehouse {
+    if let Some(warehouse) = &config.table.warehouse {
         if !fake
             .configs
             .iter()

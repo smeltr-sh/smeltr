@@ -799,6 +799,7 @@ mod tests {
                     table_row("s3://lake/tables/audit_log"),
                 ],
             ),
+            (SourceMeta::ICEBERG, [table_row("logs.access"), table_row("logs.audit")]),
             (SourceMeta::KAFKA, [record("orders", None), record("returns", None)]),
             (
                 SourceMeta::HTTP_RECEIVER,

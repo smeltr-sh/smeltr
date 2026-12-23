@@ -22,7 +22,7 @@ pub use self::{
     elasticsearch::ElasticsearchDestinationDto,
     event_hubs::EventHubsDestinationDto,
     http::HttpDestinationDto,
-    iceberg::IcebergDestinationDto,
+    iceberg::{IcebergDestinationDto, IcebergTableDto},
     kafka::KafkaDestinationDto,
     log_analytics::LogAnalyticsDestinationDto,
     objects::{AzureBlobDestinationDto, GcsDestinationDto, S3DestinationDto},
