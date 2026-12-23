@@ -32,11 +32,12 @@ use crate::memory_bank::{MemoryAccount, MemoryGrant};
 /// The data files to rewrite together, each group into one file filled up to `target` bytes, from `files`: each one's
 /// partition, size in bytes and name. A file under three quarters of the target is small, as in Iceberg's own
 /// compaction (https://iceberg.apache.org/docs/latest/maintenance/#compact-data-files). A partition's small files are
-/// rewritten once they add up to the target or, on the daily run, once there are two.
+/// rewritten once they add up to the target or, on the daily run, once there are as many as `fewest` says for it.
 pub(crate) fn rewrites<P: Ord, F>(
     files: impl IntoIterator<Item = (P, u64, F)>,
     target: u64,
     maintenance: Maintenance,
+    fewest: impl Fn(&P) -> usize,
 ) -> Vec<Vec<F>> {
     let mut small: BTreeMap<P, Vec<(u64, F)>> = BTreeMap::new();
     for (partition, bytes, file) in files {
@@ -45,9 +46,10 @@ pub(crate) fn rewrites<P: Ord, F>(
         }
     }
     let mut groups = Vec::new();
-    for mut files in small.into_values() {
+    for (partition, mut files) in small {
+        let fewest = fewest(&partition);
         let due = match maintenance {
-            Maintenance::Daily => files.len() >= 2,
+            Maintenance::Daily => files.len() >= fewest,
             Maintenance::Hourly => files.iter().map(|(bytes, _)| bytes).sum::<u64>() >= target,
         };
         if !due {
@@ -57,15 +59,14 @@ pub(crate) fn rewrites<P: Ord, F>(
         let mut group: Vec<F> = Vec::new();
         let mut filled = 0;
         for (bytes, file) in files {
-            if filled + bytes > target && group.len() >= 2 {
+            if filled + bytes > target && group.len() >= fewest {
                 groups.push(std::mem::take(&mut group));
                 filled = 0;
             }
             filled += bytes;
             group.push(file);
         }
-        // A file alone is left as it is.
-        if group.len() >= 2 {
+        if group.len() >= fewest {
             groups.push(group);
         }
     }
@@ -392,10 +393,10 @@ pub(crate) struct Rewritten {
     pub(crate) key: String,
     pub(crate) size: u64,
     pub(crate) rows: u64,
-    /// How many of [`Rewrite::inputs`], from the first, it has the rows of: all of them, or, for sorted ones, as many as
+    /// How many of [`Rewrite::inputs`], from the first, its rewrite took: all of them, or, for sorted ones, as many as
     /// fit in memory beside the file being written, and at least two.
     pub(crate) inputs: usize,
-    /// Whether its rows are in the order of [`Rewrite::sorter`].
+    /// Whether its rows are in the table's order.
     pub(crate) sorted: bool,
     pub(crate) metadata: ParquetMetaData,
 }
@@ -409,7 +410,7 @@ fn most_of_row_group(memory: &MemoryAccount) -> usize {
     memory.most() / 4
 }
 
-/// A rewrite of `inputs` into one file: their live rows, as rows of `schema` matched by `by`, without each row `kept`
+/// A rewrite of `inputs`: their live rows, as rows of `schema` matched by `by`, without each row `kept`
 /// drops. `kept` is given each input's place.
 pub(crate) struct Rewrite<'a, K> {
     pub(crate) objects: &'a Objects,
@@ -427,13 +428,60 @@ impl<K: Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>> Rewrite
     /// Writes the rows through `writer` to a new file beside the first input. Returns the file written. A file of no rows
     /// is deleted again, because no commit adds it, and is returned with 0 rows. Err when an input cannot be read or
     /// conformed, or the file cannot be written or deleted.
-    pub(crate) fn write(&self, mut writer: FileWriter) -> Result<Rewritten, String> {
+    pub(crate) fn write(&self, writer: FileWriter) -> Result<Rewritten, String> {
+        let memory = &self.objects.memory;
+        // The row group in progress and its codecs, and in the upload the one before it and a part that is not full yet.
+        let row_group = writer.row_group_room().min(most_of_row_group(memory));
+        let file_holds = 2 * row_group + writer.most_codec_bytes() + PART_BYTES;
+        // The memory a refused try asked for counts as in use (`Objects::waiting`), so the next try merges fewer files.
+        let room = memory.largest().saturating_sub(memory.held() + file_holds);
+        let mut file = self.new_file(writer)?;
+        let write = |batch| file.write(batch).map(|_| ());
+        let (inputs, sorted) = match self.sorter {
+            Some(sorter) => self.merge(sorter, room, write)?,
+            None => self.append(write).map(|()| (self.inputs.len(), false))?,
+        };
+        let written = file.finish(inputs, sorted)?;
+        if written.rows == 0 {
+            self.objects.delete(&Path::from(written.key.as_str()))?;
+        }
+        Ok(written)
+    }
+
+    /// Writes the rows to new files beside the first input, each through a writer from `writer`, which sorts its rows. A
+    /// file ends when its row group does, so each is sorted as a whole. Returns the files written, none when there are no
+    /// rows. Err as for [`Rewrite::write`].
+    pub(crate) fn sort(&self, writer: impl Fn() -> FileWriter) -> Result<Vec<Rewritten>, String> {
+        let mut written = Vec::new();
+        let mut open: Option<NewFile> = None;
+        self.append(|batch| {
+            if batch.num_rows() == 0 {
+                return Ok(());
+            }
+            let mut file = match open.take() {
+                Some(file) => file,
+                None => self.new_file(writer())?,
+            };
+            match file.write(batch)? {
+                true => written.push(file.finish(self.inputs.len(), true)?),
+                false => open = Some(file),
+            }
+            Ok(())
+        })?;
+        if let Some(file) = open {
+            written.push(file.finish(self.inputs.len(), true)?);
+        }
+        Ok(written)
+    }
+
+    /// Starts a new file beside the first input, written through `writer`.
+    fn new_file(&self, writer: FileWriter) -> Result<NewFile<'_>, String> {
         let objects = self.objects;
         let key = match self.inputs[0].path.as_ref().rsplit_once('/') {
             Some((folder, _)) => format!("{folder}/{}.parquet", objects::object_id()),
             None => format!("{}.parquet", objects::object_id()),
         };
-        let mut upload = Upload::new(
+        let upload = Upload::new(
             objects.store.clone(),
             objects.runtime.clone(),
             objects.stall_after,
@@ -442,42 +490,13 @@ impl<K: Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>> Rewrite
             self.subject,
             &key,
         )?;
-        let mut held = objects.memory.grant();
-        let mut size = 0;
-        // The row group in progress and its codecs, and in the upload the one before it and a part that is not full yet.
-        let row_group = writer.row_group_room().min(most_of_row_group(&objects.memory));
-        let file_holds = 2 * row_group + writer.most_codec_bytes() + PART_BYTES;
-        // The memory a refused try asked for counts as in use (`Objects::waiting`), so the next try merges fewer files.
-        let room = (objects.memory.largest()).saturating_sub(objects.memory.held() + file_holds);
-        let write = |batch: RecordBatch| {
-            writer.write_batch(batch);
-            if writer.row_group_room() == 0 || writer.in_progress_bytes() >= most_of_row_group(&objects.memory) {
-                let group = writer.take_row_group();
-                size += group.len();
-                upload.write(group)?;
-            }
-            let holds = writer.in_progress_bytes() + writer.codec_bytes() + upload.pending();
-            objects.resize(&mut held, holds)
-        };
-        let (inputs, sorted) = match self.sorter {
-            Some(sorter) => self.merge(sorter, room, write)?,
-            None => self.append(write).map(|()| (self.inputs.len(), false))?,
-        };
-        let rows = writer.rows();
-        let (tail, written) = writer.finish();
-        size += tail.len();
-        upload.write(tail)?;
-        upload.finish()?;
-        if rows == 0 {
-            objects.delete(&Path::from(key.as_str()))?;
-        }
-        Ok(Rewritten {
+        Ok(NewFile {
+            objects,
+            held: objects.memory.grant(),
             key,
-            size: size as u64,
-            rows,
-            inputs,
-            sorted,
-            metadata: written.metadata,
+            writer,
+            upload,
+            size: 0,
         })
     }
 
@@ -538,6 +557,55 @@ impl<K: Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>> Rewrite
             live.next(&mut |bytes| self.objects.resize(read, bytes + *decoded))
         };
         Ok((merged, sorter.merge(merged, next, write)?))
+    }
+}
+
+/// A file a rewrite is writing.
+struct NewFile<'a> {
+    objects: &'a Objects,
+    key: String,
+    writer: FileWriter,
+    upload: Upload,
+    /// The bytes given to `upload` so far.
+    size: usize,
+    held: MemoryGrant,
+}
+
+impl NewFile<'_> {
+    /// Writes `batch`. Returns whether it filled the row group in progress, which then ends, unless the writer sorts its
+    /// rows: the file must end with it.
+    fn write(&mut self, batch: RecordBatch) -> Result<bool, String> {
+        let most = most_of_row_group(&self.objects.memory);
+        self.writer.write_batch(batch);
+        let full = self.writer.row_group_room() == 0 || self.writer.in_progress_bytes() >= most;
+        if full && !self.writer.is_sorted() {
+            let group = self.writer.take_row_group();
+            self.size += group.len();
+            self.upload.write(group)?;
+        }
+        let in_progress = self.writer.in_progress_bytes();
+        // Rows are held until their sorted copy is written.
+        let copy = if self.writer.is_sorted() { in_progress } else { 0 };
+        let holds = in_progress + copy + self.writer.codec_bytes() + self.upload.pending();
+        self.objects.resize(&mut self.held, holds)?;
+        Ok(full)
+    }
+
+    /// Ends the file, of the rows of the first `inputs` inputs, in the table's order when `sorted`.
+    fn finish(mut self, inputs: usize, sorted: bool) -> Result<Rewritten, String> {
+        let rows = self.writer.rows();
+        let (tail, written) = self.writer.finish();
+        self.size += tail.len();
+        self.upload.write(tail)?;
+        self.upload.finish()?;
+        Ok(Rewritten {
+            key: self.key,
+            size: self.size as u64,
+            rows,
+            inputs,
+            sorted,
+            metadata: written.metadata,
+        })
     }
 }
 
@@ -612,16 +680,26 @@ mod tests {
             ("c", 10, "c1"),
         ];
         assert_eq!(
-            rewrites(files, 100, Maintenance::Hourly),
+            rewrites(files, 100, Maintenance::Hourly, |_| 2),
             [vec!["a4", "a3", "a2", "a1"]]
         );
         assert_eq!(
-            rewrites(files, 100, Maintenance::Daily),
+            rewrites(files, 100, Maintenance::Daily, |_| 2),
             [vec!["a4", "a3", "a2", "a1"], vec!["b1", "b2"]]
         );
         // A group closes before the file that would take it past the target, and a file left alone stays.
         let files = [("a", 60, "a1"), ("a", 60, "a2"), ("a", 60, "a3")];
-        assert_eq!(rewrites(files, 100, Maintenance::Hourly), [vec!["a1", "a2"]]);
+        assert_eq!(rewrites(files, 100, Maintenance::Hourly, |_| 2), [vec!["a1", "a2"]]);
+        // Where one file is worth rewriting, it is due daily, and is taken from the end of a larger group too.
+        let files = files.into_iter().chain([("b", 10, "b1"), ("c", 80, "c1")]);
+        assert_eq!(
+            rewrites(files.clone(), 100, Maintenance::Daily, |_| 1),
+            [vec!["a1"], vec!["a2"], vec!["a3"], vec!["b1"]]
+        );
+        assert_eq!(
+            rewrites(files, 100, Maintenance::Hourly, |_| 1),
+            [vec!["a1"], vec!["a2"], vec!["a3"]]
+        );
     }
 
     fn objects() -> Objects {
@@ -1194,6 +1272,116 @@ mod tests {
                 input
             })
             .collect()
+    }
+
+    #[test]
+    fn unsorted_files_are_sorted_into_several_without_their_deleted_rows_keeping_their_row_ids() {
+        let objects = objects();
+        let schema = Arc::new(ArrowSchema::new(vec![longs("v"), longs("row_id")]));
+        let sorter = Arc::new(Sorter::new(&crate::io::sort::tests::ascending(1, &["v"]), &schema).unwrap());
+        let mut rng = crate::fuzz::Rng::seeded(1);
+        let mut expected = Vec::new();
+        let rows = 50_000;
+        let inputs: Vec<Input> = (0..3i64)
+            .map(|file| {
+                let v: Vec<i64> = (0..rows).map(|_| rng.next_u64() as i64).collect();
+                expected.extend(
+                    (0..rows)
+                        .filter(|i| i % 7 != 0)
+                        .map(|i| vec![v[i as usize], file * rows + i]),
+                );
+                let columns = vec![
+                    Arc::new(Int64Array::from(v)) as ArrayRef,
+                    new_null_array(&Arrow::Int64, rows as usize),
+                ];
+                let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+                let mut input = put(&objects, &format!("t/{file}.parquet"), &batch);
+                input.deleted.extend((0..rows as u64).filter(|i| i % 7 == 0));
+                input.inherited = vec![Inherited {
+                    column: 1,
+                    base: file * rows,
+                    by_position: true,
+                }];
+                input
+            })
+            .collect();
+        let row_groups = RowGroups {
+            bytes: 1 << 20,
+            uncompressed: true,
+        };
+        let writer = || {
+            let codec = &crate::io::settings::Compression::Snappy.into();
+            FileWriter::of_table(schema.clone(), codec, &[], None, row_groups).sorted_by(sorter.clone())
+        };
+        let by = By::Name {
+            initial: HashMap::new(),
+        };
+        let sorted = |kept: bool| {
+            let rewrite = Rewrite {
+                objects: &objects,
+                inputs: &inputs,
+                schema: &schema,
+                by: &by,
+                kept: move |_, batch: &RecordBatch| Ok(Some(BooleanArray::from(vec![kept; batch.num_rows()]))),
+                sorter: None,
+                subject: "lake",
+            };
+            rewrite.sort(writer).unwrap()
+        };
+
+        let written = sorted(true);
+        // 16 bytes a row, in files of 1 MiB.
+        assert_eq!(written.len(), 2);
+        let mut found = Vec::new();
+        for file in &written {
+            let rows = rows_of(&objects, &file.key);
+            assert!(file.sorted && rows.is_sorted_by_key(|row| row[0]));
+            assert_eq!((file.rows, file.inputs), (rows.len() as u64, 3));
+            assert_eq!(file.metadata.num_row_groups(), 1);
+            found.extend(rows);
+        }
+        found.sort();
+        expected.sort();
+        assert_eq!(found, expected);
+
+        assert!(sorted(false).is_empty(), "no rows, no file");
+        assert_eq!(objects.memory.held(), 0);
+    }
+
+    #[test]
+    fn a_worker_with_little_memory_sorts_into_smaller_files() {
+        let rows = 1 << 20;
+        let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
+        let mut rng = crate::fuzz::Rng::seeded(1);
+        let v: Int64Array = (0..rows).map(|_| rng.next_u64() as i64).collect();
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(v)]).unwrap();
+        let sorter = Arc::new(Sorter::new(&crate::io::sort::tests::ascending(1, &["v"]), &schema).unwrap());
+        let files = |mib: usize| {
+            let objects = Objects {
+                memory: crate::memory_bank::MemoryBank::new(mib << 20).open(0),
+                ..objects()
+            };
+            let rewrite = Rewrite {
+                objects: &objects,
+                inputs: &[put(&objects, "t/a.parquet", &batch)],
+                schema: &schema,
+                by: &By::Name {
+                    initial: HashMap::new(),
+                },
+                kept: |_, _: &RecordBatch| Ok(None),
+                sorter: None,
+                subject: "lake",
+            };
+            let codec = &crate::io::settings::Compression::Snappy.into();
+            let writer =
+                || FileWriter::of_table(schema.clone(), codec, &[], None, ROW_GROUPS).sorted_by(sorter.clone());
+            let written = rewrite.sort(writer).unwrap();
+            assert_eq!(written.iter().map(|file| file.rows).sum::<u64>(), rows as u64);
+            written.len()
+        };
+        // 8 MiB of rows, and as much again as the file holds them in Parquet.
+        assert_eq!(files(1024), 1);
+        assert!(files(24) > 1);
     }
 
     #[test]

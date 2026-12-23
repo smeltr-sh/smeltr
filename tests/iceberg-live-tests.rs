@@ -750,15 +750,28 @@ fn live_a_table_trino_gave_a_sort_order_is_written_and_compacted_in_it() {
         held.retain(|(host, _)| host == "h3");
         assert_eq!(h3, held);
 
-        // Trino's own files are merged with the destination's, whether or not they say they are in order.
+        // Trino's own files end in the table's order with the destination's, whether or not they say they are in it.
         query(&format!(
             "INSERT INTO {table} (host, n) VALUES ('h9', 1), ('h0', 2), ('h3', 3)"
         ));
         deliver(d.as_mut(), 9, rows(&plan, &[r#"{"host":"h2","n":5}"#]));
+        // The first run sorts what is in no order, and the second merges what it sorted.
         live::maintain(smeltr::io::table::Maintenance::Daily);
-        in_order();
+        let (sorted, files) = in_order();
+        assert_eq!(sorted, files);
+        live::maintain(smeltr::io::table::Maintenance::Daily);
+        assert_eq!(in_order(), (1, 1));
         let count = query(&format!("SELECT count(*) FROM {table}"));
         assert_eq!(count[0][0].as_u64(), Some(left as u64 + 4));
+
+        // The files of an order the table no longer has are sorted in its new one, and Trino reads the same rows.
+        let rows = format!("SELECT host, n FROM {table} ORDER BY host, n NULLS FIRST");
+        let before = of(&rows);
+        query(&format!("ALTER TABLE {table} SET PROPERTIES sorted_by = ARRAY['n']"));
+        assert_eq!(in_order(), (0, 1));
+        live::maintain(smeltr::io::table::Maintenance::Daily);
+        assert_eq!(in_order(), (1, 1));
+        assert_eq!(of(&rows), before);
     }
 }
 
