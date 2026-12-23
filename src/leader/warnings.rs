@@ -223,8 +223,8 @@ const AUTHORITY_NOTICE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// is not. A tenth of a decade is a year, which is the pace this is for.
 const AUTHORITY_LAST_PART: f64 = 0.1;
 
-/// How long before a certificate good from `not_before_millis` to `not_after_millis` runs out it is said to be
-/// running out: the last part of its life. The GUI marks one by the same rule (`time.ts`).
+/// How long before a certificate or a key good from `not_before_millis` to `not_after_millis` runs out it is said to be
+/// running out: the last part of its life. The GUI marks a certificate by the same rule (`time.ts`).
 fn notice_millis(not_before_millis: i64, not_after_millis: i64) -> i64 {
     ((not_after_millis - not_before_millis) as f64 * AUTHORITY_LAST_PART) as i64
 }
