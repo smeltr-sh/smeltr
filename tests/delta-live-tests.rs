@@ -546,7 +546,6 @@ fn live_rows_naming_unity_catalog_tables_are_each_written_to_their_own() {
     );
 }
 
-<<<<<<< HEAD
 /// Another writer's changes, as a source that reads the table meanwhile sends them. Without row tracking, an update
 /// that rewrites a file sends its other rows again, or with `skip` nothing; one that marks rows deleted sends the new
 /// rows only. A delete and a compaction send nothing.
@@ -618,7 +617,8 @@ fn live_a_source_sends_what_trino_changes_in_a_table() {
         assert_eq!(ids(&last), [6, 7], "{case}: {last:?}");
         query(&format!("DROP TABLE delta.source.{table}"));
     }
-=======
+}
+
 /// Twenty workers start on a table that is not there yet, and later a configuration that adds a column reaches ten
 /// more while ten of the first still commit. A log takes one commit at a time, so each worker's lands after others' do.
 #[test]
@@ -664,5 +664,4 @@ fn live_twenty_workers_create_a_table_change_it_and_commit_at_once() {
             assert_eq!(files, 40, "every row once, one to a file");
         },
     );
->>>>>>> origin/main
 }
