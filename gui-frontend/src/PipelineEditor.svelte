@@ -1130,7 +1130,7 @@
   // between the two. `null` is the half. The width is the reader's, remembered in this browser.
 
   const STEPS_NARROW = 240;
-  const STEPS_MIN = 200;
+  const COLUMN_MIN = 200;
   const STEPS_WIDTH_KEY = 'smeltr-workspace-steps-width';
   let stepsWidth = $state<number | null>(Number(stored(STEPS_WIDTH_KEY)) || null);
   $effect(() => store(STEPS_WIDTH_KEY, stepsWidth === null ? null : String(stepsWidth)));
@@ -1654,7 +1654,7 @@
 
       <div
         class="columns"
-        style={`grid-template-columns: ${stepsWidth === null ? `minmax(${STEPS_MIN}px, 1fr)` : `${stepsWidth}px`} 11px minmax(0, 1fr)`}
+        style={`grid-template-columns: minmax(${COLUMN_MIN}px, ${stepsWidth === null ? '1fr' : `${stepsWidth}px`}) 11px minmax(${COLUMN_MIN}px, 1fr)`}
       >
         <section class="editor">
           {#if proposed}<p class="proposed">{proposed}</p>{/if}
@@ -1726,7 +1726,7 @@
           label="Resize the columns"
           onmove={(e) => {
             const left = e.currentTarget.parentElement?.getBoundingClientRect().left ?? 0;
-            stepsWidth = Math.max(STEPS_MIN, e.clientX - left);
+            stepsWidth = Math.max(COLUMN_MIN, e.clientX - left);
           }}
           ondblclick={snap}
         />

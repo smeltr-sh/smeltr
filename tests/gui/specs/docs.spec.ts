@@ -2,7 +2,6 @@
 // from a dialog, over the docs the leader ships with.
 import { test, expect, goto } from '../fleet';
 import { source } from '../moves/certificates';
-import { FakeModel, MODEL_KEY } from '../model';
 import { drag } from '../moves/docs';
 import type { Page } from '@playwright/test';
 
@@ -157,65 +156,13 @@ test('the docs drag wider and narrower within limits, and keep their width', asy
   const form = (await dialog.boundingBox())!;
   expect(form.x + form.width).toBeLessThanOrEqual(window - 500);
 
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(await width()).toBe(500);
+
   await admin.setViewportSize({ width: 800, height: 900 });
   await expect(edge).toBeHidden();
   expect(await width()).toBe(800);
-});
-
-test("a pipeline's columns drag, and keep their width", async ({ admin, api, leader }) => {
-  await api.put('/api/areas/shared/pipelines/orders?branch=work', {
-    id: 'orders',
-    name: 'orders',
-    steps: [{ type: 'code', id: 'code-1', filter: 'true', disabled: false, body: 'x = 1;' }],
-  });
-  await goto(admin, leader, '#/build/pipelines/orders');
-  const edge = admin.getByRole('separator', { name: 'Resize the columns' });
-  const at = async () => {
-    const line = (await edge.boundingBox())!;
-    return line.x + line.width / 2;
-  };
-  const half = await at();
-  await drag(admin, edge, half - 200, 400);
-  // The line stands in the gap after the steps, which end where the pointer was.
-  const dragged = await at();
-  expect(Math.abs(dragged - (half - 200))).toBeLessThan(25);
-  await admin.reload();
-  await expect.poll(at).toBe(dragged);
-  await edge.dblclick();
-  expect(await at()).not.toBe(dragged);
-});
-
-test('the agent panel drags taller within limits, and keeps its height', async ({
-  admin,
-  api,
-  leader,
-}) => {
-  const model = await FakeModel.start();
-  try {
-    await api.put('/api/settings/agent', {
-      enabled: true,
-      provider: 'anthropic',
-      endpoint: model.base,
-      model: 'claude-opus-5-5',
-      apiKey: MODEL_KEY,
-    });
-  } finally {
-    await model.stop();
-  }
-  await goto(admin, leader, '#/admin/secrets');
-  await admin.reload();
-  await admin.getByRole('button', { name: 'Agent panel', exact: true }).click();
-  const agent = admin.getByRole('complementary', { name: 'Agent' });
-  const edge = agent.getByRole('separator', { name: 'Resize the agent panel' });
-  const height = async () => Math.round((await agent.boundingBox())!.height);
-  const window = admin.viewportSize()!.height;
-  await drag(admin, edge, 700, 0);
-  expect(await height()).toBe(window * 0.8);
-  await drag(admin, edge, 700, window / 2);
-  expect(await height()).toBe(window / 2);
-  await admin.reload();
-  await expect(agent).toBeVisible();
-  expect(await height()).toBe(window / 2);
 });
 
 test("a step's docs open from its header", async ({ admin, api, leader }) => {

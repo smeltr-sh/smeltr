@@ -1,6 +1,6 @@
 // What a person does in the docs panel (`gui-frontend/src/DocsPanel.svelte`), for the GUI fuzzer: browse the contents,
-// follow a link, search, go back, drag it wider or narrower, and close it with Escape. Each move checks that the panel then shows what was asked
-// for, and that nothing beside it changed.
+// follow a link, search, go back, drag it wider or narrower, and close it with Escape. Each move checks that the panel
+// then shows what was asked for, and that nothing beside it changed.
 import type { Locator, Page } from '@playwright/test';
 import { DOCS_MOVES, type DocsMove } from '../gui-fuzz';
 import type { Rng } from '../fuzz';

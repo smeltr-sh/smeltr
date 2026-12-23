@@ -18,6 +18,7 @@ import {
 import { DELTA_FIELDS, DELTA_LOCATION, DELTA_OBJECTS, FakeS3 } from '../buckets';
 import { pasted, recordsOf } from '../samples';
 import { openRowMenu } from '../moves/admin';
+import { drag } from '../moves/docs';
 import { openSettings, pill, pillDests, routeFrom, showExceptions } from '../moves/routes';
 import { REPO } from '../demo';
 import { onScreen } from '../onscreen';
@@ -6397,4 +6398,37 @@ test('the scope menu opened while a page loads still picks once it has loaded', 
   await expect(
     admin.getByRole('button', { name: 'Worker group default', exact: true }),
   ).toBeVisible();
+});
+
+test("a pipeline's columns drag, and keep their width", async ({ admin, api, leader }) => {
+  await api.put('/api/areas/shared/pipelines/orders?branch=work', {
+    id: 'orders',
+    name: 'orders',
+    steps: [{ type: 'code', id: 'code-1', filter: 'true', disabled: false, body: 'x = 1;' }],
+  });
+  await goto(admin, leader, '#/build/pipelines/orders');
+  const edge = admin.getByRole('separator', { name: 'Resize the columns' });
+  const at = async () => {
+    const line = (await edge.boundingBox())!;
+    return line.x + line.width / 2;
+  };
+  const half = await at();
+  await drag(admin, edge, half - 200, 400);
+  // The line stands in the gap after the steps, which end where the pointer was.
+  const dragged = await at();
+  expect(Math.abs(dragged - (half - 200))).toBeLessThan(25);
+  await admin.reload();
+  await expect.poll(at).toBe(dragged);
+  await edge.dblclick();
+  expect(await at()).not.toBe(dragged);
+
+  // Dragged wide, they give way to the docs panel rather than run under it.
+  const window = admin.viewportSize()!.width;
+  await drag(admin, edge, window - 300, 400);
+  await admin.getByRole('button', { name: 'Docs', exact: true }).click();
+  const docs = admin.getByRole('separator', { name: 'Resize the docs panel' });
+  await drag(admin, docs, 0, 400);
+  const end = await admin.locator('.columns > .right-col').boundingBox();
+  expect(end!.x + end!.width).toBeLessThanOrEqual(window * 0.4);
+  expect(end!.width).toBeGreaterThanOrEqual(200);
 });
