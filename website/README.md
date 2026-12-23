@@ -63,7 +63,7 @@ integration website_reference_tests::`.
 
 Each docs page has a Markdown twin beside it, `/docs/x.md` for `/docs/x`, and
 `/llms.txt` lists them, for language models. `npm run build` writes them from the
-prerendered pages (`scripts/docs-markdown.js`). The leader's AI agent reads the
+prerendered pages (`scripts/docs-markdown.js`). The leader's docs panel and AI agent read the
 same Markdown, from `leader-docs/docs.json`, which the build writes too and
 the binary embeds.
 
@@ -281,7 +281,7 @@ the browser there.
 The homepage introduces the source → Smeltr → destination data path without a
 connector count. `/docs/sources` and `/docs/destinations` follow
 [Reference pages](#reference-pages). The kind indexes live in
-`src/lib/connections.ts`, settings in `src/lib/connector-reference.json` and
+`src/lib/docs-nav/connections.ts`, settings in `src/lib/connector-reference.json` and
 examples in `src/lib/connector-examples.json`. Shared authentication
 lives in `/docs/secrets`. Keep private repository links
 out of rendered pages. The setup guide retains `#connections` as

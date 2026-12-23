@@ -1,6 +1,6 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import type { Group, Link } from '#lib/nav.ts';
+  import { pagesOf, type Group, type Link } from '#lib/docs-nav/nav.ts';
 
   /** `label` names the sidebar, `links` come before its groups, and `id` names the panel a narrow screen folds. A
    * group starts open when it holds the page, or always with `open`. */
@@ -16,13 +16,13 @@
   let toggle: HTMLButtonElement;
   let expanded = $state(false);
 
-  function holds(group: Group, path: string): boolean {
-    return group.links.some((e) => ('href' in e ? [e] : e.links).some((l) => l.href === path));
-  }
   /** The groups a reader folded or opened, by title. */
   let flipped = $state(new Set<string>());
   function isOpen(group: Group): boolean {
-    return (open || holds(group, page.url.pathname)) !== flipped.has(group.title);
+    return (
+      (open || pagesOf(group).some((l) => l.href === page.url.pathname)) !==
+      flipped.has(group.title)
+    );
   }
   function flip(group: Group) {
     const next = new Set(flipped);

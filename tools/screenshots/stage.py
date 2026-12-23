@@ -398,7 +398,7 @@ def firewalls():
     for s in bundle.samples()["network"]:
         c.put_sample(s, b, "network")
     c.put("routes", bundle.NETWORK_ROUTES, b, "network")
-    c.put("manifest", {"exceptions": bundle.NETWORK_EXCEPTIONS}, b, "network")
+    c.put("sources-and-routes", {"exceptions": bundle.NETWORK_EXCEPTIONS}, b, "network")
     lock_tests(c, b, "network", [
         ("panos-traffic maps sessions to ECS", "panos-traffic", "panos-traffic-sample",
          ["event.action", "event.outcome", "source.ip", "destination.ip", "network.application", "user.name"]),
@@ -428,7 +428,7 @@ def apps():
     for s in bundle.samples()["apps"]:
         c.put_sample(s, b, "apps")
     c.put("routes", routes, b, "apps")
-    c.put("manifest", {"exceptions": bundle.APPS_EXCEPTIONS}, b, "apps")
+    c.put("sources-and-routes", {"exceptions": bundle.APPS_EXCEPTIONS}, b, "apps")
     lock_tests(c, b, "apps", [
         ("nginx-access maps requests, drops health checks", "nginx-access", "nginx-sample",
          ["http.request.method", "url.path", "http.response.status_code", "user_agent.name"]),

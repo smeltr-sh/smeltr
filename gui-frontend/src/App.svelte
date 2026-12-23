@@ -50,6 +50,8 @@
   import HeldWork from './HeldWork.svelte';
   import Version from './Version.svelte';
   import AgentPanel from './AgentPanel.svelte';
+  import DocsPanel from './DocsPanel.svelte';
+  import { docs, docsFor, provideDocs } from './docs.svelte';
   import ChatIcon from './ChatIcon.svelte';
   import PersonIcon from './PersonIcon.svelte';
   import {
@@ -185,6 +187,7 @@
   let shellShown = $derived(
     asked && reachable && who.authenticated && !who.mustChangePassword && !changingPassword,
   );
+  provideDocs(() => (shellShown ? docsFor(route) : undefined));
   // Behind a sign-in screen the page is not showing, so there is nothing for
   // Escape to leave, and leaving would lose the link that was followed.
   let exit = $derived(shellShown ? exitOf(route, crumbs) : undefined);
@@ -432,13 +435,21 @@
         {#if who.agents && route.page !== 'agent'}
           <button
             type="button"
-            class="agent-chip"
+            class="panel-chip"
             class:on={agentPanel}
             aria-label="Agent panel"
             aria-pressed={agentPanel}
             onclick={() => (agentPanel = !agentPanel)}><ChatIcon /><span>Agent</span></button
           >
         {/if}
+
+        <button
+          type="button"
+          class="panel-chip"
+          class:on={docs.at}
+          aria-pressed={docs.at !== null}
+          onclick={() => docs.toggle(docsFor(route))}>Docs</button
+        >
 
         <!-- Who is signed in, and what belongs to them: their name, the way
            out, and the theme -- chosen once and theirs, so it lives here
@@ -749,6 +760,7 @@
   {#if who.agents && agentPanel && route.page !== 'agent'}
     <AgentPanel onclose={() => (agentPanel = false)} />
   {/if}
+  {#if docs.at && !docs.dialogs.length}<DocsPanel />{/if}
 {:else}
   <!-- The app's band, from the first paint through signing in. -->
   <header class="top-nav"><div class="nav-row"><Brand /></div></header>
@@ -786,7 +798,7 @@
 {/if}
 
 <style>
-  .agent-chip {
+  .panel-chip {
     display: inline-flex;
     align-items: center;
     gap: 0.35rem;
@@ -799,7 +811,7 @@
     font-size: var(--text-note);
     cursor: pointer;
   }
-  .agent-chip.on {
+  .panel-chip.on {
     border-color: var(--accent);
     color: var(--accent);
   }

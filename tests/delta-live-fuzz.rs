@@ -846,8 +846,7 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
         })
         .collect();
     let rows = &writers[0][0].rows;
-    uncreated.prepare(rows).expect("prepared");
-    let refused = uncreated.send(0, rows).expect("answered");
+    let refused = harness::fake::hand_over(&*uncreated, 0, rows).expect("answered");
     assert!(
         refused.len() == rows.len() && refused.iter().all(|r| r.reason.contains("`auto-create` is off")),
         "a missing table is refused with auto-create off: {refused:?}"
@@ -1187,8 +1186,7 @@ fn drive(d: &mut dyn Destination, batches: Vec<Sent>, interval: Duration) {
         refused: expected,
     } in batches
     {
-        d.prepare(&rows).expect("opened");
-        let refused = d.send(batch, &rows).expect("delivered");
+        let refused = harness::fake::hand_over(d, batch, &rows).expect("delivered");
         let docs: BTreeSet<usize> = refused.iter().map(|r| r.doc).collect();
         assert_eq!(docs, expected, "batch {batch}'s refused rows: {refused:?}");
         waiting.insert(batch);

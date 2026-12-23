@@ -2,7 +2,7 @@
   import Logo from './Logo.svelte';
   import { diagramGlyphs } from '#lib/diagram-glyphs.ts';
   import example from '#lib/home-flow-example.json';
-  import { destinations, sources, type Connection } from '#lib/connections.ts';
+  import { destinations, sources, type Connection } from '#lib/docs-nav/connections.ts';
   const kept = example.rows.filter((row) => row.output !== null);
   /** The start of a raw line: enough to show its vendor's format. */
   const excerpt = (raw: string) => (raw.length > 90 ? raw.slice(0, 90) + '…' : raw);
