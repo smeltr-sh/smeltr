@@ -164,6 +164,12 @@ const COVERED: &[&str] = &[
     "orphans removed under the table's own paths",
     "table maintenance off",
     "table not assigned",
+    "table page size",
+    "table page row limit",
+    "table page version v1",
+    "table page version v2",
+    "table dictionary",
+    "table statistics off",
     "table bloom filter ndv",
     "table bloom filter fpp",
     "table bloom filter max bytes",
@@ -1557,6 +1563,7 @@ impl Asked {
 
 /// Writes enough rows for the size properties to take effect, and holds the files to the properties the table sets:
 /// - row groups and files end near their target sizes;
+/// - pages, dictionaries and statistics are as `laid_out_as_asked` checks;
 /// - a bloom filter is no larger than its false positive rate and distinct values call for, and no larger than its limit
 ///   in bytes;
 /// - a higher compression level makes smaller files of the same rows.
@@ -1616,6 +1623,36 @@ fn files_as_asked(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resu
     }
     reached.push("table row group size".into());
     reached.push("table target file size".into());
+
+    let version = *rng.pick(&["v1", "v2"]);
+    let (key, limit, page) = match rng.chance(2) {
+        true => (
+            "write.parquet.page-size-bytes",
+            *rng.pick(&["8192", "32768"]),
+            "table page size",
+        ),
+        false => (
+            "write.parquet.page-row-limit",
+            *rng.pick(&["200", "500"]),
+            "table page row limit",
+        ),
+    };
+    let properties = [
+        (key, limit),
+        ("write.parquet.page-version", version),
+        ("write.parquet.dict-size-bytes", "8192"),
+        ("write.parquet.dict-encoding-enabled.column.msg", "false"),
+        ("write.parquet.stats-enabled.column.id", "false"),
+    ]
+    .map(|(key, value)| (key, value.to_string()));
+    let asked = Asked::written(w, &columns, location, &properties, &rows)?;
+    for (uri, bytes) in (asked.objects(w)?.iter()).filter(|(uri, _)| uri.ends_with(".parquet")) {
+        laid_out_as_asked(bytes, &asked.table()?.properties).map_err(|e| format!("{uri}: {e}, of {properties:?}"))?;
+    }
+    reached.push(page.into());
+    reached.push(format!("table page version {version}"));
+    reached.push("table dictionary".into());
+    reached.push("table statistics off".into());
 
     // A filter sized for 100 values is half as large at this rate as at Iceberg's default one.
     let (sizing, bloom) = if rng.chance(2) {
@@ -2117,6 +2154,55 @@ fn written_as_asked(bytes: &[u8], properties: &BTreeMap<String, String>) -> Resu
                     return Err(format!(
                         "{path}'s filter is {bytes} bytes, and the table asks at most {most}"
                     ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Err when the data file `bytes` is not laid out as the table's `write.parquet.*` properties ask. It is as asked when:
+/// - each data page is at most twice the size asked, plus a row, and holds at most twice the rows asked;
+/// - each data page is of the version asked;
+/// - each dictionary is at most twice the size asked;
+/// - a column that turns off dictionaries or statistics has none.
+fn laid_out_as_asked(bytes: &[u8], properties: &BTreeMap<String, String>) -> Result<(), String> {
+    use ::parquet::column::page::Page;
+    use ::parquet::file::reader::{FileReader, SerializedFileReader};
+    let property = |key: &str| properties.get(&format!("write.parquet.{key}")).map(String::as_str);
+    let most = |key: &str| property(key).map_or(usize::MAX, |v| 2 * v.parse::<usize>().unwrap());
+    // A page just short of its size takes one more batch, which ends with the row that passes the size.
+    let page_bytes = most("page-size-bytes").saturating_add(1024);
+    let page_rows = most("page-row-limit");
+    let dictionary_bytes = most("dict-size-bytes");
+    let file =
+        SerializedFileReader::new(tokio_util::bytes::Bytes::copy_from_slice(bytes)).map_err(|e| e.to_string())?;
+    for group in 0..file.num_row_groups() {
+        let group = file.get_row_group(group).map_err(|e| e.to_string())?;
+        for (i, column) in group.metadata().columns().iter().enumerate() {
+            let path = column.column_path().string();
+            let off = |key: &str| property(&format!("{key}.column.{path}")) == Some("false");
+            if off("stats-enabled") != column.statistics().is_none() {
+                return Err(format!("{path}'s statistics are {:?}", column.statistics()));
+            }
+            for page in group.get_column_page_reader(i).map_err(|e| e.to_string())? {
+                let page = page.map_err(|e| e.to_string())?;
+                let (size, rows) = (page.buffer().len(), page.num_values() as usize);
+                let version = match page {
+                    Page::DictionaryPage { .. } if off("dict-encoding-enabled") => {
+                        return Err(format!("{path} has a dictionary, and the table turns it off"));
+                    }
+                    Page::DictionaryPage { .. } if size > dictionary_bytes => {
+                        return Err(format!(
+                            "{path}'s dictionary is {size} bytes, past twice the size asked"
+                        ));
+                    }
+                    Page::DictionaryPage { .. } => continue,
+                    Page::DataPage { .. } => "v1",
+                    Page::DataPageV2 { .. } => "v2",
+                };
+                if size > page_bytes || rows > page_rows || version != property("page-version").unwrap_or("v1") {
+                    return Err(format!("{path} has a {version} page of {rows} rows and {size} bytes"));
                 }
             }
         }

@@ -2349,7 +2349,7 @@ mod tests {
 
         let mut writer = parquet::FileWriter::open(
             &schema,
-            &parquet::WriteOptions::from(crate::io::settings::Compression::None),
+            &::parquet::file::properties::WriterProperties::from(crate::io::settings::Compression::None),
         );
         writer.write(&rows);
         let (bytes, footer) = writer.finish();
@@ -2541,7 +2541,7 @@ mod tests {
         assert_eq!(partition.path, ["p=x"]);
         assert_eq!(partition.values, [("p".to_string(), "x".to_string())]);
 
-        let options = parquet::WriteOptions::from(crate::io::settings::Compression::None);
+        let options = ::parquet::file::properties::WriterProperties::from(crate::io::settings::Compression::None);
         let mut writer = parquet::FileWriter::of_partition(&schema, &options, &partition.values);
         writer.write(&rows);
         let (bytes, footer) = writer.finish();
@@ -2602,7 +2602,7 @@ mod tests {
         };
         let partition = partitioner.partition(&owned).unwrap();
         assert_eq!(partition.path, ["p=x"]);
-        let options = parquet::WriteOptions::from(crate::io::settings::Compression::None);
+        let options = ::parquet::file::properties::WriterProperties::from(crate::io::settings::Compression::None);
         let mut writer = parquet::FileWriter::of_partition(&schema, &options, &partition.values);
         writer.write(&rows);
         let (bytes, _) = writer.finish();
