@@ -16,10 +16,10 @@
 //! A statement runs on a thread of its own, which holds the driver until it answers, so a poll that outlasts the
 //! reader's timeout leaves the reader free and is picked up by a later call.
 //!
-//! With a position, the statement's rows reach the source in pieces while the statement still runs, so they are handed
-//! out while the database sends the rest. A statement that ends early loses nothing: the next one starts after the last
-//! row handed out. Without a position, a statement that ends early must be run again from its start, so its rows reach
-//! the source as one piece, once it has them all.
+//! With a position that has a column other than text, the statement's rows reach the source in pieces while the
+//! statement still runs, so they are handed out while the database sends the rest. A statement that ends early loses
+//! nothing: the next one starts after the last row handed out. Any other statement that ends early must be run again
+//! from its start, so its rows reach the source as one piece, once it has them all.
 //!
 //! When a poll comes back full, the next starts at once, so the database reads the next rows while this poll's last
 //! rows are handed out.
@@ -126,8 +126,9 @@ struct Handed {
 /// How a statement's rows reach the source while it runs.
 #[derive(Clone)]
 struct Pieces {
-    /// The columns of the source's position. A piece ends only where they change, so the next statement, which starts
-    /// after a piece's last row, skips no row that shares that row's position.
+    /// The columns of the source's position. A piece ends only where one that is not text changes, so the next
+    /// statement, which starts after a piece's last row, skips no row that the database treats as at the same
+    /// position.
     position: Vec<String>,
     /// One permit: a piece keeps it until the source takes the piece.
     room: Arc<Semaphore>,
@@ -262,9 +263,9 @@ impl Attempt {
             return Ok(());
         };
         let bytes = self.grant.bytes() - self.base;
-        if (self.read.rows.len() < self.limits.rows && bytes < self.limits.bytes)
-            || self.position.iter().all(|i| last[*i] == next[*i])
-        {
+        // The database may treat two different texts as equal, such as `a` and `A`, so a change of text proves nothing.
+        let moved = |i: &usize| !matches!(next[*i], Value::Str(_)) && last[*i] != next[*i];
+        if (self.read.rows.len() < self.limits.rows && bytes < self.limits.bytes) || !self.position.iter().any(moved) {
             return Ok(());
         }
         let room = pieces.room.clone().acquire_owned().await.map_err(|_| Failed::Stopped)?;
@@ -1821,6 +1822,29 @@ mod tests {
         assert!(read_as_driver(&handed, rows, Ok(())).is_err());
         assert!(matches!(handed.give_back().2, Some(Failed::Stopped)));
         assert!((2..=6).contains(&taking.join().unwrap()));
+    }
+
+    #[test]
+    fn a_piece_never_ends_between_texts_the_database_may_hold_equal() {
+        let rows = || vec![row(1, "a"), row(1, "A"), row(2, "A"), row(2, "b")];
+        let pieces = |columns: &[&str]| {
+            let driver = Scripted::default();
+            driver.answer(COLUMNS, rows());
+            let position = Position {
+                columns: columns.iter().map(|c| c.to_string()).collect(),
+                settle_secs: None,
+                start: Start::Beginning,
+            };
+            let mut s = source(&driver, Mode::Incrementing(position), 100);
+            s.piece.rows = 1;
+            let mut sizes = Vec::new();
+            while sizes.iter().sum::<usize>() < rows().len() {
+                sizes.push(poll(&mut s, 10).len());
+            }
+            sizes
+        };
+        assert_eq!(pieces(&["name"]), [4], "text alone: the result goes out whole");
+        assert_eq!(pieces(&["id", "name"]), [2, 2], "only where the number changes");
     }
 
     #[test]
