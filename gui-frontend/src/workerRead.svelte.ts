@@ -27,7 +27,7 @@ export class WorkerRead {
   running = $derived(this.capture.session !== '' && !this.capture.status?.done);
   #started = 0;
   /** How long the read may take. */
-  #secs = 0;
+  #secs: number;
   /** The session whose answer was read: a status polled again is not read twice. */
   #read = '';
 
@@ -35,8 +35,9 @@ export class WorkerRead {
   #name: string;
 
   /** `took` takes what a read found, and answers whether it found anything. */
-  constructor(name: string, took: (status: CaptureStatus, on: ReadOn) => boolean) {
+  constructor(name: string, secs: number, took: (status: CaptureStatus, on: ReadOn) => boolean) {
     this.#name = name;
+    this.#secs = secs;
     groupToAsk((g) => (this.group = g));
     onDestroy(() => this.capture.destroy());
     $effect(() => {
@@ -64,8 +65,8 @@ export class WorkerRead {
     });
   }
 
-  /** Reads `source`, at most `maxMatches` records of it, for at most `deadlineSecs`. */
-  async start(source: SourceDto, maxMatches: number, deadlineSecs: number) {
+  /** Reads `source`, at most `maxMatches` records of it. */
+  async start(source: SourceDto, maxMatches: number) {
     this.error = '';
     this.failed = null;
     await this.capture.discard();
@@ -74,7 +75,6 @@ export class WorkerRead {
       return;
     }
     this.#started = performance.now();
-    this.#secs = deadlineSecs;
-    await this.capture.start({ group: this.group, source, maxMatches, deadlineSecs });
+    await this.capture.start({ group: this.group, source, maxMatches, deadlineSecs: this.#secs });
   }
 }

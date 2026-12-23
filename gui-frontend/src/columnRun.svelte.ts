@@ -30,7 +30,7 @@ export class ColumnRun extends WorkerRead {
 
   /** `found` gives the columns to show of those read, and takes them into the source. */
   constructor(name: string, found: (columns: SqlColumn[]) => SqlColumn[]) {
-    super(name, (status, on) => {
+    super(name, RUN_SECS, (status, on) => {
       if (!status.sql) return false;
       const columns = found(status.sql.columns);
       this.columns = columns;
@@ -52,6 +52,6 @@ export class ColumnRun extends WorkerRead {
     this.ran = null;
     this.columns = [];
     this.#of = of;
-    await this.start(source, RUN_ROWS, RUN_SECS);
+    await this.start(source, RUN_ROWS);
   }
 }

@@ -16,7 +16,7 @@
   let asked = $state('');
   let server = $derived(JSON.stringify([value.host, value.port]));
 
-  const read = new WorkerRead('Get key', ({ hostKey }) => {
+  const read = new WorkerRead('Get key', ANSWER_SECS, ({ hostKey }) => {
     if (hostKey && asked === server) {
       offered = hostKey;
       value.hostKey = hostKey.key;
@@ -27,8 +27,7 @@
   function start() {
     asked = server;
     const { host, port } = $state.snapshot(value);
-    const source = { id: 'host-key', type: 'sftp' as const, host, port, username: '', hostKey: '' };
-    void read.start(source, 1, ANSWER_SECS);
+    void read.start({ id: 'host-key', type: 'sftp', host, port, username: '', hostKey: '' }, 1);
   }
 </script>
 
