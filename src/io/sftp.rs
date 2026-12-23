@@ -22,7 +22,7 @@ use object_store::{
     RenameTargetMode,
 };
 use russh::client;
-use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::keys::{Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
@@ -30,6 +30,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
 use super::IoError;
+use crate::heartbeat::HostKey;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{SftpCredential, SftpStore};
 
@@ -78,14 +79,61 @@ struct Connection {
     sftp: SftpSession,
 }
 
-/// Accepts only the server whose key was pinned.
-struct Pinned(PublicKey);
+/// Accepts only the server whose key was pinned, before anything signs in. With no key pinned, it accepts none.
+struct Pinned(Option<PublicKey>);
+
+/// Why no connection was made.
+#[derive(Debug)]
+enum Unconnected {
+    /// The server offered this key, which is not the one pinned.
+    OtherKey(PublicKey),
+    Failed(russh::Error),
+}
+
+impl From<russh::Error> for Unconnected {
+    fn from(e: russh::Error) -> Self {
+        Unconnected::Failed(e)
+    }
+}
 
 impl client::Handler for Pinned {
-    type Error = russh::Error;
+    type Error = Unconnected;
 
     async fn check_server_key(&mut self, offered: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
-        Ok(matches!(offered, PublicKeyOrCertificate::PublicKey { key, .. } if key.key_data() == self.0.key_data()))
+        match offered {
+            PublicKeyOrCertificate::PublicKey { key, .. } => {
+                if self
+                    .0
+                    .as_ref()
+                    .is_some_and(|pinned| pinned.key_data() == key.key_data())
+                {
+                    Ok(true)
+                } else {
+                    Err(Unconnected::OtherKey(key.clone()))
+                }
+            }
+            PublicKeyOrCertificate::Certificate(_) => Ok(false),
+        }
+    }
+}
+
+/// The key the server at `host` and `port` offers. It hangs up once it has the key, so nothing signs in. Blocking.
+pub(crate) fn server_key(host: &str, port: u16) -> Result<HostKey, String> {
+    let runtime = super::objects::runtime().map_err(|e| e.to_string())?;
+    let connected = runtime.block_on(async {
+        let connecting = client::connect(Arc::default(), (host, port), Pinned(None));
+        tokio::time::timeout(CONNECT_TIMEOUT, connecting).await
+    });
+    match connected {
+        Ok(Err(Unconnected::OtherKey(key))) => Ok(HostKey {
+            key: PublicKey::from(key.key_data().clone())
+                .to_openssh()
+                .map_err(|e| e.to_string())?,
+            fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+        }),
+        Ok(Err(Unconnected::Failed(e))) => Err(format!("{host}:{port}: {e}")),
+        Ok(Ok(_)) => Err(format!("{host}:{port} offered no host key")),
+        Err(_) => Err(format!("{host}:{port}: no connection within {CONNECT_TIMEOUT:?}")),
     }
 }
 
@@ -260,12 +308,16 @@ impl Inner {
             },
             ..client::Config::default()
         });
-        let pinned = Pinned(self.host_key.clone());
+        let pinned = Pinned(Some(self.host_key.clone()));
         let mut ssh = client::connect(config, (self.host.as_str(), self.port), pinned)
             .await
             .map_err(|e| match e {
-                russh::Error::UnknownKey => "the server's host key is not the one configured".to_string(),
-                e => e.to_string(),
+                Unconnected::OtherKey(offered) => format!(
+                    "the server's host key is not the one configured. It offered {} {}",
+                    offered.algorithm(),
+                    offered.fingerprint(HashAlg::Sha256)
+                ),
+                Unconnected::Failed(e) => e.to_string(),
             })?;
         let (signed_in, what) = match &self.credential {
             Credential::Password(password) => (ssh.authenticate_password(&self.username, password).await, "password"),
@@ -770,7 +822,7 @@ fn temporary(path: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use object_store::ObjectStoreExt;
     use russh_sftp::extensions::POSIX_RENAME;
@@ -792,6 +844,108 @@ mod tests {
         assert_eq!(remote("", "a/b.log"), "a/b.log");
         assert_eq!(remote("/srv/logs", ""), "/srv/logs");
         assert_eq!(remote("", ""), ".");
+    }
+
+    /// The key [`ssh_server`] offers, and its fingerprint as `ssh-keygen -lf` prints it.
+    pub(crate) const SERVER_KEY: &str = include_str!("../../tests/live/sftp/ssh_host_ed25519_key.pub");
+    pub(crate) const SERVER_FINGERPRINT: &str = "SHA256:mB6V2jTbOuDYCXlsusihr+fEelu7VVlr2+RYnLiZTEE";
+
+    /// Refuses every sign-in, and records each one tried.
+    struct Doorman(Arc<Mutex<Vec<String>>>);
+
+    impl russh::server::Handler for Doorman {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, user: &str) -> Result<russh::server::Auth, russh::Error> {
+            self.0.lock().push(user.to_string());
+            Ok(russh::server::Auth::reject())
+        }
+
+        async fn auth_password(&mut self, user: &str, _: &str) -> Result<russh::server::Auth, russh::Error> {
+            self.0.lock().push(user.to_string());
+            Ok(russh::server::Auth::reject())
+        }
+    }
+
+    /// An SSH server on a port of this host that offers [`SERVER_KEY`] until the runtime is dropped, and the sign-ins
+    /// tried on it.
+    pub(crate) fn ssh_server() -> (tokio::runtime::Runtime, u16, Arc<Mutex<Vec<String>>>) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let key = include_str!("../../tests/live/sftp/ssh_host_ed25519_key");
+        let config = Arc::new(russh::server::Config {
+            keys: vec![russh::keys::decode_secret_key(key, None).unwrap()],
+            ..Default::default()
+        });
+        let tried = Arc::new(Mutex::new(Vec::new()));
+        let doorman = tried.clone();
+        runtime.spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let served = russh::server::run_stream(config.clone(), stream, Doorman(doorman.clone()));
+                tokio::spawn(async move { served.await?.await });
+            }
+        });
+        (runtime, port, tried)
+    }
+
+    /// Lists a store on `port` that pins `host_key`, and answers why it could not.
+    fn refusal(port: u16, host_key: &str) -> String {
+        let store = SftpStore {
+            directory: String::new(),
+            access: crate::io::settings::SftpAccess {
+                host: "127.0.0.1".to_string(),
+                port,
+                username: "smeltr".to_string(),
+                credential: SftpCredential::Password(crate::io::secrets::tests::stored("password", 1)),
+                host_key: host_key.to_string(),
+            },
+        };
+        let secrets = crate::io::secrets::tests::held(&[("password", 1, "wrong")]);
+        let store = Sftp::new(&store, "", false, &secrets).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime
+            .block_on(store.list_with_delimiter(None))
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn a_servers_key_is_read_without_signing_in() {
+        let (_runtime, port, tried) = ssh_server();
+        let offered = server_key("127.0.0.1", port).unwrap();
+        let pinned = host_key(SERVER_KEY).unwrap();
+        assert_eq!(host_key(&offered.key).unwrap().key_data(), pinned.key_data());
+        assert_eq!(offered.key.split_whitespace().count(), 2, "{:?}", offered.key);
+        assert_eq!(offered.fingerprint, SERVER_FINGERPRINT);
+        assert!(tried.lock().is_empty());
+
+        assert!(refusal(port, &offered.key).contains("refused the password"));
+        assert!(!tried.lock().is_empty(), "the key read is one a store connects with");
+    }
+
+    /// The refusal names the key the server offered, so an administrator can compare it with the server's own.
+    #[test]
+    fn a_server_with_another_key_is_refused_by_name_before_signing_in() {
+        let (_runtime, port, tried) = ssh_server();
+        let error = refusal(port, KEY);
+        let offered = format!("It offered ssh-ed25519 {SERVER_FINGERPRINT}");
+        assert!(
+            error.contains("is not the one configured") && error.contains(&offered),
+            "{error}"
+        );
+        assert!(tried.lock().is_empty());
+    }
+
+    #[test]
+    fn a_servers_key_that_cannot_be_read_says_where() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let error = server_key("127.0.0.1", port).unwrap_err();
+        assert!(error.starts_with(&format!("127.0.0.1:{port}: ")), "{error}");
     }
 
     /// A server that holds a file at every path until it is removed, and records what it is asked to do.
@@ -896,7 +1050,7 @@ mod tests {
         let other =
             host_key("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC other").unwrap();
         let accepts = |offered: PublicKey| {
-            let mut handler = Pinned(pinned.clone());
+            let mut handler = Pinned(Some(pinned.clone()));
             let offered = PublicKeyOrCertificate::PublicKey {
                 key: offered,
                 hash_alg: None,
@@ -905,7 +1059,7 @@ mod tests {
                 .build()
                 .unwrap()
                 .block_on(client::Handler::check_server_key(&mut handler, &offered))
-                .unwrap()
+                .unwrap_or(false)
         };
         assert!(accepts(pinned.clone()));
         assert!(!accepts(other));

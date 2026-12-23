@@ -54,21 +54,22 @@
       private key is an unencrypted RSA, ed25519 or ECDSA key in OpenSSH's format.
     </li>
     <li>
-      Have the server's public host key, as one line as OpenSSH writes it:
-      <code>ssh-ed25519 AAAA…</code>. It is in the server's
-      <code>/etc/ssh/ssh_host_ed25519_key.pub</code>. <code>ssh-keyscan</code> also prints it:
-      <pre><code>ssh-keyscan -t ed25519 sftp.example.com</code></pre>
-      Drop the host name its line starts with, and check the key against the server's file, since {' '}<code
-        >ssh-keyscan</code
-      > trusts the network it asks over.
+      Ask the server's administrator for the fingerprint of its host key, such as
+      <code>SHA256:…</code>. You compare it with the one the form shows.
     </li>
   </ul>
 
   <h2 id="example">Configure the source</h2>
   <p>
     In <a href="/docs/sources#create">Build → Routes</a>, choose <strong>+ Add source</strong>. Set
-    the server, username, base directory and input prefix. Verify the host key independently and pin
-    it in <code>hostKey</code>. Choose a password or private key for the account.
+    the server, username, base directory and input prefix. Choose a password or private key for the
+    account.
+  </p>
+  <p>
+    Under <strong>host key</strong>, choose <strong>Get key</strong>. A worker reads the key from
+    the server without signing in, and the form shows the key's fingerprint. Compare it with the one
+    from the server's administrator. If they differ, do not save. The worker may have reached
+    another server.
   </p>
   <p>
     This example signs in with a private key, reads one record per line from <code
@@ -105,9 +106,12 @@
   <dl>
     <dt><strong>the server's host key is not the one configured</strong></dt>
     <dd>
-      <code>hostKey</code> is not the key this server offers. Copy it again from the server's
-      <code>/etc/ssh/ssh_host_&lt;kind&gt;_key.pub</code>, of the kind you pin. A server whose key
-      was replaced needs the new one.
+      The source did not sign in. Ask the server's administrator whether the key was replaced, and
+      for the new key's fingerprint. If the key was replaced, open the source and choose <strong
+        >Get key</strong
+      >. If the form shows the administrator's fingerprint, save and deploy. If the key was not
+      replaced, or the fingerprints differ, do not accept the new key. Check that <code>host</code> names
+      the right server.
     </dd>
     <dt><strong>the server refused the password given for user …</strong></dt>
     <dd>
@@ -223,6 +227,10 @@
     The source connects only to the server holding the key in <code>hostKey</code>, and asks the
     server for a key of that kind only, so a server holding keys of several kinds shows the one
     pinned. The source refuses a server offering any other key before it signs in.
+  </p>
+  <p>
+    To set <code>hostKey</code> without the form, copy a key from one of the server's
+    <code>/etc/ssh/ssh_host_*_key.pub</code> files.
   </p>
 
   <h2 id="when-it-reads">When it reads a file</h2>

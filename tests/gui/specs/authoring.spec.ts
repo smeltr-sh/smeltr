@@ -4740,6 +4740,28 @@ test('A10: an SFTP destination is added from its form and saved as the leader ac
   );
 });
 
+// A10, sources and destinations from a form. An SFTP server's host key is read by a worker, which needs only the
+// server's address: no user and no password.
+test('A10: an SFTP host key is asked of the server, and a server that cannot be reached says why', async ({
+  admin,
+  leader,
+  api,
+  fleet,
+}) => {
+  await fleet.startWorker(leader, api, 'default', 'w1');
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'SFTP', exact: true }).click();
+  const get = dialog.getByRole('button', { name: 'Get key', exact: true });
+  await expect(get).toBeDisabled();
+  await dialog.getByRole('textbox', { name: /^host(?! key)/ }).fill('127.0.0.1');
+  await dialog.getByRole('spinbutton', { name: /^port/ }).fill('1');
+  await get.click();
+  await expect(dialog.getByRole('alert')).toContainText('127.0.0.1:1: ', { timeout: 90_000 });
+  await expect(dialog.getByRole('textbox', { name: /^host key/ })).toHaveValue('');
+});
+
 // A10, a secret a form needs is made from its picker, and each picker offers only the secrets that fit it: a
 // password is not offered a private key, nor a private key a password.
 test('A10: an SFTP password is added from its picker, which offers no private key', async ({

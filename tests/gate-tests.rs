@@ -2635,6 +2635,34 @@ fn an_administrators_key_changes_things_as_its_account() {
     assert_eq!(put["actor_id"], id.as_str());
 }
 
+/// An SFTP source that names no host key yet is captured for the key its server offers. That signs in to nothing, so it
+/// needs a server and no more, where any other capture needs a source a save would take.
+#[test]
+fn an_sftp_server_s_key_is_asked_for_with_its_address_alone() {
+    let leader = start("captures-host-key");
+    let op = operator(&leader);
+    let ask = |host: &str, port: u32, host_key: &str| {
+        let source = serde_json::json!({
+            "id": "drop", "type": "sftp", "host": host, "port": port, "username": "", "hostKey": host_key,
+        });
+        leader.post_as(
+            &op,
+            "/api/captures",
+            serde_json::json!({ "group": "default", "source": source }),
+        )
+    };
+    let (status, body) = ask("sftp.example.com", 2222, "");
+    assert_eq!(status, 200, "{body}");
+    for (host, port, why) in [("", 22, "names no `host`"), ("sftp.example.com", 0, "`port` 0")] {
+        let (status, body) = ask(host, port, "");
+        assert_ne!(status, 200);
+        assert!(body.to_string().contains(why), "{body}");
+    }
+    let (status, body) = ask("sftp.example.com", 22, "not a key");
+    assert_ne!(status, 200);
+    assert!(body.to_string().contains("names no `username`"), "{body}");
+}
+
 /// Every audited action on a capture says what was captured, with the capture's id in a field of its own, so its start
 /// and its end are told as one capture's.
 #[test]

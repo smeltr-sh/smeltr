@@ -127,6 +127,9 @@ pub struct CaptureStatus {
     /// reads no Avro.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     avro: Vec<crate::heartbeat::AvroField>,
+    /// The key the server of an SFTP source that names none offered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_key: Option<crate::heartbeat::HostKey>,
 }
 
 /// One worker in a capture, and where it stands.
@@ -200,6 +203,7 @@ struct Session {
     one_worker: bool,
     sql: Option<crate::heartbeat::SqlRun>,
     avro: Vec<crate::heartbeat::AvroField>,
+    host_key: Option<crate::heartbeat::HostKey>,
     /// Set on records a person pasted rather than captured ([`Captures::hold`]).
     pasted: Option<Pasted>,
     /// What it holds of the leader's capture memory: all it may grow to while it runs, then what it holds
@@ -257,6 +261,7 @@ impl Session {
             one_worker: false,
             sql: None,
             avro: Vec::new(),
+            host_key: None,
             pasted: None,
             memory: MemoryGrant::nothing(),
         }
@@ -440,6 +445,7 @@ impl Session {
             truncated: self.truncated,
             sql: self.sql.clone(),
             avro: self.avro.clone(),
+            host_key: self.host_key.clone(),
         }
     }
 }
@@ -804,6 +810,9 @@ impl Captures {
             if !report.avro.is_empty() {
                 session.avro = report.avro;
             }
+            if report.host_key.is_some() {
+                session.host_key = report.host_key;
+            }
         }
         if let Some(reason) = report.finished {
             session.answered.insert(report.worker_id.clone());
@@ -1059,6 +1068,7 @@ mod tests {
             finished: None,
             sql: None,
             avro: Vec::new(),
+            host_key: None,
         }
     }
 
@@ -1286,6 +1296,22 @@ mod tests {
         let status = captures.status("s1").unwrap();
         assert!(status.done, "the one worker it waits for has answered");
         assert_eq!(status.sql, Some(run));
+    }
+
+    /// The key an SFTP server offered is what the form that asked for it reads, and a later report without it keeps it.
+    #[test]
+    fn a_reported_host_key_is_in_the_status() {
+        let captures = one_worker_capture();
+        let key = crate::heartbeat::HostKey {
+            key: "ssh-ed25519 AAAA".to_string(),
+            fingerprint: "SHA256:abc".to_string(),
+        };
+        captures.record(CaptureReport {
+            host_key: Some(key.clone()),
+            ..numbered("s1", "w1", 1, &[])
+        });
+        captures.record(numbered("s1", "w1", 2, &[]));
+        assert_eq!(captures.status("s1").unwrap().host_key, Some(key));
     }
 
     /// A deployed single-worker source is read only by the worker that holds it, so that worker captures it, whoever

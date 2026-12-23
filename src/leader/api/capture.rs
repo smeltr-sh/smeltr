@@ -178,6 +178,10 @@ async fn open_capture(
             invalid.retain(|e| e.field != Some("query"));
         }
     }
+    // A read of an SFTP server's host key signs in to nothing, so only `host` and `port` must be valid.
+    if source.kind.keyless_server().is_some() {
+        invalid.retain(|e| matches!(e.field, Some("host" | "port")));
+    }
     if !invalid.is_empty() {
         return Err(Refusal::invalid(
             invalid.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "),
