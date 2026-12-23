@@ -519,9 +519,12 @@ pub(crate) fn run_and_encode(
         let set = placed.set(&dests, &egress);
         let encoder = tag_or_not(&tagged, &plain, &marked, row);
         let Reached { reads, id_fields } = &placed.reached[set as usize];
-        let [bloom_filters, sort_order] =
-            (plan.column_list_slots).map(|slot| slot.and_then(|slot| read_texts(&batch, slot, row)).unwrap_or_default());
-        let listed = ListedColumns { bloom_filters, sort_order };
+        let [bloom_filters, sort_order] = (plan.column_list_slots)
+            .map(|slot| slot.and_then(|slot| read_texts(&batch, slot, row)).unwrap_or_default());
+        let listed = ListedColumns {
+            bloom_filters,
+            sort_order,
+        };
         let mut out = EncodedRecord {
             set,
             placements: plan

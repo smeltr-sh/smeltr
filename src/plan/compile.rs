@@ -2604,9 +2604,7 @@ impl Compiler<'_> {
             Some(names) => self.listed_columns.extend(names),
             None => self.err(
                 Some(id),
-                format!(
-                    "`{name}` takes a list of field names written in quotes, such as `[\"src_ip\", \"dst_ip\"]`"
-                ),
+                format!("`{name}` takes a list of field names written in quotes, such as `[\"src_ip\", \"dst_ip\"]`"),
             ),
         }
     }
@@ -5085,6 +5083,36 @@ mod tests {
                 why.contains("takes a list of field names written in quotes"),
                 "{refused}: {why}"
             );
+        }
+    }
+
+    /// `__destination.sortOrder` is held to the same rules, and names a field that is true or false too.
+    #[test]
+    fn a_sort_order_is_a_list_of_fields_of_the_final_record_written_out_in_the_code() {
+        let check = |value: &str| {
+            let body = format!(
+                r#"s = "x"; ok = true; l = ["x"]; source = {{ ip: "10.0.0.1" }}; __destination.sortOrder = {value};"#
+            );
+            let errors = compile(&code_pipeline(&body), &SourceMeta::KAFKA).err()?;
+            Some(errors.into_iter().map(|e| e.message).collect::<Vec<_>>().join("; "))
+        };
+        assert_eq!(check(r#"["source.ip", "ok", "s"]"#), None);
+        for (value, why) in [
+            (
+                "[s]",
+                "`__destination.sortOrder` takes a list of field names written in quotes",
+            ),
+            (
+                r#"["host"]"#,
+                "`__destination.sortOrder` names `host`, which is not a field of the pipeline's record",
+            ),
+            (
+                r#"["s", "l"]"#,
+                "`__destination.sortOrder` names `l`, which is not text",
+            ),
+        ] {
+            let said = check(value).unwrap_or_else(|| panic!("{value} is taken"));
+            assert!(said.contains(why), "{value}: {said}");
         }
     }
 

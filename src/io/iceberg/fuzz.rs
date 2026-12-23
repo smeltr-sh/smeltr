@@ -28,7 +28,7 @@
 //! when its seeds leave anything in `COVERED` unreached.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -80,6 +80,9 @@ const COVERED: &[&str] = &[
     "tables named",
     "table named as the default",
     "bloom filters named",
+    "sort order named",
+    "second sort order named",
+    "sort order named on an open table",
     "named table refused",
     "named table closed and opened again",
     "open record, other keys Column(\"rest\")",
@@ -2061,7 +2064,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             runtime.clone(),
         );
         let (opened, asked) = (opened.clone(), asked.clone());
-        move |table: &str, _: &DataType, bloom_filters: &BTreeSet<String>| {
+        move |table: &str, _: &DataType, listed: &ListedColumns| {
             asked.lock().push(table.to_string());
             let (fake, store) = (opened.lock().entry(table.to_string()))
                 .or_insert_with(|| (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new())))
@@ -2076,7 +2079,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                     auto_create: table != "gone",
                     ..config.changes
                 },
-                bloom_filters: bloom_filters.clone(),
+                listed: listed.clone(),
                 ..config.clone()
             };
             let committer = committer(&config, &d, &secrets, &record, &store, &runtime)?;
@@ -2099,8 +2102,9 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
     );
     // The rows each table must hold, by id.
     let mut taken: BTreeMap<String, BTreeMap<i64, BTreeMap<String, Val>>> = BTreeMap::new();
-    // The bloom filters each table's rows name.
+    // The bloom filters each table's rows name, and the first sort order.
     let mut filters: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut orders: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let filterable: Vec<&String> = (leaves.iter())
         .filter(|(_, kind)| ["str", "i64", "f64", "datetime", "duration", "bytes"].contains(kind))
         .map(|(leaf, _)| leaf)
@@ -2136,14 +2140,27 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
         for (row, name) in rows.iter_mut().zip(named) {
             if rng.chance(3) {
                 let table = name.clone().unwrap_or_else(|| config.table.name.clone());
-                let held = filters.entry(table).or_default();
+                let held = filters.entry(table.clone()).or_default();
                 // A file written before a filter was added lacks it, so only the batch each table opens for adds any.
                 let mut named: Vec<String> = held.iter().cloned().collect();
                 if batch == 1 {
                     named = (0..rng.below(4)).map(|_| rng.pick(&filterable).to_string()).collect();
                     held.extend(named.iter().cloned());
                 }
-                row.bloom_filters = Some(named.into());
+                // Repeats aside: a column twice in an order sorts nothing more.
+                let mut sort_order: Vec<String> =
+                    (0..rng.below(3)).map(|_| rng.pick(&filterable).to_string()).collect();
+                sort_order.dedup();
+                if !sort_order.is_empty() {
+                    let first = orders.entry(table).or_insert_with(|| sort_order.clone());
+                    if *first != sort_order {
+                        reached.push("second sort order named".into());
+                    }
+                }
+                row.listed = Some(Arc::new(ListedColumns {
+                    bloom_filters: named,
+                    sort_order,
+                }));
             }
             row.placement = name;
             row.record_of = Some(RecordOf::Route(0));
@@ -2155,12 +2172,18 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             return Err(format!("batch {batch}: refused rows {got:?}, not {refused:?}"));
         }
         let deadline = Instant::now() + Duration::from_secs(60);
-        while !dest
-            .poll_completions()
-            .map_err(|e| format!("not landed: {e:?}"))?
-            .iter()
-            .any(|c| c.batch == batch)
-        {
+        loop {
+            match dest.poll_completions() {
+                Ok(done) if done.iter().any(|c| c.batch == batch) => break,
+                Ok(_) => {}
+                // The rows gave an open table its order, so they are sent again.
+                Err(e) if e.message.contains("the table's sort order changed") => {
+                    crate::fake::hand_over(&dest, batch, &rows)
+                        .map_err(|e| format!("batch {batch} not sent again: {e:?}"))?;
+                    reached.push("sort order named on an open table".into());
+                }
+                Err(e) => return Err(format!("not landed: {e:?}")),
+            }
             if Instant::now() > deadline {
                 return Err(format!("batch {batch} never landed"));
             }
@@ -2184,8 +2207,17 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             .cloned()
             .ok_or(format!("{table} was not opened"))?;
         check_table(&fake, &store, runtime, leaves, &[], rows, reached).map_err(|e| format!("table {table}: {e}"))?;
-        let asked = fake.lock().table.clone().expect("created above").properties;
-        let held: BTreeSet<String> = (asked.iter())
+        let table_now = fake.lock().table.clone().expect("created above");
+        if let Some(order) = orders.remove(table) {
+            let named = super::super::sort::ascending(&order, table_now.schema().expect("a schema"))?;
+            if !super::super::sort::is_default(&table_now, &named) {
+                return Err(format!(
+                    "table {table} is not sorted by {order:?}, the first order its rows named"
+                ));
+            }
+            reached.push("sort order named".into());
+        }
+        let held: BTreeSet<String> = (table_now.properties.iter())
             .filter_map(|(key, on)| Some(key.strip_prefix(BLOOM_FILTER).filter(|_| on == "true")?.to_string()))
             .collect();
         let named = filters.remove(table).unwrap_or_default();
@@ -3020,7 +3052,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             maintain_table: seed % 10 != 6,
         },
         count_distinct_values: seed % 9 != 4,
-        bloom_filters: Default::default(),
+        listed: Default::default(),
     };
     let mut d = DestinationConfig {
         id: crate::core::id::DestId::new(0),

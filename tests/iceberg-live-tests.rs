@@ -13,6 +13,7 @@ use crate::harness;
 use crate::harness::iceberg_read_back::{self, ReadBack};
 use crate::live;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::cast::AsArray;
@@ -24,7 +25,7 @@ use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, IcebergTable, SecretRef, TableChanges,
 };
-use smeltr::io::{Destination, OwnedRecord};
+use smeltr::io::{Destination, ListedColumns, OwnedRecord};
 use smeltr::plan::compile::Plan;
 
 use live::{POLARIS_BUCKET as BUCKET, Polaris};
@@ -45,7 +46,7 @@ fn open(
         other_keys: Default::default(),
         changes: TableChanges::ALL,
         count_distinct_values: true,
-        bloom_filters: Default::default(),
+        listed: Default::default(),
         table: IcebergTable {
             catalog: polaris.catalog(),
             warehouse: Some(live::POLARIS_CATALOG.to_string()),
@@ -292,7 +293,10 @@ fn live_a_table_carries_the_bloom_filters_its_rows_name() {
     let mut d = open(&polaris, writer, &namespace, "searched", &[], 2, &plan);
     let mut batch = |batch: u64, filters: &[&str], text: &str| {
         let mut rows = rows(&plan, &[text]);
-        rows[0].bloom_filters = Some(filters.iter().map(|f| f.to_string()).collect());
+        rows[0].listed = Some(Arc::new(ListedColumns {
+            bloom_filters: filters.iter().map(|f| f.to_string()).collect(),
+            sort_order: Vec::new(),
+        }));
         deliver(d.as_mut(), batch, rows);
         let table = polaris.table(std::slice::from_ref(&namespace), "searched");
         let properties = table["metadata"]["properties"].as_object().unwrap().clone();
@@ -926,4 +930,64 @@ fn live_twenty_workers_each_add_a_column_at_once() {
     let mut added: Vec<String> = (0..20).map(|i| format!("c{i}")).collect();
     added.sort();
     assert_eq!(names, added);
+}
+
+/// A role that only creates and writes tables may give one a sort order: as it creates the table, and later on a table
+/// that has none. Files written from then on are sorted, and Trino reads their rows.
+#[test]
+fn live_a_table_gets_the_sort_order_its_rows_name() {
+    let name = "live_a_table_gets_the_sort_order_its_rows_name";
+    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+        return;
+    };
+    let namespace = harness::unique("smeltr");
+    polaris.make_namespace(std::slice::from_ref(&namespace));
+    let plan = harness::compile_ok(vec![harness::code(
+        0,
+        "host: str; source: {ip: str}; Object.assign($, json(_raw));",
+    )]);
+    let listing = |order: &[&str], hosts: &[&str]| {
+        let texts: Vec<String> = (hosts.iter())
+            .map(|host| format!(r#"{{"host":"{host}","source":{{"ip":"10.0.0.1"}}}}"#))
+            .collect();
+        let mut rows = rows(&plan, &texts.iter().map(String::as_str).collect::<Vec<_>>());
+        for row in &mut rows {
+            row.listed = Some(Arc::new(ListedColumns {
+                bloom_filters: Vec::new(),
+                sort_order: order.iter().map(|c| c.to_string()).collect(),
+            }));
+        }
+        rows
+    };
+    // Each table's batches, with the order each names, and how many files are then of the table's order.
+    for (table, first) in [("created", &["source.ip", "host"][..]), ("given", &[])] {
+        let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
+        let mut d = open(&polaris, writer, &namespace, table, &[], 2, &plan);
+        deliver(d.as_mut(), 1, listing(first, &["c", "a", "b"]));
+        deliver(d.as_mut(), 2, listing(&["source.ip", "host"], &["f", "d", "e"]));
+
+        let metadata = polaris.table(std::slice::from_ref(&namespace), table);
+        let id = &metadata["metadata"]["default-sort-order-id"];
+        let order = (metadata["metadata"]["sort-orders"].as_array().unwrap().iter())
+            .find(|order| &order["order-id"] == id)
+            .expect("the default sort order");
+        assert_eq!(order["fields"].as_array().unwrap().len(), 2, "{table}: {order}");
+        let files = read_back(&polaris.s3, &metadata).files;
+        let marked = files
+            .iter()
+            .filter(|f| f.sort_order_id.map(i64::from) == id.as_i64())
+            .count();
+        assert_eq!(
+            (files.len(), marked),
+            (2, if first.is_empty() { 1 } else { 2 }),
+            "{table}"
+        );
+
+        let sql = format!("SELECT host FROM iceberg.\"{namespace}\".{table} ORDER BY host");
+        let read = live::trino_query(&trino, &sql).unwrap_or_else(|e| panic!("Trino reads {table}: {e}"));
+        let want: Vec<_> = ["a", "b", "c", "d", "e", "f"]
+            .map(|host| [serde_json::json!(host)])
+            .into();
+        assert_eq!(read, want, "{table}");
+    }
 }

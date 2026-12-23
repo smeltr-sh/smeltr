@@ -53,10 +53,9 @@ use super::statistics;
 use super::transform::{TablePartitioner, literal_of, murmur3_x86_32, partition_name, partition_term, result_type};
 use crate::core::column::DataType;
 use crate::heartbeat::TableKey;
-use crate::io::{IoError, ListedColumns};
 use crate::io::files::{
-    Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, ParquetFormat, Partition,
-    Reopen, Retry, Tables, Target, Writes, wait,
+    Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, ParquetFormat, Partition, Reopen,
+    Retry, Tables, Target, Writes, wait,
 };
 use crate::io::gzip::{Inflating, Wrap};
 use crate::io::objects::{self, Credentials, Location, Objects, RENEW_BEFORE, S3_SCHEMES, Signing, Store};
@@ -69,6 +68,7 @@ use crate::io::settings::{
 use crate::io::sort::SortOrder;
 use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUP_BYTES, not_evolved, sweep};
 use crate::io::vended::{self, Credential};
+use crate::io::{IoError, ListedColumns};
 use crate::memory_bank::MemoryGrant;
 use crate::plan::config::OtherKeys;
 
@@ -240,6 +240,7 @@ fn assemble(
             layout(&table, &record, &config)
         }
     });
+    let layout = layout(&committer, record, config).map_err(refused)?;
     let ask: Ask = Box::new({
         let (table, config) = (committer.clone(), config.clone());
         move |listed| {
@@ -248,7 +249,6 @@ fn assemble(
             WriteSettings::of(&held.fit.metadata.properties, &config).options
         }
     });
-    let layout = layout(&committer, record, config).map_err(refused)?;
     Ok(Target::new(
         layout,
         Some(reopen),
@@ -1070,9 +1070,7 @@ impl Committer for IcebergCommitter {
             ));
         }
         if reordered {
-            return Err(CommitError::Unfit(
-                "another writer changed the table's sort order".into(),
-            ));
+            return Err(CommitError::Unfit("the table's sort order changed".into()));
         }
         let snapshot = self.fit.write_snapshot(files).map_err(CommitError::Transient)?;
         let id = snapshot.snapshot_id;
@@ -1271,7 +1269,10 @@ impl IcebergCommitter {
             }
             // So that of two workers that give the table an order, the first to commit does.
             let first = vec![Requirement::DefaultSortOrderId(sort::default_id(table))];
-            Ok(Some((first, vec![Update::AddSortOrder(order), Update::SetDefaultSortOrder(-1)])))
+            Ok(Some((
+                first,
+                vec![Update::AddSortOrder(order), Update::SetDefaultSortOrder(-1)],
+            )))
         })?;
         if kept {
             tracing::warn!(name: "sort_order_kept", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?columns, "an Iceberg table keeps its own sort order, which is not the one its rows name");
@@ -1956,6 +1957,8 @@ mod tests {
         Dropped,
         /// The answer is a 409, as when another writer's commit came first, and the commit never lands.
         Refused,
+        /// The answer is a 403, and the commit never lands.
+        Denied,
         /// The commit is answered as landed, with the table as it was before.
         Ignored,
     }
@@ -2104,6 +2107,10 @@ mod tests {
                 let schema: Schema = serde_json::from_value(body["schema"].clone()).unwrap();
                 let mut spec: PartitionSpec = serde_json::from_value(body["partition-spec"].clone()).unwrap();
                 spec.spec_id = 0;
+                let order = match &body["write-order"] {
+                    Value::Null => json!({"order-id": 0, "fields": []}),
+                    order => order.clone(),
+                };
                 let format_version = (body["properties"]["format-version"].as_str().unwrap().parse()).unwrap();
                 let table = TableMetadata {
                     next_row_id: (format_version >= ROW_LINEAGE_VERSION).then_some(0),
@@ -2125,8 +2132,8 @@ mod tests {
                     // needs them to take the table.
                     other: BTreeMap::from([
                         ("last-updated-ms".into(), json!(0)),
-                        ("sort-orders".into(), json!([{"order-id": 0, "fields": []}])),
-                        ("default-sort-order-id".into(), json!(0)),
+                        ("sort-orders".into(), json!([order])),
+                        ("default-sort-order-id".into(), order["order-id"].clone()),
                     ]),
                 };
                 fake.table = Some(table.clone());
@@ -2163,6 +2170,7 @@ mod tests {
                 match fault {
                     Some(Fault::Dropped) => return (503, json!({})),
                     Some(Fault::Refused) => return (409, json!({"error": {"message": "another commit came first"}})),
+                    Some(Fault::Denied) => return (403, json!({"error": {"message": "not allowed"}})),
                     Some(Fault::Ignored) => {
                         return (200, loaded(fake.metadata_location(), fake.table.as_ref().unwrap()));
                     }
@@ -2221,6 +2229,9 @@ mod tests {
                 requirement["snapshot-id"].as_i64() == table.refs.get(name).map(|r| r.snapshot_id)
             }
             "assert-current-schema-id" => requirement["current-schema-id"] == table.current_schema_id,
+            "assert-default-sort-order-id" => {
+                requirement["default-sort-order-id"] == table.other["default-sort-order-id"]
+            }
             "assert-last-assigned-field-id" => requirement["last-assigned-field-id"] == table.last_column_id,
             other => panic!("unknown requirement {other}"),
         }
@@ -2249,6 +2260,15 @@ mod tests {
                     table.next_row_id = Some(next + snapshot.added_rows.expect("a version 3 snapshot's added rows"));
                 }
                 table.snapshots.push(snapshot);
+            }
+            "add-sort-order" => {
+                let orders = table.other.get_mut("sort-orders").and_then(Value::as_array_mut);
+                orders.unwrap().push(update["sort-order"].clone());
+            }
+            "set-default-sort-order" => {
+                assert_eq!(update["sort-order-id"], -1);
+                let added = table.other["sort-orders"].as_array().unwrap().last().unwrap()["order-id"].clone();
+                table.other.insert("default-sort-order-id".into(), added);
             }
             "set-properties" => {
                 let updates: BTreeMap<String, String> = serde_json::from_value(update["updates"].clone()).unwrap();
@@ -2399,7 +2419,7 @@ mod tests {
             max_object_bytes: 1 << 20,
             file_interval: Duration::from_secs(60),
             count_distinct_values: true,
-            bloom_filters: BTreeSet::new(),
+            listed: ListedColumns::default(),
         }
     }
 
@@ -2733,7 +2753,10 @@ mod tests {
             ("c", DataType::Str),
             ("source", st(&[("ip", DataType::Str)])),
         ]);
-        let columns = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<BTreeSet<_>>();
+        let columns = |names: &[&str]| ListedColumns {
+            bloom_filters: names.iter().map(|n| n.to_string()).collect(),
+            sort_order: Vec::new(),
+        };
         for evolve_schema in [true, false] {
             let fake = Arc::new(Mutex::new(Fake::default()));
             let url = serve(fake.clone());
@@ -2748,7 +2771,7 @@ mod tests {
                 set.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
             };
             let config = IcebergDestinationConfig {
-                bloom_filters: columns(&["a", "source.ip"]),
+                listed: columns(&["a", "source.ip"]),
                 changes: TableChanges {
                     evolve_schema,
                     ..TableChanges::ALL
@@ -2763,9 +2786,9 @@ mod tests {
             let off = (format!("{BLOOM_FILTER}b"), "false".to_string());
             fake.lock().table.as_mut().unwrap().properties.extend([off]);
             let commits = fake.lock().commits;
-            open.add_filters(&columns(&["a", "b"])).unwrap();
+            open.ask(&columns(&["a", "b"]));
             assert_eq!(fake.lock().commits, commits, "nothing to add");
-            open.add_filters(&columns(&["a", "b", "c"])).unwrap();
+            open.ask(&columns(&["a", "b", "c"]));
             let (now, added) = match evolve_schema {
                 true => (
                     pairs(&[("a", "true"), ("b", "false"), ("c", "true"), ("source.ip", "true")]),
@@ -2779,12 +2802,149 @@ mod tests {
             // The table still takes files, and a table already there is not given the list a creation takes.
             open.commit(&[file(&open, &[], 1)]).unwrap();
             let config = IcebergDestinationConfig {
-                bloom_filters: columns(&["b"]),
+                listed: columns(&["b"]),
                 ..config
             };
             committer(&url, &config, &record, &store);
             assert_eq!(asked(&fake), now);
         }
+    }
+
+    /// Asks an open table for `listed`, and returns the names of the events it logs.
+    fn asked(table: &mut IcebergCommitter, listed: &ListedColumns) -> Vec<String> {
+        let said = crate::logs::said(|| table.ask(listed));
+        said.into_iter().map(|(_, _, name, _)| name.to_string()).collect()
+    }
+
+    fn sorted_by(columns: &[&str]) -> ListedColumns {
+        ListedColumns {
+            bloom_filters: Vec::new(),
+            sort_order: columns.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    /// The names of the columns the fake's table is sorted by.
+    fn order_of(fake: &Mutex<Fake>) -> Vec<String> {
+        let table = fake.lock().table.clone().unwrap();
+        let order = sort::order(&table, sort::default_id(&table), table.schema().unwrap(), "t");
+        order.keys.iter().map(|key| key.names.join(".")).collect()
+    }
+
+    /// Both are asked for past a conflict and a lost answer, and files are written without one the catalog denies.
+    #[test]
+    fn what_rows_list_is_added_past_a_conflict_and_files_are_written_without_what_the_catalog_denies() {
+        let record = st(&[("a", DataType::Str), ("b", DataType::Str)]);
+        let filtered_by_a = ListedColumns {
+            bloom_filters: vec!["a".into()],
+            sort_order: Vec::new(),
+        };
+        for (listed, added, denied) in [
+            (filtered_by_a, "bloom_filters_added", "bloom_filters_not_added"),
+            (sorted_by(&["a"]), "sort_order_set", "sort_order_not_set"),
+        ] {
+            for (fault, event) in [
+                (Fault::Refused, Some(added)),
+                (Fault::Lost, None),
+                (Fault::Denied, Some(denied)),
+            ] {
+                let fake = Arc::new(Mutex::new(Fake::default()));
+                let url = serve(fake.clone());
+                let config = config(&url, &[]);
+                let mut table = committer(&url, &config, &record, &Arc::new(InMemory::new()));
+                fake.lock().faults = vec![fault];
+                assert_eq!(asked(&mut table, &listed), Vec::from_iter(event));
+                let holds = {
+                    let table = fake.lock().table.clone().unwrap();
+                    sort::was_given(&table) || table.properties.contains_key(&format!("{BLOOM_FILTER}a"))
+                };
+                assert_eq!(holds, event != Some(denied), "{listed:?}");
+                if table.is_reordered() {
+                    table.reopen().unwrap();
+                }
+                let files = [file(&table, &[], 1)];
+                table.commit(&files).unwrap();
+            }
+        }
+    }
+
+    /// A created table is sorted from its first file by what its first rows name, whether or not it may change later. One
+    /// already there is given an order only where it may change and never had one, and keeps any other.
+    #[test]
+    fn a_table_that_never_had_a_sort_order_takes_the_first_its_rows_name() {
+        let record = st(&[("a", DataType::Str), ("source", st(&[("ip", DataType::Str)]))]);
+        for evolve_schema in [true, false] {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let url = serve(fake.clone());
+            let store = Arc::new(InMemory::new());
+            let unsorted = IcebergDestinationConfig {
+                changes: TableChanges {
+                    evolve_schema,
+                    ..TableChanges::ALL
+                },
+                ..config(&url, &[])
+            };
+            let config = IcebergDestinationConfig {
+                listed: sorted_by(&["source.ip", "a"]),
+                ..unsorted.clone()
+            };
+            let mut created = committer(&url, &config, &record, &store);
+            assert_eq!(order_of(&fake), ["source.ip", "a"]);
+            created.commit(&[file(&created, &[], 1)]).unwrap();
+            assert_eq!(live_files(&created)[0].sort_order_id, Some(1));
+            let commits = fake.lock().commits;
+            assert!(asked(&mut created, &config.listed).is_empty(), "it has that order");
+            assert_eq!(asked(&mut created, &sorted_by(&["a"])), ["sort_order_kept"]);
+            assert_eq!(fake.lock().commits, commits);
+
+            fake.lock().table = None;
+            let mut open = committer(&url, &unsorted, &record, &store);
+            assert!(order_of(&fake).is_empty());
+            let (event, order): (_, &[&str]) = match evolve_schema {
+                true => ("sort_order_set", &["a"]),
+                false => ("sort_order_kept", &[]),
+            };
+            assert_eq!(asked(&mut open, &sorted_by(&["a"])), [event]);
+            assert_eq!(order_of(&fake), order);
+            if evolve_schema {
+                // Files written before the order was set are not marked as sorted: their rows are written again.
+                let unmarked = open.commit(&[file(&open, &[], 1)]);
+                assert!(matches!(unmarked, Err(CommitError::Unfit(_))), "{unmarked:?}");
+                open.reopen().unwrap();
+                open.commit(&[file(&open, &[], 1)]).unwrap();
+
+                // Someone removes the order: it stays removed.
+                fake.lock()
+                    .table
+                    .as_mut()
+                    .unwrap()
+                    .other
+                    .insert("default-sort-order-id".into(), json!(0));
+                assert_eq!(asked(&mut open, &sorted_by(&["a"])), ["sort_order_kept"]);
+                assert!(order_of(&fake).is_empty());
+            }
+        }
+    }
+
+    /// Two workers that open one table name different orders: the first to commit gives it, and the other keeps that.
+    #[test]
+    fn of_two_workers_that_give_a_table_a_sort_order_the_first_does() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &[]);
+        let record = st(&[("a", DataType::Str), ("b", DataType::Str)]);
+        let tables = [(); 2].map(|_| committer(&url, &config, &record, &store));
+        let events: Vec<Vec<String>> = std::thread::scope(|scope| {
+            let asks: Vec<_> = (tables.into_iter().zip(["a", "b"]))
+                .map(|(mut table, column)| scope.spawn(move || asked(&mut table, &sorted_by(&[column]))))
+                .collect();
+            asks.into_iter().map(|ask| ask.join().unwrap()).collect()
+        });
+        assert_eq!(fake.lock().commits, 1);
+        let given = if events[0] == ["sort_order_set"] { 0 } else { 1 };
+        assert_eq!(events[given], ["sort_order_set"]);
+        assert_eq!(events[1 - given], ["sort_order_kept"]);
+        assert_eq!(order_of(&fake), [["a", "b"][given]]);
     }
 
     #[test]

@@ -7,8 +7,8 @@
 use super::io::kafka::Offsets;
 use super::io::parquet::Columns;
 use super::io::{
-    BatchCompletion, BatchId, CommitMap, Destination, IoError, OwnedRecord, Rejection, Source, SourceRecord,
-    TopicPartition, Undelivered, Unsent,
+    BatchCompletion, BatchId, CommitMap, Destination, IoError, ListedColumns, OwnedRecord, Rejection, Source,
+    SourceRecord, TopicPartition, Undelivered, Unsent,
 };
 use super::plan::config::Payload;
 use super::sync::Mutex;
@@ -248,7 +248,7 @@ pub struct SentRecord {
     pub payload: Payload,
     pub placement: Option<String>,
     pub doc_id: Option<String>,
-    pub listed: Option<Arc<crate::io::ListedColumns>>,
+    pub listed: Option<Arc<ListedColumns>>,
     pub kept: Vec<(Payload, Arc<[u8]>)>,
     pub columns: Option<Columns>,
 }

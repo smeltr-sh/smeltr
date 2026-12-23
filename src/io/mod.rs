@@ -666,7 +666,9 @@ impl ListedColumns {
     pub(crate) fn joined(lists: &[Arc<ListedColumns>]) -> ListedColumns {
         ListedColumns {
             bloom_filters: lists.iter().flat_map(|l| l.bloom_filters.iter().cloned()).collect(),
-            sort_order: (lists.iter().map(|l| &l.sort_order).find(|order| !order.is_empty())).cloned().unwrap_or_default(),
+            sort_order: (lists.iter().map(|l| &l.sort_order).find(|order| !order.is_empty()))
+                .cloned()
+                .unwrap_or_default(),
         }
     }
 }
@@ -727,10 +729,10 @@ impl<'a> OutgoingRecord<'a> {
         self
     }
 
-    /// What this record holds once owned, less what it shares with other records -- the chunk its columns point into,
-    /// its listed columns and the source forms it kept -- which [`held_bytes`] counts: an identity, a placement or a salvage plan is
-    /// held as long as the record is. A plan names every DLQ down the chain, so a long chain can outweigh a small
-    /// record.
+    /// What this record holds once owned, less what it shares with other records. [`held_bytes`] counts the chunk its
+    /// columns point into and the source forms it kept. Its listed columns are not counted. An identity, a
+    /// placement or a salvage plan is held as long as the record is. A plan names every DLQ down the chain, so a long
+    /// chain can outweigh a small record.
     fn bytes(&self) -> usize {
         self.value.len()
             + self.key.map_or(0, <[u8]>::len)

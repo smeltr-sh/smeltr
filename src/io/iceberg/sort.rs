@@ -47,14 +47,24 @@ pub(crate) fn ascending(columns: &[String], schema: &Schema) -> Result<Value, St
 
 /// Whether the table has a sort order, or had one that was since removed.
 pub(crate) fn was_given(metadata: &TableMetadata) -> bool {
-    let mut orders = metadata.other.get("sort-orders").and_then(Value::as_array).into_iter().flatten();
+    let mut orders = metadata
+        .other
+        .get("sort-orders")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
     orders.any(|order| order["order-id"] != UNSORTED)
 }
 
 /// Whether the table's files are to be sorted as `order` says, whatever its id there.
 pub(crate) fn is_default(metadata: &TableMetadata, order: &Value) -> bool {
     let id = default_id(metadata);
-    let mut orders = metadata.other.get("sort-orders").and_then(Value::as_array).into_iter().flatten();
+    let mut orders = metadata
+        .other
+        .get("sort-orders")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
     orders.any(|held| held["order-id"] == id && held["fields"] == order["fields"])
 }
 

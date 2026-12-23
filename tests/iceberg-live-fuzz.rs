@@ -643,7 +643,7 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
         file_interval: case.file_interval,
         changes: case.changes,
         count_distinct_values: true,
-        bloom_filters: Default::default(),
+        listed: Default::default(),
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([
@@ -952,7 +952,7 @@ fn drive(d: &mut dyn Destination, plan: &smeltr::plan::compile::Plan, tags: bool
             }
         }
         Err(e) => {
-            assert!(e.message.contains("changed the table's sort order"), "landed: {e:?}");
+            assert!(e.message.contains("the table's sort order changed"), "landed: {e:?}");
             for batch in batches.iter().filter(|b| waiting.contains(&b.id)) {
                 send(d, batch);
             }

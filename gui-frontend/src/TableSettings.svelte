@@ -55,9 +55,10 @@
 </Field>
 <Field optional field="evolveSchema" label="evolve schema">
   {#snippet help()}
-    Adds a column to the table for each field of the record that the table lacks. When off, the
-    table's columns are never changed, and the destination refuses to start while the record has a
-    field the table lacks.
+    Adds a column to the table for each field of the record that the table lacks. For Iceberg, it
+    also adds the bloom filters that your pipelines name. When off, an existing table gets no new
+    columns or bloom filters, and the destination refuses to start while the record has a field the
+    table lacks.
   {/snippet}
   <Toggle
     bind:checked={() => d.evolveSchema !== false, (on) => (d.evolveSchema = on ? undefined : false)}

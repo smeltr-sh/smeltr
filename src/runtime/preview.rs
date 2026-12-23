@@ -304,7 +304,10 @@ pub(crate) fn preview_routes_at(
                                         ColumnList::BloomFilters => &listed.bloom_filters,
                                         ColumnList::SortOrder => &listed.sort_order,
                                     });
-                                    (list.name(), names.filter(|names| !names.is_empty()).map(|names| names.join(", ")))
+                                    (
+                                        list.name(),
+                                        names.filter(|names| !names.is_empty()).map(|names| names.join(", ")),
+                                    )
                                 }))
                                 .filter_map(|(name, value)| Some((name, value?)))
                                 .collect(),

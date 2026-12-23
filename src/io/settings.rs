@@ -735,7 +735,8 @@ pub struct IcebergDestinationConfig {
 pub struct TableChanges {
     /// Whether the destination creates the table from the route's record when the table is missing.
     pub auto_create: bool,
-    /// Whether the destination adds a column for each field of the record that the table lacks.
+    /// Whether the destination adds a column for each field of the record that the table lacks, and for Iceberg the
+    /// bloom filters its rows name.
     pub evolve_schema: bool,
     /// Whether the destination removes what the table no longer needs: an Iceberg table's old snapshots, a Delta
     /// table's old log entries, and either table's orphan files.

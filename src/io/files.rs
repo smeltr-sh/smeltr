@@ -993,14 +993,15 @@ impl Destination for FileDestination {
             }
             let record = record.ok_or_else(|| IoError::rejected(UNKNOWN_RECORD));
             let listed = ListedColumns::joined(&lists);
-            let opened = match record.and_then(|record| (tables.open)(table.unwrap_or(&tables.default), record, &listed)) {
-                Ok(target) => {
-                    target.ask(&lists);
-                    Ok(Arc::new(target))
-                }
-                Err(e) if e.is_rejection() => Err(e.to_string()),
-                Err(e) => return Err(e),
-            };
+            let opened =
+                match record.and_then(|record| (tables.open)(table.unwrap_or(&tables.default), record, &listed)) {
+                    Ok(target) => {
+                        target.ask(&lists);
+                        Ok(Arc::new(target))
+                    }
+                    Err(e) if e.is_rejection() => Err(e.to_string()),
+                    Err(e) => return Err(e),
+                };
             self.targets.write().insert(name, opened);
         }
         Ok(())
