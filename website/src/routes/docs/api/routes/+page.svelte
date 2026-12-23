@@ -9,23 +9,30 @@
     { id: 'deployment', title: 'Review and deployment' },
     { id: 'preview', title: 'Samples and previews' },
   ];
-  import operations from '#lib/operator-api.json';
-  import { listed } from '#lib/openapi.ts';
-  import { afterNavigate } from '$app/navigation';
+  import { current, newestFirst, type Operation } from '#lib/api-reference.ts';
+  import { afterNavigate, goto } from '$app/navigation';
   import { tick } from 'svelte';
 
-  const catalog = operations.map((op) => ({ ...op, ...listed(op.method, op.path) }));
-  type Operation = (typeof catalog)[number];
+  const recorded = import.meta.glob<Operation[]>('/src/lib/api-releases/*.json', {
+    import: 'default',
+  });
+  const releases = newestFirst(Object.keys(recorded));
+  // The leader's docs panel and the site's search read the prerendered page, so that page shows this commit's API.
+  const unreleased = 'Unreleased';
+  let release = $state(unreleased);
+  let catalog = $state.raw(current);
   const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
   const slug = (op: Operation) =>
     op.method.toLowerCase() + op.path.slice(4).replace(/[:*]/g, '').replaceAll('/', '-');
-  const entries = catalog.map((op) => ({
-    ...op,
-    id: slug(op),
-    search: [op.method, op.path, op.summary, op.access, op.query, op.schema, op.note]
-      .join(' ')
-      .toLowerCase(),
-  }));
+  const entries = $derived(
+    catalog.map((op) => ({
+      ...op,
+      id: slug(op),
+      search: [op.method, op.path, op.summary, op.access, op.query, op.schema, op.note]
+        .join(' ')
+        .toLowerCase(),
+    })),
+  );
   let method = $state('');
   let query = $state('');
   let ready = $state(false);
@@ -58,7 +65,20 @@
       requestAnimationFrame(() => panel.scrollIntoView({ block: 'start' }));
     }
   }
-  afterNavigate(() => {
+  function choose(release: string, replace = false) {
+    return goto(`?release=${release}${location.hash}`, { replace, reset: false });
+  }
+  afterNavigate(async () => {
+    const asked = new URLSearchParams(location.search).get('release') ?? '';
+    const chosen = asked === unreleased || releases.includes(asked);
+    const shown = chosen ? asked : (releases[0] ?? unreleased);
+    const operations = (await recorded[`/src/lib/api-releases/${shown}.json`]?.()) ?? current;
+    // A guide can link to an operation the newest release does not have yet.
+    const linked = (op: Operation) => slug(op) === location.hash.slice(1);
+    if (!chosen && !operations.some(linked) && current.some(linked))
+      return choose(unreleased, true);
+    release = shown;
+    catalog = operations;
     ready = true;
     void reveal();
   });
@@ -138,6 +158,13 @@
   {#if ready}
     <div class="filters" data-pagefind-ignore>
       <label
+        >Release<select value={release} onchange={(event) => choose(event.currentTarget.value)}
+          >{#each [...releases, unreleased] as version (version)}<option value={version}
+              >{version}</option
+            >{/each}</select
+        ></label
+      >
+      <label
         >Search operations<input
           type="search"
           placeholder="Path, task or permission"
@@ -171,6 +198,7 @@
         </summary>
         <div class="detail">
           <p>
+            {#if ready}<strong>Shown for</strong> · {release} ·{/if}
             <strong>Access</strong> · {op.access} ·
             <a href={'#' + op.id} aria-label={'Permanent link to ' + op.method + ' ' + op.path}
               >Permalink</a
@@ -248,7 +276,7 @@
     font-size: 0.88rem;
     font-weight: 600;
   }
-  label:first-child {
+  label:has(input) {
     flex: 1 1 14rem;
     min-width: 0;
   }
