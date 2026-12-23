@@ -79,11 +79,10 @@
     key clears the issue. Only administrators see it.
   </p>
   <p>
-    To find out whether a key you revoked is still in use, open Status → Logs, choose the class <code
-      >accounts</code
-    >
-    and enter <code>key_refused</code> as the type. Each line names the key, its account and the address
-    the request came from. Behind a proxy, that is the proxy's address.
+    To find out whether a key you revoked is still in use, open Status → Logs and enter <code
+      >type:key_refused</code
+    > in the search box. Each line names the key, its account and the address the request came from. Behind
+    a proxy, that is the proxy's address.
   </p>
   <h2 id="manage">Find, change, disable, delete or sign out</h2>
   <p>
