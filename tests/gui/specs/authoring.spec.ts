@@ -5172,6 +5172,9 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
     'catalog',
   );
   await dialog.getByRole('textbox', { name: /^storage region/ }).fill('eu-west-1');
+  const version = dialog.getByRole('combobox', { name: /^format version/ });
+  await expect(version).toHaveValue('2');
+  await version.selectOption('3');
   // The counts are a switch of their own, on until the form turns it off.
   const counts = dialog.getByRole('switch', { name: 'count distinct values' });
   await expect(counts).toBeChecked();
@@ -5207,6 +5210,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
       tokenUrl: 'https://auth.example.com/oauth2/token',
       scope: 'PRINCIPAL_ROLE:ALL',
       region: 'eu-west-1',
+      formatVersion: 3,
       countDistinctValues: false,
     },
   ]);
@@ -6096,6 +6100,7 @@ test("A10: the Pipelines list finds a pipeline by name, marks shared/'s, and ope
   await expect(admin.getByRole('link', { name: 'DNS', exact: true })).toHaveCount(0);
   await admin.getByRole('link', { name: 'Firewall', exact: true }).click();
   await expect(admin).toHaveURL(/#\/build\/pipelines\/fw$/);
+  await expect(admin.getByLabel('pipeline name')).toHaveValue('Firewall');
 
   // shared/'s pipeline's name opens it in shared/, where it is edited.
   await goto(admin, leader, '#/build/pipelines');

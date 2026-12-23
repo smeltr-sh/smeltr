@@ -7669,6 +7669,13 @@
             "what": "How a table it creates is partitioned: a column, or `year`, `month`, `day` or `hour` of one, or `bucket(n, column)` or `truncate(width, column)`. A table that exists keeps its own."
           },
           {
+            "name": "formatVersion",
+            "type": "integer",
+            "absent": "`2`",
+            "examples": [3],
+            "what": "The Iceberg format version of the tables it creates: `2` or `3`. Choose `3` only if every tool that reads the table supports it. Existing tables keep their own version."
+          },
+          {
             "name": "otherKeys",
             "type": "string",
             "absent": "`column`",
@@ -7981,6 +7988,7 @@
             "section": "Advanced",
             "settings": [
               "partitionBy",
+              "formatVersion",
               "otherKeys",
               "otherKeysColumn",
               "autoCreate",

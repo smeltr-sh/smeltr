@@ -2,6 +2,7 @@ use super::super::clouds::AccessDto;
 use super::super::shared::*;
 use super::DestinationSpec;
 use crate::config_file::dto;
+use crate::io::iceberg::metadata::{FORMAT_VERSION, FORMAT_VERSIONS};
 use crate::io::settings::IcebergTable;
 use serde::{Deserialize, Serialize};
 
@@ -190,6 +191,9 @@ pub struct IcebergDestinationDto {
     /// The partition spec a created table takes: `host`, `day(ts)`, `bucket(16, id)`, `truncate(4, name)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     partition_by: Vec<String>,
+    /// The format version a created table takes, 2 or 3. Absent is 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    format_version: Option<u8>,
     /// Storage credentials of its own. None of its fields set uses what the catalog vends.
     #[serde(flatten)]
     access: S3AccessDto,
@@ -235,6 +239,7 @@ impl DestinationSpec for IcebergDestinationDto {
             unknown: _,
             table,
             partition_by,
+            format_version,
             access,
             tls,
             compression,
@@ -290,6 +295,15 @@ impl DestinationSpec for IcebergDestinationDto {
                 }
             }
         }
+        if let Some(version) = format_version
+            && !FORMAT_VERSIONS.contains(version)
+        {
+            errors.at("formatVersion").push(format!(
+                "{what}: set `format version` to {} or {}, not {version}",
+                FORMAT_VERSIONS.start(),
+                FORMAT_VERSIONS.end()
+            ));
+        }
         check_file_interval(*file_interval_secs, &what, "committed", errors);
         check_other_keys(id, true, *other_keys, other_keys_column, errors);
     }
@@ -299,6 +313,7 @@ impl DestinationSpec for IcebergDestinationDto {
             unknown: _,
             table,
             partition_by,
+            format_version,
             access,
             tls: _,
             compression,
@@ -315,6 +330,7 @@ impl DestinationSpec for IcebergDestinationDto {
         DestinationKind::Iceberg(IcebergDestinationConfig {
             table: table.to_plan(access),
             partition_by: partition_by.clone(),
+            format_version: format_version.unwrap_or(FORMAT_VERSION),
             compression: compression.to_plan(*compression_level, Compressor::Parquet),
             in_flight: in_flight.0,
             max_object_bytes: max_object_bytes.0,
