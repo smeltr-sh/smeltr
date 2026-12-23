@@ -3555,11 +3555,12 @@ const setAgentPermissions: Move = {
       await page.getByRole('combobox', { name: 'shared level' }).selectOption(shared);
       expected = { administrator: false, default: level, areas: { shared } };
     }
-    await page
+    // What was picked may be what is saved already, which leaves nothing to save.
+    const save = page
       .getByRole('form', { name: /^Permissions\b/ })
-      .getByRole('button', { name: 'Save', exact: true })
-      .click();
-    await expect(page.getByRole('status')).toHaveText('agent permissions saved');
+      .getByRole('button', { name: 'Save', exact: true });
+    if (await save.isVisible()) await save.click();
+    await expect(save).toHaveCount(0);
     expect(await (await j.truth()).get('/api/me/agent-permissions')).toMatchObject({
       ok: true,
       errors: [],

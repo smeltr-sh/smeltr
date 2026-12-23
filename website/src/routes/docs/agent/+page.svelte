@@ -119,7 +119,7 @@
   <ProductScreenshot
     source="agent-permissions"
     width={1472}
-    height={868}
+    height={898}
     alt="The Permissions form under My agent: Administrator is not ticked, Every area is viewer, and the network area is editor."
     caption="This agent can save changes on a branch in the network worker group, and only read elsewhere."
   />

@@ -922,9 +922,11 @@ test('a person sets what their agent may use from their name', async ({ admin, a
   const permissions = admin.getByRole('form', { name: /^Permissions\b/ });
   await expect(admin.getByRole('combobox', { name: /^Every area\b/ })).toHaveValue('viewer');
 
+  const save = permissions.getByRole('button', { name: 'Save', exact: true });
+  await expect(save).toHaveCount(0);
   await admin.getByRole('combobox', { name: 'shared level' }).selectOption('editor');
-  await permissions.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByRole('status')).toHaveText('agent permissions saved');
+  await save.click();
+  await expect(save).toHaveCount(0);
   expect(await api.get('/api/me/agent-permissions')).toEqual({
     ok: true,
     errors: [],
@@ -935,8 +937,8 @@ test('a person sets what their agent may use from their name', async ({ admin, a
 
   await admin.getByRole('checkbox', { name: 'Your agent is an administrator' }).check();
   await expect(admin.getByRole('combobox', { name: /^Every area\b/ })).toHaveCount(0);
-  await permissions.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByRole('status')).toHaveText('agent permissions saved');
+  await save.click();
+  await expect(save).toHaveCount(0);
   expect(await api.get('/api/me/agent-permissions')).toEqual({
     ok: true,
     errors: [],

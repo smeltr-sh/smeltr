@@ -111,15 +111,34 @@ describe('agent permissions', () => {
     });
   });
 
-  it('shows an area without a level of its own as every area, before a save and after', async () => {
-    await open({ administrator: false, default: 'viewer', areas: {} });
+  it('shows an area put back to no level of its own as every area, after a save', async () => {
+    await open({ administrator: false, default: 'viewer', areas: { payments: 'editor' } });
     const select = () =>
       target.querySelector<HTMLSelectElement>('select[aria-label="payments level"]')!;
-    expect(select().value).toBe('');
+    choose(select(), '');
     button('Save').click();
-    await vi.waitFor(() => expect(target.textContent).toContain('agent permissions saved'));
+    await vi.waitFor(() => expect(button('Save')).toBeUndefined());
+    expect(saved).toEqual([{ administrator: false, default: 'viewer', areas: {} }]);
     expect(select().value).toBe('');
     expect(select().selectedOptions[0]?.textContent).toBe('as every area');
+  });
+
+  it('offers Save and Discard only while a level is changed', async () => {
+    await open({ administrator: false, default: 'viewer', areas: {} });
+    const select = target.querySelector<HTMLSelectElement>('select[aria-label="payments level"]')!;
+    expect(button('Save')).toBeUndefined();
+    choose(select, 'editor');
+    expect(button('Save')).toBeDefined();
+    button('Discard').click();
+    flushSync();
+    expect(select.value).toBe('');
+    expect(button('Save')).toBeUndefined();
+  });
+
+  it('offers no permissions to save when the saved ones could not be read', async () => {
+    await open(null);
+    await vi.waitFor(() => expect(target.textContent).toContain('Instructions'));
+    expect(target.textContent).not.toContain('Every area');
   });
 
   it('lets an administrator give their agent the administrator role, which leaves no levels', async () => {
@@ -135,21 +154,22 @@ describe('agent permissions', () => {
   it('offers the administrator role to no one else, and keeps it as saved', async () => {
     await open({ administrator: true, default: 'deployer', areas: {} });
     expect(target.querySelector('input[type="checkbox"]')).toBeNull();
-    expect(target.querySelector('select')).not.toBeNull();
+    choose(target.querySelector<HTMLSelectElement>('select')!, 'editor');
     button('Save').click();
     await vi.waitFor(() => expect(saved).toHaveLength(1));
-    expect(saved[0]).toEqual({ administrator: true, default: 'deployer', areas: {} });
+    expect(saved[0]).toEqual({ administrator: true, default: 'editor', areas: {} });
   });
 
   it('keeps an area the saved permissions name that the person no longer holds', async () => {
     await open({ administrator: false, default: 'editor', areas: { search: 'deployer' } });
     const areas = [...target.querySelectorAll('.area-name')].map((a) => a.textContent);
     expect(areas).toEqual(['shared', 'payments', 'search']);
+    choose(target.querySelector<HTMLSelectElement>('select')!, 'viewer');
     button('Save').click();
     await vi.waitFor(() => expect(saved).toHaveLength(1));
     expect(saved[0]).toEqual({
       administrator: false,
-      default: 'editor',
+      default: 'viewer',
       areas: { search: 'deployer' },
     });
   });
