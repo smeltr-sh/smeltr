@@ -25,7 +25,7 @@ pub enum BringCurrent {
 }
 
 /// What needs a choice, between the commits it was found at. A choice is only good against these same two tips.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Conflicts {
     pub main: String,
     pub work: String,
@@ -34,7 +34,7 @@ pub struct Conflicts {
 
 /// One path both sides changed, or one object of a section file (`id`). Each version is its text, `None` on a side
 /// that does not have it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Conflict {
     pub(crate) path: String,
     #[serde(skip_serializing_if = "Option::is_none")]

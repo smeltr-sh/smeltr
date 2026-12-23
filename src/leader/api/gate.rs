@@ -44,6 +44,8 @@ use crate::logs::PerMinute;
 /// The header an unsafe request echoes its session's CSRF value in.
 pub(crate) const CSRF_HEADER: &str = "x-smeltr-csrf";
 
+pub(crate) const SECURE_COOKIE: &str = "__Host-smeltr_session";
+
 /// How many password hashes run at once. Each takes [`crate::leader::accounts`]'s memory for as long as it runs,
 /// so this number times that memory is what a login flood can occupy.
 ///
@@ -137,7 +139,7 @@ impl Origin {
     /// leader reached over plain HTTP uses the bare name -- the prefix would be ignored and the cookie dropped.
     pub(crate) fn cookie_name(&self) -> &'static str {
         match self.secure {
-            true => "__Host-smeltr_session",
+            true => SECURE_COOKIE,
             false => "smeltr_session",
         }
     }
