@@ -781,6 +781,8 @@ export type DestinationSettings =
       exceptions?: ExceptionsDto;
       /** The partition spec a created table takes: `host`, `day(ts)`, `bucket(16, id)`, `truncate(4, name)`. */
       partitionBy?: string[];
+      /** The format version a created table takes. Absent is 2. */
+      formatVersion?: 2 | 3;
       /** How each Parquet file compresses its columns. Absent is `zstd`. */
       compression?: Compression;
       compressionLevel?: number;
@@ -3027,6 +3029,7 @@ export type WarningCondition =
   | 'acmeRenewalFailing'
   | 'leaderCertificateRunningOut'
   | 'issuedCertificateNotRenewed'
+  | 'apiKeyExpiring'
   | 'alertChannelFailing';
 
 /** *Failed*: the thing is not doing its job. *Warning*: it works and something is off. *Info*: a fact worth
@@ -3047,10 +3050,12 @@ export interface WarningDto {
     | 'enrollmentCode'
     | 'pipeline'
     | 'secret'
-    | 'certificate';
+    | 'certificate'
+    | 'apiKey';
   /** Unique only within `group`, not fleet-wide -- a worker's own id is the exception. */
   subjectId: string;
-  /** What a reader calls the subject, where that is not `subjectId`: a pipeline's name. */
+  /** What a reader calls the subject, where that is not `subjectId`: a pipeline's name, or the
+   * account that holds a key. */
   subjectName?: string;
   /** Which group this is about, or null where there is none to report -- an enrolled worker
    * that never heartbeated has never said which group it belongs to. */
@@ -3155,6 +3160,8 @@ export function conditionLabel(condition: WarningCondition): string {
       return 'Leader certificate running out';
     case 'issuedCertificateNotRenewed':
       return 'Certificate not renewed';
+    case 'apiKeyExpiring':
+      return 'API key expiring';
     case 'alertChannelFailing':
       return 'Alert channel failing';
   }
