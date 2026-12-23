@@ -101,7 +101,7 @@ pub struct Schema {
 pub struct RowGroups {
     /// Bytes a row group holds before it ends.
     pub bytes: usize,
-    /// Whether `bytes` counts the rows as Arrow holds them, before they are encoded, or as they are compressed.
+    /// Whether `bytes` counts rows as Arrow holds them, before encoding, rather than compressed.
     pub uncompressed: bool,
 }
 

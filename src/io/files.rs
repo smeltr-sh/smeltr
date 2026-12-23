@@ -374,7 +374,7 @@ pub trait FileEncoder: Send {
     /// Bytes buffered since the last `take`: for Parquet as they are encoded, otherwise as rows hold them.
     fn in_progress_bytes(&self) -> usize;
     /// How many more bytes it buffers before its output goes to the upload: for Parquet, what the row group in progress
-    /// has left. Less where every open file's together reach their room (`Shared::files_room`).
+    /// has left. Less when the open files together reach their room (`Shared::files_room`).
     fn take_room(&self) -> usize {
         TAKE_BYTES.saturating_sub(self.in_progress_bytes())
     }
