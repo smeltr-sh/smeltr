@@ -566,6 +566,13 @@ fn filters_on(columns: &[String]) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Of the properties that ask for a bloom filter on each of `columns`, those `table` does not set.
+fn missing_filters(table: &TableMetadata, columns: &[String]) -> BTreeMap<String, String> {
+    (filters_on(columns).into_iter())
+        .filter(|(key, _)| !table.properties.contains_key(key))
+        .collect()
+}
+
 /// Creates the table with the record as its schema and `partitionBy` as its spec. A table another writer created
 /// first is loaded instead.
 fn create(
@@ -1234,7 +1241,8 @@ impl IcebergCommitter {
     /// so when one cannot be added, files are written without it and a warning says so.
     fn ask(&mut self, listed: &ListedColumns) {
         if let Err(why) = self.add_filters(&listed.bloom_filters) {
-            tracing::warn!(name: "bloom_filters_not_added", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?listed.bloom_filters, error = %why, "bloom filters could not be added to an Iceberg table, so its new files are written without them; the destination tries again when it next opens the table");
+            let properties = missing_filters(&self.fit.metadata, &listed.bloom_filters);
+            tracing::warn!(name: "bloom_filters_not_added", target: "destinations", destination = %self.subject, table = %self.config.table.name, properties = ?properties.keys(), error = %why, "bloom filters could not be added to an Iceberg table, so its new files are written without them; the destination tries again when it next opens the table");
         }
         if let Err(why) = self.add_sort_order(&listed.sort_order) {
             tracing::warn!(name: "sort_order_not_set", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?listed.sort_order, error = %why, "an Iceberg table could not be given a sort order, so its new files are written unsorted; the destination tries again when it next opens the table");
@@ -1257,13 +1265,13 @@ impl IcebergCommitter {
         if columns.is_empty() || !self.config.changes.evolve_schema {
             return Ok(());
         }
+        let mut filters = BTreeMap::new();
         let added = self.change(|table| {
-            let mut filters = filters_on(columns);
-            filters.retain(|key, _| !table.properties.contains_key(key));
-            Ok((!filters.is_empty()).then(|| (Vec::new(), vec![Update::SetProperties(filters)])))
+            filters = missing_filters(table, columns);
+            Ok((!filters.is_empty()).then(|| (Vec::new(), vec![Update::SetProperties(filters.clone())])))
         })?;
         if added {
-            tracing::info!(name: "bloom_filters_added", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?columns, "an Iceberg table's new files carry the bloom filters its rows name");
+            tracing::info!(name: "bloom_filters_added", target: "destinations", destination = %self.subject, table = %self.config.table.name, properties = ?filters.keys(), "an Iceberg table's new files carry the bloom filters its rows name");
         }
         Ok(())
     }
@@ -1299,11 +1307,14 @@ impl IcebergCommitter {
     }
 
     /// Commits the updates that `needed` returns for the table as it is now, with what they require of it. Returns
-    /// whether it did: false when `needed` returns none.
+    /// whether it did: false when `needed` returns none. A table that needs none as last read is not read again.
     fn change(
         &mut self,
         mut needed: impl FnMut(&TableMetadata) -> Result<Option<(Vec<Requirement>, Vec<Update>)>, String>,
     ) -> Result<bool, String> {
+        if needed(&self.fit.metadata)?.is_none() {
+            return Ok(false);
+        }
         let mut retry = Retry::new(Instant::now(), self.catalog.stall_after());
         loop {
             // Another writer may have changed the table since it was last read, or an answer was lost.
@@ -2841,6 +2852,20 @@ mod tests {
     /// Asks an open table for `listed`, and returns the names of the events it logs.
     fn asked(table: &mut IcebergCommitter, listed: &ListedColumns) -> Vec<String> {
         let said = crate::logs::said(|| table.ask(listed));
+        for (_, _, name, fields) in &said {
+            // A line about filters names the properties that ask for them.
+            let properties = fields
+                .iter()
+                .find(|(field, _)| field == "properties")
+                .map(|(_, v)| v.clone());
+            let filters: Vec<_> = listed
+                .bloom_filters
+                .iter()
+                .map(|c| format!("{BLOOM_FILTER}{c}"))
+                .collect();
+            let expected = name.starts_with("bloom_filters").then(|| format!("{filters:?}"));
+            assert_eq!(properties, expected, "{name}");
+        }
         said.into_iter().map(|(_, _, name, _)| name.to_string()).collect()
     }
 
@@ -2945,6 +2970,7 @@ mod tests {
                     .unwrap()
                     .other
                     .insert("default-sort-order-id".into(), json!(0));
+                open.reopen().unwrap();
                 assert_eq!(asked(&mut open, &sorted_by(&["a"])), ["sort_order_kept"]);
                 assert!(order_of(&fake).is_empty());
             }

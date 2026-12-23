@@ -351,7 +351,7 @@ pub(super) mod tests {
             record_count: ids.len() as u64,
             metadata: None,
             sketches: Vec::new(),
-            sort_order: None,
+            sort_order: committer.fit.order.applied(),
         };
         put(store, &path, bytes);
         file
