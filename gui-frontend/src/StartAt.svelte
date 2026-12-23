@@ -13,6 +13,11 @@
     start = $bindable(),
     label,
     fallback,
+    time = {
+      option: 'a time',
+      label: 'from',
+      help: "The time is read in your browser's time zone.",
+    },
     help,
     note: said,
   }: {
@@ -21,6 +26,8 @@
     label: string;
     /** What an absent `start` reads from. */
     fallback: 'earliest' | 'latest';
+    /** What a start at a time is called, and the time's own label and `?`. */
+    time?: { option: string; label: string; help: string };
     /** The label's `?`. */
     help?: Snippet;
     /** Under the field: what must be known about the position chosen. */
@@ -42,11 +49,11 @@
     <select value={kind} onchange={(e) => choose(e.currentTarget.value)}>
       <option value="earliest">earliest</option>
       <option value="latest">latest</option>
-      <option value="timestamp">a time</option>
+      <option value="timestamp">{time.option}</option>
     </select>
   </Field>
   {#if start?.type === 'timestamp'}
-    <Field required label="from" help="The time is read in your browser's time zone.">
+    <Field required label={time.label} help={time.help}>
       <input
         type="datetime-local"
         value={toLocalInput(start.millis)}

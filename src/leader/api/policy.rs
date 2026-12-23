@@ -1,6 +1,6 @@
 //! What each operator route needs a person to hold, decided from the request line alone.
 //!
-//! An area is the `:area` of `/api/areas/:area/...`, so the gate judges a request in one before any handler parses
+//! An area is the `{area}` of `/api/areas/{area}/...`, so the gate judges a request in one before any handler parses
 //! it. A route not listed here needs an administrator: a route added without a decision about who may use it is
 //! closed until somebody makes one.
 //!

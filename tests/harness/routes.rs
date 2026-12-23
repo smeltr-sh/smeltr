@@ -13,12 +13,12 @@ pub const UNGATED: &[(&str, &str)] = &[
     ("GET", "/api/auth/oidc/callback"),
     ("POST", "/api/worker/heartbeat"),
     ("POST", "/api/worker/capture-report"),
-    ("GET", "/api/worker/lookup-store/:oid"),
+    ("GET", "/api/worker/lookup-store/{oid}"),
     ("GET", "/api/worker/ledger"),
     ("POST", "/api/worker/enroll"),
     ("GET", "/api/worker/authority"),
-    ("GET", "/api/worker/repo/*path"),
-    ("POST", "/api/worker/repo/*path"),
+    ("GET", "/api/worker/repo/{*path}"),
+    ("POST", "/api/worker/repo/{*path}"),
 ];
 
 /// Every `(method, path)` the sources under `src/` register under `/api/`, read from the sources: axum lists no

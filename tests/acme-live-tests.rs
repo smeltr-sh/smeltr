@@ -367,7 +367,7 @@ async fn cloudflare_into(management: String) -> (String, Arc<Mutex<Vec<(String, 
             }),
         )
         .route(
-            "/zones/z1/dns_records/:id",
+            "/zones/z1/dns_records/{id}",
             delete(move |Path(id): Path<String>| async move {
                 let name = removing.lock().remove(&id).expect("a record this stand-in added");
                 challtestsrv(

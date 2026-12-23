@@ -309,7 +309,7 @@ pub async fn list_branches(
     listed.into()
 }
 
-// -- GET /api/branches/:name/diff -----------------------------------------
+// -- GET /api/branches/{name}/diff -----------------------------------------
 
 #[derive(serde::Deserialize, Default)]
 pub struct PathQuery {
@@ -344,7 +344,7 @@ pub async fn branch_diff(
     answered.into()
 }
 
-// -- GET /api/branches/:name/schema-findings ------------------------------
+// -- GET /api/branches/{name}/schema-findings ------------------------------
 
 /// One schema finding (`LoadedSystem::schema_findings`) in a group the branch's change reaches.
 #[derive(serde::Serialize)]
@@ -430,7 +430,7 @@ fn findings_at(
     )
 }
 
-// -- POST /api/branches, DELETE /api/branches/:name -----------------------
+// -- POST /api/branches, DELETE /api/branches/{name} -----------------------
 
 #[derive(serde::Deserialize)]
 pub struct CreateBranchRequest {
@@ -507,7 +507,7 @@ pub async fn delete_branch(
     answered(done)
 }
 
-// -- POST /api/branches/:name/open, POST /api/branches/:name/close, PATCH /api/branches/:name ------------
+// -- POST /api/branches/{name}/open, POST /api/branches/{name}/close, PATCH /api/branches/{name} ------------
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -598,7 +598,7 @@ pub async fn retitle_change(
     )
 }
 
-// -- GET /api/branches/:name/timeline, POST /api/branches/:name/comments ----------------
+// -- GET /api/branches/{name}/timeline, POST /api/branches/{name}/comments ----------------
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -806,14 +806,14 @@ pub async fn comment_on_change(
     answered.unwrap_or_else(Envelope::refused)
 }
 
-// -- POST /api/branches/:name/threads/:id --------------------------------
+// -- POST /api/branches/{name}/threads/{id} --------------------------------
 
 #[derive(serde::Deserialize)]
 pub struct ThreadRequest {
     resolved: bool,
 }
 
-/// Resolve the thread the comment `:id` started, or open it again.
+/// Resolve the thread the comment `{id}` started, or open it again.
 pub async fn resolve_thread(
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<Access>,
@@ -830,7 +830,7 @@ pub async fn resolve_thread(
     answered.unwrap_or_else(Envelope::refused)
 }
 
-// -- POST /api/branches/:name/reviews -----------------------------------
+// -- POST /api/branches/{name}/reviews -----------------------------------
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -868,7 +868,7 @@ pub async fn review_change(
     )
 }
 
-// -- POST /api/branches/:name/deploy, .../bring-current ------------------
+// -- POST /api/branches/{name}/deploy, .../bring-current ------------------
 
 /// Approve and deploy: `main` takes the branch as one commit, the fleet is pointed at it and the branch goes. There
 /// is no separate deploy step -- workers pick it up on their next fetch (W5). A group losing its subtree this way is

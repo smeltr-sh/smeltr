@@ -53,14 +53,14 @@
     "name": "smeltr_source_lag",
     "kind": "gauge",
     "labels": ["source", "topic", "partition"],
-    "what": "What the source has yet to finish. Kafka: records in the partition past what the source has read. SQS and Azure Storage Queue: messages on the queue, held ones included, as partition 0 of a topic named for the queue."
+    "what": "What the source has yet to finish. Kafka: records in the partition past what the source has read. SQS and Azure Storage Queue: messages on the queue, held ones included, as partition 0 of a topic named for the queue. Delta: commits the source has yet to finish, as partition 0 of a topic named for the table. Reading every row already in the table counts as one commit."
   },
   {
     "group": "Sources",
     "name": "smeltr_source_messages_finished_total",
     "kind": "counter",
     "labels": ["source"],
-    "what": "Queue messages the source finished with: every object they named read and committed. A queue's lag drains at this rate."
+    "what": "Queue messages the source finished with: every object they named read and committed. A queue's lag drains at this rate. Delta: commits the source finished."
   },
   {
     "group": "Sources",

@@ -47,12 +47,24 @@
             "prs": [1648]
           },
           {
+            "text": "Scripts that send JSON to the leader's API: before you upgrade, check that nothing but whitespace follows the JSON in a request body. The leader now refuses a request with anything else there. Before, it ignored the extra text.",
+            "prs": [1714]
+          },
+          {
+            "text": "Scripts that send `POST /api/branches/:name/close` or `POST /api/branches/:name/deploy`: before you upgrade, check what they send as the body. Send either the JSON that the route takes, with the header `Content-Type: application/json`, or no body and no `Content-Type` header. With curl, `curl -X POST` without `-d` sends no body. The leader now refuses any other body. Before, it ignored a body it could not read.",
+            "prs": [1714]
+          },
+          {
             "text": "Scripts that read `GET /api/map/measurements`: a source's `holder` is now `assignedWorker`, and `holderHeardMillis` is now `assignedWorkerHeardMillis`. Read the new keys instead.",
             "prs": [1648]
           },
           {
             "text": "Back up `leader.db` and `ledgers.db` before upgrading if you may need to roll back to 1.5.0. The first time a 1.5.1 leader opens them, the leader upgrades them to a format that 1.5.0 cannot open. Before upgrading, stop the leader and copy `leader.db` and `ledgers.db` from its data directory to a safe place. To roll back, stop the leader. Restore your backups of both. Delete `leader.db-wal`, `leader.db-shm`, `ledgers.db-wal` and `ledgers.db-shm` from the same directory if they exist. Only then start the 1.5.0 leader. Otherwise, SQLite can corrupt the restored copies. Rolling back loses every change the leader recorded after the backup, including newly enrolled workers and account changes. Restoring the backups also rolls back source progress. Sources may deliver records again if they processed them after the backup.",
             "prs": [1640, 1648]
+          },
+          {
+            "text": "PostgreSQL and MySQL sources that set no `batch`: after the upgrade, a poll reads up to 100,000 rows instead of 5,000. Queries take longer, and keep their transactions open longer. To keep reading 5,000 rows a poll, set `batch` to `5000` and deploy after the upgrade. Set it then, because 1.5.0 does not save a value that equals its default.",
+            "prs": [1708]
           }
         ]
       },
@@ -127,6 +139,10 @@
           {
             "text": "You can now use certificates with ECDSA P-384 or P-521 keys to sign in to IAM Roles Anywhere.",
             "prs": [1661]
+          },
+          {
+            "text": "Smeltr can now read a Delta table. Add a Delta source, and it sends the rows in the table, then the rows each new commit adds. By default, it starts with every row already in the table. Start it at `latest` to skip them, or at an ingest timestamp to read only rows committed since then. If the table no longer keeps its history back to that time, it reads every row already in the table. The table can be in Amazon S3, Google Cloud Storage or Azure Blob Storage, or be a Unity Catalog external table.",
+            "prs": [1698]
           },
           {
             "text": "Smeltr can now write to an existing PostgreSQL table. It matches fields to columns by name. If a row violates a constraint, Smeltr refuses that record and writes the other valid rows in the batch.",
@@ -303,6 +319,14 @@
           {
             "text": "Sources that read files, such as Amazon S3 and Azure Blob sources, no longer lose records when a worker runs short of memory partway through a file. The worker waits for memory, then reads the file again and sends the records it had not sent. Before, it could skip some of those records.",
             "prs": [1687]
+          },
+          {
+            "text": "On the Map, the lag of an S3 via SQS or Azure Blob via Storage queue source is now shown in messages. Before, the Map called it Kafka lag and counted it in records. These sources and Azure Event Hubs sources now also have a Backlog tab, which charts their lag.",
+            "prs": [1698]
+          },
+          {
+            "text": "A live capture of a source that reads files now shows the records of every file. Before, it could leave out a record when another file had a record at the same position.",
+            "prs": [1698]
           }
         ]
       },

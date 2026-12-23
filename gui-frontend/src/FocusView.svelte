@@ -6,7 +6,7 @@
   pipeline's steps, and the routes it sits on.
 
   What it shows comes from two places: the leader's per-object stats over a window
-  (`/api/areas/:area/stats`), read here, and the map's current reading for the node (`/api/map/measurements`),
+  (`/api/areas/{area}/stats`), read here, and the map's current reading for the node (`/api/map/measurements`),
   handed in by `MapPage.svelte` with the topology it already holds.
 -->
 <script module lang="ts">
@@ -54,7 +54,7 @@
   } from './api';
   import { holds } from './access';
   import { Busy } from './busy.svelte';
-  import { dateTime, lasted } from './time';
+  import { count, dateTime, lasted } from './time';
   import { untrack, type Snippet } from 'svelte';
   import PencilIcon from './PencilIcon.svelte';
   import MapPanel from './MapPanel.svelte';
@@ -84,6 +84,7 @@
     totalMicros,
     workerPage,
   } from './focus';
+  import { LAG_COUNTS, type LagCounts } from './systemGlyphs';
   import { has } from './mapTerms';
 
   /** One object the selection connects to, on its path. */
@@ -189,13 +190,15 @@
   let pipeline = $derived(answer?.ok ? (answer.pipeline ?? null) : null);
   let destination = $derived(answer?.ok ? (answer.destination ?? null) : null);
 
-  /** Only a Kafka source has a backlog to read. */
-  let hasLag = $derived(node.kind === 'source' && node.system === 'kafka');
+  /** What this source's lag counts. A source that reports no lag has no backlog to read. */
+  let lagCounts = $derived(
+    node.kind === 'source' && node.system ? LAG_COUNTS[node.system] : undefined,
+  );
 
   let tabs = $derived<{ tab: FocusTab; label: string }[]>([
     { tab: 'overview', label: 'Overview' },
     ...(node.kind === 'destination' ? [{ tab: 'buffers' as const, label: 'Buffers' }] : []),
-    ...(hasLag ? [{ tab: 'backlog' as const, label: 'Backlog' }] : []),
+    ...(lagCounts ? [{ tab: 'backlog' as const, label: 'Backlog' }] : []),
     ...(node.kind === 'source' ? [{ tab: 'history' as const, label: 'History' }] : []),
     ...(node.kind === 'source' ? [{ tab: 'senders' as const, label: 'Senders' }] : []),
     ...(node.kind === 'pipeline' ? [{ tab: 'steps' as const, label: 'Steps' }] : []),
@@ -218,7 +221,7 @@
       'Rows that could not even be buffered for sending. They are retried and may still arrive.',
     buffers:
       "Bytes each worker holds for this destination against its own budget, from its latest heartbeat. The busiest current worker sets the overview's figure, so one full worker is never averaged away. A figure can pass 100%; only the bar stops there.",
-    lag: "Records waiting in Kafka for this source, outside smeltr's own buffers. Lag alone is not backpressure: intake is held only when a worker reports it.",
+    lag: 'Lag alone is not backpressure: intake is held only when a worker reports it.',
     steps:
       "In the order they run. The bar is each step's share of the time; the counts are the rows it dropped or errored.",
     routes:
@@ -405,7 +408,7 @@
     [
       { title: 'Rows per second', label: 'rows/s', points: ratePoints, band: chartBand },
       { title: 'Bytes per second', ...bytesChart(source?.bytesRate ?? destination?.bytesRate) },
-      { title: 'Kafka lag', label: 'records', points: lagPoints },
+      { title: 'Lag', label: `${lagCounts?.unit}s`, points: lagPoints },
       { title: 'Read time per row', label: 'µs', points: slotsOf(source?.pollPerRow) },
       { title: 'Time per row', label: 'µs', points: slotsOf(pipeline?.perRow) },
       { title: 'Round trip', label: 'ms', points: slotsOf(destination?.roundTrip) },
@@ -574,7 +577,7 @@
         >
       {/if}
       {#if ageSeconds !== null}<Figure label="Last seen">{ageSeconds} s ago</Figure>{/if}
-      {#if source && hasLag}{@render lagFigures()}{/if}
+      {#if source && lagCounts}{@render lagFigures(lagCounts)}{/if}
       {#if pipeline}{@render rowFigures(pipeline)}{/if}
       {#if destination}
         {#if queue?.busiest !== undefined}
@@ -663,17 +666,17 @@
         {@render workerPager()}
       {/if}
     </section>
-  {:else if shown === 'backlog' && source}
+  {:else if shown === 'backlog' && source && lagCounts}
     <Figures>
-      {@render lagFigures()}
+      {@render lagFigures(lagCounts)}
       <Figure label="Read over the window">{rows(source.polled)}</Figure>
     </Figures>
     <section>
       <h3 class="with-range"><span>Over the last {chart.spoken}</span>{@render rangePicker()}</h3>
       <div class="charts stacked">
         <div>
-          <h4>Kafka lag</h4>
-          {@render overWindow('records', lagPoints)}
+          <h4>Lag</h4>
+          {@render overWindow(`${lagCounts.unit}s`, lagPoints)}
         </div>
         <div>
           <h4>Rows per second</h4>
@@ -887,13 +890,13 @@
   {/if}
 {/snippet}
 
-{#snippet lagFigures()}
+{#snippet lagFigures(counts: LagCounts)}
   <Figure
-    label="Kafka lag"
-    help={HELP.lag}
+    label="Lag"
+    help="{counts.help} {HELP.lag}"
     note={lagTrend()}
     tone={lagClimbing ? 'warn' : undefined}
-    >{reading?.lag === undefined ? '—' : rows(reading.lag)}</Figure
+    >{reading?.lag === undefined ? '—' : count(reading.lag, counts.unit)}</Figure
   >
   <Figure label="Intake" tone={held ? 'alarm' : undefined}>{intake()}</Figure>
 {/snippet}

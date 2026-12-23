@@ -570,7 +570,7 @@ mod tests {
                     ),
                 )
                 .route(
-                    "/zones/:zone/dns_records",
+                    "/zones/{zone}/dns_records",
                     get(
                         |State(held): State<Shared>,
                          headers: HeaderMap,
@@ -619,7 +619,7 @@ mod tests {
                     ),
                 )
                 .route(
-                    "/zones/:zone/dns_records/:id",
+                    "/zones/{zone}/dns_records/{id}",
                     delete(
                         |State(held): State<Shared>, headers: HeaderMap, Path((zone, id)): Path<(String, String)>| async move {
                             let mut held = held.lock();
