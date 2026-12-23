@@ -7,10 +7,11 @@
 //! - A `src/` file picks its module's unit tests, the integration modules that name its module or share a word of
 //!   its name (`src/io/kafka.rs` picks `kafka_tests`), and the tests whose source names its path. One under
 //!   `src/bin/` picks the binaries' tests and the tests that launch the binary; one of `leader::api` picks the tests
-//!   that launch the binary too.
+//!   that launch the binary too, and the site's checks, which hold its API reference to the leader's routes.
 //! - A `tests/` file picks its integration module or its own test target. One the targets share picks all of them.
-//! - The GUI and its Playwright tests under `tests/gui/` pick the GUI's checks. The site picks its own and the tests
-//!   that hold it to the engine; a site path the GUI or `tools/frontends.json` names runs everything.
+//! - The GUI and its Playwright tests under `tests/gui/` pick the GUI's checks. The site picks its own, the tests
+//!   that hold it to the engine and the tests whose source names the file; a site path the GUI or
+//!   `tools/frontends.json` names runs everything.
 //! - A crate under `tools/` picks its own tests.
 //! - `Cargo.toml`, `Cargo.lock`, `deny.toml`, `build.rs` and `tools/frontends.json` pick every Rust test; the first
 //!   three add `cargo deny`.
@@ -287,9 +288,10 @@ impl Tree {
                 return true;
             }
             plan.website = true;
-            plan.tests
-                .insert(Owner::Integration("website_reference_tests".into()).term().unwrap());
-            why(plan, "the site and the tests that hold it to the engine");
+            let mut owners = vec![Owner::Integration("website_reference_tests".into())];
+            owners.extend(self.readers(path));
+            why(plan, &format!("the site's checks and its tests{}", named(&owners)));
+            self.add(plan, owners);
             return true;
         }
         if path.starts_with("docs/") || path.ends_with(".md") || path == "LICENSE" {
@@ -325,11 +327,13 @@ impl Tree {
             let mut owners = vec![self.owner(path)];
             match &owners[0] {
                 Owner::Unit(m) => {
-                    // The binary is what serves the API, so the tests that launch it test the API too.
+                    // The binary is what serves the API, so the tests that launch it test the API too. The site's
+                    // checks hold its API reference to the routes.
                     let api = m == "leader::api" || m.starts_with("leader::api::");
                     owners.extend(self.users(m));
                     if api {
                         owners.extend(self.readers("CARGO_BIN_EXE_smeltr"));
+                        plan.website = true;
                     }
                 }
                 Owner::Bins => owners.extend(self.readers("CARGO_BIN_EXE_smeltr")),
@@ -578,7 +582,7 @@ mod tests {
             ("tests/kafka-tests.rs", "use smeltr::io::kafka::Consumer;\n"),
             (
                 "tests/gate-tests.rs",
-                "env!(\"CARGO_BIN_EXE_smeltr\"); read(\"src/config_file/dto.rs\")",
+                "env!(\"CARGO_BIN_EXE_smeltr\"); read(\"src/config_file/dto.rs\"); read(\"website/src/lib/operator-api.json\")",
             ),
             (
                 "Cargo.toml",
@@ -676,6 +680,12 @@ mod tests {
     }
 
     #[test]
+    fn the_api_picks_the_sites_checks_which_hold_the_reference_to_its_routes() {
+        assert!(plan(&["src/leader/api/gate.rs"]).website);
+        assert!(!plan(&["src/leader/sqlite_store.rs"]).website);
+    }
+
+    #[test]
     fn a_test_target_of_its_own_picks_its_binary() {
         let p = plan(&["tests/reference-pipelines.rs"]);
         assert_eq!(
@@ -744,6 +754,13 @@ mod tests {
             p.tests
                 .contains("binary_id(=smeltr::integration) & test(/^website_reference_tests::/)")
         );
+    }
+
+    #[test]
+    fn a_site_file_picks_the_tests_that_read_it() {
+        let gate = "binary_id(=smeltr::integration) & test(/^gate_tests::/)";
+        assert!(plan(&["website/src/lib/operator-api.json"]).tests.contains(gate));
+        assert!(!plan(&["website/src/routes/a.svelte"]).tests.contains(gate));
     }
 
     #[test]
