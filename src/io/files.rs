@@ -540,7 +540,7 @@ struct ParquetEncoder(FileWriter, Arc<AtomicUsize>);
 impl ParquetEncoder {
     /// Shapes the file by the rows it has, before it ends a row group, so that its codecs are counted.
     fn shape(&mut self) {
-        self.0.shape();
+        self.0.opened();
         self.1.fetch_max(self.0.codec_bytes(), Ordering::Relaxed);
     }
 }
