@@ -313,6 +313,10 @@
             "prs": [1723]
           },
           {
+            "text": "A new API key now starts with `smeltr_`. To find leaked keys, set your secret scanner to look for `smeltr_[0-9a-f]{64}`. Keys you already have keep working, but the pattern does not match them. Replace a key with a new one if you want the scanner to find it.",
+            "prs": [1743]
+          },
+          {
             "text": "Issues now warns administrators before an API key expires, in the last tenth of its life. For a 90-day key, that is its last 9 days. A key that has expired shows as a failure until you revoke it. After the upgrade, this includes keys that expired earlier. To send these issues to an alert channel, tick API key expiring for that channel.",
             "prs": [1730]
           },

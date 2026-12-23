@@ -73,6 +73,11 @@
     before the old one expires, or before you revoke it. A key account can hold any number of keys.
   </p>
   <p>
+    To find leaked keys, set your secret scanner to look for <code>{'smeltr_[0-9a-f]{64}'}</code>.
+    Every key created in Smeltr 1.5.1 or later matches it. An older key does not. Replace it with a
+    new key if you want the scanner to find it.
+  </p>
+  <p>
     When Status → Issues warns that a key is expiring, create a new key, switch the script to it,
     then revoke the old one. The warning appears in the last tenth of the key's life. For a 90-day
     key, that is its last 9 days. Once the key expires, the warning becomes a failure. Revoking the
