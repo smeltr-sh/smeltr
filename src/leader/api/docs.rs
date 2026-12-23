@@ -32,7 +32,7 @@ struct Heading {
 
 /// `GET /api/docs`: every page with its headings as `pages`, or with `q` the sections that hold every word of it as
 /// `hits`.
-pub async fn list(Query(query): Query<ListQuery>) -> Response {
+pub(crate) async fn list(Query(query): Query<ListQuery>) -> Response {
     if let Some(q) = query.q {
         return Envelope::ok(serde_json::json!({ "hits": docs::docs().search(&q) })).into_response();
     }

@@ -14,6 +14,7 @@
   import { firstLineText } from './markdown';
   import MenuIcon from './MenuIcon.svelte';
   import SearchBox from './SearchBox.svelte';
+  import { count } from './time';
   import { docsGroups, pagesOf, type Link } from '../../website/src/lib/docs-nav/nav';
   import { search, type Result } from '../../website/src/lib/docs-nav/pagefind';
 
@@ -186,11 +187,7 @@
             {/each}
             {#if sections.length > SHOWN}
               <details>
-                <summary
-                  >{sections.length - SHOWN} more matching section{sections.length > SHOWN + 1
-                    ? 's'
-                    : ''}</summary
-                >
+                <summary>{count(sections.length - SHOWN, 'more matching section')}</summary>
                 {#each sections.slice(SHOWN) as s (s.url)}
                   {@render entry({ href: placeOf(s.url), title: s.title })}
                 {/each}

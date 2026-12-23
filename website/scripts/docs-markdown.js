@@ -217,7 +217,7 @@ rmSync(LEADER, { recursive: true, force: true });
 mkdirSync(LEADER, { recursive: true });
 cpSync(new URL('pagefind/', BUILD), new URL('pagefind/', LEADER), {
   recursive: true,
-  filter: (file) => !/-ui\.(css|js)$/.test(file),
+  filter: (file) => !/-(ui|highlight)\.(css|js)$/.test(file),
 });
 writeFileSync(
   new URL('docs.json', LEADER),

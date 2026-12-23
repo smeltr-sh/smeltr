@@ -26,8 +26,8 @@ type Pagefind = {
 const score = (section: SectionResult) =>
   section.weighted_locations.reduce((sum, match) => sum + match.balanced_score, 0);
 
-/** The pages of one kind that match `query`, best match first. Throws when the index can't load, which is always
- * under `vite dev`: Pagefind writes its index after the build. */
+/** The pages of one kind that match `query`, best match first. Throws when the index can't load, which is always on
+ * the website under `vite dev`: Pagefind writes its index after the build. */
 export async function search(query: string, kind: Kind): Promise<Result[]> {
   // Pagefind writes this module after prerendering. It must remain a runtime import.
   const bundle = '/pagefind/pagefind.js';
