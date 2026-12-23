@@ -19,13 +19,6 @@ impl Reader {
         let source_label = source_id.to_string();
         metrics.start("smeltr_rows_polled_total", &[("source", source_label.as_str())]);
         metrics.start("smeltr_bytes_polled_total", &[("source", source_label.as_str())]);
-        // Before the first message is finished too: the leader judges this source's lag in messages once it sees it.
-        if source.counts_messages() {
-            metrics.start(
-                "smeltr_source_messages_finished_total",
-                &[("source", source_label.as_str())],
-            );
-        }
         Reader {
             source_id,
             max_in_flight,
@@ -248,6 +241,13 @@ impl Reader {
                 "smeltr_source_held_bytes",
                 &[("source", source_label.as_str())],
                 held as f64,
+            );
+        }
+        // Before the first message is finished too: the leader judges this source's lag in messages once it sees it.
+        if self.source.counts_messages() {
+            self.metrics.start(
+                "smeltr_source_messages_finished_total",
+                &[("source", source_label.as_str())],
             );
         }
         let finished = self.source.take_finished();
@@ -957,8 +957,8 @@ mod tests {
         assert_eq!(lane(&registry), Some(size), "the queue gave up one batch");
     }
 
-    /// A source that finishes three messages on every step, and reads nothing.
-    struct FinishingSource;
+    /// A source that finishes the messages it holds on its first step and three on every later one, and reads nothing.
+    struct FinishingSource(u64);
     impl Source for FinishingSource {
         fn poll_batch(
             &mut self,
@@ -976,7 +976,7 @@ mod tests {
             true
         }
         fn take_finished(&mut self) -> u64 {
-            3
+            std::mem::replace(&mut self.0, 3)
         }
     }
 
@@ -985,7 +985,7 @@ mod tests {
         let registry = Arc::new(crate::metrics::Metrics::new());
         let mut reader = Reader::new(
             SourceId::new(7),
-            Box::new(FinishingSource),
+            Box::new(FinishingSource(0)),
             MAX_IN_FLIGHT,
             MetricsHandle::new(registry.clone(), "reader-7"),
         );
@@ -996,13 +996,14 @@ mod tests {
                 .find(|s| s.key.name == "smeltr_source_messages_finished_total")
                 .expect("counted")
         };
+        let (_reports, acks) =
+            crate::runtime::handoff::reports(SourceId::new(0), Arc::new(crate::runtime::handoff::Ready::new()).lane());
+        let batches = Handoff::new();
+        reader.step(&batches, &acks, 10, 1 << 20, Duration::ZERO).unwrap();
         assert!(
             matches!(finished(&registry).value, crate::metrics::MetricValue::Counter(0)),
             "reported before the first message is finished"
         );
-        let (_reports, acks) =
-            crate::runtime::handoff::reports(SourceId::new(0), Arc::new(crate::runtime::handoff::Ready::new()).lane());
-        let batches = Handoff::new();
         for _ in 0..2 {
             reader.step(&batches, &acks, 10, 1 << 20, Duration::ZERO).unwrap();
         }

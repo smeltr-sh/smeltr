@@ -213,8 +213,10 @@ test('a source that cannot start is an issue, and the rest of its deployment run
   await expect(failed).toContainText(String(port));
   await expect.poll(() => es.indexed, { timeout: 30_000 }).toBeGreaterThan(0);
 
+  await expect(admin.getByRole('button', { name: /^All\s*1$/ })).toBeVisible();
+
   await new Promise((closed) => taken.close(closed));
-  await expect(failed).toHaveCount(0, { timeout: 40_000 });
+  await expect(admin.getByText('No active issues.')).toBeVisible({ timeout: 40_000 });
 });
 
 test('the issue ribbon names the first three issues and counts the rest', async ({
