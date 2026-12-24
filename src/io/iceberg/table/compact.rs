@@ -1,11 +1,13 @@
 //! Compaction of an Iceberg table. The table's assigned worker reads the live data files of its current snapshot that
-//! its default spec partitions, and the delete files that apply to them, as the spec's scan planning says. It rewrites
-//! each group of a partition's small files (`compact::rewrites`) into one file without their deleted rows, and commits
-//! it in a `replace` snapshot that deletes the group's files and their deletion vectors. Files marked with the table's
-//! sort order are grouped apart from the others and merged into a file in that order. The new file takes the data
-//! sequence number of the snapshot it read, so a delete committed after it still applies to its rows. When the table
-//! tracks row lineage, each row keeps its row id and last updated sequence number in the file's own columns for them. A
-//! group another writer changed meanwhile is left as it is; the file written for it is an orphan file, which
+//! its default spec partitions, and the delete files that apply to them, as the spec's scan planning says. It rewrites a
+//! partition's small files (`compact::rewrites`) without their deleted rows. Without a sort order, each group becomes one
+//! file. With one, files marked with it are merged into a file in that order, and the other small files are sorted into
+//! one or more files, which a later run merges.
+//!
+//! Groups are committed together, in a `replace` snapshot that deletes the replaced files and their deletion vectors. A new
+//! file takes the data sequence number of the snapshot it read, so a delete committed after it still applies to its rows.
+//! When the table tracks row lineage, each row keeps its row id and last updated sequence number in the file's own columns
+//! for them. A group another writer changed meanwhile is left as it is; the files written for it are orphan files, which
 //! orphan-file removal deletes.
 
 use std::collections::HashSet;
@@ -124,10 +126,8 @@ impl IcebergMaintainer {
             .collect::<Result<_, String>>()?;
         // Another writer may have changed the table's sort order since the files were grouped.
         let in_order = group.iter().all(|file| fit.sorted(file));
-        let sorter = match fit.order.applied() {
-            Some(_) => Some(Arc::new(Sorter::new(&fit.order, &schema)?)),
-            None => None,
-        };
+        let sorter = (fit.order.applied().map(|_| Sorter::new(&fit.order, &schema))).transpose()?;
+        let sorter = sorter.map(Arc::new);
         let settings = WriteSettings::of(&fit.metadata.properties, &self.config);
         let writer = || {
             FileWriter::of_table(
@@ -155,7 +155,7 @@ impl IcebergMaintainer {
         let files = (written.iter().filter(|file| file.rows > 0))
             .map(|file| {
                 let mut entry = DataFileEntry::added(
-                    // The commit's own takes its place.
+                    // `commit_together` puts the new snapshot's id here.
                     read.snapshot_id,
                     fit.location.at(&file.key),
                     group[0].entry.partition.clone(),
@@ -225,7 +225,8 @@ impl Fit {
         self.order.applied().is_some() && file.entry.sort_order_id == self.order.applied()
     }
 
-    /// The fewest small files of a partition worth rewriting, `sorted` or not: one, when rewriting it sorts it.
+    /// The fewest small files of a partition worth rewriting, given whether they are `sorted`: one when rewriting a file
+    /// sorts it, else two.
     fn fewest(&self, sorted: bool) -> usize {
         if sorted || self.order.applied().is_none() { 2 } else { 1 }
     }
@@ -241,10 +242,10 @@ impl Fit {
         Ok((live, held))
     }
 
-    /// The snapshot `snapshot_id` on the table's current one, with `files` in place of the files `replaced` names, all of
-    /// the partition spec `spec_id`, and the deletion vectors of them. The result is None when one of `replaced` is no longer
-    /// live, or another writer added a position delete that may name one since `read`: rewriting it would lose that
-    /// delete.
+    /// A new snapshot, `snapshot_id`, on top of the table's current one. It has `files` in place of the files
+    /// `replaced` names, all of the partition spec `spec_id`, and removes those files' deletion vectors. The result is
+    /// None when one of `replaced` is no longer live, or another writer added a position delete that may name one since
+    /// `read`: rewriting it would lose that delete.
     fn replace(
         &self,
         snapshot_id: i64,

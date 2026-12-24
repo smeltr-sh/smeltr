@@ -572,8 +572,8 @@ struct NewFile<'a> {
 }
 
 impl NewFile<'_> {
-    /// Writes `batch`. Returns whether it filled the row group in progress, which then ends, unless the writer sorts its
-    /// rows: the file must end with it.
+    /// Writes `batch`. Returns whether it filled the row group in progress. That row group then ends here, except when the
+    /// writer sorts its rows: then the caller must end the whole file.
     fn write(&mut self, batch: RecordBatch) -> Result<bool, String> {
         let most = most_of_row_group(&self.objects.memory);
         self.writer.write_batch(batch);
@@ -584,14 +584,14 @@ impl NewFile<'_> {
             self.upload.write(group)?;
         }
         let in_progress = self.writer.in_progress_bytes();
-        // Rows are held until their sorted copy is written.
+        // Rows stay in memory until their sorted copy is written.
         let copy = if self.writer.is_sorted() { in_progress } else { 0 };
         let holds = in_progress + copy + self.writer.codec_bytes() + self.upload.pending();
         self.objects.resize(&mut self.held, holds)?;
         Ok(full)
     }
 
-    /// Ends the file, of the rows of the first `inputs` inputs, in the table's order when `sorted`.
+    /// Ends the file. It has the rows of the first `inputs` inputs, in the table's order when `sorted`.
     fn finish(mut self, inputs: usize, sorted: bool) -> Result<Rewritten, String> {
         let rows = self.writer.rows();
         let (tail, written) = self.writer.finish();
