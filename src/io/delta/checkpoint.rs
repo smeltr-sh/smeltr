@@ -38,7 +38,6 @@ use parquet::basic::Compression;
 use parquet::errors::ParquetError;
 use parquet::file::properties::WriterProperties;
 use roaring::RoaringTreemap;
-use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use tokio_util::bytes::Bytes;
 
@@ -495,7 +494,7 @@ fn typed_stats(adds: &StructArray, field: &FieldRef) -> Result<ArrayRef, String>
         .as_string::<i32>();
     let rows: Vec<String> = (texts.iter())
         .map(|text| {
-            let stats = text.filter(|text| serde_json::from_str::<IgnoredAny>(text).is_ok());
+            let stats = text.filter(|text| serde_json::from_str::<Value>(text).is_ok());
             format!("{{\"stats_parsed\":{}}}", stats.unwrap_or("null"))
         })
         .collect();
@@ -1711,9 +1710,13 @@ pub(crate) mod tests {
         undated["add"]["partitionValues"]["col-day"] = json!("someday");
         let stats = typed_statistics();
         let config = [("delta.checkpoint.writeStatsAsStruct", "true")];
-        let mut no_json = add_with("no json", None);
-        no_json["add"]["stats"] = json!("{\"numRecords\":3");
-        create_typed(&log, &config, &[add_with("right", Some(&stats)), undated, no_json]);
+        let [cut_short, half_a_character] = [r#"{"numRecords":3"#, r#"{"numRecords":3,"note":"\ud800"}"#].map(|text| {
+            let mut no_json = add_with("no json", None);
+            no_json["add"]["stats"] = json!(text);
+            no_json
+        });
+        let right = add_with("right", Some(&stats));
+        create_typed(&log, &config, &[right, undated, cut_short, half_a_character]);
 
         let checkpoint = write(&log, &load(&log)).unwrap();
 
@@ -1724,6 +1727,7 @@ pub(crate) mod tests {
         kept["maxValues"].as_object_mut().unwrap().remove("col-at");
         assert_eq!(adds[1]["stats_parsed"], kept);
         assert_eq!(adds[2].get("stats_parsed"), None);
+        assert_eq!(adds[3].get("stats_parsed"), None);
         assert_eq!(adds[1]["partitionValues_parsed"], json!({}));
         assert_eq!(adds[1]["stats"], json!(wrong.to_string()));
     }
