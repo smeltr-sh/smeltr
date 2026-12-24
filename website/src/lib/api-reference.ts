@@ -15,19 +15,9 @@ export function slug(op: Operation): string {
   return op.method.toLowerCase() + op.path.slice(4).replace(/[:*]/g, '').replaceAll('/', '-');
 }
 
-/** What the page opens: the `asked` release, or else the newest of `releases`. When the newest does not have the
- * operation `linked` names and this commit does, it opens this commit's operations. `load` reads a release's
- * operations. */
-export async function opening(
-  asked: string,
-  linked: string,
-  releases: string[],
-  load: (release: string) => Promise<Operation[]>,
-): Promise<{ release: string; operations: Operation[] }> {
-  const chosen = asked === unreleased || releases.includes(asked);
-  const release = chosen ? asked : (releases[0] ?? unreleased);
-  const operations = release === unreleased ? current : await load(release);
+/** What the page opens for a reader who names no release: the `newest`, unless it does not have the operation
+ * `linked` names and this commit does. Then it opens this commit's operations. `operations` are the newest's. */
+export function opening(linked: string, newest: string, operations: Operation[]): string {
   const has = (all: Operation[]) => all.some((op) => slug(op) === linked);
-  if (chosen || has(operations) || !has(current)) return { release, operations };
-  return { release: unreleased, operations: current };
+  return has(operations) || !has(current) ? newest : unreleased;
 }

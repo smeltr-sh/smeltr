@@ -126,7 +126,8 @@ turndown.addRule('examples', {
   },
 });
 
-/// Every prerendered docs page Pagefind indexes, by its path on the site.
+/// Every prerendered docs page with a Markdown twin, by its path on the site. The page of one release's API reference is
+/// not `indexed`: neither the site's search nor the leader has it.
 function pages() {
   const html = [{ path: '/docs', file: 'docs.html' }];
   for (const entry of readdirSync(new URL('docs/', BUILD), { recursive: true })) {
@@ -140,7 +141,7 @@ function pages() {
       const doc = new Window().document;
       // A Windows checkout may hold the docs with CRLF, and the page with it; the Markdown has LF.
       doc.write(readFileSync(new URL(file, BUILD), 'utf8').replaceAll('\r\n', '\n'));
-      const body = doc.querySelector('[data-pagefind-body]');
+      const body = doc.querySelector('[data-markdown-body]');
       if (!body) return null;
       // A diagram drawn twice, once per layout, is said once.
       const markdown =
@@ -157,6 +158,7 @@ function pages() {
       return {
         path,
         file,
+        indexed: body.hasAttribute('data-pagefind-body'),
         title: doc.querySelector('h1').textContent.trim(),
         description,
         markdown,
@@ -197,7 +199,8 @@ function sections(page) {
   }));
 }
 
-const all = pages();
+const site = pages();
+const all = site.filter((page) => page.indexed);
 // The texts whose links to a place in the docs are checked, each with its name: each docs page, and each file of the
 // GUI's source. In the GUI's source, only a link written out in full is found.
 const texts = [
@@ -213,7 +216,7 @@ for (const [from, text] of texts) {
       throw new Error(`${from} links to ${path}#${place}, not a heading or a startup setting`);
   }
 }
-for (const page of all)
+for (const page of site)
   writeFileSync(new URL(page.file.replace(/\.html$/, '.md'), BUILD), page.markdown);
 writeFileSync(
   new URL('llms.txt', BUILD),

@@ -58,23 +58,16 @@ for (const [path, operations] of Object.entries(openapi.paths))
     }
   }
 // What the API reference opens, by the release asked for and the operation linked to.
-const older = current.slice(1);
 const added = slug(current[0]);
-for (const [asked, linked, releases, release] of [
-  ['', '', ['1.10.0', '1.9.0'], '1.10.0'],
-  ['1.9.0', added, ['1.10.0', '1.9.0'], '1.9.0'],
-  ['1.8.0', '', ['1.10.0', '1.9.0'], '1.10.0'],
-  [unreleased, '', ['1.10.0'], unreleased],
-  ['', slug(current[1]), ['1.10.0'], '1.10.0'],
-  ['', 'access', ['1.10.0'], '1.10.0'],
-  ['', added, ['1.10.0'], unreleased],
-  ['', '', [], unreleased],
-]) {
-  const opened = await opening(asked, linked, releases, async () => older);
-  const operations = release === unreleased ? current : older;
-  if (opened.release !== release || opened.operations !== operations)
-    throw Error(`Asked for "${asked}" and linked to "${linked}", it opens ${opened.release}`);
-}
+const older = current.slice(1);
+for (const [linked, opens] of [
+  ['', '1.10.0'],
+  ['access', '1.10.0'],
+  [slug(current[1]), '1.10.0'],
+  [added, unreleased],
+])
+  if (opening(linked, '1.10.0', older) !== opens)
+    throw Error(`Linked to "${linked}", it opens ${opening(linked, '1.10.0', older)}`);
 if (['1.9.0', '1.10.0', '1.10.1'].sort(newestFirst).join() !== '1.10.1,1.10.0,1.9.0')
   throw Error('Releases are not newest first');
 // Each release since 1.5.1, the first with an API reference, keeps the operations it shipped with.

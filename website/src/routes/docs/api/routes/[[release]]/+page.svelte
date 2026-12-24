@@ -9,23 +9,14 @@
     { id: 'deployment', title: 'Review and deployment' },
     { id: 'preview', title: 'Samples and previews' },
   ];
-  import { current, opening, slug, unreleased, type Operation } from '#lib/api-reference.ts';
-  import { newestFirst } from '#lib/release.ts';
+  import { opening, slug, type Operation } from '#lib/api-reference.ts';
   import { afterNavigate, goto } from '$app/navigation';
   import { tick } from 'svelte';
 
-  const recorded = import.meta.glob<Operation[]>('/src/lib/api-releases/*.json', {
-    import: 'default',
-  });
-  const releases = Object.keys(recorded)
-    .map((file) => file.replace(/^.*\/|\.json$/g, ''))
-    .sort(newestFirst);
-  // The leader's docs panel and the site's search read the prerendered page, so that page shows this commit's API.
-  let release = $state(unreleased);
-  let catalog = $state.raw(current);
+  let { data } = $props();
   const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
   const entries = $derived(
-    catalog.map((op) => ({
+    data.operations.map((op) => ({
       ...op,
       id: slug(op),
       search: [op.method, op.path, op.summary, op.access, op.query, op.schema, op.note]
@@ -65,19 +56,13 @@
       requestAnimationFrame(() => panel.scrollIntoView({ block: 'start' }));
     }
   }
-  afterNavigate(async () => {
-    const asked = new URLSearchParams(location.search).get('release') ?? '';
-    const address = location.pathname + location.search;
-    const opened = await opening(asked, location.hash.slice(1), releases, (release) =>
-      recorded[`/src/lib/api-releases/${release}.json`](),
-    );
-    // The reader has moved on while the release loaded.
-    if (location.pathname + location.search !== address) return;
+  function open(release: string, hash = '') {
+    return goto(`/docs/api/routes/${release}${hash}`, { replace: !data.release, reset: false });
+  }
+  afterNavigate(() => {
     // The site's search and permalinks can link to an operation the newest release does not have yet.
-    if (opened.release === unreleased && asked !== unreleased && releases.length)
-      return goto(`?release=${unreleased}${location.hash}`, { replace: true, reset: false });
-    release = opened.release;
-    catalog = opened.operations;
+    if (!data.release)
+      return open(opening(location.hash.slice(1), data.choices[0], data.newest), location.hash);
     ready = true;
     void reveal();
   });
@@ -139,6 +124,7 @@
   title="API reference"
   description="Search Smeltr operator API methods, permissions, parameters and examples."
   sections={groups}
+  indexed={!data.release}
 >
   <h1>API reference</h1>
   <p>
@@ -157,11 +143,8 @@
   {#if ready}
     <div class="filters" data-pagefind-ignore>
       <label
-        >Release<select
-          value={release}
-          onchange={(event) => goto(`?release=${event.currentTarget.value}`, { reset: false })}
-          >{#each [...releases, unreleased] as version (version)}<option value={version}
-              >{version}</option
+        >Release<select value={data.release} onchange={(event) => open(event.currentTarget.value)}
+          >{#each data.choices as version (version)}<option value={version}>{version}</option
             >{/each}</select
         ></label
       >
@@ -199,7 +182,7 @@
         </summary>
         <div class="detail">
           <p>
-            {#if ready}<strong>Shown for</strong> · {release} ·{/if}
+            {#if data.release}<strong>Shown for</strong> · {data.release} ·{/if}
             <strong>Access</strong> · {op.access} ·
             <a href={'#' + op.id} aria-label={'Permanent link to ' + op.method + ' ' + op.path}
               >Permalink</a
