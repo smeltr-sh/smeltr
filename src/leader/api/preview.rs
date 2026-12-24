@@ -3,7 +3,7 @@
 
 use axum::extract::Json;
 
-use crate::config_file;
+use crate::config_file::{self, NoUnknownKeys};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::preview::{
     FormatRequest, Formatted, LineBreakerRequest, Preview, PreviewRequest, RoutePreview, RoutePreviewRequest,
@@ -19,7 +19,11 @@ pub(crate) async fn route_preview(
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
     Json(body): Json<OverCapture<RoutePreviewRequest>>,
 ) -> Envelope<RoutePreview> {
-    let OverCapture { req, capture } = body;
+    let OverCapture {
+        req,
+        capture,
+        unknown: NoUnknownKeys {},
+    } = body;
     let held = |session: String| api::capture::held_for_preview(&state.captures, &access, &actor, &session);
     let given = match capture.map(held).transpose() {
         Ok(given) => given,
@@ -127,6 +131,8 @@ pub(crate) struct OverCapture<T> {
     /// A finished capture the caller opened, by its session id.
     #[serde(default)]
     capture: Option<String>,
+    #[serde(flatten)]
+    unknown: NoUnknownKeys,
 }
 
 pub(crate) async fn preview(
@@ -137,7 +143,11 @@ pub(crate) async fn preview(
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
     Json(body): Json<OverCapture<PreviewRequest>>,
 ) -> Envelope<Preview> {
-    let OverCapture { req, capture } = body;
+    let OverCapture {
+        req,
+        capture,
+        unknown: NoUnknownKeys {},
+    } = body;
     let held = |session: String| api::capture::held_for_preview(&state.captures, &access, &actor, &session);
     let given = match capture.map(held).transpose() {
         Ok(given) => given,
@@ -186,7 +196,7 @@ fn preview_on(
 /// A schema imported by a pipeline: `pipeline` of `config` run over the records of `text`, an uploaded file, on
 /// `branch` as a preview runs, and each row it writes a field of the schema `id` (`schema_catalog::from_rows`).
 #[derive(serde::Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ImportRequest {
     /// A single-file `config_file` JSON document: the bundle the importer is in.
     config: String,
@@ -235,6 +245,7 @@ pub(crate) async fn import_schema(
                 name: req.title.clone(),
                 source: None,
                 table: crate::heartbeat::CaptureBatch::pasted(records),
+                unknown: NoUnknownKeys {},
             }),
         );
         if !preview.succeeded() {
@@ -1070,6 +1081,7 @@ mod tests {
             name: "s".to_string(),
             source: None,
             table: crate::heartbeat::CaptureBatch::pasted(vec![crate::io::raw_object("{}".to_string())]),
+            unknown: Default::default(),
         };
         seed_west_over_shared(&data, &group, &sample);
 
@@ -1158,6 +1170,7 @@ mod tests {
             name: "s".to_string(),
             source: None,
             table: crate::heartbeat::CaptureBatch::pasted(vec![crate::io::raw_object("{}".to_string())]),
+            unknown: Default::default(),
         };
         seed_west_over_shared(&data, &group, &sample);
 
@@ -1220,6 +1233,7 @@ mod tests {
             name: "s".to_string(),
             source: Some("orders".to_string()),
             table: crate::heartbeat::CaptureBatch::pasted(vec![crate::io::raw_object("{}".to_string())]),
+            unknown: Default::default(),
         };
         seed_west_over_shared(&data, &group, &sample);
 
@@ -1329,6 +1343,7 @@ mod tests {
             name: "s1".to_string(),
             source: Some("orders".to_string()),
             table: crate::heartbeat::CaptureBatch::pasted(vec![crate::io::raw_object("{}".to_string())]),
+            unknown: Default::default(),
         };
         let at = config_file::BundleAt::Dir(std::path::PathBuf::from("."));
         let declared_at = super::single_origin_declared_at(config, &at);

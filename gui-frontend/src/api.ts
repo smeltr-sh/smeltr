@@ -4619,7 +4619,7 @@ export function putSenderFields(
 ): Promise<{ ok: boolean; errors: ApiError[] }> {
   return apiJson(
     inArea(`/sources/${encodeURIComponent(source)}/senders/fields`, group),
-    json('PUT', { source, ...edits }),
+    json('PUT', edits),
   );
 }
 

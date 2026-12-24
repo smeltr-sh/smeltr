@@ -75,12 +75,10 @@ pub(super) fn answer<'a>(
 
 /// One source's sender fields as an editor changed them: `edits` as its group's workers are sent them, and which fields
 /// stay watched once new ones are not watched.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SourceFields {
-    /// Absent from the body of [`put_sender_fields`], which names it in its path.
     #[serde(default)]
-    #[schemars(skip)]
     pub(crate) group: String,
     #[serde(flatten)]
     pub(crate) edits: SenderFields,

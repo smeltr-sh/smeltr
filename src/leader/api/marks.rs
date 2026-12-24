@@ -12,6 +12,19 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use serde::Deserialize;
 
+/// The body of a save of a source's sender fields: the fields an editor unchecked, the fields they added, and, when
+/// new fields are not watched, the fields kept watched.
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WatchedFields {
+    #[serde(default)]
+    unchecked: Vec<String>,
+    #[serde(default)]
+    added: Vec<String>,
+    /// As [`SourceFields::locked`].
+    locked: Option<Vec<String>>,
+}
+
 /// `PUT /api/areas/{area}/sources/{id}/senders/fields`: the source's sender fields an editor unchecked, added and,
 /// once new fields are not watched, kept watched, whole. Its workers count them from their next heartbeat. Refused
 /// for an added field that is not a field name.
@@ -19,9 +32,8 @@ pub(crate) async fn put_sender_fields(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Path((group, source)): Path<(String, String)>,
-    Json(fields): Json<SourceFields>,
+    Json(edits): Json<WatchedFields>,
 ) -> Envelope<Empty> {
-    let SourceFields { edits, locked, .. } = fields;
     let marking = Marking {
         group,
         source,
@@ -42,7 +54,7 @@ pub(crate) async fn put_sender_fields(
                     m.source, m.group
                 )));
             }
-            if locked.as_ref().is_some_and(|kept| kept.len() > LISTED_FIELDS) {
+            if edits.locked.as_ref().is_some_and(|kept| kept.len() > LISTED_FIELDS) {
                 return Err(Refusal::invalid(format!(
                     "source {} in {}: at most {LISTED_FIELDS} fields can be kept watched",
                     m.source, m.group
@@ -53,7 +65,7 @@ pub(crate) async fn put_sender_fields(
                 .added
                 .iter()
                 .chain(&edits.unchecked)
-                .chain(locked.iter().flatten())
+                .chain(edits.locked.iter().flatten())
                 .any(|name| name.len() > longest)
             {
                 return Err(Refusal::invalid(format!(
@@ -72,14 +84,15 @@ pub(crate) async fn put_sender_fields(
             marks
                 .fields
                 .retain(|f| (&f.group, &f.edits.source) != (&m.group, &m.source));
-            if !edits.unchecked.is_empty() || !edits.added.is_empty() || locked.is_some() {
+            if !edits.unchecked.is_empty() || !edits.added.is_empty() || edits.locked.is_some() {
                 marks.fields.push(SourceFields {
                     group: m.group.clone(),
                     edits: SenderFields {
                         source: m.source.clone(),
-                        ..edits
+                        unchecked: edits.unchecked,
+                        added: edits.added,
                     },
-                    locked,
+                    locked: edits.locked,
                 });
             }
             Ok(())
@@ -147,7 +160,7 @@ pub(crate) async fn put_preset(
 
 /// A below-normal warning of a source, by when it began, and what an editor answered it was.
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Marked {
     pub(crate) since_millis: i64,
     pub(crate) was: Was,
@@ -155,12 +168,12 @@ pub(crate) struct Marked {
 
 /// A below-normal warning of one sender of a source, and what an editor answered it was.
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SenderMarked {
-    #[serde(flatten)]
-    sender: Sender,
-    #[serde(flatten)]
-    marked: Marked,
+    field: String,
+    value: String,
+    since_millis: i64,
+    was: Was,
 }
 
 /// `POST /api/areas/{area}/sources/{id}/mark`: answers what one of the source's below-normal warnings of the past year
@@ -185,14 +198,20 @@ pub(crate) async fn mark_sender(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Path((group, source)): Path<(String, String)>,
-    Json(SenderMarked { sender, marked }): Json<SenderMarked>,
+    Json(SenderMarked {
+        field,
+        value,
+        since_millis,
+        was,
+    }): Json<SenderMarked>,
 ) -> Envelope<Empty> {
     let marking = Marking {
         group,
         source,
-        sender: Some(sender),
+        sender: Some(Sender { field, value }),
         action: "sender-rows-mark",
     };
+    let marked = Marked { since_millis, was };
     marking.write_mark(state, actor, marked).await
 }
 

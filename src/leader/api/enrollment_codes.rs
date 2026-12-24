@@ -14,7 +14,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct MintRequest {
     /// The group the command will name. Pre-fills it and binds nothing: a worker names its own group.
     #[serde(default)]

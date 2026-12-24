@@ -8,7 +8,7 @@ use axum::Json;
 use axum::extract::{Extension, Path as AxPath, Query, State};
 use axum::response::{IntoResponse, Response};
 
-use crate::config_file;
+use crate::config_file::{self, NoUnknownKeys};
 use crate::leader::access::{Access, Level};
 use crate::leader::accounts;
 use crate::leader::capture::{CaptureRequest, CaptureStatus, Captures, Opened};
@@ -446,6 +446,7 @@ pub fn held_for_preview(
         name: session.to_string(),
         table: held_table(captures, session, &status),
         source: status.source,
+        unknown: NoUnknownKeys {},
     })
 }
 
@@ -529,7 +530,7 @@ impl Followed {
 const NO_CAPTURE: &str = "no capture by that id -- it may have been saved, or swept after finishing";
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SaveCaptureRequest {
     /// The capture whose records the sample holds.
     pub capture: String,
@@ -652,6 +653,7 @@ pub async fn save_capture(
         name: request.name,
         source,
         table: held_table(&state.captures, &session, &status),
+        unknown: NoUnknownKeys {},
     };
     let records = sample.table.rows.len();
 
