@@ -8,10 +8,12 @@ export const lessMotion = () => matchMedia('(prefers-reduced-motion: reduce)').m
  * asked for less motion. */
 export const glide = () => (lessMotion() ? 0 : 250);
 
-/** Once `row`'s glides have run, sets its transform and clears it again: Chromium can leave a glided row's
- * hit-testing where the glide had it, so clicks on the row pass through to the list behind it until its transform
- * next changes. */
-function nudgeOnceLanded(row: HTMLElement) {
+/** Lets `row` take clicks only once it has landed. While it glides, clicks go to what is under it.
+ *
+ * After its glides end, sets its transform and clears it again: Chromium can leave a glided row's hit-testing where the
+ * glide had it, so clicks on the row pass through to the list behind it until its transform next changes. */
+function clickableOnceLanded(row: HTMLElement) {
+  row.animate({ pointerEvents: ['none', 'none'] }, glide());
   // Svelte starts a glide's animation after the frame it is asked for in.
   requestAnimationFrame(() =>
     Promise.all(row.getAnimations().map((a) => a.finished)).then(
@@ -21,7 +23,7 @@ function nudgeOnceLanded(row: HTMLElement) {
         void row.offsetHeight;
         row.style.transform = transform;
       },
-      // Cut short by another glide, which nudges the row when it lands.
+      // Cut short by another glide, which does this when the row lands.
       () => {},
     ),
   );
@@ -35,7 +37,7 @@ export function glideTo(
   params?: { still?: boolean },
 ): AnimationConfig {
   const config = flip(node, fromTo, { duration: params?.still ? 0 : glide() });
-  nudgeOnceLanded(node as HTMLElement);
+  clickableOnceLanded(node as HTMLElement);
   return config;
 }
 
@@ -86,6 +88,6 @@ export function glideCards(
       };
       gliding.finished.then(settle, settle);
     }
-    nudgeOnceLanded(card);
+    clickableOnceLanded(card);
   }
 }
