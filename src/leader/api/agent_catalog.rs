@@ -997,6 +997,8 @@ mod tests {
         "GET /api/areas/{area}/{section}/{id}/connections",
         "POST /api/auth/login",
         "GET /api/auth/oidc",
+        "GET /api/auth/oidc/callback",
+        "GET /api/auth/oidc/start",
         "PUT /api/auth/password",
         "DELETE /api/auth/session",
         "GET /api/auth/session",

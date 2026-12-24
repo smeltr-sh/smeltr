@@ -541,8 +541,8 @@ fn public_router(auth: gate::Auth) -> Router {
         .route("/api/auth/session/activity", post(auth::activity))
         .route("/api/auth/password", put(auth::password))
         .route("/api/auth/oidc", get(oidc::offered))
-        .route(oidc::START_PATH, get(oidc::start))
-        .route(oidc::CALLBACK_PATH, get(oidc::callback))
+        .route("/api/auth/oidc/start", get(oidc::start))
+        .route("/api/auth/oidc/callback", get(oidc::callback))
         .with_state(auth)
 }
 
