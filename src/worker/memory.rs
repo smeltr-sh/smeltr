@@ -534,7 +534,7 @@ pub(super) fn warn_of_smaller_sorted_file_clusters(d: &DestinationConfig, mainte
     let (target, room) = (mib(target as u64), mib(maintenance as u64));
     tracing::warn!(
         name: "sorted_file_cluster_too_large", target: "destinations", destination = %d.name,
-        "give this worker more memory, or lower `sorted file cluster size` on destination {}: it is {target}, and this worker has room for only {room}, so each merge takes less",
+        "give this worker more memory, or lower `sorted file cluster size` on destination {}: it is {target}, and this worker has room for only {room}, so its sorted file clusters may be smaller than the setting",
         d.name,
     );
     true
