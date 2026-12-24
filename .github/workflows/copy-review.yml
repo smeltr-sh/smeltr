@@ -116,6 +116,7 @@ jobs:
 
           payload = json.dumps({
               "contents": [{"parts": [{"text": prompt}]}],
+              "generationConfig": {"thinkingConfig": {"thinkingLevel": "high"}},
           })
 
           response = Path("response.json")
