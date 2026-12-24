@@ -1,6 +1,7 @@
 # Every check on main, at night, when main has moved since the last finished run: the live services, the whole of
 # the GUI specs, every fuzzer, Kerberos, Windows and Linux on arm64. Sunday's run goes ahead whatever moved, for what
-# changes outside the repository: advisories, npm audit, and new ECS and OCSF releases. A newer run cancels an older one.
+# changes outside the repository: advisories, npm audit, and new ECS and OCSF releases. A newer run waits for the
+# one that is running.
 name: Nightly
 
 on:
@@ -15,7 +16,7 @@ permissions:
 
 concurrency:
   group: nightly-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   WEEKLY: '0 7 * * 0'

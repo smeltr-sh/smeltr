@@ -1,0 +1,2543 @@
+{
+  "DELETE /api/accounts/{id}": {
+    "errors": [],
+    "ok": true
+  },
+  "DELETE /api/accounts/{id}/keys/{key}": {
+    "errors": [],
+    "ok": true
+  },
+  "DELETE /api/agent/conversations/{id}": {
+    "errors": [],
+    "ok": true
+  },
+  "DELETE /api/areas/{area}/files/{path}": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true
+  },
+  "DELETE /api/areas/{area}/pipelines/{id}": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true
+  },
+  "DELETE /api/areas/{area}/samples/{id}": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true
+  },
+  "DELETE /api/areas/{area}/tests/{id}": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true
+  },
+  "DELETE /api/auth/session": {
+    "errors": [],
+    "message": "signed out",
+    "ok": true
+  },
+  "DELETE /api/branches/{name}": {
+    "errors": [],
+    "ok": true
+  },
+  "DELETE /api/captures/{session}": {
+    "errors": [],
+    "ok": true
+  },
+  "DELETE /api/enrollment-codes/{id}": {
+    "errors": [],
+    "ok": true
+  },
+  "DELETE /api/roles/{name}": {
+    "errors": [],
+    "ok": true
+  },
+  "DELETE /api/secrets/{name}": {
+    "errors": [],
+    "ok": true
+  },
+  "DELETE /api/secrets/{name}/versions/{version}": {
+    "errors": [],
+    "ok": true
+  },
+  "DELETE /api/settings/tls/rotation": {
+    "authority": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [],
+      "notAfterMillis": 2082585600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "smeltr leader certificate authority"
+    },
+    "entry": "leader",
+    "errors": [],
+    "names": [
+      "leader.example.com"
+    ],
+    "ok": true,
+    "restartRequired": false,
+    "rotation": null,
+    "served": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [
+        "leader.example.com"
+      ],
+      "notAfterMillis": 2082585600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "leader.example.com"
+    },
+    "servingTls": true,
+    "source": "own",
+    "supplied": false,
+    "unserved": null,
+    "workerName": null
+  },
+  "DELETE /api/worker-groups/{id}": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true
+  },
+  "DELETE /api/workers/{worker_id}": {
+    "errors": [],
+    "ok": true
+  },
+  "GET /api/accounts": {
+    "accounts": [
+      {
+        "access": {
+          "administrator": true,
+          "areas": {}
+        },
+        "authSource": "local",
+        "createdAt": 1767225600000,
+        "displayName": "Administrator",
+        "enabled": true,
+        "groups": [],
+        "id": "u_3b47dd3c7c5252e5e30cb53a",
+        "roles": [
+          "administrator"
+        ],
+        "updatedAt": 1767225600000,
+        "username": "admin"
+      }
+    ],
+    "errors": [],
+    "ok": true
+  },
+  "GET /api/agent/conversations": {
+    "conversations": [
+      {
+        "createdAt": 1767225600000,
+        "id": "c_3b47dd3c7c5252e5e30cb53a",
+        "running": false,
+        "title": "Hello.",
+        "updatedAt": 1767225600000
+      }
+    ],
+    "errors": [],
+    "ok": true
+  },
+  "GET /api/agent/conversations/{id}": {
+    "conversation": {
+      "context": {
+        "used": 6,
+        "window": 1000000
+      },
+      "createdAt": 1767225600000,
+      "ended": "answered",
+      "error": null,
+      "id": "c_3b47dd3c7c5252e5e30cb53a",
+      "items": [
+        {
+          "kind": "message",
+          "text": "Hello.",
+          "turn": 0
+        }
+      ],
+      "model": "claude-opus-5-5",
+      "running": false,
+      "title": "Hello.",
+      "turns": 4,
+      "updatedAt": 1767225600000
+    },
+    "errors": [],
+    "ok": true
+  },
+  "GET /api/agent/models": {
+    "default": "claude-opus-5-5",
+    "errors": [],
+    "models": [
+      {
+        "contextTokens": 1000000,
+        "efforts": [
+          "low"
+        ],
+        "id": "claude-opus-5-5",
+        "name": "Claude Opus 5.5"
+      }
+    ],
+    "ok": true
+  },
+  "GET /api/agent/web-page": {
+    "errors": [],
+    "next": 30720,
+    "ok": true,
+    "text": "<h1>Log fields</h1>…",
+    "url": "https://docs.example.com/logs"
+  },
+  "GET /api/agent/web-page?url=https%3A%2F%2Fdocs.example.com%2Flogs&from=30720": {
+    "errors": [],
+    "ok": true,
+    "text": "<p>The last field is zone.</p>",
+    "url": "https://docs.example.com/logs"
+  },
+  "GET /api/areas/{area}": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "config": {
+      "destinations": [
+        {
+          "brokers": "kafka.example.org:9092",
+          "defaultTopic": "archive",
+          "id": "archive",
+          "type": "kafka"
+        }
+      ],
+      "grokPatterns": [
+        {
+          "id": "STATUS",
+          "pattern": "[0-9]+"
+        }
+      ],
+      "lookupTables": [
+        {
+          "headers": [
+            "ip"
+          ],
+          "id": "sites",
+          "rows": [
+            [
+              "192.0.2.1"
+            ]
+          ],
+          "type": "inline"
+        }
+      ],
+      "name": "East",
+      "pipelines": [
+        {
+          "id": "clean",
+          "name": "Clean",
+          "steps": [
+            {
+              "body": "$.host = \"web01\";",
+              "disabled": false,
+              "filter": null,
+              "id": "host",
+              "type": "code"
+            }
+          ]
+        }
+      ],
+      "routes": [
+        {
+          "condition": null,
+          "deliver": [
+            {
+              "to": [
+                "archive"
+              ]
+            }
+          ],
+          "id": "all",
+          "pipeline": "parse",
+          "source": "events"
+        }
+      ],
+      "schemas": [
+        {
+          "fields": [
+            {
+              "field": "host",
+              "requirement": "required",
+              "type": "str"
+            }
+          ],
+          "id": "login",
+          "title": "Login"
+        }
+      ],
+      "sources": [
+        {
+          "brokers": "kafka.example.org:9092",
+          "groupId": "smeltr",
+          "id": "events",
+          "topics": [
+            "events"
+          ],
+          "type": "kafka"
+        }
+      ],
+      "version": 6
+    },
+    "errors": [],
+    "ok": true
+  },
+  "GET /api/areas/{area}/files/{path}": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true,
+    "path": "pipelines/broken.json",
+    "text": "{"
+  },
+  "GET /api/areas/{area}/lookups/columns": {
+    "columns": [
+      "ip"
+    ],
+    "errors": [],
+    "guessed": [
+      {
+        "name": "ip",
+        "type": "str"
+      }
+    ],
+    "ok": true
+  },
+  "GET /api/areas/{area}/lookups/file": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true,
+    "text": "ip,site\n192.0.2.1,Lyon\n"
+  },
+  "GET /api/areas/{area}/lookups/mmdb": {
+    "buildEpoch": 1787873649,
+    "databaseType": "Test-City",
+    "errors": [],
+    "ipVersion": 4,
+    "languages": [],
+    "networks": 2,
+    "ok": true,
+    "record": {
+      "city": {
+        "names": {
+          "en": "Springfield"
+        }
+      },
+      "country": {
+        "iso_code": "US",
+        "names": {
+          "en": "United States"
+        }
+      }
+    }
+  },
+  "GET /api/areas/{area}/pipeline-callers": {
+    "callers": {
+      "clean": [
+        "parse"
+      ]
+    },
+    "errors": [],
+    "ok": true
+  },
+  "GET /api/areas/{area}/pipelines": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true,
+    "pipelines": [
+      {
+        "id": "clean",
+        "name": "Clean",
+        "steps": [
+          {
+            "body": "$.host = \"web01\";",
+            "disabled": false,
+            "filter": null,
+            "id": "host",
+            "type": "code"
+          }
+        ]
+      }
+    ]
+  },
+  "GET /api/areas/{area}/pipelines/{id}": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true,
+    "pipeline": {
+      "id": "parse",
+      "name": "Parse",
+      "produces": [
+        "login"
+      ],
+      "steps": [
+        {
+          "disabled": false,
+          "filter": null,
+          "id": "clean",
+          "pipeline": "clean",
+          "type": "call"
+        }
+      ]
+    }
+  },
+  "GET /api/areas/{area}/pipelines/{id}/export/contents": {
+    "credentials": [],
+    "destinations": [
+      "archive"
+    ],
+    "errors": [],
+    "grokPatterns": [],
+    "lookupTables": [],
+    "ok": true,
+    "pipelines": [
+      {
+        "id": "parse",
+        "name": "Parse"
+      }
+    ],
+    "routes": [
+      {
+        "id": "all",
+        "name": "events → Parse"
+      }
+    ],
+    "schemas": [
+      "login"
+    ],
+    "sources": [
+      "events"
+    ],
+    "tests": [
+      {
+        "id": "parse-test",
+        "sample": "example"
+      }
+    ]
+  },
+  "GET /api/areas/{area}/samples": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true,
+    "samples": [
+      {
+        "captured": "2026-01-01T00:00:00Z",
+        "id": "example",
+        "name": "Example",
+        "records": 1,
+        "written": 1767225600
+      }
+    ]
+  },
+  "GET /api/areas/{area}/samples/{id}": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true,
+    "sample": {
+      "columns": [
+        {
+          "name": "_raw",
+          "type": "str"
+        }
+      ],
+      "id": "example",
+      "name": "Example",
+      "rows": [
+        {
+          "values": [
+            "test"
+          ]
+        }
+      ]
+    }
+  },
+  "GET /api/areas/{area}/sources/{id}/chart": {
+    "errors": [],
+    "expected": [
+      {
+        "fromMillis": 1767052800000,
+        "high": 2.6,
+        "low": 1.4,
+        "toMillis": 1767056400000
+      }
+    ],
+    "ok": true,
+    "pointMillis": 3600000,
+    "points": [
+      [
+        1767052800000,
+        2.0
+      ]
+    ]
+  },
+  "GET /api/areas/{area}/sources/{id}/past": {
+    "errors": [],
+    "ok": true,
+    "preset": "balanced",
+    "silences": [],
+    "warnings": [
+      {
+        "fromMillis": 1767218400000,
+        "learned": false,
+        "markedBy": "Administrator",
+        "toMillis": 1767222000000
+      }
+    ]
+  },
+  "GET /api/areas/{area}/sources/{id}/senders": {
+    "errors": [],
+    "fields": [
+      {
+        "added": false,
+        "checked": true,
+        "field": "host",
+        "new": false,
+        "pick": {
+          "state": "watched",
+          "values": [
+            "web01"
+          ]
+        },
+        "senders": [
+          {
+            "below": false,
+            "expected": [
+              {
+                "fromMillis": 1767139200000,
+                "high": 0.3,
+                "low": 0.1,
+                "toMillis": 1767139500000
+              }
+            ],
+            "high": 0.3,
+            "low": 0.1,
+            "markedBy": null,
+            "now": 0.2,
+            "points": [
+              [
+                1767139200000,
+                0.2
+              ]
+            ],
+            "saidNormal": false,
+            "sinceMillis": null,
+            "value": "web01",
+            "warned": 0
+          }
+        ]
+      }
+    ],
+    "ok": true,
+    "preset": "quiet",
+    "watchesNew": true
+  },
+  "GET /api/areas/{area}/sources/{id}/senders/chart": {
+    "errors": [],
+    "expected": [
+      {
+        "fromMillis": 1767052800000,
+        "high": 0.3,
+        "low": 0.1,
+        "toMillis": 1767056400000
+      }
+    ],
+    "ok": true,
+    "pointMillis": 3600000,
+    "points": [
+      [
+        1767052800000,
+        0.2
+      ]
+    ]
+  },
+  "GET /api/areas/{area}/sources/{id}/senders/past": {
+    "errors": [],
+    "ok": true,
+    "preset": "quiet",
+    "silences": [],
+    "warnings": [
+      {
+        "fromMillis": 1767218400000,
+        "learned": true,
+        "markedBy": "Administrator",
+        "toMillis": 1767222000000
+      }
+    ]
+  },
+  "GET /api/areas/{area}/stats": {
+    "bucketMillis": 10000,
+    "errors": [],
+    "group": "east",
+    "id": "parse",
+    "kind": "pipeline",
+    "nowMillis": 1767225600000,
+    "ok": true,
+    "pipeline": {
+      "rowsIn": 0.0,
+      "rowsOut": 0.0,
+      "steps": [
+        {
+          "dropped": 0.0,
+          "errored": 0.0,
+          "micros": 0.0,
+          "step": "host"
+        }
+      ]
+    },
+    "windowMillis": 3600000
+  },
+  "GET /api/areas/{area}/tests": {
+    "errors": [],
+    "ok": true,
+    "tests": [
+      {
+        "area": "east",
+        "fields": [
+          "__capture.timestamp"
+        ],
+        "id": "parse-test",
+        "name": "Parse test",
+        "pipeline": "parse",
+        "pipelines": [
+          "parse"
+        ],
+        "rows": 1,
+        "rowsIn": 1,
+        "sample": "example"
+      }
+    ]
+  },
+  "GET /api/areas/{area}/tests/{id}": {
+    "errors": [],
+    "ok": true,
+    "test": {
+      "id": "parse-test",
+      "name": "Parse test",
+      "pipeline": "parse",
+      "rowsIn": 1,
+      "sample": "example",
+      "shown": [
+        {
+          "row": 0
+        }
+      ],
+      "table": {
+        "columns": [
+          {
+            "name": "__capture.timestamp",
+            "type": "variant"
+          }
+        ],
+        "rows": [
+          {
+            "values": [
+              "2026-01-01T00:00:00Z"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "GET /api/areas/{area}/unreadable": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "files": [
+      {
+        "deletable": true,
+        "path": "groups/east/pipelines/broken.json",
+        "why": "invalid JSON: EOF while parsing an object at line 1 column 1"
+      }
+    ],
+    "ok": true
+  },
+  "GET /api/areas/{area}/{section}/{id}/connections": {
+    "downstream": [
+      {
+        "area": "east",
+        "id": "all",
+        "kind": "route"
+      }
+    ],
+    "drawnIn": [
+      "east"
+    ],
+    "errors": [],
+    "groups": [
+      "east"
+    ],
+    "iceberg": false,
+    "ok": true,
+    "upstream": [
+      {
+        "area": "east",
+        "id": "events",
+        "kind": "source"
+      }
+    ]
+  },
+  "GET /api/auth/oidc": {
+    "errors": [],
+    "offered": true,
+    "ok": true
+  },
+  "GET /api/auth/session": {
+    "access": {
+      "administrator": true,
+      "areas": {}
+    },
+    "administrator": true,
+    "agents": true,
+    "authSource": "local",
+    "authenticated": true,
+    "csrf": "REDACTED",
+    "displayName": "Administrator",
+    "errors": [],
+    "mustChangePassword": false,
+    "ok": true,
+    "userId": "u_3b47dd3c7c5252e5e30cb53a",
+    "username": "admin"
+  },
+  "GET /api/branches": {
+    "approvePushes": false,
+    "branches": [
+      {
+        "base": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+        "behind": 0,
+        "change": {
+          "author": "Administrator",
+          "authorId": "u_3b47dd3c7c5252e5e30cb53a",
+          "description": "Clarify the label",
+          "opened": 1767225600,
+          "reason": "",
+          "state": "open",
+          "title": "Rename logs",
+          "updated": 1767225600
+        },
+        "commits": 11,
+        "head": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+        "lastSave": 1767225600,
+        "name": "rename-logs",
+        "touches": [
+          "groups/east/destinations.json"
+        ]
+      }
+    ],
+    "errors": [],
+    "ok": true
+  },
+  "GET /api/branches/{name}/diff": {
+    "diff": "diff --git a/groups/east/pipelines/parse.json b/groups/east/pipelines/parse.json\n@@ -0,0 +1,5 @@\n+{\n+  \"id\": \"parse\",\n+  \"name\": \"Parse\",\n+  \"steps\": []\n+}\n\\ No newline at end of file\n",
+    "errors": [],
+    "files": [
+      {
+        "added": 5,
+        "path": "groups/east/pipelines/parse.json",
+        "removed": 0,
+        "status": "A"
+      }
+    ],
+    "ok": true
+  },
+  "GET /api/branches/{name}/schema-findings": {
+    "errors": [],
+    "findings": [
+      {
+        "breaks": true,
+        "group": "east",
+        "message": "Login requires `user`; the rows lack it.",
+        "pipeline": "parse"
+      }
+    ],
+    "ok": true
+  },
+  "GET /api/branches/{name}/tests": {
+    "errors": [],
+    "ok": true,
+    "tests": [
+      {
+        "area": "east",
+        "fields": [
+          "__capture.timestamp"
+        ],
+        "id": "parse-test",
+        "name": "Parse test",
+        "pipeline": "parse",
+        "pipelines": [
+          "parse"
+        ],
+        "rows": 1,
+        "rowsIn": 1,
+        "sample": "example"
+      }
+    ]
+  },
+  "GET /api/branches/{name}/timeline": {
+    "errors": [],
+    "events": [
+      {
+        "author": "Administrator",
+        "authorId": "u_3b47dd3c7c5252e5e30cb53a",
+        "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+        "kind": "saved",
+        "parent": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+        "text": "create worker group east",
+        "time": 1767225600
+      }
+    ],
+    "ok": true
+  },
+  "GET /api/captures/mine": {
+    "capture": {
+      "done": true,
+      "ended": [],
+      "maxMatches": 1,
+      "pasted": true,
+      "records": 1,
+      "revision": 1,
+      "secondsLeft": 0,
+      "session": "3b47dd3c7c5252e5",
+      "stopped": true,
+      "truncated": false,
+      "waitingOn": [],
+      "workers": []
+    },
+    "errors": [],
+    "ok": true
+  },
+  "GET /api/captures/{session}": {
+    "capture": {
+      "done": true,
+      "ended": [],
+      "maxMatches": 1,
+      "pasted": true,
+      "records": 1,
+      "revision": 1,
+      "secondsLeft": 0,
+      "session": "3b47dd3c7c5252e5",
+      "stopped": true,
+      "truncated": false,
+      "waitingOn": [],
+      "workers": []
+    },
+    "errors": [],
+    "ok": true
+  },
+  "GET /api/captures/{session}/records": {
+    "columns": [
+      {
+        "name": "...",
+        "type": "variant"
+      }
+    ],
+    "errors": [],
+    "from": 0,
+    "ok": true,
+    "order": 0,
+    "rows": [
+      {
+        "values": [
+          {
+            "_raw": "test"
+          }
+        ]
+      }
+    ]
+  },
+  "GET /api/certificates": {
+    "certificates": [
+      {
+        "chain": [
+          {
+            "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+            "names": [
+              "collector.example.org"
+            ],
+            "notAfterMillis": 67090118400000,
+            "notBeforeMillis": 157766400000,
+            "subject": "collector"
+          }
+        ],
+        "description": "",
+        "forClients": true,
+        "forKafka": true,
+        "forServers": true,
+        "forSigning": true,
+        "name": "collector",
+        "served": false,
+        "versions": [
+          {
+            "format": "private-key",
+            "setAt": 1767225600000,
+            "usable": true,
+            "version": 1
+          }
+        ]
+      }
+    ],
+    "errors": [],
+    "ok": true
+  },
+  "GET /api/enrollment-codes": {
+    "codes": [
+      {
+        "expiresAtMillis": 1767229200000,
+        "groupId": "",
+        "id": "ec_3b47dd3c7c5252e5e30cb53a",
+        "kind": "permanent",
+        "maxUses": 1,
+        "mintedAtMillis": 1767225600000,
+        "mintedBy": "admin",
+        "namesAuthority": "served",
+        "usedBy": [],
+        "uses": 0,
+        "withdrawnAtMillis": null
+      }
+    ],
+    "errors": [],
+    "ok": true
+  },
+  "GET /api/flow": {
+    "errors": [],
+    "normals": [
+      {
+        "group": "east",
+        "high": 2.6,
+        "low": 1.4,
+        "now": 2.0,
+        "subjectId": "events"
+      }
+    ],
+    "ok": true
+  },
+  "GET /api/health": {
+    "errors": [],
+    "ok": true,
+    "version": "1.5.1"
+  },
+  "GET /api/logs": {
+    "classes": [
+      "sources"
+    ],
+    "errors": [],
+    "limit": 50,
+    "messageLimit": 1000,
+    "nextAfter": null,
+    "nextBefore": null,
+    "ok": true,
+    "rows": [
+      {
+        "atMillis": 1767225600000,
+        "class": "pipelines",
+        "fields": [
+          [
+            "error",
+            {
+              "kind": "str",
+              "value": "Connection refused"
+            }
+          ]
+        ],
+        "group": "east",
+        "id": 1,
+        "level": "warn",
+        "message": "source error",
+        "service": null,
+        "thread": "t0",
+        "type": "source_error",
+        "workerId": "worker-1"
+      }
+    ],
+    "services": [
+      "acme"
+    ]
+  },
+  "GET /api/main/diff": {
+    "diff": "diff --git a/groups/east/system.json b/groups/east/system.json\n@@ -0,0 +1,4 @@\n+{\n+  \"version\": 6,\n+  \"name\": \"East\"\n+}\n\\ No newline at end of file\ndiff --git a/groups/east/pipelines/parse.json b/groups/east/pipelines/parse.json\n@@ -0,0 +1,5 @@\n+{\n+  \"id\": \"parse\",\n+  \"name\": \"Parse\",\n+  \"steps\": []\n+}\n\\ No newline at end of file\n",
+    "errors": [],
+    "files": [
+      {
+        "added": 4,
+        "path": "groups/east/system.json",
+        "removed": 0,
+        "status": "A"
+      }
+    ],
+    "ok": true
+  },
+  "GET /api/main/history": {
+    "commits": [
+      {
+        "author": "smeltr-leader",
+        "body": "",
+        "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+        "files": [
+          "groups/default/system.json"
+        ],
+        "subject": "worker group default",
+        "time": 1767225600
+      }
+    ],
+    "deployed": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true
+  },
+  "GET /api/map": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "delivers": [
+      {
+        "destination": "archive",
+        "group": "east",
+        "pipeline": "parse",
+        "route": "all"
+      }
+    ],
+    "errors": [],
+    "exceptions": [],
+    "groupErrors": [],
+    "nodes": [
+      {
+        "authorId": "events",
+        "group": "east",
+        "kind": "source",
+        "name": "events",
+        "shared": false,
+        "system": "kafka",
+        "type": "kafka",
+        "warning": true
+      }
+    ],
+    "ok": true,
+    "poison": [],
+    "routes": [
+      {
+        "group": "east",
+        "name": "events → Parse",
+        "pipeline": "parse",
+        "route": "all",
+        "source": "events"
+      }
+    ],
+    "unmatched": []
+  },
+  "GET /api/map/measurements": {
+    "bucketMillis": 10000,
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "groupWarnings": [],
+    "nodes": [
+      {
+        "expected": {
+          "high": 2.6,
+          "low": 1.4
+        },
+        "group": "east",
+        "id": "events",
+        "kind": "source",
+        "warnings": [
+          {
+            "condition": "streamUnrouted",
+            "group": "east",
+            "message": "source events in worker group \"east\": no route took stream audit in the last hour.",
+            "severity": "warning",
+            "sinceMillis": 1767225600000,
+            "subjectId": "events",
+            "subjectKind": "source"
+          }
+        ]
+      }
+    ],
+    "nowMillis": 1767225600000,
+    "ok": true
+  },
+  "GET /api/me/agent-instructions": {
+    "administratorInstructions": "",
+    "errors": [],
+    "instructions": "Answer in French.",
+    "ok": true
+  },
+  "GET /api/me/agent-permissions": {
+    "administrator": false,
+    "areas": {
+      "shared": "editor"
+    },
+    "default": "viewer",
+    "errors": [],
+    "ok": true
+  },
+  "GET /api/preview/schema-standards": {
+    "ecs": [
+      {
+        "source": "https://github.com/elastic/ecs/tree/v9.6.0/generated",
+        "version": "9.6.0"
+      }
+    ],
+    "errors": [],
+    "ocsf": [
+      {
+        "classes": [
+          {
+            "caption": "Account Change",
+            "category": "Identity & Access Management",
+            "name": "account_change",
+            "profiles": [
+              {
+                "caption": "AI Operation",
+                "name": "ai_operation"
+              }
+            ]
+          }
+        ],
+        "source": "https://github.com/ocsf/ocsf-schema/tree/1.10.0",
+        "version": "1.10.0"
+      }
+    ],
+    "ok": true
+  },
+  "GET /api/roles": {
+    "errors": [],
+    "ok": true,
+    "roles": [
+      {
+        "areas": {},
+        "builtIn": true,
+        "groups": [],
+        "name": "administrator"
+      }
+    ]
+  },
+  "GET /api/secrets": {
+    "errors": [],
+    "ok": true,
+    "secrets": [
+      {
+        "custody": "worker-local",
+        "deployed": [],
+        "description": "",
+        "name": "archive",
+        "versions": []
+      }
+    ]
+  },
+  "GET /api/series": {
+    "counter": true,
+    "draw": "perSecond",
+    "errors": [],
+    "fromMillis": 1767139200000,
+    "metric": "smeltr_rows_polled_total",
+    "ok": true,
+    "pointMillis": 300000,
+    "series": [
+      {
+        "name": "",
+        "points": [
+          [
+            1767139200000,
+            2.0
+          ]
+        ],
+        "values": []
+      }
+    ]
+  },
+  "GET /api/series/metrics": {
+    "errors": [],
+    "metrics": [
+      {
+        "counter": true,
+        "labels": {
+          "group": [
+            "east"
+          ],
+          "source": [
+            "events"
+          ],
+          "worker": [
+            "worker-1"
+          ]
+        },
+        "name": "smeltr_rows_polled_total"
+      }
+    ],
+    "ok": true
+  },
+  "GET /api/settings/agent": {
+    "errors": [],
+    "ok": true,
+    "settings": {
+      "apiKeySet": true,
+      "contextTokens": 1000000,
+      "enabled": true,
+      "endpoint": "https://model.example.org",
+      "instructions": "",
+      "keepDays": 90,
+      "model": "claude-opus-5-5",
+      "provider": "anthropic",
+      "sites": [
+        "docs.example.com"
+      ]
+    }
+  },
+  "GET /api/settings/alerts": {
+    "errors": [],
+    "ok": true,
+    "settings": {
+      "channels": [
+        {
+          "conditions": [],
+          "id": "ops",
+          "includeMessage": false,
+          "kind": {
+            "to": [
+              "ops@example.org"
+            ],
+            "type": "email"
+          },
+          "name": "Ops",
+          "secretSet": false
+        }
+      ],
+      "mail": {
+        "enabled": true,
+        "encryption": "startTls",
+        "from": "alerts@example.org",
+        "host": "smtp.example.org",
+        "passwordSet": false,
+        "port": 587
+      },
+      "sections": [
+        {
+          "conditions": [
+            "workerSilent"
+          ],
+          "section": "workers"
+        }
+      ]
+    }
+  },
+  "GET /api/settings/encryption-key": {
+    "errors": [],
+    "keyId": "3b47dd3c7c5252e5",
+    "ok": true,
+    "path": "/var/lib/smeltr/keys/sealing.key",
+    "state": "held",
+    "unopenable": []
+  },
+  "GET /api/settings/git-remote": {
+    "errors": [],
+    "ok": true,
+    "settings": {
+      "approvePushes": false,
+      "maxPollSeconds": 86400,
+      "minPollSeconds": 10,
+      "pollSeconds": 60,
+      "sync": {
+        "failure": null,
+        "remoteHead": null,
+        "syncedAt": null
+      },
+      "tokenSet": false,
+      "url": "",
+      "user": ""
+    }
+  },
+  "GET /api/settings/log-levels": {
+    "classes": [
+      "sources"
+    ],
+    "errors": [],
+    "labels": [
+      "error"
+    ],
+    "levels": {
+      "default": "info"
+    },
+    "ok": true,
+    "services": [
+      "acme"
+    ]
+  },
+  "GET /api/settings/oidc": {
+    "errors": [],
+    "ok": true,
+    "settings": {
+      "clientId": "smeltr",
+      "clientSecretSet": true,
+      "enabled": true,
+      "groupsClaim": "groups",
+      "issuer": "https://id.example.org",
+      "redirectUri": "https://leader.example.com/api/auth/oidc/callback"
+    }
+  },
+  "GET /api/settings/sessions": {
+    "absoluteSeconds": 28800,
+    "errors": [],
+    "idleSeconds": 1800,
+    "maxSeconds": 2592000,
+    "minSeconds": 120,
+    "ok": true
+  },
+  "GET /api/settings/tls": {
+    "authority": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [],
+      "notAfterMillis": 2082585600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "smeltr leader certificate authority"
+    },
+    "entry": "leader",
+    "errors": [],
+    "names": [
+      "leader.example.com"
+    ],
+    "ok": true,
+    "restartRequired": false,
+    "rotation": {
+      "deadlineMillis": 1767312000000,
+      "incoming": {
+        "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+        "names": [],
+        "notAfterMillis": 1798761600000,
+        "notBeforeMillis": 1767222000000,
+        "subject": "smeltr leader certificate authority"
+      },
+      "installs": "nextKey",
+      "latestDeadlineMillis": 1798761600000,
+      "notFollowing": [],
+      "source": "own",
+      "startedMillis": 1767225600000,
+      "workers": [
+        {
+          "holdsIncoming": false,
+          "id": "worker-1"
+        }
+      ]
+    },
+    "served": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [
+        "leader.example.com"
+      ],
+      "notAfterMillis": 2082585600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "leader.example.com"
+    },
+    "servingTls": true,
+    "source": "own",
+    "supplied": false,
+    "unserved": null,
+    "workerName": null
+  },
+  "GET /api/settings/tls/acme": {
+    "authority": "",
+    "challenge": "tls-alpn-01",
+    "cloudflareTokenSet": false,
+    "contact": "",
+    "directory": "",
+    "dnsProvider": "cloudflare",
+    "eabHmacSet": false,
+    "eabKeyId": "",
+    "enabled": false,
+    "errors": [],
+    "httpPort": 80,
+    "keyType": "p384",
+    "lastAttemptMillis": null,
+    "lastError": null,
+    "names": [],
+    "notAfterMillis": null,
+    "ok": true,
+    "orderWithinSecs": {
+      "dns-01": 900,
+      "http-01": 120,
+      "tls-alpn-01": 120
+    },
+    "ordering": null,
+    "renewAfterMillis": null
+  },
+  "GET /api/settings/updates": {
+    "errors": [],
+    "ok": true,
+    "settings": {
+      "check": true
+    }
+  },
+  "GET /api/settings/workers": {
+    "errors": [],
+    "ok": true,
+    "settings": {
+      "defaultSeconds": 600,
+      "ephemeralForgetAfterSeconds": 86400,
+      "maxSeconds": 2592000,
+      "minSeconds": 60
+    }
+  },
+  "GET /api/streams": {
+    "errors": [],
+    "ok": true,
+    "parsers": [
+      {
+        "fields": [
+          {
+            "arrays": 0,
+            "bools": 0,
+            "declared": false,
+            "failed": 0,
+            "firstSeenMs": 1767225600000,
+            "floats": 10,
+            "ints": 2,
+            "lastSeenMs": 1767225600000,
+            "name": "order.total",
+            "objects": 0,
+            "present": 12,
+            "strings": 0,
+            "suggested": "f64",
+            "times": 0
+          }
+        ],
+        "fieldsDropped": 0,
+        "firstSeenMs": 1767225600000,
+        "groupId": "east",
+        "lastSeenMs": 1767225600000,
+        "pipeline": "parse",
+        "route": "all",
+        "rows": 12,
+        "source": "events",
+        "step": "json"
+      }
+    ],
+    "unmatched": [
+      {
+        "firstSeenMs": 1767225600000,
+        "groupId": "east",
+        "keys": [
+          {
+            "condition": "__source.topic == \"audit\"",
+            "firstSeenMs": 1767225600000,
+            "key": "audit",
+            "lastSeenMs": 1767225600000,
+            "recent": true,
+            "rows": 7
+          }
+        ],
+        "keysDropped": 0,
+        "lastSeenMs": 1767225600000,
+        "rows": 7,
+        "source": "events"
+      }
+    ]
+  },
+  "GET /api/warnings": {
+    "errors": [],
+    "ok": true,
+    "warnings": [
+      {
+        "condition": "groupNotDeployed",
+        "group": "east",
+        "message": "worker is heartbeating for group \"east\", but the deployed configuration does not include it; deploy a change adding groups/east/system.json or move the worker to an existing group",
+        "severity": "warning",
+        "sinceMillis": 1767225600000,
+        "subjectId": "worker-1",
+        "subjectKind": "worker"
+      }
+    ]
+  },
+  "GET /api/worker-groups": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "groups": [
+      {
+        "deployed": true,
+        "hue": 240,
+        "id": "default",
+        "name": "default"
+      }
+    ],
+    "ok": true,
+    "sharedHue": 330
+  },
+  "GET /api/workers": {
+    "errors": [],
+    "ok": true,
+    "silentAfterMs": 4500,
+    "workers": [
+      {
+        "accepts": [
+          "restart"
+        ],
+        "asked": "restart",
+        "kind": "permanent",
+        "revoked": false,
+        "status": "online",
+        "threads": [
+          {
+            "authorityExpiresMillis": null,
+            "commit": null,
+            "groupId": "east",
+            "kind": null,
+            "lastSeenMillisAgo": 1000,
+            "metrics": [],
+            "partitionsOwned": [],
+            "smeltrVersion": "1.5.1",
+            "stopAfterUnreachableSecs": null,
+            "threadId": "t0",
+            "workerId": "worker-1"
+          }
+        ],
+        "workerId": "worker-1"
+      }
+    ]
+  },
+  "PATCH /api/accounts/{id}": {
+    "access": {
+      "administrator": false,
+      "areas": {}
+    },
+    "authSource": "key",
+    "createdAt": 1767225600000,
+    "displayName": "Daily report",
+    "enabled": true,
+    "errors": [],
+    "groups": [],
+    "id": "u_3b47dd3c7c5252e5e30cb53a",
+    "keys": [
+      {
+        "createdAt": 1767225600000,
+        "expiresAt": 1775001600000,
+        "id": "key_3b47dd3c7c5252e5e30cb53a",
+        "label": "ci",
+        "lastUsedAt": null
+      }
+    ],
+    "ok": true,
+    "roles": [],
+    "updatedAt": 1767225600000,
+    "username": null
+  },
+  "PATCH /api/branches/{name}": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/accounts": {
+    "access": {
+      "administrator": false,
+      "areas": {}
+    },
+    "authSource": "key",
+    "createdAt": 1767225600000,
+    "displayName": "Reporter",
+    "enabled": true,
+    "errors": [],
+    "groups": [],
+    "id": "u_3b47dd3c7c5252e5e30cb53a",
+    "keys": [],
+    "ok": true,
+    "roles": [],
+    "updatedAt": 1767225600000,
+    "username": null
+  },
+  "POST /api/accounts/{id}/keys": {
+    "createdAt": 1767225600000,
+    "errors": [],
+    "expiresAt": 1769817600000,
+    "id": "key_3b47dd3c7c5252e5e30cb53a",
+    "key": "REDACTED",
+    "label": "Report",
+    "ok": true
+  },
+  "POST /api/accounts/{id}/reset-password": {
+    "errors": [],
+    "ok": true,
+    "temporaryPassword": "REDACTED",
+    "userId": "u_3b47dd3c7c5252e5e30cb53a",
+    "username": "alex"
+  },
+  "POST /api/accounts/{id}/revoke-sessions": {
+    "ended": 0,
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/agent/conversations": {
+    "errors": [],
+    "id": "c_3b47dd3c7c5252e5e30cb53a",
+    "ok": true
+  },
+  "POST /api/agent/conversations/{id}/context": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/agent/conversations/{id}/messages": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/agent/conversations/{id}/stop": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/areas/{area}/imports": {
+    "at": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "credentials": [],
+    "errors": [],
+    "listed": [
+      {
+        "id": "parse",
+        "name": "Parse",
+        "part": "pipeline",
+        "standing": "same"
+      }
+    ],
+    "ok": true
+  },
+  "POST /api/areas/{area}/lookups/upload": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true,
+    "path": "lookups/3b47dd3c7c5252e5-sites.csv"
+  },
+  "POST /api/areas/{area}/moves": {
+    "at": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "exceptions": [],
+    "ok": true,
+    "rows": [
+      {
+        "id": "parse",
+        "name": "Parse",
+        "needed": true,
+        "part": "pipeline",
+        "standing": "new",
+        "ticked": true
+      }
+    ]
+  },
+  "POST /api/areas/{area}/preview/imports": {
+    "at": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "credentials": [],
+    "errors": [],
+    "listed": [
+      {
+        "id": "parse",
+        "name": "Parse",
+        "part": "pipeline",
+        "standing": "same"
+      }
+    ],
+    "ok": true
+  },
+  "POST /api/areas/{area}/preview/moves": {
+    "at": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "exceptions": [],
+    "ok": true,
+    "rows": [
+      {
+        "id": "parse",
+        "name": "Parse",
+        "needed": true,
+        "part": "pipeline",
+        "standing": "new",
+        "ticked": true
+      }
+    ]
+  },
+  "POST /api/areas/{area}/preview/pipeline": {
+    "errors": [],
+    "ok": true,
+    "parsed_fields": {},
+    "pipeline_names": [
+      "Parse"
+    ],
+    "rows": [
+      {
+        "exceptions": [],
+        "json": {
+          "_raw": "test"
+        },
+        "row": 0
+      }
+    ],
+    "stage": null
+  },
+  "POST /api/areas/{area}/preview/routes": {
+    "destination_names": {
+      "0": "archive"
+    },
+    "errors": [],
+    "ok": true,
+    "route_ids": [
+      "all"
+    ],
+    "route_names": [
+      "events → Parse"
+    ],
+    "route_pipeline_ids": [
+      "parse"
+    ],
+    "route_pipelines": [
+      "Parse"
+    ],
+    "rows": [
+      {
+        "matched": [
+          0
+        ],
+        "row": 0,
+        "through": [
+          {
+            "answer": "ignore",
+            "documents": [
+              {
+                "destinations": [
+                  0
+                ],
+                "document": "{\"_raw\":\"test\",\"field\":\"test\",\"type\":\"str\"}"
+              }
+            ],
+            "exceptions": [],
+            "route": 0
+          }
+        ]
+      }
+    ],
+    "unmatched": "block"
+  },
+  "POST /api/areas/{area}/preview/schema-import": {
+    "errors": [],
+    "ok": true,
+    "schema": {
+      "fields": [
+        {
+          "field": "test",
+          "type": "str"
+        }
+      ],
+      "id": "events"
+    }
+  },
+  "POST /api/areas/{area}/samples": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true,
+    "records": 1
+  },
+  "POST /api/areas/{area}/sources/{id}/mark": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/areas/{area}/sources/{id}/reset-history": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/areas/{area}/sources/{id}/senders/mark": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/areas/{area}/test-runs": {
+    "errors": [],
+    "ok": true,
+    "results": [
+      {
+        "area": "east",
+        "id": "parse-test",
+        "name": "Parse test",
+        "pipeline": "parse",
+        "sample": "example",
+        "verdict": {
+          "passed": true
+        }
+      }
+    ]
+  },
+  "POST /api/areas/{area}/undo": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/auth/login": {
+    "access": {
+      "administrator": false,
+      "areas": {}
+    },
+    "administrator": false,
+    "agents": true,
+    "authSource": "local",
+    "authenticated": true,
+    "csrf": "REDACTED",
+    "displayName": "Alex",
+    "errors": [],
+    "mustChangePassword": false,
+    "ok": true,
+    "userId": "u_3b47dd3c7c5252e5e30cb53a",
+    "username": "alex"
+  },
+  "POST /api/auth/session/activity": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/branches": {
+    "errors": [],
+    "head": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "ok": true
+  },
+  "POST /api/branches/{name}/bring-current": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/branches/{name}/close": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/branches/{name}/comments": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/branches/{name}/deploy": {
+    "errors": [],
+    "head": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "ok": true
+  },
+  "POST /api/branches/{name}/open": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/branches/{name}/overwrite": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/branches/{name}/reviews": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/branches/{name}/test-runs": {
+    "errors": [],
+    "ok": true,
+    "results": [
+      {
+        "area": "east",
+        "id": "parse-test",
+        "name": "Parse test",
+        "pipeline": "parse",
+        "sample": "example",
+        "verdict": {
+          "passed": true
+        }
+      }
+    ],
+    "touched": [
+      {
+        "area": "east",
+        "pipelineNames": {
+          "parse": "Parse"
+        },
+        "pipelines": [
+          {
+            "id": "parse",
+            "reasons": [
+              {
+                "type": "edited"
+              }
+            ]
+          }
+        ],
+        "routes": []
+      }
+    ]
+  },
+  "POST /api/branches/{name}/threads/{id}": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/captures": {
+    "deadlineSecs": 30,
+    "errors": [],
+    "maxBytes": 8388608,
+    "maxMatches": 10,
+    "ok": true,
+    "session": "3b47dd3c7c5252e5"
+  },
+  "POST /api/captures/paste": {
+    "capture": {
+      "done": true,
+      "ended": [],
+      "maxMatches": 1,
+      "pasted": true,
+      "records": 1,
+      "revision": 1,
+      "secondsLeft": 0,
+      "session": "3b47dd3c7c5252e5",
+      "stopped": true,
+      "truncated": false,
+      "waitingOn": [],
+      "workers": []
+    },
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/captures/{session}/stop": {
+    "capture": {
+      "done": true,
+      "ended": [],
+      "maxMatches": 1,
+      "pasted": true,
+      "records": 1,
+      "revision": 1,
+      "secondsLeft": 0,
+      "session": "3b47dd3c7c5252e5",
+      "stopped": true,
+      "truncated": false,
+      "waitingOn": [],
+      "workers": []
+    },
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/certificates": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/enrollment-codes": {
+    "code": {
+      "expiresAtMillis": 1767229200000,
+      "groupId": "",
+      "id": "ec_3b47dd3c7c5252e5e30cb53a",
+      "kind": "permanent",
+      "maxUses": 1,
+      "value": "REDACTED"
+    },
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/main/deploy": {
+    "errors": [],
+    "head": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "ok": true
+  },
+  "POST /api/preview/certificate": {
+    "certificates": [
+      {
+        "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+        "names": [
+          "collector.example.org"
+        ],
+        "notAfterMillis": 67090118400000,
+        "notBeforeMillis": 157766400000,
+        "subject": "collector"
+      }
+    ],
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/preview/format": {
+    "code": "1 + 2",
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/preview/line-breaker": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/preview/onboard": {
+    "errors": [],
+    "format": "json",
+    "of": 1,
+    "ok": true,
+    "read": 1,
+    "steps": [
+      {
+        "declared": [],
+        "disabled": false,
+        "filter": null,
+        "id": "parse",
+        "input": "_raw",
+        "into": "$",
+        "kind": {
+          "type": "json"
+        },
+        "type": "parser"
+      }
+    ],
+    "structured": false
+  },
+  "POST /api/preview/schema-export": {
+    "document": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {},
+      "title": "events",
+      "type": "object"
+    },
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/preview/schema-read": {
+    "errors": [],
+    "ok": true,
+    "schema": {
+      "fields": [
+        {
+          "field": "message",
+          "type": "str"
+        }
+      ],
+      "id": "events"
+    }
+  },
+  "POST /api/preview/sql": {
+    "errors": [],
+    "first": {
+      "binds": [],
+      "sql": "SELECT * FROM (\nSELECT id, at FROM t\n) AS q\nLIMIT 100001"
+    },
+    "ok": true,
+    "run": {
+      "binds": [],
+      "sql": "SELECT * FROM (\nSELECT id, at FROM t\n) AS q\nLIMIT 20"
+    }
+  },
+  "POST /api/secrets": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/secrets/{name}/references": {
+    "commit": null,
+    "errors": [],
+    "files": [],
+    "groups": [],
+    "ok": true,
+    "openedChange": false,
+    "references": 0
+  },
+  "POST /api/secrets/{name}/verify": {
+    "errors": [],
+    "matches": true,
+    "ok": true
+  },
+  "POST /api/secrets/{name}/versions": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/settings/alerts/test": {
+    "errors": [],
+    "host": "hooks.example.org",
+    "ok": true,
+    "status": 202
+  },
+  "POST /api/settings/encryption-key/regenerate": {
+    "errors": [],
+    "keyId": "3b47dd3c7c5252e5",
+    "ok": true,
+    "path": "/var/lib/smeltr/keys/sealing.key",
+    "state": "held",
+    "unopenable": [
+      {
+        "kind": "certificate",
+        "label": "collector",
+        "name": "collector"
+      }
+    ]
+  },
+  "POST /api/settings/git-remote/sync": {
+    "errors": [],
+    "ok": true,
+    "settings": {
+      "approvePushes": true,
+      "maxPollSeconds": 86400,
+      "minPollSeconds": 10,
+      "pollSeconds": 60,
+      "sync": {
+        "failure": null,
+        "remoteHead": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+        "syncedAt": 1767225600000
+      },
+      "tokenSet": false,
+      "url": "https://git.example.org/config.git",
+      "user": ""
+    }
+  },
+  "POST /api/settings/tls/acme/order": {
+    "authority": "",
+    "challenge": "http-01",
+    "cloudflareTokenSet": false,
+    "contact": "",
+    "directory": "https://ca.example.org/directory",
+    "dnsProvider": "cloudflare",
+    "eabHmacSet": false,
+    "eabKeyId": "",
+    "enabled": true,
+    "errors": [],
+    "httpPort": 80,
+    "keyType": "p384",
+    "lastAttemptMillis": null,
+    "lastError": null,
+    "names": [
+      "leader.example.com"
+    ],
+    "notAfterMillis": null,
+    "ok": true,
+    "orderWithinSecs": {
+      "dns-01": 900,
+      "http-01": 120,
+      "tls-alpn-01": 120
+    },
+    "ordering": {
+      "sinceMillis": 1767225600000,
+      "step": "account"
+    },
+    "renewAfterMillis": null
+  },
+  "POST /api/settings/tls/rotation": {
+    "authority": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [],
+      "notAfterMillis": 2082585600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "smeltr leader certificate authority"
+    },
+    "entry": "leader",
+    "errors": [],
+    "names": [
+      "leader.example.com"
+    ],
+    "ok": true,
+    "restartRequired": false,
+    "rotation": {
+      "deadlineMillis": 1767312000000,
+      "incoming": {
+        "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+        "names": [],
+        "notAfterMillis": 1798761600000,
+        "notBeforeMillis": 1767222000000,
+        "subject": "smeltr leader certificate authority"
+      },
+      "installs": "nextKey",
+      "latestDeadlineMillis": 1798761600000,
+      "notFollowing": [],
+      "source": "own",
+      "startedMillis": 1767225600000,
+      "workers": [
+        {
+          "holdsIncoming": false,
+          "id": "worker-1"
+        }
+      ]
+    },
+    "served": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [
+        "leader.example.com"
+      ],
+      "notAfterMillis": 2082585600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "leader.example.com"
+    },
+    "servingTls": true,
+    "source": "own",
+    "supplied": false,
+    "unserved": null,
+    "workerName": null
+  },
+  "POST /api/settings/tls/rotation/cutover": {
+    "authority": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [],
+      "notAfterMillis": 1798761600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "smeltr leader certificate authority"
+    },
+    "entry": "leader",
+    "errors": [],
+    "names": [
+      "leader.example.com"
+    ],
+    "ok": true,
+    "restartRequired": false,
+    "rotation": null,
+    "served": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [
+        "leader.example.com"
+      ],
+      "notAfterMillis": 1798761600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "leader.example.com"
+    },
+    "servingTls": true,
+    "source": "own",
+    "supplied": false,
+    "unserved": null,
+    "workerName": null
+  },
+  "POST /api/worker-groups": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/workers/{worker_id}/restart": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/workers/{worker_id}/revoke": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/workers/{worker_id}/shutdown": {
+    "errors": [],
+    "ok": true
+  },
+  "PUT /api/areas/{area}/destinations": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true
+  },
+  "PUT /api/areas/{area}/files/{path}": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true
+  },
+  "PUT /api/areas/{area}/grok-patterns": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true
+  },
+  "PUT /api/areas/{area}/lookups": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true
+  },
+  "PUT /api/areas/{area}/pipelines/{id}": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true
+  },
+  "PUT /api/areas/{area}/samples/{id}": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true
+  },
+  "PUT /api/areas/{area}/schemas": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true
+  },
+  "PUT /api/areas/{area}/sources-and-routes": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true
+  },
+  "PUT /api/areas/{area}/sources/{id}/preset": {
+    "errors": [],
+    "ok": true
+  },
+  "PUT /api/areas/{area}/sources/{id}/senders/fields": {
+    "errors": [],
+    "ok": true
+  },
+  "PUT /api/areas/{area}/tests/{id}": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true
+  },
+  "PUT /api/auth/password": {
+    "errors": [],
+    "message": "password changed -- sign in again",
+    "ok": true
+  },
+  "PUT /api/certificates/{name}": {
+    "errors": [],
+    "ok": true
+  },
+  "PUT /api/me/agent-instructions": {
+    "errors": [],
+    "ok": true
+  },
+  "PUT /api/me/agent-permissions": {
+    "administrator": false,
+    "areas": {
+      "shared": "editor"
+    },
+    "default": "viewer",
+    "errors": [],
+    "ok": true
+  },
+  "PUT /api/roles/{name}": {
+    "areas": {
+      "shared": "viewer"
+    },
+    "builtIn": false,
+    "errors": [],
+    "groups": [],
+    "name": "readers",
+    "ok": true
+  },
+  "PUT /api/settings/agent": {
+    "errors": [],
+    "ok": true,
+    "settings": {
+      "apiKeySet": true,
+      "contextTokens": 1000000,
+      "enabled": true,
+      "endpoint": "https://model.example.org",
+      "instructions": "",
+      "keepDays": 90,
+      "model": "claude-opus-5-5",
+      "provider": "anthropic",
+      "sites": [
+        "docs.example.com"
+      ]
+    }
+  },
+  "PUT /api/settings/alerts/channels": {
+    "errors": [],
+    "ok": true,
+    "settings": {
+      "channels": [
+        {
+          "conditions": [],
+          "id": "ops",
+          "includeMessage": false,
+          "kind": {
+            "to": [
+              "ops@example.org"
+            ],
+            "type": "email"
+          },
+          "name": "Ops",
+          "secretSet": false
+        }
+      ],
+      "mail": null,
+      "sections": [
+        {
+          "conditions": [
+            "workerSilent"
+          ],
+          "section": "workers"
+        }
+      ]
+    }
+  },
+  "PUT /api/settings/alerts/mail": {
+    "errors": [],
+    "ok": true,
+    "settings": {
+      "channels": [
+        {
+          "conditions": [],
+          "id": "ops",
+          "includeMessage": false,
+          "kind": {
+            "to": [
+              "ops@example.org"
+            ],
+            "type": "email"
+          },
+          "name": "Ops",
+          "secretSet": false
+        }
+      ],
+      "mail": {
+        "enabled": true,
+        "encryption": "startTls",
+        "from": "alerts@example.org",
+        "host": "smtp.example.org",
+        "passwordSet": false,
+        "port": 587
+      },
+      "sections": [
+        {
+          "conditions": [
+            "workerSilent"
+          ],
+          "section": "workers"
+        }
+      ]
+    }
+  },
+  "PUT /api/settings/git-remote": {
+    "errors": [],
+    "ok": true,
+    "settings": {
+      "approvePushes": true,
+      "maxPollSeconds": 86400,
+      "minPollSeconds": 10,
+      "pollSeconds": 60,
+      "sync": {
+        "failure": null,
+        "remoteHead": null,
+        "syncedAt": null
+      },
+      "tokenSet": false,
+      "url": "https://git.example.org/config.git",
+      "user": ""
+    }
+  },
+  "PUT /api/settings/log-levels": {
+    "classes": [
+      "sources"
+    ],
+    "errors": [],
+    "labels": [
+      "error"
+    ],
+    "levels": {
+      "default": "info"
+    },
+    "ok": true,
+    "services": [
+      "acme"
+    ]
+  },
+  "PUT /api/settings/oidc": {
+    "errors": [],
+    "ok": true,
+    "settings": {
+      "clientId": "smeltr",
+      "clientSecretSet": true,
+      "enabled": true,
+      "groupsClaim": "groups",
+      "issuer": "https://id.example.org",
+      "redirectUri": "https://leader.example.com/api/auth/oidc/callback"
+    }
+  },
+  "PUT /api/settings/sessions": {
+    "absoluteSeconds": 28800,
+    "errors": [],
+    "idleSeconds": 1800,
+    "maxSeconds": 2592000,
+    "minSeconds": 120,
+    "ok": true
+  },
+  "PUT /api/settings/tls": {
+    "authority": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [],
+      "notAfterMillis": 2082585600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "smeltr leader certificate authority"
+    },
+    "entry": "leader",
+    "errors": [],
+    "names": [
+      "leader.example.com"
+    ],
+    "ok": true,
+    "restartRequired": false,
+    "rotation": null,
+    "served": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [
+        "leader.example.com"
+      ],
+      "notAfterMillis": 2082585600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "leader.example.com"
+    },
+    "servingTls": true,
+    "source": "own",
+    "supplied": false,
+    "unserved": null,
+    "workerName": null
+  },
+  "PUT /api/settings/tls/acme": {
+    "authority": "",
+    "challenge": "http-01",
+    "cloudflareTokenSet": false,
+    "contact": "",
+    "directory": "https://ca.example.org/directory",
+    "dnsProvider": "cloudflare",
+    "eabHmacSet": false,
+    "eabKeyId": "",
+    "enabled": true,
+    "errors": [],
+    "httpPort": 80,
+    "keyType": "p384",
+    "lastAttemptMillis": null,
+    "lastError": null,
+    "names": [
+      "leader.example.com"
+    ],
+    "notAfterMillis": null,
+    "ok": true,
+    "orderWithinSecs": {
+      "dns-01": 900,
+      "http-01": 120,
+      "tls-alpn-01": 120
+    },
+    "ordering": null,
+    "renewAfterMillis": null
+  },
+  "PUT /api/settings/tls/rotation/deadline": {
+    "authority": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [],
+      "notAfterMillis": 2082585600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "smeltr leader certificate authority"
+    },
+    "entry": "leader",
+    "errors": [],
+    "names": [
+      "leader.example.com"
+    ],
+    "ok": true,
+    "restartRequired": false,
+    "rotation": {
+      "deadlineMillis": 1767398400000,
+      "incoming": {
+        "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+        "names": [],
+        "notAfterMillis": 1798761600000,
+        "notBeforeMillis": 1767222000000,
+        "subject": "smeltr leader certificate authority"
+      },
+      "installs": "nextKey",
+      "latestDeadlineMillis": 1798761600000,
+      "notFollowing": [],
+      "source": "own",
+      "startedMillis": 1767225600000,
+      "workers": [
+        {
+          "holdsIncoming": false,
+          "id": "worker-1"
+        }
+      ]
+    },
+    "served": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [
+        "leader.example.com"
+      ],
+      "notAfterMillis": 2082585600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "leader.example.com"
+    },
+    "servingTls": true,
+    "source": "own",
+    "supplied": false,
+    "unserved": null,
+    "workerName": null
+  },
+  "PUT /api/settings/updates": {
+    "errors": [],
+    "ok": true,
+    "settings": {
+      "check": true
+    }
+  },
+  "PUT /api/settings/workers": {
+    "errors": [],
+    "ok": true,
+    "settings": {
+      "defaultSeconds": 600,
+      "ephemeralForgetAfterSeconds": 86400,
+      "maxSeconds": 2592000,
+      "minSeconds": 60
+    }
+  },
+  "PUT /api/worker-groups/{id}": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true
+  },
+  "PUT /api/worker-groups/{id}/hue": {
+    "errors": [],
+    "ok": true
+  }
+}
