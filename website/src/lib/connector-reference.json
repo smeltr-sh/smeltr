@@ -7720,9 +7720,9 @@
           {
             "name": "maintainTable",
             "type": "bool",
-            "default": true,
+            "absent": "on, or off for Amazon S3 Tables",
             "examples": [false],
-            "what": "Whether Smeltr expires snapshots, compacts small files and removes orphan files. Smeltr assigns one worker in the group to maintain each table. Every hour, the assigned worker checks for snapshots to expire, according to the table's retention settings, and for small files to compact. Once a day, it also checks for orphan files to remove. Turn this off if another tool maintains the table."
+            "what": "Whether Smeltr expires snapshots, compacts small files and removes orphan files. Smeltr assigns one worker in the group to maintain each table. Every hour, the assigned worker checks for snapshots to expire, according to the table's retention settings, and for small files to compact. Once a day, it also checks for orphan files to remove. Turn this off if another tool maintains the table. It is off by default for Amazon S3 Tables, which manages its own maintenance."
           },
           {
             "name": "countDistinctValues",

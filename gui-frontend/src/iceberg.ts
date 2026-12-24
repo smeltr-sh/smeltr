@@ -24,6 +24,12 @@ export const SIGN_INS: Record<CatalogSignIn, string> = {
  * (`config_file::load::SIGNING_NAMES`). */
 export const SIGNING_NAMES = ['glue', 's3tables'] as const;
 
+/** Whether the table looks like one in S3 Tables, so maintain table is off by default. Mirrors
+ * `IcebergTableDto::in_s3_tables`. */
+export function inS3Tables(d: IcebergTable): boolean {
+  return d.signingName?.trim() === 's3tables' || !!d.warehouse?.includes('s3tablescatalog/');
+}
+
 /** The sign-in `d` names. */
 export function signInOf(d: IcebergTable): CatalogSignIn {
   if (d.signingName !== undefined) return 'aws';

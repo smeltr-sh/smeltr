@@ -1156,13 +1156,7 @@ impl IcebergCommitter {
     ) -> Result<IcebergCommitter, String> {
         let deleting = property_on(&loaded.metadata, DELETE_AFTER_COMMIT, false);
         let fit = Fit::of(objects, loaded, schema, config)?;
-        // S3 Tables maintains its tables itself (https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html),
-        // and its buckets are recognized by their names, which end in `--table-s3`.
-        let s3_tables = matches!(&fit.location.store, Store::S3(bucket) if bucket.ends_with("--table-s3"));
-        let maintain_table = config.changes.maintain_table && !s3_tables;
-        if config.changes.maintain_table && s3_tables {
-            tracing::info!(name: "table_maintained_by_s3_tables", target: "destinations", destination = %d.name, table = %config.table.name, "the table is in S3 Tables, which maintains it: smeltr does not expire its snapshots or remove its orphan files");
-        } else if maintain_table && !deleting {
+        if config.changes.maintain_table && !deleting {
             tracing::info!(name: "metadata_files_kept", target: "destinations", destination = %d.name, table = %config.table.name, "the table's old metadata files stay in storage, as it does not set write.metadata.delete-after-commit.enabled to true");
         }
         let format = fit.metadata.properties.get(FORMAT);
@@ -1181,7 +1175,7 @@ impl IcebergCommitter {
             maintained: None,
             config: config.clone(),
         };
-        if maintain_table {
+        if config.changes.maintain_table {
             let key = TableKey {
                 destination: d.name.clone(),
                 place: committer.fit.location.uri(""),
@@ -4487,30 +4481,6 @@ mod tests {
         assert!(committer.fit.sweep(SystemTime::now() + Duration::from_secs(1)).is_err());
         let runtime = committer.fit.objects.runtime.clone();
         assert!(runtime.block_on(store.head(&Path::from(unlisted))).is_ok());
-    }
-
-    #[test]
-    fn a_table_in_s3_tables_is_not_listed_for_maintenance() {
-        for location in ["s3://bucket/wh/listed", "s3://7f2a--table-s3/t"] {
-            let fake = Arc::new(Mutex::new(Fake {
-                location: location.into(),
-                ..Fake::default()
-            }));
-            let url = serve(fake.clone());
-            let record = st(&[("host", DataType::Str)]);
-            let config = config(&url, &[]);
-            let store = Arc::new(InMemory::new());
-            let s3_tables = location.contains("--table-s3");
-            let said = crate::logs::said(|| drop(committer(&url, &config, &record, &store)));
-            let told = said
-                .iter()
-                .filter(|(_, _, kind, _)| kind == "table_maintained_by_s3_tables")
-                .count();
-            assert_eq!(told, usize::from(s3_tables));
-            let committer = committer(&url, &config, &record, &store);
-            assert_eq!(committer.maintained.is_some(), !s3_tables, "at {location:?}");
-            assert!(!committer.sketched().is_empty(), "at {location:?}");
-        }
     }
 
     #[test]

@@ -495,16 +495,10 @@ impl DestinationKind {
         )
     }
 
-    /// Whether the destination maintains its table ([`TableChanges::maintain_table`]). False when it signs in to the
-    /// catalog of S3 Tables, which maintains its tables itself
-    /// (https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html).
+    /// Whether the destination maintains its table ([`TableChanges::maintain_table`]).
     pub(crate) fn maintains_table(&self) -> bool {
         match self {
-            DestinationKind::Iceberg(i) => {
-                let s3_tables =
-                    matches!(&i.table.sign_in, CatalogSignIn::SigV4 { signing_name } if signing_name == "s3tables");
-                i.changes.maintain_table && !s3_tables
-            }
+            DestinationKind::Iceberg(i) => i.changes.maintain_table,
             DestinationKind::Delta(d) => d.changes.maintain_table,
             _ => false,
         }
