@@ -842,7 +842,7 @@ mod platform {
                 .filter_map(|d| {
                     let quota: i64 = read_trimmed(&d.join("cpu.cfs_quota_us"))?.parse().ok()?;
                     let period = read_u64(&d.join("cpu.cfs_period_us"))?;
-                    (quota > 0).then(|| quota as f64 / period as f64)
+                    (quota > 0).then_some(quota as f64 / period as f64)
                 })
                 .fold(None, narrowest);
             let cpuset_dir = v1_controller_dir(&root.join("cpuset"), own_cgroup, mountinfo, "cpuset");
