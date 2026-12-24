@@ -56,7 +56,7 @@ pub fn refuse_sample_size(records: usize) -> Result<(), String> {
 }
 
 /// One set of records under a name.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SampleDto {
     /// Stable across renames. The filename is its slug.
@@ -75,7 +75,7 @@ pub struct SampleDto {
 }
 
 /// What a library listing shows: everything but the records.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SampleSummary {
     pub id: String,
