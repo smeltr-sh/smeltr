@@ -91,10 +91,14 @@ jobs:
           path: tests/gui/report
           retention-days: 14
 
-  # The crate's offline fuzzers, then the GUI's.
+  # What `just check-fuzz` runs, each recipe on a runner of its own, so a failure in one does not stop the others.
   fuzz:
     needs: moved
     if: needs.moved.outputs.run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        recipe: [fuzz-crate, fuzz-gui, fuzz-journey, fuzz-pipeline, fuzz-demo]
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -102,11 +106,11 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup
       - run: npm --prefix tests/gui ci && npx --prefix tests/gui playwright install --with-deps chromium
-      - run: just check-fuzz
+      - run: just ${{ matrix.recipe }}
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-report
+          name: ${{ matrix.recipe }}-report
           path: tests/gui/report
           retention-days: 14
 
