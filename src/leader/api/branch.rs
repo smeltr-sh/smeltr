@@ -966,7 +966,7 @@ fn brought_current(
     choices: Option<&git::Choices>,
 ) -> Envelope<BranchMutation> {
     match git::bring_current(data_dir, branch, actor, choices) {
-        Ok(git::BringCurrent::Done(brought)) => BranchMutation::done_with(brought.commit, brought.does_not_load),
+        Ok(git::BringCurrent::Done(brought)) => BranchMutation::done_with(brought.commit, brought.error),
         // The conflicts are the whole answer: there is no message to put beside them.
         Ok(git::BringCurrent::Conflicts(conflicts)) => {
             let body = BranchMutation {
@@ -1084,8 +1084,9 @@ fn seen_history(repo: &Path, access: &Access, limit: u32) -> Result<Vec<git::Com
 
 #[derive(serde::Deserialize)]
 pub struct DeployChangeRequest {
-    /// Approve it even if a group does not load there, or reads a consumer group another group reads from a different
-    /// start. The workers in a group that does not load refuse it and keep what they run.
+    /// Approve it even if a group does not load or compile there, or reads a consumer group another group reads from a
+    /// different start. The workers in a group that does not load keep what they run. Those in a group that does
+    /// not compile run it, without the sources and destinations its errors affect.
     #[serde(default)]
     confirm: bool,
 }
@@ -1093,8 +1094,9 @@ pub struct DeployChangeRequest {
 #[derive(serde::Deserialize)]
 pub struct DeployCommitRequest {
     commit: String,
-    /// Deploy it even if a group does not load there, or reads a consumer group another group reads from a different
-    /// start. The workers in a group that does not load refuse it and keep what they run.
+    /// Deploy it even if a group does not load or compile there, or reads a consumer group another group reads from a
+    /// different start. The workers in a group that does not load keep what they run. Those in a group that does
+    /// not compile run it, without the sources and destinations its errors affect.
     #[serde(default)]
     confirm: bool,
 }
@@ -1172,6 +1174,13 @@ fn deploy_question(commit: &str, problems: git::DeployProblems) -> Option<Envelo
             "{noun} {groups} {} not load at {short}, so {} workers would not start it.",
             if one { "does" } else { "do" },
             if one { "its" } else { "their" },
+        ));
+    }
+    if !problems.does_not_compile.is_empty() {
+        let (noun, groups, one) = named(&problems.does_not_compile);
+        said.push(format!(
+            "{noun} {groups} {} errors at {short}, so the sources and destinations that the errors affect would stop.",
+            if one { "has" } else { "have" },
         ));
     }
     if !problems.start_clashes.is_empty() {

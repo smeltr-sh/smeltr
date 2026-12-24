@@ -588,7 +588,7 @@ pub fn startup_validate(reading: &Reading) {
             subject = %shown,
             errors = errors.len(),
             detail = %errors.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; "),
-            "the deployed branch does not compile, so the fleet keeps running what it ran; fix it in the GUI"
+            "the deployed branch has errors, so what they affect does not run; fix them in the GUI"
         );
     }
 }

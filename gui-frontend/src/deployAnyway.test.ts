@@ -30,7 +30,22 @@ describe('deployAsking', () => {
     expect(await deployAsking('abc', deploy)).toBe(done);
     expect(ask).toHaveBeenCalledTimes(2);
     expect(ask.mock.calls[0][0].body).toContain('west: no pipeline gone');
+    expect(ask.mock.calls[1][0].body).toContain('west cannot load abc');
     expect(deploy.mock.calls.map((c) => c[0])).toEqual([false, true]);
+  });
+
+  it('says what stops where a group loads with errors', async () => {
+    ask.mockReset().mockResolvedValue(true);
+    const errors = {
+      ok: false,
+      errors: [],
+      doesNotCompile: [{ group: 'west', why: 'pipeline p, step s: nope' }],
+    } as unknown as BranchMutationResult;
+    const deploy = vi.fn(async (confirm: boolean) => (confirm ? done : errors));
+    expect(await deployAsking('abc', deploy)).toBe(done);
+    expect(ask.mock.calls[0][0].body).toContain('west: pipeline p, step s: nope');
+    expect(ask.mock.calls[1][0].body).toContain('west will run abc');
+    expect(ask.mock.calls[1][0].body).not.toContain('keep running');
   });
 
   it('asks about a start clash in its own words, then deploys with confirm', async () => {
@@ -48,7 +63,7 @@ describe('deployAsking', () => {
     expect(ask.mock.calls[1][0].body).toContain(
       'The workers of the groups that share the consumer group will run abc',
     );
-    expect(ask.mock.calls[1][0].body).not.toContain('refuse');
+    expect(ask.mock.calls[1][0].body).not.toContain('errors');
   });
 
   it('deploys nothing when the person declines', async () => {

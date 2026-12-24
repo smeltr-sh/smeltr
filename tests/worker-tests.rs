@@ -1402,26 +1402,23 @@ fn a_leader_set_in_its_config_file_is_never_reached_through_a_proxy() {
     standalone.finish(outcome);
 }
 
-/// A commit that loads but will not start costs nothing that was running: the worker starts again what it ran
-/// before, reports why the new commit did not start, and stays there rather than stopping it to try again.
+/// A runtime that ends before it is ready is started again, so a failure that passes costs one more start and the
+/// worker runs the new commit.
 #[test]
 #[cfg(unix)]
-fn a_commit_that_will_not_start_leaves_the_worker_on_what_it_ran_before() {
+fn a_commit_that_fails_to_start_once_is_started_again() {
     use std::os::unix::fs::PermissionsExt;
     // A copy, so that the file the worker starts its runtimes from can be replaced.
-    let dir = temp_dir("restores-last-good-binary");
+    let dir = temp_dir("starts-again-binary");
     std::fs::create_dir_all(&dir).unwrap();
     let binary = dir.join("smeltr");
     std::fs::copy(env!("CARGO_BIN_EXE_smeltr"), &binary).unwrap();
-    let standalone = Standalone::start_from("restores-last-good", &Reach::LOOPBACK, &binary);
+    let standalone = Standalone::start_from("starts-again", &Reach::LOOPBACK, &binary);
     let outcome = (|| {
         let (first, _) = standalone
             .running_runtime(Duration::from_secs(40))
             .ok_or("the worker never reported a running runtime")?;
-        let good = standalone.worker().ok_or("no worker")?["commit"]
-            .as_str()
-            .ok_or("the worker reported no commit")?
-            .to_string();
+        let before = standalone.worker().ok_or("no worker")?["commit"].clone();
 
         // The next runtime puts the real binary back and exits before it is ready; the one after it starts.
         let once = dir.join("once");
@@ -1434,35 +1431,16 @@ fn a_commit_that_will_not_start_leaves_the_worker_on_what_it_ran_before() {
             "http://127.0.0.1:1",
         )?;
 
-        let restored = wait_for(
-            &format!("the worker to go back to commit {good}"),
-            Duration::from_secs(60),
-            || {
-                standalone.worker().filter(|w| {
-                    w["commit"].as_str() == Some(good.as_str())
-                        && w["supervising"]["incarnation"].as_u64().is_some_and(|n| n > first + 1)
-                        && w["supervising"]["phase"].as_str() == Some("running")
-                })
-            },
-        )
-        .map_err(|late| format!("{late}: {:#?}", standalone.worker()))?;
-        let failure = restored["supervising"]["failure"].as_str().unwrap_or_default();
-        if !failure.contains("exited before it reported itself ready") {
-            return Err(format!(
-                "the worker should say why the commit did not start: {restored:#}"
-            ));
-        }
-
-        // Not tried again on a timer: each try would stop the deployment that works.
-        let settled = restored["supervising"]["incarnation"].as_u64();
-        std::thread::sleep(A_FEW_BEATS);
-        if standalone.incarnation() != settled {
-            return Err(format!(
-                "the worker stopped what it went back to: now {:?}",
-                standalone.incarnation()
-            ));
-        }
-        Ok(())
+        wait_for("the worker to run the new commit", Duration::from_secs(60), || {
+            standalone.worker().filter(|w| {
+                w["commit"].is_string()
+                    && w["commit"] != before
+                    && w["supervising"]["incarnation"].as_u64().is_some_and(|n| n > first + 1)
+                    && w["supervising"]["phase"].as_str() == Some("running")
+            })
+        })
+        .map(|_| ())
+        .map_err(|late| format!("{late}: {:#?}", standalone.worker()))
     })();
     standalone.finish(outcome);
 }

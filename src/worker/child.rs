@@ -207,7 +207,7 @@ enum FromRuntime {
     /// Loaded, compiled, connectors open, threads running. Not a heartbeat: it is said once, and says the startup
     /// steps completed rather than that the process is alive.
     Ready { incarnation: u64 },
-    /// It could not start. The supervisor keeps whatever was running and retries the latest target.
+    /// It could not start. The supervisor tries the latest target again on a backoff.
     Failed { incarnation: u64, reason: String },
     /// What is running, as of now.
     Report {

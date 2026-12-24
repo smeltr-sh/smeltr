@@ -145,7 +145,7 @@ pub fn certificate_versions(store: &Store) -> Result<std::collections::HashMap<S
 }
 
 /// Every version `quoted` runs: its secrets as quoted, and its certificates at `newest`. A name the list does not
-/// hold is left out, and the worker says so when it refuses the deploy.
+/// hold is left out, and the source or destination that names it says so when it does not open.
 pub fn at_newest(quoted: &Quoted, newest: &std::collections::HashMap<String, i64>) -> Vec<SecretAt> {
     let certificates = (quoted.certificates.iter()).filter_map(|name| Some((name.clone(), *newest.get(name)?)));
     quoted.secrets.iter().cloned().chain(certificates).collect()
@@ -210,7 +210,7 @@ fn deployed_versions(
 ///
 /// Entitlement is what the bundle asks for: a worker is sent the credentials its own deployment needs and no
 /// others, and there is nothing for an admin to keep in step with the configuration. A group whose bundle does not
-/// load is entitled to nothing, which its worker meets as a refused deploy naming what it lacks.
+/// load is entitled to nothing, and its workers do not run that bundle.
 ///
 /// Blocking; the caller is inside `spawn_blocking`.
 fn entitled(data_dir: &std::path::Path, cache: &Entitlements, group_id: &str) -> Quoted {
@@ -238,10 +238,8 @@ fn entitled(data_dir: &std::path::Path, cache: &Entitlements, group_id: &str) ->
 fn secrets_at(repo: &std::path::Path, rev: &str, group_id: &str) -> Result<Quoted, crate::config_file::BundleError> {
     use crate::io::settings::SecretRef;
 
-    let topology = tree::load_group_at(repo, rev, group_id)?.topology;
-    // `named_secrets` and `named_certificates` name one per connector, on purpose -- `missing_secrets` reads every
-    // one of those to say which connectors are stuck, not just the first. A credential several connectors share
-    // would otherwise be sealed and sent once per connector naming it.
+    let topology = tree::resolve_group_at(repo, rev, group_id)?.topology;
+    // `named_secrets` and `named_certificates` name one per connector: one that several share is sent once.
     let mut secrets: Vec<SecretAt> = (topology.named_secrets.into_iter())
         .filter_map(|s| match s.reference {
             SecretRef::LeaderStored { name, version } => Some((name, version)),
@@ -258,8 +256,8 @@ fn secrets_at(repo: &std::path::Path, rev: &str, group_id: &str) -> Result<Quote
 
 /// Every version [`deployed_versions`] names, and those `main`'s head names: what retention and deletion keep. A
 /// rollback holds the fleet on the deployed commit while releasing deploys `main`, so either may be what runs next.
-/// A group that does not load at `main`'s head names nothing there: its workers refuse that bundle, and `running`
-/// keeps what they run instead.
+/// A group that does not load at `main`'s head names nothing there: its workers do not run that bundle, and
+/// `running` keeps what they run instead.
 ///
 /// Blocking; the caller is inside `spawn_blocking`.
 fn kept_versions(
@@ -670,7 +668,7 @@ fn read_sources(
         return Ok(ReadSources::default());
     }
     let mut add = |rev: &str, group: &str| {
-        tree::load_group_at(&repo, rev, group).map(|system| {
+        tree::resolve_group_at(&repo, rev, group).map(|system| {
             for source in system.topology.sources {
                 all.insert((group.to_string(), source.name.clone()));
                 if let Some(place) = source.kind.single_worker() {
@@ -807,7 +805,7 @@ fn stream_conditions(data_dir: &std::path::Path, unmatched: &mut [series::Stored
     for streams in unmatched {
         let bundle = bundles
             .entry(streams.group_id.clone())
-            .or_insert_with(|| tree::load_group_at(&repo, &commit, &streams.group_id).ok());
+            .or_insert_with(|| tree::resolve_group_at(&repo, &commit, &streams.group_id).ok());
         let Some(source) = bundle
             .as_ref()
             .and_then(|b| b.topology.sources.iter().find(|s| s.name == streams.source))
@@ -930,9 +928,8 @@ mod deployed_bundle_tests {
         assert_eq!(conditions, [Some(r#"__source.topic == "orders""#), None, None]);
     }
 
-    /// Two sources sharing one certificate name it twice -- once each, so `missing_secrets` can say which connector
-    /// is stuck if either is. Entitlement is a different question: how many times the leader seals and sends the
-    /// same certificate, which is once, however many connectors named it, and at the list's newest version.
+    /// Two sources sharing one certificate name it twice, once each. The leader seals and sends it once, at the list's
+    /// newest version, and does so whatever a pipeline of the group contains: its workers run the rest of the group.
     #[test]
     fn a_certificate_two_sources_share_is_entitled_once_at_the_newest_version() {
         let data = temp_dir("shared-certificate");
@@ -953,6 +950,10 @@ mod deployed_bundle_tests {
                     {"id":"s2","type":"kafka","brokers":"b:9092","topics":["t2"],"groupId":"g2","properties":{"security.protocol":"SSL"},"certificate":"acme"}
                 ]"#
                 .to_vec(),
+            ),
+            (
+                "groups/g/pipelines/p.json".to_string(),
+                br#"{"id":"p","name":"p","steps":[{"id":"s","type":"code","body":"x = nope;"}]}"#.to_vec(),
             ),
         ]
         .map(|(path, content)| git::FileEdit {

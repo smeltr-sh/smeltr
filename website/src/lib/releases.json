@@ -27,7 +27,7 @@
             "prs": [1586]
           },
           {
-            "text": "Iceberg and Delta destinations whose `partitionBy` names `rest`, the column that holds an open object's other keys: after the upgrade, the configuration raises the \"Deployed config does not load\" warning. Running workers keep what they run, and a restarted worker stops processing. A new table now holds `rest` as a map of strings, with one entry for each key. Only a column that holds one value can be a partition column. Before, `rest` was one string of JSON. Tables that exist keep their string column. Before you upgrade, take `rest` out of `partitionBy`. Update queries that read `rest` from a new table.",
+            "text": "Iceberg and Delta destinations whose `partitionBy` names `rest`, the column that holds an open object's other keys: after the upgrade, the destination does not open. A Destination unreachable issue on the Issues page gives the reason, and the sources that send to it wait. A new table now holds `rest` as a map of strings, with one entry for each key. Only a column that holds one value can be a partition column. Before, `rest` was one string of JSON. Tables that exist keep their string column. Before you upgrade, take `rest` out of `partitionBy`. Update queries that read `rest` from a new table.",
             "prs": [1592]
           },
           {
@@ -484,6 +484,22 @@
           {
             "text": "When a destination can't be set up (for example, while its Kerberos server isn't responding), the worker now runs the rest of the deployment. The worker keeps trying to set up the destination. Until then, the sources that send to it wait, and a Destination unreachable issue on the Issues page gives the reason. Before, the worker went back to its last working deployment. It tried the new one again only after another deploy or a restart.",
             "prs": [1755]
+          },
+          {
+            "text": "An error in a pipeline's code, or in a route's condition, now stops only the sources that feed it, with all their pipelines. A Source error on the Issues page gives the reason. Everything else runs the new configuration. Before, the whole worker group kept its old configuration.",
+            "prs": []
+          },
+          {
+            "text": "A missing secret or an unusable certificate now stops only the source or destination that names it. An issue on the Issues page gives the reason. Before, the whole worker group kept its old configuration.",
+            "prs": []
+          },
+          {
+            "text": "A worker whose new configuration fails to start now tries that configuration again until it starts. Before, the worker went back to the configuration it ran before.",
+            "prs": []
+          },
+          {
+            "text": "When you deploy a configuration with errors, the confirmation now says which worker groups will keep their old configuration, and which will run the new one without the sources and destinations that the errors affect.",
+            "prs": []
           },
           {
             "text": "A script that configures single sign-on with `PUT /api/settings/oidc` can now omit `groupsClaim` to keep the stored value. To go back to `groups`, send an empty `groupsClaim`. Before, omitting it reset the groups claim to `groups`.",

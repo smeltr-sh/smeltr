@@ -2037,9 +2037,13 @@ pub use merge::{BringCurrent, BroughtCurrent, Choices, Conflict, Conflicts, Pick
 #[derive(Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DeployProblems {
-    /// Each group whose bundle does not load, in the tree's order. No worker in it can run the tree.
+    /// Each group whose bundle does not load, in the tree's order. Its workers keep running what they run now.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub does_not_load: Vec<GroupProblem>,
+    /// Each group whose bundle loads and does not compile, in the tree's order. Its workers run the tree, without the
+    /// sources and destinations the errors affect.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub does_not_compile: Vec<GroupProblem>,
     /// Each group with a source that reads a consumer group another group reads from a different start
     /// (`config_file::check_shared_group_starts`). Its workers run the tree, and each deploy of one group moves the
     /// shared partitions to its own start, away from the other's.
@@ -2056,16 +2060,24 @@ pub struct GroupProblem {
 
 impl DeployProblems {
     pub fn is_empty(&self) -> bool {
-        self.does_not_load.is_empty() && self.start_clashes.is_empty()
+        self.does_not_load.is_empty() && self.does_not_compile.is_empty() && self.start_clashes.is_empty()
     }
 }
 
 /// Returns what deploying `tree` would put in question, or `Err` when its groups cannot be read.
 pub fn problems_at(repo_path: &Path, tree: &str) -> Result<DeployProblems, GitError> {
-    let (mut does_not_load, mut loaded) = (Vec::new(), Vec::new());
+    let (mut does_not_load, mut does_not_compile, mut loaded) = (Vec::new(), Vec::new(), Vec::new());
     for group in super::tree::groups_at(repo_path, tree)? {
-        match super::tree::load_group_at(repo_path, tree, &group) {
-            Ok(system) => loaded.push((group, system.topology)),
+        match super::tree::resolve_group_at(repo_path, tree, &group) {
+            Ok(system) => {
+                if let Err(e) = system.compile() {
+                    does_not_compile.push(GroupProblem {
+                        group: group.clone(),
+                        why: e.to_string(),
+                    });
+                }
+                loaded.push((group, system.topology));
+            }
             Err(e) => does_not_load.push(GroupProblem {
                 group,
                 why: e.to_string(),
@@ -2081,6 +2093,7 @@ pub fn problems_at(repo_path: &Path, tree: &str) -> Result<DeployProblems, GitEr
         .collect();
     Ok(DeployProblems {
         does_not_load,
+        does_not_compile,
         start_clashes,
     })
 }
@@ -2538,7 +2551,7 @@ fn swap_edit(
 /// Move `main` to `commit`, the remote's `main` as just fetched. Any commit is followed, not only one that descends
 /// from `main`: the remote owns `main`, and a force-push there is followed too, so that a fix can always be approved
 /// on top of it. The fleet moves with `main` unless a rollback holds it; then it stays where it was. The fleet moves to
-/// `commit` even for a group that does not load there: its workers refuse it, keep what they run, and warn.
+/// `commit` whatever is wrong there. Workers of a group that does not load keep what they run, and the leader warns.
 ///
 /// Every lookup file `commit` names must already be in the store; the caller fetches them first.
 pub(crate) fn follow(repo_path: &Path, commit: &str) -> Result<(), GitError> {
@@ -5056,7 +5069,7 @@ mod tests {
 
         // Git merged these two happily, which is the whole point: the failure is in the result, not the merge.
         let brought = brought_current(&data, "work").expect("the merge itself is clean");
-        let said = brought.does_not_load.expect("and the result does not load");
+        let said = brought.error.expect("and the result does not load");
         assert!(said.contains("west"), "it names the group: {said}");
         assert!(said.contains("orders"), "and what is wrong: {said}");
         assert_ne!(
@@ -5119,6 +5132,26 @@ mod tests {
         std::fs::remove_dir_all(&data).ok();
     }
 
+    /// Its workers run it, so it is named apart from a group whose workers keep what they run.
+    #[test]
+    fn a_group_with_a_pipeline_that_does_not_compile_is_named_apart_from_one_that_does_not_load() {
+        let data = temp_dir("deploy-uncompiled");
+        let files = [
+            ("groups/west/system.json".to_string(), r#"{"version":1}"#.to_string()),
+            (
+                "groups/west/pipelines/p.json".to_string(),
+                r#"{"id":"p","name":"p","steps":[{"id":"s","type":"code","body":"x = nope;"}]}"#.to_string(),
+            ),
+        ];
+        let tip = put(&data, MAIN_BRANCH, &files, "a pipeline with an error");
+        let found = problems_at(&repo_path(&data), &tip).unwrap();
+        assert!(found.does_not_load.is_empty(), "{found:?}");
+        assert_eq!(found.does_not_compile.len(), 1, "{found:?}");
+        assert_eq!(found.does_not_compile[0].group, "west");
+        assert!(found.does_not_compile[0].why.contains("nope"), "{found:?}");
+        std::fs::remove_dir_all(&data).ok();
+    }
+
     /// Two groups that read one consumer group from different starts each load alone, so they are a start clash and
     /// not a group that does not load, and only the later is named.
     #[test]
@@ -5140,9 +5173,11 @@ mod tests {
         let tip = put(&data, MAIN_BRANCH, &files, "two readers");
         let DeployProblems {
             does_not_load,
+            does_not_compile,
             start_clashes,
         } = problems_at(&repo, &tip).unwrap();
         assert!(does_not_load.is_empty(), "{does_not_load:?}");
+        assert!(does_not_compile.is_empty(), "{does_not_compile:?}");
         assert_eq!(start_clashes.len(), 1, "{start_clashes:?}");
         assert_eq!(start_clashes[0].group, "west");
         assert!(start_clashes[0].why.contains("different starts"), "{start_clashes:?}");
@@ -5338,7 +5373,7 @@ mod tests {
 
         let said = brought_current(&data, "work")
             .expect("the merge lands")
-            .does_not_load
+            .error
             .expect("and reports what it left");
         assert!(said.contains("orders"), "the message names what is wrong: {said}");
         let merged = branch_tip(&repo, "work").unwrap();
@@ -5356,7 +5391,7 @@ mod tests {
         );
 
         assert!(
-            brought_current(&data, "work").unwrap().does_not_load.is_none(),
+            brought_current(&data, "work").unwrap().error.is_none(),
             "and loads once it is fixed"
         );
         open_change(&repo, "work", "Keep orders", "", &Actor::system()).unwrap();

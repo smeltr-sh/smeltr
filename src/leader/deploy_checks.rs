@@ -1,7 +1,7 @@
 //! What is wrong with the commit the fleet is deployed to: groups that do not load there, and tests that fail
 //! there. Config that fails either way can reach the deployed pointer -- a rollback, a leader bug, a commit written
-//! straight into the repository, a host merge -- and approving a change with a failing test is allowed. The fleet
-//! keeps running what it had where it can, so the leader is the one that has to say so.
+//! straight into the repository, a host merge -- and approving a change with a failing test is allowed. The
+//! workers of a group that does not load keep running what they had, so the leader is the one that has to say so.
 //!
 //! Both answers are a function of the commit and of this build, so they are worked out once per deployed commit and
 //! kept for as long as the process lives. One reader loads a new commit while the others answer with what was known
@@ -169,15 +169,15 @@ fn read(repo: &Path, commit: &str) -> Result<Findings, git::GitError> {
     let mut schemas = Vec::new();
     let groups = super::tree::groups_at(repo, commit)?;
     for group in groups.iter().cloned() {
-        match super::tree::load_group_at(repo, commit, &group) {
+        match super::tree::resolve_group_at(repo, commit, &group) {
             Err(e) => not_loading.push(NotLoading {
                 group,
                 why: e.to_string(),
             }),
             Ok(system) => {
-                if let Some(compiled) = &system.compiled {
+                if let Ok(compiled) = system.compile_topology() {
                     // A recommended field the rows lack is the author's to hear of, not the deployed commit's warning.
-                    let found = system.schema_findings(compiled).into_iter().filter(|f| f.breaks);
+                    let found = system.schema_findings(&compiled).into_iter().filter(|f| f.breaks);
                     schemas.extend(found.map(|f| (group.clone(), f)));
                 }
             }
@@ -338,6 +338,30 @@ mod tests {
         assert_eq!(found.not_loading.len(), 1, "{found:?}");
         assert_eq!(found.not_loading[0].group, "west");
         assert!(found.failing.is_empty(), "no runner, no tests");
+    }
+
+    /// The workers run it, and the sources its pipelines stop say why.
+    #[test]
+    fn a_group_with_a_pipeline_that_does_not_compile_loads() {
+        let data = std::env::temp_dir().join(format!("smeltr-deploy-checks-compile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let file = |path: &str, content: &str| git::FileEdit {
+            path: format!("groups/east/{path}"),
+            content: Some(content.as_bytes().to_vec()),
+        };
+        let edits = [
+            file("system.json", r#"{"version":1}"#),
+            file(
+                "pipelines/p.json",
+                r#"{"id":"p","name":"p","steps":[{"id":"s","type":"code","body":"x = nope;"}]}"#,
+            ),
+        ];
+        assert!(git::seed_first_commit(&git::repo_path(&data), &edits, "seed").unwrap());
+        let found = DeployChecks::default().findings(&data);
+        assert!(
+            found.groups.contains("east") && found.not_loading.is_empty(),
+            "{found:?}"
+        );
     }
 
     #[test]

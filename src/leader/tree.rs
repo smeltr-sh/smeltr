@@ -71,11 +71,23 @@ impl FileSet for TreeFiles<'_> {
     }
 }
 
-/// What `group_id` would run at `rev`: `shared/` merged with its own subtree, loaded and validated.
+/// [`resolve_group_at`], compiled.
+pub fn load_group_at(
+    repo: &Path,
+    rev: &str,
+    group_id: &str,
+) -> Result<crate::config_file::LoadedSystem, crate::config_file::BundleError> {
+    resolve_group_at(repo, rev, group_id)?
+        .validated()
+        .map_err(crate::config_file::BundleError::Load)
+}
+
+/// What `group_id` would run at `rev`: `shared/` merged with its own subtree, not yet compiled. It loads whatever its
+/// pipelines contain, as it does for the workers that run it.
 ///
 /// `rev` is anything git resolves to a tree -- a commit, or a tree the leader has merged but not yet committed, so
 /// a merge can be checked before anything points at it.
-pub fn load_group_at(
+pub(crate) fn resolve_group_at(
     repo: &Path,
     rev: &str,
     group_id: &str,

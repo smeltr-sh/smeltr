@@ -2312,6 +2312,12 @@
                         }
                       ]
                     },
+                    "doesNotCompile": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerGroupProblem"
+                      },
+                      "type": "array"
+                    },
                     "doesNotLoad": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerGroupProblem"
@@ -2370,6 +2376,12 @@
                           "type": "null"
                         }
                       ]
+                    },
+                    "doesNotCompile": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerGroupProblem"
+                      },
+                      "type": "array"
                     },
                     "doesNotLoad": {
                       "items": {

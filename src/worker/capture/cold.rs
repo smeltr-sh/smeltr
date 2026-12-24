@@ -159,15 +159,6 @@ pub fn run_cold_capture(
     let mut secrets = secrets.clone();
     secrets.take(invitation.secrets.clone());
 
-    // The capture's own certificate arrived with this invitation, lent for this session alone, so it is checked
-    // here as a deploy checks the ones its commit names.
-    if let Some(tls) = &loaded.tls
-        && let Some(why) = crate::io::secrets::certificate_error(tls, &secrets)
-    {
-        cold.fail(why);
-        return;
-    }
-
     // A metrics or logs source reads the process this runs in: the runtime when one was running as the capture
     // arrived, the supervisor otherwise.
     let subjects = captures.deployed.lock().clone();
