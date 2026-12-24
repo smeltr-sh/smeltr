@@ -168,16 +168,15 @@ fn target(
     let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table.name));
     let mut catalog = signed_in.another();
     let loaded = load_or_create(&mut catalog, &d.name, config, record)?;
-    let (_, store) = opened(
-        &config.table,
-        &loaded,
-        signed_in,
-        d.tls.as_ref(),
-        d.stall_after,
-        secrets,
-        runtime,
-    )?;
+    let open_store = |loaded: &Loaded| {
+        let (tls, stall_after) = (d.tls.as_ref(), d.stall_after);
+        opened(&config.table, loaded, signed_in, tls, stall_after, secrets, runtime)
+    };
+    // A table whose store cannot be opened is refused before any column is added to it.
+    open_store(&loaded)?;
     let (loaded, schema) = evolve(&mut catalog, &d.name, config, record, loaded, None)?;
+    // Another writer may have moved the table while its columns were added.
+    let (_, store) = open_store(&loaded)?;
     let committer = IcebergCommitter::new(
         catalog,
         d,
@@ -1230,7 +1229,7 @@ impl IcebergCommitter {
 
     /// The schema that files of `record` widened by its keys (`OtherKeys::Each`) are written with, once the table
     /// holds a column for each key. Err when the table is gone, replaced, or no longer fits (`fits`), or cannot take a
-    /// key's column.
+    /// key's column. Err with `Refused::Unfit` when another writer changed the table's partition spec.
     fn widen(
         &mut self,
         config: &IcebergDestinationConfig,
@@ -2036,6 +2035,8 @@ mod tests {
         Denied,
         /// The commit is answered as landed, with the table as it was before.
         Ignored,
+        /// The answer is a 409: another writer moved the table to Google Cloud Storage first.
+        Moved,
     }
 
     #[derive(Default)]
@@ -2245,6 +2246,10 @@ mod tests {
                 match fault {
                     Some(Fault::Dropped) => return (503, json!({})),
                     Some(Fault::Refused) => return (409, json!({"error": {"message": "another commit came first"}})),
+                    Some(Fault::Moved) => {
+                        fake.table.as_mut().unwrap().location = "gs://bucket/moved".into();
+                        return (409, json!({"error": {"message": "another commit came first"}}));
+                    }
                     Some(Fault::Denied) => return (403, json!({"error": {"message": "not allowed"}})),
                     Some(Fault::Ignored) => {
                         return (200, loaded(fake.metadata_location(), fake.table.as_ref().unwrap()));
@@ -3164,39 +3169,55 @@ mod tests {
     }
 
     #[test]
-    fn a_table_whose_store_cannot_be_opened_is_refused_before_anything_is_committed() {
-        let fake = Arc::new(Mutex::new(Fake {
-            location: "gs://bucket/wh/t".into(),
-            ..Fake::default()
-        }));
-        let url = serve(fake.clone());
-        let mut config = config(&url, &[]);
-        let record = st(&[("a", DataType::Str)]);
-        open(&mut client(&url), "d", &config, &record).unwrap();
-        let commits = fake.lock().commits;
-
+    fn a_table_is_written_only_to_the_store_it_is_in_once_it_has_the_records_columns() {
         // Smeltr does not use an AWS access key for a table in Google Cloud Storage.
-        config.table.storage = Some(S3Access {
-            sign_in: AwsSignIn::Key(AccessKey {
-                id: SecretRef::WorkerLocal("AWS_ACCESS_KEY_ID".into()),
-                secret: SecretRef::WorkerLocal("AWS_SECRET_ACCESS_KEY".into()),
-            }),
-            ..S3Access::default()
-        });
-        let record = st(&[("a", DataType::Str), ("b", DataType::Str)]);
-        let refused = target(
-            &config,
-            &destination(&config),
-            &crate::memory_bank::ample(),
-            &record,
-            &HeldSecrets::default(),
-            &objects::runtime().unwrap(),
-            &client(&url),
-        )
-        .err();
-        assert_eq!(fake.lock().commits, commits, "a refused table gained a commit");
-        let e = refused.expect("the table is refused");
-        assert!(e.is_rejection() && e.message.contains("take out the access key"), "{e}");
+        let refused = |location: &str, faults: Vec<Fault>| {
+            let fake = Arc::new(Mutex::new(Fake {
+                location: location.into(),
+                ..Fake::default()
+            }));
+            let url = serve(fake.clone());
+            let mut config = config(&url, &[]);
+            open(&mut client(&url), "d", &config, &st(&[("a", DataType::Str)])).unwrap();
+            fake.lock().faults = faults;
+            let mut secrets = HeldSecrets::default();
+            secrets.set_stored([
+                ("id".to_string(), 1, "AKIDEXAMPLE".to_string()),
+                ("secret".to_string(), 1, "s".to_string()),
+            ]);
+            let key = |name: &str| SecretRef::LeaderStored {
+                name: name.into(),
+                version: 1,
+            };
+            config.table.storage = Some(S3Access {
+                region: Some("us-east-1".into()),
+                sign_in: AwsSignIn::Key(AccessKey {
+                    id: key("id"),
+                    secret: key("secret"),
+                }),
+                ..S3Access::default()
+            });
+            let e = target(
+                &config,
+                &destination(&config),
+                &crate::memory_bank::ample(),
+                &st(&[("a", DataType::Str), ("b", DataType::Str)]),
+                &secrets,
+                &objects::runtime().unwrap(),
+                &client(&url),
+            )
+            .err()
+            .expect("the table is refused");
+            assert!(e.is_rejection() && e.message.contains("take out the access key"), "{e}");
+            fake.lock().commits
+        };
+        assert_eq!(
+            refused("gs://bucket/wh/t", vec![]),
+            0,
+            "a refused table gained a commit"
+        );
+        // The columns are added after another writer moved the table, so its store is opened again.
+        assert_eq!(refused("s3://bucket/wh/t", vec![Fault::Moved]), 1);
     }
 
     #[test]
