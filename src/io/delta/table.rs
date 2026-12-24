@@ -1139,7 +1139,7 @@ fn mapping(protocol: &Protocol, metadata: &Metadata) -> Result<Mapping, String> 
             };
             Ok(Mapping::Name { max_column_id, iceberg })
         }
-        other => Err(format!("the table maps columns by {other}, which this writer does not")),
+        other => Err(format!("column mapping mode {other} is not supported")),
     }
 }
 
@@ -2041,7 +2041,7 @@ mod tests {
             configured("delta.columnMapping.mode", "Name")(a);
         })
         .refused(&record, &[]);
-        assert!(why.contains("maps columns by Name"), "{why}");
+        assert!(why.contains("column mapping mode Name is not supported"), "{why}");
         let why = table_with(&record, &[], |a| {
             if let Some(m) = a.get_mut("metaData") {
                 m["format"]["provider"] = json!("orc");
