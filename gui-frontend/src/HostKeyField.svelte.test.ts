@@ -71,6 +71,7 @@ it('fills in the key the server offers and shows its fingerprint, sending no use
   api.captureStatus.mockResolvedValue({ ok: true, capture: ended({ hostKey: OFFERED }) });
   show(value).click();
   await answered();
+  expect(api.startCapture.mock.calls[0][0].deadlineSecs).toBe(30);
   expect(api.startCapture.mock.calls[0][0].source).toEqual({
     id: 'host-key',
     type: 'sftp',
