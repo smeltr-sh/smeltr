@@ -5211,6 +5211,25 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
     path: test.info().outputPath('iceberg-count-distinct-values-help.png'),
   });
   await aboutCounts.click();
+  const cluster = dialog.getByRole('textbox', { name: /^sorted file cluster size/ });
+  await expect(cluster).toHaveValue('');
+  await cluster.fill('256 MiB');
+  await expect(dialog.getByText('At least 512 MiB.')).toBeVisible();
+  await cluster.fill('8 GiB');
+  await cluster.blur();
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await cluster.scrollIntoViewIfNeeded();
+  await admin.screenshot({ path: test.info().outputPath('iceberg-sorted-file-cluster-size.png') });
+  const aboutCluster = dialog.getByRole('button', {
+    name: 'About sorted file cluster size',
+    exact: true,
+  });
+  await aboutCluster.click();
+  await expect(admin.getByText(/merges less when memory runs short/)).toBeVisible();
+  await admin.screenshot({
+    path: test.info().outputPath('iceberg-sorted-file-cluster-size-help.png'),
+  });
+  await aboutCluster.click();
   await dialog.screenshot({ path: test.info().outputPath('iceberg-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
@@ -5234,6 +5253,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
       region: 'eu-west-1',
       formatVersion: 3,
       countDistinctValues: false,
+      sortedFileClusterBytes: '8 GiB',
     },
   ]);
 });

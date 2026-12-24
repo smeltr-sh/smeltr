@@ -361,7 +361,8 @@
     <li>
       Keep <code>maintainTable</code> on, or have another tool compact the files. Smeltr sorts each
       file in memory, which makes the files smaller. <a href="#maintenance">Compaction</a> then merges
-      them into larger sorted files.
+      them into larger sorted files. When one merge writes several files, their rows are in order from
+      one file to the next, which can let a query engine skip whole files.
     </li>
     <li>
       To sort full-size files that are not in the current order, rewrite them with your query

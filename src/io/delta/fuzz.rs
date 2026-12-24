@@ -249,6 +249,7 @@ const COVERED: &[&str] = &[
     "old file the table names kept",
     "orphans kept, the table not maintained here",
     "table maintenance off",
+    "sorted file cluster size",
     "table not assigned",
 ];
 
@@ -1622,7 +1623,12 @@ fn run(seed: u64) -> Result<(), String> {
         auto_create: !apart.chance(5),
         evolve_schema: !apart.chance(5),
         maintain_table: !apart.chance(5),
+        // By the seed, not a draw, so the seeds' other draws stay as they were.
+        sorted_file_cluster_bytes: seed.is_multiple_of(2).then_some(1 << 20),
     };
+    if changes.sorted_file_cluster_bytes.is_some() {
+        reach("sorted file cluster size");
+    }
     if !changes.auto_create {
         reach("auto-create off");
     }

@@ -504,6 +504,25 @@ fn warn_if_overcommitted(parts: &[Part], limit: Option<u64>) -> bool {
     true
 }
 
+/// Logs a warning when destination `d` sets a larger sorted file cluster size than `largest`, the most memory its
+/// account could ever hold. Returns whether it did.
+pub(super) fn warn_of_smaller_sorted_file_clusters(d: &DestinationConfig, largest: usize) -> bool {
+    let DestinationKind::Iceberg(config) = &d.kind else {
+        return false;
+    };
+    let set = config.changes.sorted_file_cluster_bytes;
+    let Some(target) = set.filter(|&target| config.changes.maintain_table && target > largest) else {
+        return false;
+    };
+    let (target, largest) = (mib(target as u64), mib(largest as u64));
+    tracing::warn!(
+        name: "sorted_file_cluster_too_large", target: "destinations", destination = %d.name,
+        "give this worker more memory, or lower `sorted file cluster size` on destination {}: it is {target}, and this worker has room for only {largest}, so each merge takes less",
+        d.name,
+    );
+    true
+}
+
 /// A deployment whose parts do not fit, and when that was last logged.
 pub(super) struct Overcommit {
     parts: Vec<Part>,
@@ -558,6 +577,25 @@ mod tests {
 
     /// The worker's two processes, and the reserve of the captures it serves.
     const FIXED: usize = 2 * BASELINE_BYTES + CAPTURE_RESERVE;
+
+    #[test]
+    fn a_sorted_file_cluster_size_that_the_memory_can_never_hold_is_warned_of() {
+        let warned = |settings: &str, largest: usize| {
+            let bundle = format!(
+                r#"{{ "version": 1, "destinations": [
+                    {{ "id": "lake", "type": "iceberg", "catalog": "https://catalog", "namespace": "web", "table": "logs"{settings} }}
+                ] }}"#
+            );
+            let loaded = crate::config_file::load_str(&bundle).expect("the bundle loads");
+            warn_of_smaller_sorted_file_clusters(&loaded.topology.destinations[0], largest)
+        };
+        assert!(!warned("", 1), "none is set");
+        let set = r#", "sortedFileClusterBytes": "4 GiB""#;
+        assert!(!warned(set, 4096 * MIB));
+        assert!(warned(set, 4095 * MIB));
+        let unmaintained = r#", "sortedFileClusterBytes": "4 GiB", "maintainTable": false"#;
+        assert!(!warned(unmaintained, MIB), "the destination merges nothing");
+    }
 
     #[test]
     fn a_prometheus_destination_holds_the_senders_it_starts_with() {

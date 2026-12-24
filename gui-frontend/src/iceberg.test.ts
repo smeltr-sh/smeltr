@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { render } from 'svelte/server';
 import IcebergFields from './IcebergFields.svelte';
 import { tableDeliveryModified } from './TableDelivery.svelte';
+import { tableModified } from './TableSettings.svelte';
 import {
   catalogRefusal,
   storageModified,
@@ -87,6 +88,8 @@ describe('an Iceberg destination', () => {
     const d = iceberg();
     expect(storageModified(d)).toBe(false);
     expect(tableDeliveryModified({ ...d, compression: 'zstd', fileIntervalSecs: 300 })).toBe(false);
+    expect(tableModified(d)).toBe(false);
+    expect(tableModified({ ...d, sortedFileClusterBytes: '8 GiB' })).toBe(true);
     expect(storageModified({ ...d, warehouse: 'analytics' })).toBe(false);
     expect(storageModified({ ...d, region: 'eu-west-1' })).toBe(true);
     expect(storageModified({ ...d, accessKeyId: 'AWS_ACCESS_KEY_ID' })).toBe(true);

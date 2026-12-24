@@ -2,15 +2,17 @@
   The table settings that open a table destination's Advanced section: how a
   created table is partitioned, what the destination writes of an object's
   other keys, whether it creates a missing table, whether it adds the
-  record's new fields to the table as columns, and whether it maintains the
-  table after each commit. The three switches are on unless
+  record's new fields to the table as columns, whether it maintains the
+  table after each commit, and how much sorted data one merge takes. The three switches are on unless
   the form turns them off, so the config names a switch only when it is off.
   Mutates `value` in place.
 -->
 <script lang="ts" module>
   import type { OtherKeys, TableChanges } from './api';
+  import type { ByteCount } from './bytes';
 
-  type TableShape = TableChanges & OtherKeys & { partitionBy?: string[] };
+  type TableShape = TableChanges &
+    OtherKeys & { partitionBy?: string[]; maxObjectBytes?: ByteCount };
 
   /** Returns whether a table setting differs from its default, for the Advanced header's marker. */
   export function tableModified(d: TableShape): boolean {
@@ -20,7 +22,8 @@
       d.otherKeysColumn !== undefined ||
       d.autoCreate === false ||
       d.evolveSchema === false ||
-      d.maintainTable === false
+      d.maintainTable === false ||
+      d.sortedFileClusterBytes !== undefined
     );
   }
 </script>
@@ -28,8 +31,11 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import Field from './Field.svelte';
+  import LimitedInput from './LimitedInput.svelte';
   import OtherKeysField from './OtherKeysField.svelte';
   import Toggle from './Toggle.svelte';
+  import { LIMITS } from './api';
+  import { byteCount } from './bytes';
 
   let {
     value: d,
@@ -85,5 +91,21 @@
       () => d.maintainTable !== false, (on) => (d.maintainTable = on ? undefined : false)
     }
     ariaLabel="maintain table"
+  />
+</Field>
+<Field optional field="sortedFileClusterBytes" label="sorted file cluster size">
+  {#snippet help()}
+    This has no effect on a Delta table or on a table without a sort order. Raise this so that
+    queries that filter on the table's sort order can skip more files. A sorted file cluster is the
+    files that Smeltr writes in one merge, with their rows in order from one file to the next. It is
+    smaller than this setting when memory runs short. A value below the table's target file size
+    counts as the target file size. The default is the size of the worker's memory for table
+    maintenance, up to 16 GiB.
+  {/snippet}
+  <LimitedInput
+    bytes
+    value={d.sortedFileClusterBytes}
+    limit={{ min: byteCount(d.maxObjectBytes, LIMITS.maxObjectBytes.default) }}
+    onchange={(n) => (d.sortedFileClusterBytes = n)}
   />
 </Field>

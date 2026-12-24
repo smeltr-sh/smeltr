@@ -326,6 +326,7 @@ fn case(rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> Case {
         auto_create: earlier.is_none() || rng.chance(2),
         evolve_schema: earlier.as_ref().is_some_and(|e| e.len() < columns.len()) || rng.chance(2),
         maintain_table: rng.chance(2),
+        sorted_file_cluster_bytes: None,
     };
     for (off, name) in [
         (changes.auto_create, "auto-create off"),

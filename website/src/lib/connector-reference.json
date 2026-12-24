@@ -7725,6 +7725,13 @@
             "what": "Whether Smeltr expires snapshots, compacts small files and removes orphan files. Smeltr assigns one worker in the group to maintain each table. Every hour, the assigned worker checks for snapshots to expire, according to the table's retention settings, and for small files to compact. Once a day, it also checks for orphan files to remove. Turn this off if another tool maintains the table."
           },
           {
+            "name": "sortedFileClusterBytes",
+            "type": "size",
+            "absent": "the size of the worker's memory for table maintenance, up to 16 GiB",
+            "examples": ["8 GiB"],
+            "what": "This has no effect on a table without a [sort order](/docs/destinations/iceberg#sort-order). Raise this so that queries that filter on the table's sort order can skip more files. Smeltr aims to merge this much sorted data at a time. It merges less when memory runs short. A value below the table's target file size counts as the target file size."
+          },
+          {
             "name": "countDistinctValues",
             "type": "bool",
             "default": true,
@@ -7994,6 +8001,7 @@
               "autoCreate",
               "evolveSchema",
               "maintainTable",
+              "sortedFileClusterBytes",
               "countDistinctValues",
               "accessKeyId",
               "secretAccessKey",
@@ -8105,6 +8113,13 @@
             "default": true,
             "examples": [false],
             "what": "Whether Smeltr cleans up old log entries, compacts small files and removes orphan files. Smeltr assigns one worker in the group to maintain each table. Every hour, the assigned worker checks for log entries older than `delta.logRetentionDuration` to delete, and for small files to compact. Once a day, it also checks for orphan files to remove. Turn this off if another tool maintains the table. Smeltr continues writing checkpoints either way."
+          },
+          {
+            "name": "sortedFileClusterBytes",
+            "type": "size",
+            "absent": "the size of the worker's memory for table maintenance, up to 16 GiB",
+            "examples": ["8 GiB"],
+            "what": "This has no effect on a Delta table, because Smeltr does not sort its files."
           },
           {
             "name": "accessKeyId",
@@ -8311,6 +8326,7 @@
               "autoCreate",
               "evolveSchema",
               "maintainTable",
+              "sortedFileClusterBytes",
               "region",
               "endpoint",
               "roleArn",
