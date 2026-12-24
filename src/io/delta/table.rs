@@ -2038,12 +2038,20 @@ mod tests {
 
         let why = table_with(&record, &[], protocol("minWriterVersion", json!(8))).refused(&record, &[]);
         assert!(why.contains("needs writer version 8"), "{why}");
-        let why = table_with(&record, &[], |a| {
-            protocol("minWriterVersion", json!(7))(a);
-            protocol("writerFeatures", json!(["v2Checkpoint", "generatedColumns"]))(a);
-        })
-        .refused(&record, &[]);
-        assert!(why.contains("writer feature generatedColumns"), "{why}");
+        // Features the protocol names that this writer lacks, and so refuses whatever property enables them.
+        for feature in [
+            "generatedColumns",
+            "icebergCompatV1",
+            "variantShredding",
+            "catalogManaged",
+        ] {
+            let why = table_with(&record, &[], |a| {
+                protocol("minWriterVersion", json!(7))(a);
+                protocol("writerFeatures", json!(["v2Checkpoint", feature]))(a);
+            })
+            .refused(&record, &[]);
+            assert!(why.contains(&format!("writer feature {feature}")), "{why}");
+        }
         // A V2 table is written classic checkpoints, which the protocol always allows.
         table_with(&record, &[], |a| {
             protocol("minReaderVersion", json!(3))(a);
@@ -3334,6 +3342,98 @@ mod tests {
         assert_eq!(read, expected);
     }
 
+    /// `delta.appendOnly` lets a commit rearrange a table's rows, but not change or remove them, and
+    /// `delta.enableChangeDataFeed` asks for `cdc` actions only from a commit that changes or removes rows.
+    #[test]
+    fn a_table_that_is_append_only_and_feeds_changes_has_its_rows_only_added_and_rearranged() {
+        let table = table_with(&st(&[("a", DataType::Str)]), &[], |a| {
+            if let Some(p) = a.get_mut("protocol") {
+                *p = json!({"minReaderVersion": 1, "minWriterVersion": 7,
+                            "writerFeatures": ["appendOnly", "changeDataFeed"]});
+            }
+            if let Some(m) = a.get_mut("metaData") {
+                m["configuration"] = json!({"delta.appendOnly": "true", "delta.enableChangeDataFeed": "true"});
+            }
+        });
+        let mut committer = table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
+        for value in ["x", "y"] {
+            let file = written(&table, &committer, &[value]);
+            committer.commit(&[file]).unwrap();
+        }
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
+
+        for (version, data_change) in [(1, true), (2, true), (3, false)] {
+            let actions = table.commit(version).unwrap();
+            assert!(actions.iter().all(|a| a.get("cdc").is_none()), "{actions:?}");
+            let removes: Vec<&Value> = actions.iter().filter_map(|a| a.get("remove")).collect();
+            assert_eq!(removes.len(), if data_change { 0 } else { 2 }, "{actions:?}");
+            let files = adds(&actions).into_iter().chain(removes);
+            assert!(files.into_iter().all(|f| f["dataChange"] == data_change), "{actions:?}");
+        }
+    }
+
+    /// The protocol lets a writer leave a variant unshredded whatever `delta.enableVariantShredding` says. It says a
+    /// writer should follow the other three, which this one does not.
+    #[test]
+    fn a_property_of_how_files_are_written_changes_nothing_in_this_writers_files() {
+        use ::parquet::basic::Compression;
+        use ::parquet::column::page::Page;
+        use ::parquet::file::reader::{FileReader, SerializedFileReader};
+        let configured = |configuration: Value| {
+            move |a: &mut Value| {
+                if let Some(m) = a.get_mut("metaData") {
+                    m["configuration"] = configuration.clone();
+                }
+            }
+        };
+        let record = st(&[("v", DataType::Variant), ("host", DataType::Str)]);
+        let schema_of = |configuration: Value| {
+            let table = table_with(&record, &["host"], configured(configuration));
+            table.open(&record, &["host"]).unwrap().written
+        };
+        let plain = schema_of(json!({}));
+        for (property, value) in [
+            ("delta.enableVariantShredding", "true"),
+            ("delta.writePartitionColumnsToParquet", "false"),
+        ] {
+            assert_eq!(schema_of(json!({property: value})), plain, "{property}");
+        }
+
+        let record = st(&[("a", DataType::Str)]);
+        let properties = json!({"delta.parquet.compression.codec": "gzip", "delta.parquet.format.version": "2.12.0"});
+        let table = table_with(&record, &[], configured(properties));
+        let mut committer = table.open(&record, &[]).unwrap();
+        for value in ["x", "y"] {
+            let file = written(&table, &committer, &[value]);
+            committer.commit(&[file]).unwrap();
+        }
+        let checkpoint = checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        let checkpointed = format!("_delta_log/{}", checkpoint.files[0].name);
+        committer.snapshot.checkpointed(checkpoint);
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
+        let actions = table.commit(3).unwrap();
+        let compacted = adds(&actions)[0]["path"].as_str().unwrap();
+        for path in [&checkpointed, compacted] {
+            let path = Path::from(format!("tbl/{path}"));
+            let bytes = table
+                .runtime
+                .block_on(async { table.store.inner.get(&path).await.unwrap().bytes().await })
+                .unwrap();
+            let file = SerializedFileReader::new(bytes).unwrap();
+            assert_eq!(
+                file.metadata().row_group(0).column(0).compression(),
+                Compression::SNAPPY,
+                "{path}"
+            );
+            let mut pages = file.get_row_group(0).unwrap().get_column_page_reader(0).unwrap();
+            let data = pages.find(|page| !matches!(page, Ok(Page::DictionaryPage { .. })));
+            assert!(matches!(data, Some(Ok(Page::DataPage { .. }))), "{path}");
+        }
+    }
+
     #[test]
     fn compaction_removes_a_group_whose_rows_are_all_deleted_and_adds_no_file() {
         let table = Table::new();
@@ -3834,12 +3934,10 @@ mod tests {
         assert_eq!(table.commit(version + 3), None);
 
         let deleted = json!({"cardinality": 3});
-        let of = |key: &str, stats: Value| {
-            super::compact::worn(Maintenance::Daily, &json!({"deletionVector": deleted, key: stats}))
-        };
-        assert!(of("stats", json!("{\"numRecords\":40}")) && !of("stats", json!("{\"numRecords\":60}")));
-        assert!(of("stats_parsed", json!({"numRecords": 40})) && !of("stats_parsed", json!({"numRecords": 60})));
-        assert!(!of("stats", json!("{}")), "a file whose rows are not known");
+        let of =
+            |stats: &str| super::compact::worn(Maintenance::Daily, &json!({"deletionVector": deleted, "stats": stats}));
+        assert!(of("{\"numRecords\":40}") && !of("{\"numRecords\":60}"));
+        assert!(!of("{}"), "a file whose rows are not known");
     }
 
     #[test]
