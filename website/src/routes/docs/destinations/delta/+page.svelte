@@ -203,6 +203,11 @@
     checkpoints even when <code>maintainTable</code> is off.
   </p>
   <p>
+    To have Smeltr write V2 checkpoints, set <code>delta.checkpointPolicy</code> to <code>v2</code>
+    on the table. The table must also have the <code>v2Checkpoint</code> feature. Smeltr writes classic
+    checkpoints for every other table.
+  </p>
+  <p>
     Smeltr assigns one worker in the group to maintain each table. The assigned worker runs
     maintenance in the background while it has the table open:
   </p>
