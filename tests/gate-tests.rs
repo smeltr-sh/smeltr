@@ -2921,6 +2921,24 @@ fn the_openapi_file_is_what_a_leader_answers() {
     let system = ("GET", "/api/system", "/api/system");
     assert_eq!(contract.call(&leader, &[viewer], system, None).0, 200);
 
+    let health = ("GET", "/api/health", "/api/health");
+    assert_eq!(contract.call(&leader, &[], health, None).0, 200);
+    let needs = &contract.document["paths"]["/api/health"]["get"]["security"];
+    assert_eq!(needs, &serde_json::json!([]), "health needs no key");
+
+    let minting = ("POST", "/api/enrollment-codes", "/api/enrollment-codes");
+    let kind = |kind: &str| Some(serde_json::json!({ "kind": kind }));
+    let account = serde_json::json!({ "displayName": "runs", "roles": ["administrator"] });
+    let administrator = format!(
+        "Bearer {}",
+        key_for(&leader, &op, &key_account(&leader, &op, account)).0
+    );
+    let administrator = ("authorization", administrator.as_str());
+    let (status, minted) = contract.call(&leader, &[administrator], minting, kind("ephemeral"));
+    assert_eq!(status, 200, "{minted}");
+    let (status, refused) = contract.call(&leader, &[administrator], minting, kind("forever"));
+    assert_eq!(status, 422, "{refused}");
+
     // The reference's examples cover the rest, and `the_references_examples_are_what_a_leader_answers` checks them
     // against a leader.
     let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/api-examples.json");

@@ -1,9 +1,10 @@
-//! The route list: each operator route registered once, with what it does and the types its handler takes and answers.
+//! The route list: each operator route and public route registered once, with what it does and the types its handler
+//! takes and answers.
 //!
 //! ```mermaid
 //! flowchart LR
 //!   L["route list<br/>(path, method, what it does, handler)"] --> R[the leader's router]
-//!   L --> A[the AI agent's catalog]
+//!   L --> A["the AI agent's catalog,<br/>without the public routes"]
 //!   L --> O["website/src/lib/openapi.json"] --> W[the website's API reference]
 //! ```
 //!
@@ -257,7 +258,7 @@ pub(crate) fn for_agent(list: &[Listed]) -> Vec<agent::Route> {
         let body = shapes
             .body
             .map(|body| format!("{{ {} }}", in_short(&body, &types.requests)));
-        let said = [operation.summary, ".", " ", operation.note].concat();
+        let said = format!("{}. {}", operation.summary, operation.note);
         described.push(agent::Route {
             method: operation.method.as_str().to_string().leak(),
             path,
@@ -345,13 +346,19 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
             true => json!({ "session": [] }),
             false => json!({ "session": [], "csrf": [] }),
         };
+        let public = need(&operation.method, path) == Need::Public;
+        let security = if public {
+            json!([])
+        } else {
+            json!([{ "key": [] }, session])
+        };
         let mut described = json!({
             "summary": operation.summary,
             "description": operation.note,
             "x-smeltr-access": access(&operation.method, path),
             "x-smeltr-query": shapes.query.as_ref().map(|query| in_short(query, &types.requests)),
             "x-smeltr-body": shapes.body.as_ref().map(|body| in_short(body, &types.requests)),
-            "security": [{ "key": [] }, session],
+            "security": security,
             "parameters": parameters,
             "responses": {
                 "200": { "description": "Done. `errors` holds any warnings.", "content": answers(true) },
@@ -444,53 +451,24 @@ mod tests {
     use super::*;
     use crate::leader::api::listed_routes;
 
-    #[derive(serde::Deserialize, JsonSchema)]
-    #[serde(rename_all = "camelCase")]
-    enum Plain {
-        PerSecond,
-        Totals,
-    }
-
-    #[derive(serde::Deserialize, JsonSchema)]
-    #[serde(rename_all = "camelCase")]
-    enum Commented {
-        /// Kept.
-        Permanent,
-        /// Forgotten.
-        Ephemeral,
-    }
-
-    #[derive(serde::Deserialize, JsonSchema)]
-    struct StepDto {
-        _id: String,
-    }
-
-    fn ten() -> i64 {
-        10
-    }
-
-    #[derive(serde::Deserialize, JsonSchema)]
-    struct Request {
-        _a_name: String,
-        _b_choice: Plain,
-        _c_maybe: Option<Commented>,
-        #[serde(default = "ten")]
-        _d_limit: i64,
-        _e_steps: Vec<StepDto>,
-        _f_count: Option<i64>,
-        _g_step: Option<StepDto>,
-        _h_any: serde_json::Value,
-    }
-
     #[test]
     fn a_requests_fields_are_shown_with_their_choices_and_defaults() {
-        let mut types = Types::new();
-        let request = shape::<Request>(&mut types.requests);
+        let document = openapi(&listed_routes());
+        let paths = &document["paths"];
+        let series = paths["/api/series"]["get"]["x-smeltr-query"].as_str().unwrap();
+        for field in [
+            "metric: string,",
+            "draw?: \"perSecond\"|\"totals\" = \"perSecond\"",
+            "windowMinutes?: integer = 60",
+        ] {
+            assert!(series.contains(field), "{field} is not in {series}");
+        }
         assert_eq!(
-            in_short(&request, &types.requests),
-            "_a_name: string, _b_choice: \"perSecond\"|\"totals\", _c_maybe?: \"permanent\"|\"ephemeral\", \
-             _d_limit?: integer = 10, _e_steps: Step[], _f_count?: integer, _g_step?: Step, _h_any: any"
+            paths["/api/enrollment-codes"]["post"]["x-smeltr-body"],
+            "groupId?: string = \"\", kind?: \"permanent\"|\"ephemeral\", lifetimeHours?: integer, maxUses?: integer"
         );
+        let pipeline = &paths["/api/areas/{area}/pipelines/{id}"]["put"]["x-smeltr-body"];
+        assert!(pipeline.as_str().unwrap().contains("steps?: Step[] = []"), "{pipeline}");
     }
 
     /// `Envelope<serde_json::Value>` compiles, and tells a reader nothing.

@@ -4495,14 +4495,7 @@
             "description": "Refused. `errors` says why."
           }
         },
-        "security": [
-          {
-            "key": []
-          },
-          {
-            "session": []
-          }
-        ],
+        "security": [],
         "summary": "Check that the leader is up and read its version",
         "x-smeltr-access": "Public",
         "x-smeltr-body": null,
