@@ -101,6 +101,9 @@ pub use stored::{Cells, RecordObject, SourceFields, raw_object, unclaimed_of, va
 /// others hold. A larger payload borrows the rest from the sources' memory bank.
 pub const PAYLOAD_RESERVE: u64 = 64 * 1024 * 1024;
 
+/// Builds a source or a destination, each time it is opened.
+pub type Opener<T> = Box<dyn FnMut() -> Result<Box<T>, IoError> + Send>;
+
 /// Opens `source` as a live source. `secrets` is what this worker can obtain a credential from; one it cannot is an
 /// error here, never a connection that silently fails to authenticate. A metrics source labels its subjects by the
 /// names in `subjects`. A receiver borrows above its reserve from `sources`, the bank the deployment's sources share. A

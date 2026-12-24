@@ -3365,6 +3365,47 @@ fn a_new_egress_reports_its_rows_delivered_at_zero() {
     assert!(matches!(delivered.value, MetricValue::Counter(0)));
 }
 
+/// Rows for a destination that has not opened wait: nothing is committed past them, a destination beside it on the same
+/// route gets its copy once, and they are delivered once the destination opens.
+#[test]
+fn rows_for_a_destination_that_has_not_opened_wait_until_it_does() {
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (late, beside) = (FakeDestination::new(), FakeDestination::new());
+    let src = FakeSource::new([record("{}", 7, 0)]);
+    let stage = Egress::start_or_open(
+        DestId::new(0),
+        "d",
+        Err(Box::new({
+            let (ready, late) = (ready.clone(), late.clone());
+            move || match ready.load(std::sync::atomic::Ordering::Relaxed) {
+                true => Ok(Box::new(late.clone())),
+                false => Err(IoError::transient("no ticket")),
+            }
+        })),
+        Duration::from_secs(5),
+        16_000_000,
+        crate::harness::account(16_000_000),
+        MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+    );
+    let both = vec![route_with_deliver(deliver_to(&[DestId::new(0), DestId::new(1)]))];
+    let mut w = worker(both, vec![pipeline(0, vec![])], &src);
+    w.add_destination(Target::of(DestId::new(0), stage).answering(Answer::Drop));
+    w.add_destination(target(DestId::new(1), beside.clone()));
+
+    turn(&mut w).unwrap();
+    std::thread::sleep(SETTLED);
+    let _ = turn(&mut w);
+    assert!(src.committed().is_empty(), "undelivered");
+
+    ready.store(true, std::sync::atomic::Ordering::Relaxed);
+    wait_until("the source to commit", Duration::from_secs(5), || {
+        let _ = turn(&mut w);
+        !src.committed().is_empty()
+    });
+    assert_eq!((late.sent().len(), beside.sent().len()), (1, 1), "each took it once");
+    assert_eq!(src.committed().last(), Some(&[(tp(0), 7i64)].into_iter().collect()));
+}
+
 /// Through the egress stage: a failed delivery is re-sent by egress and only then committed.
 #[test]
 fn a_failed_delivery_is_re_sent_and_only_then_committed() {
