@@ -5800,6 +5800,68 @@ test('A10: an Elasticsearch destination sends from each zone to its own address,
   ]);
 });
 
+test('an Elasticsearch destination that creates data streams names their templates', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^id/ }).fill('logs');
+  await dialog.getByRole('textbox', { name: /^url/ }).fill('https://es.internal:9200');
+  await dialog.getByRole('textbox', { name: /^default index/ }).fill('logs-app-prod');
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+
+  const creates = dialog.getByRole('switch', { name: 'auto-create' });
+  const components = dialog
+    .getByRole('group', { name: /^component templates/ })
+    .getByRole('textbox');
+  const priority = dialog.getByRole('spinbutton', { name: /^template priority/ });
+  await expect(creates).not.toBeChecked();
+  await expect(components).toHaveCount(0);
+  await expect(priority).toHaveCount(0);
+  await creates.click();
+  await components.fill('logs-ilm');
+  await components.press('Enter');
+  await components.fill('logs-settings');
+  await components.press('Enter');
+  await priority.fill('2000');
+  await priority.blur();
+  await dialog.screenshot({ path: test.info().outputPath('elasticsearch-auto-create.png') });
+
+  // Data streams take no `index`, so choosing it takes the settings away, and they come back empty.
+  const action = dialog.getByRole('combobox', { name: /^bulk action/ });
+  await action.selectOption('index');
+  await expect(creates).toHaveCount(0);
+  await expect(priority).toHaveCount(0);
+  await action.selectOption('create');
+  await expect(creates).not.toBeChecked();
+  await creates.click();
+  await components.fill('logs-ilm');
+  await components.press('Enter');
+  await priority.fill('2000');
+  await priority.blur();
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.destinations).toEqual([
+    {
+      id: 'logs',
+      type: 'elasticsearch',
+      url: 'https://es.internal:9200',
+      defaultIndex: 'logs-app-prod',
+      autoCreate: true,
+      componentTemplates: ['logs-ilm'],
+      templatePriority: 2000,
+    },
+  ]);
+});
+
 // A10, sources and destinations from a form.
 for (const [kind, button, url, zoneA, zoneB] of [
   [

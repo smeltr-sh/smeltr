@@ -143,6 +143,137 @@ fn typed(ty: &DataType, keys: &mut Vec<String>, mapped: &Mapped) -> Option<Value
     Some(json!({ "type": name }))
 }
 
+/// What each field maps to, by its key: an Elasticsearch mapping's `properties`.
+pub type Properties = Map<String, Value>;
+
+/// The `properties` of a data stream whose documents are records of type `record`, each field an object of its own
+/// where its key has dots, as Elasticsearch keeps it. `Err` says why no data stream could take the record: it needs a
+/// time in `@timestamp`.
+pub fn data_stream(record: &DataType, mapped: &Mapped) -> Result<Properties, String> {
+    let DataType::Struct(fields, open) = record else {
+        return Ok(Properties::new());
+    };
+    let timestamp = fields.iter().find(|(key, _)| key == TIMESTAMP).map(|(_, ty)| ty);
+    let holds_time = |ty: &DataType| types_for(ty).contains(&"date");
+    if !timestamp.map_or(*open, holds_time) {
+        return Err(format!(
+            "a data stream needs a time in `{TIMESTAMP}`, and a pipeline that writes to this destination gives none"
+        ));
+    }
+    let mut properties = nested(&properties_of(&mapping(record, mapped)));
+    let is_time = |m: &Value| matches!(type_of(m), "date" | "date_nanos");
+    if !properties.get(TIMESTAMP).is_some_and(is_time) {
+        properties.insert(TIMESTAMP.into(), json!({ "type": "date" }));
+    }
+    Ok(properties)
+}
+
+/// The field that every document of a data stream carries its time in.
+const TIMESTAMP: &str = "@timestamp";
+
+/// The `properties` of `body`, which has a mapping under `mappings`.
+pub(crate) fn properties_of(body: &Value) -> Properties {
+    (body["mappings"]["properties"].as_object())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The type `mapping` gives its field. An object's mapping may name none.
+fn type_of(mapping: &Value) -> &str {
+    mapping["type"].as_str().unwrap_or("object")
+}
+
+/// `properties` with each key that has dots as the objects it names. A key with an empty part names no field
+/// Elasticsearch takes, and is left out.
+fn nested(properties: &Properties) -> Properties {
+    let mut out = Properties::new();
+    for (key, mapping) in properties {
+        if key.split('.').any(|part| part.trim().is_empty()) {
+            continue;
+        }
+        let mut mapping = mapping.clone();
+        if let Some(Value::Object(under)) = mapping.get_mut("properties") {
+            *under = nested(under);
+        }
+        let mut parts = key.rsplit('.');
+        let last = parts.next().unwrap_or(key);
+        let field = parts.fold(Properties::from_iter([(last.to_string(), mapping)]), |under, part| {
+            Properties::from_iter([(part.to_string(), json!({ "properties": under }))])
+        });
+        add_missing(&mut out, &field);
+    }
+    out
+}
+
+/// Adds to `held` each field of `wanted` it lacks, and returns those added, each under the objects that contain it. A
+/// field `held` has keeps its mapping.
+pub(crate) fn add_missing(held: &mut Properties, wanted: &Properties) -> Properties {
+    let mut added = Properties::new();
+    for (key, mapping) in wanted {
+        let Some(has) = held.get_mut(key) else {
+            held.insert(key.clone(), mapping.clone());
+            added.insert(key.clone(), mapping.clone());
+            continue;
+        };
+        if type_of(has) == type_of(mapping)
+            && let (Some(Value::Object(has)), Some(wanted)) =
+                (has.get_mut("properties"), mapping["properties"].as_object())
+        {
+            let under = add_missing(has, wanted);
+            if !under.is_empty() {
+                let mut object = mapping.clone();
+                object["properties"] = Value::Object(under);
+                added.insert(key.clone(), object);
+            }
+        }
+    }
+    added
+}
+
+/// The fields of `held` that `wanted` names too.
+pub(crate) fn shared(held: &Properties, wanted: &Properties) -> Properties {
+    let both = held.iter().filter_map(|(key, has)| {
+        let mut has = has.clone();
+        if let (Some(Value::Object(under)), Some(wanted)) =
+            (has.get_mut("properties"), wanted.get(key)?["properties"].as_object())
+        {
+            *under = shared(under, wanted);
+        }
+        Some((key.clone(), has))
+    });
+    both.collect()
+}
+
+/// A field that one mapping types otherwise than another.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Differs {
+    /// Its keys from the root, joined by dots.
+    pub field: String,
+    pub held: String,
+    pub wanted: String,
+}
+
+/// Each field that `held` maps to another type than `wanted` does.
+pub(crate) fn differing(held: &Properties, wanted: &Properties) -> Vec<Differs> {
+    let mut out = Vec::new();
+    for (key, mapping) in wanted {
+        let Some(has) = held.get(key) else { continue };
+        if type_of(has) != type_of(mapping) {
+            out.push(Differs {
+                field: key.clone(),
+                held: type_of(has).to_string(),
+                wanted: type_of(mapping).to_string(),
+            });
+        } else if let (Some(has), Some(wanted)) = (has["properties"].as_object(), mapping["properties"].as_object()) {
+            out.extend(differing(has, wanted).into_iter().map(|under| Differs {
+                field: format!("{key}.{}", under.field),
+                ..under
+            }));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,6 +443,100 @@ mod tests {
         assert_eq!(
             refusal(&DataType::Bool, &said(json!({ "index": false }))).unwrap(),
             "an Elasticsearch mapping names its `type`"
+        );
+    }
+
+    fn properties(v: Value) -> Properties {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn a_data_stream_maps_a_dotted_key_as_objects_and_its_time_as_a_date() {
+        let record = st(
+            &[
+                ("@timestamp", DataType::Str),
+                ("source.ip", DataType::Str),
+                ("source", st(&[("port", DataType::I64)], false)),
+                ("bad..key", DataType::Str),
+            ],
+            false,
+        );
+        let ip = properties(json!({ "type": "ip" }));
+        let mapped = Mapped::from([(vec!["source.ip".to_string()], &ip)]);
+        assert_eq!(
+            Value::Object(data_stream(&record, &mapped).unwrap()),
+            json!({
+                "@timestamp": { "type": "date" },
+                "source": { "properties": { "ip": { "type": "ip" }, "port": { "type": "long" } } },
+            })
+        );
+    }
+
+    #[test]
+    fn a_data_stream_needs_a_time() {
+        let of = |fields: &[(&str, DataType)], open| data_stream(&st(fields, open), &Mapped::new());
+        assert!(of(&[("a", DataType::Str)], false).unwrap_err().contains("`@timestamp`"));
+        assert!(of(&[("@timestamp", DataType::Bool)], true).is_err(), "no time");
+        assert!(
+            of(&[("a", DataType::Str)], true).is_ok(),
+            "an open record may carry one"
+        );
+        assert!(of(&[("@timestamp", DataType::DateTime)], false).is_ok());
+    }
+
+    #[test]
+    fn a_field_is_added_under_its_objects_and_one_that_has_a_type_keeps_it() {
+        let mut held = properties(json!({
+            "status": { "type": "long" },
+            "user": { "properties": { "id": { "type": "keyword" } } },
+        }));
+        let wanted = properties(json!({
+            "status": { "type": "keyword" },
+            "user": { "properties": { "id": { "type": "long" }, "name": { "type": "text" } } },
+            "host": { "type": "keyword" },
+        }));
+        assert_eq!(
+            Value::Object(add_missing(&mut held, &wanted)),
+            json!({ "user": { "properties": { "name": { "type": "text" } } }, "host": { "type": "keyword" } })
+        );
+        assert_eq!(
+            Value::Object(held.clone()),
+            json!({
+                "status": { "type": "long" },
+                "user": { "properties": { "id": { "type": "keyword" }, "name": { "type": "text" } } },
+                "host": { "type": "keyword" },
+            })
+        );
+        assert!(add_missing(&mut held, &wanted).is_empty(), "nothing is added twice");
+
+        let differs = |field: &str, held: &str, wanted: &str| Differs {
+            field: field.into(),
+            held: held.into(),
+            wanted: wanted.into(),
+        };
+        assert_eq!(
+            differing(&held, &wanted),
+            [
+                differs("status", "long", "keyword"),
+                differs("user.id", "keyword", "long")
+            ]
+        );
+    }
+
+    #[test]
+    fn the_fields_two_mappings_share_keep_the_types_of_the_first() {
+        let held = properties(json!({
+            "status": { "type": "long" },
+            "user": { "properties": { "id": { "type": "keyword" }, "other": { "type": "keyword" } } },
+            "other": { "type": "keyword" },
+        }));
+        let wanted = properties(json!({
+            "status": { "type": "keyword" },
+            "user": { "properties": { "id": { "type": "long" } } },
+        }));
+        assert_eq!(
+            Value::Object(shared(&held, &wanted)),
+            json!({ "status": { "type": "long" }, "user": { "properties": { "id": { "type": "keyword" } } } })
         );
     }
 }

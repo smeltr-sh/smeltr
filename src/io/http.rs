@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::pipelined::{self, Pool};
-use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, RejectionKind, Unsent};
+use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, RecordOf, Rejection, RejectionKind, Unsent};
 use crate::core::FoldHashMap;
 use crate::core::id::DestId;
 use crate::io::secrets::HeldSecrets;
@@ -237,6 +237,12 @@ pub trait Protocol: Clone + Send + Sync + 'static {
 
     fn body(&self, items: &[Self::Item]) -> Vec<u8>;
 
+    /// Readies the service to take `items`, before the request that carries them is first sent, by `deadline`. Each item
+    /// the service cannot take is returned by position with why, and is refused. `Err` fails the whole request.
+    fn prepare(&self, _items: &[Self::Item], _deadline: Instant) -> Result<Vec<(usize, IoError)>, IoError> {
+        Ok(Vec::new())
+    }
+
     /// Reads the answer to a request carrying `items`. `Err` fails the whole request.
     fn read(&self, response: &Response, items: &[Self::Item]) -> Result<Outcome, IoError>;
 
@@ -262,6 +268,7 @@ pub struct Sent<'a> {
     pub payload: &'a [u8],
     pub placement: Option<&'a str>,
     pub doc_id: Option<&'a str>,
+    pub record_of: Option<RecordOf>,
 }
 
 impl<'a> Sent<'a> {
@@ -270,6 +277,7 @@ impl<'a> Sent<'a> {
             payload: &row.value,
             placement: row.placement.as_deref(),
             doc_id: row.doc_id.as_deref(),
+            record_of: row.record_of,
         }
     }
 }
@@ -496,17 +504,22 @@ impl Round {
         }
         // `group` holds items, not rows: egress holds the rows, so refusing the items is all that is done here.
         for doc in group.sent_index.drain(..) {
-            self.rejections.push(Rejection {
-                kind: if e.sign_in_refused() {
-                    RejectionKind::SignInRefused
-                } else {
-                    RejectionKind::Refused
-                },
-                ..Rejection::of(&[], doc, e.message.clone())
-            });
+            self.refuse(doc, &e);
         }
         group.pending.clear();
         Ok(())
+    }
+
+    /// Refuses the item of row `doc` for `why`.
+    fn refuse(&mut self, doc: usize, why: &IoError) {
+        self.rejections.push(Rejection {
+            kind: if why.sign_in_refused() {
+                RejectionKind::SignInRefused
+            } else {
+                RejectionKind::Refused
+            },
+            ..Rejection::of(&[], doc, why.message.clone())
+        });
     }
 
     fn new(stall_after: Duration, subject: Arc<str>, said: Arc<Said>) -> Round {
@@ -548,6 +561,22 @@ fn in_halves<P: Protocol, T: Transport>(
     group.pending.append(&mut tail.pending);
     group.sent_index.append(&mut tail.sent_index);
     Some(delivered)
+}
+
+/// Readies the service for `group`, and refuses each item the service cannot take.
+fn prepare<P: Protocol>(protocol: &P, group: &mut Group<P::Item>, round: &mut Round) -> Result<(), IoError> {
+    let refused = match protocol.prepare(&group.pending, round.deadline) {
+        Ok(refused) if refused.is_empty() => return Ok(()),
+        Ok(refused) => refused,
+        Err(e) => return round.failed(protocol.name(), group, e),
+    };
+    let mut kept: Vec<usize> = (0..group.pending.len()).collect();
+    for (i, why) in refused {
+        kept.retain(|&k| k != i);
+        round.refuse(group.sent_index[i], &why.prefixed(protocol.name()));
+    }
+    group.keep(&kept);
+    Ok(())
 }
 
 /// One round, with retries, against `group`. Free because [`HttpSender`] runs it on a pool thread with its own
@@ -609,16 +638,11 @@ fn deliver<P: Protocol, T: Transport>(
             let reason = format!("{} refused it: {why}", protocol.name());
             round.rejections.push(Rejection::of(&[], group.sent_index[*i], reason));
         }
-        if outcome.retryable.is_empty() {
-            group.pending.clear();
-            group.sent_index.clear();
+        // Only the ones that failed; resending the rest would duplicate them.
+        group.keep(&outcome.retryable);
+        if group.pending.is_empty() {
             return Ok(());
         }
-        // Only the ones that failed; resending the rest would duplicate them.
-        let keep: Vec<P::Item> = outcome.retryable.iter().map(|&i| group.pending[i].clone()).collect();
-        let keep_index: Vec<usize> = outcome.retryable.iter().map(|&i| group.sent_index[i]).collect();
-        group.pending = keep;
-        group.sent_index = keep_index;
         // Reported rather than inferred from timing: a slow service and an overloaded one look the same from the
         // outside. A retry the service did not ask to slow down goes at once.
         if !outcome.throttled {
@@ -658,7 +682,13 @@ struct Group<I> {
     bytes: usize,
 }
 
-impl<I> Group<I> {
+impl<I: Clone> Group<I> {
+    /// Keeps only the items at `kept`.
+    fn keep(&mut self, kept: &[usize]) {
+        self.pending = kept.iter().map(|&i| self.pending[i].clone()).collect();
+        self.sent_index = kept.iter().map(|&i| self.sent_index[i]).collect();
+    }
+
     /// What this group holds, as a request of its own; the group is left empty, to fill again.
     fn cut(&mut self) -> Group<I> {
         Group {
@@ -687,7 +717,8 @@ impl<P: Protocol, T: Transport> pipelined::Sender for HttpSender<P, T> {
 
     fn send_one(&mut self, mut group: Group<P::Item>) -> pipelined::Delivered {
         let mut round = Round::new(self.stall_after, self.subject.clone(), self.said.clone());
-        let delivered = deliver(&self.protocol, &mut self.transport, &mut group, &mut round);
+        let delivered = prepare(&self.protocol, &mut group, &mut round)
+            .and_then(|()| deliver(&self.protocol, &mut self.transport, &mut group, &mut round));
         Throttle::note(&self.throttle, round.waited);
         pipelined::Delivered {
             rejections: round.rejections,
@@ -954,33 +985,38 @@ impl HttpTransport {
             let jar: Vec<String> = self.cookies.iter().map(|(n, v)| format!("{n}={v}")).collect();
             req = req.header("Cookie", jar.join("; "));
         }
-        let mut response = req
+        let response = req
             .send(body)
             .map_err(|e| IoError::transient(format!("request failed: {e}")))?;
-        let status = response.status().as_u16();
         for set in response.headers().get_all("set-cookie") {
             if let Ok(set) = set.to_str() {
                 keep_cookie(&mut self.cookies, set);
             }
         }
-        let headers = (response.headers().iter())
-            .filter_map(|(name, value)| Some((name.as_str().to_string(), value.to_str().ok()?.to_string())))
-            .collect();
-        let body = response
-            .body_mut()
-            .with_config()
-            .limit(MAX_ANSWER_BYTES)
-            .read_to_vec()
-            .map_err(|e| match e {
-                // Only an answer to the request's items scales with them. An error page that large is a refusal
-                // to retry whole, as it would be at any size, never a batch to halve.
-                ureq::Error::BodyExceedsLimit(_) if (200..300).contains(&status) => {
-                    IoError::oversized(format!("the answer was larger than {} MiB", MAX_ANSWER_BYTES >> 20))
-                }
-                e => IoError::transient(format!("HTTP {status}: could not read the answer: {e}")),
-            })?;
-        Ok(Response { status, headers, body })
+        answered(response)
     }
+}
+
+/// Reads `response` whole, up to [`MAX_ANSWER_BYTES`].
+pub(crate) fn answered(mut response: ureq::http::Response<ureq::Body>) -> Result<Response, IoError> {
+    let status = response.status().as_u16();
+    let headers = (response.headers().iter())
+        .filter_map(|(name, value)| Some((name.as_str().to_string(), value.to_str().ok()?.to_string())))
+        .collect();
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_ANSWER_BYTES)
+        .read_to_vec()
+        .map_err(|e| match e {
+            // Only an answer to the request's items scales with them. An error page that large is a refusal
+            // to retry whole, as it would be at any size, never a batch to halve.
+            ureq::Error::BodyExceedsLimit(_) if (200..300).contains(&status) => {
+                IoError::oversized(format!("the answer was larger than {} MiB", MAX_ANSWER_BYTES >> 20))
+            }
+            e => IoError::transient(format!("HTTP {status}: could not read the answer: {e}")),
+        })?;
+    Ok(Response { status, headers, body })
 }
 
 /// Takes one `Set-Cookie` value into `jar`: its name and value, which is all a client sends back. A cookie set to

@@ -48,7 +48,7 @@ use std::sync::Arc;
 use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{DestId, FunctionId, SourceId};
-use crate::io::settings::{DestinationKind, RecordOf, Records};
+use crate::io::settings::{DestinationKind, Mappings, RecordOf, Records};
 use crate::plan::config::{Answer, CompileError, PipelineConfig};
 use crate::plan::fields::Placement;
 use crate::topology::{CompiledTopology, TopologyConfig};
@@ -233,6 +233,9 @@ impl LoadedSystem {
         let mut errors = self.check_bytes_fields(&compiled);
         let (records, refused) = self.parquet_records(&compiled);
         compiled.records = records;
+        let (mappings, unfit) = self.elastic_mappings(&compiled);
+        compiled.mappings = mappings;
+        errors.extend(unfit);
         compiled.native_variants = (self.topology.destinations.iter())
             .filter(|d| d.kind.holds_native_variants())
             .map(|d| d.id)
@@ -530,6 +533,40 @@ impl LoadedSystem {
             }
         }
         (records, errors)
+    }
+
+    /// What each Elasticsearch destination that creates data streams maps its records to, and an error for each whose
+    /// pipelines write a record no data stream takes. A field takes its mapping from the schemas its pipeline produces.
+    fn elastic_mappings(&self, compiled: &CompiledTopology) -> (HashMap<DestId, Arc<Mappings>>, Vec<CompileError>) {
+        let creating: Vec<_> = (self.topology.destinations.iter())
+            .filter(|d| matches!(&d.kind, DestinationKind::Elasticsearch(c) if c.creates.is_some()))
+            .collect();
+        let mut mappings: HashMap<DestId, Mappings> = HashMap::new();
+        let mut errors = Vec::new();
+        for (r, route) in compiled.routes.iter().enumerate() {
+            let written = compiled.written_by(route);
+            let Some(plan) = compiled.plan_for(route.source, route.pipeline) else {
+                continue; // `compile_topology` already reported this
+            };
+            for d in creating.iter().filter(|d| written.contains(&d.id)) {
+                let record = crate::plan::dictionary::record_type(plan, &route.on_exception.tag_field);
+                let mapped = crate::schema::mapped(self.produced_by(route.pipeline).iter().map(|s| &**s));
+                match crate::io::elastic_mapping::data_stream(&record, &mapped) {
+                    Ok(properties) => {
+                        let of = mappings.entry(d.id).or_default();
+                        if plan.placement_slots[Placement::Index as usize].is_none() {
+                            crate::io::elastic_mapping::add_missing(&mut of.default, &properties);
+                        }
+                        of.by_record.insert(RecordOf::Route(r as u32), properties);
+                    }
+                    Err(why) => errors.push(
+                        CompileError::new(None, format!("destination `{}`: {why}", d.name))
+                            .on_destination(d.id, Some("autoCreate")),
+                    ),
+                }
+            }
+        }
+        (mappings.into_iter().map(|(d, m)| (d, Arc::new(m))).collect(), errors)
     }
 
     /// Every destination writing a field's bytes, and every DLQ down its chain, takes that field from each source
@@ -1311,5 +1348,65 @@ mod tests {
         assert_eq!(k.fetch_bytes, crate::io::settings::DEFAULT_FETCH_BYTES);
         let refused = load_str(&bundle(CURRENT_VERSION)).expect_err("this version names neither");
         assert!(refused.to_string().contains("unknown field"), "{refused}");
+    }
+
+    /// A bundle whose two pipelines set `fields` and write the `es` destination with `extra` settings.
+    fn creating(extra: &str, first: &str, second: &str) -> String {
+        format!(
+            r#"{{
+              "version": 1,
+              "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
+              "schemas": [{{ "id": "net", "title": "Net", "fields": [
+                {{ "field": "client", "type": "str", "elasticsearch": {{ "type": "ip" }} }}] }}],
+              "destinations": [{{ "id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i"{extra} }}],
+              "pipelines": [
+                {{ "id": "p", "name": "p", "produces": ["net"], "steps": [{{ "id": "s", "type": "code", "body": {first:?} }}] }},
+                {{ "id": "q", "name": "q", "steps": [{{ "id": "s", "type": "code", "body": {second:?} }}] }}],
+              "routes": [
+                {{ "id": "r", "source": "k", "pipeline": "p", "deliver": [{{ "to": ["es"] }}] }},
+                {{ "id": "t", "source": "k", "pipeline": "q", "deliver": [{{ "to": ["es"] }}] }}]
+            }}"#
+        )
+    }
+
+    const TIMED: &str = r#"$["@timestamp"] = now();"#;
+
+    #[test]
+    fn a_destination_that_creates_data_streams_maps_each_pipelines_records() {
+        let first = format!("{TIMED} $.client = \"10.0.0.1\";");
+        let second = format!("{TIMED} $.took = 1; $.__destination.index = \"other\";");
+        let compiled = load_str(&creating(r#", "autoCreate": true"#, &first, &second))
+            .unwrap()
+            .compile_topology()
+            .unwrap();
+        let mappings = compiled.mappings.values().next().expect("the one destination's");
+        assert_eq!(mappings.default["client"]["type"], "ip", "the type its schema gives");
+        assert!(
+            !mappings.default.contains_key("took"),
+            "a pipeline that names an index writes none of the default's"
+        );
+        let own: Vec<_> = (mappings.by_record.values()).map(|p| p.contains_key("took")).collect();
+        assert_eq!(own.iter().filter(|took| **took).count(), 1, "{own:?}");
+
+        let off = load_str(&creating("", &first, &second))
+            .unwrap()
+            .compile_topology()
+            .unwrap();
+        assert!(off.mappings.is_empty());
+    }
+
+    #[test]
+    fn a_save_refuses_a_pipeline_with_no_time_where_data_streams_are_created() {
+        let compiled = |extra: &str| {
+            load_str(&creating(extra, TIMED, "$.took = 1;"))
+                .unwrap()
+                .compile_topology()
+        };
+        assert!(compiled("").is_ok(), "an index needs no time");
+        let errors = compiled(r#", "autoCreate": true"#).unwrap_err();
+        assert!(
+            errors.len() == 1 && errors[0].message.contains("`@timestamp`") && errors[0].field == Some("autoCreate"),
+            "{errors:?}"
+        );
     }
 }

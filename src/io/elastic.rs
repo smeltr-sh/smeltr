@@ -4,9 +4,18 @@
 //! `es_rejected_execution_exception`, a circuit breaker) is re-sent alone; a permanent one (a mapping conflict, a
 //! malformed document) is a rejection.
 
-use super::elastic_nodes::{Nodes, Sniffing};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use ureq::http::{Method, Request};
+
+use super::elastic_nodes::{CONNECT_WITHIN, Nodes, Sniffing};
+use super::elastic_templates::Templates;
 use super::http::{self, HttpTransport, Outcome, Protocol, Response, Sent, Transport, Unwritten, push_json_string};
-use super::{Destination, IoError};
+use super::{Destination, IoError, RecordOf};
 
 use crate::format::bytes_text::BytesForm;
 use crate::format::json::json_string_len;
@@ -34,6 +43,40 @@ pub fn bulk_item(action: BulkAction, index: &str, id: Option<&str>, document: &[
     out.extend_from_slice(document);
     out.push(b'\n');
     out
+}
+
+/// One document of a bulk request, kept until the cluster confirms it.
+#[derive(Clone, Debug)]
+pub struct Document {
+    /// What it adds to a body, as [`bulk_item`] writes it.
+    bulk: Vec<u8>,
+    /// Whose record type its record has, which says what its fields map to.
+    record_of: Option<RecordOf>,
+}
+
+/// Where a document goes, and what its fields map to there.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Target<'a> {
+    /// The index, as the JSON string the action line gives.
+    index: &'a [u8],
+    record_of: Option<RecordOf>,
+}
+
+impl Document {
+    /// Where it goes, as a request of `action`.
+    fn target(&self, action: BulkAction) -> Target<'_> {
+        let named = &self.bulk[opening(action).len()..];
+        let mut escaped = false;
+        let end = named.iter().skip(1).position(|&b| {
+            let closes = b == b'"' && !escaped;
+            escaped = b == b'\\' && !escaped;
+            closes
+        });
+        Target {
+            index: end.map_or(named, |end| &named[..end + 2]),
+            record_of: self.record_of,
+        }
+    }
 }
 
 const ID_KEY: &[u8] = br#","_id":"#;
@@ -233,13 +276,15 @@ fn close(r: &mut Reader, next: &Next) -> Result<(), Malformed> {
 }
 
 /// The Bulk API's request and answer. `default_index` takes a row with no `__destination.index`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Elastic {
     default_index: String,
     /// `Create` by default.
     action: BulkAction,
     /// Counts the documents a failure store took, where the destination reports on itself.
     unwritten: Option<Unwritten>,
+    /// Creates the data streams the documents go to, where the destination does. Shared by every sender.
+    templates: Option<Arc<Templates>>,
 }
 
 impl Elastic {
@@ -248,7 +293,13 @@ impl Elastic {
             default_index: default_index.into(),
             action: BulkAction::default(),
             unwritten: None,
+            templates: None,
         }
+    }
+
+    pub(crate) fn with_templates(mut self, templates: Option<Arc<Templates>>) -> Self {
+        self.templates = templates;
+        self
     }
 
     pub fn with_unwritten(mut self, unwritten: Unwritten) -> Self {
@@ -263,12 +314,12 @@ impl Elastic {
 }
 
 impl Protocol for Elastic {
-    type Item = Vec<u8>;
+    type Item = Document;
 
     const COPIES: usize = 2;
 
-    fn item_heap(&self, item: &Vec<u8>) -> usize {
-        crate::core::buffer::allocated(item.capacity())
+    fn item_heap(&self, item: &Document) -> usize {
+        crate::core::buffer::allocated(item.bulk.capacity())
     }
 
     fn name(&self) -> &'static str {
@@ -282,25 +333,59 @@ impl Protocol for Elastic {
     }
 
     /// The placement is the index name.
-    fn item(&self, row: Sent<'_>) -> Result<Vec<u8>, String> {
+    fn item(&self, row: Sent<'_>) -> Result<Document, String> {
         let index = row.placement.unwrap_or(&self.default_index);
         // A null id leaves Elasticsearch to generate one.
-        Ok(bulk_item(self.action, index, row.doc_id, row.payload))
+        Ok(Document {
+            bulk: bulk_item(self.action, index, row.doc_id, row.payload),
+            record_of: row.record_of,
+        })
     }
 
     /// What the item for `row` holds, worked out without copying the document.
     fn held(&self, row: Sent<'_>) -> usize {
         let index = row.placement.unwrap_or(&self.default_index);
         let len = action_len(self.action, index, row.doc_id) + row.payload.len() + 1;
-        http::held_bytes::<Vec<u8>>(len, 0, Self::COPIES)
+        http::held_bytes::<Document>(len, 0, Self::COPIES)
     }
 
-    fn size(&self, item: &Vec<u8>, _previous: Option<&Vec<u8>>) -> usize {
-        item.len()
+    fn size(&self, item: &Document, _previous: Option<&Document>) -> usize {
+        item.bulk.len()
     }
 
-    fn body(&self, items: &[Vec<u8>]) -> Vec<u8> {
-        items.concat()
+    fn body(&self, items: &[Document]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(items.iter().map(|item| item.bulk.len()).sum());
+        for item in items {
+            body.extend_from_slice(&item.bulk);
+        }
+        body
+    }
+
+    /// Creates each data stream `items` go to that is missing, and adds the fields it lacks. The documents for one that
+    /// cannot be created are refused: Elasticsearch would create it from the first of them, guessing each field's type.
+    fn prepare(&self, items: &[Document], deadline: Instant) -> Result<Vec<(usize, IoError)>, IoError> {
+        let Some(templates) = &self.templates else {
+            return Ok(Vec::new());
+        };
+        let mut told: HashMap<Target, Result<(), IoError>> = HashMap::new();
+        let mut refused = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            let target = item.target(self.action);
+            let answer = match told.entry(target) {
+                Entry::Occupied(told) => told.into_mut(),
+                Entry::Vacant(new) => {
+                    let name: String = serde_json::from_slice(target.index).expect("a string this destination wrote");
+                    new.insert(match templates.ready(&name, item.record_of, deadline) {
+                        Err(e) if !e.is_rejection() => return Err(e),
+                        answered => answered,
+                    })
+                }
+            };
+            if let Err(why) = answer {
+                refused.push((i, why.clone()));
+            }
+        }
+        Ok(refused)
     }
 
     /// Per-document failures live inside a 200 body. A 400 (a request the cluster could not read) or a 413 (one larger
@@ -347,6 +432,51 @@ fn authorization(credential: String) -> String {
     }
 }
 
+/// Calls to the cluster's own API, each on a connection of the shared agent.
+pub(crate) struct Client {
+    agent: ureq::Agent,
+    /// A complete `Authorization` header value.
+    auth: Option<String>,
+}
+
+impl Client {
+    pub(crate) fn new(auth: Option<String>, config: &ureq::config::Config) -> Client {
+        Client {
+            agent: http::agent(config.clone()),
+            auth,
+        }
+    }
+
+    /// The answer to `method` of `url`, whatever its status, within `budget`.
+    pub(crate) fn call(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<&Value>,
+        budget: Duration,
+    ) -> Result<Response, IoError> {
+        let mut request = Request::builder().method(method).uri(url);
+        if let Some(auth) = &self.auth {
+            request = request.header("Authorization", auth);
+        }
+        if body.is_some() {
+            request = request.header("Content-Type", "application/json");
+        }
+        let request = request
+            .body(body.map(Value::to_string).unwrap_or_default())
+            .map_err(|e| IoError::rejected(format!("{url} is no address: {e}")))?;
+        let request = (self.agent.configure_request(request))
+            .timeout_global(Some(budget))
+            .timeout_connect(Some(CONNECT_WITHIN))
+            // The credential goes with the request, and must not follow a redirect to another host.
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build();
+        let answer = (self.agent.run(request)).map_err(|e| IoError::transient(format!("request failed: {e}")))?;
+        http::answered(answer)
+    }
+}
+
 /// A transport to the cluster at `url`, e.g. `https://es.internal:9200`. `auth` is a complete `Authorization` header
 /// value (`authorization`), or `None` for a cluster with security disabled.
 pub fn transport(url: &str, auth: Option<String>, config: &ureq::config::Config) -> HttpTransport {
@@ -387,7 +517,11 @@ pub(crate) fn open(
     let config = http::agent_config(d.tls.as_ref(), secrets)?;
     let protocol = Elastic::new(c.default_index.clone())
         .with_action(c.action)
-        .with_unwritten(Unwritten::new(metrics.clone(), d.id, name));
+        .with_unwritten(Unwritten::new(metrics.clone(), d.id, name))
+        .with_templates(
+            (c.creates.as_ref())
+                .map(|creates| Arc::new(Templates::new(c, creates, Client::new(auth.clone(), &config), name))),
+        );
     let (url, gzip, made_auth, made_config) = (c.address.url.clone(), c.gzip, auth.clone(), config.clone());
     let make = move || transport(&url, made_auth.clone(), &made_config).compressing(gzip);
     Ok(match &c.sniff {
@@ -449,6 +583,7 @@ mod tests {
                         payload: br#"{"a":1}"#,
                         placement,
                         doc_id,
+                        record_of: None,
                     };
                     let measured = http::held_by_item(&elastic, row);
                     assert_eq!(elastic.held(row), measured, "{action:?} {placement:?} {doc_id:?}");

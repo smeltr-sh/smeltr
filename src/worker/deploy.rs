@@ -545,8 +545,9 @@ pub(crate) fn deploy(
         // A paced Kafka producer is sized at build for the most its queue may hold, since librdkafka fixes its
         // queue's bound then; the egress queue holds it to the target from the first send.
         let open: Opener<dyn crate::io::Destination> = {
-            let (d, account, handle) = (d.clone(), account.clone(), handle.clone());
+            let (mut d, account, handle) = (d.clone(), account.clone(), handle.clone());
             let (secrets, topology) = (secrets.clone(), topology.clone());
+            d.kind.take_mappings(topology.mappings.get(&d.id));
             let broken = broken.destinations.get(&d.id).cloned();
             Box::new(move || {
                 refuse_broken(broken.as_ref())?;
