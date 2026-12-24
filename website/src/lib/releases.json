@@ -170,7 +170,7 @@
         "items": [
           {
             "text": "Turn on auto-create on an Elasticsearch destination to create data streams from your pipelines. Smeltr creates an index template for each one, with the field types from your pipelines and schemas. To set an ILM policy, name your own component templates on the destination. Auto-create is off by default.",
-            "prs": [0]
+            "prs": [1871]
           },
           {
             "text": "A Kafka source's or destination's certificate field now says when a certificate has an ML-DSA key. Choose another certificate before you deploy: a Kafka source or destination does not open with one.",
