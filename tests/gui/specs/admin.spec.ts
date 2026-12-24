@@ -992,7 +992,10 @@ test('an administrator instructs every agent, and a person adds instructions for
     const everyAgents = admin.getByRole('textbox', { name: /^For every agent\b/ });
     await everyAgents.fill('Map every source to ECS.');
     await admin.getByRole('button', { name: 'Save', exact: true }).click();
-    await expect(admin.getByRole('button', { name: 'Discard', exact: true })).toBeDisabled();
+    // Discard is off while it saves too, so the page does not tell when the leader has them.
+    await expect
+      .poll(async () => (await api.get('/api/settings/agent')).settings.instructions)
+      .toBe('Map every source to ECS.');
 
     await admin.getByRole('button', { name: /^signed in as / }).click();
     await admin.getByRole('button', { name: 'My agent' }).click();
