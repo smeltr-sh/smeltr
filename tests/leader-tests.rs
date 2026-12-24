@@ -1085,13 +1085,16 @@ fn an_enrollment_codes_bounds_follow_its_kind() {
     for bounded in [
         serde_json::json!({ "kind": "ephemeral", "maxUses": 3 }),
         serde_json::json!({ "kind": "ephemeral", "lifetimeHours": 24 }),
-        serde_json::json!({ "kind": "forever" }),
         serde_json::json!({ "maxUses": 0 }),
         serde_json::json!({ "lifetimeHours": 0 }),
     ] {
         let answer = mint_answer(&base, bounded.clone());
         assert_eq!(answer["ok"], false, "{bounded} was minted: {answer}");
     }
+    let unknown = lenient()
+        .post(format!("{base}/api/enrollment-codes"))
+        .send_json(serde_json::json!({ "kind": "forever" }));
+    assert_eq!(unknown.unwrap().status(), 422);
 
     let defaults = mint_answer(&base, serde_json::json!({}));
     assert_eq!(defaults["code"]["kind"], "permanent");

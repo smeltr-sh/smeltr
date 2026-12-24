@@ -152,10 +152,10 @@ document's systems.
 The API's contract (`api.md`) is ahead of its routes. Not built:
 
 - `/api/worker/enroll` answering the envelope at its status.
-- All but four operations on the route list (`api::route_list`). Listing and
-  creating branches and reading and saving a pipeline are on it. The rest are
-  registered in `api::router` and described by hand, in `api::agent_catalog`
-  and in the website's `operator-api.json`.
+- The rest of the route list (`api::route_list`). On it are the monitoring
+  operations, listing and creating branches, and reading and saving a pipeline.
+  Every other operation is registered in `api::router` and described by hand, in
+  `api::agent_catalog` and in the website's `operator-api.json`.
 
 ### Control plane
 

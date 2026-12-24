@@ -13,15 +13,15 @@ use crate::leader::{AppState, auth, run_store, tls};
 use axum::Json;
 use axum::extract::{Path, State};
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MintRequest {
     /// The group the command will name. Pre-fills it and binds nothing: a worker names its own group.
     #[serde(default)]
     group_id: String,
-    /// `permanent` or `ephemeral`; `permanent` when absent.
+    /// `permanent` when absent.
     #[serde(default)]
-    kind: Option<String>,
+    kind: Option<WorkerKind>,
     /// A permanent enrollment code's only. An ephemeral enrollment code has no cap and no expiry.
     #[serde(default)]
     max_uses: Option<i64>,
@@ -29,12 +29,12 @@ pub(crate) struct MintRequest {
     lifetime_hours: Option<i64>,
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Minted {
     code: Option<MintedEnrollmentCode>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct MintedEnrollmentCode {
     id: String,
@@ -59,17 +59,7 @@ pub(crate) async fn mint(
     Json(request): Json<MintRequest>,
 ) -> Envelope<Minted> {
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
-    let kind = match request.kind.as_deref() {
-        None => WorkerKind::Permanent,
-        Some(kind) => match WorkerKind::parse(kind) {
-            Some(kind) => kind,
-            None => {
-                return Envelope::refused(Refusal::invalid(format!(
-                    "{kind:?} is not a kind of enrollment code: permanent or ephemeral."
-                )));
-            }
-        },
-    };
+    let kind = request.kind.unwrap_or(WorkerKind::Permanent);
     let (max_uses, lifetime_hours) = match kind {
         WorkerKind::Permanent => {
             let max_uses = request.max_uses.unwrap_or(DEFAULT_USES);
@@ -189,7 +179,7 @@ pub(crate) async fn mint(
     })
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct EnrollmentCodeDto {
     id: String,
@@ -212,7 +202,7 @@ struct EnrollmentCodeDto {
 /// What `GET /api/enrollment-codes` answers with, carrying `ok` like every other listing. An empty list and a leader
 /// that cannot read its enrollment code table are different answers, and a page handed a bare array cannot tell them
 /// apart.
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct EnrollmentCodes {
     codes: Vec<EnrollmentCodeDto>,
 }
