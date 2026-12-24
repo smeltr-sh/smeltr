@@ -101,8 +101,7 @@ fn rows(plan: &Plan, texts: &[&str]) -> Vec<OwnedRecord> {
 
 /// Opens the table `rows` write, hands them over as batch `batch`, commits, and waits until the commit lands.
 fn deliver(d: &mut dyn Destination, batch: u64, rows: Vec<OwnedRecord>) {
-    d.prepare(&rows).expect("opened");
-    let refused = d.send(batch, &rows).expect("delivered");
+    let refused = harness::fake::hand_over(d, batch, &rows).expect("delivered");
     assert!(refused.is_empty(), "{refused:?}");
     d.finish();
     let done = harness::wait_for(&format!("batch {batch} to finish"), Duration::from_secs(90), || {
@@ -364,8 +363,7 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
         r#"{"n":4000000000,"ratio":1,"day":"2026-10-30T00:00:00Z","at":"2026-10-30T00:00:00Z"}"#,
     ];
     let rows = rows(&plan, &texts);
-    d.prepare(&rows).expect("opened");
-    let refused = d.send(1, &rows).expect("delivered");
+    let refused = harness::fake::hand_over(&*d, 1, &rows).expect("delivered");
     let refused: Vec<(usize, String)> = refused.into_iter().map(|r| (r.doc, r.reason)).collect();
     assert_eq!(
         refused,
@@ -463,8 +461,7 @@ fn live_a_table_it_may_not_create_is_written_once_it_may() {
     let d = open(&polaris, writer, &namespace, "t", &[], 2, &plan);
 
     let rows = rows(&plan, &[r#"{"n":1}"#]);
-    d.prepare(&rows).expect("answered");
-    let refused = d.send(1, &rows).expect("answered");
+    let refused = harness::fake::hand_over(&*d, 1, &rows).expect("answered");
     assert!(
         matches!(&refused[..], [r] if r.reason.contains("ForbiddenException") && r.reason.contains(&namespace)),
         "{refused:?}"
@@ -475,8 +472,7 @@ fn live_a_table_it_may_not_create_is_written_once_it_may() {
     harness::wait_until("the table to open", Duration::from_secs(90), || {
         d.finish();
         d.poll_completions().expect("answered");
-        d.prepare(&rows).expect("answered");
-        d.send(2, &rows).expect("answered").is_empty()
+        harness::fake::hand_over(&*d, 2, &rows).expect("answered").is_empty()
     });
     d.finish();
     harness::wait_until("the batch to finish", Duration::from_secs(90), || {
