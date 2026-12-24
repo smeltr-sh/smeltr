@@ -91,9 +91,9 @@ end that takes whatever the worker gives it.
 - **A destination row** sends to an HTTP receiver on this host, which answers each request once the destination has its
   records, and writes to the destination's service. The Prometheus receiver gives the remote write destination its
   metric records. The PostgreSQL destination writes to a table with a trigger that discards every row, preventing the
-  test from timing PostgreSQL disk operations. Destinations that write files close one every 5 seconds, the least they
-  allow. The GCS destination row finishes each file at 4 MiB, under the 8 MiB at which an upload becomes multipart,
-  because its emulator refuses multipart uploads
+  test from measuring PostgreSQL disk performance. Destinations that write files close one every 5 seconds, the least
+  they allow. The GCS destination row finishes each file at 4 MiB, under the 8 MiB at which an upload becomes
+  multipart, because its emulator refuses multipart uploads
   ([fake-gcs-server#852](https://github.com/fsouza/fake-gcs-server/issues/852)). Because this test doesn't measure
   multipart uploads, its throughput isn't directly comparable to the S3 and Azure Blob benchmarks, which use files up
   to 512 MiB.
