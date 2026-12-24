@@ -1,15 +1,15 @@
 # API
 
-The leader answers three families of HTTP routes, told apart by the credential a
-caller holds. All except the ACME challenge and `/health` are under `/api/`.
-Workers call under `/api/worker/` with the token they enrolled for. People,
-through the GUI and their AI agent, and scripts with a key call the rest of
-`/api/` as operators. A few routes are public: a caller needs some of them to get
-a credential in the first place, and the docs and `/health` reveal nothing
-secret. The gate judges an operator request from its method and path alone,
-against one table of what each route needs, before any handler reads it. Every
-JSON answer of an operator or public route has one shape, and its status says
-whether it succeeded. What the API answers never holds a secret's value.
+The leader answers three families of HTTP routes, all under `/api/` but the
+ACME challenge, told apart by the credential a caller holds. Workers call under
+`/api/worker/` with the token they enrolled for. People, through the GUI and
+their AI agent, and scripts with a key call the rest of `/api/` as operators. A
+few routes are public: a caller needs some of them to get a credential in the
+first place, and the docs and the health check reveal nothing secret. The gate
+judges an operator request from its method and path alone, against one table of
+what each route needs, before any handler reads it. Every JSON answer of an
+operator or public route has one shape, and its status says whether it
+succeeded. What the API answers never holds a secret's value.
 
 ```mermaid
 flowchart LR
@@ -27,9 +27,9 @@ flowchart LR
 **Public.** `/api/worker/enroll`, `/api/worker/authority`, `/api/auth/login`,
 `/api/auth/oidc/*` and the ACME challenge,
 `/.well-known/acme-challenge/{token}`, are how a caller gets a credential or
-what it needs to trust one. `/api/docs*` is the user docs. `/health` reports the
-leader's version and whether it can read its store. None answers with anything a
-stranger may not see.
+what it needs to trust one. `/api/docs*` is the user docs. `/api/health` reports
+the leader's version and whether it can read its store. None answers with
+anything a stranger may not see.
 
 **Worker.** Every other route under `/api/worker/`, judged by the worker's
 Bearer token from enrollment. These messages cross builds, so they follow the
@@ -97,10 +97,10 @@ The routes that answer bytes are the exceptions: the authority's PEM (public),
 and a lookup file, the ledger stream and the git repository (worker). A failure
 there is a status with no envelope.
 
-An answer may add fields. Every answer under `/api/` and at `/health` is
-`Cache-Control: no-store`, and every refusal there is logged by the layer that
-shapes them, whether or not the route said anything where it failed: a 4xx at
-debug, a 5xx at error, with the method, the path, the status and what was said.
+An answer may add fields. Every answer under `/api/` is `Cache-Control:
+no-store`, and every refusal under it is logged by the layer that shapes them,
+whether or not the route said anything where it failed: a 4xx at debug, a 5xx at
+error, with the method, the path, the status and what was said.
 
 ## Names
 

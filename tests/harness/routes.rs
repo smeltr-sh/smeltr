@@ -12,6 +12,7 @@ pub const SESSIONLESS: &[(&str, &str)] = &[
     ("GET", "/api/auth/oidc/start"),
     ("GET", "/api/auth/oidc/callback"),
     ("GET", "/api/docs"),
+    ("GET", "/api/health"),
     ("GET", "/api/docs/page"),
     ("POST", "/api/worker/heartbeat"),
     ("POST", "/api/worker/capture-report"),

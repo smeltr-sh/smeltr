@@ -485,12 +485,6 @@ const UNLISTED: &[Route] = &[
     },
     Route {
         method: "GET",
-        path: "/api/health",
-        what: "Each worker thread's last heartbeat, as `threads`, in the groups the caller views, and `silentAfterMs`, how long a worker may go without a heartbeat before it is silent. No query.",
-        body: "",
-    },
-    Route {
-        method: "GET",
         path: "/api/system",
         what: "Version, release, a newer published release and the last look for one, and the Kafka SASL mechanisms \
                this build offers. No query.",

@@ -1468,7 +1468,7 @@ const rollBack: Move = {
     await expect
       .poll(
         async () => {
-          const rows: Row[] = (await api.get('/api/health')).threads;
+          const rows = await threads<Row>(api);
           return heartbeating(world).every((w) =>
             rows.some(
               (t) =>
@@ -2914,6 +2914,12 @@ async function switchScope(page: Page, from: string, to: string) {
   await expect(page.getByRole('button', { name: chip(to), exact: true })).toBeVisible();
 }
 
+/** The threads the leader has heard from, as `/api/workers` lists them. */
+async function threads<Thread>(api: Awaited<ReturnType<Journey['truth']>>): Promise<Thread[]> {
+  const { workers } = await api.get('/api/workers');
+  return workers.flatMap((worker: { threads: Thread[] }) => worker.threads);
+}
+
 /** Waits until a worker of `default` runs the deployed commit: a capture asks the workers running the route, and a
  * deploy reaches them in time. One may never take it: the workers share a host, so only one holds a receiver's port,
  * and the others keep what they ran. */
@@ -2923,8 +2929,8 @@ async function deployReached(j: Journey) {
     .poll(
       async () => {
         const { deployed } = await api.get('/api/main/history?limit=1');
-        return (await api.get('/api/health')).threads.some(
-          (t: { workerId: string; groupId: string; commit: string }) =>
+        return (await threads<{ workerId: string; groupId: string; commit: string }>(api)).some(
+          (t) =>
             t.groupId === 'default' &&
             heartbeating(j.world).includes(t.workerId) &&
             t.commit === deployed,

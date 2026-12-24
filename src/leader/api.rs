@@ -328,7 +328,7 @@ pub fn openapi() -> serde_json::Value {
 /// session checks for it itself.
 fn public_router(auth: gate::Auth) -> Router {
     Router::new()
-        .route("/health", get(status::answering))
+        .route("/api/health", get(status::health))
         .route("/api/docs", get(docs::list))
         .route("/api/docs/page", get(docs::page))
         .route("/api/auth/session", get(auth::session).delete(auth::logout))
@@ -353,7 +353,6 @@ async fn unknown_api(uri: axum::http::Uri) -> axum::response::Response {
 /// [`compose`] takes this back with whatever gate the caller wrapped around it.
 fn admin_router() -> Router<AppState> {
     Router::new()
-        .route("/api/health", get(status::health))
         .route("/api/system", get(status::system_info))
         .route("/api/warnings", get(status::list_warnings))
         .route("/api/metrics", get(status::warning_metrics))

@@ -13,38 +13,18 @@ use axum::extract::{Extension, Query, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 
-/// What `GET /api/health` serves: each worker thread's last heartbeat.
+/// What `GET /api/health` serves.
 #[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct HealthResponse {
-    threads: Vec<ThreadHealth>,
-    /// How long a worker may go without a heartbeat before it is silent: the window `workerSilent` is raised on, so
-    /// a page counting silent workers agrees with it.
-    silent_after_ms: u64,
-}
-
-/// The threads heartbeating in the groups `access` views.
-fn health_snapshot(state: &AppState, access: &access::Access) -> HealthResponse {
-    let mut threads = state.registry.snapshot();
-    threads.retain(|t| access.allows(&t.report.group_id, access::Level::Viewer));
-    HealthResponse {
-        threads,
-        silent_after_ms: heartbeat_window().as_millis() as u64,
-    }
-}
-
-/// What `GET /health` serves.
-#[derive(serde::Serialize)]
-struct Answering {
+struct Health {
     /// The release, such as 1.5.1, or this build's version when it is not a release.
     version: &'static str,
 }
 
-/// `GET /health`: whether this leader is up and reads its store, for a load balancer or a Kubernetes probe. Anyone may
-/// ask.
-pub(crate) async fn answering(State(auth): State<gate::Auth>) -> Response {
+/// `GET /api/health`: whether this leader is up and reads its store, for a load balancer or a Kubernetes probe. Anyone
+/// may ask.
+pub(crate) async fn health(State(auth): State<gate::Auth>) -> Response {
     match run_store(auth.store, |s| s.any_user_exists()).await {
-        Ok(_) => Envelope::ok(Answering {
+        Ok(_) => Envelope::ok(Health {
             version: crate::version::RELEASE.unwrap_or(crate::version::VERSION),
         })
         .into_response(),
@@ -74,15 +54,6 @@ pub(crate) struct SystemInfo {
     kafka_reserved: std::collections::BTreeMap<&'static str, &'static str>,
     /// The librdkafka properties a save refuses beside a connector's own TLS settings, which answer the same question.
     kafka_tls_props: &'static [&'static str],
-}
-
-/// The gate lets in anyone who views some area, and the registry holds the whole fleet's threads, so this keeps
-/// only those in the groups `access` views.
-pub(crate) async fn health(
-    State(state): State<AppState>,
-    Extension(access): Extension<access::Access>,
-) -> Envelope<HealthResponse> {
-    Envelope::ok(health_snapshot(&state, &access))
 }
 
 pub(crate) async fn system_info(State(state): State<AppState>) -> Envelope<SystemInfo> {
@@ -301,11 +272,12 @@ pub struct WorkerOut {
 /// group, and only an administrator sees it. A store error is returned, not an empty list.
 async fn worker_list(state: &AppState, access: &access::Access) -> Result<WorkerList, StoreError> {
     let creds = run_store(state.store.clone(), |s| s.list_worker_credentials()).await?;
-    let health = health_snapshot(state, access);
+    let mut heartbeating = state.registry.snapshot();
+    heartbeating.retain(|t| access.allows(&t.report.group_id, access::Level::Viewer));
     let mut roster: std::collections::BTreeMap<String, Option<store::WorkerCredentialRecord>> =
         creds.into_iter().map(|c| (c.worker_id.clone(), Some(c))).collect();
     let mut threads_of: std::collections::HashMap<String, Vec<ThreadHealth>> = std::collections::HashMap::new();
-    for t in health.threads {
+    for t in heartbeating {
         roster.entry(t.worker_id.clone()).or_default();
         threads_of.entry(t.worker_id.clone()).or_default().push(t);
     }
@@ -475,8 +447,8 @@ mod warnings_endpoint_tests {
             .unwrap();
     }
 
-    /// Two groups' workers, and one that has never heartbeated: a viewer of one group sees its worker alone, in the
-    /// heartbeats and in the roster, and an administrator sees all three.
+    /// Two groups' workers, and one that has never heartbeated: a viewer of one group sees its worker alone, and an
+    /// administrator sees all three.
     #[tokio::test]
     async fn a_viewer_sees_only_the_workers_of_the_groups_they_view() {
         let state = state("workers-by-group");
@@ -491,14 +463,6 @@ mod warnings_endpoint_tests {
         heard_from(&state, "w-search", "search");
         let payments = access::Access::Areas([("payments".to_string(), access::Level::Viewer)].into());
 
-        let threads = health(State(state.clone()), Extension(payments.clone()))
-            .await
-            .body
-            .threads;
-        assert_eq!(
-            threads.iter().map(|t| t.worker_id.as_str()).collect::<Vec<_>>(),
-            ["w-pay"]
-        );
         let ids = |access| {
             let state = state.clone();
             async move {
@@ -602,8 +566,8 @@ mod warnings_endpoint_tests {
         assert!(keys.is_sorted(), "{keys:?}");
     }
 
-    /// The endpoint reads the worker roster from `Store`, not only the registry -- the one entry `health_snapshot`
-    /// cannot produce, since it never touches `Store` at all.
+    /// The endpoint reads the worker roster from `Store`, not only the registry -- which has no worker without a
+    /// thread.
     #[tokio::test]
     async fn an_enrolled_worker_with_no_thread_is_reported_by_the_endpoint() {
         let state = state("enrolled-no-thread");

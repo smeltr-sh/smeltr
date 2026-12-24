@@ -268,7 +268,7 @@ fn status_of(result: Result<ureq::http::Response<ureq::Body>, ureq::Error>, what
 /// Operator routes as a caller would name them, for a signed-in person who holds no role. Read routes, so a refusal
 /// is the role check's doing rather than a missing body's.
 const OPERATOR_ROUTES: &[&str] = &[
-    "/api/health",
+    "/api/workers",
     "/api/warnings",
     "/api/metrics",
     "/api/flow",
@@ -648,13 +648,13 @@ fn a_bearer_token_is_not_a_session() {
     assert_eq!(status, 401);
 }
 
-/// `/health` answers a caller with no session: the version while the leader can read its store, and 503 once it
+/// `/api/health` answers a caller with no session: the version while the leader can read its store, and 503 once it
 /// cannot.
 #[test]
 fn anyone_asks_whether_the_leader_is_healthy() {
     let leader = start("health");
     let asked = || {
-        let request = ureq::get(format!("{}/health", leader.base)).config();
+        let request = ureq::get(format!("{}/api/health", leader.base)).config();
         let response = request.http_status_as_error(false).build().call().unwrap();
         assert_eq!(response.headers()["cache-control"], "no-store");
         let status = response.status().as_u16();

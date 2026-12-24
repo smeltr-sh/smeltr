@@ -77,9 +77,6 @@ pub fn changes_nothing(method: &Method, path: &str) -> bool {
 
 /// What `method` on `path` needs.
 pub fn need(method: &Method, path: &str) -> Need {
-    if path == "/health" {
-        return Need::Public;
-    }
     let Some(rest) = path.strip_prefix("/api/") else {
         return Need::Administrator;
     };
@@ -138,8 +135,7 @@ pub fn need(method: &Method, path: &str) -> Need {
         // What the Status, Metrics and Map pages read, the warnings as Prometheus scrapes them, the area picker, and
         // what a source or destination form asks of the build. The heartbeats, the workers, the streams, the series,
         // the warnings and the logs are filtered by their handlers to the groups the caller views.
-        (Method::GET | Method::HEAD, ["health"])
-        | (Method::GET | Method::HEAD, ["workers"])
+        (Method::GET | Method::HEAD, ["workers"])
         | (Method::GET | Method::HEAD, ["logs"])
         | (Method::GET | Method::HEAD, ["streams"])
         | (Method::GET | Method::HEAD, ["warnings"])
@@ -163,8 +159,8 @@ pub fn need(method: &Method, path: &str) -> Need {
         | (Method::GET | Method::HEAD | Method::DELETE, ["agent", "conversations", _])
         | (Method::POST, ["agent", "conversations", _, "messages" | "stop" | "context"]) => Need::Anyone,
 
-        // The user docs, and how a caller signs in.
-        (Method::GET | Method::HEAD, ["docs"] | ["docs", "page"])
+        // The user docs, the health check, and how a caller signs in.
+        (Method::GET | Method::HEAD, ["docs"] | ["docs", "page"] | ["health"])
         | (Method::GET | Method::HEAD | Method::DELETE, ["auth", "session"])
         | (Method::POST, ["auth", "login"] | ["auth", "session", "activity"])
         | (Method::PUT, ["auth", "password"])
@@ -555,7 +551,7 @@ mod tests {
 
     #[test]
     fn a_route_beside_a_public_one_needs_an_administrator() {
-        for path in ["/healthy", "/api/docs/other", "/api/auth/other"] {
+        for path in ["/api/health/other", "/api/docs/other", "/api/auth/other"] {
             assert_eq!(get(path), Need::Administrator, "{path}");
         }
         assert_eq!(need(&Method::PUT, "/api/docs/page"), Need::Administrator);
@@ -564,7 +560,6 @@ mod tests {
     #[test]
     fn what_status_map_and_logs_read_needs_viewer_somewhere() {
         for path in [
-            "/api/health",
             "/api/workers",
             "/api/warnings",
             "/api/metrics",

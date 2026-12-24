@@ -63,6 +63,10 @@
             "prs": [1714]
           },
           {
+            "text": "Scripts that read `GET /api/health`: before you upgrade, change them to read `GET /api/workers`. Each worker there lists its own `threads`, and the response has `silentAfterMs` too. After the upgrade, `GET /api/health` still answers 200, but it no longer lists worker threads.",
+            "prs": [1773]
+          },
+          {
             "text": "Scripts that read `GET /api/map/measurements`: a source's `holder` is now `assignedWorker`, and `holderHeardMillis` is now `assignedWorkerHeardMillis`. Read the new keys instead.",
             "prs": [1648]
           },
@@ -393,7 +397,7 @@
             "prs": [1648]
           },
           {
-            "text": "A load balancer's health check or a Kubernetes readiness probe can now use `/health` on the leader. It answers 200 with the leader's version, or 503 when the leader cannot read its database. It needs no API key. Before, `/health` answered 200 even when the leader could not read its database.",
+            "text": "A load balancer's health check or a Kubernetes readiness probe can now use `GET /api/health` on the leader. It answers 200 with the leader's version, or 503 when the leader cannot read its database. It needs no API key.",
             "prs": [1773]
           }
         ]
