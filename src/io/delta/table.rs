@@ -4059,12 +4059,10 @@ mod tests {
         assert_eq!(table.commit(version + 3), None);
 
         let deleted = json!({"cardinality": 3});
-        let of = |key: &str, stats: Value| {
-            super::compact::worn(Maintenance::Daily, &json!({"deletionVector": deleted, key: stats}))
-        };
-        assert!(of("stats", json!("{\"numRecords\":40}")) && !of("stats", json!("{\"numRecords\":60}")));
-        assert!(of("stats_parsed", json!({"numRecords": 40})) && !of("stats_parsed", json!({"numRecords": 60})));
-        assert!(!of("stats", json!("{}")), "a file whose rows are not known");
+        let of =
+            |stats: &str| super::compact::worn(Maintenance::Daily, &json!({"deletionVector": deleted, "stats": stats}));
+        assert!(of("{\"numRecords\":40}") && !of("{\"numRecords\":60}"));
+        assert!(!of("{}"), "a file whose rows are not known");
     }
 
     #[test]
