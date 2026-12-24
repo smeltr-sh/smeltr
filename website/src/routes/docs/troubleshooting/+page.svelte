@@ -160,7 +160,8 @@
         ><tr
           ><td>Worker Commit differs from deployed main</td><td
             >Worker active issues and last-seen time</td
-          ><td>Fix the reported fetch or configuration error; verify the running commit afterward.</td
+          ><td
+            >Fix the reported fetch or configuration error; verify the running commit afterward.</td
           ></tr
         >
         <tr

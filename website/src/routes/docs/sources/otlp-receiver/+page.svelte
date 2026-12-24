@@ -143,9 +143,9 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
     </dd>
     <dt><strong>Every export gets 503</strong></dt>
     <dd>
-      Check the source's status. A receiver with a Source error on the Issues page takes nothing until
-      you fix the error. A blocked receiver takes nothing until its destinations take
-      records again. A full one takes more with more workers.
+      Check the source's status. A receiver with a Source error on the Issues page takes nothing
+      until you fix the error. A blocked receiver takes nothing until its destinations take records
+      again. A full one takes more with more workers.
     </dd>
     <dt><strong>The same records arrive twice</strong></dt>
     <dd>
