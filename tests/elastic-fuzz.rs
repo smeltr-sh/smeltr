@@ -31,8 +31,7 @@ use smeltr::io::OwnedRecord;
 use smeltr::io::elastic_mapping::{data_stream, mapping};
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    BulkAction, DataStreams, DestinationConfig, DestinationKind, ElasticDestinationConfig, Mappings, RecordOf,
-    SecretRef,
+    BulkAction, DataStreams, DestinationConfig, DestinationKind, ElasticDestinationConfig, RecordOf, SecretRef,
 };
 
 use crate::harness::destination::{
@@ -2053,10 +2052,7 @@ fn live_seed(seed: u64, url: &str, reached: &mut Reached, pki: &Pki) -> Result<(
     }) = &mut config.kind
     {
         let properties = data_stream(&record, &Default::default()).map_err(fail)?;
-        creates.mappings = Arc::new(Mappings {
-            default: properties.clone(),
-            by_record: HashMap::from([(ROUTE, properties)]),
-        });
+        creates.mappings = Arc::new(HashMap::from([(ROUTE, properties)]));
         for name in COMPONENTS {
             let path = format!("{url}/_component_template/{name}");
             let (status, answer) = call("PUT", &path, Some(&json!({"template": {"settings": {}}})))?;

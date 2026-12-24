@@ -492,19 +492,6 @@ impl LoadedSystem {
         records
     }
 
-    /// The routes whose records name their own `placement` rather than going to the destination's default.
-    fn placing(compiled: &CompiledTopology, placement: Placement) -> HashSet<RecordOf> {
-        let routes = compiled.routes.iter().enumerate();
-        // `Placement::ALL` lists the placements in declaration order, so one indexes `placement_slots`.
-        routes
-            .filter(|(_, route)| {
-                (compiled.plan_for(route.source, route.pipeline))
-                    .is_some_and(|plan| plan.placement_slots[placement as usize].is_some())
-            })
-            .map(|(r, _)| RecordOf::Route(r as u32))
-            .collect()
-    }
-
     /// An error for each record type that a destination writing it cannot store. A destination writing Parquet, Iceberg or
     /// Delta stores it as columns; one writing Avro or CSV writes each row against it (`io::avro`, `io::csv`).
     fn check_parquet_records(
@@ -515,7 +502,15 @@ impl LoadedSystem {
         let parquet: Vec<_> = (self.topology.destinations.iter())
             .filter(|d| d.kind.other_keys().is_some())
             .collect();
-        let sets_table = Self::placing(compiled, Placement::Table);
+        // The routes whose rows go to the table they name rather than the default one. `Placement::Table as usize`
+        // indexes `placement_slots` because `Placement::ALL` lists the placements in declaration order.
+        let sets_table: HashSet<RecordOf> = (compiled.routes.iter().enumerate())
+            .filter(|(_, route)| {
+                (compiled.plan_for(route.source, route.pipeline))
+                    .is_some_and(|plan| plan.placement_slots[Placement::Table as usize].is_some())
+            })
+            .map(|(r, _)| RecordOf::Route(r as u32))
+            .collect();
         let mut errors = parquet
             .iter()
             .flat_map(|d| {
@@ -568,7 +563,6 @@ impl LoadedSystem {
     ) -> (HashMap<DestId, Arc<Mappings>>, Vec<CompileError>) {
         let mut mappings = HashMap::new();
         let mut errors = Vec::new();
-        let sets_index = Self::placing(compiled, Placement::Index);
         for d in self
             .topology
             .destinations
@@ -576,9 +570,7 @@ impl LoadedSystem {
             .filter(|d| d.kind.creates_data_streams())
         {
             let mut of = Mappings::default();
-            // In order, so that when two record types write one field, every worker gives it the same type.
-            let records: BTreeMap<_, _> = records.get(&d.id).into_iter().flatten().collect();
-            for (&from, record) in records {
+            for (&from, record) in records.get(&d.id).into_iter().flatten() {
                 let (mapped, writer) = match from {
                     RecordOf::Route(r) => {
                         let pipeline = compiled.routes[r as usize].pipeline;
@@ -597,10 +589,7 @@ impl LoadedSystem {
                 };
                 match crate::io::elastic_mapping::data_stream(record, &mapped) {
                     Ok(properties) => {
-                        if !sets_index.contains(&from) {
-                            crate::io::elastic_mapping::add_missing(&mut of.default, &properties);
-                        }
-                        of.by_record.insert(from, properties);
+                        of.insert(from, properties);
                     }
                     Err(why) => errors.push(
                         CompileError::new(
@@ -1421,19 +1410,15 @@ mod tests {
     #[test]
     fn a_destination_that_creates_data_streams_maps_each_pipelines_records() {
         let first = format!("{TIMED} $.client = \"10.0.0.1\";");
-        let second = format!("{TIMED} $.took = 1; $.__destination.index = \"other\";");
+        let second = format!("{TIMED} $.took = 1;");
         let compiled = load_str(&creating(r#", "autoCreate": true"#, &first, &second))
             .unwrap()
             .compile_topology()
             .unwrap();
         let mappings = compiled.mappings.values().next().expect("the one destination's");
-        assert_eq!(mappings.default["client"]["type"], "ip", "the type its schema gives");
-        assert!(
-            !mappings.default.contains_key("took"),
-            "a pipeline that names an index writes none of the default's"
-        );
-        let own: Vec<_> = (mappings.by_record.values()).map(|p| p.contains_key("took")).collect();
-        assert_eq!(own.iter().filter(|took| **took).count(), 1, "{own:?}");
+        let [of_first, of_second] = [0, 1].map(|route| &mappings[&RecordOf::Route(route)]);
+        assert_eq!(of_first["client"]["type"], "ip", "the type its schema gives");
+        assert!(of_second.contains_key("took") && !of_first.contains_key("took"));
 
         let off = load_str(&creating("", &first, &second))
             .unwrap()

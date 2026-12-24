@@ -660,13 +660,7 @@ impl DataStreams {
 }
 
 /// What the records one Elasticsearch destination writes map to.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Mappings {
-    /// The fields of every record type whose pipeline names no index, so that the workers of one deployment write one
-    /// template for the default index.
-    pub default: Properties,
-    pub by_record: HashMap<RecordOf, Properties>,
-}
+pub type Mappings = HashMap<RecordOf, Properties>;
 
 /// How an Elasticsearch destination picks among the nodes it learned (`io::elastic_nodes`).
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use smeltr::io::Destination;
-use smeltr::io::elastic_mapping::Properties;
 use smeltr::io::settings::{Address, DataStreams, DestinationKind, ElasticDestinationConfig, Mappings, RecordOf};
 
 /// What the cluster holds. A test puts in what an admin made, and reads what a destination did.
@@ -323,16 +322,10 @@ pub fn creating(
     component_templates: &[&str],
     by_record: &[(RecordOf, Value)],
 ) -> Box<dyn Destination> {
-    let by_record: Vec<(RecordOf, Properties)> = by_record
+    let mappings: Mappings = by_record
         .iter()
         .map(|(of, p)| (*of, p.as_object().unwrap().clone()))
         .collect();
-    let mut default = Properties::new();
-    for (_, fields) in &by_record {
-        for (key, mapping) in fields {
-            default.entry(key).or_insert_with(|| mapping.clone());
-        }
-    }
     let kind = DestinationKind::Elasticsearch(ElasticDestinationConfig {
         address: Address::new(url),
         sniff: None,
@@ -347,10 +340,7 @@ pub fn creating(
         creates: Some(DataStreams {
             component_templates: component_templates.iter().map(|c| c.to_string()).collect(),
             template_priority: DataStreams::DEFAULT_PRIORITY,
-            mappings: Arc::new(Mappings {
-                default,
-                by_record: by_record.into_iter().collect(),
-            }),
+            mappings: Arc::new(mappings),
         }),
     });
     smeltr::io::build_destination(
