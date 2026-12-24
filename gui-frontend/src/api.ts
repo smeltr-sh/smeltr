@@ -823,8 +823,8 @@ export type DestinationSettings =
     } & OtherKeys);
 
 /** Whether a table destination creates its missing table, adds the record's new fields to it as columns, and
- * maintains it after each commit. Absent is on, but for `maintainTable` of a table in S3 Tables
- * (`iceberg.ts`, `inS3Tables`). */
+ * maintains it after each commit. Absent is on, except that `maintainTable` is off by default for a
+ * table in S3 Tables (`iceberg.ts`, `inS3Tables`). */
 export interface TableChanges {
   autoCreate?: boolean;
   evolveSchema?: boolean;

@@ -3,9 +3,9 @@
   created table is partitioned, what the destination writes of an object's
   other keys, whether it creates a missing table, whether it adds the
   record's new fields to the table as columns, and whether it maintains the
-  table after each commit. The config names a switch only when it differs
-  from its default: on, but for maintain table, whose default the
-  destination gives.
+  table after each commit. Each switch is on by default, except maintain
+  table, whose default depends on the destination. The config names a switch
+  only when it differs from its default.
   Mutates `value` in place.
 -->
 <script lang="ts" module>
