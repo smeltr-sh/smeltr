@@ -425,13 +425,11 @@ impl Committer for DeltaCommitter {
         if let Some(raised) = &raised {
             lines.push(line("metaData", &raised.metadata));
         }
-        let mut adds = Vec::new();
-        for file in files {
-            let add =
-                add_action(&self.root, &self.snapshot, &self.schema, file, now).map_err(CommitError::Transient)?;
-            adds.push((add, file.record_count));
-        }
-        lines.extend(add_lines(&self.snapshot, version, adds).map_err(CommitError::Transient)?);
+        let added = (files.iter())
+            .map(|file| add_action(&self.root, &self.snapshot, &self.schema, file, now, true))
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(CommitError::Transient)?;
+        lines.extend(add_lines(&self.snapshot, version, &added).map_err(CommitError::Transient)?);
         let actions = lines
             .iter()
             .map(|l| Action::parse(l))
@@ -729,14 +727,23 @@ impl DeltaCommitter {
     }
 }
 
-/// `file`'s add action, for the table `snapshot` shows, whose schema is `schema`, at `root`.
+/// A data file to add to the table, by its add action, which has no row ids until the commit ([`add_lines`]).
+struct Added {
+    action: Value,
+    bytes: u64,
+    rows: u64,
+}
+
+/// Returns `file` as an [`Added`] for the table at `root`, which `snapshot` shows and whose schema is `schema`.
+/// `data_change` says whether its rows are new to the table.
 fn add_action(
     root: &Location,
     snapshot: &Snapshot,
     schema: &StructType,
     file: &DataFile,
     now: i64,
-) -> Result<Value, String> {
+    data_change: bool,
+) -> Result<Added, String> {
     let partition_values: Map<String, Value> = (file.partition.values.iter())
         .map(|(physical, text)| {
             let value = if text.is_empty() { Value::Null } else { json!(text) };
@@ -748,31 +755,40 @@ fn add_action(
         .strip_prefix(&root.key(""))
         .ok_or_else(|| format!("{} is not under the table's root", file.path))?
         .trim_start_matches('/');
-    let mut add = json!({
+    let mut action = json!({
         "path": uri_path(relative),
         "partitionValues": partition_values,
         "size": file.size_bytes,
         "modificationTime": now,
-        "dataChange": true,
+        "dataChange": data_change,
     });
     if let Some(metadata) = file.metadata.as_deref() {
         let clustering = clustering_columns(snapshot)?;
         let stats = stats(metadata, schema, &snapshot.metadata, &clustering, file.record_count);
-        add["stats"] = json!(stats.to_string());
+        action["stats"] = json!(stats.to_string());
     }
-    Ok(add)
+    Ok(Added {
+        action,
+        bytes: file.size_bytes,
+        rows: file.record_count,
+    })
 }
 
-/// The `add` line of each of `adds`, which come with their number of rows, for a commit at `version`. In a table that
-/// tracks rows, each file takes row ids of its own, and a last line raises the high-water mark.
-fn add_lines(snapshot: &Snapshot, version: i64, adds: Vec<(Value, u64)>) -> Result<Vec<String>, String> {
+/// The `add` line of each of `files`, for a commit at `version`. In a table that tracks rows, each file takes row ids of
+/// its own, and a last line raises the high-water mark.
+fn add_lines<'a>(
+    snapshot: &Snapshot,
+    version: i64,
+    files: impl IntoIterator<Item = &'a Added>,
+) -> Result<Vec<String>, String> {
     let mut high_water_mark = high_water_mark(snapshot)?;
     let mut lines = Vec::new();
-    for (mut add, rows) in adds {
+    for Added { action, rows, .. } in files {
+        let mut add = action.clone();
         if let Some(high) = &mut high_water_mark {
             add["baseRowId"] = json!(*high + 1);
             add["defaultRowCommitVersion"] = json!(version);
-            *high += rows as i64;
+            *high += *rows as i64;
         }
         lines.push(line("add", &add));
     }
@@ -3317,7 +3333,7 @@ mod tests {
 
     /// `file`'s add action, as `committer` commits it.
     fn add(committer: &DeltaCommitter, file: &DataFile, now: i64) -> Result<Value, String> {
-        add_action(&committer.root, &committer.snapshot, &committer.schema, file, now)
+        add_action(&committer.root, &committer.snapshot, &committer.schema, file, now, true).map(|added| added.action)
     }
 
     /// A data file of `values` in column `a` under the table's root, as `committer` commits it.

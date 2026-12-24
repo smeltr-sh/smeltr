@@ -17,7 +17,7 @@ use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
 use parquet::file::properties::WriterProperties;
 use serde_json::{Value, json};
 
-use super::{DeltaMaintainer, Fit, add_action, add_lines, fits, high_water_mark, size_bytes};
+use super::{Added, DeltaMaintainer, Fit, add_action, add_lines, fits, high_water_mark, size_bytes};
 use crate::core::time::now_millis;
 use crate::io::compact::{self, By, Inherited, Input, Rewrite};
 use crate::io::delta::checkpoint;
@@ -40,14 +40,8 @@ pub(super) struct Rewrites {
 struct Replacement {
     /// Each with its add action.
     replaced: Vec<(Live, Value)>,
-    file: Option<NewFile>,
-}
-
-/// The file written in place of a group's files.
-struct NewFile {
-    add: Value,
-    bytes: u64,
-    rows: u64,
+    /// None when every row of them was deleted.
+    file: Option<Added>,
 }
 
 /// The live files compaction may rewrite, and the grant that holds them.
@@ -186,34 +180,25 @@ impl DeltaMaintainer {
             subject: self.log.subject(),
         };
         let written = rewrite.write(writer)?;
-        let file = match written.rows {
-            // A group whose rows were all deleted is replaced by no file.
-            0 => None,
-            rows => {
-                let file = DataFile {
-                    path: written.key,
-                    partition: Partition {
-                        table: None,
-                        part: 0,
-                        path: Vec::new(),
-                        values: (values.iter())
-                            .map(|(k, v)| (k.clone(), v.clone().unwrap_or_default()))
-                            .collect(),
-                    },
-                    size_bytes: written.size,
-                    record_count: rows,
-                    metadata: Some(Arc::new(written.metadata)),
-                    sketches: Vec::new(),
-                };
-                let mut add = add_action(&self.root, &fit.snapshot, &fit.schema, &file, now_millis())?;
-                add["dataChange"] = json!(false);
-                Some(NewFile {
-                    add,
-                    bytes: written.size,
-                    rows,
-                })
-            }
-        };
+        // A group whose rows were all deleted is replaced by no file.
+        let file = (written.rows > 0).then(|| DataFile {
+            path: written.key,
+            partition: Partition {
+                table: None,
+                part: 0,
+                path: Vec::new(),
+                values: (values.iter())
+                    .map(|(k, v)| (k.clone(), v.clone().unwrap_or_default()))
+                    .collect(),
+            },
+            size_bytes: written.size,
+            record_count: written.rows,
+            metadata: Some(Arc::new(written.metadata)),
+            sketches: Vec::new(),
+        });
+        let file = file
+            .map(|file| add_action(&self.root, &fit.snapshot, &fit.schema, &file, now_millis(), false))
+            .transpose()?;
         Ok(Replacement { replaced: group, file })
     }
 
@@ -258,9 +243,7 @@ impl DeltaMaintainer {
             }
             lines.push(line("remove", &remove));
         }
-        let files = batch.iter().flat_map(|r| &r.file);
-        let adds = files.map(|f| (f.add.clone(), f.rows)).collect();
-        lines.extend(add_lines(&fit.snapshot, version, adds)?);
+        lines.extend(add_lines(&fit.snapshot, version, batch.iter().flat_map(|r| &r.file))?);
         let actions = lines
             .iter()
             .map(|l| Action::parse(l))
