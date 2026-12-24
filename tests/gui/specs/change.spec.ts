@@ -89,7 +89,7 @@ test('an edit aimed at main asks for a branch, and saying no saves nothing', asy
   expect(await tablesOn(api, 'main')).toEqual([]);
 });
 
-test('a second save on main before the branch prompt opens cancels the first', async ({
+test('a second save on main before the branch prompt opens is refused, and the first is saved', async ({
   admin,
   api,
   leader,
@@ -125,10 +125,15 @@ test('a second save on main before the branch prompt opens cancels the first', a
   await expect(prompt).toBeVisible();
   await lookups[1].continue();
   await expect(prompt.getByText('not saved -- no branch was chosen to save it on')).toBeVisible();
-  await prompt.getByRole('button', { name: "Don't save" }).click();
-  await expect(prompt).toBeHidden();
-  await openRowMenu(admin, 'More actions for first');
-  await expect(remove).toBeEnabled();
+  await admin.unroute('**/api/branches');
+  await expect(prompt.getByLabel('branch to edit on')).toHaveValue('admin/pipeline-first');
+  await prompt.getByRole('button', { name: 'Edit on this branch' }).click();
+  await expect(branchChip(admin)).toHaveAccessibleName('Branch: admin/pipeline-first');
+  const pipelines = async () =>
+    (await api.get('/api/areas/shared?branch=admin%2Fpipeline-first')).config.pipelines;
+  await expect.poll(async () => (await pipelines()).length).toBe(1);
+  const [kept] = await pipelines();
+  expect([kept.id, kept.folder]).toEqual(['second', undefined]);
 });
 
 test('the branch bar opens a change from a form filled from what changed', async ({
