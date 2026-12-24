@@ -450,10 +450,10 @@ pub struct BranchMutation {
     /// What bringing a branch current needs a side chosen for. Nothing was written.
     #[serde(skip_serializing_if = "Option::is_none")]
     conflicts: Option<git::Conflicts>,
-    /// What the commit a deploy was asked for would put in question. Nothing was deployed; the same request with
+    /// What is wrong with deploying the commit a deploy was asked for. Nothing was deployed; the same request with
     /// `confirm` deploys it.
-    #[serde(flatten)]
-    problems: git::DeployProblems,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    problems: Vec<git::DeployProblem>,
 }
 
 impl BranchMutation {
@@ -875,7 +875,7 @@ pub async fn review_change(
 /// not refused for it, live workers or not: one still heartbeating there loads an empty group, so it stops every
 /// pipeline and idles until someone moves it to another group or shuts it down.
 ///
-/// A change that a group does not load is answered with [`deploy_question`] unless `confirm`, as when deploying from
+/// A change with a problem to deploy is answered with [`deploy_question`] unless `confirm`, as when deploying from
 /// History.
 ///
 /// With a remote set, the remote owns `main`: Approve pushes the change there first when the remote's settings allow
@@ -966,7 +966,7 @@ fn brought_current(
     choices: Option<&git::Choices>,
 ) -> Envelope<BranchMutation> {
     match git::bring_current(data_dir, branch, actor, choices) {
-        Ok(git::BringCurrent::Done(brought)) => BranchMutation::done_with(brought.commit, brought.error),
+        Ok(git::BringCurrent::Done(brought)) => BranchMutation::done_with(brought.commit, brought.problem),
         // The conflicts are the whole answer: there is no message to put beside them.
         Ok(git::BringCurrent::Conflicts(conflicts)) => {
             let body = BranchMutation {
@@ -1084,9 +1084,7 @@ fn seen_history(repo: &Path, access: &Access, limit: u32) -> Result<Vec<git::Com
 
 #[derive(serde::Deserialize)]
 pub struct DeployChangeRequest {
-    /// Approve it even if a group does not load or compile there, or reads a consumer group another group reads from a
-    /// different start. The workers in a group that does not load keep what they run. Those in a group that does
-    /// not compile run it, without the sources and destinations its errors affect.
+    /// Approve it even if there is something wrong with deploying it (`git::problems_at`).
     #[serde(default)]
     confirm: bool,
 }
@@ -1094,9 +1092,7 @@ pub struct DeployChangeRequest {
 #[derive(serde::Deserialize)]
 pub struct DeployCommitRequest {
     commit: String,
-    /// Deploy it even if a group does not load or compile there, or reads a consumer group another group reads from a
-    /// different start. The workers in a group that does not load keep what they run. Those in a group that does
-    /// not compile run it, without the sources and destinations its errors affect.
+    /// Deploy it even if there is something wrong with deploying it (`git::problems_at`).
     #[serde(default)]
     confirm: bool,
 }
@@ -1152,43 +1148,15 @@ fn lacking_for_fleet(access: &Access, data_dir: &Path, commit: &str) -> Result<O
     ))
 }
 
-/// Returns the answer that stops a deploy of `commit` when `problems` names any group, or `None` when it names none.
-fn deploy_question(commit: &str, problems: git::DeployProblems) -> Option<Envelope<BranchMutation>> {
+/// Returns the answer that stops a deploy of `commit` to ask about `problems`, or `None` when there are none.
+fn deploy_question(commit: &str, problems: Vec<git::DeployProblem>) -> Option<Envelope<BranchMutation>> {
     if problems.is_empty() {
         return None;
     }
     let short = git::short(commit);
-    let named = |broken: &[git::GroupProblem]| {
-        let mut groups: Vec<String> = broken.iter().map(|p| format!("{:?}", p.group)).collect();
-        // A group named for more than one source is named once. A group's sources' problems come together, as
-        // `check_shared_group_starts` walks one group's sources after another, so `dedup` finds each repeat beside the
-        // last.
-        groups.dedup();
-        let one = groups.len() == 1;
-        (if one { "group" } else { "groups" }, groups.join(", "), one)
-    };
-    let mut said = Vec::new();
-    if !problems.does_not_load.is_empty() {
-        let (noun, groups, one) = named(&problems.does_not_load);
-        said.push(format!(
-            "{noun} {groups} {} not load at {short}, so {} workers would not start it.",
-            if one { "does" } else { "do" },
-            if one { "its" } else { "their" },
-        ));
-    }
-    if !problems.does_not_compile.is_empty() {
-        let (noun, groups, one) = named(&problems.does_not_compile);
-        said.push(format!(
-            "{noun} {groups} {} errors at {short}, so the sources and destinations that the errors affect would stop.",
-            if one { "has" } else { "have" },
-        ));
-    }
-    if !problems.start_clashes.is_empty() {
-        let (noun, groups, _) = named(&problems.start_clashes);
-        said.push(format!(
-            "At {short}, {noun} {groups} read a consumer group another group reads from a different start."
-        ));
-    }
+    let said: Vec<String> = (problems.iter())
+        .map(|p| format!("Worker group {} at {short}: {}", p.group, p.why))
+        .collect();
     Some(Envelope::with(
         BranchMutation {
             problems,

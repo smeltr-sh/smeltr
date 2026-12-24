@@ -12,6 +12,7 @@ use crate::runtime::egress::Egress;
 use crate::runtime::handoff::{Acks, BlockCause, Ready};
 use crate::runtime::{Depth, DestinationTarget, Lane, Reader, Transform};
 use crate::sync::Mutex;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -349,8 +350,11 @@ struct Shared {
 }
 
 /// Fails the opening of a source or destination whose configuration has the errors `broken`.
-fn refuse_broken(broken: Option<&Vec<String>>) -> Result<(), IoError> {
-    broken.map_or(Ok(()), |errors| Err(IoError::transient(errors.join("; "))))
+fn refuse_broken(broken: Option<&BTreeSet<String>>) -> Result<(), IoError> {
+    broken.map_or(Ok(()), |errors| {
+        let errors: Vec<&str> = errors.iter().map(String::as_str).collect();
+        Err(IoError::transient(errors.join("; ")))
+    })
 }
 
 /// A reader thread for `config`, and the lane the pool takes its batches from. The source is read through a
@@ -362,7 +366,7 @@ fn spawn_reader(
     shared: &Arc<Shared>,
     depth: Depth,
     secrets: &crate::io::secrets::HeldSecrets,
-    broken: Option<&Vec<String>>,
+    broken: Option<&BTreeSet<String>>,
 ) -> Result<(ReaderHandle, Arc<Lane>), String> {
     let (source_id, source_name, kind) = (config.id, config.name.as_str(), &config.kind);
     // Every thread the source and its reader start runs inside this, so each line they log names the source.
@@ -370,7 +374,7 @@ fn spawn_reader(
     let open: Opener<dyn crate::io::Source> = {
         let (config, shared, secrets) = (config.clone(), shared.clone(), secrets.clone());
         let broken = broken.cloned();
-        Box::new(move || {
+        let open = move || {
             refuse_broken(broken.as_ref())?;
             let mut source: Box<dyn crate::io::Source> = match &config.kind {
                 crate::io::settings::SourceKind::Kafka(kafka) => {
@@ -393,6 +397,10 @@ fn spawn_reader(
             };
             source.tap_raw(shared.captures.raw_tap(&config.name));
             Ok(source)
+        };
+        let listens = kind.listens();
+        Box::new(move || {
+            open().inspect_err(|_: &IoError| listens.into_iter().for_each(crate::io::receiver::refuse_senders))
         })
     };
     let source = match kind.single_worker() {
@@ -1030,7 +1038,7 @@ mod tests {
                 .map(|r| r.report.lock().connection_error.clone());
             reports.map(|e| e.map(|fact| format!("{:?}", fact.value))).collect()
         };
-        assert!(sent(port, "beside"), "the source that opened took no request");
+        eventually("the source that opened took no request", &|| sent(port, "beside"));
         eventually("the record of the source that opened was not delivered", &|| {
             arrived("beside")
         });
@@ -1086,10 +1094,12 @@ mod tests {
         let deployment = crate::worker::supervisor::start_deployment(&spec, &runtime)
             .unwrap_or_else(|e| panic!("a destination that cannot be built refused the deployment: {e}"));
 
-        let sent = ureq::post(format!("http://127.0.0.1:{port}/"))
-            .header("Authorization", "Bearer T")
-            .send("beside");
-        assert!(sent.is_ok(), "{sent:?}");
+        eventually("the source did not open", &|| {
+            ureq::post(format!("http://127.0.0.1:{port}/"))
+                .header("Authorization", "Bearer T")
+                .send("beside")
+                .is_ok()
+        });
         eventually(
             "the record for the destination that was built was not delivered",
             &|| delivered.lock().iter().any(|body| body.contains("beside")),

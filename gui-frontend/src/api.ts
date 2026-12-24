@@ -1344,18 +1344,10 @@ function answered(call: Call, answer: unknown): void {
 }
 
 /** The fields of an answer that its caller shows itself, errors and all: files
- * both sides changed and groups a deploy has errors in (each a question the
+ * both sides changed and what is wrong with a deploy (each a question the
  * page asks), and a read that came back with files it could not read beside
  * the ones it could (`UnreadableFiles`). */
-const HANDLED = [
-  'conflicts',
-  'doesNotLoad',
-  'doesNotCompile',
-  'startClashes',
-  'config',
-  'samples',
-  'pipelines',
-];
+const HANDLED = ['conflicts', 'problems', 'config', 'samples', 'pipelines'];
 
 /** The session ended: the shell shows the sign-in screen, so no page shows it as an error. */
 class SignedOut extends Reported {}
@@ -4123,8 +4115,8 @@ export type SecretVersionDto = {
   version: number;
   setAt: number;
   /** Whether the leader can hand this value out. `false` is a credential
-   * the fleet cannot obtain, which refuses a deploy the way an unset
-   * variable does. */
+   * the fleet cannot obtain, so what names it does not open, as with an
+   * unset variable. */
   usable: boolean;
   /** What the value is shaped as, read from it when stored (`store::SecretFormat`). Missing for one stored before
    * the leader read it. */
@@ -5251,16 +5243,10 @@ export interface BranchMutationResult {
   warning?: string;
   /** What bringing a change current needs a side chosen for; nothing was written. */
   conflicts?: MergeConflicts;
-  /** Each group that would not load at the commit a deploy was asked for.
-   * Nothing was deployed; `deployCommit` with `confirm` deploys it. */
-  doesNotLoad?: { group: string; why: string }[];
-  /** Each group that loads that commit and has errors in it. Its workers would
-   * run it without the sources and destinations the errors affect. */
-  doesNotCompile?: { group: string; why: string }[];
-  /** Each group that reads a consumer group another group reads from a
-   * different start at the commit a deploy was asked for, and why. Nothing was
-   * deployed; `deployCommit` with `confirm` deploys it. */
-  startClashes?: { group: string; why: string }[];
+  /** What is wrong with deploying the commit a deploy was asked for, and what
+   * each group's workers do once it is deployed. Nothing was deployed; the same
+   * request with `confirm` deploys it. */
+  problems?: { group: string; why: string; effect: string }[];
 }
 
 /** A side of a merge: `main`, or the branch being brought current with it. */
@@ -5486,10 +5472,8 @@ export function reviewChange(
 }
 
 /** Approve: squash-merges onto `main` and deletes the branch. Merging is
- * deploying -- there is no separate deploy step (W5). A deploy is
- * answered with `doesNotLoad` when a group does not load it, with
- * `doesNotCompile` when a group has errors in it, and with `startClashes` when
- * groups read one consumer group from different starts, unless `confirm`. */
+ * deploying -- there is no separate deploy step (W5). A deploy with
+ * something wrong is answered with `problems`, unless `confirm`. */
 export function deployChange(branch: string, confirm = false): Promise<BranchMutationResult> {
   return post(`/api/branches/${encodeURIComponent(branch)}/deploy`, { confirm }, 'severe');
 }
@@ -5562,10 +5546,8 @@ export function history(limit?: number): Promise<HistoryResult> {
 }
 
 /** Deploy a commit already in `main`'s history. A rollback is this and
- * nothing else (W7); deploying `main`'s head releases a hold. A deploy is
- * answered with `doesNotLoad` when a group does not load it, with
- * `doesNotCompile` when a group has errors in it, and with `startClashes` when
- * groups read one consumer group from different starts, unless `confirm`. */
+ * nothing else (W7); deploying `main`'s head releases a hold. A deploy with
+ * something wrong is answered with `problems`, unless `confirm`. */
 export function deployCommit(commit: string, confirm = false): Promise<BranchMutationResult> {
   return post('/api/main/deploy', { commit, confirm }, 'severe');
 }

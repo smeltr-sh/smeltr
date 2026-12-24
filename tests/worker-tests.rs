@@ -1648,8 +1648,8 @@ fn a_receiver_answers_a_request_sent_while_its_runtime_was_being_replaced() {
             }
         }
 
-        // The receiver answers before its runtime reports itself ready, and a runtime lost before then refuses its
-        // commit: the one killed is the one the worker reports running the receiver.
+        // The receiver answers before its runtime reports itself ready, so the one killed is the one the worker
+        // reports running the receiver.
         let (first, runtime) = wait_for(
             "the worker to report the receiver's runtime",
             Duration::from_secs(30),
@@ -1679,6 +1679,45 @@ fn a_receiver_answers_a_request_sent_while_its_runtime_was_being_replaced() {
             return Err(format!("the destination took {delivered:?}"));
         }
         Ok(())
+    })();
+    standalone.finish(outcome);
+}
+
+/// While a receiver cannot open, a sender is refused rather than left waiting on the socket the supervisor holds. Once
+/// a deployed fix lets the receiver open, it answers on that port.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_receiver_that_cannot_open_refuses_senders_until_it_opens() {
+    let reach = Reach {
+        receivers: Some("127.0.0.1"),
+        ..Reach::LOOPBACK
+    };
+    let standalone = Standalone::start_reaching("receiver-closed", &reach);
+    let outcome = (|| {
+        let (before, _) = standalone
+            .running_runtime(Duration::from_secs(40))
+            .ok_or("the worker never reported a running runtime")?;
+        let (intake, _) = collector("127.0.0.1");
+        let at = free_loopback();
+        let receiver = |token: &str| {
+            format!(
+                r#"{{"id":"hook","type":"httpReceiver","port":{},"tokens":{{"t":"{token}"}}}}"#,
+                at.port()
+            )
+        };
+
+        standalone.deploy(&[receiver("SMELTR_TEST_UNSET")], &intake)?;
+        wait_for("the worker to run the deployment", Duration::from_secs(60), || {
+            standalone.incarnation().is_some_and(|now| now > before).then_some(())
+        })?;
+        wait_for("a sender to be refused", Duration::from_secs(10), || {
+            std::net::TcpStream::connect(at).is_err().then_some(())
+        })?;
+
+        standalone.deploy(&[receiver("SMELTR_WORKER_GROUP")], &intake)?;
+        wait_for("the receiver to answer", Duration::from_secs(60), || {
+            (post(at, "standalone", "after") == Some(200)).then_some(())
+        })
     })();
     standalone.finish(outcome);
 }

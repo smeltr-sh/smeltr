@@ -588,7 +588,7 @@ pub fn startup_validate(reading: &Reading) {
             subject = %shown,
             errors = errors.len(),
             detail = %errors.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; "),
-            "the deployed branch has errors, so what they affect does not run; fix them in the GUI"
+            "the deployed branch has errors; fix them in the GUI"
         );
     }
 }
@@ -1376,7 +1376,7 @@ pub(crate) async fn put_destinations(
 }
 
 /// The refusal of a save whose connectors name a certificate the leader's list does not hold, each a `(what, name)`
-/// pair. A worker would refuse the deploy anyway; refusing here says so to the person who typed the name.
+/// pair. The connector would not open anyway; refusing here says so to the person who typed the name.
 async fn refuse_unlisted_certificates(
     state: &crate::leader::AppState,
     named: Vec<(String, String)>,

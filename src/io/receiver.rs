@@ -3249,12 +3249,30 @@ fn serves(bound: SocketAddr, address: SocketAddr) -> bool {
 /// A socket on `listen`, non-blocking: a copy of the one the supervisor handed over, or one of its own.
 fn socket(listen: Listen) -> std::io::Result<socket2::Socket> {
     let socket = match inherited().lock().get(&listen) {
-        Some(handed) => handed.try_clone()?,
+        Some(handed) => {
+            // Starts listening again if `refuse_senders` stopped it.
+            if listen.transport == Transport::Tcp {
+                handed.listen(BACKLOG)?;
+            }
+            handed.try_clone()?
+        }
         None => bind(listen)?,
     };
     socket.set_nonblocking(true)?;
     Ok(socket)
 }
+
+/// Refuses the senders of a TCP receiver that cannot open, rather than leave them waiting for an answer on the socket the
+/// supervisor holds. [`socket`] listens on it again, and fails if another process took the port meanwhile. A UDP sender
+/// waits for no answer, so its datagrams stay queued. Only Linux is known to stop a listening socket this way.
+pub(crate) fn refuse_senders(listen: Listen) {
+    if let (Transport::Tcp, Some(handed)) = (listen.transport, inherited().lock().get(&listen)) {
+        let _ = handed.shutdown(std::net::Shutdown::Read);
+    }
+}
+
+/// How many connections the kernel queues for a receiver that has not taken them yet.
+const BACKLOG: i32 = 1024;
 
 /// Binds `listen` with `SO_REUSEADDR` on unix, so a port a stopped process held a moment ago binds again.
 /// `[::]` is every address of the host, so it is bound dual-stack, taking IPv4 senders as well; on a host without
@@ -3306,7 +3324,7 @@ fn bind_one(
     }
     socket.bind(&address.into())?;
     if transport == Transport::Tcp {
-        socket.listen(1024)?;
+        socket.listen(BACKLOG)?;
     }
     Ok(socket)
 }
@@ -4546,6 +4564,28 @@ mod tests {
         assert!(!sockets.held.contains_key(&tcp));
         sockets.keep_only(&[]);
         assert!(sockets.held.is_empty());
+    }
+
+    /// A receiver that cannot open refuses TCP senders and keeps UDP datagrams, and takes both once it opens.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_handed_socket_that_refused_senders_serves_them_again() {
+        let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let [tcp, udp] = [Transport::Tcp, Transport::Udp].map(|transport| Listen { transport, address });
+        for listen in [tcp, udp] {
+            inherited().lock().insert(listen, bind(listen).unwrap());
+            refuse_senders(listen);
+        }
+        assert!(std::net::TcpStream::connect(address).is_err());
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.send_to(b"kept", address).unwrap();
+
+        let _listening = socket(tcp).unwrap();
+        assert!(std::net::TcpStream::connect(address).is_ok());
+        let datagrams = std::net::UdpSocket::from(socket(udp).unwrap());
+        let mut taken = [0; 8];
+        assert_eq!(datagrams.recv(&mut taken).unwrap(), 4);
+        inherited().lock().retain(|listen, _| listen.address != address);
     }
 
     #[cfg(unix)]

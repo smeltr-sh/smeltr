@@ -2506,10 +2506,10 @@ fn committer_time(repo_dir: &Path, commit: &str) -> Result<i64, String> {
 }
 
 /// Load a commit and start running it, in the process that will run it. Every refusal here happens before
-/// anything is consumed: the supervisor keeps whatever was running and retries the latest target.
+/// anything is consumed, and the supervisor tries the latest target again.
 pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime) -> Result<Deployment, String> {
     let mut system = load_target(&spec.repo_dir, &spec.commit, &spec.group_id)?;
-    let (topology, broken) = system.compile_runnable()?;
+    let (topology, broken) = system.compile_runnable();
     // What differs between the workers of a group, which the bundle they all run cannot say.
     let zone = crate::startup_config::worker_zone();
     for source in &mut system.topology.sources {
@@ -4696,9 +4696,7 @@ mod tests {
         );
     }
 
-    /// A commit that will not run is refused before anything is torn down, so whatever was running stays. Loading
-    /// and compiling happen in the runtime process, before it says it is ready; a refusal is a `Failed` frame and
-    /// the supervisor keeps what it has.
+    /// A runtime handed a commit that does not load starts nothing and says why.
     #[test]
     fn a_commit_that_does_not_load_is_refused_rather_than_started() {
         let dir = repo("no-compile");
@@ -4766,8 +4764,8 @@ mod tests {
         write(
             &dir,
             "groups/west/destinations.json",
-            r#"[{"id":"d","type":"kafka","brokers":"b:9092","defaultTopic":"t",
-                 "properties":{"security.protocol":"SASL_SSL"},"credentials":{"sasl.password":{"secret":"pw","version":3}}}]"#,
+            r#"[{"id":"d","type":"http","url":"http://127.0.0.1:9",
+                 "credentials":{"X-Key":{"secret":"pw","version":3}}}]"#,
         );
         write(
             &dir,
@@ -4799,7 +4797,8 @@ mod tests {
             secrets: vec![],
             incarnation: 1,
         };
-        let deployment = start_deployment(&spec, &child::Runtime::default()).unwrap_or_else(|e| panic!("{e}"));
+        let runtime = child::Runtime::default();
+        let deployment = start_deployment(&spec, &runtime).unwrap_or_else(|e| panic!("{e}"));
 
         let errors = || -> Vec<Option<String>> {
             (deployment.readers.iter())
@@ -4813,11 +4812,19 @@ mod tests {
                 .collect()
         };
         let deadline = Instant::now() + Duration::from_secs(20);
-        while errors().iter().flatten().count() < 2 && Instant::now() < deadline {
+        // No record reaches the destination, so only its opening can mark it down.
+        let destination_down = || {
+            (runtime.registry.snapshot().iter()).any(|s| {
+                s.key.name == "smeltr_destination_healthy"
+                    && matches!(s.value, crate::metrics::MetricValue::Gauge(v) if v == 0.0)
+            })
+        };
+        while (errors().iter().flatten().count() < 2 || !destination_down()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        let errors = errors();
+        let (errors, destination_down) = (errors(), destination_down());
         stop_deployment(deployment);
+        assert!(destination_down, "the destination lacks its credential");
         let [Some(broken), Some(receiver), None] = &errors[..] else {
             panic!("only the two that cannot open report an error: {errors:?}")
         };

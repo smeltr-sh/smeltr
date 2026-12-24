@@ -42,7 +42,7 @@ mod sample;
 mod test;
 mod upgrade;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::core::column::DataType;
@@ -157,21 +157,18 @@ struct CheckedRoute<'a> {
 /// The sources and destinations that a configuration's errors keep from opening, each with its errors.
 #[derive(Debug, Default)]
 pub(crate) struct Broken {
-    pub(crate) sources: HashMap<SourceId, Vec<String>>,
-    pub(crate) destinations: HashMap<DestId, Vec<String>>,
+    pub(crate) sources: HashMap<SourceId, BTreeSet<String>>,
+    pub(crate) destinations: HashMap<DestId, BTreeSet<String>>,
 }
 
 impl LoadedSystem {
     /// This system compiled, or every compile error.
     pub(crate) fn validated(mut self) -> Result<Self, LoadError> {
-        self.compiled = Some(self.compile()?);
+        let compiled = self
+            .compile_topology()
+            .map_err(|errs| LoadError::Validation(errs.into_iter().map(|e| self.to_validation_error(e)).collect()))?;
+        self.compiled = Some(compiled);
         Ok(self)
-    }
-
-    /// [`Self::compile_topology`], with each error keyed as a caller reports it.
-    pub(crate) fn compile(&self) -> Result<CompiledTopology, LoadError> {
-        self.compile_topology()
-            .map_err(|errs| LoadError::Validation(errs.into_iter().map(|e| self.to_validation_error(e)).collect()))
     }
 
     /// Compile every pipeline and route. Expression errors surface here, as a `CompileError` naming the function.
@@ -181,9 +178,9 @@ impl LoadedSystem {
     }
 
     /// Compile what a worker can run. A source whose route or pipeline has an error is broken whole and loses its
-    /// routes: its other pipelines would commit records the broken one never took. Returns `Err` for an error
-    /// that no route contains.
-    pub(crate) fn compile_runnable(&mut self) -> Result<(CompiledTopology, Broken), String> {
+    /// routes: its other pipelines would commit records the broken one never took. A pipeline no route names is left
+    /// out, so what is wrong with it breaks nothing.
+    pub(crate) fn compile_runnable(&mut self) -> (CompiledTopology, Broken) {
         let mut broken = Broken::default();
         loop {
             let routes = &mut self.topology.routes;
@@ -191,11 +188,10 @@ impl LoadedSystem {
             let errors = match self.compile_routes() {
                 Ok((compiled, refused)) => {
                     for e in refused {
-                        if let Some(d) = e.destination {
-                            broken.destinations.entry(d).or_default().push(self.describe(e));
-                        }
+                        let d = e.destination.expect("what a destination cannot write names it");
+                        broken.destinations.entry(d).or_default().insert(self.describe(e));
                     }
-                    return Ok((compiled, broken));
+                    return (compiled, broken);
                 }
                 Err(errors) => errors,
             };
@@ -205,11 +201,9 @@ impl LoadedSystem {
                     .map(|(_, r)| r.source)
                     .collect();
                 let why = self.describe(e);
-                if faulty.is_empty() {
-                    return Err(why);
-                }
+                assert!(!faulty.is_empty(), "a compile error names its route or pipeline: {why}");
                 for source in faulty {
-                    broken.sources.entry(source).or_default().push(why.clone());
+                    broken.sources.entry(source).or_default().insert(why.clone());
                 }
             }
             self.topology.routes.retain(|r| !broken.sources.contains_key(&r.source));
@@ -301,7 +295,9 @@ impl LoadedSystem {
     /// `e` as one line for a log or a refusal that carries no fields: a step's error after its pipeline's name and its
     /// step.
     pub(crate) fn describe(&self, e: CompileError) -> String {
-        let pipeline = e.pipeline.and_then(|at| Some(&self.pipelines.get(at)?.name));
+        let pipeline = e
+            .pipeline
+            .and_then(|at| Some(&self.pipelines.iter().find(|p| p.id == at)?.name));
         let e = self.to_validation_error(e);
         match (pipeline, e.step) {
             (Some(p), Some(s)) => format!("pipeline {p}, step {s}: {}", e.message),
@@ -741,19 +737,19 @@ mod tests {
           "sources": [{ "id": "a", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" },
                       { "id": "b", "type": "kafka", "brokers": "b:9092", "topics": ["u"], "groupId": "g" }],
           "destinations": [{ "id": "out", "type": "kafka", "brokers": "b:9092", "defaultTopic": "t" }],
-          "pipelines": [{ "id": "bad", "name": "Bad", "steps": [{ "id": "s", "type": "code", "body": "x = nope;" }] },
-                        { "id": "good", "name": "Good", "steps": [] },
-                        { "id": "unrouted", "name": "Unrouted", "steps": [{ "id": "s", "type": "code", "body": "x = nope;" }] }],
+          "pipelines": [{ "id": "unrouted", "name": "Unrouted", "steps": [{ "id": "s", "type": "code", "body": "x = nope;" }] },
+                        { "id": "bad", "name": "Bad", "steps": [{ "id": "s", "type": "code", "body": "x = nope;" }] },
+                        { "id": "good", "name": "Good", "steps": [] }],
           "routes": [{ "id": "r1", "source": "a", "pipeline": "bad", "deliver": [{ "to": ["out"] }] },
                      { "id": "r2", "source": "a", "pipeline": "good", "deliver": [{ "to": ["out"] }] },
                      { "id": "r3", "source": "b", "pipeline": "good", "deliver": [{ "to": ["out"] }] }]
         }"#;
         let mut system = load_str(json).unwrap();
         let ids: Vec<SourceId> = system.topology.sources.iter().map(|s| s.id).collect();
-        let (compiled, broken) = system.compile_runnable().unwrap();
+        let (compiled, broken) = system.compile_runnable();
         assert_eq!(broken.sources.keys().collect::<Vec<_>>(), [&ids[0]]);
         assert!(
-            broken.sources[&ids[0]][0].starts_with("pipeline Bad, step s: "),
+            (broken.sources[&ids[0]].iter()).all(|why| why.starts_with("pipeline Bad, step s: ")),
             "{broken:?}"
         );
         assert!(broken.destinations.is_empty(), "{broken:?}");
@@ -766,7 +762,7 @@ mod tests {
     fn a_route_that_does_not_compile_breaks_its_source() {
         for json in [route_json("nope(", "true"), route_json("true", "nope(")] {
             let mut system = load_str(&json).unwrap();
-            let (compiled, broken) = system.compile_runnable().unwrap();
+            let (compiled, broken) = system.compile_runnable();
             assert_eq!(broken.sources.len(), 1, "{broken:?}");
             assert!(compiled.routes.is_empty());
         }
@@ -785,7 +781,7 @@ mod tests {
         }"#;
         let mut system = load_str(json).unwrap();
         assert!(system.compile_topology().is_err(), "a save reports it");
-        let (compiled, broken) = system.compile_runnable().unwrap();
+        let (compiled, broken) = system.compile_runnable();
         assert!(broken.sources.is_empty(), "{broken:?}");
         assert_eq!(broken.destinations.len(), 1, "{broken:?}");
         assert_eq!(compiled.routes.len(), 1);

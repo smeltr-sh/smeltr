@@ -83,6 +83,18 @@
             "prs": [1734]
           },
           {
+            "text": "Alerts and log filters on `commit_refused`: before you upgrade, make them match `source_error` and `stalled` too. An error in a pipeline, a missing secret or an unusable certificate now logs one of those two, at warn. The worker still logs `commit_refused` for a configuration that does not load.",
+            "prs": [1799]
+          },
+          {
+            "text": "Alerts and log filters on `commit_unreadable`, `restoring`, `restore_refused` or `restart_refused`: remove them. Workers no longer log these types. A certificate's new version is now logged as `arrived` in the class `secrets`. Before, it was logged as `renewed` in the class `certificates`. Update alerts and log filters that match it.",
+            "prs": [1799]
+          },
+          {
+            "text": "Scripts that read `doesNotLoad` or `startClashes` in the answer to a deploy: read `problems` instead. Each entry has the worker group in `group`, what is wrong in `why`, and what its workers will do in `effect`.",
+            "prs": [1799]
+          },
+          {
             "text": "Log filters on the `source_poll_failed` or `source_poll_recovered` type: a source's failed read is now logged as `source_error`, and its end as `source_error_cleared`. Update filters and searches that match the old types. Lines logged before the upgrade keep the old types, so a filter that spans the upgrade needs both.",
             "prs": [1728]
           }
@@ -153,7 +165,7 @@
         "title": "Sources and destinations",
         "items": [
           {
-            "text": "A Kafka source's or destination's certificate field now says when a certificate has an ML-DSA key. Choose another certificate before you deploy: Kafka sources and destinations cannot use one, and a deploy refuses it.",
+            "text": "A Kafka source's or destination's certificate field now says when a certificate has an ML-DSA key. Choose another certificate before you deploy: a Kafka source or destination does not open with one.",
             "prs": [1670]
           },
           {
@@ -490,7 +502,7 @@
             "prs": [1799]
           },
           {
-            "text": "A missing secret or an unusable certificate now stops only the source or destination that names it. An issue on the Issues page gives the reason. Before, the whole worker group kept its old configuration.",
+            "text": "A missing secret or an unusable certificate now stops only the source or destination that names it. An issue on the Issues page gives the reason. Before, each worker that could not use it kept its old configuration.",
             "prs": [1799]
           },
           {
@@ -498,7 +510,7 @@
             "prs": [1799]
           },
           {
-            "text": "When you deploy a configuration with errors, the confirmation now says which worker groups will keep their old configuration, and which will run the new one without the sources and destinations that the errors affect.",
+            "text": "When you deploy a configuration with errors, the confirmation now names each source and destination that will stop, and each worker group that will keep its old configuration.",
             "prs": [1799]
           },
           {

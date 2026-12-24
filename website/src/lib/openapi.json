@@ -370,6 +370,25 @@
           }
         ]
       },
+      "AnswerDeployProblem": {
+        "properties": {
+          "effect": {
+            "type": "string"
+          },
+          "group": {
+            "type": "string"
+          },
+          "why": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "group",
+          "why",
+          "effect"
+        ],
+        "type": "object"
+      },
       "AnswerFieldDto": {
         "additionalProperties": false,
         "properties": {
@@ -390,21 +409,6 @@
         "format": "uint32",
         "minimum": 0,
         "type": "integer"
-      },
-      "AnswerGroupProblem": {
-        "properties": {
-          "group": {
-            "type": "string"
-          },
-          "why": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "group",
-          "why"
-        ],
-        "type": "object"
       },
       "AnswerItemRef": {
         "properties": {
@@ -2312,18 +2316,6 @@
                         }
                       ]
                     },
-                    "doesNotCompile": {
-                      "items": {
-                        "$ref": "#/components/schemas/AnswerGroupProblem"
-                      },
-                      "type": "array"
-                    },
-                    "doesNotLoad": {
-                      "items": {
-                        "$ref": "#/components/schemas/AnswerGroupProblem"
-                      },
-                      "type": "array"
-                    },
                     "errors": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerApiError"
@@ -2339,9 +2331,9 @@
                     "ok": {
                       "const": true
                     },
-                    "startClashes": {
+                    "problems": {
                       "items": {
-                        "$ref": "#/components/schemas/AnswerGroupProblem"
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
                       },
                       "type": "array"
                     },
@@ -2377,18 +2369,6 @@
                         }
                       ]
                     },
-                    "doesNotCompile": {
-                      "items": {
-                        "$ref": "#/components/schemas/AnswerGroupProblem"
-                      },
-                      "type": "array"
-                    },
-                    "doesNotLoad": {
-                      "items": {
-                        "$ref": "#/components/schemas/AnswerGroupProblem"
-                      },
-                      "type": "array"
-                    },
                     "errors": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerApiError"
@@ -2404,9 +2384,9 @@
                     "ok": {
                       "const": false
                     },
-                    "startClashes": {
+                    "problems": {
                       "items": {
-                        "$ref": "#/components/schemas/AnswerGroupProblem"
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
                       },
                       "type": "array"
                     },

@@ -204,7 +204,7 @@ pub(crate) struct StartSpec {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum FromRuntime {
-    /// Loaded, compiled, connectors open, threads running. Not a heartbeat: it is said once, and says the startup
+    /// Loaded, compiled, threads running. Not a heartbeat: it is said once, and says the startup
     /// steps completed rather than that the process is alive.
     Ready { incarnation: u64 },
     /// It could not start. The supervisor tries the latest target again on a backoff.

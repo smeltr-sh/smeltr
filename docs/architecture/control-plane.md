@@ -286,6 +286,11 @@ unix only, since it hands the socket over as an
 inherited descriptor; on Windows each runtime binds its own, and a sender that
 connects while one runtime is replaced is refused and sends again.
 
+While a TCP receiver cannot open, the runtime stops the held socket from
+listening, so a sender is refused rather than left waiting for an answer. The
+runtime listens on it again once the receiver opens. Only Linux is known to
+stop a listening socket this way.
+
 ## The invariant: no deployment state can stop a worker from being given a new one
 
 A target that will not load, will not start or will not stop is a

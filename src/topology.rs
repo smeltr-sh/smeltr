@@ -507,13 +507,14 @@ pub fn compile_topology_with(
 
     for (r, route) in compiled_routes.iter().enumerate() {
         if !by_id.contains_key(&route.pipeline) {
-            errors.push(CompileError::new(
-                None,
-                format!(
-                    "route {r} (source {}) references pipeline id {}, which doesn't exist",
-                    route.source, route.pipeline
-                ),
-            ));
+            let message = format!(
+                "route {r} (source {}) references pipeline id {}, which doesn't exist",
+                route.source, route.pipeline
+            );
+            errors.push(CompileError {
+                route: Some(r),
+                ..CompileError::new(None, message)
+            });
         }
     }
 

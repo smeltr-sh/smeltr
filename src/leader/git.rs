@@ -13,7 +13,7 @@
 //! ([`repack`]).
 
 use crate::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -2032,70 +2032,60 @@ fn delete_change(repo_path: &Path, branch: &str) -> Result<(), GitError> {
 mod merge;
 pub use merge::{BringCurrent, BroughtCurrent, Choices, Conflict, Conflicts, Pick, bring_current};
 
-/// What deploying a tree would put in question, group by group, each with why. It covers every group, not only the
-/// one being edited, since a deploy carries whatever else moved on `main`.
-#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct DeployProblems {
-    /// Each group whose bundle does not load, in the tree's order. Its workers keep running what they run now.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub does_not_load: Vec<GroupProblem>,
-    /// Each group whose bundle loads and does not compile, in the tree's order. Its workers run the tree, without the
-    /// sources and destinations the errors affect.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub does_not_compile: Vec<GroupProblem>,
-    /// Each group with a source that reads a consumer group another group reads from a different start
-    /// (`config_file::check_shared_group_starts`). Its workers run the tree, and each deploy of one group moves the
-    /// shared partitions to its own start, away from the other's.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub start_clashes: Vec<GroupProblem>,
-}
-
-/// A group a deploy has a problem with, and why.
+/// One thing wrong with deploying a tree, in one worker group. Both sentences are for the person who decides whether to
+/// deploy it.
 #[derive(Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
-pub struct GroupProblem {
+pub struct DeployProblem {
     pub group: String,
     pub why: String,
+    /// What the group's workers do once the tree is deployed.
+    pub effect: String,
 }
 
-impl DeployProblems {
-    pub fn is_empty(&self) -> bool {
-        self.does_not_load.is_empty() && self.does_not_compile.is_empty() && self.start_clashes.is_empty()
-    }
-}
-
-/// Returns what deploying `tree` would put in question, or `Err` when its groups cannot be read.
-pub fn problems_at(repo_path: &Path, tree: &str) -> Result<DeployProblems, GitError> {
-    let (mut does_not_load, mut does_not_compile, mut loaded) = (Vec::new(), Vec::new(), Vec::new());
+/// Returns what is wrong with deploying `tree`, or `Err` when its groups cannot be read. It covers every group, not only
+/// the one being edited, since a deploy carries whatever else moved on `main`.
+pub fn problems_at(repo_path: &Path, tree: &str) -> Result<Vec<DeployProblem>, GitError> {
+    let (mut problems, mut loaded) = (Vec::new(), Vec::new());
     for group in super::tree::groups_at(repo_path, tree)? {
         match super::tree::resolve_group_at(repo_path, tree, &group) {
-            Ok(system) => {
-                if let Err(e) = system.compile() {
-                    does_not_compile.push(GroupProblem {
+            Ok(mut system) => {
+                let (_, broken) = system.compile_runnable();
+                let topology = system.topology;
+                let sources = (topology.sources.iter())
+                    .filter_map(|s| Some((format!("source {}", s.name), broken.sources.get(&s.id)?)));
+                let destinations = (topology.destinations.iter())
+                    .filter_map(|d| Some((format!("destination {}", d.name), broken.destinations.get(&d.id)?)));
+                let (stopped, errors): (Vec<_>, Vec<_>) = sources.chain(destinations).unzip();
+                if !stopped.is_empty() {
+                    let errors: BTreeSet<&str> = errors.into_iter().flatten().map(String::as_str).collect();
+                    problems.push(DeployProblem {
+                        why: format!("{}.", errors.into_iter().collect::<Vec<_>>().join("; ")),
+                        effect: format!(
+                            "Worker group {group} will run the new configuration. Until you deploy a fix, these will stop: {}.",
+                            stopped.join(", ")
+                        ),
                         group: group.clone(),
-                        why: e.to_string(),
                     });
                 }
-                loaded.push((group, system.topology));
+                loaded.push((group, topology));
             }
-            Err(e) => does_not_load.push(GroupProblem {
+            Err(e) => problems.push(DeployProblem {
+                why: format!("{e}."),
+                effect: format!("Worker group {group} will keep its old configuration."),
                 group,
-                why: e.to_string(),
             }),
         }
     }
-    let start_clashes = crate::config_file::check_shared_group_starts(&loaded)
-        .into_iter()
-        .map(|(group, e)| GroupProblem {
-            group,
-            why: e.to_string(),
-        })
-        .collect();
-    Ok(DeployProblems {
-        does_not_load,
-        does_not_compile,
-        start_clashes,
-    })
+    let clashes = crate::config_file::check_shared_group_starts(&loaded);
+    problems.extend(clashes.into_iter().map(|(group, e)| DeployProblem {
+        why: e.to_string(),
+        effect: format!(
+            "Worker group {group} will run the new configuration. Each deploy of a group that shares the consumer group \
+             will move the shared partitions to that group's start."
+        ),
+        group,
+    }));
+    Ok(problems)
 }
 
 /// A commit id cut to the length a person reads it at.
@@ -2310,7 +2300,7 @@ pub fn deploy_commit(data_dir: &Path, commit: &str, author: &Actor) -> Result<St
 
 /// What deploying `commit` with [`deploy_commit`] would put in question. A commit [`deploy_commit`] would refuse anyway is refused
 /// here the same way.
-pub fn deploying_problems(data_dir: &Path, commit: &str) -> Result<DeployProblems, GitError> {
+pub fn deploying_problems(data_dir: &Path, commit: &str) -> Result<Vec<DeployProblem>, GitError> {
     let repo = repo_path(data_dir);
     check_deployable(&repo, commit)?;
     problems_at(&repo, commit)
@@ -2730,7 +2720,7 @@ pub fn diff_of_files(
     path: Option<&str>,
 ) -> Result<Diff, GitError> {
     let mut out = Diff::default();
-    let paths: std::collections::BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    let paths: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
     for at in paths.into_iter().filter(|at| path.is_none_or(|p| p == at.as_str())) {
         let (old, new) = (before.get(at), after.get(at));
         let status = match (old, new) {
@@ -3445,7 +3435,7 @@ fn repack(repo_path: &Path) -> Result<(), GitError> {
     // What nothing reaches and is young enough to keep.
     let now = std::time::SystemTime::now();
     let young = |written: std::time::SystemTime| now.duration_since(written).map_or(true, |age| age < PRUNE_AFTER);
-    let (mut unreached, mut newest) = (std::collections::BTreeSet::new(), None);
+    let (mut unreached, mut newest) = (BTreeSet::new(), None);
     let sources = before
         .iter()
         .flat_map(|(_, written, ids)| ids.iter().map(move |id| (*id, *written)));
@@ -5069,7 +5059,7 @@ mod tests {
 
         // Git merged these two happily, which is the whole point: the failure is in the result, not the merge.
         let brought = brought_current(&data, "work").expect("the merge itself is clean");
-        let said = brought.error.expect("and the result does not load");
+        let said = brought.problem.expect("and the result does not load");
         assert!(said.contains("west"), "it names the group: {said}");
         assert!(said.contains("orders"), "and what is wrong: {said}");
         assert_ne!(
@@ -5125,16 +5115,16 @@ mod tests {
         );
         open_change(&repo, "work", "Route to gone", "", &Actor::system()).unwrap();
 
-        let broken = problems_at(&repo, &tip).unwrap().does_not_load;
+        let broken = problems_at(&repo, &tip).unwrap();
         assert_eq!(broken.iter().map(|p| p.group.as_str()).collect::<Vec<_>>(), ["west"]);
         let deployed_now = deploy_change(&data, "work", &Actor::system()).expect("asked, it deploys");
         assert_eq!(deployed(&repo).as_deref(), Some(deployed_now.as_str()));
         std::fs::remove_dir_all(&data).ok();
     }
 
-    /// Its workers run it, so it is named apart from a group whose workers keep what they run.
+    /// A pipeline's error is a problem to confirm, and the group's workers run the rest.
     #[test]
-    fn a_group_with_a_pipeline_that_does_not_compile_is_named_apart_from_one_that_does_not_load() {
+    fn a_group_with_a_pipeline_that_does_not_compile_runs_what_is_deployed() {
         let data = temp_dir("deploy-uncompiled");
         let files = [
             ("groups/west/system.json".to_string(), r#"{"version":1}"#.to_string()),
@@ -5143,17 +5133,34 @@ mod tests {
                 r#"{"id":"p","name":"p","steps":[{"id":"s","type":"code","body":"x = nope;"}]}"#.to_string(),
             ),
         ];
-        let tip = put(&data, MAIN_BRANCH, &files, "a pipeline with an error");
+        let tip = put(
+            &data,
+            MAIN_BRANCH,
+            &files,
+            "a pipeline with an error that no source feeds",
+        );
+        assert_eq!(problems_at(&repo_path(&data), &tip).unwrap(), [], "nothing stops");
+        let fed = [
+            (
+                "groups/west/sources.json".to_string(),
+                r#"[{"id":"m","type":"metrics","bucketSeconds":60}]"#.to_string(),
+            ),
+            (
+                "groups/west/routes.json".to_string(),
+                r#"[{"id":"r","source":"m","pipeline":"p"}]"#.to_string(),
+            ),
+        ];
+        let tip = put(&data, MAIN_BRANCH, &fed, "a source feeds it");
         let found = problems_at(&repo_path(&data), &tip).unwrap();
-        assert!(found.does_not_load.is_empty(), "{found:?}");
-        assert_eq!(found.does_not_compile.len(), 1, "{found:?}");
-        assert_eq!(found.does_not_compile[0].group, "west");
-        assert!(found.does_not_compile[0].why.contains("nope"), "{found:?}");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].group, "west");
+        assert!(found[0].why.contains("nope"), "{found:?}");
+        assert!(found[0].effect.ends_with("these will stop: source m."), "{found:?}");
         std::fs::remove_dir_all(&data).ok();
     }
 
-    /// Two groups that read one consumer group from different starts each load alone, so they are a start clash and
-    /// not a group that does not load, and only the later is named.
+    /// Two groups that read one consumer group from different starts each load alone, and only the later is
+    /// named.
     #[test]
     fn a_group_reading_a_shared_consumer_group_from_another_start_is_a_start_clash() {
         let data = temp_dir("deploy-starts");
@@ -5171,16 +5178,10 @@ mod tests {
         };
         let files = [reader("east", "earliest"), reader("west", "latest")].concat();
         let tip = put(&data, MAIN_BRANCH, &files, "two readers");
-        let DeployProblems {
-            does_not_load,
-            does_not_compile,
-            start_clashes,
-        } = problems_at(&repo, &tip).unwrap();
-        assert!(does_not_load.is_empty(), "{does_not_load:?}");
-        assert!(does_not_compile.is_empty(), "{does_not_compile:?}");
-        assert_eq!(start_clashes.len(), 1, "{start_clashes:?}");
-        assert_eq!(start_clashes[0].group, "west");
-        assert!(start_clashes[0].why.contains("different starts"), "{start_clashes:?}");
+        let found = problems_at(&repo, &tip).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].group, "west");
+        assert!(found[0].why.contains("different starts"), "{found:?}");
         std::fs::remove_dir_all(&data).ok();
     }
 
@@ -5295,9 +5296,10 @@ mod tests {
         put(&data, MAIN_BRANCH, &west("orders"), "a bundle for west");
         deploy_commit(&data, &main_head(&repo).unwrap(), &Actor::system()).unwrap();
 
-        let named = deploying_problems(&data, &broken).unwrap().does_not_load;
+        let named = deploying_problems(&data, &broken).unwrap();
         assert_eq!(named.len(), 1, "{named:?}");
         assert_eq!(named[0].group, "east");
+        assert!(named[0].effect.contains("will keep its old configuration"), "{named:?}");
         assert!(
             deploying_problems(&data, "nonsense").is_err(),
             "refused as deploy_commit refuses it"
@@ -5373,7 +5375,7 @@ mod tests {
 
         let said = brought_current(&data, "work")
             .expect("the merge lands")
-            .error
+            .problem
             .expect("and reports what it left");
         assert!(said.contains("orders"), "the message names what is wrong: {said}");
         let merged = branch_tip(&repo, "work").unwrap();
@@ -5391,7 +5393,7 @@ mod tests {
         );
 
         assert!(
-            brought_current(&data, "work").unwrap().error.is_none(),
+            brought_current(&data, "work").unwrap().problem.is_none(),
             "and loads once it is fixed"
         );
         open_change(&repo, "work", "Keep orders", "", &Actor::system()).unwrap();
