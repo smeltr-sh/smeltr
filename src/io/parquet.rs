@@ -909,29 +909,23 @@ fn key_column(keys: &[Option<RowKeys>], key: &str, default: Option<&WriteDefault
     (text, Arc::new(bytes))
 }
 
+/// The variant in `bytes`, or `None` when it is a null.
+fn not_null(bytes: Option<&[u8]>) -> Option<Encoded<'_>> {
+    (bytes.map(Encoded::check)).filter(|v| !matches!(variant::read(*v), Value::Null))
+}
+
 /// `variants`, each its own bytes, as Parquet's variant group of `fields`: null where a variant is null.
 fn parquet_variant(variants: &BinaryArray, fields: &Fields) -> ArrayRef {
     let mut metadata = arrow_array::builder::BinaryBuilder::new();
     let mut value = arrow_array::builder::BinaryBuilder::new();
     let mut valid = Vec::with_capacity(variants.len());
     for v in variants {
-        match v
-            .map(Encoded::check)
-            .filter(|v| !matches!(variant::read(*v), Value::Null))
-        {
-            Some(v) => {
-                let (m, b) = parquet_variant::encode(v);
-                metadata.append_value(m);
-                value.append_value(b);
-                valid.push(true);
-            }
-            // Under a null, which no reader reads.
-            None => {
-                metadata.append_value([]);
-                value.append_value([]);
-                valid.push(false);
-            }
-        }
+        let v = not_null(v);
+        // Left empty for a null, because no reader reads it.
+        let (m, b) = v.map(parquet_variant::encode).unwrap_or_default();
+        metadata.append_value(m);
+        value.append_value(b);
+        valid.push(v.is_some());
     }
     let children: Vec<ArrayRef> = vec![Arc::new(metadata.finish()), Arc::new(value.finish())];
     Arc::new(StructArray::new(fields.clone(), children, nulls(valid)))
@@ -988,9 +982,17 @@ fn unfit_at(
                 let path = || at(&path(), name);
                 let default = defaults.get(f);
                 match (s.sources[f].map(|c| parent.column(c)), to.data_type()) {
-                    (Some(child), _) if !to.is_nullable() && child.is_null(i) => null(&path),
                     (Some(child), t) => {
                         let variants = variants.and_then(|v| v.as_struct().column_by_name(name));
+                        let is_null = match (&node.kind, t, variants) {
+                            (Kind::Variant, Arrow::Struct(_), Some(v)) => {
+                                not_null(v.is_valid(i).then(|| v.as_binary::<i32>().value(i))).is_none()
+                            }
+                            _ => child.is_null(i),
+                        };
+                        if !to.is_nullable() && is_null {
+                            return null(&path);
+                        }
                         unfit_at(child, variants, node, t, fields_of(default), i, &path)
                     }
                     // Under `each`, a key's value is held in its struct's other keys until the file is written
@@ -3619,6 +3621,53 @@ pub(crate) mod tests {
         );
         assert_eq!(batch.column(0).as_primitive::<Int64Type>().values(), &[1, 3]);
         assert!(batch.column(1).is_null(1));
+    }
+
+    /// Returns which of four rows are unfit for `written`, a record whose one column, `doc`, is a variant that allows no
+    /// null. The rows have an empty object, a NaN, a number and a null.
+    pub(crate) fn unfit_for_required_variant(written: Arc<ArrowSchema>) -> [bool; 4] {
+        use crate::format::tag::{self, Tag};
+        assert!(!written.field(0).is_nullable());
+        let encoded = |tag: Tag| {
+            let mut bytes = Vec::new();
+            tag::encode(&tag, &mut bytes);
+            bytes
+        };
+        let mut null = Vec::new();
+        variant::put_null(&mut null);
+        let docs = [
+            encoded(Tag::Object(Vec::new())),
+            encoded(Tag::F64(f64::NAN)),
+            encoded(Tag::I64(1)),
+            null,
+        ];
+        let text = json_text(docs.iter().map(|doc| Encoded::check(doc)), json::write_variant);
+        let schema = Schema::new(&st(&[("doc", DataType::Variant)], false)).unwrap();
+        let (_, bytes) = schema.variants.as_ref().expect("a schema of a variant");
+        let bytes = RecordBatch::try_new(bytes.clone(), vec![Arc::new(BinaryArray::from_iter_values(&docs))]);
+        let batch = RecordBatch::try_new(schema.arrow().clone(), vec![text]).unwrap();
+        let chunk = Arc::new(Chunk::new(batch, Some(bytes.unwrap()), Vec::new()));
+        let table = schema.with_written(written);
+        let unfit = [0, 1, 2, 3].map(|row| {
+            let chunk = chunk.clone();
+            table.unfit(&Columns { chunk, row }).is_some()
+        });
+        unfit
+    }
+
+    /// An empty object and a NaN have no JSON, so a string column would have null for them, but a variant column keeps
+    /// them.
+    #[test]
+    fn a_required_string_column_takes_no_variant_without_json_and_a_required_variant_column_does() {
+        let written = |to| Arc::new(ArrowSchema::new(vec![Field::new("doc", to, false)]));
+        assert_eq!(
+            unfit_for_required_variant(written(Arrow::Utf8)),
+            [true, true, false, true]
+        );
+        assert_eq!(
+            unfit_for_required_variant(written(variant_group())),
+            [false, false, false, true]
+        );
     }
 
     /// A table whose column for the other keys holds no null takes a row that has other keys, at any depth.
