@@ -12,7 +12,6 @@
   import { Busy } from './busy.svelte';
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import { untrack } from 'svelte';
-  import { reported } from './errors.svelte';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
   import Field from './Field.svelte';
@@ -47,8 +46,6 @@
     loading = true;
     try {
       certificates = await listCertificates();
-    } catch (e) {
-      reported(e);
     } finally {
       loading = false;
     }
@@ -144,12 +141,8 @@
       danger: true,
     });
     if (!yes) return;
-    try {
-      const res = await deleteSecret(c.name);
-      if (res.ok) await load();
-    } catch (e) {
-      reported(e);
-    }
+    const res = await deleteSecret(c.name);
+    if (res.ok) await load();
   }
 
   const leaf = (c: CertificateDto) => c.chain[0];

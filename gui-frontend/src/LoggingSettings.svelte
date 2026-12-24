@@ -6,7 +6,6 @@
 <script lang="ts">
   import { Baseline } from './baseline.svelte';
   import { Busy } from './busy.svelte';
-  import { reported } from './errors.svelte';
   import Panel from './Panel.svelte';
   import Field from './Field.svelte';
   import CrossButton from './CrossButton.svelte';
@@ -80,7 +79,7 @@
   });
 
   $effect(() => {
-    getLogLevels().then(adopt).catch(reported);
+    getLogLevels().then(adopt);
   });
 
   async function save(event: SubmitEvent) {
