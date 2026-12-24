@@ -5136,9 +5136,10 @@ fn tls_examples() -> Vec<(String, serde_json::Value)> {
     on.call("POST", "/api/settings/tls/rotation", Some(again));
     let begun = incoming(&on);
     on.example("POST /api/settings/tls/rotation/cutover", &[("incoming", begun)]);
-    // An authority signs for a public name, so this one is ordered as the example names it.
-    let public = json!(["leader.example.com"]);
-    on.example("PUT /api/settings/tls/acme", &[("names", public)]);
+    // A certificate authority signs for a public name, so the order has `leader.example.com`, as the example does. It
+    // also has 127.0.0.1, where the worker inside the leader connects. An order without that address fails at once.
+    let names = json!(["leader.example.com", ORIGIN_HOST]);
+    on.example("PUT /api/settings/tls/acme", &[("names", names)]);
     on.example("POST /api/settings/tls/acme/order", &[]);
     on.answers
 }
