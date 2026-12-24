@@ -1935,7 +1935,7 @@ mod tests {
             by: &By::Name {
                 initial: HashMap::new(),
             },
-            sorter: Some(&sorter).filter(|_| order == RowOrder::Merged),
+            sorter: (order == RowOrder::Merged).then_some(&sorter),
             target,
             sorted_file_cluster_bytes,
             subject: "lake",
