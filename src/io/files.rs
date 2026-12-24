@@ -759,7 +759,15 @@ impl Target {
 
 /// The tables open, by the name rows give them; `None` is the default table, or the one target. A table that could
 /// not be opened holds why, and its rows are refused until the next commit.
-type Targets = RwLock<HashMap<Option<Arc<str>>, Result<Arc<Target>, String>>>;
+type Open = HashMap<Option<Arc<str>>, Result<Arc<Target>, String>>;
+
+/// The tables a destination writes to.
+struct Targets {
+    open: RwLock<Open>,
+    /// Held while `prepare` opens a batch's tables, which may take longer than a commit interval. No table is closed
+    /// meanwhile, so the first is still open when the last is.
+    preparing: Mutex<()>,
+}
 
 /// One table partition's rows in a job, and the layout they were admitted in.
 struct Group {
@@ -818,7 +826,10 @@ impl FileDestination {
             Writes::One(target) => (HashMap::from([(None, Ok(Arc::new(target)))]), None),
             Writes::Tables(tables) => (HashMap::new(), Some(tables)),
         };
-        let targets = Arc::new(RwLock::new(opened));
+        let targets = Arc::new(Targets {
+            open: RwLock::new(opened),
+            preparing: Mutex::new(()),
+        });
         let writing = targets.clone();
         let (jobs, inbox) = channel();
         let (reports, results) = channel();
@@ -920,7 +931,7 @@ impl Destination for FileDestination {
                 Entry::Occupied(known) => known.into_mut(),
                 Entry::Vacant(new) => {
                     let name = table.map(Arc::from);
-                    match self.targets.read().get(&name) {
+                    match self.targets.open.read().get(&name) {
                         None => return Err(Unsent::Waits),
                         Some(Err(why)) => {
                             refused.push(Rejection::of(rows, i, why.clone()));
@@ -993,6 +1004,7 @@ impl Destination for FileDestination {
         let Some(tables) = &self.tables else {
             return Ok(());
         };
+        let _preparing = self.targets.preparing.lock();
         // A row whose record type the destination does not write does not decide its table's record type: a table
         // opens for the first row naming it whose record type is written, and is refused, with its rows, when no row
         // has one.
@@ -1010,9 +1022,10 @@ impl Destination for FileDestination {
         for (table, (record, lists)) in named {
             let name = table.map(Arc::from);
             // Read apart, so the lock is free while a catalog is asked: a commit takes it with the table's own held.
-            let opened = self.targets.read().get(&name).cloned();
+            let opened = self.targets.open.read().get(&name).cloned();
             if let Some(opened) = opened {
                 if let Ok(target) = opened {
+                    target.used.store(true, Ordering::Relaxed);
                     target.ask(&lists);
                 }
                 continue;
@@ -1028,7 +1041,7 @@ impl Destination for FileDestination {
                     Err(e) if e.is_rejection() => Err(e.to_string()),
                     Err(e) => return Err(e),
                 };
-            self.targets.write().insert(name, opened);
+            self.targets.open.write().insert(name, opened);
         }
         Ok(())
     }
@@ -1134,12 +1147,12 @@ impl Shared {
     }
 
     fn target(&self, table: &Option<Arc<str>>) -> Option<Arc<Target>> {
-        self.targets.read().get(table)?.as_ref().ok().cloned()
+        self.targets.open.read().get(table)?.as_ref().ok().cloned()
     }
 
     /// The most the codecs of any open table's format hold.
     fn codec_bytes(&self) -> CodecBytes {
-        let targets = self.targets.read();
+        let targets = self.targets.open.read();
         let formats = targets.values().flatten().map(|t| t.layout().format.codec_bytes());
         formats.fold(CodecBytes::default(), |most, c| CodecBytes {
             file: most.file.max(c.file),
@@ -1418,7 +1431,10 @@ impl Writer {
     /// not be opened is opened again when a row names it.
     fn next_interval(&mut self) {
         self.next_commit = Instant::now() + self.shared.config.commit_interval;
-        self.shared.targets.write().retain(|table, target| {
+        let Some(_no_prepare) = self.shared.targets.preparing.try_lock() else {
+            return;
+        };
+        self.shared.targets.open.write().retain(|table, target| {
             // A job still queued holds the target too, so its table stays open for the files it is yet to write. The
             // default table, once open, stays open.
             (table.is_none() && target.is_ok())
