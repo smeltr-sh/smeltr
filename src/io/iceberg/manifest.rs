@@ -259,7 +259,8 @@ pub struct DataFileEntry {
     pub snapshot_id: Option<i64>,
     /// The data sequence number: which deletes apply to the file, and the one its rows inherit.
     pub(crate) sequence_number: Option<i64>,
-    file_sequence_number: Option<i64>,
+    /// The sequence number of the snapshot that added the file.
+    pub(super) file_sequence_number: Option<i64>,
     pub file_path: String,
     pub(super) file_format: String,
     /// One value per partition field, in the spec's order.

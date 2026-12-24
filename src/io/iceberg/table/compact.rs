@@ -59,9 +59,10 @@ impl IcebergMaintainer {
             listed.into_iter().partition(|l| l.entry.content == FileContent::Data);
         let deletes = Deletes::new(deletes, &fit.metadata);
         let target = WriteSettings::of(&fit.metadata.properties, &self.config).file_bytes as u64;
-        let files = (data.into_iter())
-            .filter(|l| l.spec_id == fit.spec.spec_id)
-            .map(|l| ((l.partition(), fit.sorted(&l)), l.entry.file_size_in_bytes as u64, l));
+        let files = (data.into_iter()).filter(|l| l.spec_id == fit.spec.spec_id).map(|l| {
+            let (bytes, written) = (l.entry.file_size_in_bytes as u64, l.entry.file_sequence_number);
+            ((l.partition(), fit.sorted(&l)), bytes, written, l)
+        });
         let deleted = deletes.counts();
         let worn = |file: &Listed| {
             let deleted = deleted.get(file.entry.file_path.as_str());
@@ -1391,6 +1392,33 @@ pub(super) mod tests {
             let deletes = live.iter().filter(|e| e.content != FileContent::Data).count();
             assert_eq!(deletes, 1, "the other writer's delete stays");
         }
+    }
+
+    #[test]
+    fn a_partition_s_files_are_merged_in_the_order_they_were_written() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let store = Arc::new(InMemory::new());
+        let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
+        // Ids no codec shrinks much.
+        let mut rng = crate::fuzz::Rng::seeded(1);
+        for rows in [10_000, 1, 10_000, 2] {
+            let ids: Vec<i64> = (0..rows).map(|_| rng.next_u64() as i64).collect();
+            commit_rows(&mut committer, &store, "a", &ids);
+        }
+        // Room for one large file and one small, but not for two large ones.
+        let live = live_files(&committer);
+        let large = live.iter().map(|e| e.file_size_in_bytes).max().unwrap();
+        let target = ("write.target-file-size-bytes".to_string(), (large * 8 / 5).to_string());
+        fake.lock().table.as_mut().unwrap().properties.extend([target]);
+        committer.reopen().unwrap();
+
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(2));
+
+        let mut rows: Vec<i64> = live_files(&committer).iter().map(|e| e.record_count).collect();
+        rows.sort_unstable();
+        assert_eq!(rows, [10_001, 10_002]);
     }
 
     #[test]
