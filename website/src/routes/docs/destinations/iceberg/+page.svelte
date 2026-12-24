@@ -333,8 +333,8 @@
     and choose a sample in which at least 20 records hold the field. The suggestion appears below
     the steps when the field's values are IP addresses. It also appears for single words or whole
     numbers that differ in at least half of the records, such as user names or account numbers.
-    Before you deploy, remove any field that people do not search for exact values. To hide the
-    suggestion, set
+    Before you deploy, remove any field from the list that people do not search by exact value. To
+    hide the suggestion, set
     <code>__destination.bloomFilters</code> yourself. For no filters, set it to
     <code>[] as array&lt;str&gt;</code>.
   </p>

@@ -201,7 +201,7 @@
             "prs": [1744]
           },
           {
-            "text": "The pipeline editor now suggests bloom filters for a pipeline that writes to an Iceberg table. It looks in the sample for fields that hold IP addresses, and for fields whose single words or whole numbers differ from record to record. Choose Add to put them in the pipeline. Check that people search for those fields before you add them.",
+            "text": "The pipeline editor now suggests bloom filters for a pipeline that writes to an Iceberg table. It looks in the sample for fields that hold IP addresses, or single-word or whole-number values that differ from record to record. Choose Add to put them in the pipeline. Check that people search for those fields before you add them.",
             "prs": [1752, 1769]
           },
           {

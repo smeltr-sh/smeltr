@@ -49,9 +49,9 @@
             fields={bloomFilters}
           /> can run faster.
           <Help label="Bloom filters">
-            Before you deploy, remove any field that people do not search for exact values. Each
-            filter makes the table's files larger, and Smeltr never removes one. To hide this
-            suggestion, set <code>__destination.bloomFilters</code>
+            Before you deploy, remove any field from the list that people do not search by exact
+            value. Each filter makes the table's files larger, and Smeltr never removes one. To hide
+            this suggestion, set <code>__destination.bloomFilters</code>
             to <code>[] as array&lt;str&gt;</code>.
           </Help></span
         >
