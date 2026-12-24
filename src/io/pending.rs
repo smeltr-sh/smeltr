@@ -75,7 +75,7 @@ impl<K: Ord + Copy, C> Pending<K, C> {
             return;
         };
         let keys = self.held.entry(batch).or_default();
-        if keys.last() != Some(&key) && !keys.contains(&key) {
+        if keys.last() != Some(&key) && (piece.batches == 0 || !keys.contains(&key)) {
             // A record read again: the piece waits for this batch too.
             if piece.finished() {
                 count(&mut self.waiting, &piece.done_by, false);

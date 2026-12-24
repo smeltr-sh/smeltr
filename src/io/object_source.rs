@@ -726,10 +726,10 @@ impl ObjectSource {
     fn next_rows(&mut self, deadline: Instant) -> bool {
         loop {
             self.fetch_ahead();
-            if self.fetching.is_empty() {
-                return false;
-            }
             let sent = self.fetches.1.try_recv().or_else(|_| {
+                if self.fetching.is_empty() {
+                    return Err(RecvTimeoutError::Timeout);
+                }
                 self.ahead_target = (self.ahead_target * 2).min(AHEAD);
                 self.fetch_ahead();
                 let wait = deadline.saturating_duration_since(Instant::now());
@@ -2427,6 +2427,11 @@ mod tests {
         let (mut source, _) = source_of(table, &[&["a.parquet"], &["b.parquet"]]);
         let ids = |read: Vec<(i64, String)>| read.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
         assert_eq!(ids(read_table(&mut source, 3)), [0, 3, 4], "the second file's rows");
+        let waited = crate::fake::poll(&mut source, 1, 1 << 20, SETTLE).unwrap();
+        assert!(
+            waited.is_empty(),
+            "a poll ends at its deadline while every fetch still works"
+        );
         go.send(()).unwrap();
         assert_eq!(ids(read_table(&mut source, 2)), [0, 3], "the first file's rows");
     }
@@ -2434,23 +2439,45 @@ mod tests {
     #[test]
     fn an_unreadable_file_ends_every_fetch_of_its_message() {
         // More rows than a fetch queues, so `a.parquet` is still being fetched when the other file fails.
-        let files = [("a.parquet", table_rows(20_000, 1000)), ("b.parquet", table_rows(4, 0))];
-        let (mut source, queue) = source_of(table(&files), &[&["a.parquet", "gone.parquet"], &["b.parquet"]]);
+        let files = [("a.parquet", table_rows(20_000, 1000))];
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let table = table_after(&files, move |key| {
+            if key == "gone.parquet" {
+                let _ = held.lock().recv();
+            }
+        });
+        let (mut source, queue) = source_of(table, &[&["a.parquet", "gone.parquet"]]);
         let deadline = Instant::now() + Duration::from_secs(30);
+        let poll = |source: &mut ObjectSource| {
+            assert!(Instant::now() < deadline, "the source never got there");
+            let batch = crate::fake::poll(source, 1, 1 << 20, Duration::from_millis(50)).unwrap();
+            source.commit(&batch.ids).unwrap();
+        };
+        poll(&mut source);
+        let fetch = Arc::downgrade(&source.fetching[&0].shared);
+        while source.fetching[&0].shared.waiting().bytes < QUEUED {
+            assert!(
+                Instant::now() < deadline,
+                "the first file's fetch did not queue its fill"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        go.send(()).unwrap();
         while source.unreadable == 0 {
-            assert!(Instant::now() < deadline, "the missing file was not given up");
-            let batch = crate::fake::poll(&mut source, 1000, 1 << 20, Duration::from_millis(50)).unwrap();
-            source.commit(&batch.ids).unwrap();
+            poll(&mut source);
         }
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !queue.deleted.lock().contains(&"b.parquet".to_string()) {
-            assert!(Instant::now() < deadline, "the other message was not read and deleted");
-            let batch = crate::fake::poll(&mut source, 1000, 1 << 20, Duration::from_millis(50)).unwrap();
-            source.commit(&batch.ids).unwrap();
+        while fetch.strong_count() > 0 {
+            poll(&mut source);
         }
-        assert_eq!(*queue.deleted.lock(), ["b.parquet"]);
+        poll(&mut source);
         assert!(source.fetching.is_empty(), "a fetch of the message given up goes on");
+        assert!(
+            source.fetches.1.try_recv().is_err(),
+            "what a fetch given up sent is kept"
+        );
         assert_eq!(source.room.held(), 0, "what a fetch given up held is not given back");
+        assert!(queue.deleted.lock().is_empty());
     }
 
     #[test]
