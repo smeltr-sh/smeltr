@@ -644,7 +644,7 @@ const UNLISTED: &[Route] = &[
     Route {
         method: "GET",
         path: "/api/agent/web-page",
-        what: "A web page as text, its links as numbers with their addresses listed at the end. Only pages on the sites this prompt lists can be read; you cannot search the web. Long pages come in parts: to read on, send `next` as `from`. Query: url (http:// or https://), from.",
+        what: "A web page. HTML comes without scripts, styles, or any attribute but `href`. Only pages on the sites this prompt lists can be read; you cannot search the web. Long pages come in parts: to read on, send `next` as `from`. Query: url (http:// or https://), from.",
         body: "",
     },
     Route {

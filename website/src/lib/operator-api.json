@@ -953,7 +953,7 @@
     "query": "url=https%3A%2F%2Fdocs.example.com%2Flogs",
     "result": {
       "url": "https://docs.example.com/logs",
-      "text": "# Log fields"
+      "text": "<h1>Log fields</h1>"
     },
     "note": "A long page comes in parts. If the response has a next value, send that value as the from query parameter to read the next part. 403 when the address is not allowed, such as when its site is not listed. 409 when agents are off. 502 when the page cannot be read."
   },

@@ -72,7 +72,7 @@ pub mod tree;
 pub mod updates;
 mod upload_pack;
 pub mod warnings;
-pub mod web;
+mod web;
 
 use crate::sync::Mutex;
 use std::io::Write as _;

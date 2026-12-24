@@ -185,7 +185,7 @@ impl WebPage {
     }
 }
 
-/// `GET /api/agent/web-page`: a page on a listed site, as text. The request is recorded, with who made it, before the
+/// `GET /api/agent/web-page`: a page on a listed site. The request is recorded, with who made it, before the
 /// site is asked.
 pub async fn web_page(
     State(auth): State<Auth>,
@@ -347,11 +347,7 @@ async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), R
         .map_or_else(|| was.instructions.clone(), |text| text.trim().to_string());
     let sites = request.sites.map_or_else(
         || was.sites.clone(),
-        |sites| {
-            let mut seen = std::collections::HashSet::new();
-            let named = sites.iter().map(|s| s.to_ascii_lowercase());
-            named.filter(|s| seen.insert(s.clone())).collect()
-        },
+        |sites| sites.iter().map(|s| s.to_ascii_lowercase()).collect(),
     );
     let mut context = request.context_tokens.unwrap_or(was.context);
     let will_hold = key.held(was.api_key.as_ref());

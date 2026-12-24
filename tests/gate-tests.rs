@@ -1495,7 +1495,7 @@ fn an_agent_reads_web_pages_only_on_the_sites_the_administrator_lists() {
     for bad in ["https://site.invalid", "site.invalid/logs", "*.site.invalid", ""] {
         assert_eq!(list(serde_json::json!([bad]))["ok"], false, "{bad:?}");
     }
-    let saved = list(serde_json::json!(["Site.invalid", "site.INVALID"]));
+    let saved = list(serde_json::json!(["Site.invalid"]));
     assert_eq!(
         saved["settings"]["sites"],
         serde_json::json!(["site.invalid"]),
@@ -1547,69 +1547,6 @@ fn an_agent_reads_web_pages_only_on_the_sites_the_administrator_lists() {
         1,
         "a page the leader refused is not recorded as read"
     );
-}
-
-/// HTML is turned into text by a process of its own, which ends when a page takes too much memory. The page here is small,
-/// and its table would take 12 GB. A page asked for meanwhile waits its turn, so the two never take memory at once.
-#[test]
-fn a_web_page_that_takes_too_much_memory_is_given_up_on() {
-    use std::io::{Read, Write};
-    let leader = start("agent-web-memory");
-    let op = operator(&leader);
-    let model = FakeModel::start();
-    agents_on(&leader, &op, &model);
-    let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/", site.local_addr().unwrap());
-    let (status, saved) = leader.put_as(
-        &op,
-        "/api/settings/agent",
-        serde_json::json!({
-            "enabled": true, "provider": "anthropic", "endpoint": model.base, "model": "claude-opus-5-5",
-            "sites": ["127.0.0.1"],
-        }),
-    );
-    assert_eq!((status, &saved["ok"]), (200, &serde_json::json!(true)), "{saved}");
-    let (sent, page_sent) = std::sync::mpsc::channel();
-    let served = std::thread::spawn(move || {
-        let small = "<h1>Field guide</h1><p>src is the source".to_string();
-        let huge = format!("<table><tr>{}{}", "<td>".repeat(40_000), "<tr>".repeat(40_000));
-        for html in [small.clone(), huge, small] {
-            let (mut stream, _) = site.accept().unwrap();
-            let mut asked = Vec::new();
-            while !asked.ends_with(b"\r\n\r\n") {
-                let mut byte = [0];
-                stream.read_exact(&mut byte).unwrap();
-                asked.push(byte[0]);
-            }
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n",
-                html.len()
-            );
-            write!(stream, "{head}Connection: close\r\n\r\n{html}").unwrap();
-            sent.send(()).unwrap();
-        }
-    });
-    let page = || leader.get_as(&op.session, &format!("/api/agent/web-page?url={url}"));
-    let (status, read) = page();
-    assert_eq!(status, 200, "{read}");
-    let text = read["text"].as_str().unwrap();
-    assert!(
-        text.contains("Field guide") && text.contains("src is the source"),
-        "{read}"
-    );
-    page_sent.recv().unwrap();
-    std::thread::scope(|threads| {
-        let huge = threads.spawn(|| (page(), std::time::Instant::now()));
-        page_sent.recv().unwrap();
-        let (status, read) = page();
-        let answered = std::time::Instant::now();
-        assert_eq!(status, 200, "{read}");
-        let ((status, refused), given_up) = huge.join().unwrap();
-        assert_eq!(status, 502, "{refused}");
-        assert!(refused.to_string().contains("too much memory or time"), "{refused}");
-        assert!(given_up < answered, "the small page did not wait for the huge one");
-    });
-    served.join().unwrap();
 }
 
 /// The conversation `id` once its turn has ended.
