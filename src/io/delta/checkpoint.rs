@@ -406,8 +406,8 @@ impl Out {
     }
 }
 
-/// Returns `batch`, read from a checkpoint or a sidecar, in `schema`. A field `schema` lacks is dropped, as the
-/// protocol says to ignore a field not recognized
+/// Returns `batch`, read from a checkpoint or a sidecar, in `schema`. A column `batch` lacks is null. A field `schema`
+/// lacks is dropped, as the protocol says to ignore a field not recognized
 /// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#protocol-evolution).
 fn conformed(batch: &RecordBatch, schema: Arc<ArrowSchema>) -> Result<RecordBatch, String> {
     let columns = (schema.fields().iter())
@@ -1693,7 +1693,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// Trino's checkpoints hold each file's statistics twice: as JSON in `stats`, and typed as the table's columns are
+    /// Trino's checkpoints have each file's statistics twice: as JSON in `stats`, and typed as the table's columns are
     /// in `stats_parsed`.
     #[test]
     fn a_checkpoints_add_of_another_shape_is_read_by_the_names_of_its_fields() {

@@ -819,7 +819,7 @@ pub(crate) mod tests {
         assert_eq!(read(&mut source, 1), [5]);
     }
 
-    /// Commits before the table's `delta.inCommitTimestampEnablementVersion` hold no time of their own.
+    /// Commits before the table's `delta.inCommitTimestampEnablementVersion` have no time of their own.
     #[test]
     fn a_start_at_a_time_takes_commits_made_before_in_commit_timestamps_by_when_their_files_were_written() {
         let mut lake = Lake::new(json!({}), &[]);

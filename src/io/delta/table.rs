@@ -2163,7 +2163,7 @@ mod tests {
 
         let why = table_with(&record, &[], protocol("minWriterVersion", json!(8))).refused(&record, &[]);
         assert!(why.contains("needs writer version 8"), "{why}");
-        // The features the protocol names that this writer lacks, and so refuses whatever property enables them.
+        // Features the protocol names that this writer lacks, and so refuses whatever property enables them.
         for feature in [
             "generatedColumns",
             "icebergCompatV1",
@@ -3467,7 +3467,7 @@ mod tests {
         assert_eq!(read, expected);
     }
 
-    /// `delta.appendOnly` lets a commit rearrange a table's rows and not change or remove them, and
+    /// `delta.appendOnly` lets a commit rearrange a table's rows, but not change or remove them, and
     /// `delta.enableChangeDataFeed` asks for `cdc` actions only from a commit that changes or removes rows.
     #[test]
     fn a_table_that_is_append_only_and_feeds_changes_has_its_rows_only_added_and_rearranged() {
@@ -3503,7 +3503,7 @@ mod tests {
     /// The protocol lets a writer leave a variant unshredded whatever `delta.enableVariantShredding` says. It says a
     /// writer should follow the other three, which this one does not.
     #[test]
-    fn a_property_of_how_files_are_written_changes_nothing_in_this_writers_files() {
+    fn a_property_of_how_files_are_written_refuses_no_table_and_leaves_its_files_schema() {
         let record = st(&[("v", DataType::Variant), ("host", DataType::Str)]);
         let schema_of = |configuration: Value| {
             let table = table_with(&record, &["host"], |a| {
