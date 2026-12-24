@@ -3090,7 +3090,7 @@ pub mod entra {
 /// The corpus as gzipped objects of `FILE_ROWS` lines each in SeaweedFS, and for each run an SQS queue of its own in
 /// ElasticMQ announcing them, as a bucket announces what lands in it. Both behind one endpoint, since Vector reaches S3
 /// and SQS at one.
-mod announced {
+pub(crate) mod announced {
     use super::*;
 
     pub struct Objects {
@@ -3112,7 +3112,7 @@ mod announced {
     const BUCKET: &str = "bench-in";
 
     /// The URL of `objects`, nginx in front of SeaweedFS and ElasticMQ.
-    const URL: &str = "http://127.0.0.1:8334";
+    pub const URL: &str = "http://127.0.0.1:8334";
 
     /// The services `just live-up` runs that serve S3 and SQS at one endpoint, `objects`.
     const SERVICES: [&str; 3] = ["seaweedfs", "elasticmq", "objects"];
@@ -3172,33 +3172,10 @@ mod announced {
         /// `rows` first.
         pub fn announce(&self, run: &str, rows: u64) -> String {
             self.fill(rows);
-            let created = self.sqs("CreateQueue", json!({"QueueName": run}));
-            let queue = created["QueueUrl"]
-                .as_str()
-                .expect("CreateQueue answers its URL")
-                .to_string();
+            let queue = queue(run);
             (self.queues.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).push(queue.clone());
-            let objects: Vec<u64> = (0..rows.div_ceil(FILE_ROWS)).collect();
-            for ten in objects.chunks(10) {
-                let entries: Vec<Value> = ten
-                    .iter()
-                    .map(|&f| {
-                        let event = json!({"Records": [{"eventVersion": "2.1", "eventSource": "aws:s3",
-                            "awsRegion": "us-east-1", "eventTime": "2026-11-21T00:00:00.000Z",
-                            "eventName": "ObjectCreated:Put",
-                            "s3": {"s3SchemaVersion": "1.0",
-                                   "bucket": {"name": BUCKET, "arn": format!("arn:aws:s3:::{BUCKET}")},
-                                   "object": {"key": key(f), "sequencer": format!("{f:016X}")}}}]});
-                        json!({"Id": f.to_string(), "MessageBody": event.to_string()})
-                    })
-                    .collect();
-                let sent = self.sqs("SendMessageBatch", json!({"QueueUrl": queue, "Entries": entries}));
-                assert!(
-                    sent.get("Failed")
-                        .is_none_or(|f| f.as_array().is_some_and(Vec::is_empty)),
-                    "{sent}"
-                );
-            }
+            let keys: Vec<String> = (0..rows.div_ceil(FILE_ROWS)).map(key).collect();
+            announce(&queue, BUCKET, &keys);
             queue
         }
 
@@ -3218,7 +3195,7 @@ mod announced {
                     let (queue, fetched, stop) = (&queue, &fetched, &stop);
                     scope.spawn(move || {
                         while !stop.load(Ordering::Relaxed) {
-                            let got = self.sqs(
+                            let got = sqs(
                                 "ReceiveMessage",
                                 json!({"QueueUrl": queue, "MaxNumberOfMessages": 10, "WaitTimeSeconds": 1}),
                             );
@@ -3234,7 +3211,7 @@ mod announced {
                                 done.push(json!({"Id": done.len().to_string(), "ReceiptHandle": m["ReceiptHandle"]}));
                             }
                             if !done.is_empty() {
-                                self.sqs("DeleteMessageBatch", json!({"QueueUrl": queue, "Entries": done}));
+                                sqs("DeleteMessageBatch", json!({"QueueUrl": queue, "Entries": done}));
                             }
                         }
                     });
@@ -3251,15 +3228,6 @@ mod announced {
             for container in &self.containers {
                 container.check(what);
             }
-        }
-
-        fn sqs(&self, action: &str, body: Value) -> Value {
-            let answer = sqs_answer(action, body).unwrap_or_else(|| panic!("SQS answers {action}"));
-            // An action that answers nothing, such as DeleteQueue, may send no body at all.
-            if answer.is_empty() {
-                return Value::Null;
-            }
-            serde_json::from_slice(&answer).unwrap()
         }
     }
 
@@ -3288,6 +3256,54 @@ mod announced {
         if let Err(e) = pin(ids, &every_cpu()) {
             println!("{e}");
         }
+    }
+
+    /// Makes the queue `name` and returns its URL.
+    pub fn queue(name: &str) -> String {
+        let created = sqs("CreateQueue", json!({"QueueName": name}));
+        (created["QueueUrl"].as_str())
+            .expect("CreateQueue answers its URL")
+            .to_string()
+    }
+
+    /// Sends `queue` a message for each object of `keys`, as S3 announces an object put in `bucket`.
+    pub fn announce(queue: &str, bucket: &str, keys: &[String]) {
+        for (batch, ten) in keys.chunks(10).enumerate() {
+            let entries: Vec<Value> = (ten.iter().enumerate())
+                .map(|(i, key)| {
+                    let event = json!({"Records": [{"eventVersion": "2.1", "eventSource": "aws:s3",
+                        "awsRegion": "us-east-1", "eventTime": "2026-11-21T00:00:00.000Z",
+                        "eventName": "ObjectCreated:Put",
+                        "s3": {"s3SchemaVersion": "1.0",
+                               "bucket": {"name": bucket, "arn": format!("arn:aws:s3:::{bucket}")},
+                               "object": {"key": key, "sequencer": format!("{:016X}", batch * 10 + i)}}}]});
+                    json!({"Id": i.to_string(), "MessageBody": event.to_string()})
+                })
+                .collect();
+            let sent = sqs("SendMessageBatch", json!({"QueueUrl": queue, "Entries": entries}));
+            assert!(
+                sent.get("Failed")
+                    .is_none_or(|f| f.as_array().is_some_and(Vec::is_empty)),
+                "{sent}"
+            );
+        }
+    }
+
+    /// Deletes the queue `name`, if there is one.
+    pub fn delete_queue(name: &str) {
+        if let Some(found) = sqs_answer("GetQueueUrl", json!({"QueueName": name})) {
+            let found: Value = serde_json::from_slice(&found).unwrap();
+            sqs("DeleteQueue", json!({"QueueUrl": found["QueueUrl"]}));
+        }
+    }
+
+    fn sqs(action: &str, body: Value) -> Value {
+        let answer = sqs_answer(action, body).unwrap_or_else(|| panic!("SQS answers {action}"));
+        // An action that answers nothing, such as DeleteQueue, may send no body at all.
+        if answer.is_empty() {
+            return Value::Null;
+        }
+        serde_json::from_slice(&answer).unwrap()
     }
 
     /// Returns ElasticMQ's answer to `action` with `body`, through the objects' endpoint, or `None` when it does not
