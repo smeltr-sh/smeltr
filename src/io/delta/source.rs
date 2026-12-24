@@ -1254,7 +1254,7 @@ pub(crate) mod tests {
         ] {
             let why = start(&["typeWidening"], from, to).unwrap_err();
             assert!(
-                why.contains("column n changed type in a way Delta does not allow"),
+                why.starts_with("the table's column n changed type in a way Delta does not allow: "),
                 "{why}"
             );
             assert!(why.contains(from) && why.contains(to), "{why}");
