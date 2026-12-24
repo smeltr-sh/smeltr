@@ -12,6 +12,7 @@
 
 use std::time::Duration;
 
+use lol_html::html_content::ContentType;
 use lol_html::{RewriteStrSettings, doc_comments, element, rewrite_str};
 use reqwest::Url;
 use reqwest::header::{CONTENT_TYPE, LOCATION, USER_AGENT};
@@ -90,6 +91,9 @@ pub(crate) async fn read(url: Url) -> Result<String, String> {
 /// attribute but a link's address.
 fn trimmed(html: &str) -> Result<String, lol_html::errors::RewritingError> {
     let settings = RewriteStrSettings::new()
+        // Strict mode refuses a page when lol_html cannot be sure a browser would read it the same way. No browser reads
+        // this output.
+        .with_strict(false)
         .append_element_content_handler(element!("script, style, svg", |e| {
             e.remove();
             Ok(())
@@ -99,9 +103,12 @@ fn trimmed(html: &str) -> Result<String, lol_html::errors::RewritingError> {
             Ok(())
         }))
         .append_element_content_handler(element!("*", |e| {
-            let names: Vec<String> = e.attributes().iter().map(|a| a.name()).collect();
-            for name in names.iter().filter(|name| *name != "href") {
-                e.remove_attribute(name);
+            if !e.removed() {
+                let href = e
+                    .get_attribute("href")
+                    .map_or_else(String::new, |to| format!(" href=\"{}\"", to.replace('"', "&quot;")));
+                let tag = format!("<{}{href}>", e.tag_name());
+                e.start_tag().replace(&tag, ContentType::Html);
             }
             Ok(())
         }))
@@ -172,14 +179,16 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n\
              <head><title>Logs</title><style>p{}</style><meta name=a></head><SCRIPT src=x>run()</SCRIPT ><!-- note -->\n\
              <div id=main><table class='wide'><tr><th>src<td>The source</table></div>\
-             <p>See <a class=\"b\" href=\"/threat\" id=c>threat logs</a> &amp; more.</p><pre>a:\n  b: 1</pre><script>open",
+             <p>See <a class=\"b\" href=\"/threat\" id=c>threat logs</a> &amp; more.</p><pre>a:\n  b: 1</pre>\
+             <a href='?q=\"x\"'>find</a><select><noscript>none</noscript></select><script>open",
         )
         .await;
         assert_eq!(
             page.unwrap(),
             "<head><title>Logs</title></head>\n\
              <table><tr><th>src<td>The source</table>\
-             <p>See <a href=\"/threat\">threat logs</a> &amp; more.</p><pre>a:\n  b: 1</pre>"
+             <p>See <a href=\"/threat\">threat logs</a> &amp; more.</p><pre>a:\n  b: 1</pre>\
+             <a href=\"?q=&quot;x&quot;\">find</a><select><noscript>none</noscript></select>"
         );
     }
 
@@ -198,6 +207,8 @@ mod tests {
             let page = piece.repeat(MAX_PAGE / piece.len());
             assert!(trimmed(&page).unwrap().len() <= page.len(), "{piece:?}");
         }
+        let attributes: String = (0..300_000).map(|n| format!(" {n}")).collect();
+        assert_eq!(trimmed(&format!("<p{attributes}>")).unwrap(), "<p>");
     }
 
     /// `outbound::client` allows plain HTTP to this host only.

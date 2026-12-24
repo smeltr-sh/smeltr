@@ -347,7 +347,11 @@ async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), R
         .map_or_else(|| was.instructions.clone(), |text| text.trim().to_string());
     let sites = request.sites.map_or_else(
         || was.sites.clone(),
-        |sites| sites.iter().map(|s| s.to_ascii_lowercase()).collect(),
+        |sites| {
+            let mut seen = std::collections::HashSet::new();
+            let named = sites.iter().map(|s| s.to_ascii_lowercase());
+            named.filter(|s| seen.insert(s.clone())).collect()
+        },
     );
     let mut context = request.context_tokens.unwrap_or(was.context);
     let will_hold = key.held(was.api_key.as_ref());

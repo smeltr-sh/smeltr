@@ -1495,7 +1495,7 @@ fn an_agent_reads_web_pages_only_on_the_sites_the_administrator_lists() {
     for bad in ["https://site.invalid", "site.invalid/logs", "*.site.invalid", ""] {
         assert_eq!(list(serde_json::json!([bad]))["ok"], false, "{bad:?}");
     }
-    let saved = list(serde_json::json!(["Site.invalid"]));
+    let saved = list(serde_json::json!(["Site.invalid", "site.INVALID"]));
     assert_eq!(
         saved["settings"]["sites"],
         serde_json::json!(["site.invalid"]),
