@@ -450,7 +450,7 @@
             "prs": [1728]
           },
           {
-            "text": "When a destination can't be set up, the worker now runs the rest of the deployment. For example, a destination can't be set up while its Kerberos server doesn't answer. The worker keeps trying to set up the destination. Until then, the sources that send to it wait, and a Destination unreachable issue on the Issues page gives the reason. Before, the worker went back to its last working deployment. It tried the new one again only after another deploy or a restart.",
+            "text": "When a destination can't be set up (for example, while its Kerberos server isn't responding), the worker now runs the rest of the deployment. The worker keeps trying to set up the destination. Until then, the sources that send to it wait, and a Destination unreachable issue on the Issues page gives the reason. Before, the worker went back to its last working deployment. It tried the new one again only after another deploy or a restart.",
             "prs": [1755]
           },
           {

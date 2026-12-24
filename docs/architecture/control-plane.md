@@ -206,12 +206,12 @@ deployment stops, so the worker starts the last commit that ran here again.
 It reports why the target did not start, and does not try the target again
 on a timer: each try would stop the deployment that works.
 
-A source or a destination that cannot be opened does not fail the start. A
-receiver whose port another process uses cannot be opened, nor can a
-destination whose Kerberos server does not answer. The rest of the deployment
-runs, the worker tries again until it opens, and the leader raises an issue that
-says why it is not open. Until a destination opens, each source with records for
-it commits nothing from the first such batch on, and stops reading once its
+A source or a destination that cannot be opened does not fail the start. For
+example, a receiver whose port is in use or a destination whose Kerberos server
+does not respond cannot be opened. The rest of the deployment runs, the worker
+tries again until it opens, and the leader raises an issue that says why it is
+not open. Until a destination opens, each source with records for it stops
+committing once it has a batch for that destination, and stops reading once its
 queue is full.
 
 ## A worker asked to stop ends its deployment, then says so, then exits

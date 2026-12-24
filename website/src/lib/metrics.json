@@ -298,7 +298,7 @@
     "name": "smeltr_destination_stalls_total",
     "kind": "counter",
     "labels": ["destination"],
-    "what": "Failed sends and failed tries to set up the destination. Each marks the destination unhealthy."
+    "what": "Failed sends and failed setup attempts. Each marks the destination unhealthy."
   },
   {
     "group": "Destinations",

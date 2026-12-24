@@ -208,9 +208,9 @@ clean. Its own threads send it without waiting, and it reports what was
 delivered and each record refused as it learns of them. Its egress thread
 opens it, and tries again until it opens, so a deployment starts during an
 outage and reports it. Only a Kafka destination that signs in with a Kerberos
-keytab must reach a system to open: it needs a ticket first. A payload on its
-way out carries the topic or index it is bound for, an identity and a
-partition key; the last two are separate on purpose.
+keytab needs to reach an external server to open (to fetch a ticket first). A
+payload on its way out carries the topic or index it is bound for, an identity
+and a partition key; the last two are separate on purpose.
 
 ## Queues are the memory budget
 
