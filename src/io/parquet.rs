@@ -1356,6 +1356,8 @@ pub(crate) struct FileWriter {
     nulled: Vec<usize>,
     /// Bytes of the rows in the row group in progress, as Arrow holds them.
     row_bytes: usize,
+    /// Sorts the rows of each row group; None when they stay in the order they came in.
+    sorter: Option<Arc<Sorter>>,
     sketching: Sketching,
 }
 
@@ -1645,11 +1647,20 @@ impl FileWriter {
             held: Vec::new(),
             rows: 0,
             sketching: Sketching::of(&opening.file, cut.as_ref().map_or(&[][..], |schema| &schema.sketched)),
+            sorter: cut.as_ref().and_then(|schema| schema.sorter.clone()),
             schema: cut,
             nulled: Vec::new(),
             held_bytes: 0,
             row_bytes: 0,
             opening,
+        }
+    }
+
+    /// This writer, its rows sorted by `sorter`.
+    pub(crate) fn sorted_by(self, sorter: Arc<Sorter>) -> FileWriter {
+        FileWriter {
+            sorter: Some(sorter),
+            ..self
         }
     }
 
@@ -1721,11 +1732,7 @@ impl FileWriter {
     /// Whether the file's rows are sorted. Rows are sorted one row group at a time, so the whole file is sorted only when
     /// it has a single row group.
     pub(crate) fn is_sorted(&self) -> bool {
-        self.sorter().is_some()
-    }
-
-    fn sorter(&self) -> Option<&Arc<Sorter>> {
-        self.schema.as_ref()?.sorter.as_ref()
+        self.sorter.is_some()
     }
 
     /// Appends `batch`, of the writer's own schema, to the row group in progress.
@@ -1747,7 +1754,6 @@ impl FileWriter {
     /// The open file, with every row in `held` written to it, sorted first if the file is sorted. If it is not open yet,
     /// those rows choose its columns first.
     pub(crate) fn opened(&mut self) -> &mut Open {
-        let sorter = self.sorter().cloned();
         let open = self.open.get_or_insert_with(|| self.opening.open(&self.held));
         let write = |batch| {
             let batch = shredded(batch, &open.shapes);
@@ -1755,7 +1761,7 @@ impl FileWriter {
         };
         self.held_bytes = 0;
         let held = std::mem::take(&mut self.held);
-        match sorter {
+        match &self.sorter {
             Some(sorter) => (sorter.sort(&held, write)).expect("columns of the types the sorter was made for"),
             None => held.into_iter().for_each(write),
         }
