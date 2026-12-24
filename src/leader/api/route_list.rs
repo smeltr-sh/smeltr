@@ -9,8 +9,8 @@
 //! ```
 //!
 //! A route's types are read from its handler's signature, so a route's described types cannot differ from its handler's.
-//! `api::listed_routes` gathers the list. Routes not on it are registered in `api::router` and described in
-//! `api::agent_catalog`.
+//! Each module of `api` registers its handlers' routes in its `routes`, and `api::listed_routes` gathers them. Routes not
+//! on the list are registered in `api::router` and described in `api::agent_catalog`.
 
 use axum::extract::{DefaultBodyLimit, Extension, Multipart, Path, Query, State};
 use axum::handler::Handler;
@@ -276,6 +276,12 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         self.router = self.router.route(path, methods.router);
         let listed = methods.list.into_iter();
         self.list.extend(listed.map(|operation| Listed { path, operation }));
+        self
+    }
+
+    pub(crate) fn merge(mut self, other: Self) -> Self {
+        self.router = self.router.merge(other.router);
+        self.list.extend(other.list);
         self
     }
 }

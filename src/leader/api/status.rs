@@ -2,7 +2,7 @@
 
 use crate::core::time::{millis, now_millis};
 use crate::leader::api::gate::{self, store_unavailable_because};
-use crate::leader::api::route_list::{Shaped, Shapes, Types};
+use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::registry::ThreadHealth;
 use crate::leader::store::StoreError;
@@ -14,6 +14,77 @@ use crate::metrics::exposition::CONTENT_TYPE;
 use axum::extract::{Extension, Query, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
+
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/system",
+            Methods::new().get(
+                "Read the running Smeltr version and release information",
+                "`newerRelease` is there only when a newer release is published. `saslMechanisms` lists \
+                 the Kafka SASL mechanisms that this leader's build offers.",
+                system_info,
+            ),
+        )
+        .route(
+            "/api/warnings",
+            Methods::new().get(
+                "List current warnings",
+                "Set `info=true` to add informational entries, which need no action. The answer includes \
+                 only the warnings you can view.",
+                list_warnings,
+            ),
+        )
+        .route(
+            "/api/metrics",
+            Methods::new().get(
+                "Scrape current warnings as Prometheus metrics",
+                "The answer is text, not JSON. To read the same warnings as JSON, send `GET \
+                 /api/warnings?info=true`.",
+                warning_metrics,
+            ),
+        )
+        .route(
+            "/api/flow",
+            Methods::new().get(
+                "Read each source's rate against its normal range",
+                "`now`, `low` and `high` are in rows per second. The answer includes only the worker \
+                 groups you can view.",
+                get_flow,
+            ),
+        )
+        .route(
+            "/api/streams",
+            Methods::new().get(
+                "Read the fields each parser produced and the keys of unmatched rows",
+                "`windowMinutes` sets how far back the parser counts reach. The answer includes only the \
+                 worker groups you can view.",
+                get_streams,
+            ),
+        )
+        .route(
+            "/api/workers",
+            Methods::new().get(
+                "List workers, their status and what each can be asked to do",
+                "Check `accepts` before you ask a worker to restart or shut down. A worker is silent \
+                 after `silentAfterMs` without a heartbeat. An administrator sees every worker. Anyone \
+                 else sees only the workers running in a worker group they can view.",
+                list_workers,
+            ),
+        )
+}
+
+/// The listed routes that need no session.
+pub(crate) fn public_routes() -> Routes<gate::Auth> {
+    Routes::new().route(
+        "/api/health",
+        Methods::new().get(
+            "Check that the leader is up and read its version",
+            "503 means that the leader cannot read its database.",
+            health,
+        ),
+    )
+}
 
 /// What `GET /api/health` serves.
 #[derive(serde::Serialize, schemars::JsonSchema)]

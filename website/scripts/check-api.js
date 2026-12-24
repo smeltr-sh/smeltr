@@ -10,7 +10,10 @@ import { newestFirst } from '../src/lib/release.ts';
 
 const read = (file) => readFileSync(new URL('../../src/leader/' + file, import.meta.url), 'utf8');
 const oidc = read('api/oidc.rs');
+// The leader's route list is in openapi.json. The routes not on it yet are read from these sources.
 const routed = new Set();
+for (const [path, operations] of Object.entries(openapi.paths))
+  for (const method of Object.keys(operations)) routed.add(method.toUpperCase() + ' ' + path);
 for (const file of ['api.rs', 'api/certificates.rs', 'api/acme.rs']) {
   const source = read(file)
     .split('#[cfg(test)]')[0]

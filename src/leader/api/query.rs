@@ -1,10 +1,37 @@
 //! The series and metrics the charts draw, read back from the registry.
 
 use crate::core::time::now_millis;
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::query::{Draw, SeriesAnswer, StoredMetric, answer, metrics};
 use crate::leader::{AppState, access};
 use axum::extract::{Query, State};
+
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/series",
+            Methods::new().get(
+                "Query a metric across a time window",
+                "Take `metric` from `GET /api/series/metrics`. `filter` takes label:value pairs, \
+                 separated by commas. `by` takes the labels to split the answer by, separated by commas. \
+                 Leave out `by` to add everything into one series. `windowMinutes` is at most 43200, \
+                 which is 30 days. `agoMinutes` ends the window that many minutes before now. A counter \
+                 is drawn as a rate. Set `draw=totals` to read what each minute, hour or day added up to \
+                 instead. `utcOffsetMinutes` sets where those hours and days begin.",
+                get_series,
+            ),
+        )
+        .route(
+            "/api/series/metrics",
+            Methods::new().get(
+                "List the stored metrics and their label values",
+                "Use a metric's name and labels to build a `GET /api/series` query. `counter` says \
+                 whether the metric only counts up. The `group` label is the worker group.",
+                get_metrics,
+            ),
+        )
+}
 
 /// `GET /api/series`'s query.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]

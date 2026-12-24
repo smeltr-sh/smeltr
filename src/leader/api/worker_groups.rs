@@ -18,6 +18,7 @@ use axum::extract::{Extension, Query};
 
 use crate::config_file::{self, FileConfig, FileSet};
 use crate::leader::access::{Access, Level};
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::store::Actor;
 use crate::leader::{AppState, blocking, blocking_answer, git, tree};
 use crate::startup_config::leader_data_dir;
@@ -25,6 +26,60 @@ use crate::startup_config::leader_data_dir;
 use crate::leader::envelope::{Empty, Envelope, Refusal};
 
 use crate::leader::api::config::{BaseCommit, BranchQuery, Save, UNNAMED_BRANCH, Writing};
+
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/worker-groups",
+            Methods::new()
+                .get(
+                    "List the worker groups on a branch, or the deployed ones",
+                    "Leave out `branch` to read main. Set `deployed=true` to list the \
+                     groups that the workers run now, whatever the branch. The answer \
+                     includes only the groups you can view. To save on a branch, list \
+                     that branch first, and send its `commit` as the base commit. \
+                     `sharedHue` is the map color of the shared area.",
+                    list_worker_groups,
+                )
+                .post(
+                    "Create a worker group on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. \
+                     Deploy the branch to start using the group. `hue` is the group's \
+                     map color, in degrees. Leave it out to get one of 12 default \
+                     colors, one that no other group has, while any are left. An ID \
+                     that is already taken is refused with 409.",
+                    create_worker_group,
+                ),
+        )
+        .route(
+            "/api/worker-groups/{id}",
+            Methods::new()
+                .put(
+                    "Change a worker group's display name on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. \
+                     The group's ID stays the same.",
+                    update_worker_group,
+                )
+                .delete(
+                    "Delete a worker group and its configuration on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. \
+                     Before you deploy the branch, move the group's workers to another \
+                     group or shut them down. Workers still in the group stop their \
+                     pipelines and wait.",
+                    delete_worker_group,
+                ),
+        )
+        .route(
+            "/api/worker-groups/{id}/hue",
+            Methods::new().put(
+                "Change a worker group's map color",
+                "The change applies at once, without a branch or a deploy. `hue` is in \
+                 degrees. Use `shared` as the ID to change the color of the shared \
+                 area.",
+                set_group_hue,
+            ),
+        )
+}
 
 #[derive(serde::Deserialize, Default, schemars::JsonSchema)]
 pub(crate) struct WorkerGroupQuery {

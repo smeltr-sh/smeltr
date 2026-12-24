@@ -2,6 +2,7 @@
 
 use crate::core::time::now_millis;
 use crate::enrollment_code::{Authority, EnrollmentCode};
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::enrollment_codes::{
     DEFAULT_LIFETIME_HOURS, DEFAULT_USES, ENROLLMENT_RETRIED, NamesAuthority, Presenting, Standing, authority_of,
 };
@@ -12,6 +13,36 @@ use crate::leader::store::{Actor, EnrollmentCodeRecord, NewEnrollmentCode, Spend
 use crate::leader::{AppState, auth, run_store, tls};
 use axum::Json;
 use axum::extract::{Path, State};
+
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/enrollment-codes",
+            Methods::new()
+                .get(
+                    "List enrollment codes, their limits and the workers that used them",
+                    "The answer never includes the code itself, which is shown only when it is issued.",
+                    list,
+                )
+                .post(
+                    "Issue a permanent or ephemeral worker enrollment code",
+                    "Save the code, which is `value` in the answer. It is not shown again. `kind` is \
+                     permanent when you leave it out. For a permanent code, `maxUses` is 1 and \
+                     `lifetimeHours` is 24 when you leave them out. An ephemeral code takes neither. \
+                     `groupId` must be a deployed worker group. It is only a label. The worker still names \
+                     its own group.",
+                    mint,
+                ),
+        )
+        .route(
+            "/api/enrollment-codes/{id}",
+            Methods::new().delete(
+                "Withdraw an enrollment code",
+                "Workers that already enrolled keep their own credentials.",
+                withdraw,
+            ),
+        )
+}
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]

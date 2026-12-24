@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use crate::config_file;
 use crate::leader::access::{Access, Level};
 use crate::leader::accounts;
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::capture::{CaptureRequest, CaptureStatus, Captures, Opened};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::Actor;
@@ -18,6 +19,22 @@ use crate::leader::{AppState, blocking};
 
 use crate::leader::api;
 use crate::leader::api::policy::Need;
+
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new().route(
+        "/api/areas/{area}/samples",
+        Methods::new().post(
+            "Save a finished capture as a sample on a branch",
+            "Name a work branch in `branch`. Main cannot be edited directly. `capture` is \
+             the capture's session ID. Saving ends the capture session. Read the records \
+             from the sample afterwards. A capture that is still running, or has no \
+             records, is refused with 409. `name` is also the sample's ID unless you send \
+             `id`. A sample that already has the ID is replaced. `source` names the source \
+             that the records stand for. It is used only when the capture names none.",
+            save_capture,
+        ),
+    )
+}
 
 #[derive(Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]

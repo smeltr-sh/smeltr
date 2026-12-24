@@ -16,15 +16,71 @@ use axum::extract::{Extension, Path as AxPath, Query};
 
 use crate::config_file::{self, Impact, Lock, Locked, TestDto, TestSummary, Verdict};
 use crate::leader::access::{Access, Level};
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::deploy_checks::FailingTest;
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::preview::{TestResult, lock_test, run_test};
 use crate::leader::store::Actor;
-use crate::leader::{blocking, blocking_answer};
+use crate::leader::{AppState, blocking, blocking_answer};
 use crate::startup_config::leader_data_dir;
 
 use crate::leader::api;
 use crate::leader::api::config::{Addressed, BranchQuery, ConfigQuery, Save};
+
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/areas/{area}/tests",
+            Methods::new().get(
+                "List an area's tests",
+                "Leave out `branch` to read main. The answer says what each test checks, not \
+                 whether it passes. To run the tests, send `POST /api/areas/{area}/test-runs`. \
+                 If a file cannot be read, the answer is 500. `errors` then names the file, and \
+                 the tests from the other files are still listed.",
+                list_tests,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/tests/{id}",
+            Methods::new()
+                .get(
+                    "Read a test and the output it expects",
+                    "Leave out `branch` to read main. Set `at` to read a specific commit. \
+                     `table` is the output that the test expects, in the form a sample's \
+                     records have.",
+                    get_test,
+                )
+                .put(
+                    "Create or replace a test on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. Save the \
+                     pipeline and the sample on the branch first. The leader runs the branch's \
+                     configuration over the sample and saves the output as what the test expects. \
+                     `sample` and `pipeline` are IDs. Leave out `pipeline` to send the sample \
+                     through the routes instead. The sample must then have a `source`. `fields` \
+                     names the output fields to check. `rows` lists the rows to check, counted from \
+                     0. Leave them out to check everything.",
+                    put_test,
+                )
+                .delete(
+                    "Delete a test on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly.",
+                    delete_test,
+                ),
+        )
+        .route(
+            "/api/areas/{area}/test-runs",
+            Methods::new().post(
+                "Run an area's tests",
+                "Leave out `branch` to run them on main. Nothing is saved. `ids` names the \
+                 tests to run. Leave it out to run them all. Set `touched` to true to run only \
+                 the tests that the branch's changes affect. The answer's `touched` then lists \
+                 each pipeline and route the changes affect, and why. The request succeeds even \
+                 when tests fail, so check every result. `verdict.passed` says whether the test \
+                 passed, and `error` says why it could not run.",
+                run_tests,
+            ),
+        )
+}
 
 /// Which tests a list or a run covers: one area's, the same as every other config call, or -- what a review asks
 /// for -- every area the branch's own change reaches (`api::branch::scopes_touched`), since the branch under review

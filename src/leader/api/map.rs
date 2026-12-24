@@ -2,8 +2,42 @@
 
 use crate::config_file;
 use crate::core::time::now_millis;
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{Envelope, Refusal};
-use crate::leader::{api, blocking};
+use crate::leader::{AppState, api, blocking};
+
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/map",
+            Methods::new().get(
+                "Read the topology of sources, pipelines and destinations",
+                "Leave out `branch` to read main. The answer includes only the worker groups you can \
+                 view.",
+                get_map,
+            ),
+        )
+        .route(
+            "/api/map/measurements",
+            Methods::new().get(
+                "Read live measurements for nodes on the map",
+                "If `commit` is not the commit of the map you read, read the map again. Leave out \
+                 `branch` to read main. The answer includes only the worker groups you can view.",
+                get_map_measurements,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/stats",
+            Methods::new().get(
+                "Read the recent counts of one source, pipeline or destination",
+                "The area is the ID of a worker group. `id` is the ID of the source, \
+                 pipeline or destination. `windowMinutes` can be from 1 to 43200, which \
+                 is 30 days. The answer has `source`, `pipeline` or `destination`, \
+                 whichever `kind` names. Leave out `branch` to read main.",
+                get_stats,
+            ),
+        )
+}
 
 // -- topology map ---------------------------------------------------------
 //
