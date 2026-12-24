@@ -765,7 +765,7 @@ type Open = HashMap<Option<Arc<str>>, Result<Arc<Target>, String>>;
 struct Targets {
     open: RwLock<Open>,
     /// Held while `prepare` opens a batch's tables, which may take longer than a commit interval. No table is closed
-    /// meanwhile, so the first is still open when the last is.
+    /// meanwhile, so the first is still open when the last one opens.
     preparing: Mutex<()>,
 }
 
