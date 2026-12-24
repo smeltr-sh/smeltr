@@ -166,8 +166,8 @@ impl IcebergTableDto {
     }
 
     /// Whether the table looks like one in S3 Tables, which maintains its tables itself
-    /// (https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html): the catalog is
-    /// signed in to as S3 Tables, or the warehouse is a table bucket as Glue names it,
+    /// (https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html): the
+    /// catalog's signing name is `s3tables`, or the warehouse is a table bucket as Glue names it,
     /// `<account>:s3tablescatalog/<bucket>`.
     fn in_s3_tables(&self) -> bool {
         let names = |field: &Option<String>, what: &str| field.as_deref().is_some_and(|value| value.contains(what));
