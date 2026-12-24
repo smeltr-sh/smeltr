@@ -5,7 +5,7 @@ import catalog from '../src/lib/operator-api.json' with { type: 'json' };
 import examples from '../src/lib/api-examples.json' with { type: 'json' };
 import openapi from '../src/lib/openapi.json' with { type: 'json' };
 import { listed } from '../src/lib/openapi.ts';
-import { current, opening, slug, unreleased } from '../src/lib/api-reference.ts';
+import { current, opening, reference, slug, unreleased } from '../src/lib/api-reference.ts';
 import { newestFirst } from '../src/lib/release.ts';
 
 const read = (file) => readFileSync(new URL('../../src/leader/' + file, import.meta.url), 'utf8');
@@ -62,14 +62,23 @@ for (const [path, operations] of Object.entries(openapi.paths))
         throw Error('No default shown for ' + field + ' of ' + method.toUpperCase() + ' ' + path);
     }
   }
-// What the API reference opens when its address names no release, by the operation linked to.
+// What the API reference opens when its address names no release, by the operation, type or kind linked to.
 const added = slug(current[0]);
-const older = current.slice(1);
+const { Route, ...olderTypes } = reference.types;
+const kinds = reference.types.Source.split('\nor\n');
+const older = {
+  operations: current.slice(1),
+  types: { ...olderTypes, Source: kinds.slice(1).join('\nor\n') },
+};
 for (const [linked, opens] of [
   ['', '1.10.0'],
   ['access', '1.10.0'],
   [slug(current[1]), '1.10.0'],
   [added, unreleased],
+  ['Step', '1.10.0'],
+  ['Route', unreleased],
+  ['Source-metrics', '1.10.0'],
+  ['Source-kafka', unreleased],
 ])
   if (opening(linked, '1.10.0', older) !== opens)
     throw Error(`Linked to "${linked}", it opens ${opening(linked, '1.10.0', older)}`);

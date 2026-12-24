@@ -73,10 +73,7 @@
   afterNavigate(() => {
     // The site's search and permalinks can link to an operation the newest release does not have yet.
     if (!data.release)
-      return open(
-        opening(location.hash.slice(1), data.choices[0], data.newest.operations),
-        location.hash,
-      );
+      return open(opening(location.hash.slice(1), data.choices[0], data.newest), location.hash);
     ready = true;
     void reveal();
   });
@@ -226,7 +223,9 @@
             <pre><code>{JSON.stringify(op.body, null, 2)}</code></pre>
           {:else if op.file}<p>
               Use multipart form data with a <code>file</code> part{#if op.answers}&nbsp;and an
-                <code>answers</code> part{/if}.
+                <a href={`/docs/api/${data.release ? data.release + '/' : ''}types#Answers`}
+                  ><code>answers</code></a
+                > part{/if}.
             </p>
           {:else}<p>No request body.</p>{/if}
           {#if op.format === 'redirect'}
