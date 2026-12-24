@@ -27,6 +27,7 @@ pub mod table_source;
 pub mod registry;
 pub mod remote_write;
 pub mod routes;
+pub mod s2s;
 pub mod sender;
 pub mod tick;
 pub mod wait;
