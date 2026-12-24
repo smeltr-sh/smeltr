@@ -481,7 +481,7 @@
       <strong>the table is …; only an external table is supported</strong>
     </dt>
     <dd>The table is managed, or of another type. Name an external Delta table.</dd>
-    <dt id="unity-catalog-credentials-refused">
+    <dt>
       <strong>Unity Catalog refused credentials for the table's storage (…): …</strong>
     </dt>
     <dd>
@@ -510,7 +510,7 @@
     <dt><strong>Unity Catalog refuses a request</strong></dt>
     <dd>
       The error contains <code>Unity Catalog refused</code>. Find the same error under
-      <a href="#unity-catalog-credentials-refused">Troubleshooting</a>, and do what it says.
+      <a href="#troubleshooting">Troubleshooting</a>, and do what it says.
     </dd>
     <dt><strong>No permission in storage</strong></dt>
     <dd>
