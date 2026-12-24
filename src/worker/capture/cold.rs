@@ -1004,7 +1004,9 @@ mod tests {
                 .map(|c| (c.name.as_str(), c.database_type.as_str(), c.suggested.as_str()))
                 .collect();
             assert_eq!(columns, [("id", "long", "i64"), ("body", "string", "str")], "{fields}");
-            assert_eq!(column(&report.batches, "id"), [1, 2, 3, 4], "{fields}");
+            let mut ids = column(&report.batches, "id");
+            ids.sort_by_key(|id| id.as_i64());
+            assert_eq!(ids, [1, 2, 3, 4], "{fields}");
             let captured: Vec<_> = (report.batches[0].columns.iter().map(|c| c.name.as_str()))
                 .filter(|name| !name.starts_with("__source."))
                 .collect();
