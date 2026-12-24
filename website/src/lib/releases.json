@@ -301,6 +301,10 @@
             "prs": [1707]
           },
           {
+            "text": "A Delta destination can now write to a table that sets `delta.checkpoint.writeStatsAsStruct` to `true` or `delta.checkpoint.writeStatsAsJson` to `false`. Before, the destination refused such a table.",
+            "prs": []
+          },
+          {
             "text": "You can now upgrade an Iceberg table to format version 3 while a destination is writing to it. Before, its commits could keep failing until the worker restarted.",
             "prs": [1705, 1707]
           },
