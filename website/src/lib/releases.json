@@ -465,7 +465,7 @@
             "prs": [1737]
           },
           {
-            "text": "A Delta destination now leaves a table unchanged when it cannot write the type of a partition column. Before, it could add columns for the record's new fields before it refused the table.",
+            "text": "A Delta destination now leaves a table unchanged when it cannot write a partition column's type. Before, it could add columns for new record fields before refusing the table.",
             "prs": [1852]
           },
           {
