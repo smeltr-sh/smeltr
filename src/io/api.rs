@@ -850,17 +850,21 @@ mod tests {
         )
     }
 
+    /// How long a test's poll may take steps. It is above zero so that the test catches a poll that asks for a page when
+    /// it should not.
+    const POLL: Duration = Duration::from_millis(10);
+
     fn poll<A: Api>(p: &mut Poller<A, Scripted>) -> Batches {
         poll_within(p, 100, 1 << 20)
     }
 
-    /// Asks for a page if `p` has none, then polls without waiting. A poll takes no step once its deadline has passed, so
-    /// on a busy machine a poll with a short deadline could return without its page.
+    /// Asks for a page if `p` has none, then polls for [`POLL`]. A poll takes no step once its deadline has passed, so
+    /// on a busy machine a poll on its own could return without its page.
     fn poll_within<A: Api>(p: &mut Poller<A, Scripted>, max_rows: usize, max_bytes: usize) -> Batches {
         if p.current.is_none() {
             p.step(Instant::now());
         }
-        crate::fake::poll(p, max_rows, max_bytes, Duration::ZERO).unwrap()
+        crate::fake::poll(p, max_rows, max_bytes, POLL).unwrap()
     }
 
     fn commit<A: Api>(p: &mut Poller<A, Scripted>, polled: &Batches) {
@@ -1160,7 +1164,7 @@ mod tests {
     fn a_blocked_poller_asks_nothing() {
         let (mut p, asked) = poller(vec![Ok(ok("a"))]);
         p.block().unwrap();
-        let polled = crate::fake::poll(&mut p, 100, 1 << 20, Duration::ZERO).unwrap();
+        let polled = crate::fake::poll(&mut p, 100, 1 << 20, POLL).unwrap();
         assert!(polled.is_empty());
         assert!(asked.lock().is_empty());
         p.release().unwrap();
