@@ -226,6 +226,8 @@
   async function refreshRoles() {
     try {
       roles = await listRoles();
+    } catch (e) {
+      reported(e);
     } finally {
       rolesLoading = false;
     }

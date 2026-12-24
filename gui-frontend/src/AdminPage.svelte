@@ -100,6 +100,8 @@
       adoptRoster(roster);
       codes = outstanding.codes;
       if (settings.settings) forgetForm.adopt(settings.settings);
+    } catch (e) {
+      reported(e);
     } finally {
       loading = false;
     }

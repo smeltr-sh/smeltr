@@ -160,8 +160,8 @@ export function reported(e: unknown): void {
   );
 }
 
-/** The app's handler for an error no page caught. It puts the error in the bar, so a page needs a `catch` only to do
- * something more. An error already in the bar is kept out of the browser's console; a bug still goes to the
+/** The app's handler for an async error no page caught. It puts the error in the bar, so a page needs a `catch` only to
+ * do something more. An error already in the bar is kept out of the browser's console; a bug still goes to the
  * console. */
 export function uncaught(e: PromiseRejectionEvent): void {
   if (e.reason instanceof Reported) e.preventDefault();
