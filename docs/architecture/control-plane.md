@@ -8,23 +8,28 @@ not its own decision; it is told, and this is the plane that tells it.
 ## The leader
 
 The leader is one process holding a git repository, a small store for
-what is not configuration (worker credentials, grants, sealed secrets), an
-in-memory registry assembled from heartbeats, and the GUI. One leader owns a
-data directory: a second started on it is refused, and the refusal names the
-directory and says to stop the other leader or give this one a directory of
-its own. What somebody did to an account, a role, a setting, a secret or an
-enrollment code is a security event: a line in the leader's logs, logged once
-its write commits ([observability.md](observability.md)). The leader keeps it
-as long as it keeps those logs, and whoever must keep it longer collects the
-leader's console output. It validates people, distributes commits, previews changes over
-captured data and shows the fleet. It keeps each person's conversations with their AI agent, and
-deletes one nobody has added to for the days an administrator sets. What the model is sent of a conversation stays
-bounded: past a size, a summary stands in for its older turns, written by the provider where it can and by the
-model at the leader's ask where it cannot, while the conversation is kept whole. Standalone means smeltr plus a source plus a destination. A smeltr
-process is a leader or a worker; both roles compile into one binary, and
-setting a leader address is what makes a process a worker. Running both in
-one process spawns a worker that talks to its own leader over the same API an
-external one uses ([api.md](api.md)).
+what is not configuration (worker credentials, grants, sealed
+secrets), an in-memory registry assembled from heartbeats, and the
+GUI. One leader owns a data directory: a second started on it is
+refused, and the refusal names the directory and says to stop the
+other leader or give this one a directory of its own. What somebody
+did to an account, a role, a setting, a secret or an enrollment code
+is a security event: a line in the leader's logs, logged once its
+write commits ([observability.md](observability.md)). The leader keeps
+it as long as it keeps those logs, and whoever must keep it longer
+collects the leader's console output. It validates people, distributes
+commits, previews changes over captured data and shows the fleet. It
+keeps each person's conversations with their AI agent, and deletes one
+nobody has added to for the days an administrator sets. What the model
+is sent of a conversation stays bounded: past a size, a summary stands
+in for its older turns, written by the provider where it can and by
+the model at the leader's ask where it cannot, while the conversation
+is kept whole. Standalone means smeltr plus a source plus a
+destination. A smeltr process is a leader or a worker; both roles
+compile into one binary, and setting a leader address is what makes a
+process a worker. Running both in one process spawns a worker that
+talks to its own leader over the same API an external one uses
+([api.md](api.md)).
 
 ```text
 worker                                                   leader
