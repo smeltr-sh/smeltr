@@ -6541,3 +6541,82 @@ test("a pipeline's columns drag, and keep their width", async ({ admin, api, lea
   expect(end!.x + end!.width).toBeLessThanOrEqual(window * 0.4);
   expect(end!.width).toBeGreaterThanOrEqual(200);
 });
+
+// The fields whose sampled values people search for one exact value are offered as bloom filters, where the pipeline
+// reaches a destination that writes them.
+test('a pipeline that reaches Iceberg is offered bloom filters, which Add writes', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const field = (name: string, type = 'str') => ({ name, type });
+  await api.put(`/api/areas/shared/pipelines/access${ON}`, {
+    id: 'access',
+    name: 'access',
+    steps: [
+      {
+        type: 'parser',
+        id: 'body',
+        input: '_raw',
+        kind: { type: 'json' },
+        declared: [
+          { name: 'source', type: { type: 'struct', fields: [field('ip')] } },
+          { name: 'user', type: { type: 'struct', fields: [field('name')] } },
+          field('method'),
+          field('status', 'i64'),
+        ],
+      },
+    ],
+  });
+  await api.put(`/api/areas/shared/samples/access${ON}`, {
+    id: 'access',
+    name: 'access',
+    ...pasted(
+      Array.from({ length: 40 }, (_, i) => ({
+        _raw: JSON.stringify({
+          source: { ip: `10.1.2.${i % 7}` },
+          user: { name: `user${i}` },
+          method: i % 3 ? 'GET' : 'POST',
+          status: 200,
+        }),
+      })),
+    ),
+  });
+  await api.put(`/api/areas/shared/destinations${ON}`, [
+    {
+      id: 'lake',
+      type: 'iceberg',
+      catalog: 'https://catalog.example.com',
+      namespace: 'web',
+      table: 'access_log',
+    },
+  ]);
+  const suggestion = admin.getByRole('status').filter({ hasText: 'Add bloom filters' });
+  await goto(admin, leader, '#/build/pipelines/access/for/access');
+  await expect(admin.getByText('10.1.2.3').first()).toBeVisible();
+  await expect(suggestion, 'no route sends it to the lake').toBeHidden();
+
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [
+      { id: 'web', type: 'kafka', brokers: '127.0.0.1:9', topics: ['access'], groupId: 'g' },
+    ],
+    routes: [{ id: 'web', source: 'web', pipeline: 'access', deliver: [{ to: ['lake'] }] }],
+  });
+  await admin.reload();
+  await expect(suggestion).toContainText('source.ip and user.name');
+  await suggestion.scrollIntoViewIfNeeded();
+  await admin.screenshot({ path: test.info().outputPath('bloom-filters-suggested.png') });
+  await suggestion.getByRole('button', { name: 'Bloom filters' }).click();
+  await admin.screenshot({ path: test.info().outputPath('bloom-filters-help.png') });
+  await admin.keyboard.press('Escape');
+
+  await suggestion.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(suggestion).toBeHidden();
+  await admin.screenshot({ path: test.info().outputPath('bloom-filters-added.png') });
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  const saved = await api.get(`/api/areas/shared/pipelines/access${ON}`);
+  expect(saved.pipeline.steps.at(-1).assignments).toEqual([
+    { target: '__destination.bloomFilters', expr: '["source.ip", "user.name"]' },
+  ]);
+});

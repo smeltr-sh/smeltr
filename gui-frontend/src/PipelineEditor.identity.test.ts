@@ -53,7 +53,15 @@ beforeEach(async () => {
       } else if (/^\/api\/areas\/[^/]+\/samples$/.test(url.pathname)) {
         answer = { ok: true, samples: [], errors: [] };
       } else if (url.pathname.endsWith('/connections')) {
-        answer = { ok: true, errors: [], upstream: [], downstream: [], groups: [], drawnIn: [] };
+        answer = {
+          ok: true,
+          errors: [],
+          upstream: [],
+          downstream: [],
+          groups: [],
+          drawnIn: [],
+          iceberg: false,
+        };
       } else if (/^\/api\/areas\/[^/]+\/pipelines\//.test(url.pathname)) {
         const id = decodeURIComponent(url.pathname.split('/pipelines/')[1]);
         if (init?.method === 'PUT' && refuse) {

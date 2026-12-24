@@ -72,7 +72,15 @@ beforeEach(async () => {
       } else if (url.pathname === '/api/worker-groups') {
         answer = { ok: true, groups: [], errors: [] };
       } else if (url.pathname.endsWith('/connections')) {
-        answer = { ok: true, errors: [], upstream: [], downstream: [], groups: [], drawnIn: [] };
+        answer = {
+          ok: true,
+          errors: [],
+          upstream: [],
+          downstream: [],
+          groups: [],
+          drawnIn: [],
+          iceberg: false,
+        };
       } else if (url.pathname === '/api/areas/shared/pipelines/audit') {
         answer = { ok: true, pipeline: { id: 'audit', name: 'Audit', steps: [] }, errors: [] };
       } else if (url.pathname === '/api/areas/shared/samples') {
