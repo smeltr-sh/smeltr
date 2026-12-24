@@ -2926,6 +2926,37 @@ fn the_openapi_file_is_what_a_leader_answers() {
     assert_eq!(contract.called.len(), described, "called only {:?}", contract.called);
 }
 
+/// A key whose last use cannot be written still works, and the failure is logged under `accounts`, with the other sign-in lines.
+#[test]
+fn a_keys_last_use_that_cannot_be_written_logs_under_accounts() {
+    let leader = start("key-last-use");
+    let op = operator(&leader);
+    let id = key_account(
+        &leader,
+        &op,
+        serde_json::json!({ "displayName": "prometheus", "roles": ["administrator"] }),
+    );
+    let (key, _) = key_for(&leader, &op, &id);
+    leader.fail_writes("UPDATE", "api_keys");
+    let (status, body) = with_key(&leader, &key, "GET", "/api/accounts", None);
+    assert_eq!(status, 200, "{body}");
+    leader.said_eventually("accounts identity_unavailable", "a key's last use could not be written");
+}
+
+/// Deleting a role that is not there changes nothing, and its security event says it was refused.
+#[test]
+fn deleting_a_missing_role_is_recorded_as_refused() {
+    let leader = start("missing-role");
+    let op = operator(&leader);
+    assert_eq!(leader.delete_as(&op, "/api/roles/nobody"), 404);
+    let events = leader.recorded(&op.session, |events| has(events, "role-delete"));
+    let delete = events.iter().find(|e| e["action"] == "role-delete").unwrap();
+    assert_eq!(
+        (delete["subject"].as_str(), delete["outcome"].as_str()),
+        ("nobody", "refused")
+    );
+}
+
 /// A map color is kept for a worker group on any branch and for `shared`. An id that is neither is refused, and so is a
 /// number that is not on the color wheel, so a script is not told that a mistake worked.
 #[test]
@@ -2962,37 +2993,6 @@ fn a_map_color_needs_a_worker_group_and_a_number_on_the_wheel() {
     let (_, listed) = leader.get_as(&op.session, "/api/worker-groups?branch=work");
     let east = listed["groups"].as_array().unwrap().iter().find(|g| g["id"] == "east");
     assert_eq!(east.unwrap()["hue"], 0);
-}
-
-/// A key whose last use cannot be written still works, and the failure is logged under `accounts`, with the other sign-in lines.
-#[test]
-fn a_keys_last_use_that_cannot_be_written_logs_under_accounts() {
-    let leader = start("key-last-use");
-    let op = operator(&leader);
-    let id = key_account(
-        &leader,
-        &op,
-        serde_json::json!({ "displayName": "prometheus", "roles": ["administrator"] }),
-    );
-    let (key, _) = key_for(&leader, &op, &id);
-    leader.fail_writes("UPDATE", "api_keys");
-    let (status, body) = with_key(&leader, &key, "GET", "/api/accounts", None);
-    assert_eq!(status, 200, "{body}");
-    leader.said_eventually("accounts identity_unavailable", "a key's last use could not be written");
-}
-
-/// Deleting a role that is not there changes nothing, and its security event says it was refused.
-#[test]
-fn deleting_a_missing_role_is_recorded_as_refused() {
-    let leader = start("missing-role");
-    let op = operator(&leader);
-    assert_eq!(leader.delete_as(&op, "/api/roles/nobody"), 404);
-    let events = leader.recorded(&op.session, |events| has(events, "role-delete"));
-    let delete = events.iter().find(|e| e["action"] == "role-delete").unwrap();
-    assert_eq!(
-        (delete["subject"].as_str(), delete["outcome"].as_str()),
-        ("nobody", "refused")
-    );
 }
 
 /// A key holds what its account's roles give, and nothing it does not.
