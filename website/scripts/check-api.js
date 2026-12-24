@@ -58,7 +58,7 @@ for (const [path, operations] of Object.entries(openapi.paths))
     for (const [field, schema] of Object.entries(body?.properties ?? {})) {
       if (body.required?.includes(field) || nullable(schema)) continue;
       // An optional field that cannot be null has a default, which the reader must see.
-      if (!new RegExp(`\\b${field}\\?: [^,]+ = `).test(listed(method, path).schema))
+      if (!new RegExp(`"${field}"\\?: [^,]+ = `).test(listed(method, path).schema))
         throw Error('No default shown for ' + field + ' of ' + method.toUpperCase() + ' ' + path);
     }
   }
@@ -91,7 +91,7 @@ const expected = shipped.slice(0, shipped.indexOf('1.5.0'));
 if (recorded.join() !== expected.join())
   throw Error(`API references are kept for [${recorded}], and [${expected}] were released`);
 for (const release of recorded)
-  for (const op of JSON.parse(readFileSync(new URL(release + '.json', kept), 'utf8')))
+  for (const op of JSON.parse(readFileSync(new URL(release + '.json', kept), 'utf8')).operations)
     if (!op.method || !op.path || !op.group || !op.summary || !op.access)
       throw Error(`${release} keeps an incomplete operation: ${op.method} ${op.path}`);
 console.log('Checked ' + catalog.length + ' API operations against the leader router.');

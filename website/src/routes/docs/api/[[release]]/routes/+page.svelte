@@ -1,6 +1,7 @@
 <script lang="ts">
   import GuideLayout from '#lib/components/GuideLayout.svelte';
   import Prose from '#lib/components/Prose.svelte';
+  import RequestType from '#lib/components/RequestType.svelte';
   const sections = [
     { id: 'access', title: 'Accounts and sign-in' },
     { id: 'admin', title: 'Administration' },
@@ -72,7 +73,10 @@
   afterNavigate(() => {
     // The site's search and permalinks can link to an operation the newest release does not have yet.
     if (!data.release)
-      return open(opening(location.hash.slice(1), data.choices[0], data.newest), location.hash);
+      return open(
+        opening(location.hash.slice(1), data.choices[0], data.newest.operations),
+        location.hash,
+      );
     ready = true;
     void reveal();
   });
@@ -216,8 +220,9 @@
             </p>{/if}
           {#if op.note}<p><Prose text={op.note} /></p>{/if}
           {#if op.body !== undefined}
-            <p><strong>Body fields</strong> · <code>{op.schema}</code></p>
-            <p><strong>JSON request body</strong></p>
+            <p><strong>Request body</strong></p>
+            <RequestType text={op.schema ?? ''} types={data.types} release={data.release} />
+            <p><strong>Example request body</strong></p>
             <pre><code>{JSON.stringify(op.body, null, 2)}</code></pre>
           {:else if op.file}<p>
               Use multipart form data with a <code>file</code> part{#if op.answers}&nbsp;and an
@@ -394,7 +399,7 @@
   .detail {
     padding: 0.1rem 1rem 1rem;
   }
-  .detail pre {
+  .detail :global(pre) {
     background: var(--bg);
     max-width: 100%;
     overflow: auto;

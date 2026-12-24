@@ -1,12 +1,11 @@
 import operations from './operator-api.json' with { type: 'json' };
 import examples from './api-examples.json' with { type: 'json' };
-import { listed } from './openapi.ts';
+import { listed, types } from './openapi.ts';
 
 // What a leader answered to each operation. One that a test leader cannot answer has a `result` by hand.
 const answered: Record<string, object> = examples;
 
-/** Every operation of this commit's API, as the API reference shows it. `scripts/record-api.js` keeps them for each
- * release. */
+/** Every operation of this commit's API, as the API reference shows it. */
 export const current = operations.map((op) => ({
   ...op,
   result: answered[op.method + ' ' + op.path] ?? op.result,
@@ -18,6 +17,10 @@ export const current = operations.map((op) => ({
 }));
 
 export type Operation = (typeof current)[number];
+
+/** This commit's API reference. `scripts/record-api.js` keeps it for each release. */
+export const reference = { operations: current, types };
+export type Reference = typeof reference;
 
 /** Stands for this commit's operations wherever a release is named. */
 export const unreleased = 'Unreleased';
