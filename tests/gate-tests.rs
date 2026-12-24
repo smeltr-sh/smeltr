@@ -1550,7 +1550,7 @@ fn an_agent_reads_web_pages_only_on_the_sites_the_administrator_lists() {
 }
 
 /// HTML is turned into text by a process of its own, which ends when a page takes too much memory. The page here is small,
-/// and its table would take 12 GB.
+/// and its table would take 12 GB. A page asked for meanwhile waits its turn, so the two never take memory at once.
 #[test]
 fn a_web_page_that_takes_too_much_memory_is_given_up_on() {
     use std::io::{Read, Write};
@@ -1569,9 +1569,11 @@ fn a_web_page_that_takes_too_much_memory_is_given_up_on() {
         }),
     );
     assert_eq!((status, &saved["ok"]), (200, &serde_json::json!(true)), "{saved}");
+    let (sent, page_sent) = std::sync::mpsc::channel();
     let served = std::thread::spawn(move || {
+        let small = "<h1>Field guide</h1><p>src is the source".to_string();
         let huge = format!("<table><tr>{}{}", "<td>".repeat(40_000), "<tr>".repeat(40_000));
-        for html in ["<h1>Field guide</h1><p>src is the source".to_string(), huge] {
+        for html in [small.clone(), huge, small] {
             let (mut stream, _) = site.accept().unwrap();
             let mut asked = Vec::new();
             while !asked.ends_with(b"\r\n\r\n") {
@@ -1584,6 +1586,7 @@ fn a_web_page_that_takes_too_much_memory_is_given_up_on() {
                 html.len()
             );
             write!(stream, "{head}Connection: close\r\n\r\n{html}").unwrap();
+            sent.send(()).unwrap();
         }
     });
     let page = || leader.get_as(&op.session, &format!("/api/agent/web-page?url={url}"));
@@ -1594,9 +1597,18 @@ fn a_web_page_that_takes_too_much_memory_is_given_up_on() {
         text.contains("Field guide") && text.contains("src is the source"),
         "{read}"
     );
-    let (status, refused) = page();
-    assert_eq!(status, 502, "{refused}");
-    assert!(refused.to_string().contains("too much memory or time"), "{refused}");
+    page_sent.recv().unwrap();
+    std::thread::scope(|threads| {
+        let huge = threads.spawn(|| (page(), std::time::Instant::now()));
+        page_sent.recv().unwrap();
+        let (status, read) = page();
+        let answered = std::time::Instant::now();
+        assert_eq!(status, 200, "{read}");
+        let ((status, refused), given_up) = huge.join().unwrap();
+        assert_eq!(status, 502, "{refused}");
+        assert!(refused.to_string().contains("too much memory or time"), "{refused}");
+        assert!(given_up < answered, "the small page did not wait for the huge one");
+    });
     served.join().unwrap();
 }
 

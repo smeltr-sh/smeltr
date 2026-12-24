@@ -98,8 +98,11 @@ pub(crate) async fn read(url: Url) -> Result<String, String> {
 }
 
 /// `html` as text, from a process of its own: a small page can be written to take more memory or time than the leader
-/// has, and only a separate process can be stopped when it does.
+/// has, and only a separate process can be stopped when it does. One page is turned into text at a time, so many asked
+/// for at once take no more memory than one.
 fn text_apart(html: &[u8]) -> std::io::Result<String> {
+    static TURN: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+    let _turn = TURN.lock();
     let mut child = Command::new(runtime_binary()?)
         .env(PAGE_ENV, "1")
         .stdin(Stdio::piped())
@@ -112,7 +115,7 @@ fn text_apart(html: &[u8]) -> std::io::Result<String> {
     if !answer.status.success() {
         return Err(std::io::Error::other("it takes too much memory or time"));
     }
-    Ok(String::from_utf8_lossy(&answer.stdout).into_owned())
+    String::from_utf8(answer.stdout).map_err(std::io::Error::other)
 }
 
 /// The process [`text_apart`] starts: writes the HTML on its input to its output as text, and ends itself once that
