@@ -29,14 +29,14 @@
     with <code>from</code> and <code>to</code> commit IDs and an optional <code>path</code>.
   </p>
   <pre><code
-      >{'change="$leader/api/branches/rename-logs"\nsmeltr "$change/diff" | jq -r \'.diff\'\nsmeltr "$change/tests"'}</code
+      >{'change="https://leader.example.com/api/branches/rename-logs"\nsmeltr "$change/diff" | jq -r \'.diff\'\nsmeltr "$change/tests"'}</code
     ></pre>
   <h2 id="tests">Run tests</h2>
   <p>
-    An Editor can POST an empty JSON object to <code>/api/branches/:name/test-runs</code> to run all
-    tests in the change’s scope. To run specific tests, pass their string IDs in <code>ids</code>.
-    Use <code>touched</code> to focus on what the change reaches, including pipelines that depend on shared
-    configuration.
+    An Editor can POST an empty JSON object to <code>/api/branches/&#123;name&#125;/test-runs</code>
+    to run all tests in the change’s scope. To run specific tests, pass their string IDs in
+    <code>ids</code>. Use <code>touched</code> to focus on what the change reaches, including pipelines
+    that depend on shared configuration.
   </p>
   <pre><code
       >{'smeltr --json \'{"touched":true}\' "$change/test-runs" | jq \'{results,touched}\' '}</code
@@ -48,8 +48,8 @@
   </p>
   <h2 id="review">Discuss and review</h2>
   <p>
-    Read <code>GET /api/branches/:name/timeline</code> before replying. The following POST paths are
-    relative to <code>/api/branches/:name</code>.
+    Read <code>GET /api/branches/&#123;name&#125;/timeline</code> before replying. The following
+    POST paths are relative to <code>/api/branches/&#123;name&#125;</code>.
   </p>
   <ul>
     <li>
@@ -57,8 +57,8 @@
       opening comment ID for a threaded reply.
     </li>
     <li>
-      <code>/threads/:id</code> takes a Boolean <code>resolved</code>. Use the opening comment ID
-      and set it to false to reopen the thread.
+      <code>/threads/&#123;id&#125;</code> takes a Boolean <code>resolved</code>. Use the opening
+      comment ID and set it to false to reopen the thread.
     </li>
     <li>
       <code>/reviews</code> takes <code>verdict</code> of <code>approve</code> or
@@ -74,19 +74,20 @@
   <h2 id="deploy">Deploy a reviewed branch</h2>
   <p>
     If the branch is behind main, an Editor can POST an empty JSON object to <code
-      >/api/branches/:name/bring-current</code
+      >/api/branches/&#123;name&#125;/bring-current</code
     >. If the merge needs a choice, it returns conflicts without writing. Resolve them in the
     editor, then check the new diff and run tests again.
   </p>
   <p>
-    To deploy, a Deployer sends an empty JSON object to <code>POST /api/branches/:name/deploy</code
+    To deploy, a Deployer sends an empty JSON object to <code
+      >POST /api/branches/&#123;name&#125;/deploy</code
     >. This changes running configuration. Leave <code>confirm</code> false unless you have reviewed the
     specific risk reported by the leader. A group that cannot load the new configuration keeps running
     its previous one. A group that loads it with errors runs it without the sources and destinations that
     the errors affect.
   </p>
   <h2 id="history">Check what is running</h2>
-  <pre><code>smeltr "$leader/api/main/history?limit=5"</code></pre>
+  <pre><code>smeltr "https://leader.example.com/api/main/history?limit=5"</code></pre>
   <p>
     <code>GET /api/main/history</code> requires Viewer access in at least one area. The optional
     integer <code>limit</code> defaults to 50 and is bounded to 1–500. The <code>commits</code>

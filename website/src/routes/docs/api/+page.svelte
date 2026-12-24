@@ -12,25 +12,28 @@
   {sections}
   ><h1>Operator API</h1>
   <p>
-    Send requests to the HTTPS address of your Smeltr leader. Use the same host and port you use to
-    open the console. Use Bash, curl 7.82 or later and jq. Run each example in the same shell as the
-    helper below. Stop on an error and inspect the response before continuing.
+    Send requests to the HTTPS address of your Smeltr leader. In every example, replace <code
+      >https://leader.example.com</code
+    >
+    with the host and port you use to open the console, such as
+    <code>https://smeltr.example.com:8443</code>. Use Bash, curl 7.82 or later and jq. Run each
+    example in the same shell as the helper below. Stop on an error and inspect the response before
+    continuing.
   </p>
   <h2 id="key">Make a first request</h2>
   <p>
     Ask an administrator to <a href="/docs/accounts#keys">create a key</a> for a key account with Viewer
-    access in at least one area. Store the key in your secret manager. For an interactive test, replace
-    the example address and paste the key at the hidden prompt.
+    access in at least one area. Store the key in your secret manager. For an interactive test, paste
+    the key at the hidden prompt.
   </p>
   <pre><code
-      >{`leader=https://leader.example.org
-read -rs -p 'Smeltr key: ' SMELTR_KEY
+      >{`read -rs -p 'Smeltr key: ' SMELTR_KEY
 echo
 smeltr() {
   curl --silent --show-error --fail-with-body \\
     -H "Authorization: Bearer $SMELTR_KEY" "$@"
 }
-smeltr "$leader/api/branches"`}</code
+smeltr "https://leader.example.com/api/branches"`}</code
     ></pre>
   <p>
     <code>GET /api/branches</code> lists work outside <code>main</code>. A leader with no branches

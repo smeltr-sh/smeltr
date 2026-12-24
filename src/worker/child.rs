@@ -70,7 +70,7 @@ impl Control {
     ///
     /// A caller that gets `Err` owes the tree a kill: the writer may be blocked on that frame, and the pipe
     /// closing is the only thing that ends the block. Every caller today reaches `kill_tree` on this path, by
-    /// dropping the handle or by stopping on its own deadline; a new one must too.
+    /// dropping the handle or stopping the runtime; a new one must too.
     fn send_within(&self, frame: ToRuntime, budget: Duration) -> std::io::Result<()> {
         let (wrote, written) = std::sync::mpsc::channel();
         self.jobs
@@ -1084,14 +1084,16 @@ impl RuntimeHandle {
             .send_within(ToRuntime::Mirror { samples, logs }, CONTROL_FRAME_BUDGET)
     }
 
-    /// Stop, and do not come back without it. Cooperative first; at the hard deadline the process tree is killed
-    /// and reaped, because a replacement may not start while an old reader might still be consuming.
+    /// Stop, and do not come back without it. Cooperative first; at the graceful deadline, or at once when the runtime
+    /// cannot be asked, the process tree is killed and reaped, because a replacement may not start while an old reader
+    /// might still be consuming.
     ///
     /// `Err` is a termination that could not be confirmed: the caller stays blocked from activating anything and
     /// says so, rather than claiming a replacement over a runtime that may still be running.
     pub(crate) fn stop(&mut self, graceful: Duration, hard: Duration, inbox: &RuntimeInbox) -> std::io::Result<()> {
         if let Err(e) = self.control.send_within(ToRuntime::Stop, CONTROL_FRAME_BUDGET) {
-            tracing::debug!(name: "stop_not_sent", target: "processes", error = %e, "the runtime could not be asked to stop, so it is ended at the deadline");
+            tracing::debug!(name: "stop_not_sent", target: "processes", error = %e, "the runtime could not be asked to stop, so its process tree is being killed");
+            return self.kill_and_confirm(hard);
         }
         let deadline = Instant::now() + graceful;
         while Instant::now() < deadline {
@@ -1308,6 +1310,29 @@ mod tests {
         assert!(
             matches!(handle.exited(), Exit::Confirmed(_)),
             "a stopped runtime was not confirmed dead"
+        );
+    }
+
+    /// A stop does not wait for a runtime that it could not ask to stop.
+    #[test]
+    #[cfg(unix)]
+    fn a_runtime_that_cannot_be_asked_to_stop_is_killed_at_once() {
+        let inbox = Arc::new(RuntimeInbox::default());
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg("read -r _; exec 0<&-; while true; do sleep 1; done");
+        let mut handle = RuntimeHandle::start_as(cmd, spec(), &inbox).expect("a runtime stands up");
+        crate::wait::wait_for("the runtime to close its pipe", Duration::from_secs(30), || {
+            handle.tables(Vec::new()).is_err().then_some(())
+        })
+        .expect("the runtime closes its pipe");
+
+        let started = Instant::now();
+        handle
+            .stop(Duration::from_secs(60), Duration::from_secs(10), &inbox)
+            .expect("the runtime is confirmed gone");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the stop waited for a runtime it had not asked"
         );
     }
 

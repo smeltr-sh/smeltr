@@ -1674,11 +1674,18 @@ fn group_not_deployed(snapshot: &[ThreadHealth], deployed_groups: &HashSet<Strin
     groups_not_deployed(snapshot, deployed_groups)
         .into_iter()
         .map(|(worker_id, group_id)| {
-            Warning::new(Condition::GroupNotDeployed, SubjectKind::Worker, worker_id, Some(group_id.clone()), Severity::Warning, None, format!(
-                    "worker is heartbeating for group {group_id:?}, but what is deployed holds no configuration for it; \
-                     configure and deploy a change that adds groups/{group_id}/system.json, or move the worker to \
-                     a group that exists"
-                ))
+            Warning::new(
+                Condition::GroupNotDeployed,
+                SubjectKind::Worker,
+                worker_id,
+                Some(group_id.clone()),
+                Severity::Warning,
+                None,
+                format!(
+                    "worker is heartbeating for group {group_id:?}, but the deployed configuration does not include it; \
+                     deploy a change adding groups/{group_id}/system.json or move the worker to an existing group"
+                ),
+            )
         })
         .collect()
 }
