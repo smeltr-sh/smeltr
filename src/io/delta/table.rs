@@ -90,7 +90,7 @@ const WRITER_FEATURES: [&str; 19] = [
 
 /// The domain that holds a row-tracking table's highest row id.
 mod compact;
-pub(crate) use compact::partition_value;
+pub(crate) use compact::in_file;
 
 const ROW_TRACKING: &str = "delta.rowTracking";
 
@@ -3834,6 +3834,101 @@ mod tests {
         }
         rows.sort();
         assert_eq!(rows, [("x".into(), 10, 1), ("y".into(), 11, 1), ("z".into(), 12, 2)]);
+    }
+
+    #[test]
+    fn compaction_matches_columns_by_field_id_in_a_table_that_maps_them_by_id() {
+        use ::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+        use arrow_array::Int64Array;
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int64Type;
+        for ids in [true, false] {
+            let record = st(&[("a", DataType::Str)]);
+            let table = row_tracking_table(
+                &record,
+                json!({"delta.enableRowTracking": "true",
+                       "delta.columnMapping.mode": "id", "delta.columnMapping.maxColumnId": "1",
+                       "delta.rowTracking.materializedRowIdColumnName": "_row_id",
+                       "delta.rowTracking.materializedRowCommitVersionColumnName": "_row_version"}),
+            );
+            let mut actions = table.commit(0).unwrap();
+            for action in &mut actions {
+                if let Some(p) = action.get_mut("protocol") {
+                    *p = json!({"minReaderVersion": 3, "minWriterVersion": 7, "readerFeatures": ["columnMapping"],
+                                "writerFeatures": ["columnMapping", "domainMetadata", "rowTracking"]});
+                }
+                if let Some(m) = action.get_mut("metaData") {
+                    let a = json!({"name": "a", "type": "string", "nullable": true, "metadata": {
+                        "delta.columnMapping.id": 1, "delta.columnMapping.physicalName": "a"}});
+                    m["schemaString"] = json!(json!({"type": "struct", "fields": [a]}).to_string());
+                }
+            }
+            // Another writer has the table map its columns by id.
+            actions.retain(|a| a.get("protocol").or(a.get("metaData")).is_some());
+            table.put(1, &actions);
+            let mut committer = table.open(&record, &[]).unwrap();
+            committer.rewrites = Some(Rewrites {
+                options: crate::io::settings::Compression::Snappy.into(),
+                file_bytes: 1 << 20,
+            });
+            // Another writer names column `a` otherwise in its files, and one of its rows keeps an earlier id.
+            for (value, row_id) in [("x", Some(3)), ("y", None)] {
+                let id: std::collections::HashMap<_, _> = (ids
+                    .then(|| (PARQUET_FIELD_ID_META_KEY.to_string(), "1".to_string())))
+                .into_iter()
+                .collect();
+                let batch = RecordBatch::try_new(
+                    Arc::new(ArrowSchema::new(vec![
+                        Field::new("other", Arrow::Utf8, true).with_metadata(id),
+                        Field::new("_row_id", Arrow::Int64, true),
+                    ])),
+                    vec![
+                        Arc::new(StringArray::from(vec![value])),
+                        Arc::new(Int64Array::from(vec![row_id])),
+                    ],
+                )
+                .unwrap();
+                committer
+                    .commit(&[written_batch(&table, &committer, None, &batch)])
+                    .unwrap();
+            }
+            (committer.snapshot).checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+            let version = committer.snapshot.version;
+            let compacted = compact(&committer, Maintenance::Daily);
+            if !ids {
+                let why = compacted.unwrap_err();
+                assert!(why.contains("a file's field other carries no field id"), "{why}");
+                assert!(table.commit(version + 1).is_none());
+                continue;
+            }
+            assert_eq!(compacted, Ok(1));
+            let actions = table.commit(version + 1).unwrap();
+            let path = Path::from(format!("tbl/{}", adds(&actions)[0]["path"].as_str().unwrap()));
+            let bytes = (table.runtime)
+                .block_on(async { table.store.inner.get(&path).await.unwrap().bytes().await })
+                .unwrap();
+            let mut rows = Vec::new();
+            for batch in ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
+                .unwrap()
+                .build()
+                .unwrap()
+            {
+                let batch = batch.unwrap();
+                let (a, id) = (
+                    batch.column_by_name("a").unwrap(),
+                    batch.column_by_name("_row_id").unwrap(),
+                );
+                for row in 0..batch.num_rows() {
+                    rows.push((
+                        a.as_string::<i32>().value(row).to_string(),
+                        id.as_primitive::<Int64Type>().value(row),
+                    ));
+                }
+            }
+            rows.sort();
+            // The high-water mark is 9, so the second commit's row has id 11.
+            assert_eq!(rows, [("x".to_string(), 3), ("y".to_string(), 11)]);
+        }
     }
 
     #[test]

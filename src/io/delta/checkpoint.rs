@@ -30,7 +30,6 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type};
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Int32Array, Int64Array, ListArray, MapArray, RecordBatch, StringArray, StructArray,
-    new_null_array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema};
@@ -410,13 +409,9 @@ impl Out {
 /// lacks is dropped, as the protocol says to ignore a field not recognized
 /// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#protocol-evolution).
 fn conformed(batch: &RecordBatch, schema: Arc<ArrowSchema>) -> Result<RecordBatch, String> {
-    let columns = (schema.fields().iter())
-        .map(|field| match batch.column_by_name(field.name()) {
-            Some(column) => conform(column, field.data_type()),
-            None => Ok(new_null_array(field.data_type(), batch.num_rows())),
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    RecordBatch::try_new(schema, columns).map_err(|e| format!("a checkpoint's rows: {e}"))
+    let rows: ArrayRef = Arc::new(StructArray::from(batch.clone()));
+    let conformed = conform(&rows, &Arrow::Struct(schema.fields().clone()))?;
+    Ok(RecordBatch::from(conformed.as_struct()))
 }
 
 /// Returns `array` as a column of type `to`. Fields are matched by name. A struct field `array` lacks is filled with
