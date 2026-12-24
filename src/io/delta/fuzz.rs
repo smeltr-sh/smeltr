@@ -1965,6 +1965,10 @@ impl Run {
                 refused = true;
             }
         }
+        // Every file is then full-size, and compacted only for its deleted rows.
+        if features.contains(&json!("deletionVectors")) && self.apart.chance(4) {
+            metadata["configuration"]["delta.targetFileSize"] = json!("1");
+        }
         if features.contains(&json!("rowTracking")) {
             match self.rng.below(3) {
                 0 => {}

@@ -1,9 +1,9 @@
-//! Compaction, as every table format does it: which of a table's small data files to rewrite together, and the rewrite
+//! Compaction, as every table format does it: which of a table's data files to rewrite together, and the rewrite
 //! itself. A rewrite reads the files, leaves out their deleted rows, fills in the row lineage their rows inherit,
 //! conforms their columns to the table's, and writes the rows through the destination's own Parquet writer. It reads
-//! sorted files side by side, a row group of each at a time, and merges them into one sorted file (`io::sort`). It reads
-//! any others one after another. Each format finds the files, reads their deletes and commits the files that replace
-//! them. A table source reads its data files the same way ([`Reading`]) and rewrites none.
+//! sorted files side by side, a row group of each at a time, and merges them into one sorted file (`io::sort`). It
+//! reads any others one after another. Each format finds the files, reads their deletes and commits the files that
+//! replace them. A table source reads its data files the same way ([`Reading`]) and rewrites none.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -33,8 +33,8 @@ use crate::memory_bank::{MemoryAccount, MemoryGrant};
 /// add up to more. `files` gives each one's partition, size in bytes and name. A file under three quarters of the
 /// target is small, as in Iceberg's own compaction
 /// (https://iceberg.apache.org/docs/latest/maintenance/#compact-data-files). A partition's small files are rewritten
-/// once they add up to the target or, on the daily run, once there are as many as `fewest` says for it. The daily run
-/// also rewrites each file that is `worn`, of any size and even alone.
+/// once they add up to the target or, on the daily run, once there are as many as `fewest` says for it. A file that is
+/// `worn` is rewritten too, of any size and even alone.
 pub(crate) fn rewrites<P: Ord, F>(
     files: impl IntoIterator<Item = (P, u64, F)>,
     target: u64,
@@ -42,16 +42,16 @@ pub(crate) fn rewrites<P: Ord, F>(
     fewest: impl Fn(&P) -> usize,
     worn: impl Fn(&F) -> bool,
 ) -> Vec<Vec<F>> {
+    let small = target / 4 * 3;
     let mut candidates: BTreeMap<P, Vec<(u64, F)>> = BTreeMap::new();
     for (partition, bytes, file) in files {
-        if bytes < target / 4 * 3 || maintenance == Maintenance::Daily && worn(&file) {
+        if bytes < small || worn(&file) {
             candidates.entry(partition).or_default().push((bytes, file));
         }
     }
     let mut groups = Vec::new();
     for (partition, mut files) in candidates {
         let fewest = fewest(&partition);
-        let enough = |group: &[F]| group.len() >= fewest || group.iter().any(&worn);
         if maintenance == Maintenance::Hourly && files.iter().map(|(bytes, _)| bytes).sum::<u64>() < target {
             continue;
         }
@@ -59,25 +59,27 @@ pub(crate) fn rewrites<P: Ord, F>(
         let mut group: Vec<F> = Vec::new();
         let mut filled = 0;
         for (bytes, file) in files {
-            if filled + bytes > target && enough(&group) {
+            // A file that is not small is here because it is worn, so it makes a group alone.
+            let alone = group.len() == 1 && filled >= small;
+            if filled + bytes > target && (group.len() >= fewest || alone) {
                 groups.push(std::mem::take(&mut group));
                 filled = 0;
             }
             filled += bytes;
             group.push(file);
         }
-        if enough(&group) {
+        if group.len() >= fewest || group.iter().any(&worn) {
             groups.push(group);
         }
     }
     groups
 }
 
-/// Whether a file that has lost `deleted` of its `rows` is worth rewriting for that alone: once more than 5% are
-/// deleted, as in Delta's own compaction
+/// Whether the `maintenance` run rewrites a file that has lost `deleted` of its `rows`. Only the daily run does, once
+/// more than 5% are deleted, as in Delta's own compaction
 /// (https://github.com/delta-io/delta/blob/master/spark/src/main/scala/org/apache/spark/sql/delta/sources/DeltaSQLConf.scala).
-pub(crate) fn worn(deleted: i64, rows: i64) -> bool {
-    deleted > rows / 20
+pub(crate) fn worn(maintenance: Maintenance, deleted: i64, rows: i64) -> bool {
+    maintenance == Maintenance::Daily && deleted > rows / 20
 }
 
 /// How a file's column is found among the table's, and what a column the file lacks reads as: the value `initial`
@@ -671,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worn_file_of_any_size_is_rewritten_daily_even_alone() {
+    fn a_worn_file_of_any_size_is_rewritten_even_alone() {
         let worn = |file: &&str| file.starts_with("worn");
         let files = [
             ("a", 200, "worn large"),
@@ -682,6 +684,9 @@ mod tests {
             ("c", 10, "small 1"),
             ("c", 5, "small 2"),
             ("c", 90, "worn 2"),
+            // A small file that is worn waits for the next one, as any small file does.
+            ("d", 40, "worn 3"),
+            ("d", 70, "small 3"),
         ];
         assert_eq!(
             rewrites(files, 100, Maintenance::Daily, |_| 2, worn),
@@ -689,18 +694,19 @@ mod tests {
                 vec!["worn large"],
                 vec!["worn small"],
                 vec!["small 2", "small 1", "worn 1"],
-                vec!["worn 2"]
+                vec!["worn 2"],
+                vec!["worn 3", "small 3"]
             ]
         );
-        let hourly = rewrites(files, 100, Maintenance::Hourly, |_| 2, worn);
-        assert!(
-            hourly.is_empty(),
-            "{hourly:?}: no partition's small files fill the target"
+        // Where no file is small, each worn file is rewritten alone.
+        assert_eq!(
+            rewrites(files, 1, Maintenance::Daily, |_| 2, worn),
+            [["worn large"], ["worn small"], ["worn 1"], ["worn 2"], ["worn 3"]]
         );
     }
 
     #[test]
-    fn a_file_is_worn_once_more_than_5_percent_of_its_rows_are_deleted() {
+    fn a_file_is_worn_daily_once_more_than_5_percent_of_its_rows_are_deleted() {
         for (deleted, rows, expected) in [
             (5, 100, false),
             (6, 100, true),
@@ -708,7 +714,9 @@ mod tests {
             (1, 19, true),
             (0, 1, false),
         ] {
-            assert_eq!(worn(deleted, rows), expected, "{deleted} of {rows}");
+            let worn = |maintenance| worn(maintenance, deleted, rows);
+            assert_eq!(worn(Maintenance::Daily), expected, "{deleted} of {rows}");
+            assert!(!worn(Maintenance::Hourly), "{deleted} of {rows}");
         }
     }
 

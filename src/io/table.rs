@@ -132,7 +132,7 @@ pub enum Literal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Maintenance {
     /// Does what Hourly does. It also removes orphan files. It rewrites any partition's small files once
-    /// there are two.
+    /// there are two, and any file with more than 5% of its rows deleted.
     Daily,
     /// Expires what the table's retention lets go. It rewrites a partition's small files once they add up to the
     /// table's target file size.

@@ -3959,7 +3959,9 @@ mod tests {
         assert_eq!(table.commit(version + 3), None);
 
         let deleted = json!({"cardinality": 3});
-        let of = |key: &str, stats: Value| super::compact::worn(&json!({"deletionVector": deleted, key: stats}));
+        let of = |key: &str, stats: Value| {
+            super::compact::worn(Maintenance::Daily, &json!({"deletionVector": deleted, key: stats}))
+        };
         assert!(of("stats", json!("{\"numRecords\":40}")) && !of("stats", json!("{\"numRecords\":60}")));
         assert!(of("stats_parsed", json!({"numRecords": 40})) && !of("stats_parsed", json!({"numRecords": 60})));
         assert!(!of("stats", json!("{}")), "a file whose rows are not known");
