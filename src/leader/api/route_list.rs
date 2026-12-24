@@ -4,7 +4,7 @@
 //! ```mermaid
 //! flowchart LR
 //!   L["route list<br/>(path, method, what it does, handler)"] --> R[the leader's router]
-//!   L --> A["the AI agent's catalog,<br/>without the public routes"]
+//!   L --> A["the AI agent's catalog,<br/>without the public routes and the uploads"]
 //!   L --> O["website/src/lib/openapi.json"] --> W[the website's API reference]
 //! ```
 //!
@@ -234,7 +234,7 @@ impl<S: Clone + Send + Sync + 'static> Methods<S> {
         self.on(Method::DELETE, summary, note, handler)
     }
 
-    /// Takes a request body of up to `bytes`.
+    /// Takes a request body of up to `bytes`, for the methods added before it.
     pub(crate) fn up_to(mut self, bytes: usize) -> Self {
         self.router = self.router.layer(DefaultBodyLimit::max(bytes));
         self

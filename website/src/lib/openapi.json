@@ -5521,7 +5521,7 @@
     },
     "/api/areas/{area}/moves": {
       "post": {
-        "description": "Name a work branch in `branch`. Main cannot be edited directly. Preview the move first, because an object of the other area with the same ID is replaced. You need Editor in both areas. `to` is `shared` or a worker group's ID. The objects that the move needs go with it, but tests do not. `also` lists more objects to move, each with a `part` and an `id`. To choose exactly what goes with the object, such as its tests, list each one in `ticked`. A choice that leaves something broken is refused with 409.",
+        "description": "Name a work branch in `branch`. Main cannot be edited directly. Preview the move first, because an object of the other area with the same ID is replaced. You need Editor in both areas. `to` is `shared` or a worker group's ID. The objects that the move needs go with it. Tests do not, unless you move their sample. `also` lists more objects to move, each with a `part` and an `id`. To choose exactly what goes with the object, such as its tests, list each one in `ticked`. A choice that leaves something broken is refused with 409.",
         "parameters": [
           {
             "in": "path",
