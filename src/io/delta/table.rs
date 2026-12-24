@@ -399,7 +399,6 @@ impl Committer for DeltaCommitter {
         self.txn_version += 1;
         let now = now_millis();
         let version = self.snapshot.version + 1;
-        let mut high_water_mark = high_water_mark(&self.snapshot).map_err(CommitError::Transient)?;
         let mut commit_info = self.snapshot.commit_info(now, "WRITE");
         commit_info["operationParameters"] = json!({"mode": "Append"});
         commit_info["isBlindAppend"] = json!(true);
@@ -425,24 +424,11 @@ impl Committer for DeltaCommitter {
         if let Some(raised) = &raised {
             lines.push(line("metaData", &raised.metadata));
         }
-        for file in files {
-            let mut add =
-                add_action(&self.root, &self.snapshot, &self.schema, file, now).map_err(CommitError::Transient)?;
-            if let Some(high) = &mut high_water_mark {
-                add["baseRowId"] = json!(*high + 1);
-                add["defaultRowCommitVersion"] = json!(version);
-                *high += file.record_count as i64;
-            }
-            lines.push(line("add", &add));
-        }
-        if let Some(high) = high_water_mark {
-            let domain = DomainMetadata {
-                domain: ROW_TRACKING.into(),
-                configuration: json!({"rowIdHighWaterMark": high}).to_string(),
-                removed: false,
-            };
-            lines.push(line("domainMetadata", &domain));
-        }
+        let added = (files.iter())
+            .map(|file| add_action(&self.root, &self.snapshot, &self.schema, file, now, true))
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(CommitError::Transient)?;
+        lines.extend(add_lines(&self.snapshot, version, &added).map_err(CommitError::Transient)?);
         let actions = lines
             .iter()
             .map(|l| Action::parse(l))
@@ -740,14 +726,23 @@ impl DeltaCommitter {
     }
 }
 
-/// `file`'s add action, for the table `snapshot` shows, whose schema is `schema`, at `root`.
+/// A data file to add to the table, by its add action, which has no row ids until the commit ([`add_lines`]).
+struct Added {
+    action: Value,
+    bytes: u64,
+    rows: u64,
+}
+
+/// Returns `file` as an [`Added`] for the table at `root`, which `snapshot` shows and whose schema is `schema`.
+/// `data_change` says whether its rows are new to the table.
 fn add_action(
     root: &Location,
     snapshot: &Snapshot,
     schema: &StructType,
     file: &DataFile,
     now: i64,
-) -> Result<Value, String> {
+    data_change: bool,
+) -> Result<Added, String> {
     let partition_values: Map<String, Value> = (file.partition.values.iter())
         .map(|(physical, text)| {
             let value = if text.is_empty() { Value::Null } else { json!(text) };
@@ -759,19 +754,52 @@ fn add_action(
         .strip_prefix(&root.key(""))
         .ok_or_else(|| format!("{} is not under the table's root", file.path))?
         .trim_start_matches('/');
-    let mut add = json!({
+    let mut action = json!({
         "path": uri_path(relative),
         "partitionValues": partition_values,
         "size": file.size_bytes,
         "modificationTime": now,
-        "dataChange": true,
+        "dataChange": data_change,
     });
     if let Some(metadata) = file.metadata.as_deref() {
         let clustering = clustering_columns(snapshot)?;
         let stats = stats(metadata, schema, &snapshot.metadata, &clustering, file.record_count);
-        add["stats"] = json!(stats.to_string());
+        action["stats"] = json!(stats.to_string());
     }
-    Ok(add)
+    Ok(Added {
+        action,
+        bytes: file.size_bytes,
+        rows: file.record_count,
+    })
+}
+
+/// The `add` line of each of `files`, for a commit at `version`. In a table that tracks rows, each file takes row ids of
+/// its own, and a last line raises the high-water mark.
+fn add_lines<'a>(
+    snapshot: &Snapshot,
+    version: i64,
+    files: impl IntoIterator<Item = &'a Added>,
+) -> Result<Vec<String>, String> {
+    let mut high_water_mark = high_water_mark(snapshot)?;
+    let mut lines = Vec::new();
+    for Added { action, rows, .. } in files {
+        let mut add = action.clone();
+        if let Some(high) = &mut high_water_mark {
+            add["baseRowId"] = json!(*high + 1);
+            add["defaultRowCommitVersion"] = json!(version);
+            *high += *rows as i64;
+        }
+        lines.push(line("add", &add));
+    }
+    if let Some(high) = high_water_mark {
+        let domain = DomainMetadata {
+            domain: ROW_TRACKING.into(),
+            configuration: json!({"rowIdHighWaterMark": high}).to_string(),
+            removed: false,
+        };
+        lines.push(line("domainMetadata", &domain));
+    }
+    Ok(lines)
 }
 
 /// The table as this worker maintains it (`TableChanges::maintain_table`). It keeps nothing the destination's writes
@@ -3305,7 +3333,7 @@ mod tests {
 
     /// `file`'s add action, as `committer` commits it.
     fn add(committer: &DeltaCommitter, file: &DataFile, now: i64) -> Result<Value, String> {
-        add_action(&committer.root, &committer.snapshot, &committer.schema, file, now)
+        add_action(&committer.root, &committer.snapshot, &committer.schema, file, now, true).map(|added| added.action)
     }
 
     /// A data file of `values` in column `a` under the table's root, as `committer` commits it.
@@ -3872,6 +3900,106 @@ mod tests {
         expected.sort();
         assert_eq!(removed, expected);
         assert_eq!(table.commit(version + 2), None, "partition a's files stay");
+    }
+
+    #[test]
+    fn groups_are_committed_together_until_their_files_add_up_to_the_target() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str), ("p", DataType::Str)]);
+        let mut committer = table.open(&record, &["p"]).unwrap();
+        let mut size = 0;
+        for p in ["a", "b", "c", "d", "e"] {
+            for v in ["x", "y"] {
+                let file = written_in(&table, &committer, Some(p), &[v]);
+                size = file.size_bytes;
+                committer.commit(&[file]).unwrap();
+            }
+        }
+        // Two partitions' new files, each larger than one of the files it replaces, add up to this.
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 2 * size as usize,
+        });
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        let version = committer.snapshot.version;
+
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(5));
+
+        let counts = |version: i64| {
+            let actions = table.commit(version)?;
+            let removed = actions.iter().filter(|a| a.get("remove").is_some()).count();
+            Some((removed, adds(&actions).len()))
+        };
+        assert_eq!(
+            [1, 2, 3, 4].map(|n| counts(version + n)),
+            [Some((4, 2)), Some((4, 2)), Some((2, 1)), None]
+        );
+    }
+
+    #[test]
+    fn files_committed_together_take_row_ids_of_their_own() {
+        let record = st(&[("a", DataType::Str)]);
+        let table = row_tracking_table(&record, json!({"delta.enableRowTracking": "true"}));
+        let mut committer = table.open(&record, &[]).unwrap();
+        let files = ["w", "x", "y", "z"].map(|v| written(&table, &committer, &[v]));
+        committer.commit(&files).unwrap();
+        // Two groups of two files, whose new files add up to this.
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 2 * files[0].size_bytes as usize,
+        });
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        let version = committer.snapshot.version;
+
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(2));
+
+        // The four rows took ids 10 to 13.
+        let actions = table.commit(version + 1).unwrap();
+        let ids: Vec<&Value> = adds(&actions).into_iter().map(|add| &add["baseRowId"]).collect();
+        assert_eq!(ids, [14, 16]);
+        assert_eq!(
+            action(&actions, "domainMetadata")["configuration"],
+            json!({"rowIdHighWaterMark": 17}).to_string()
+        );
+    }
+
+    #[test]
+    fn a_group_another_writer_changes_meanwhile_does_not_hold_back_those_committed_with_it() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str), ("p", DataType::Str)]);
+        let mut committer = table.open(&record, &["p"]).unwrap();
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 1 << 20,
+        });
+        let files = [("a", "x"), ("a", "y"), ("b", "x"), ("b", "y"), ("c", "x"), ("c", "y")]
+            .map(|(p, v)| written_in(&table, &committer, Some(p), &[v]));
+        committer.commit(&files).unwrap();
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        let version = committer.snapshot.version;
+        let maintainer = maintainer(&committer);
+        let mut fit = maintainer.read().unwrap();
+        // Another writer removes one of partition b's files once the maintainer has read the table.
+        let add = add(&committer, &files[2], 0).unwrap();
+        table.put(
+            version + 1,
+            &[json!({"remove": {"path": add["path"], "dataChange": true, "deletionTimestamp": 1}})],
+        );
+
+        assert_eq!(maintainer.compact(&mut fit, Maintenance::Daily), Ok(2));
+
+        let actions = table.commit(version + 2).unwrap();
+        let partitions: Vec<&Value> = (adds(&actions).into_iter())
+            .map(|add| &add["partitionValues"]["p"])
+            .collect();
+        assert_eq!(partitions, ["a", "c"], "only partition b's files stay");
+        assert_eq!(table.commit(version + 3), None);
     }
 
     #[test]
