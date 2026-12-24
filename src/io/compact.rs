@@ -558,10 +558,11 @@ impl<K> Opened<'_, K> {
 
 impl Rewrite<'_> {
     /// Writes the rows of `inputs` to new files, each through a writer from `writer`. `inputs` gives each input as the
-    /// rewrite comes to it, with which of its rows to keep ([`Reading::kept`]), and `added` gives what the table's format
-    /// adds for a file written. Merged inputs make files of one size, as near to the target as an even split gives.
-    /// Inputs read one after another make one file or, when the writer sorts its rows, a file for each row group, so that
-    /// each is sorted as a whole. Err when an input cannot be read or conformed, or a file cannot be written.
+    /// rewrite comes to it, with which of its rows to keep ([`Reading::kept`]), and `added` gives what the table's
+    /// format adds for a file written. A file ends once it reaches twice the target size. Merged inputs make files of
+    /// one size, as near to the target as an even split gives. Inputs read one after another make one file, or several
+    /// when it would pass that limit. When the writer sorts its rows, they make a file for each row group, so that each
+    /// is sorted as a whole. Err when an input cannot be read or conformed, or a file cannot be written.
     pub(crate) fn write<A, K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>>(
         &self,
         mut inputs: impl Iterator<Item = Result<(Input, K), String>>,
@@ -1914,6 +1915,17 @@ mod tests {
         target: u64,
         sorted_file_cluster_bytes: Option<usize>,
     ) -> Result<(Rewritten<RewrittenFile>, usize), String> {
+        try_rewrite_of(objects, inputs, target, sorted_file_cluster_bytes, RowOrder::Merged)
+    }
+
+    /// [`try_cluster_of`], which merges the inputs or, with [`RowOrder::AsWritten`], reads them one after another.
+    fn try_rewrite_of(
+        objects: &Objects,
+        inputs: &[Input],
+        target: u64,
+        sorted_file_cluster_bytes: Option<usize>,
+        order: RowOrder,
+    ) -> Result<(Rewritten<RewrittenFile>, usize), String> {
         let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
         let sorter = Sorter::new(&crate::io::sort::tests::ascending(1, &["v"]), &schema).unwrap();
         let rewrite = Rewrite {
@@ -1923,7 +1935,7 @@ mod tests {
             by: &By::Name {
                 initial: HashMap::new(),
             },
-            sorter: Some(&sorter),
+            sorter: Some(&sorter).filter(|_| order == RowOrder::Merged),
             target,
             sorted_file_cluster_bytes,
             subject: "lake",
@@ -2030,7 +2042,7 @@ mod tests {
     }
 
     #[test]
-    fn no_file_of_a_merge_grows_far_past_the_target_when_its_rows_take_more_bytes_than_in_the_inputs() {
+    fn no_file_of_a_rewrite_grows_far_past_the_target_when_its_rows_take_more_bytes_than_in_the_inputs() {
         let objects = objects();
         // Consecutive numbers take almost no bytes as differences, and the merge writes them whole.
         let options = parquet::file::properties::WriterProperties::builder()
@@ -2052,12 +2064,14 @@ mod tests {
             .collect();
         let target = 2 << 20;
         assert!(inputs.iter().map(|input| input.size).sum::<u64>() < target);
-        let (written, _) = merge_of(&objects, &inputs, target);
-        assert_eq!(written.files.iter().map(|file| file.rows).sum::<u64>(), 4_000_000);
-        assert!(written.bytes > 6 * target, "{} bytes", written.bytes);
-        // A file ends with the row group that fills it, of about 1 MiB.
-        let largest = written.files.iter().map(|file| file.size).max().unwrap();
-        assert!(largest < 2 * target + (2 << 20), "{largest} bytes");
+        for order in [RowOrder::Merged, RowOrder::AsWritten] {
+            let (written, _) = try_rewrite_of(&objects, &inputs, target, None, order).unwrap();
+            assert_eq!(written.files.iter().map(|file| file.rows).sum::<u64>(), 4_000_000);
+            assert!(written.bytes > 6 * target, "{order:?}: {} bytes", written.bytes);
+            // A file ends with the row group that fills it, of about 1 MiB.
+            let largest = written.files.iter().map(|file| file.size).max().unwrap();
+            assert!(largest < 2 * target + (2 << 20), "{order:?}: {largest} bytes");
+        }
     }
 
     #[test]

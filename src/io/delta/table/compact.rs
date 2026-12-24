@@ -1,7 +1,7 @@
 //! Compaction of a Delta table. The table's assigned worker takes the live files from its newest checkpoint, and
-//! rewrites each group of a partition's files (`compact::rewrites`) into one file without the rows their deletion
-//! vectors delete. A row keeps its row id and commit version when the table tracks rows: the new file holds them in the
-//! table's materialized columns.
+//! rewrites each group of a partition's files (`compact::rewrites`) without the rows their deletion vectors delete. A
+//! group becomes one file, or several when one file would pass twice the target file size. A row keeps its row id and
+//! commit version when the table tracks rows: the new file has them in the table's materialized columns.
 //!
 //! Groups are committed together, their new files in place of the files they replace, as data the table already had
 //! (`dataChange` false). Before each commit the log is read since the checkpoint, and a group another writer removed or
@@ -65,6 +65,7 @@ impl DeltaMaintainer {
         let target = (fit.snapshot.metadata.property("delta.targetFileSize"))
             .and_then(size_bytes)
             .unwrap_or(*file_bytes) as u64;
+        let read_at = checkpoint.version;
         reads_changes(&fit.snapshot.protocol, &fit.schema)?;
         let LiveFiles { files, held } = self.live_files(fit, checkpoint)?;
         let files = (files.into_iter()).map(|(live, add)| {
@@ -74,11 +75,12 @@ impl DeltaMaintainer {
         let worn = |(_, add): &(Live, Value)| worn(maintenance, add);
         let groups = compact::rewrites(files, target, maintenance, |_| RowOrder::AsWritten, worn);
         let rewrite = |fit: &mut Fit, group: &[(Live, Value)]| {
-            // Another writer may have changed the table into one this writer does not support since the last commit.
-            fits(&fit.snapshot)?;
+            // Another writer may have changed the table since the last commit.
+            unmoved(fit, read_at)?;
             self.rewrite(fit, group, options, target)
         };
-        let rewritten = compact::run(fit, groups, target, worn, rewrite, |fit, batch| self.commit(fit, batch));
+        let commit = |fit: &mut Fit, batch| self.commit(fit, batch, read_at);
+        let rewritten = compact::run(fit, groups, target, worn, rewrite, commit);
         // The live files are given back only once every group is rewritten or skipped.
         drop(held);
         rewritten
@@ -111,7 +113,7 @@ impl DeltaMaintainer {
         Ok(changed)
     }
 
-    /// Rewrites `group`, whose files each come with their add action, into one file.
+    /// Rewrites `group`, whose files each come with their add action.
     fn rewrite(
         &self,
         fit: &Fit,
@@ -178,12 +180,13 @@ impl DeltaMaintainer {
         })
     }
 
-    /// Commits `batch` in one commit, leaving out each replacement whose files another writer changed first. Returns
-    /// how many of `batch` were committed.
-    fn commit(&self, fit: &mut Fit, mut batch: Vec<Replacement>) -> Result<usize, String> {
+    /// Commits `batch`, whose files were read from the checkpoint at version `read_at`, in one commit. Leaves out each
+    /// replacement whose files another writer changed first. Returns how many of `batch` were committed.
+    fn commit(&self, fit: &mut Fit, mut batch: Vec<Replacement>, read_at: i64) -> Result<usize, String> {
         let mut retry = Retry::new(Instant::now(), self.log.stall_after());
         while !batch.is_empty() {
             fit.advance(&self.log)?;
+            unmoved(fit, read_at)?;
             let changed = self.changed(fit)?;
             batch.retain(|r| r.replaced.iter().all(|(live, _)| !changed.contains(&live.path)));
             if batch.is_empty() || self.commit_together(fit, &batch)? {
@@ -230,6 +233,16 @@ impl DeltaMaintainer {
         fit.snapshot.committed(actions);
         Ok(true)
     }
+}
+
+/// Err when a run that read its files from the checkpoint at version `read_at` must stop: this writer does not support
+/// the table `fit` shows, or `fit` was read again from a later checkpoint. The commits since the later checkpoint do not
+/// show every change to the run's files, so a commit could bring back rows another writer deleted.
+fn unmoved(fit: &Fit, read_at: i64) -> Result<(), String> {
+    if fit.snapshot.checkpoint.as_ref().map(|c| c.version) != Some(read_at) {
+        return Err("another writer wrote a newer checkpoint during the run".to_string());
+    }
+    fits(&fit.snapshot)
 }
 
 /// Whether the `maintenance` run rewrites the file that the add action `add` adds, for the rows the file has lost

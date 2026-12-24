@@ -1739,6 +1739,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_snapshot_behind_a_cleaned_up_commit_reads_the_later_checkpoint_though_commits_after_it_remain() {
+        let (_, log) = table();
+        create(&log, &[], &["a0"]);
+        let mut behind = load(&log);
+        ours(&log, 1, &["a1"]);
+        ours(&log, 2, &["a2"]);
+        ours(&log, 3, &["a3"]);
+        write(&log, &load(&log)).unwrap();
+        log.delete(&commit_name(1)).unwrap();
+
+        assert_eq!(behind.advance(&log), Ok(3));
+        assert_eq!((behind.version, behind.our_version()), (3, Some(3)));
+    }
+
+    #[test]
     fn a_file_action_of_the_wrong_type_is_refused() {
         let value = json!({"path": 5});
         let schema = checkpoint_schema();

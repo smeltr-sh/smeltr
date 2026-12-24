@@ -1,8 +1,9 @@
 //! Compaction of an Iceberg table. The table's assigned worker reads the live data files of its current snapshot that
 //! its default spec partitions, and the delete files that apply to them, as the spec's scan planning says. It rewrites
 //! groups of a partition's files (`compact::rewrites`) without their deleted rows. Without a sort order, each group
-//! becomes one file. With one, files marked with it are merged into files that are each in that order, and in order from
-//! one to the next, and the others are sorted into one or more files, which a later run merges.
+//! becomes one file, or several when one file would pass twice the target file size. With one, files marked with it are
+//! merged into files that are each in that order, and in order from one to the next, and the others are sorted into one
+//! or more files, which a later run merges.
 //!
 //! Groups are committed together, in a `replace` snapshot that deletes the replaced files, and the deletion vectors and
 //! position delete files that name only them. A new file takes the data sequence number of the snapshot it read, so a

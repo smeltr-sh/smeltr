@@ -4329,6 +4329,43 @@ mod tests {
         assert_eq!(table.commit(version + 2), None);
     }
 
+    /// Another writer deletes rows after a run read the table, writes a checkpoint, and removes the delete's commit from
+    /// the log.
+    #[test]
+    fn compaction_commits_nothing_once_the_table_is_read_from_a_later_checkpoint() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str)]);
+        let mut committer = table.open(&record, &[]).unwrap();
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 1 << 20,
+        });
+        let files = [written(&table, &committer, &["x"]), written(&table, &committer, &["y"])];
+        for file in &files {
+            committer.commit(std::slice::from_ref(file)).unwrap();
+        }
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        let maintainer = maintainer(&committer);
+        let mut fit = maintainer.read().unwrap();
+
+        let deleted = committer.snapshot.version + 1;
+        let add = add(&committer, &files[0], 0).unwrap();
+        table.put(
+            deleted,
+            &[json!({"remove": {"path": add["path"], "dataChange": true, "deletionTimestamp": 1}})],
+        );
+        let theirs = Snapshot::load(&committer.log, "theirs").unwrap().unwrap();
+        checkpoint::write(&committer.log, &theirs).unwrap();
+        committer.log.delete(&commit_name(deleted)).unwrap();
+
+        maintainer.compact(&mut fit, Maintenance::Daily).unwrap_err();
+        assert_eq!(table.commit(deleted + 1), None);
+        // The next run starts from the later checkpoint, which has one file left.
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(0));
+    }
+
     #[test]
     fn a_checkpoint_that_fails_fails_no_commit() {
         let table = Table::new();
