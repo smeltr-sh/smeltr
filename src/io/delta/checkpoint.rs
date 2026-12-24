@@ -38,6 +38,7 @@ use parquet::basic::Compression;
 use parquet::errors::ParquetError;
 use parquet::file::properties::WriterProperties;
 use roaring::RoaringTreemap;
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use tokio_util::bytes::Bytes;
 
@@ -485,27 +486,21 @@ fn typed_partition_values(adds: &StructArray, partitions: &Fields) -> Result<Arr
     )))
 }
 
-/// The statistics of each of `adds` as `field`. An add with a statistic that cannot be read as its column's type has
-/// only its row count, which the protocol requires for a file with a deletion vector.
+/// The statistics of each of `adds` as `field`. A statistic that cannot be read as its column's type is null, and so are
+/// all of an add's when they are no JSON.
 fn typed_stats(adds: &StructArray, field: &FieldRef) -> Result<ArrayRef, String> {
     let texts = adds
         .column_by_name("stats")
         .expect("a field of an add")
         .as_string::<i32>();
+    let rows: Vec<String> = (texts.iter())
+        .map(|text| {
+            let stats = text.filter(|text| serde_json::from_str::<IgnoredAny>(text).is_ok());
+            format!("{{\"stats_parsed\":{}}}", stats.unwrap_or("null"))
+        })
+        .collect();
     let schema = Arc::new(ArrowSchema::new(vec![field.clone()]));
-    let row = |stats: &str| format!("{{\"stats_parsed\":{stats}}}");
-    let read = |rows: &[String]| from_json(rows, schema.clone());
-    let mut rows: Vec<String> = texts.iter().map(|text| row(text.unwrap_or("null"))).collect();
-    let typed = read(&rows).or_else(|_| {
-        for (at, text) in rows.iter_mut().enumerate() {
-            if read(std::slice::from_ref(text)).is_err() {
-                let stats: Value = serde_json::from_str(texts.value(at)).unwrap_or_default();
-                *text = row(&json!({"numRecords": stats["numRecords"].as_i64()}).to_string());
-            }
-        }
-        read(&rows)
-    })?;
-    Ok(typed.column(0).clone())
+    Ok(from_json(&rows, schema, true)?.column(0).clone())
 }
 
 /// Returns `conformed`, the actions of `batch`, with `stats` filled in for each `add` that has only `stats_parsed`.
@@ -542,20 +537,9 @@ fn by_name() -> By {
 /// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#protocol-evolution).
 fn conformed(batch: &RecordBatch, schema: Arc<ArrowSchema>) -> Result<RecordBatch, String> {
     let rows: ArrayRef = Arc::new(StructArray::from(batch.clone()));
-    let conformed = conform(&rows, &Arrow::Struct(schema.fields().clone()))?;
+    let to = Arrow::Struct(schema.fields().clone());
+    let conformed = compact::conform(&rows, &to, &by_name(), &compact::cast)?;
     Ok(RecordBatch::from(conformed.as_struct()))
-}
-
-/// Returns `array` as a column of type `to`. Fields are matched by name. A struct field `array` lacks is filled with
-/// null, and one `to` lacks is dropped. Any other type is converted through its JSON. Err when that conversion fails.
-fn conform(array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
-    compact::conform(array, to, &by_name(), &|array: &ArrayRef, to: &Arrow| {
-        let rows: Vec<String> = (to_text(array, true)?.iter())
-            .map(|text| format!("{{\"value\":{}}}", text.as_deref().unwrap_or("null")))
-            .collect();
-        let schema = ArrowSchema::new(vec![Field::new("value", to.clone(), true)]);
-        Ok(from_json(&rows, Arc::new(schema))?.column(0).clone())
-    })
 }
 
 /// An action as a row's JSON.
@@ -585,17 +569,20 @@ impl Rows {
     }
 
     fn take(&mut self) -> Result<RecordBatch, String> {
-        from_json(&std::mem::take(&mut self.rows), checkpoint_schema())
+        from_json(&std::mem::take(&mut self.rows), checkpoint_schema(), false)
     }
 }
 
-/// `rows`, each a JSON object, as columns of `schema`. A key `schema` does not name is left out.
-fn from_json(rows: &[String], schema: Arc<ArrowSchema>) -> Result<RecordBatch, String> {
+/// `rows`, each a JSON object, as columns of `schema`. A key `schema` does not name is left out. A value that cannot be
+/// read as its column's type is null when `lenient`, and Err otherwise.
+fn from_json(rows: &[String], schema: Arc<ArrowSchema>, lenient: bool) -> Result<RecordBatch, String> {
     let wrong = |e: ArrowError| format!("an action is not what the protocol says it is: {e}");
     if rows.is_empty() {
         return Ok(RecordBatch::new_empty(schema));
     }
-    let reader = ReaderBuilder::new(schema).with_batch_size(rows.len());
+    let reader = ReaderBuilder::new(schema)
+        .with_batch_size(rows.len())
+        .with_ignore_type_conflicts(lenient);
     let mut decoder = reader.build_decoder().map_err(wrong)?;
     for row in rows {
         decoder.decode(row.as_bytes()).map_err(wrong)?;
@@ -955,7 +942,7 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use arrow_array::builder::{ListBuilder, StringBuilder};
-    use arrow_array::{Date32Array, Decimal128Array, Int32Array, Int64Array, TimestampMillisecondArray};
+    use arrow_array::{BinaryArray, Date32Array, Decimal128Array, Int32Array, Int64Array, TimestampMillisecondArray};
     use arrow_buffer::NullBuffer;
     use futures_util::StreamExt;
     use object_store::path::Path;
@@ -1717,7 +1704,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_file_with_a_statistic_or_partition_value_not_of_its_columns_type_keeps_its_row_count() {
+    fn a_statistic_or_partition_value_not_of_its_columns_type_leaves_only_that_one_out() {
         let (_, log) = table();
         let mut wrong = typed_statistics();
         wrong["maxValues"]["col-at"] = json!("yesterday");
@@ -1725,14 +1712,19 @@ pub(crate) mod tests {
         undated["add"]["partitionValues"]["col-day"] = json!("someday");
         let stats = typed_statistics();
         let config = [("delta.checkpoint.writeStatsAsStruct", "true")];
-        create_typed(&log, &config, &[add_with("right", Some(&stats)), undated]);
+        let mut no_json = add_with("no json", None);
+        no_json["add"]["stats"] = json!("{\"numRecords\":3");
+        create_typed(&log, &config, &[add_with("right", Some(&stats)), undated, no_json]);
 
         let checkpoint = write(&log, &load(&log)).unwrap();
 
         let rows = file_rows(&log, &checkpoint);
         let adds: Vec<&Value> = rows.iter().filter_map(|row| row.get("add")).collect();
         assert_eq!(adds[0]["stats_parsed"], stats);
-        assert_eq!(adds[1]["stats_parsed"], json!({"numRecords": 3}));
+        let mut kept = stats.clone();
+        kept["maxValues"].as_object_mut().unwrap().remove("col-at");
+        assert_eq!(adds[1]["stats_parsed"], kept);
+        assert_eq!(adds[2].get("stats_parsed"), None);
         assert_eq!(adds[1]["partitionValues_parsed"], json!({}));
         assert_eq!(adds[1]["stats"], json!(wrong.to_string()));
     }
@@ -1781,6 +1773,35 @@ pub(crate) mod tests {
         let add = json!({"size": 3, "path": "p0", "stats": stats});
         assert_eq!(live, [(3, add.clone())]);
         assert_eq!(file_rows(&log, &carried).last(), Some(&json!({"add": add})));
+    }
+
+    #[test]
+    fn a_checkpoints_path_not_marked_as_text_is_read_as_text_and_one_that_is_no_text_is_refused() {
+        for (path, read) in [(&b"p0"[..], Some("p0")), (&b"\xff"[..], None)] {
+            let (_, log) = table();
+            create(&log, &[], &[]);
+            let adds: Vec<(&str, ArrayRef)> = vec![
+                ("size", Arc::new(Int64Array::from(vec![3]))),
+                ("path", Arc::new(BinaryArray::from(vec![path]))),
+            ];
+            let adds: ArrayRef = Arc::new(StructArray::try_from(adds).unwrap());
+            let theirs = RecordBatch::try_from_iter([("add", adds)]).unwrap();
+            let mut snapshot = load(&log);
+            snapshot.checkpointed(Checkpoint {
+                version: 0,
+                files: vec![put_batch(&log, "theirs.parquet", &theirs)],
+                sidecars: Vec::new(),
+            });
+
+            let mut paths = Vec::new();
+            let done = for_each_live(&log, &snapshot, |file, _| {
+                paths.push(file.path);
+                Ok(())
+            });
+
+            assert_eq!(done.is_ok(), read.is_some(), "{done:?}");
+            assert_eq!(paths, Vec::from_iter(read));
+        }
     }
 
     #[test]
@@ -1936,7 +1957,7 @@ pub(crate) mod tests {
                 .map(|r| json!({"value": (r == at).then_some(&value)}).to_string())
                 .collect();
             let schema = ArrowSchema::new(vec![Field::new("value", to.clone(), true)]);
-            from_json(&values, Arc::new(schema)).unwrap().column(0).clone()
+            from_json(&values, Arc::new(schema), false).unwrap().column(0).clone()
         };
         let meta = metadata_json(&[("delta.checkpointInterval", "5")]);
         let sidecar =

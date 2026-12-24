@@ -2776,8 +2776,8 @@ impl Run {
         Ok(())
     }
 
-    /// Adds to the actions of the checkpoint `name` some fields that this writer does not read, of types it does not
-    /// write: the typed copies of an add's stats and partition values, and a field the protocol does not name.
+    /// Adds to the actions of the checkpoint `name` a field the protocol does not name. Adds typed statistics and
+    /// partition values too, of types this writer does not write, where the checkpoint has none.
     fn put_unknown_fields(&self, name: &str) -> Result<(), String> {
         let (bytes, _held) = self.log.get(name)?.ok_or_else(|| format!("{name} is gone"))?;
         let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)

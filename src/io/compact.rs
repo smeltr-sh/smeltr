@@ -166,7 +166,7 @@ pub(crate) fn widens(from: &Arrow, to: &Arrow, delta: bool) -> bool {
 }
 
 /// Returns `array`, a file's column, as the table's type `to`. Err when a value does not fit it.
-fn cast(array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
+pub(crate) fn cast(array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
     let fails = arrow_cast::CastOptions {
         safe: false,
         ..Default::default()
