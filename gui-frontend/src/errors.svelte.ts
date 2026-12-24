@@ -150,14 +150,22 @@ export function bareError(message: string): ApiError {
   };
 }
 
-/** For a page's `catch`: a failure `apiJson` reported is in the bar already, and anything else (a bug, a file
- * that did not parse) is put there, so nothing a page catches goes unseen. */
+/** Puts a failure in the bar (a bug, a file that did not parse) unless `apiJson` reported it, since it is there
+ * already. So nothing goes unseen. */
 export function reported(e: unknown): void {
   if (e instanceof Reported) return;
   errors.report(
     errors.call('PAGE', typeof location === 'undefined' ? '' : pageOf(location.hash), 'bar'),
     [bareError(e instanceof Error ? e.message : String(e))],
   );
+}
+
+/** The app's handler for an error no page caught. It puts the error in the bar, so a page needs a `catch` only to do
+ * something more. An error already in the bar is kept out of the browser's console; a bug still goes to the
+ * console. */
+export function uncaught(e: PromiseRejectionEvent): void {
+  if (e.reason instanceof Reported) e.preventDefault();
+  reported(e.reason);
 }
 
 /** What a page's `catch` shows beside its control: nothing for a failure already in the bar, else its message. */

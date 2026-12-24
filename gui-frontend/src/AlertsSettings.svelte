@@ -115,8 +115,6 @@
     busy = true;
     try {
       answer(await putAlertMail(mailSent()), mailForm);
-    } catch (e) {
-      reported(e);
     } finally {
       busy = false;
     }
@@ -129,8 +127,6 @@
     try {
       const { passwordSet: _, ...mail } = settings.mail;
       answer(await putAlertMail({ ...mail, enabled: false }), mailForm);
-    } catch (e) {
-      reported(e);
     } finally {
       busy = false;
     }

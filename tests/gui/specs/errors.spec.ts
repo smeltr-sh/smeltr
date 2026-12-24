@@ -362,3 +362,36 @@ test('a page whose readings are refused asks again no sooner than a fresh one wo
   await admin.waitForTimeout(POLL_WATCHED_MS);
   expect(reads).toBeLessThanOrEqual(2);
 });
+
+test('a failed request no page caught is in the error bar once, and throws nothing on the page', async ({
+  admin,
+  leader,
+}) => {
+  const threw: string[] = [];
+  admin.on('pageerror', (e) => threw.push(e.message));
+  await admin.route('**/api/certificates', (r) =>
+    r.fulfill({ status: 500, json: { error: 'the store could not be read' } }),
+  );
+
+  await goto(admin, leader, '#/admin/certificates');
+  await expect(errorBar(admin).getByRole('alert')).toHaveCount(1);
+  await expect(errorBar(admin)).toContainText('the store could not be read');
+  await expect(admin.getByText('Loading…')).toBeHidden();
+  expect(threw).toEqual([]);
+});
+
+test('an error in a page that nothing caught is in the error bar, and still thrown on the page', async ({
+  admin,
+  leader,
+}) => {
+  const threw: string[] = [];
+  admin.on('pageerror', (e) => threw.push(e.message));
+  // An answer that is JSON but holds no list, which the page fails to read.
+  await admin.route('**/api/certificates', (r) => r.fulfill({ json: null }));
+
+  await goto(admin, leader, '#/admin/certificates');
+  await expect(errorBar(admin).getByRole('alert')).toHaveCount(1);
+  await expect(errorBar(admin)).toContainText('Cannot read properties of null');
+  await expect(admin.getByText('Loading…')).toBeHidden();
+  await expect.poll(() => threw).toHaveLength(1);
+});
