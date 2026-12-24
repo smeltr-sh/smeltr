@@ -76,7 +76,10 @@ jobs:
               return "\n".join(line[1:] for line in hunk.splitlines() if not line.startswith((marker, "\\")))
 
           def sentences(path, text):
-              line_end = r"\n\s*\n|\n(?=\s*[-*|#] ?)" if path.endswith(".md") else r"\n"
+              line_end = {
+                  "md": r"\n\s*\n|\n(?=\s*[-*|#] ?)",
+                  "svelte": r"\n\s*\n|(?=<)|(?<=>)|(?<=[;{}])\n",
+              }.get(path.rpartition(".")[2], r"\n")
               return [" ".join(sentence.split()) for sentence in re.split(rf"(?<=[.!?|])\s+|{line_end}", text) if sentence.strip()]
 
           last_reviewed_sha = subprocess.check_output(
