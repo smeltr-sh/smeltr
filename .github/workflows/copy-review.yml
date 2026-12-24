@@ -55,8 +55,8 @@ jobs:
                   errors="replace",
               )
 
-          def adds_text(line):
-              return line.startswith("+") and not line.startswith("+++ ")
+          def added_lines(diff_text):
+              return [line[1:] for line in diff_text.splitlines() if line.startswith("+") and not line.startswith("+++ ")]
 
           last_reviewed_sha = subprocess.check_output(
               [
@@ -66,30 +66,28 @@ jobs:
               ],
               text=True,
           ).strip()
-          reviewed = set(filter(adds_text, diff(last_reviewed_sha).splitlines())) if last_reviewed_sha else set()
+          reviewed = set(added_lines(diff(last_reviewed_sha))) if last_reviewed_sha else set()
 
           # Keep only diffs for files that can contain user-visible text.
           prefixes = ("gui-frontend/src/", "src/", "website/", "docs/")
           skip_parts = (".test.", ".spec.", "__tests__/", "THIRD-PARTY-NOTICES")
           chunks = []
+          new_lines = []
           for file_diff in re.split(r"^(?=diff --git )", diff(os.environ["HEAD_SHA"]), flags=re.MULTILINE):
               path = file_diff.partition("\n")[0].rpartition(" b/")[2]
               if not path.startswith(prefixes) or any(s in path for s in skip_parts):
                   continue
-              lines = [" " + line[1:] if line in reviewed else line for line in file_diff.splitlines()]
-              if any(map(adds_text, lines)):
-                  chunks.append("\n".join(lines))
+              new_in_file = [line for line in added_lines(file_diff) if line not in reviewed]
+              if new_in_file:
+                  new_lines += [f"`{path}`:", *new_in_file]
+                  chunks.append(file_diff)
 
-          relevant_diff = "\n".join(chunks)
-          if not relevant_diff:
+          if not new_lines:
               print("No new user-visible text; skipping.")
               sys.exit(0)
 
           max_chars = 60_000
-          if len(relevant_diff) > max_chars:
-              relevant_diff = relevant_diff[:max_chars] + "\n\n... (diff truncated)\n"
-
-          prompt = f"""Review ONLY user-visible text added or changed in this pull request diff for clarity and human readability.
+          prompt = f"""Review ONLY the user-visible text in the new lines of this pull request for clarity and human readability.
 
           What counts as user-visible text:
           - GUI strings, labels, tooltips, warnings, empty states (`gui-frontend/src/`)
@@ -97,11 +95,11 @@ jobs:
           - Release notes (`website/src/lib/releases.json`) and docs/website copy (`website/`, `docs/`)
 
           Rules:
-          - Judge every changed string by one test: would a smart, busy human understand it on the first read?
+          - Judge every new string by one test: would a smart, busy human understand it on the first read?
           - Flag awkward phrasing, unnecessary jargon, wordiness, robotic/stilted wording, vague errors that don't tell the user what to do, or ambiguous labels.
           - Do NOT be pedantic. Do NOT nitpick grammar when a sentence already reads naturally.
           - Do NOT comment on code logic, architecture, internal comments, tests, line counts, or formatting.
-          - Ignore strings that are unchanged context lines.
+          - Suggest changes only to the new lines. The diff shows where they are, and also holds lines that were already reviewed.
           - Keep suggestions short and actionable: a tight before -> after bullet with the file path and at most a 1-line reason. No preamble, no essays, no "What I checked" section.
           - If there are no suggestions that genuinely improve clarity, respond with EXACTLY: NO_SUGGESTIONS
 
@@ -109,9 +107,14 @@ jobs:
           Copy suggestions (clarity):
           - `<file>`: "<before>" → "<after>" (<short reason>)
 
+          New lines:
+          ```
+          {"\n".join(new_lines)[:max_chars]}
+          ```
+
           Diff:
           ```diff
-          {relevant_diff}
+          {"".join(chunks)[:max_chars]}
           ```"""
 
           payload = json.dumps({
