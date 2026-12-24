@@ -3,7 +3,7 @@
 - Utilization of the aforementioned functionality necessitates that the pipeline be in a state of having been deployed prior to the commencement thereof.
 - Prior to the initiation of a backup, it is incumbent upon the administrator to effectuate the cessation of all workers.
 - The leader sends a batch again when the worker that holds it,
-  having stopped, does not answer within 30 seconds.
+  stops, or does not answer within 60 seconds. The new worker
 
 # Language
 
