@@ -686,12 +686,12 @@ impl DeltaCommitter {
             &self.other_keys,
             &arrow,
             self.changes,
-        )
-        .map_err(|e| e.to_string())?;
+        );
         // Committing the columns reads any commit another writer made first, and the files open now must fit the table as that leaves it.
         if let Err(why) = self.fit() {
             return Err(Refused::Unfit(self.unfit.insert(why).clone()));
         }
+        let evolved = evolved.map_err(|e| e.to_string())?;
         let generating = generated(&self.identities, &self.arrow, &self.snapshot.metadata.partition_columns)?;
         if evolved.generated != generating {
             return Err(
@@ -2697,6 +2697,37 @@ mod tests {
         );
         assert!(matches!(committer.commit(&files), Err(CommitError::Unfit(_))));
         assert!(table.commit(3).is_none(), "the open files are not committed");
+    }
+
+    #[test]
+    fn a_partitioning_this_writer_cannot_write_that_arrives_before_a_keys_column_refuses_the_open_files() {
+        let route = DataType::Struct(vec![("host".into(), DataType::Str)], true);
+        let table = Table::new();
+        let mut committer = table.open_with(&route, &[], &OtherKeys::Each).unwrap();
+        let files = [file(&committer, &[], &[], None)];
+        let mut meta = action(&table.commit(0).unwrap(), "metaData").clone();
+        let schema = json!({"type": "struct", "fields": [
+            {"name": "host", "type": "string", "nullable": true, "metadata": {}},
+            {"name": "p", "type": "decimal(10,2)", "nullable": true, "metadata": {}}]});
+        meta["schemaString"] = json!(schema.to_string());
+        meta["partitionColumns"] = json!(["p"]);
+        table.take_next(&[json!({"metaData": meta})]);
+        let widened = DataType::Struct(
+            vec![("host".into(), DataType::Str), ("k".into(), DataType::Variant)],
+            true,
+        );
+
+        let refused = committer.widen(&widened);
+
+        assert!(
+            matches!(&refused, Err(Refused::Unfit(why)) if why.contains("the table is partitioned by p")),
+            "{refused:?}"
+        );
+        assert!(matches!(committer.commit(&files), Err(CommitError::Unfit(_))));
+        assert!(
+            table.commit(2).is_none(),
+            "neither the key's column nor the open files are committed"
+        );
     }
 
     #[test]
