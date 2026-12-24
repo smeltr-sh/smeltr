@@ -25,7 +25,7 @@
       >API reference</a
     >
     use these types. <code>?</code> marks an optional field. <code>[name]</code> stands for a field name,
-    such as a secret's. If a type lists several objects, send one of them.
+    such as a secret name. If a type lists several objects, send one of them.
   </p>
   {#each typesWithKinds(data.types) as { name, text, kinds } (name)}
     <h2 id={name}>{name}</h2>
