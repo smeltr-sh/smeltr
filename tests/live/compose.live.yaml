@@ -207,7 +207,8 @@ services:
       timeout: 5s
       retries: 30
 
-  # SQS for the S3 and SQS input of `just engine-speed`, its queues announcing objects in SeaweedFS.
+  # SQS for the S3 and SQS input of `just engine-speed` and `just connector-speed`, its queues announcing objects in
+  # SeaweedFS.
   elasticmq:
     image: softwaremill/elasticmq-native:1.6.11
     volumes:
@@ -263,7 +264,8 @@ services:
       retries: 60
 
   # Trino, reading back the Iceberg tables in Polaris and the Delta tables in SeaweedFS that the live tests
-  # write, as a query engine reads them after the destination maintains them. Its catalogs are in tests/live/trino.
+  # write, as a query engine reads them after the destination maintains them. It also fills the tables that the Delta and
+  # Iceberg sources of `just connector-speed` read. Its catalogs are in tests/live/trino.
   trino:
     image: trinodb/trino:484
     ports:
