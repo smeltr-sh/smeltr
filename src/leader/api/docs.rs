@@ -1,5 +1,5 @@
 //! The user docs this build shipped with (`leader::docs`), for the GUI's docs panel and the AI agent to read. Anyone
-//! signed in may read them.
+//! may read them, signed in or not.
 
 use axum::extract::Query;
 use axum::http::StatusCode;

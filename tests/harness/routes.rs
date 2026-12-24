@@ -1,7 +1,7 @@
 //! The leader's routes under `/api/`, as its sources register them, and those outside the gate. Shared by the agent
 //! catalog's test, which holds the catalog to them, and `gate-tests`, which holds the gate to them.
 
-/// Routes outside the gate: signing in, and what workers and enrollment use, each with its own credential.
+/// Routes outside the gate: signing in, the docs, and what workers and enrollment use.
 pub const UNGATED: &[(&str, &str)] = &[
     ("GET", "/api/auth/session"),
     ("POST", "/api/auth/login"),
@@ -11,6 +11,8 @@ pub const UNGATED: &[(&str, &str)] = &[
     ("GET", "/api/auth/oidc"),
     ("GET", "/api/auth/oidc/start"),
     ("GET", "/api/auth/oidc/callback"),
+    ("GET", "/api/docs"),
+    ("GET", "/api/docs/page"),
     ("POST", "/api/worker/heartbeat"),
     ("POST", "/api/worker/capture-report"),
     ("GET", "/api/worker/lookup-store/{oid}"),

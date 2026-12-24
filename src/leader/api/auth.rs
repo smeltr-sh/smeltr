@@ -1,6 +1,6 @@
 //! Signing in, signing out, and what the GUI asks to find out whether it is signed in at all.
 //!
-//! These are the only routes outside the gate. `GET /api/auth/session` answers anonymously and
+//! These routes are outside the gate. `GET /api/auth/session` answers anonymously and
 //! `POST /api/auth/login` has no session to check, so both are public; the rest carry a session and are gated by
 //! hand here rather than by the middleware, because a session that must change its password may still use them.
 //!

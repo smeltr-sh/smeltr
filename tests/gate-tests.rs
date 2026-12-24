@@ -648,6 +648,16 @@ fn a_bearer_token_is_not_a_session() {
     assert_eq!(status, 401);
 }
 
+/// The user docs answer a caller with no session.
+#[test]
+fn anyone_reads_the_docs() {
+    let leader = start("open-docs");
+    assert_eq!(anonymous_get(&leader.base, "/api/docs"), 200);
+    assert_eq!(anonymous_get(&leader.base, "/api/docs?q=kafka"), 200);
+    // A route behind the gate would refuse this request before the handler looked for the page.
+    assert_eq!(anonymous_get(&leader.base, "/api/docs/page?path=/docs/none"), 404);
+}
+
 /// The status route answers anonymously rather than refusing: it is what the GUI asks to find out whether there
 /// is anyone to be.
 #[test]
