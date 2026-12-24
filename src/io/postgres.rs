@@ -140,6 +140,14 @@ impl Connection for Client {
         Ok(connect(opening.config, opening.tls).await?)
     }
 
+    async fn cancel(&self, opening: Opening) {
+        let token = self.cancel_token();
+        let _ = match opening.tls {
+            None => token.cancel_query(NoTls).await,
+            Some(tls) => token.cancel_query(RustlsConnect(Arc::new(tls))).await,
+        };
+    }
+
     fn closed(&self) -> bool {
         self.is_closed()
     }
@@ -162,9 +170,8 @@ async fn connect(config: Config, tls: Option<rustls::ClientConfig>) -> Result<Cl
         }
     };
     // smeltr reads a `timestamp without time zone` as UTC, and the wait for late commits compares such a column with
-    // `now()` in the session's zone; UTC makes the two agree. A call that times out here drops the connection, and
-    // the server stops its statement only on a timeout of its own, a little earlier. A shorter one the database
-    // already sets stays.
+    // `now()` in the session's zone; UTC makes the two agree. The server stops a statement on a timeout of its
+    // own, `STATEMENT_MARGIN` before the call here would time out. A shorter one the database already sets stays.
     let timeout_ms = (CALL_TIMEOUT - STATEMENT_MARGIN).as_millis();
     client
         .batch_execute(&format!(
@@ -184,7 +191,7 @@ impl Driver for PostgresDriver {
     fn run(&mut self, statement: &Statement, values: &[Value], held: &DriverGrant) -> Result<Rows, String> {
         let sql = statement.sql.clone();
         let values = values.to_vec();
-        self.shell.call(move |client| {
+        self.shell.call_until(&held.unwanted(), move |client| {
             let (sql, values, held) = (sql.clone(), values.clone(), held.share());
             Box::pin(async move {
                 let tx = client

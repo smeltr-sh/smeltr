@@ -433,8 +433,12 @@
             "prs": [1737]
           },
           {
-            "text": "You can now choose Stop while Run waits for a slow query in a PostgreSQL or MySQL source's form. The form keeps the columns the worker found. You can then change the query and run it again. Stop ends only the wait in the form. The database may keep running the query for up to 5 minutes. If you do not choose Stop, Run waits up to 5 minutes for a row. Before, the form could keep waiting until you closed it.",
-            "prs": [1750]
+            "text": "You can now choose Stop while Run waits for a slow query in a PostgreSQL or MySQL source's form. The worker then asks the database to cancel the query. The form keeps the columns the worker found, and you can change the query and run it again. If you do not choose Stop, Run waits up to 5 minutes for a row. Before, the form could keep waiting until you closed it.",
+            "prs": [1750, 1770]
+          },
+          {
+            "text": "When you remove or change a PostgreSQL or MySQL source while its query runs, the worker now asks the database to cancel the query. Before, the database could keep running it for up to 5 minutes.",
+            "prs": [1770]
           }
         ]
       },
