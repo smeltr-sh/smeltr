@@ -43,8 +43,8 @@
             "prs": [1640]
           },
           {
-            "text": "If an Iceberg table has a sort order, check before you upgrade that your workers have CPU to spare. If they don't, add CPU or remove the sort order. Smeltr now sorts each file it writes to these tables in memory, which uses more CPU and produces smaller files. Keep maintain table on, or check that another tool compacts them.",
-            "prs": [1737]
+            "text": "If an Iceberg table has a sort order, check before you upgrade that your workers have CPU to spare. If they don't, add CPU or remove the sort order. Smeltr now sorts each file it writes to these tables in memory, which uses more CPU and produces smaller files. Keep maintain table on, or check that another tool compacts them. The first daily compaction after the upgrade also sorts the table's existing small files.",
+            "prs": [1737, 1762]
           },
           {
             "text": "If an Iceberg table sets `write.parquet.shred-variants` to `true`, check before upgrading that every tool that reads the table supports shredded variants. If one does not, set the property to `false`. After the upgrade, the destination shreds variant columns in new data files. A tool that does not support shredded variants may fail to read those columns.",
@@ -261,8 +261,8 @@
             "prs": [1693]
           },
           {
-            "text": "An Iceberg destination now sorts each file it writes by the table's sort order. This can let a query engine read less when it filters on the first column of the order. Compaction merges sorted files into larger sorted files. It does not sort files that are not in the table's current sort order. To set the order in Trino, use the `sorted_by` table property. Before, the destination ignored the sort order.",
-            "prs": [1737]
+            "text": "An Iceberg destination now sorts each file it writes by the table's sort order. This can let a query engine read less when it filters on the first column of the order. Compaction merges sorted files into larger sorted files. It also sorts small files that are not in the table's current sort order. It leaves full-size files as they are. To set the order in Trino, use the `sorted_by` table property. Before, the destination ignored the sort order.",
+            "prs": [1737, 1762]
           },
           {
             "text": "A Delta destination with maintain table on now checks every hour for old log entries to delete. Before, it deleted them when it wrote a checkpoint.",

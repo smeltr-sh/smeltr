@@ -11,7 +11,8 @@
 //! - `bytes` is `Binary`, the bytes as they are.
 //! - A variant is `Utf8` holding the value as a string (`json::as_string`): a string as itself, with no quotes, any
 //!   other value as its JSON. A chunk keeps each variant's own bytes beside its string too, for a table that holds a
-//!   variant as Parquet's variant (`parquet_variant`).
+//!   variant with its type: as Parquet's variant (`parquet_variant`), or in a PostgreSQL JSON column
+//!   (`Schema::variant`).
 //! - An open struct has one more `Utf8` child, `__other_keys`: a JSON object of the keys its fields do not name,
 //!   null when there are none. A destination writes it as its other keys setting says (`OtherKeys`, `written_type`):
 //!   under the name the setting gives, or not at all.
@@ -206,7 +207,7 @@ impl Struct {
 pub struct Chunk {
     batch: RecordBatch,
     /// The record's variants as their own bytes, beside the strings `batch` holds for them, for a table that holds
-    /// them as a variant.
+    /// a variant with its type.
     variants: Option<RecordBatch>,
     /// `batch` and `variants`, each as one struct column, so a walk of one row starts at the root (`Schema::unfit`).
     root: (ArrayRef, Option<ArrayRef>),
@@ -404,7 +405,7 @@ impl Schema {
     }
 
     /// This schema, its chunks cut without their variants' own bytes, for a route on which no destination holds a
-    /// variant as Parquet's variant.
+    /// variant with its type.
     pub(crate) fn without_variant_bytes(self) -> Schema {
         Schema { variants: None, ..self }
     }
@@ -449,6 +450,22 @@ impl Schema {
             columns.row as usize,
             &String::new,
         )
+    }
+
+    /// Returns the value that the row `columns` holds in column `column` of its batch, as a variant.
+    pub(crate) fn variant(&self, columns: &Columns, column: usize) -> variant::EncodedBuf {
+        let Kind::Struct(own) = &self.own.kind else {
+            unreachable!("Schema::new takes only a struct")
+        };
+        let ((name, node), _) = (own.fields.iter().zip(&own.sources))
+            .find(|(_, source)| **source == Some(column))
+            .expect("a column the destination writes");
+        let Columns { chunk, row } = columns;
+        let array = chunk.batch.column(column);
+        let variants = chunk.variants.as_ref().and_then(|v| v.column_by_name(name));
+        let mut out = Vec::new();
+        put_arrow(node, array, variants, *row as usize, &mut out);
+        variant::EncodedBuf::check(out)
     }
 
     /// Whether `columns` were cut to this schema, so they can be written by a writer opened on it.
@@ -1356,6 +1373,8 @@ pub(crate) struct FileWriter {
     nulled: Vec<usize>,
     /// Bytes of the rows in the row group in progress, as Arrow holds them.
     row_bytes: usize,
+    /// Sorts the rows of each row group; None when they stay in the order they came in.
+    sorter: Option<Arc<Sorter>>,
     sketching: Sketching,
 }
 
@@ -1645,11 +1664,20 @@ impl FileWriter {
             held: Vec::new(),
             rows: 0,
             sketching: Sketching::of(&opening.file, cut.as_ref().map_or(&[][..], |schema| &schema.sketched)),
+            sorter: cut.as_ref().and_then(|schema| schema.sorter.clone()),
             schema: cut,
             nulled: Vec::new(),
             held_bytes: 0,
             row_bytes: 0,
             opening,
+        }
+    }
+
+    /// This writer, its rows sorted by `sorter`.
+    pub(crate) fn sorted_by(self, sorter: Arc<Sorter>) -> FileWriter {
+        FileWriter {
+            sorter: Some(sorter),
+            ..self
         }
     }
 
@@ -1721,11 +1749,7 @@ impl FileWriter {
     /// Whether the file's rows are sorted. Rows are sorted one row group at a time, so the whole file is sorted only when
     /// it has a single row group.
     pub(crate) fn is_sorted(&self) -> bool {
-        self.sorter().is_some()
-    }
-
-    fn sorter(&self) -> Option<&Arc<Sorter>> {
-        self.schema.as_ref()?.sorter.as_ref()
+        self.sorter.is_some()
     }
 
     /// Appends `batch`, of the writer's own schema, to the row group in progress.
@@ -1747,7 +1771,6 @@ impl FileWriter {
     /// The open file, with every row in `held` written to it, sorted first if the file is sorted. If it is not open yet,
     /// those rows choose its columns first.
     pub(crate) fn opened(&mut self) -> &mut Open {
-        let sorter = self.sorter().cloned();
         let open = self.open.get_or_insert_with(|| self.opening.open(&self.held));
         let write = |batch| {
             let batch = shredded(batch, &open.shapes);
@@ -1755,7 +1778,7 @@ impl FileWriter {
         };
         self.held_bytes = 0;
         let held = std::mem::take(&mut self.held);
-        match sorter {
+        match &self.sorter {
             Some(sorter) => (sorter.sort(&held, write)).expect("columns of the types the sorter was made for"),
             None => held.into_iter().for_each(write),
         }
