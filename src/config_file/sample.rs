@@ -52,7 +52,7 @@ pub fn refuse_sample_size(records: usize) -> Result<(), String> {
     Err(format!(
         "a sample holds at most {MAX_SAMPLE_RECORDS} records and this one has {records}. A preview runs the \
          whole sample every time the pipeline changes, and a test locked from it stores one expected document \
-         per record, so a larger sample is slower to build against and heavier to carry than it is useful."
+         per record, so larger samples are slower to work with and less efficient to store."
     ))
 }
 
