@@ -435,7 +435,7 @@
     </li>
   </ul>
   <h2 id="troubleshooting">Troubleshooting</h2>
-  <h3>Catalog and storage access</h3>
+  <h3 id="catalog-and-storage-access">Catalog and storage access</h3>
   <dl>
     <dt><strong>the catalog refused …</strong></dt>
     <dd>
@@ -528,16 +528,11 @@
       metadata file. For access errors, check list and delete permissions on both the data and metadata
       paths.
     </dd>
-    <dt>
-      <strong
-        >the table's small files could not all be rewritten: the worker tries again in an hour</strong
-      >
-    </dt>
+    <dt><strong>the table's files could not all be compacted</strong></dt>
     <dd>
-      If the error ends with <code>bytes this worker can hold for it</code>, give the worker more
-      memory. Merging sorted files needs memory for part of at least two of them at once. Until the
-      worker has that much, Smeltr leaves those files as they are. For any other error, check that
-      the destination can read and write the table’s data files.
+      The warning ends with an error. Find that error under <a href="#compaction-errors"
+        >Compaction errors</a
+      >.
     </dd>
     <dt>
       <strong
@@ -559,6 +554,60 @@
       You do not need to do anything. The run finished. The assigned worker maintains one table at a
       time. The other tables it maintains waited for this run.
     </dd>
+  </dl>
+  <h3 id="compaction-errors">Compaction errors</h3>
+  <dl>
+    <dt><strong>Not enough memory</strong></dt>
+    <dd>
+      The error contains <code>bytes this worker can hold for it</code>. Give the worker more
+      memory. Merging sorted files needs memory for part of at least two of them at once. Until the
+      worker has that much, Smeltr leaves those files as they are.
+    </dd>
+    <dt><strong>No permission in storage</strong></dt>
+    <dd>
+      The error contains <code>The operation lacked the necessary privileges</code> or
+      <code>The operation lacked valid authentication credentials</code>. Allow the identity Smeltr
+      uses to read and write the table’s data files. See <a href="#sign-in">storage permissions</a>.
+    </dd>
+    <dt><strong>Storage does not answer or returns an error</strong></dt>
+    <dd>
+      The error contains <code>no answer within</code> or <code>Generic … error</code>. Check that
+      the worker can reach storage. If it can, the rest of the error gives the cause. If storage was
+      down and is back, you do not need to do anything. Smeltr tries again at its next check.
+    </dd>
+    <dt><strong>The catalog does not answer</strong></dt>
+    <dd>
+      The error contains the catalog’s address and then <code>failed</code>. Check that the worker
+      can reach the catalog. If the catalog was down and is back, you do not need to do anything.
+      Smeltr tries again at its next check.
+    </dd>
+    <dt><strong>The catalog refuses the commit</strong></dt>
+    <dd>
+      The error contains <code>the catalog refused</code>. Find the same error under
+      <a href="#catalog-and-storage-access">Catalog and storage access</a>, and do what it says.
+    </dd>
+    <dt><strong>A file is missing from storage</strong></dt>
+    <dd>
+      The error contains <code>Object at location … not found</code>. Restore the file in storage.
+      The table still lists it. If you cannot restore it, remove it from the table with your query
+      engine.
+    </dd>
+    <dt><strong>Smeltr cannot read a data file</strong></dt>
+    <dd>
+      The error contains <code>not Parquet</code>, <code>Parquet error</code>,
+      <code>carries no field id</code>
+      or <code>in a file and … in the table</code>. Rewrite the table’s data files as Parquet with
+      your query engine. If your query engine cannot read the file either, restore the file in
+      storage.
+    </dd>
+    <dt><strong>Smeltr cannot read a delete</strong></dt>
+    <dd>
+      The error contains <code>the delete file</code>, <code>the position delete file</code>,
+      <code>the deletion vector</code>
+      or <code>an equality delete names</code>. Compact the table with your query engine.
+    </dd>
+    <dt><strong>Another error</strong></dt>
+    <dd>The error gives the cause. Check that your query engine can read the table.</dd>
   </dl>
   <h3>Distinct-value count warnings</h3>
   <dl>
