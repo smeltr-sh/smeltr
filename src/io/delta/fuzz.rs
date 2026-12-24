@@ -242,6 +242,7 @@ const COVERED: &[&str] = &[
     "files compacted",
     "other deletion vector",
     "compacted after a deletion vector",
+    "several groups in one commit",
     "orphans removed",
     "old file the table names kept",
     "orphans kept, the table not maintained here",
@@ -3194,10 +3195,11 @@ impl Run {
             let lines: Vec<Value> = (std::str::from_utf8(bytes).unwrap().lines())
                 .map(|l| serde_json::from_str(l).unwrap())
                 .collect();
-            let compaction = lines.iter().find(|l| l["add"]["dataChange"] == json!(false));
-            if let Some(written) = compaction {
-                let mut kept = 0;
-                for remove in lines.iter().filter_map(|l| l.get("remove")) {
+            // Each partition's rows before the compaction less those after it.
+            let mut lost: BTreeMap<String, i64> = BTreeMap::new();
+            let mut groups = 0;
+            for line in &lines {
+                if let Some(remove) = line.get("remove").filter(|r| r["dataChange"] == json!(false)) {
                     let path = remove["path"].as_str().unwrap_or_default();
                     let rows = held
                         .get(path)
@@ -3206,11 +3208,20 @@ impl Run {
                     if deleted > 0 {
                         reach("compacted after a deletion vector");
                     }
-                    kept += rows - deleted;
+                    *lost.entry(remove["partitionValues"].to_string()).or_default() += rows - deleted;
                 }
-                if records(&written["add"]) != Some(kept) {
-                    return Err(format!("commit {version} compacts {kept} rows into {}", written["add"]));
+                if let Some(add) = line.get("add").filter(|a| a["dataChange"] == json!(false)) {
+                    let rows =
+                        records(add).ok_or(format!("commit {version} compacts into {add}, with no row count"))?;
+                    *lost.entry(add["partitionValues"].to_string()).or_default() -= rows;
+                    groups += 1;
                 }
+            }
+            if groups > 1 {
+                reach("several groups in one commit");
+            }
+            if let Some((partition, rows)) = lost.iter().find(|(_, rows)| **rows != 0) {
+                return Err(format!("commit {version} compacts {partition} and loses {rows} rows"));
             }
             for add in lines.iter().filter_map(|l| l.get("add")) {
                 let path = add["path"].as_str().unwrap_or_default();

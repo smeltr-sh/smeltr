@@ -165,10 +165,10 @@ The daily run does this even if a partition has only one small file. A later run
 merges the sorted files. Full-size files are never rewritten, so they stay
 unsorted.
 
-One commit to an Iceberg table can replace small files in many partitions. The
-run commits each time its new files add up to the target file size. This keeps
-the number of commits low for a table with many partitions. If a worker stops,
-it loses only the work done since its last commit.
+One commit can replace small files in many partitions. The run commits each time
+its new files add up to the target file size. This keeps the number of commits
+low for a table with many partitions. If a worker stops, it loses only the work
+done since its last commit.
 
 Each run reads the table again, and changes nothing in a table this writer does
 not support. The other writers' commits go ahead as before. A table's
