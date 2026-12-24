@@ -32,8 +32,9 @@ jobs:
           RECIPES: ${{ matrix.recipes }}
         run: |
           failed=0
-          for ((round = GITHUB_RUN_NUMBER * 1000; SECONDS < 5 * 3600; round++)); do
+          for ((round = GITHUB_RUN_NUMBER * 1000; ; round++)); do
             for recipe in $RECIPES; do
+              ((SECONDS < 5 * 3600)) || break 2
               SMELTR_FUZZ_ROUND=$round just "$recipe" && continue
               failed=1
               echo "::error title=$recipe failed::Its seeds are round $round's: SMELTR_FUZZ_ROUND=$round just $recipe"

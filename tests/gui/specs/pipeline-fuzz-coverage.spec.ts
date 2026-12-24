@@ -6,7 +6,10 @@ import { reached } from '../run';
 import { MOVES, PIPELINE_SEEDS, TYPES } from '../moves/pipeline';
 
 test('the pipeline fuzzer made every move', () => {
-  test.skip(!expectsCoverage(), 'a round past 0 is not expected to make them all');
+  test.skip(
+    !expectsCoverage(),
+    'one seed replayed, or a round past 0, is not expected to make them all',
+  );
   test.skip(
     seeds(PIPELINE_SEEDS).length === 1,
     'one journey makes only some of the moves: `just fuzz-pipeline` runs enough to make them all',

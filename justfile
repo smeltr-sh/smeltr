@@ -435,10 +435,10 @@ check-fuzz: fuzz-crate fuzz-gui fuzz-journey fuzz-pipeline fuzz-demo
 [doc("The crate's offline fuzzers.")]
 [env("SMELTR_NO_GUI", "1")]
 [env("SMELTR_WORKER_LISTEN_ADDRESS", "127.0.0.1")]
-[env("TMPDIR", check_tmp / "check-fuzz")]
-[env("TMP", check_tmp / "check-fuzz")]
-[env("TEMP", check_tmp / "check-fuzz")]
-fuzz-crate: need-nextest fips-dll (fresh-tmp "check-fuzz")
+[env("TMPDIR", check_tmp / "fuzz-crate")]
+[env("TMP", check_tmp / "fuzz-crate")]
+[env("TEMP", check_tmp / "fuzz-crate")]
+fuzz-crate: need-nextest fips-dll (fresh-tmp "fuzz-crate")
     cargo nextest run --workspace --no-fail-fast -j {{test_threads}} -E "test(/fuzz/)"
 
 # The GUI fuzzer, `tests/gui/specs/gui-fuzz.spec.ts`, over more seeds than

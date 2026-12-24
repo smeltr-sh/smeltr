@@ -6,7 +6,10 @@ import { reached } from '../run';
 import { JOURNEY_SEEDS, MOVES } from '../moves/journey';
 
 test('the journey fuzzer made every move', () => {
-  test.skip(!expectsCoverage(), 'a round past 0 is not expected to make them all');
+  test.skip(
+    !expectsCoverage(),
+    'one seed replayed, or a round past 0, is not expected to make them all',
+  );
   test.skip(
     seeds(JOURNEY_SEEDS).length === 1,
     'one journey makes only some of the moves: `just fuzz-journey` runs enough to make them all',

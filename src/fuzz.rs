@@ -107,8 +107,8 @@ pub(crate) fn hardware_threads() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }
 
-/// Runs `check` on exactly `seeds`, on `threads` threads, as [`run_parallel_on`] does, whatever `SMELTR_FUZZ_SEED`
-/// and `SMELTR_FUZZ_SEEDS` ask for.
+/// Runs `check` on exactly `seeds`, on `threads` threads, as [`run_parallel_on`] does, whatever `SMELTR_FUZZ_SEED`,
+/// `SMELTR_FUZZ_SEEDS` and `SMELTR_FUZZ_ROUND` ask for.
 fn parallel<T: Send>(threads: usize, seeds: Range<u64>, check: impl Fn(u64) -> Result<T, String> + Sync) -> Vec<T> {
     let total = seeds.end - seeds.start;
     let next = std::sync::atomic::AtomicU64::new(seeds.start);
