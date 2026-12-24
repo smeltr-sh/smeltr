@@ -273,6 +273,10 @@
             "prs": [1640, 1693, 1798]
           },
           {
+            "text": "If your destinations fall behind after the upgrade, give more memory to each worker that has an Iceberg or Delta destination with maintain table on. These workers now give table maintenance, such as compacting small files, half of the memory that destinations shared. On a worker with no such destination, destinations still share all of it.",
+            "prs": [1868]
+          },
+          {
             "text": "An Iceberg destination now counts distinct values in up to 100 of the table's top-level columns, in table order. It skips structs, lists, maps, variants, geometries and geographies. Every commit adds its rows to the counts in the table's statistics, where a query engine can read them to plan queries. If a table already holds rows, recompute its statistics once with your query engine. In Trino, run `ANALYZE`. Smeltr logs a warning when a table needs this. To stop counting, turn off count distinct values.",
             "prs": [1693]
           },
