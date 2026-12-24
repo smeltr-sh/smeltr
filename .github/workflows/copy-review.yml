@@ -129,7 +129,9 @@ jobs:
           variants = {"A now": prompt.replace(relevant_diff, context), "B rule": strong.replace(relevant_diff, context), "D list": strong.replace(relevant_diff, context).replace("lines that start with `+`. The other lines were already reviewed and are there for context.", "the new lines listed below. The diff also holds lines that were already reviewed, for context.").replace("Diff:", "New lines:\n" + "\n".join(fresh) + "\n\nDiff:")}
           def ask(v):
               body = {"contents": [{"parts": [{"text": variants[v[0]]}]}], "generationConfig": {"thinkingConfig": {"thinkingLevel": "high"}}}
-              out = subprocess.run(["curl", "-sS", "--max-time", "100", "--retry", "2", "--variable", "%GEMINI_API_KEY", "--expand-header", "x-goog-api-key: {{GEMINI_API_KEY:trim}}", "--json", "@-", url], input=json.dumps(body), text=True, capture_output=True).stdout
+              out = subprocess.run(["curl", "-sS", "--max-time", "100", "--fail", "--retry", "5", "--variable", "%GEMINI_API_KEY", "--expand-header", "x-goog-api-key: {{GEMINI_API_KEY:trim}}", "--json", "@-", url], input=json.dumps(body), text=True, capture_output=True).stdout
+              if not out:
+                  return v, "FAILED"
               d = json.loads(out)
               return v, "".join(p.get("text", "") for p in d["candidates"][0]["content"]["parts"]) if "candidates" in d else out[:300]
           with ThreadPoolExecutor(12) as pool:

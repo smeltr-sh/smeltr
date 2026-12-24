@@ -4,3 +4,4 @@
 - Error: operation failed (invalid state).
 - Fresh line for the trial.
 - Another fresh line for the trial.
+- Third fresh line for the trial.
