@@ -161,10 +161,19 @@ struct Opened {
     sending: Option<crate::io::SendingCost>,
 }
 
+/// How far a queue is into its deployment's stop.
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Running,
+    /// The destination finishes what it has as soon as it can. See [`Egress::finish`].
+    Finishing,
+    Closed,
+}
+
 struct Queue {
-    /// Whether the queue is closed. `work` waits under this lock.
-    closed: Mutex<bool>,
-    /// Locked before `closed` wherever both are held.
+    /// `work` waits under this lock.
+    phase: Mutex<Phase>,
+    /// Locked before `phase` wherever both are held.
     ledger: Mutex<Ledger>,
     /// Empty until the destination opens. Until then there is no room, so no delivery unit is handed over.
     opened: OnceLock<Opened>,
@@ -176,7 +185,7 @@ struct Queue {
     budget: AtomicUsize,
     /// The least a paced queue's budget is, one batch, once the queue is paced.
     paced: OnceLock<usize>,
-    /// Signaled when a hand-over leaves work for the egress thread, or on close.
+    /// Signaled when a hand-over leaves work for the egress thread, or the phase changes.
     work: Condvar,
     /// The transform pool's lanes, told when bytes are freed: a lane waiting for room on this queue is the pool's to
     /// run again, and nothing else tells it room came back.
@@ -192,8 +201,6 @@ struct Queue {
     /// The credentials the destination signs in with. Empty when the destination names none. See
     /// [`Egress::signing_in_with`].
     signs_in: OnceLock<String>,
-    /// The deployment is stopping. See [`Egress::finish`].
-    finishing: AtomicBool,
 }
 
 impl Queue {
@@ -220,7 +227,7 @@ impl Queue {
 
     fn new(budget: usize, account: Arc<MemoryAccount>) -> Self {
         Queue {
-            closed: Mutex::new(false),
+            phase: Mutex::new(Phase::Running),
             ledger: Mutex::new(Ledger::default()),
             opened: OnceLock::new(),
             denied: AtomicBool::new(false),
@@ -230,7 +237,6 @@ impl Queue {
             pool: Mutex::new(None),
             holds_refusals: AtomicBool::new(false),
             account,
-            finishing: AtomicBool::new(false),
             captures: OnceLock::new(),
             refusals: OnceLock::new(),
             signs_in: OnceLock::new(),
@@ -268,7 +274,7 @@ impl Queue {
     fn try_take(&self, rows: &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge> {
         let account = &self.account;
         if self.opened.get().is_none() {
-            return Ok(self.is_closed().then(|| account.grant()));
+            return Ok((self.phase() == Phase::Closed).then(|| account.grant()));
         }
         let bytes = crate::io::held_bytes(rows);
         let charged = self.charged(rows, bytes);
@@ -286,8 +292,8 @@ impl Queue {
         // The lock is held while it looks and takes, so threads taking at once each see what the others took. What the
         // delivery units hold is measured off the account: room taken and not yet queued counts, and gives itself back
         // when dropped.
-        let st = self.closed.lock();
-        if *st {
+        let phase = self.phase.lock();
+        if *phase == Phase::Closed {
             return Ok(Some(account.grant()));
         }
         let held = self.units_held();
@@ -325,13 +331,13 @@ impl Queue {
         self.budget.store(bytes, Ordering::Relaxed);
     }
 
-    /// A retry backoff, cut short by shutdown.
-    fn sleep_unless_closed(&self, d: Duration) {
-        let st = self.closed.lock();
-        if *st {
-            return;
+    /// Waits for `d`, for work a hand-over leaves, or for a phase other than `seen`: a change made since the caller
+    /// read `seen` ends the wait at once.
+    fn sleep(&self, seen: Phase, d: Duration) {
+        let phase = self.phase.lock();
+        if *phase == seen {
+            let _ = self.work.wait_timeout(phase, d);
         }
-        let _ = self.work.wait_timeout(st, d);
     }
 
     /// Give back what `delivery_unit` holds past what its rows `keep` hold: on acknowledgment, never merely on send.
@@ -345,14 +351,13 @@ impl Queue {
         self.wake_for_room();
     }
 
-    fn is_closed(&self) -> bool {
-        *self.closed.lock()
+    fn phase(&self) -> Phase {
+        *self.phase.lock()
     }
 
-    fn close(&self) {
-        let mut st = self.closed.lock();
-        *st = true;
-        drop(st);
+    /// Moves to `phase` and wakes the egress thread and every lane, so each sees it.
+    fn enter(&self, phase: Phase) {
+        *self.phase.lock() = phase;
         self.work.notify_all();
         if let Some(pool) = self.pool.lock().as_ref() {
             pool.wake_all();
@@ -487,8 +492,7 @@ impl Egress {
     /// From now on, the destination finishes what it holds as soon as it can, rather than at its own interval: a
     /// stopping deployment commits what it can before it ends. Returns at once.
     pub fn finish(&self) {
-        self.queue.finishing.store(true, Ordering::Relaxed);
-        self.queue.work.notify_all();
+        self.queue.enter(Phase::Finishing);
     }
 
     pub(crate) fn id(&self) -> DestId {
@@ -501,7 +505,7 @@ impl Drop for Egress {
         if let Some(captures) = self.queue.captures.get() {
             captures.stop_sending_to(&self.name);
         }
-        self.queue.close();
+        self.queue.enter(Phase::Closed);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -522,7 +526,7 @@ fn stall_log_due(stalled: Option<Instant>) -> bool {
 /// Tries `opener` until the destination opens or the deployment stops, reporting each failure as a stall.
 fn open(queue: &Queue, mut opener: Opener<dyn Destination>, metrics: &MetricsHandle, id: DestId, name: &str) {
     let (mut stalled, mut backoff) = (None, RETRY_MIN);
-    while !queue.is_closed() && !queue.finishing.load(Ordering::Relaxed) {
+    while queue.phase() == Phase::Running {
         match opener() {
             Ok(destination) => {
                 clear_stall(metrics, id, name, &mut stalled, &mut backoff);
@@ -531,7 +535,7 @@ fn open(queue: &Queue, mut opener: Opener<dyn Destination>, metrics: &MetricsHan
             Err(e) => {
                 let why = queue.told(&e.message, e.sign_in_refused());
                 note_stall(metrics, id, name, &why, &mut stalled);
-                queue.sleep_unless_closed(backoff);
+                queue.sleep(Phase::Running, backoff);
                 backoff = (backoff * 2).min(RETRY_MAX);
             }
         }
@@ -566,11 +570,16 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
     let mut open_reported: Option<usize> = None;
     // Held while any are kept, so a capture at this destination waits to be shown them.
     let mut holding: Option<crate::worker::capture::session::Holding> = None;
-    let mut finishing = false;
+    let mut phase = Phase::Running;
 
     loop {
-        if !finishing && queue.finishing.load(Ordering::Relaxed) {
-            finishing = true;
+        let before = std::mem::replace(&mut phase, queue.phase());
+        // Here, not only where the destination is polled: a delivery unit that keeps failing is handed over again
+        // forever without the loop reaching its poll.
+        if phase == Phase::Closed {
+            break;
+        }
+        if phase != before {
             destination.finish();
         }
         let (mut failed_sends, waits) = {
@@ -582,13 +591,6 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
             }
             (std::mem::take(&mut ledger.failed), std::mem::take(&mut ledger.waits))
         };
-        // Here, not only where the destination is polled: a delivery unit that keeps failing is handed over again
-        // forever without the loop reaching its poll.
-        if queue.is_closed() {
-            let left = failed_sends.into_iter().map(|(u, _)| u).chain(waits);
-            again.extend(left.map(|u| (Instant::now(), u)));
-            break;
-        }
         for delivery_unit in waits {
             match destination.prepare(&delivery_unit.rows) {
                 Ok(()) => hand_over(queue, &**destination, delivery_unit),
@@ -603,7 +605,7 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
                 again.push(failed(delivery_unit));
             }
             cut_off = false;
-            queue.sleep_unless_closed(backoff);
+            queue.sleep(phase, backoff);
             backoff = (backoff * 2).min(RETRY_MAX);
             continue;
         }
@@ -707,7 +709,7 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
                     }
                 } else if failures {
                     // Nothing was delivered: the destination is down as a whole, so it backs off as a whole.
-                    queue.sleep_unless_closed(backoff);
+                    queue.sleep(phase, backoff);
                     backoff = (backoff * 2).min(RETRY_MAX);
                 }
             }
@@ -716,7 +718,7 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
                 note_stall(metrics, id, name, &why, &mut stalled);
                 cut_off = false;
                 take_back_all(queue, &mut queue.ledger.lock(), &mut again);
-                queue.sleep_unless_closed(backoff);
+                queue.sleep(phase, backoff);
                 backoff = (backoff * 2).min(RETRY_MAX);
             }
         }
@@ -758,7 +760,7 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
             .iter()
             .map(|(at, _)| at.saturating_duration_since(Instant::now()))
             .min();
-        queue.sleep_unless_closed(due.map_or(POLL_INTERVAL, |due| due.min(POLL_INTERVAL)));
+        queue.sleep(phase, due.map_or(POLL_INTERVAL, |due| due.min(POLL_INTERVAL)));
     }
 
     // Rows nobody will deliver. None of it was committed, so it is redelivered when the deployment comes back.
@@ -1188,7 +1190,7 @@ impl EgressHandle {
         room: MemoryGrant,
         to: &Reports,
     ) -> Result<(), IoError> {
-        let Some(opened) = self.queue.opened.get().filter(|_| !self.queue.is_closed()) else {
+        let Some(opened) = self.queue.opened.get().filter(|_| self.queue.phase() != Phase::Closed) else {
             return Err(IoError::transient("destination is shutting down"));
         };
         let delivery_unit = DeliveryUnit {
@@ -1422,6 +1424,19 @@ mod tests {
 
         fn senders_held(&self) -> usize {
             self.0
+        }
+    }
+
+    #[test]
+    fn a_phase_that_came_since_it_was_read_ends_a_sleep_at_once() {
+        const SLEEP: Duration = Duration::from_secs(10);
+        let queue = queue(100, &MemoryBank::new(100), 100);
+        let seen = queue.phase();
+        for phase in [Phase::Finishing, Phase::Closed] {
+            queue.enter(phase);
+            let began = Instant::now();
+            queue.sleep(seen, SLEEP);
+            assert!(began.elapsed() < SLEEP);
         }
     }
 

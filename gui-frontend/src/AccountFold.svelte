@@ -8,7 +8,6 @@
 -->
 <script lang="ts">
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
-  import { reported } from './errors.svelte';
   import Field from './Field.svelte';
   import AccountAccess from './AccountAccess.svelte';
   import { ask } from './Confirm.svelte';
@@ -81,12 +80,9 @@
       form = null;
       await onchanged(done);
       return true;
-    } catch (e) {
-      reported(e);
     } finally {
       busy = false;
     }
-    return false;
   }
 
   async function saveAccess(event: SubmitEvent) {
@@ -130,12 +126,9 @@
       const result = await call();
       if (refused(result)) return null;
       return result;
-    } catch (e) {
-      reported(e);
     } finally {
       busy = false;
     }
-    return null;
   }
 
   async function resetPassword() {

@@ -10,7 +10,6 @@
 <script lang="ts">
   import Ticked from './Ticked.svelte';
   import Button, { BUSY } from './Button.svelte';
-  import { reported } from './errors.svelte';
   import type { Snippet } from 'svelte';
   import { currentScope, deleteConfigFile, unreadableFiles, type UnreadableFileDto } from './api';
   import { ask } from './Confirm.svelte';
@@ -71,8 +70,6 @@
         await load(scope);
         onchanged?.();
       }
-    } catch (e) {
-      reported(e);
     } finally {
       deleting = null;
     }
