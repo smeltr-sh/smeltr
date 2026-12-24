@@ -1,6 +1,6 @@
 // What a seeded GUI fuzzer shares with the crate's own (`src/fuzz.rs`): the same PRNG, so a seed means the same
-// draws in both, the seed range `SMELTR_FUZZ_SEED` and `SMELTR_FUZZ_SEEDS` choose, and the check that every option
-// the fuzzer knows was reached.
+// draws in both, the seeds `SMELTR_FUZZ_SEED`, `SMELTR_FUZZ_SEEDS` and `SMELTR_FUZZ_ROUND` choose, and the check that
+// every option the fuzzer knows was reached.
 
 const MASK = (1n << 64n) - 1n;
 
@@ -53,17 +53,21 @@ function envNumber(name: string): number | undefined {
 /** What a fuzzer's step or move answers when it found nothing to do, so it is not counted as reaching anything. */
 export type Nothing = { nothing: string };
 
-/** `SMELTR_FUZZ_SEED` is set: one seed is replayed, so what holds only over a range is not checked. */
-export function replaying(): boolean {
-  return envNumber('SMELTR_FUZZ_SEED') !== undefined;
+/** Whether the seeds run are expected to reach every option, as `fuzz::expects_coverage`. */
+export function expectsCoverage(): boolean {
+  return envNumber('SMELTR_FUZZ_SEED') === undefined && (envNumber('SMELTR_FUZZ_ROUND') ?? 0) === 0;
 }
 
-/** The seeds to run: `count` from 0, or what `SMELTR_FUZZ_SEED` or `SMELTR_FUZZ_SEEDS` asks for in its place. */
+/**
+ * The seeds to run: `count` from 0, or what `SMELTR_FUZZ_SEED`, `SMELTR_FUZZ_SEEDS` and `SMELTR_FUZZ_ROUND` ask for in
+ * its place, as `fuzz::seeds`.
+ */
 export function seeds(count: number): number[] {
   const one = envNumber('SMELTR_FUZZ_SEED');
   if (one !== undefined) return [one];
   const n = envNumber('SMELTR_FUZZ_SEEDS') ?? count;
-  return Array.from({ length: n }, (_, i) => i);
+  const start = (envNumber('SMELTR_FUZZ_ROUND') ?? 0) * n;
+  return Array.from({ length: n }, (_, i) => start + i);
 }
 
 /** The options a fuzzer knows, and which of them its seeds reached. */

@@ -1,11 +1,12 @@
 // Runs after every seed of `journey-fuzz.spec.ts` (the `journey-coverage` project depends on `journey`), and fails
 // naming each move no seed made.
 import { test, expect } from '@playwright/test';
-import { Coverage, seeds } from '../fuzz';
+import { Coverage, expectsCoverage, seeds } from '../fuzz';
 import { reached } from '../run';
 import { JOURNEY_SEEDS, MOVES } from '../moves/journey';
 
 test('the journey fuzzer made every move', () => {
+  test.skip(!expectsCoverage(), 'a round past 0 is not expected to make them all');
   test.skip(
     seeds(JOURNEY_SEEDS).length === 1,
     'one journey makes only some of the moves: `just fuzz-journey` runs enough to make them all',

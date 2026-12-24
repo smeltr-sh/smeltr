@@ -1,11 +1,12 @@
 // Runs after every seed of `pipeline-fuzz.spec.ts` (the `pipeline-coverage` project depends on `pipeline`), and fails
 // naming each move no seed made.
 import { test, expect } from '@playwright/test';
-import { Coverage, seeds } from '../fuzz';
+import { Coverage, expectsCoverage, seeds } from '../fuzz';
 import { reached } from '../run';
 import { MOVES, PIPELINE_SEEDS, TYPES } from '../moves/pipeline';
 
 test('the pipeline fuzzer made every move', () => {
+  test.skip(!expectsCoverage(), 'a round past 0 is not expected to make them all');
   test.skip(
     seeds(PIPELINE_SEEDS).length === 1,
     'one journey makes only some of the moves: `just fuzz-pipeline` runs enough to make them all',

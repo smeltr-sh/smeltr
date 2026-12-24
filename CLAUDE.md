@@ -120,6 +120,10 @@ draw from `src/fuzz.rs` (`crate::fuzz` in the crate's tests, `harness::fuzz` und
 `fuzz::run`, and assert with `Coverage` that every option was reached. `SMELTR_FUZZ_SEED=n` replays a failing
 seed.
 
+The nightly check runs the same seeds each night. Each week `.github/workflows/extended-fuzz.yml` runs the offline
+fuzzers on new seeds for five hours, set with `SMELTR_FUZZ_ROUND`. Fix what it finds with a test of the bug itself,
+because a change to a fuzzer changes what its seeds draw.
+
 The offline fuzzers run in `just check-fuzz`, which picks them by the `fuzz` in their test names, so a fuzzer's
 module or file is named for it. They run in the nightly check on main, and after a change to anything a fuzzer exercises: a source, a destination, a parser or the
 compiler. The live one is a live test like any other: it takes its service

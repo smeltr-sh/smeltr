@@ -1,0 +1,50 @@
+# The offline fuzzers on main, once a week, for five hours on seeds no earlier run used, for the rare bugs the nightly's
+# fixed seeds miss. Apart from the nightly, so what it finds does not fail an unrelated change's checks. An error names
+# each round that failed, and that round's output names the seed.
+name: Extended fuzz
+
+on:
+  schedule:
+    # Saturday, 12:00 UTC.
+    - cron: '0 12 * * 6'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        recipes: [fuzz-crate, fuzz-gui fuzz-journey fuzz-pipeline]
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - if: matrix.recipes != 'fuzz-crate'
+        run: npm --prefix tests/gui ci && npx --prefix tests/gui playwright install --with-deps chromium
+      # GitHub stops a job at six hours, and the longest recipe takes under half an hour. A thousand rounds are reserved
+      # for each run, far more than fit.
+      - env:
+          RECIPES: ${{ matrix.recipes }}
+        run: |
+          failed=0
+          for ((round = GITHUB_RUN_NUMBER * 1000; SECONDS < 5 * 3600; round++)); do
+            for recipe in $RECIPES; do
+              SMELTR_FUZZ_ROUND=$round just "$recipe" && continue
+              failed=1
+              echo "::error title=$recipe failed::Its seeds are round $round's: SMELTR_FUZZ_ROUND=$round just $recipe"
+              if [ -d tests/gui/report ]; then mv tests/gui/report "tests/gui/report-$recipe-$round"; fi
+            done
+          done
+          exit $failed
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: extended-fuzz-report-${{ strategy.job-index }}
+          path: tests/gui/report-*
+          if-no-files-found: ignore
+          retention-days: 14
