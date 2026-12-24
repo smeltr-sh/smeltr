@@ -587,8 +587,7 @@ fn from_json(rows: &[String], schema: Arc<ArrowSchema>, lenient: bool) -> Result
     for row in rows {
         decoder.decode(row.as_bytes()).map_err(wrong)?;
     }
-    let batch = decoder.flush().map_err(wrong)?;
-    (batch.filter(|batch| batch.num_rows() == rows.len())).ok_or_else(|| "an action is no JSON object".to_string())
+    Ok(decoder.flush().map_err(wrong)?.expect("a batch of the rows decoded"))
 }
 
 /// The schema of a classic checkpoint.
