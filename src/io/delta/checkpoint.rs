@@ -576,7 +576,7 @@ impl Rows {
 /// `rows`, each a JSON object, as columns of `schema`. A key `schema` does not name is left out. A value that cannot be
 /// read as its column's type is null when `lenient`, and is an Err otherwise.
 fn from_json(rows: &[String], schema: Arc<ArrowSchema>, lenient: bool) -> Result<RecordBatch, String> {
-    let wrong = |e: ArrowError| format!("an action is not what the protocol says it is: {e}");
+    let wrong = |e: ArrowError| format!("the Delta log has a value of the wrong type: {e}");
     if rows.is_empty() {
         return Ok(RecordBatch::new_empty(schema));
     }
@@ -1888,7 +1888,12 @@ pub(crate) mod tests {
     fn a_file_action_of_the_wrong_type_is_refused() {
         let mut rows = Rows::default();
         rows.push("add", json!({"path": 1, "size": "x"}));
-        assert!(rows.take().is_err());
+        let why = rows.take().unwrap_err();
+        assert!(
+            why.starts_with("the Delta log has a value of the wrong type: "),
+            "{why}"
+        );
+        assert!(why.contains("'path'"), "{why}");
     }
 
     fn string_map() -> Arrow {
