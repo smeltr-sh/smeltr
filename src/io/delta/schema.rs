@@ -735,9 +735,12 @@ fn other_change(schema: &StructType, iceberg: bool) -> Option<String> {
             let types = c["fromType"].as_str().zip(c["toType"].as_str());
             !types.is_some_and(|(from, to)| primitive_widens(from, to, iceberg))
         })?;
-        let format = if iceberg { "Iceberg" } else { "Delta" };
+        let (whose, format) = match iceberg {
+            true => ("the table is IcebergCompatV2, and its", "Iceberg"),
+            false => ("the table's", "Delta"),
+        };
         Some(format!(
-            "the table's column {} changed type in a way {format} does not allow: {change}",
+            "{whose} column {} changed type in a way {format} does not allow: {change}",
             f.name
         ))
     })
@@ -2093,7 +2096,8 @@ mod tests {
         .unwrap();
         assert_eq!(field(&ntz.schema, "d").data_type, prim("timestamp_ntz"));
         let why = not_iceberg(&ntz.schema).unwrap();
-        assert!(why.contains("the table's column d changed type"), "{why}");
+        let expected = "the table is IcebergCompatV2, and its column d changed type in a way Iceberg does not allow: ";
+        assert!(why.starts_with(expected), "{why}");
         let kept = table_schema(
             &date,
             &OtherKeys::default(),
