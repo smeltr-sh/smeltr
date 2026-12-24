@@ -95,11 +95,23 @@ jobs:
           if last_reviewed_sha:
               known |= {sentence for path, hunk in hunks(last_reviewed_sha) for sentence in sentences(path, without("-", hunk))}
 
+          comments = subprocess.check_output(
+              [
+                  "gh", "api", "--paginate", f"repos/{repo}/issues/{pr}/comments",
+                  "--jq", '.[] | select(.user.login == "github-actions[bot]").body',
+              ],
+              text=True,
+          )
+          suggestions = re.findall(r'→ "(.*)" \(', comments)
+
+          def is_suggested(sentence):
+              return any(sentence in suggestion or suggestion in sentence for suggestion in suggestions)
+
           new_lines = []
           background = []
           for path, hunk in head_hunks:
               text = without("-", hunk)
-              new_in_hunk = [sentence for sentence in sentences(path, text) if sentence not in known]
+              new_in_hunk = [sentence for sentence in sentences(path, text) if sentence not in known and not is_suggested(sentence)]
               if new_in_hunk:
                   new_lines += [f"`{path}`:", *new_in_hunk]
                   background += [f"`{path}`:", text]
