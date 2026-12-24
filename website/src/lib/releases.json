@@ -198,7 +198,7 @@
           },
           {
             "text": "The pipeline editor now suggests bloom filters for a pipeline that writes to an Iceberg table. It looks in the sample for fields that hold IP addresses, and for fields whose single words or whole numbers differ from record to record. Choose Add to put them in the pipeline. Check that people search for those fields before you add them.",
-            "prs": [1752]
+            "prs": [1752, 1769]
           },
           {
             "text": "An Iceberg destination now follows six more of the table's properties: `write.parquet.page-size-bytes`, `write.parquet.page-row-limit`, `write.parquet.page-version`, `write.parquet.dict-size-bytes`, `write.parquet.dict-encoding-enabled.column.<name>` and `write.parquet.stats-enabled.column.<name>`. Before, it ignored them. A table that does not set `write.parquet.dict-size-bytes` now gets dictionaries of up to 2 MiB. Before, they were up to 1 MiB.",
