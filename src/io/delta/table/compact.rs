@@ -21,8 +21,8 @@ use super::{Added, DeltaMaintainer, Fit, add_action, add_lines, fits, high_water
 use crate::core::time::now_millis;
 use crate::io::compact::{self, By, Inherited, Rewrite, Rewritten, RowOrder};
 use crate::io::delta::checkpoint;
-use crate::io::delta::log::{Action, Checkpoint, Live, Metadata, Snapshot, commit_name, each_since, line};
-use crate::io::delta::schema::{StructField, file_field};
+use crate::io::delta::log::{Action, Checkpoint, Live, Metadata, Protocol, Snapshot, commit_name, each_since, line};
+use crate::io::delta::schema::{StructField, file_field, mapping_mode, reads_changes};
 use crate::io::files::{CommitError, DataFile, Partition, Retry};
 use crate::io::parquet::FileWriter;
 use crate::io::table::{Maintenance, ROW_GROUPS};
@@ -65,6 +65,7 @@ impl DeltaMaintainer {
         let target = (fit.snapshot.metadata.property("delta.targetFileSize"))
             .and_then(size_bytes)
             .unwrap_or(*file_bytes) as u64;
+        reads_changes(&fit.snapshot.protocol, &fit.schema)?;
         let LiveFiles { files, held } = self.live_files(fit, checkpoint)?;
         let files = (files.into_iter()).map(|(live, add)| {
             let written = add["modificationTime"].as_i64();
@@ -122,7 +123,8 @@ impl DeltaMaintainer {
         let [row_id, row_version] = materialized(&fit.snapshot);
         // The table's columns, in its order, partition columns too, as the destination's own files hold them.
         let values = &group[0].0.partition_values;
-        let (mut fields, by) = in_file(&fit.snapshot.metadata, &fit.schema.fields, &group[0].0)?;
+        let Snapshot { protocol, metadata, .. } = &fit.snapshot;
+        let (mut fields, by) = in_file(protocol, metadata, &fit.schema.fields, &group[0].0)?;
         for name in [&row_id, &row_version].into_iter().flatten() {
             fields.push(Field::new(name, Arrow::Int64, true));
         }
@@ -252,8 +254,13 @@ fn materialized(snapshot: &Snapshot) -> [Option<String>; 2] {
 /// are matched to them. A partition column the file lacks takes its partition value from the log. In a table that maps
 /// columns by id, a file's column is found by its field id
 /// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#reader-requirements-for-column-mapping).
-pub(crate) fn in_file(metadata: &Metadata, columns: &[StructField], live: &Live) -> Result<(Vec<Field>, By), String> {
-    let by_id = metadata.property("delta.columnMapping.mode") == Some("id");
+pub(crate) fn in_file(
+    protocol: &Protocol,
+    metadata: &Metadata,
+    columns: &[StructField],
+    live: &Live,
+) -> Result<(Vec<Field>, By), String> {
+    let by_id = mapping_mode(protocol, metadata) == "id";
     let mut initial = HashMap::new();
     let mut fields = Vec::new();
     for column in columns {

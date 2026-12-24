@@ -33,6 +33,7 @@ use super::checkpoint;
 use super::identity::{self, Identity, Sequences};
 use super::log::{Action, DomainMetadata, Format, Log, Metadata, Protocol, Snapshot, Txn, commit_name, line, uuid};
 use super::schema::{self, Defaulted, Mapping, StructField, StructType, Type, Variants};
+use super::source::{needs, supported};
 use super::unity::{Operation, UnityCatalog};
 use crate::core::column::DataType;
 use crate::heartbeat::TableKey;
@@ -819,7 +820,7 @@ impl Fit {
     /// Returns the table `snapshot` shows as a `Fit`. Err names what this writer does not support of it.
     pub(crate) fn of(snapshot: Snapshot) -> Result<Fit, String> {
         fits(&snapshot)?;
-        let schema = StructType::parse(&snapshot.metadata.schema_string)?;
+        let schema = StructType::of(&snapshot.protocol, &snapshot.metadata)?;
         Ok(Fit { snapshot, schema })
     }
 
@@ -831,7 +832,7 @@ impl Fit {
     fn advance(&mut self, log: &Log) -> Result<(), String> {
         if self.snapshot.advance(log)? > 0 {
             fits(&self.snapshot)?;
-            self.schema = StructType::parse(&self.snapshot.metadata.schema_string)?;
+            self.schema = StructType::of(&self.snapshot.protocol, &self.snapshot.metadata)?;
         }
         Ok(())
     }
@@ -879,11 +880,11 @@ fn seen(
     changes: TableChanges,
 ) -> Result<(Evolved, schema::Evolution), String> {
     fits(snapshot)?;
-    let current = StructType::parse(&snapshot.metadata.schema_string)?;
+    let current = StructType::of(&snapshot.protocol, &snapshot.metadata)?;
     // Before the record's columns are committed: a table this writer refuses keeps its log as it was.
     let identities = identity::columns(&current)?;
     let generated = generated(&identities, arrow, &snapshot.metadata.partition_columns)?;
-    let mapping = mapping(&snapshot.metadata)?;
+    let mapping = mapping(&snapshot.protocol, &snapshot.metadata)?;
     let evolution = schema::table_schema(
         record,
         other_keys,
@@ -1083,29 +1084,13 @@ fn fits(snapshot: &Snapshot) -> Result<(), String> {
     let protocol = &snapshot.protocol;
     let features = protocol.writer_features.as_deref().unwrap_or_default();
     if protocol.min_writer_version > 7 {
-        return Err(format!(
-            "the table needs writer version {}",
-            protocol.min_writer_version
-        ));
-    }
-    if protocol.min_reader_version > 3 {
-        return Err(format!(
-            "the table needs reader version {}",
-            protocol.min_reader_version
-        ));
+        return Err(needs(&format!("writer version {}", protocol.min_writer_version)));
     }
     if let Some(feature) = features.iter().find(|f| !WRITER_FEATURES.contains(&f.as_str())) {
-        return Err(format!(
-            "the table needs the writer feature {feature}, which this writer does not support"
-        ));
+        return Err(needs(&format!("the writer feature {feature}")));
     }
     let metadata = &snapshot.metadata;
-    if metadata.format.provider != "parquet" {
-        return Err(format!(
-            "the table's files are {}, not Parquet",
-            metadata.format.provider
-        ));
-    }
+    supported(protocol, metadata)?;
     if let Some(key) = metadata
         .configuration
         .keys()
@@ -1123,11 +1108,11 @@ fn fits(snapshot: &Snapshot) -> Result<(), String> {
         let value = metadata.property(key).unwrap_or(default);
         if !value.eq_ignore_ascii_case(default) {
             return Err(format!(
-                "the table sets {key} to {value}, and this writer's checkpoints keep stats as JSON only"
+                "the table sets {key} to {value}; checkpoints support JSON statistics only"
             ));
         }
     }
-    let mapping = mapping(metadata)?;
+    let mapping = mapping(protocol, metadata)?;
     if iceberg_compat_v2(metadata) {
         if mapping == Mapping::None {
             return Err("the table is IcebergCompatV2 and maps no columns, which IcebergCompatV2 requires".to_string());
@@ -1151,8 +1136,8 @@ fn iceberg_compat_v2(metadata: &Metadata) -> bool {
 }
 
 /// The table's column mapping. Err for a mode this writer does not write.
-fn mapping(metadata: &Metadata) -> Result<Mapping, String> {
-    match metadata.property("delta.columnMapping.mode").unwrap_or("none") {
+fn mapping(protocol: &Protocol, metadata: &Metadata) -> Result<Mapping, String> {
+    match schema::mapping_mode(protocol, metadata) {
         "none" => Ok(Mapping::None),
         // A writer writes both alike: physical names, and each column's id as its field id. Only readers differ.
         "name" | "id" => {
@@ -1168,7 +1153,7 @@ fn mapping(metadata: &Metadata) -> Result<Mapping, String> {
             };
             Ok(Mapping::Name { max_column_id, iceberg })
         }
-        other => Err(format!("the table maps columns by {other}, which this writer does not")),
+        other => Err(format!("column mapping mode {other} is not supported")),
     }
 }
 
@@ -2064,8 +2049,12 @@ mod tests {
         .unwrap();
         let why = table_with(&record, &[], configured("delta.constraints.positive", "a > 0")).refused(&record, &[]);
         assert!(why.contains("check constraint delta.constraints.positive"), "{why}");
-        let why = table_with(&record, &[], configured("delta.columnMapping.mode", "Name")).refused(&record, &[]);
-        assert!(why.contains("maps columns by Name"), "{why}");
+        let why = table_with(&record, &[], |a| {
+            protocol("minReaderVersion", json!(2))(a);
+            configured("delta.columnMapping.mode", "Name")(a);
+        })
+        .refused(&record, &[]);
+        assert!(why.contains("column mapping mode Name is not supported"), "{why}");
         let why =
             table_with(&record, &[], configured("delta.checkpoint.writeStatsAsStruct", "true")).refused(&record, &[]);
         assert!(why.contains("writeStatsAsStruct to true"), "{why}");
@@ -2081,6 +2070,63 @@ mod tests {
         assert!(why.contains("orc, not Parquet"), "{why}");
         let why = Table::new().refused(&record, &["raw"]);
         assert!(why.contains("partitioned by raw, a binary column"), "{why}");
+    }
+
+    #[test]
+    fn a_table_whose_protocol_maps_no_columns_is_written_under_its_columns_own_names() {
+        let record = st(&[("a", DataType::Str)]);
+        for (reader, features, name) in [(1, None, "a"), (2, None, "col-a"), (3, Some("columnMapping"), "col-a")] {
+            let table = table_with(&record, &[], |a| {
+                if let Some(p) = a.get_mut("protocol") {
+                    *p = json!({"minReaderVersion": reader, "minWriterVersion": if reader == 3 { 7 } else { 5 }});
+                    if let Some(feature) = features {
+                        p["readerFeatures"] = json!([feature]);
+                        p["writerFeatures"] = json!([feature]);
+                    }
+                }
+                if let Some(m) = a.get_mut("metaData") {
+                    let a = json!({"name": "a", "type": "string", "nullable": true, "metadata": {
+                        "delta.columnMapping.id": 1, "delta.columnMapping.physicalName": "col-a"}});
+                    m["schemaString"] = json!(json!({"type": "struct", "fields": [a]}).to_string());
+                    m["configuration"] = json!({"delta.columnMapping.mode": "name",
+                                                "delta.columnMapping.maxColumnId": "1"});
+                }
+            });
+            let committer = table.open(&record, &[]).unwrap();
+            assert_eq!(committer.written.field(0).name(), name, "reader version {reader}");
+        }
+    }
+
+    #[test]
+    fn compaction_stops_at_a_type_change_the_protocol_does_not_have() {
+        let record = st(&[("a", DataType::Str)]);
+        let table = table_with(&record, &[], |a| {
+            if let Some(p) = a.get_mut("protocol") {
+                *p = json!({"minReaderVersion": 3, "minWriterVersion": 7, "readerFeatures": ["typeWidening"],
+                            "writerFeatures": ["typeWidening"]});
+            }
+            if let Some(m) = a.get_mut("metaData") {
+                let a = json!({"name": "a", "type": "string", "nullable": true, "metadata": {
+                    "delta.typeChanges": [{"fromType": "long", "toType": "string"}]}});
+                m["schemaString"] = json!(json!({"type": "struct", "fields": [a]}).to_string());
+            }
+        });
+        // An append reads no file, so the table is still written.
+        let mut committer = table.open(&record, &[]).unwrap();
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 1 << 20,
+        });
+        for value in ["x", "y"] {
+            committer.commit(&[written(&table, &committer, &[value])]).unwrap();
+        }
+        (committer.snapshot).checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        let why = compact(&committer, Maintenance::Daily).unwrap_err();
+        assert!(
+            why.contains("column a changed type in a way Delta does not allow"),
+            "{why}"
+        );
+        assert!(table.commit(committer.snapshot.version + 1).is_none());
     }
 
     #[test]

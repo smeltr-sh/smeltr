@@ -213,35 +213,38 @@ impl By {
         conform(array, to, self, &|a, to| self.widen(a, to))
     }
 
-    /// Returns `array`, a column of a file written before the table widened its type, as the table's type `to`. Delta's
-    /// type widening (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#type-widening) and Iceberg's type
-    /// promotions (https://iceberg.apache.org/spec/#schema-evolution) say which widenings are read this way. A narrower
-    /// integer is read as a wider one in both. Err for any other pair, or a value that does not fit `to`.
+    /// Returns `array`, a column of a file written before the table widened its type, as the table's type `to`. Err when
+    /// the table's format does not allow that widening (`widens`), or a value does not fit `to`.
     fn widen(&self, array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
-        use Arrow::{Date32, Decimal128, Float32, Float64, Int8, Int16, Int32, Int64, Null, Timestamp};
-        use arrow_schema::TimeUnit::{Microsecond, Nanosecond};
         let from = array.data_type();
-        let delta = !matches!(self, By::FieldId { .. });
-        let widens = match (from, to) {
-            (Int8, Int16 | Int32 | Int64) | (Int16, Int32 | Int64) | (Int32, Int64) | (Float32, Float64) => true,
-            // Delta's `Decimal(p + k1, s + k2)` where `k1 >= k2 >= 0`, and Iceberg's wider precision of one scale.
-            (Decimal128(p, s), Decimal128(q, t)) if delta => {
-                t >= s && i16::from(*q) - i16::from(*p) >= i16::from(*t) - i16::from(*s)
-            }
-            (Decimal128(p, s), Decimal128(q, t)) => q > p && s == t,
-            (Int8 | Int16 | Int32, Float64) | (Date32, Timestamp(Microsecond, None)) => delta,
-            // Delta's `Decimal(10 + k1, k2)` and `Decimal(20 + k1, k2)` where `k1 >= k2 >= 0`.
-            (Int8 | Int16 | Int32, Decimal128(p, s)) => delta && i16::from(*p) - i16::from(*s) >= 10,
-            (Int64, Decimal128(p, s)) => delta && i16::from(*p) - i16::from(*s) >= 20,
-            (Date32, Timestamp(Nanosecond, None)) | (Null, _) => !delta,
-            _ => false,
-        };
-        if !widens {
+        if !widens(from, to, !matches!(self, By::FieldId { .. })) {
             return Err(format!(
                 "a column is {from} in a file and {to} in the table, which does not widen it so"
             ));
         }
         cast(array, to)
+    }
+}
+
+/// Whether a column of type `from` may become the wider type `to`: in Delta, when `delta`, by its type widening
+/// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#type-widening), and otherwise in Iceberg, by its type
+/// promotion (https://iceberg.apache.org/spec/#schema-evolution). A narrower integer becomes a wider one in both.
+pub(crate) fn widens(from: &Arrow, to: &Arrow, delta: bool) -> bool {
+    use Arrow::{Date32, Decimal128, Float32, Float64, Int8, Int16, Int32, Int64, Null, Timestamp};
+    use arrow_schema::TimeUnit::{Microsecond, Nanosecond};
+    match (from, to) {
+        (Int8, Int16 | Int32 | Int64) | (Int16, Int32 | Int64) | (Int32, Int64) | (Float32, Float64) => true,
+        // Delta's `Decimal(p + k1, s + k2)` where `k1 >= k2 >= 0`, and Iceberg's wider precision with the same scale.
+        (Decimal128(p, s), Decimal128(q, t)) if delta => {
+            t >= s && i16::from(*q) - i16::from(*p) >= i16::from(*t) - i16::from(*s)
+        }
+        (Decimal128(p, s), Decimal128(q, t)) => q > p && s == t,
+        (Int8 | Int16 | Int32, Float64) | (Date32, Timestamp(Microsecond, None)) => delta,
+        // Delta's `Decimal(10 + k1, k2)` and `Decimal(20 + k1, k2)` where `k1 >= k2 >= 0`.
+        (Int8 | Int16 | Int32, Decimal128(p, s)) => delta && i16::from(*p) - i16::from(*s) >= 10,
+        (Int64, Decimal128(p, s)) => delta && i16::from(*p) - i16::from(*s) >= 20,
+        (Date32, Timestamp(Nanosecond, None)) | (Null, _) => !delta,
+        _ => false,
     }
 }
 
