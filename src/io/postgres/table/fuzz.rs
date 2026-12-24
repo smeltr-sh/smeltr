@@ -17,17 +17,18 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
-use arrow_array::{
-    BinaryArray, BooleanArray, Float64Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
-    TimestampMicrosecondArray,
-};
-use arrow_buffer::{NullBuffer, OffsetBuffer};
-
 use super::super::{EPOCH_OFFSET, decode};
 use super::*;
+use crate::core::buffer::BufferPool;
+use crate::core::column::{Scalar, StrBuilder, VarType};
+use crate::core::variant::{self, Encoded};
+use crate::format::json;
+use crate::format::json_scan::Reader;
+use crate::format::record::RecordView;
 use crate::fuzz::{self, Coverage, Rng};
-use crate::io::parquet::Chunk;
+use crate::io::parquet::{Chunk, OTHER_KEYS};
 use crate::ops::civil::MICROS_PER_DAY;
+use crate::plan::tree::Place;
 
 /// The seeds a run takes.
 const SEEDS: std::ops::Range<u64> = 1..2001;
@@ -94,8 +95,6 @@ const COVERED: &[&str] = &[
     "read back null",
     "read back json",
     "json other keys merged",
-    "json NaN",
-    "float4 NaN",
     "date beyond the reader",
 ];
 
@@ -202,7 +201,18 @@ fn spelled(s: &str) -> Option<&'static Spelled> {
     SPELLED.iter().find(|p| p.text == s)
 }
 
-const VARIANTS: [&str; 6] = ["1", r#""s""#, r#"[1,{"a":null}]"#, r#"{"a":[true]}"#, "null", "1.5e300"];
+/// Variants as JSON text, strings that spell another JSON value among them.
+const VARIANTS: [&str; 9] = [
+    "1",
+    r#""order placed""#,
+    r#""123""#,
+    r#""null""#,
+    r#""{\"a\":1}""#,
+    r#""say \"hi\"""#,
+    "[1,null]",
+    r#"{"a":[true]}"#,
+    "1.5e300",
+];
 
 const OTHER_KEYS_TEXT: [&str; 3] = ["{}", r#"{"k":1}"#, r#"{"x y":"z","n":[1,2]}"#];
 
@@ -525,23 +535,31 @@ fn run(seed: u64) -> Result<(), String> {
             (0..rows)
                 .map(|_| match (rng.chance(6), w.rest) {
                     (true, _) => M::Null,
-                    (false, true) => M::Str(rng.pick(&OTHER_KEYS_TEXT).to_string()),
+                    (false, true) => M::Str(rng.pick(&OTHER_KEYS_TEXT[1..]).to_string()),
                     (false, false) => value(&mut rng, &w.t),
                 })
                 .collect()
         })
         .collect();
     let arrow = shape.schema.arrow().clone();
-    // The chunk's columns are the record's, in the order the fuzzer wrote them.
-    let arrays = (arrow.fields().iter().enumerate())
-        .map(|(i, f)| match cells.get(i) {
-            Some(cells) => array(f.data_type(), &cells.iter().collect::<Vec<_>>()),
-            // The other keys of an open record that drops them.
-            None => Arc::new(StringArray::from(vec!["{}"; rows])),
-        })
-        .collect();
-    let batch = RecordBatch::try_new(arrow.clone(), arrays).map_err(|e| e.to_string())?;
-    let chunk = Arc::new(Chunk::new(batch, None, Vec::new()));
+    // Each row is a variant object, cut to the record's columns as egress cuts it.
+    let mut pool = BufferPool::new();
+    let mut records = StrBuilder::new(&mut pool, VarType::Variant, rows);
+    for at in 0..rows {
+        let rest = match cells.get(fields.len()).map(|c| &c[at]) {
+            Some(M::Str(rest)) => rest,
+            _ => "{}",
+        };
+        let mut out = Vec::new();
+        put_object(&fields, cells.iter().map(|c| &c[at]), rest, &mut out);
+        records.push_grow(&mut pool, &out);
+    }
+    let records = records.finish();
+    let view = RecordView::from_places([(Place::Unclaimed(String::new()), &records)]);
+    let at: Vec<u32> = (0..rows as u32).collect();
+    let chunk = Arc::new(Chunk::cut(&shape.schema, &[(&view, &at)], 0, &mut pool));
+    drop(view);
+    records.reclaim(&mut pool);
     let keep = other_keys != OtherKeys::Drop;
 
     for at in 0..rows {
@@ -639,19 +657,11 @@ fn value(rng: &mut Rng, t: &DataType) -> M {
             ]),
         }),
         DataType::F64 => M::Float(match rng.chance(3) {
-            true => f64::from_bits(rng.next_u64()),
-            false => *rng.pick(&[
-                0.0,
-                -0.0,
-                1.5,
-                -2.25e-10,
-                f64::from(f32::MAX),
-                1e39,
-                -1e300,
-                f64::NAN,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-            ]),
+            // A batch holds no NaN and no infinity.
+            true => Some(f64::from_bits(rng.next_u64()))
+                .filter(|f| f.is_finite())
+                .unwrap_or(0.5),
+            false => *rng.pick(&[0.0, -0.0, 1.5, -2.25e-10, f64::from(f32::MAX), 1e39, -1e300]),
         }),
         DataType::DateTime => M::Time(match rng.chance(3) {
             true => (rng.next_u64() as i64) >> 8,
@@ -679,108 +689,58 @@ fn value(rng: &mut Rng, t: &DataType) -> M {
         DataType::Bytes => M::Bytes((0..rng.below(6)).map(|_| rng.next_u64() as u8).collect()),
         DataType::Variant => M::Variant(rng.pick(&VARIANTS)),
         DataType::Array(element) => M::List((0..rng.below(4)).map(|_| value(rng, element)).collect()),
-        DataType::Struct(fields, _) => M::Obj(
-            fields.iter().map(|(_, t)| value(rng, t)).collect(),
-            rng.pick(&OTHER_KEYS_TEXT).to_string(),
-        ),
+        DataType::Struct(fields, open) => {
+            let values: Vec<M> = fields.iter().map(|(_, t)| value(rng, t)).collect();
+            let rest = if *open { *rng.pick(&OTHER_KEYS_TEXT) } else { "{}" };
+            let object = M::Obj(values, rest.to_string());
+            // A batch holds an object with nothing in it as null.
+            if writes_nothing(&object, true) { M::Null } else { object }
+        }
     }
 }
 
-/// `cells` as an array of type `arrow`.
-fn array(arrow: &Arrow, cells: &[&M]) -> ArrayRef {
-    let valid = || NullBuffer::from(cells.iter().map(|m| !matches!(m, M::Null)).collect::<Vec<bool>>());
-    match arrow {
-        Arrow::Boolean => Arc::new(BooleanArray::from(
-            cells
-                .iter()
-                .map(|m| if let M::Bool(b) = m { Some(*b) } else { None })
-                .collect::<Vec<_>>(),
-        )),
-        Arrow::Int64 => Arc::new(Int64Array::from(
-            (cells.iter())
-                .map(|m| match m {
-                    M::Int(i) | M::Duration(i) => Some(*i),
-                    _ => None,
-                })
-                .collect::<Vec<_>>(),
-        )),
-        Arrow::Float64 => Arc::new(Float64Array::from(
-            cells
-                .iter()
-                .map(|m| if let M::Float(f) = m { Some(*f) } else { None })
-                .collect::<Vec<_>>(),
-        )),
-        Arrow::Timestamp(_, tz) => Arc::new(
-            TimestampMicrosecondArray::from(
-                cells
-                    .iter()
-                    .map(|m| if let M::Time(t) = m { Some(*t) } else { None })
-                    .collect::<Vec<_>>(),
-            )
-            .with_timezone_opt(tz.clone()),
-        ),
-        Arrow::Utf8 => Arc::new(StringArray::from(
-            (cells.iter())
-                .map(|m| match m {
-                    M::Str(s) => Some(s.as_str()),
-                    M::Variant(s) => Some(*s),
-                    _ => None,
-                })
-                .collect::<Vec<_>>(),
-        )),
-        Arrow::Binary => Arc::new(BinaryArray::from_opt_vec(
-            cells
-                .iter()
-                .map(|m| if let M::Bytes(b) = m { Some(b.as_slice()) } else { None })
-                .collect(),
-        )),
-        Arrow::List(field) => {
-            let mut offsets = vec![0i32];
-            let mut items = Vec::new();
-            for m in cells {
-                if let M::List(list) = m {
-                    items.extend(list.iter());
-                }
-                offsets.push(i32::try_from(items.len()).expect("a few items"));
-            }
-            Arc::new(ListArray::new(
-                field.clone(),
-                OffsetBuffer::new(offsets.into()),
-                array(field.data_type(), &items),
-                Some(valid()),
-            ))
+/// Puts `m`, of type `t`, as a variant.
+fn put(m: &M, t: &DataType, out: &mut Vec<u8>) {
+    match (m, t) {
+        (M::Null, _) => variant::put_null(out),
+        (M::Bool(b), _) => variant::put_bool(out, *b),
+        (M::Int(i), _) => variant::put_i64(out, *i),
+        (M::Float(f), _) => variant::put_f64(out, *f),
+        (M::Time(t), _) => variant::put_datetime(out, *t),
+        (M::Duration(d), _) => variant::put_duration(out, *d),
+        (M::Str(s), _) => variant::put_str(out, s),
+        (M::Bytes(b), _) => variant::put_bytes(out, b),
+        (M::Variant(json), _) => Reader::of_str(json).variant(out).expect("JSON"),
+        (M::List(items), DataType::Array(element)) => {
+            let open = variant::begin_array(out);
+            items.iter().for_each(|item| put(item, element, out));
+            variant::end(out, open, items.len());
         }
-        Arrow::Struct(fields) => {
-            let mut at = 0;
-            let children = (fields.iter())
-                .map(|f| {
-                    if f.name() == OTHER_KEYS {
-                        return Arc::new(StringArray::from(
-                            (cells.iter())
-                                .map(|m| {
-                                    if let M::Obj(_, rest) = m {
-                                        Some(rest.as_str())
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect::<Vec<_>>(),
-                        )) as ArrayRef;
-                    }
-                    let members: Vec<&M> = (cells.iter())
-                        .map(|m| match m {
-                            M::Obj(values, _) => &values[at],
-                            _ => &M::Null,
-                        })
-                        .collect();
-                    at += 1;
-                    array(f.data_type(), &members)
-                })
-                .collect();
-            Arc::new(StructArray::new(fields.clone(), children, Some(valid())))
-        }
-        other => unreachable!("no record column is {other}"),
+        (M::Obj(values, rest), DataType::Struct(fields, _)) => put_object(fields, values.iter(), rest, out),
+        (m, t) => unreachable!("{m:?} is no {t}"),
     }
+}
+
+/// Puts an object of `fields`, each with its value from `values` unless that is null, and of `rest`, its other keys as
+/// JSON text.
+fn put_object<'m>(fields: &[(String, DataType)], values: impl Iterator<Item = &'m M>, rest: &str, out: &mut Vec<u8>) {
+    let open = variant::begin_object(out);
+    let mut count = 0;
+    for ((name, t), m) in fields.iter().zip(values).filter(|(_, m)| !matches!(m, M::Null)) {
+        variant::put_key(out, name);
+        put(m, t, out);
+        count += 1;
+    }
+    let mut others = Vec::new();
+    Reader::of_str(rest).variant(&mut others).expect("JSON");
+    if let variant::Value::Object(entries) = variant::read(Encoded::check(&others)) {
+        for (key, v) in entries {
+            variant::put_key(out, key);
+            out.extend_from_slice(v.bytes());
+            count += 1;
+        }
+    }
+    variant::end(out, open, count);
 }
 
 /// What a column of the table's `ty` does with the record's value `m` of type `t`, held as `arrow`; `keep` when an
@@ -835,15 +795,10 @@ fn expect(m: &M, t: &DataType, ty: &Type, arrow: &Arrow, keep: bool) -> Expect {
         (M::Int(i), &Type::INT4) if i32::try_from(*i).is_err() => return refused("narrower"),
         (M::Int(i), &Type::OID) if u32::try_from(*i).is_err() => return fails("oid"),
         (M::Int(i), _) => Value::Int(*i),
-        (M::Float(f), &Type::FLOAT4) if f.is_finite() && !(*f as f32).is_finite() => {
+        (M::Float(f), &Type::FLOAT4) if !(*f as f32).is_finite() => {
             return refused("float beyond float4");
         }
-        (M::Float(f), &Type::FLOAT4) => {
-            if f.is_nan() {
-                reach("float4 NaN");
-            }
-            Value::Float(f64::from(*f as f32))
-        }
+        (M::Float(f), &Type::FLOAT4) => Value::Float(f64::from(*f as f32)),
         (M::Float(f), _) => Value::Float(*f),
         // i64::MIN is a timestamp's -infinity.
         (M::Time(t), ty)
@@ -889,11 +844,20 @@ fn expect(m: &M, t: &DataType, ty: &Type, arrow: &Arrow, keep: bool) -> Expect {
     })
 }
 
-/// `m`, of type `t`, held as `arrow`, as JSON: a struct without its null members, with its other keys when `keep`
-/// and the struct holds them, and a float JSON cannot hold as null.
+/// Whether JSON leaves `m` out: it is null, or an object whose members are all left out, its other keys counted when
+/// `keep`.
+fn writes_nothing(m: &M, keep: bool) -> bool {
+    match m {
+        M::Null => true,
+        M::Obj(values, rest) => !(keep && rest != "{}") && values.iter().all(|m| writes_nothing(m, keep)),
+        _ => false,
+    }
+}
+
+/// `m`, of type `t`, held as `arrow`, as JSON: a struct without the members JSON leaves out, with its other keys when
+/// `keep` and the struct holds them. An element JSON leaves out is null.
 fn json(m: &M, t: &DataType, arrow: &Arrow, keep: bool, out: &mut Vec<u8>) {
     match (m, t, arrow) {
-        (M::Null, ..) => out.extend_from_slice(b"null"),
         (M::Variant(text), ..) => out.extend_from_slice(text.as_bytes()),
         (M::List(items), DataType::Array(element), Arrow::List(field)) => {
             out.push(b'[');
@@ -901,7 +865,10 @@ fn json(m: &M, t: &DataType, arrow: &Arrow, keep: bool, out: &mut Vec<u8>) {
                 if i > 0 {
                     out.push(b',');
                 }
-                json(item, element, field.data_type(), keep, out);
+                match writes_nothing(item, keep) {
+                    true => out.extend_from_slice(b"null"),
+                    false => json(item, element, field.data_type(), keep, out),
+                }
             }
             out.push(b']');
         }
@@ -909,7 +876,7 @@ fn json(m: &M, t: &DataType, arrow: &Arrow, keep: bool, out: &mut Vec<u8>) {
             out.push(b'{');
             let mut first = true;
             for ((name, t), (value, arrow)) in fields.iter().zip(values.iter().zip(arrows.iter())) {
-                if matches!(value, M::Null) {
+                if writes_nothing(value, keep) {
                     continue;
                 }
                 if !std::mem::take(&mut first) {
@@ -930,10 +897,6 @@ fn json(m: &M, t: &DataType, arrow: &Arrow, keep: bool, out: &mut Vec<u8>) {
             out.push(b'}');
         }
         (M::Str(s), ..) => json::write_json_string(s.as_bytes(), out),
-        (M::Float(f), ..) if !f.is_finite() => {
-            reach("json NaN");
-            out.extend_from_slice(b"null");
-        }
         (m, ..) => {
             let scalar = match m {
                 M::Bool(b) => Scalar::Bool(*b),

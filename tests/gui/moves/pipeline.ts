@@ -14,12 +14,17 @@ export const PIPELINE = 'edited';
  * step ids, which the leader refuses. */
 export const CALLEES = ['callee-a', 'callee-b'];
 export const ON = '?branch=work';
-/** The sample the editor previews on, arranged beside the pipeline: a record for each `_raw` a condition can name. */
+/** The sample the editor previews on, arranged beside the pipeline: for each `_raw` a condition can name, enough
+ * records for the editor to suggest a bloom filter on `CLIENT`. */
 export const SAMPLE = 'rows';
 export const RAWS = ['1', '2', '3'];
+export const SAMPLED = RAWS.flatMap((_raw) => Array.from({ length: 20 }, () => ({ _raw })));
+const BLOOM_FILTERS = '__destination.bloomFilters';
 /** The callee whose field is an array, which an Unroll step unrolls. */
 export const ARRAY_CALLEE = 'callee-b';
 const ARRAY = `${ARRAY_CALLEE}.at`;
+/** The same callee's field that holds an address in each record. */
+export const CLIENT = `${ARRAY_CALLEE}.client`;
 /** The callee whose field a Rename takes. */
 const RENAMED = CALLEES[0];
 /** A lookup table arranged beside the pipeline, keyed by `_raw`. */
@@ -529,8 +534,48 @@ const disable: Move = {
   },
 };
 
-/** A step `fill` edits: Call, Remove and Unroll keep what they were added with. */
-const edited = (step: StepModel) => !['call', 'remove', 'unroll'].includes(step.type);
+/** Whether the step writes the bloom filters the editor suggested. */
+const writesFilters = (step: StepModel) => step.type === 'eval' && step.target === BLOOM_FILTERS;
+
+const makesClient = (step: StepModel) => step.type === 'call' && step.pipeline === ARRAY_CALLEE;
+
+/** Whether the editor suggests a bloom filter on `CLIENT`: its preview compiles, a Call at the top makes the field,
+ * no step that runs names the filters, and the records of at least one `_raw` keep the field through every step that
+ * runs. */
+function suggestsFilters(m: Model): boolean {
+  if (!m.sampled || brokenStep(m)) return false;
+  const running = flat(m.editing).filter((s) => !('disabled' in s && s.disabled));
+  const taken = running.map((s) =>
+    s.type === 'drop' ? s.condition : s.type === 'remove' ? s.filter : '',
+  );
+  if (!running.some((s) => m.editing.includes(s) && makesClient(s))) return false;
+  return !running.some(writesFilters) && RAWS.some((r) => !taken.includes(`_raw == "${r}"`));
+}
+
+const addFilters: Move = {
+  name: 'add-filters',
+  weight: (m) => (suggestsFilters(m) ? 2 : 0),
+  run: async (j) => {
+    const { page, model } = j;
+    await page
+      .getByRole('status')
+      .filter({ hasText: 'Add bloom filters' })
+      .getByRole('button', { name: 'Add', exact: true })
+      .click();
+    // Always a step of its own after the others, whichever of them are open.
+    const card = cardOn(page, { path: [], steps: [] }, model.editing.length);
+    const id = (await card.getAttribute('id'))!.slice('step-'.length);
+    const expr = JSON.stringify([CLIENT]);
+    model.editing.push({ type: 'eval', id, target: BLOOM_FILTERS, expr, disabled: false });
+    model.open.set(id, true);
+    return `add the suggested bloom filters in ${id}`;
+  },
+};
+
+/** The steps that `fill` edits. Call, Remove and Unroll steps keep what they were added with, and so does the step that
+ * names bloom filters. */
+const edited = (step: StepModel) =>
+  !['call', 'remove', 'unroll'].includes(step.type) && !writesFilters(step);
 
 const edit: Move = {
   name: 'edit',
@@ -713,6 +758,7 @@ export const MOVES: readonly Move[] = [
   mover('move-down', 'Move down', 1),
   drag,
   disable,
+  addFilters,
   edit,
   fields,
   fold,
@@ -870,8 +916,9 @@ function ranBy(steps: StepModel[], id: string, including: boolean): Set<string> 
  *   has taken them since (one inside an if clears them on its rows and keeps them); the model counts none of an
  *   Eval's, a Rename's or a Lookup's, because `pickFields` never names one. A Rename's target then has no type, a
  *   message of its own;
- * - an Unroll inside an if, which compiles only at the top, or one whose array no Call at the top has made since the
- *   last Unroll of it at the top, which leaves an element there. */
+ * - an Unroll inside an if, which compiles only at the top, or one whose array no Call has made since the last Unroll
+ *   of it at the top, which leaves an element there;
+ * - the step that names bloom filters, once every other step compiles, where no Call makes the field it names. */
 function stepErrors(model: Model): Map<string, string[]> {
   const all = flat(model.editing);
   const top = new Set(model.editing.map((s) => s.id));
@@ -890,7 +937,7 @@ function stepErrors(model: Model): Map<string, string[]> {
       );
       if (!top.has(s.id)) broken.set(s.id, ['an unroll inside an if']);
       // Not the leader's text: a key that changes with the inputs the leader's message changes with.
-      else if (last?.type !== 'call' || !top.has(last.id))
+      else if (last?.type !== 'call')
         broken.set(s.id, [`unroll ${s.field} after ${last?.type ?? 'nothing'}`]);
       continue;
     }
@@ -919,6 +966,9 @@ function stepErrors(model: Model): Map<string, string[]> {
         );
     }
   }
+  const running = all.filter((s) => !('disabled' in s && s.disabled));
+  if (!broken.size && !running.some(makesClient))
+    for (const s of running.filter(writesFilters)) broken.set(s.id, [`${CLIENT} is not a field`]);
   return broken;
 }
 

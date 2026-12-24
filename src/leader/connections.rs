@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use serde::Serialize;
 
-use crate::config_file::{self, FileConfig, Kind, Links, Object};
+use crate::config_file::{self, DestinationKindDto, FileConfig, Kind, Links, Object};
 
 use super::map::{GroupBundle, merged_file};
 
@@ -37,6 +37,8 @@ pub struct ObjectConnections {
     /// Of `groups`, those whose map draws it: every one for a source or destination, and for a pipeline those where
     /// a route runs it directly ([`super::map`]'s module doc).
     pub drawn_in: Vec<String>,
+    /// Whether any destination in `downstream` is an Iceberg one.
+    iceberg: bool,
 }
 
 /// `object` as `groups` run it. `groups` holds the declaring group alone for a group's own object, and every group the
@@ -44,6 +46,7 @@ pub struct ObjectConnections {
 pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Object) -> ObjectConnections {
     let (mut upstream, mut downstream) = (BTreeSet::new(), BTreeSet::new());
     let (mut running, mut drawn_in) = (Vec::new(), Vec::new());
+    let mut iceberg = false;
     for group in groups {
         let file = merged_file(shared, &group.raw, &group.id);
         let links = Links::of(&file);
@@ -57,6 +60,10 @@ pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Obje
             kind: o.kind,
             id: o.id,
         };
+        iceberg |= file.destinations.iter().any(|d| {
+            matches!(d.kind, DestinationKindDto::Iceberg(_))
+                && found.downstream.contains(&Object::new(Kind::Destination, &d.id))
+        });
         upstream.extend(found.upstream.into_iter().map(named));
         downstream.extend(found.downstream.into_iter().map(named));
         running.push(group.id.clone());
@@ -74,6 +81,7 @@ pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Obje
         downstream: downstream.into_iter().collect(),
         groups: running,
         drawn_in,
+        iceberg,
     }
 }
 
@@ -165,5 +173,23 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn a_pipeline_reaches_iceberg_where_any_group_routes_it_there() {
+        let (shared, mut groups) = fleet();
+        let normalize = Object::new(Kind::Pipeline, "normalize");
+        assert!(!of(&shared, &groups, &normalize).iceberg);
+        let tables = json!({"id": "tables", "type": "iceberg", "catalog": "https://catalog.example/api",
+            "namespace": "logs", "table": "events"});
+        groups.push(group("idle", json!({"version": 1, "destinations": [tables]})));
+        assert!(!of(&shared, &groups, &normalize).iceberg);
+        groups.push(group(
+            "lab",
+            json!({"version": 1, "destinations": [tables],
+            "sources": [{"id": "fw", "type": "kafka", "brokers": "b:9092", "topics": ["fw"], "groupId": "g"}],
+            "routes": [{"id": "r", "source": "fw", "pipeline": "normalize", "deliver": [{"to": ["tables"]}]}]}),
+        ));
+        assert!(of(&shared, &groups, &normalize).iceberg);
     }
 }

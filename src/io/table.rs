@@ -9,16 +9,19 @@ use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::{DataType as Arrow, Field, FieldRef, Fields, Schema, TimeUnit};
 use object_store::path::Path;
 use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder,
+};
 use parquet::basic::{LogicalType, TimeUnit as ParquetTimeUnit, Type as PhysicalType};
 use parquet::errors::ParquetError;
-use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
+use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::ColumnDescPtr;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio_util::bytes::{Buf, Bytes};
@@ -33,6 +36,9 @@ use crate::plan::config::OtherKeys;
 
 /// Rows read or converted at a time.
 pub(crate) const ROWS_PER_BATCH: usize = 8192;
+
+/// The most memory that one decoded page and one decoded dictionary of a column are assumed to use.
+const DECODED_COLUMN_BYTES: i64 = 1024 * 1024;
 
 /// Bytes read from a Parquet file's end in the hope of its whole footer.
 const FOOTER_GUESS: u64 = 64 * 1024;
@@ -329,91 +335,170 @@ pub(crate) fn sweep(
     Ok(deleted)
 }
 
-/// [`batches`] of the file at `path`, what the read holds counted on `objects`' account.
+/// Calls `each` with the rows of the Parquet file at `path`, as [`Batches`] reads them, what the read holds counted on
+/// `objects`' account.
 pub(crate) fn for_each_batch(
     objects: &Objects,
     path: &Path,
     size: u64,
     wanted: impl Fn(&Field) -> bool,
-    each: impl FnMut(RecordBatch) -> Result<(), String>,
+    mut each: impl FnMut(RecordBatch) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut held = objects.memory.grant();
-    batches(
-        objects,
-        path,
-        size,
-        wanted,
-        ROWS_PER_BATCH,
-        |bytes| objects.resize(&mut held, bytes),
-        each,
-    )
+    let mut hold = |bytes| objects.resize(&mut held, bytes);
+    let mut batches = Batches::open(objects, path, size, wanted, ROWS_PER_BATCH, &mut hold)?;
+    while let Some(batch) = batches.next(&mut hold)? {
+        each(batch)?;
+    }
+    Ok(())
 }
 
-/// Calls `each` with the rows of the Parquet file at `path`, `size` bytes long, up to `rows_per_batch` at
-/// a time, with the root columns `wanted` picks. A batch of none of them still has its rows. Only the footer and those
-/// columns are fetched, a row group at a time. `hold` is told how many bytes the read holds in all: before the read
-/// fetches them, and once a batch is decoded.
-pub(crate) fn batches<E: From<String>>(
-    objects: &Objects,
-    path: &Path,
+/// The rows of a Parquet file, read from the store a batch at a time. Only the footer and the columns wanted are
+/// fetched, a row group at a time.
+pub(crate) struct Batches<'a> {
+    objects: &'a Objects,
+    path: &'a Path,
     size: u64,
-    wanted: impl Fn(&Field) -> bool,
+    metadata: ArrowReaderMetadata,
+    /// The root columns read, by index.
+    picked: Vec<usize>,
     rows_per_batch: usize,
-    mut hold: impl FnMut(usize) -> Result<(), E>,
-    mut each: impl FnMut(RecordBatch) -> Result<(), E>,
-) -> Result<(), E> {
-    let bad = |e: ParquetError| format!("{path} is no Parquet file Smeltr reads: {e}");
-    let metadata = Arc::new(footer(objects, path, size, &mut hold)?);
-    // A column reads as its Parquet type says, whatever Arrow type a writer embedded: a string is always `Utf8`.
-    let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
-    let reader_metadata = ArrowReaderMetadata::try_new(metadata.clone(), options).map_err(bad)?;
-    let descr = metadata.file_metadata().schema_descr();
-    let reader_metadata = match descr.columns().iter().any(|c| c.physical_type() == PhysicalType::INT96) {
-        true => {
-            let mut leaves = descr.columns().iter();
-            let fields: Fields = (reader_metadata.schema().fields().iter())
+    /// The row groups not yet fetched.
+    groups: Range<usize>,
+    /// The rows fetched and not yet read.
+    rows: Option<ParquetRecordBatchReader>,
+    /// What the read holds besides a batch.
+    held: usize,
+}
+
+impl<'a> Batches<'a> {
+    /// The rows of the file at `path`, `size` bytes long, up to `rows_per_batch` at a time, with the root columns
+    /// `wanted` picks. A batch of none of them still has its rows. `hold`, here and in [`Batches::next`], is told how
+    /// many bytes the read holds in all: before it fetches them, and once a batch is decoded.
+    pub(crate) fn open<E: From<String>>(
+        objects: &'a Objects,
+        path: &'a Path,
+        size: u64,
+        wanted: impl Fn(&Field) -> bool,
+        rows_per_batch: usize,
+        hold: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Batches<'a>, E> {
+        let footer = Arc::new(footer(objects, path, size, hold)?);
+        // A column reads as its Parquet type says, whatever Arrow type a writer embedded: a string is always `Utf8`.
+        let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
+        let mut metadata = ArrowReaderMetadata::try_new(footer.clone(), options).map_err(|e| unread(path, e))?;
+        let columns = footer.file_metadata().schema_descr().columns();
+        if columns.iter().any(|c| c.physical_type() == PhysicalType::INT96) {
+            let mut leaves = columns.iter();
+            let fields: Fields = (metadata.schema().fields().iter())
                 .map(|field| int96_as_micros(field, &mut leaves))
                 .collect();
             let options = ArrowReaderOptions::new().with_schema(Arc::new(Schema::new(fields)));
-            ArrowReaderMetadata::try_new(metadata.clone(), options).map_err(bad)?
+            metadata = ArrowReaderMetadata::try_new(footer.clone(), options).map_err(|e| unread(path, e))?;
         }
-        false => reader_metadata,
-    };
-    let picked: Vec<usize> = (reader_metadata.schema().fields().iter().enumerate())
-        .filter(|(_, field)| wanted(field))
-        .map(|(i, _)| i)
-        .collect();
-    for (i, group) in metadata.row_groups().iter().enumerate() {
-        if group.num_rows() == 0 {
-            continue;
+        let picked = (metadata.schema().fields().iter().enumerate())
+            .filter(|(_, field)| wanted(field))
+            .map(|(i, _)| i)
+            .collect();
+        Ok(Batches {
+            objects,
+            path,
+            size,
+            metadata,
+            picked,
+            rows_per_batch,
+            groups: 0..footer.num_row_groups(),
+            rows: None,
+            held: 0,
+        })
+    }
+
+    /// An estimate of the most memory its decoded pages and dictionaries use at once: one of each for every column read,
+    /// and never more than the column takes uncompressed.
+    pub(crate) fn decoded_bytes(&self) -> usize {
+        self.most_of_group(|_, column| column.uncompressed_size().min(DECODED_COLUMN_BYTES))
+    }
+
+    /// An estimate of the most memory the read uses at once: a row group's columns as fetched, what is decoded of them
+    /// ([`Batches::decoded_bytes`]), and a batch.
+    pub(crate) fn most_bytes(&self) -> usize {
+        self.most_of_group(|rows, column| {
+            let uncompressed = column.uncompressed_size();
+            // Nulls and repeated values take little space in the file, but their full size in a batch.
+            let in_arrow = uncompressed.max(8 * rows + column.unencoded_byte_array_data_bytes().unwrap_or(0));
+            let batch = in_arrow * rows.min(self.rows_per_batch as i64) / rows.max(1);
+            column.compressed_size() + uncompressed.min(DECODED_COLUMN_BYTES) + batch
+        })
+    }
+
+    /// The largest sum, over all row groups, of `bytes` for each column read. `bytes` is given the group's row count and
+    /// the column's metadata.
+    fn most_of_group(&self, bytes: impl Fn(i64, &ColumnChunkMetaData) -> i64) -> usize {
+        let metadata = self.metadata.metadata();
+        let columns = metadata.file_metadata().schema_descr();
+        let of_group = |group: &RowGroupMetaData| {
+            (group.columns().iter().enumerate())
+                .filter(|(c, _)| self.picked.contains(&columns.get_column_root_idx(*c)))
+                .map(|(_, column)| bytes(group.num_rows(), column))
+                .sum::<i64>()
+        };
+        let most = metadata.row_groups().iter().map(of_group).max();
+        most.map_or(0, |most| usize::try_from(most).unwrap_or(0))
+    }
+
+    /// The next rows, or None after the file's last.
+    pub(crate) fn next<E: From<String>>(
+        &mut self,
+        hold: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Option<RecordBatch>, E> {
+        loop {
+            if let Some(batch) = self.rows.as_mut().and_then(Iterator::next) {
+                let batch = batch.map_err(|e| format!("reading {}: {e}", self.path))?;
+                hold(self.held.saturating_add(batch.get_array_memory_size()))?;
+                return Ok(Some(batch));
+            }
+            // Let go before the next row group is fetched.
+            self.rows = None;
+            let metadata = self.metadata.metadata();
+            let Some(group) = self.groups.find(|&at| metadata.row_group(at).num_rows() > 0) else {
+                return Ok(None);
+            };
+            self.rows = Some(self.fetch(group, hold)?);
         }
-        let ranges: Vec<std::ops::Range<u64>> = (0..group.num_columns())
-            .filter(|&c| picked.contains(&descr.get_column_root_idx(c)))
+    }
+
+    /// Fetches row group `at`.
+    fn fetch<E: From<String>>(
+        &mut self,
+        at: usize,
+        hold: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<ParquetRecordBatchReader, E> {
+        let metadata = self.metadata.metadata();
+        let (group, descr) = (metadata.row_group(at), metadata.file_metadata().schema_descr());
+        let ranges: Vec<Range<u64>> = (0..group.num_columns())
+            .filter(|&c| self.picked.contains(&descr.get_column_root_idx(c)))
             .map(|c| {
                 let (start, length) = group.column(c).byte_range();
                 start..start + length
             })
             .collect();
-        let held = fetched_bytes(&ranges).saturating_add(metadata.memory_size());
-        hold(held)?;
-        let pieces = objects.fetch(path, &ranges)?;
+        self.held = fetched_bytes(&ranges).saturating_add(metadata.memory_size());
+        hold(self.held)?;
+        let pieces = self.objects.fetch(self.path, &ranges)?;
         let fetched = Fetched {
-            len: size,
+            len: self.size,
             pieces: ranges.iter().map(|r| r.start).zip(pieces).collect(),
         };
-        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(fetched, reader_metadata.clone())
-            .with_row_groups(vec![i])
-            .with_projection(ProjectionMask::roots(descr, picked.iter().copied()))
-            .with_batch_size(rows_per_batch)
-            .build()
-            .map_err(bad)?;
-        for batch in reader {
-            let batch = batch.map_err(|e| format!("reading {path}: {e}"))?;
-            hold(held.saturating_add(batch.get_array_memory_size()))?;
-            each(batch)?;
-        }
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(fetched, self.metadata.clone())
+            .with_row_groups(vec![at])
+            .with_projection(ProjectionMask::roots(descr, self.picked.iter().copied()))
+            .with_batch_size(self.rows_per_batch);
+        Ok(reader.build().map_err(|e| unread(self.path, e))?)
     }
-    Ok(())
+}
+
+fn unread(path: &Path, why: ParquetError) -> String {
+    format!("{path} is no Parquet file Smeltr reads: {why}")
 }
 
 /// Returns `field`, a file's column, with each INT96 timestamp in microseconds: in nanoseconds, as it reads otherwise,
@@ -442,13 +527,9 @@ pub(crate) fn footer<E: From<String>>(
     loop {
         let start = size - tail;
         hold(usize::try_from(tail).unwrap_or(usize::MAX))?;
-        let fetched = Fetched {
-            len: size,
-            pieces: (objects.fetch(path, std::slice::from_ref(&(start..size)))?.into_iter())
-                .map(|bytes| (start, bytes))
-                .collect(),
-        };
-        match ParquetMetaDataReader::new().parse_and_finish(&fetched) {
+        let fetched = objects.fetch(path, std::slice::from_ref(&(start..size)))?.remove(0);
+        let mut reader = ParquetMetaDataReader::new();
+        match reader.try_parse_sized(&fetched, size).and_then(|()| reader.finish()) {
             Ok(metadata) => {
                 hold(metadata.memory_size())?;
                 return Ok(metadata);
@@ -456,7 +537,7 @@ pub(crate) fn footer<E: From<String>>(
             Err(ParquetError::NeedMoreData(needed)) if (needed as u64) > tail && (needed as u64) <= size => {
                 tail = needed as u64;
             }
-            Err(e) => return Err(format!("{path} is no Parquet file Smeltr reads: {e}").into()),
+            Err(e) => return Err(unread(path, e).into()),
         }
     }
 }
@@ -480,7 +561,6 @@ impl Fetched {
                 }
             }
         }
-        // The footer reader asks for more than was fetched to learn how much it needs.
         Err(ParquetError::NeedMoreData((self.len - start) as usize))
     }
 }
@@ -1199,5 +1279,31 @@ mod tests {
             column_stats(&metadata, 0, Some(&Kind::Fixed(2))).bounds,
             Some((Bound::Bytes(vec![1, 255]), Bound::Bytes(vec![9, 0])))
         );
+    }
+
+    #[test]
+    fn a_footer_longer_than_the_first_read_is_read_whole() {
+        let column = Arc::new(Int64Array::from(vec![7])) as ArrayRef;
+        let wide = RecordBatch::try_from_iter((0..900).map(|i| (format!("c{i}"), column.clone()))).unwrap();
+        let mut file = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut file, wide.schema(), None).unwrap();
+        writer.write(&wide).unwrap();
+        writer.close().unwrap();
+        let length = u32::from_le_bytes(file[file.len() - 8..file.len() - 4].try_into().unwrap());
+        assert!(u64::from(length) > FOOTER_GUESS, "{length} bytes");
+
+        let objects = Objects {
+            store: Arc::new(object_store::memory::InMemory::new()),
+            runtime: crate::io::objects::runtime().unwrap(),
+            stall_after: Duration::from_secs(10),
+            memory: crate::memory_bank::ample(),
+            room: None,
+        };
+        let (path, size) = (Path::from("wide.parquet"), file.len() as u64);
+        (objects.runtime)
+            .block_on(objects.store.put(&path, file.into()))
+            .unwrap();
+        let footer = footer(&objects, &path, size, |_| Ok::<_, String>(())).unwrap();
+        assert_eq!(footer.row_group(0).num_columns(), 900);
     }
 }

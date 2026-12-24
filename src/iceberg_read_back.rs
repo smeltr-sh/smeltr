@@ -10,12 +10,13 @@
 //! file as its own `iceberg_read_back`. It names smeltr's modules through `super::io`, so whichever module holds it
 //! must have `io` in scope: the crate root defines it, and `tests/harness` imports it from `smeltr`.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use iceberg::io::FileIO;
 use iceberg::spec::{
-    DataFile, Datum, Literal, ManifestStatus, PartitionField, PrimitiveLiteral, PrimitiveType, TableMetadata,
-    Transform, Type,
+    DataFile, Datum, Literal, ManifestStatus, NullOrder, PartitionField, PrimitiveLiteral, PrimitiveType,
+    SortDirection, SortField, TableMetadata, Transform, Type,
 };
 use iceberg::table::Table;
 use iceberg::transform::create_transform_function;
@@ -61,6 +62,8 @@ pub struct LiveFile {
     pub first_row_id: Option<i64>,
     /// One value for each field of the table's default partition spec, in its order.
     pub partition: Vec<Option<Literal>>,
+    /// The sort order its entry says its rows are in; None for order 0, which is of no fields.
+    pub sort_order_id: Option<i32>,
     /// The file's entry as `iceberg` reads it, its column statistics included. `None` when smeltr's own reader stood
     /// in for the manifests.
     pub entry: Option<DataFile>,
@@ -174,6 +177,7 @@ pub fn read(
             snapshot_id: entry.snapshot_id(),
             first_row_id: entry.data_file().first_row_id(),
             partition,
+            sort_order_id: entry.data_file().sort_order_id().filter(|id| *id != 0),
             entry: Some(entry.data_file().clone()),
         });
     }
@@ -189,6 +193,76 @@ pub fn partition_value(
     source: Option<PrimitiveLiteral>,
 ) -> Result<(Option<Literal>, Option<Gap>), String> {
     let field = (metadata.default_partition_spec().fields().get(field)).ok_or(format!("no partition field {field}"))?;
+    field_value(metadata, field, source)
+}
+
+/// The first of `rows` rows that the table's sort order `id` puts before the row ahead of it, or None when they are in
+/// that order. `source` gives a row's value of the column at a path, as [`partition_value`] takes it.
+pub fn out_of_order(
+    metadata: &TableMetadata,
+    id: i32,
+    rows: usize,
+    source: impl Fn(usize, &str) -> Option<PrimitiveLiteral>,
+) -> Result<Option<usize>, String> {
+    let order = (metadata.sort_order_by_id(id.into())).ok_or(format!("the table has no sort order {id}"))?;
+    let mut fields = Vec::new();
+    for sorted in &order.fields {
+        let path = (metadata.current_schema().name_by_field_id(sorted.source_id))
+            .ok_or(format!("sort order {id} is of column id {}", sorted.source_id))?;
+        let field = PartitionField {
+            source_id: sorted.source_id,
+            field_id: 0,
+            name: path.to_string(),
+            transform: sorted.transform,
+        };
+        let values = (0..rows)
+            .map(|row| Ok(field_value(metadata, &field, source(row, path))?.0))
+            .collect::<Result<Vec<_>, String>>()?;
+        fields.push((sorted, values));
+    }
+    let before = |a: usize, b: usize| {
+        let each = fields
+            .iter()
+            .map(|(sorted, values)| compared(sorted, &values[a], &values[b]));
+        each.fold(Ordering::Equal, Ordering::then)
+    };
+    Ok((1..rows).find(|&row| before(row, row - 1) == Ordering::Less))
+}
+
+/// How `a` and `b` compare as `sorted` orders them.
+fn compared(sorted: &SortField, a: &Option<Literal>, b: &Option<Literal>) -> Ordering {
+    use PrimitiveLiteral as P;
+    let ordering = match (a, b) {
+        (Some(Literal::Primitive(a)), Some(Literal::Primitive(b))) => match (a, b) {
+            (P::Boolean(a), P::Boolean(b)) => a.cmp(b),
+            (P::Int(a), P::Int(b)) => a.cmp(b),
+            (P::Long(a), P::Long(b)) => a.cmp(b),
+            (P::Float(a), P::Float(b)) => a.0.total_cmp(&b.0),
+            (P::Double(a), P::Double(b)) => a.0.total_cmp(&b.0),
+            (P::String(a), P::String(b)) => a.cmp(b),
+            (P::Binary(a), P::Binary(b)) => a.cmp(b),
+            (P::UInt128(a), P::UInt128(b)) => a.cmp(b),
+            (a, b) => panic!("{a:?} and {b:?} are of one column"),
+        },
+        (a, b) => {
+            return match sorted.null_order {
+                NullOrder::First => a.is_some().cmp(&b.is_some()),
+                NullOrder::Last => a.is_none().cmp(&b.is_none()),
+            };
+        }
+    };
+    match sorted.direction {
+        SortDirection::Ascending => ordering,
+        SortDirection::Descending => ordering.reverse(),
+    }
+}
+
+/// `field`'s value, as [`partition_value`] says.
+fn field_value(
+    metadata: &TableMetadata,
+    field: &PartitionField,
+    source: Option<PrimitiveLiteral>,
+) -> Result<(Option<Literal>, Option<Gap>), String> {
     let Some(source) = source else {
         return Ok((None, None));
     };
@@ -345,6 +419,7 @@ fn our_files(
                 snapshot_id: entry.snapshot_id,
                 first_row_id: entry.first_row_id,
                 partition,
+                sort_order_id: entry.sort_order_id.filter(|id| *id != 0),
                 entry: None,
             };
             if let Some(twice) = files.insert(entry.file_path, file) {

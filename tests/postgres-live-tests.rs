@@ -1130,6 +1130,49 @@ fn a_table_destination_writes_each_row_and_refuses_alone_those_the_table_cannot_
     );
 }
 
+/// A variant's string is a JSON string in a JSON column, whatever its text spells.
+#[test]
+fn a_variant_keeps_its_type_in_a_json_column() {
+    let Some((host, port)) = live::postgres("a_variant_keeps_its_type_in_a_json_column") else {
+        return;
+    };
+    let owner = Owner::connect(&host, port);
+    let table = unique("variants");
+    owner.run(&format!(
+        "CREATE TABLE {table} (id bigint, v jsonb, j json, obj jsonb, list jsonb, _raw text, smeltr jsonb, rest jsonb); \
+         GRANT INSERT ON {table} TO {READER};"
+    ));
+    let plan = harness::compile_ok(vec![harness::code(
+        0,
+        "id: i64; v: variant; j: variant; obj: {v: variant}; list: array<variant>; Object.assign($, json(_raw));",
+    )]);
+    let d = table_destination(&host, port, READER, &table, &plan);
+    let values = [
+        r#""order placed""#,
+        r#""123""#,
+        r#""true""#,
+        r#""null""#,
+        r#""{\"a\": 1}""#,
+        r#""say \"hi\"""#,
+        "123",
+        "true",
+        r#"{"a": "1"}"#,
+        r#"["1", 1]"#,
+    ];
+    let texts: Vec<String> = (values.iter().enumerate())
+        .map(|(id, v)| format!(r#"{{"id": {id}, "v": {v}, "j": {v}, "obj": {{"v": {v}}}, "list": [{v}]}}"#))
+        .collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let refused = deliver(d.as_ref(), &rows(&plan, &texts));
+    let read = owner.one(&format!(
+        "SELECT string_agg(concat_ws(' | ', id, v, j::jsonb, obj->'v', list->0), E'\\n' ORDER BY id) FROM {table}"
+    ));
+    let want: Vec<String> = (values.iter().enumerate())
+        .map(|(id, v)| format!("{id} | {v} | {v} | {v} | {v}"))
+        .collect();
+    assert_eq!((refused, read), (Vec::new(), want.join("\n")));
+}
+
 /// A row that breaks a deferred constraint is refused alone, like one that breaks any other.
 #[test]
 fn a_row_that_breaks_a_deferred_constraint_is_refused_alone() {
