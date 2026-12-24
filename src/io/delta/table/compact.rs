@@ -57,7 +57,7 @@ impl DeltaMaintainer {
             .unwrap_or(*file_bytes) as u64;
         let LiveFiles { files, held } = self.live_files(fit, checkpoint)?;
         let files = (files.into_iter()).map(|(live, add)| (live.partition_values.clone(), live.size, (live, add)));
-        let groups = compact::rewrites(files, target, maintenance);
+        let groups = compact::rewrites(files, target, maintenance, |_| 2);
         let (mut rewritten, mut failed) = (0, None);
         for group in groups {
             // Another writer may have changed the table into one this writer does not support since the last group.
@@ -174,6 +174,7 @@ impl DeltaMaintainer {
             record_count: written.rows,
             metadata: Some(Arc::new(written.metadata)),
             sketches: Vec::new(),
+            sort_order: None,
         });
         let paths: Vec<&str> = group.iter().map(|(live, _)| live.path.as_str()).collect();
         let mut retry = Retry::new(Instant::now(), self.log.stall_after());

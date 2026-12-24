@@ -29,7 +29,7 @@ use std::time::Duration;
 use crate::heartbeat::{
     Assignment, LedgerEntry, MAX_CURSOR, MAX_LEDGER_ENTRY, MAX_LEDGER_ITEM, SourceKey, SourceProgress,
 };
-use crate::io::{BatchId, IoError, PartitionLag, Progress, Source, SourceRecord};
+use crate::io::{BatchId, IoError, Opener, PartitionLag, Progress, Source, SourceRecord};
 
 /// One assignment as the supervisor hands it to its runtime: what the leader said, and where the supervisor wrote the
 /// ledger it fetched for it. With no file, the source is only kept reading where it already is, never granted:
@@ -102,7 +102,7 @@ pub struct Assigned {
 
 impl Assigned {
     /// A source of this deployment read through an assignment: `open` builds it each time it is granted.
-    pub(crate) fn source(&self, key: SourceKey, open: Opener) -> DeployedSource {
+    pub(crate) fn source(&self, key: SourceKey, open: Opener<dyn Source>) -> DeployedSource {
         let slot = self.slots.lock().entry(key.clone()).or_default().clone();
         let assignee = Assignee {
             key,
@@ -420,16 +420,13 @@ fn admitted(key: &SourceKey, mut progress: Progress) -> Progress {
     progress
 }
 
-/// Builds a source, each time it is opened.
-pub(crate) type Opener = Box<dyn FnMut() -> Result<Box<dyn Source>, IoError> + Send>;
-
 /// A deployment's source, opened by its reader. While it cannot be opened, each poll tries again and returns the error,
 /// so the rest of the deployment runs without it. A single-worker source is read only while its [`Assignee`] says it is
 /// assigned: unassigned, a poll waits out its timeout and returns nothing, and a commit is ignored.
 pub(crate) struct DeployedSource {
     /// `None` for a source every worker reads.
     assignee: Option<Assignee>,
-    open: Opener,
+    open: Opener<dyn Source>,
     inner: Option<Box<dyn Source>>,
     /// Where to resume from once opened. `None` when it is open or not assigned.
     resume_from: Option<Progress>,
@@ -448,13 +445,13 @@ struct Assignee {
 impl DeployedSource {
     /// A source every worker reads. It is opened here, so a deployment that has started listens on its ports. If it
     /// cannot be opened, the first poll tries again and reports why.
-    pub(crate) fn unassigned(open: Opener) -> DeployedSource {
+    pub(crate) fn unassigned(open: Opener<dyn Source>) -> DeployedSource {
         let mut source = DeployedSource::new(None, open, Some(Progress::default()));
         let _ = source.open_due();
         source
     }
 
-    fn new(assignee: Option<Assignee>, open: Opener, resume_from: Option<Progress>) -> DeployedSource {
+    fn new(assignee: Option<Assignee>, open: Opener<dyn Source>, resume_from: Option<Progress>) -> DeployedSource {
         DeployedSource {
             assignee,
             open,

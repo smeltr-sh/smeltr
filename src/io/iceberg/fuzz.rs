@@ -28,7 +28,7 @@
 //! when its seeds leave anything in `COVERED` unreached.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -81,6 +81,9 @@ const COVERED: &[&str] = &[
     "tables named",
     "table named as the default",
     "bloom filters named",
+    "sort order named",
+    "second sort order named",
+    "sort order named on an open table",
     "named table refused",
     "named table closed and opened again",
     "open record, other keys Column(\"rest\")",
@@ -127,6 +130,7 @@ const COVERED: &[&str] = &[
     "file in no order",
     "sort order changed by another writer",
     "sorted files merged",
+    "unsorted files sorted",
     "partition null",
     "partition path shortened",
     "partitioning refused",
@@ -1244,9 +1248,9 @@ fn spec_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
     Ok(())
 }
 
-/// Another writer gives the table a sort order between batches, twice. The rows of the first file written by each are
-/// written again in it, and every row is in the table once. Once compaction merges the table's files, each file still
-/// is in the order its entry says, and the files of the table's last order are one.
+/// Another writer gives the table a sort order between batches, twice. No batch is written again: the files after the
+/// commit that read the new order are in it, and every row is in the table once. After a compaction, every file is in
+/// the table's last order, and after another they are one.
 fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
     let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
     let config = IcebergDestinationConfig {
@@ -1278,16 +1282,18 @@ fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resul
                 Some(row)
             })
             .collect();
-        let (refused, _) = drive_one(&mut dest, w.record, w.leaves, batch, &rows)?;
-        if !refused.is_empty() {
-            return Err(format!("batch {batch}: rows {refused:?} were refused"));
+        let (refused, resent) = drive_one(&mut dest, w.record, w.leaves, batch, &rows)?;
+        if !refused.is_empty() || resent {
+            return Err(format!(
+                "batch {batch}: rows {refused:?} were refused, or it was sent again"
+            ));
         }
     }
     drop(dest);
     let mut committer =
         committer(&config, w.d, w.secrets, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
-    for compacted in [false, true] {
-        if compacted {
+    for compactions in 0..=2 {
+        if compactions > 0 {
             super::tests::compaction(&mut committer, Maintenance::Daily)?;
         }
         let ids: Vec<i64> = (live_ids(&fake, &store, w.runtime, w.leaves)?.into_iter())
@@ -1307,15 +1313,19 @@ fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resul
         }
         let last = sorted_by(&table);
         let of_last = read.files.iter().filter(|f| f.sort_order_id == last).count();
-        match (last, compacted) {
-            // The batch that met the new order was written again by it, and so were the ones after.
-            (Some(_), false) if of_last < 2 => {
+        match (last, compactions) {
+            // The batch whose commit read the new order was written before it, and the two after are in it.
+            (Some(_), 0) if of_last < 2 => {
                 return Err(format!("{of_last} files are of the table's sort order {last:?}"));
             }
-            (Some(_), true) if of_last != 1 => {
-                return Err(format!("compaction left {of_last} files of the table's sort order"));
+            (Some(_), 1) if of_last != read.files.len() => {
+                return Err(format!("compaction sorted {of_last} of {} files", read.files.len()));
             }
-            (Some(_), true) => reached.push("sorted files merged".into()),
+            (Some(_), 1) => reached.push("unsorted files sorted".into()),
+            (Some(_), 2) if read.files.len() != 1 => {
+                return Err(format!("compaction left {} sorted files", read.files.len()));
+            }
+            (Some(_), 2) => reached.push("sorted files merged".into()),
             _ => {}
         }
     }
@@ -1542,6 +1552,7 @@ fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> 
     }
     shapes(&asked[1..])?;
     check_table(&fake, &store, w.runtime, &leaves, &[], &taken, reached)
+        .map(drop)
         .map_err(|e| format!("after compaction of files shredded as {written:?}: {e}"))?;
     if kind == 0 {
         let how = if asked[1] { "shredded" } else { "written whole" };
@@ -2238,7 +2249,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             runtime.clone(),
         );
         let (opened, asked) = (opened.clone(), asked.clone());
-        move |table: &str, _: &DataType, bloom_filters: &BTreeSet<String>| {
+        move |table: &str, _: &DataType, listed: &ListedColumns| {
             asked.lock().push(table.to_string());
             let (fake, store) = (opened.lock().entry(table.to_string()))
                 .or_insert_with(|| (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new())))
@@ -2253,7 +2264,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                     auto_create: table != "gone",
                     ..config.changes
                 },
-                bloom_filters: bloom_filters.clone(),
+                listed: listed.clone(),
                 ..config.clone()
             };
             let committer = committer(&config, &d, &secrets, &record, &store, &runtime)?;
@@ -2276,8 +2287,11 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
     );
     // The rows each table must hold, by id.
     let mut taken: BTreeMap<String, BTreeMap<i64, BTreeMap<String, Val>>> = BTreeMap::new();
-    // The bloom filters each table's rows name.
+    // The bloom filters each table's rows name, and the first sort order.
     let mut filters: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut orders: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // The tables whose rows name one only after the table holds files.
+    let mut late: BTreeSet<String> = BTreeSet::new();
     let filterable: Vec<&String> = (leaves.iter())
         .filter(|(_, kind)| ["str", "i64", "f64", "datetime", "duration", "bytes"].contains(kind))
         .map(|(leaf, _)| leaf)
@@ -2313,14 +2327,30 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
         for (row, name) in rows.iter_mut().zip(named) {
             if rng.chance(3) {
                 let table = name.clone().unwrap_or_else(|| config.table.name.clone());
-                let held = filters.entry(table).or_default();
+                let held = filters.entry(table.clone()).or_default();
                 // A file written before a filter was added lacks it, so only the batch each table opens for adds any.
                 let mut named: Vec<String> = held.iter().cloned().collect();
                 if batch == 1 {
                     named = (0..rng.below(4)).map(|_| rng.pick(&filterable).to_string()).collect();
                     held.extend(named.iter().cloned());
                 }
-                row.bloom_filters = Some(named.into());
+                // Repeats aside: a column twice in an order sorts nothing more.
+                let mut sort_order: Vec<String> =
+                    (0..rng.below(3)).map(|_| rng.pick(&filterable).to_string()).collect();
+                sort_order.dedup();
+                if !sort_order.is_empty() {
+                    if batch > 1 && !orders.contains_key(&table) {
+                        late.insert(table.clone());
+                    }
+                    let first = orders.entry(table).or_insert_with(|| sort_order.clone());
+                    if *first != sort_order {
+                        reached.push("second sort order named".into());
+                    }
+                }
+                row.listed = Some(Arc::new(ListedColumns {
+                    bloom_filters: named,
+                    sort_order,
+                }));
             }
             row.placement = name;
             row.record_of = Some(RecordOf::Route(0));
@@ -2332,12 +2362,12 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             return Err(format!("batch {batch}: refused rows {got:?}, not {refused:?}"));
         }
         let deadline = Instant::now() + Duration::from_secs(60);
-        while !dest
-            .poll_completions()
-            .map_err(|e| format!("not landed: {e:?}"))?
-            .iter()
-            .any(|c| c.batch == batch)
-        {
+        loop {
+            match dest.poll_completions() {
+                Ok(done) if done.iter().any(|c| c.batch == batch) => break,
+                Ok(_) => {}
+                Err(e) => return Err(format!("not landed: {e:?}")),
+            }
             if Instant::now() > deadline {
                 return Err(format!("batch {batch} never landed"));
             }
@@ -2360,9 +2390,29 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             .get(table)
             .cloned()
             .ok_or(format!("{table} was not opened"))?;
-        check_table(&fake, &store, runtime, leaves, &[], rows, reached).map_err(|e| format!("table {table}: {e}"))?;
-        let asked = fake.lock().table.clone().expect("created above").properties;
-        let held: BTreeSet<String> = (asked.iter())
+        let mut marks = check_table(&fake, &store, runtime, leaves, &[], rows, reached)
+            .map_err(|e| format!("table {table}: {e}"))?;
+        let table_now = fake.lock().table.clone().expect("created above");
+        if let Some(order) = orders.remove(table) {
+            let named = super::super::sort::ascending(&order, table_now.schema().expect("a schema"))?;
+            if !super::super::sort::is_default(&table_now, &named) {
+                return Err(format!(
+                    "table {table} is not sorted by {order:?}, the first order its rows named"
+                ));
+            }
+            // The files from before an open table was given its order stay, and are marked as in none.
+            if late.contains(table) {
+                marks.retain(Option::is_some);
+                reached.push("sort order named on an open table".into());
+            }
+            if marks.is_empty() || marks.iter().any(|mark| *mark != sorted_by(&table_now)) {
+                return Err(format!(
+                    "table {table} is sorted by {order:?}, and its files' marks are {marks:?}"
+                ));
+            }
+            reached.push("sort order named".into());
+        }
+        let held: BTreeSet<String> = (table_now.properties.iter())
             .filter_map(|(key, on)| Some(key.strip_prefix(BLOOM_FILTER).filter(|_| on == "true")?.to_string()))
             .collect();
         let named = filters.remove(table).unwrap_or_default();
@@ -2875,7 +2925,7 @@ fn check_table(
     lacked: &[(i32, Held)],
     taken: &BTreeMap<i64, BTreeMap<String, Val>>,
     reached: &mut Vec<String>,
-) -> Result<(), String> {
+) -> Result<Vec<Option<i32>>, String> {
     let (table, location) = {
         let fake = fake.lock();
         (
@@ -2960,14 +3010,6 @@ fn check_table(
         written_as_asked(&bytes, &table.properties).map_err(|e| format!("{}: {e}", entry.path))?;
         holds_lacked(&bytes, lacked).map_err(|e| format!("{}: {e}", entry.path))?;
         let rows = file_rows(bytes, leaves)?;
-        if entry.sort_order_id != sorted_by(&table) {
-            return Err(format!(
-                "{} is of sort order {:?}, and the table's is {:?}",
-                entry.path,
-                entry.sort_order_id,
-                sorted_by(&table)
-            ));
-        }
         in_its_order(&read.metadata, entry, &rows, leaves, reached)?;
         if let Some(read) = &entry.entry {
             metrics_as_asked(read, &rows, leaves, theirs, &table.properties)
@@ -3074,7 +3116,7 @@ fn check_table(
             n => return Err(format!("row {id} is in the table {} times", n.unwrap_or(&0))),
         }
     }
-    Ok(())
+    Ok(read.files.iter().map(|f| f.sort_order_id).collect())
 }
 
 /// One seed's run: what it reached, or what went wrong.
@@ -3256,7 +3298,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             maintain_table: seed % 10 != 6,
         },
         count_distinct_values: seed % 9 != 4,
-        bloom_filters: Default::default(),
+        listed: Default::default(),
     };
     let mut d = DestinationConfig {
         id: crate::core::id::DestId::new(0),
@@ -3895,7 +3937,13 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let read: Vec<(String, &str)> = (leaves.iter())
         .map(|(leaf, kind)| (leaf.clone(), narrow.get(leaf).copied().unwrap_or(kind)))
         .collect();
-    check_table(&fake, &store, &runtime, &read, &lacked, &taken, reached)?;
+    let marks = check_table(&fake, &store, &runtime, &read, &lacked, &taken, reached)?;
+    let order = fake.lock().table.as_ref().and_then(sorted_by);
+    if marks.iter().any(|mark| *mark != order) {
+        return Err(format!(
+            "the table's files are of sort orders {marks:?}, and the table's is {order:?}"
+        ));
+    }
     if config.count_distinct_values && !taken.is_empty() {
         let fake = fake.lock();
         let table = fake.table.as_ref().ok_or("no table was made")?;

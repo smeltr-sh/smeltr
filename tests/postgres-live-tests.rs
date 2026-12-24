@@ -1004,6 +1004,41 @@ fn a_query_its_source_stops_reading_closes_and_no_row_is_lost() {
     owner.run(&format!("DROP TABLE {table}"));
 }
 
+/// The database stops a source's query when the source goes away, rather than running it to its end for no one.
+#[test]
+fn a_query_whose_source_is_gone_is_cancelled() {
+    let Some((host, port)) = live::postgres("a_query_whose_source_is_gone_is_cancelled") else {
+        return;
+    };
+    let owner = Owner::connect(&host, port);
+    let certificate = owner.one("SELECT pg_read_file('server.crt')");
+    for (encrypted, authorities) in [(Encrypted::Disable, None), (Encrypted::Require, Some(certificate))] {
+        let mark = unique("gone");
+        let running = || {
+            owner.one(&format!(
+                "SELECT count(*) FROM pg_stat_activity WHERE usename = '{READER}' AND state = 'active' \
+                 AND query LIKE '%{mark}%'"
+            ))
+        };
+        let query = format!("SELECT 1::bigint AS id, pg_sleep(120)::text AS {mark}");
+        let mut s = SqlSource::new(
+            driver_with(&host, port, READER, encrypted, authorities),
+            config(&query, Mode::EveryPoll, &[("id", DataType::I64)]),
+            &smeltr::memory_bank::MemoryBank::new(0),
+            &crate::harness::ledgers(),
+        );
+        harness::wait_until("the query to run", Duration::from_secs(30), || {
+            let got = fake::poll(&mut s, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
+            assert!(got.is_empty(), "the query is still running");
+            running() == "1"
+        });
+        drop(s);
+        harness::wait_until("the query to be cancelled", Duration::from_secs(10), || {
+            running() == "0"
+        });
+    }
+}
+
 /// A grant for a driver's results, with nothing to borrow above its account's reserve.
 fn held() -> smeltr::io::sql_source::DriverGrant {
     smeltr::io::sql_source::DriverGrant::of(
@@ -1128,6 +1163,49 @@ fn a_table_destination_writes_each_row_and_refuses_alone_those_the_table_cannot_
         )),
         "1|a|5|2026-01-02 03:04:05.123456+00|{\"a\": 1, \"b\": [true]}|{x,y}|f79c3e09-677c-4bbd-a479-3f349cb785e7|t;6|{}|t"
     );
+}
+
+/// A variant's string is a JSON string in a JSON column, whatever its text spells.
+#[test]
+fn a_variant_keeps_its_type_in_a_json_column() {
+    let Some((host, port)) = live::postgres("a_variant_keeps_its_type_in_a_json_column") else {
+        return;
+    };
+    let owner = Owner::connect(&host, port);
+    let table = unique("variants");
+    owner.run(&format!(
+        "CREATE TABLE {table} (id bigint, v jsonb, j json, obj jsonb, list jsonb, _raw text, smeltr jsonb, rest jsonb); \
+         GRANT INSERT ON {table} TO {READER};"
+    ));
+    let plan = harness::compile_ok(vec![harness::code(
+        0,
+        "id: i64; v: variant; j: variant; obj: {v: variant}; list: array<variant>; Object.assign($, json(_raw));",
+    )]);
+    let d = table_destination(&host, port, READER, &table, &plan);
+    let values = [
+        r#""order placed""#,
+        r#""123""#,
+        r#""true""#,
+        r#""null""#,
+        r#""{\"a\": 1}""#,
+        r#""say \"hi\"""#,
+        "123",
+        "true",
+        r#"{"a": "1"}"#,
+        r#"["1", 1]"#,
+    ];
+    let texts: Vec<String> = (values.iter().enumerate())
+        .map(|(id, v)| format!(r#"{{"id": {id}, "v": {v}, "j": {v}, "obj": {{"v": {v}}}, "list": [{v}]}}"#))
+        .collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let refused = deliver(d.as_ref(), &rows(&plan, &texts));
+    let read = owner.one(&format!(
+        "SELECT string_agg(concat_ws(' | ', id, v, j::jsonb, obj->'v', list->0), E'\\n' ORDER BY id) FROM {table}"
+    ));
+    let want: Vec<String> = (values.iter().enumerate())
+        .map(|(id, v)| format!("{id} | {v} | {v} | {v} | {v}"))
+        .collect();
+    assert_eq!((refused, read), (Vec::new(), want.join("\n")));
 }
 
 /// A row that breaks a deferred constraint is refused alone, like one that breaks any other.

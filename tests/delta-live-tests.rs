@@ -102,8 +102,7 @@ fn rows(plan: &Plan, texts: &[&str]) -> Vec<OwnedRecord> {
 
 /// Opens the table `rows` write, hands them over as batch `batch`, commits, and waits until the commit lands.
 fn deliver(d: &mut dyn Destination, batch: u64, rows: Vec<OwnedRecord>) {
-    d.prepare(&rows).expect("opened");
-    let refused = d.send(batch, &rows).expect("delivered");
+    let refused = harness::fake::hand_over(d, batch, &rows).expect("delivered");
     assert!(refused.is_empty(), "{refused:?}");
     d.finish();
     let landed = harness::wait_for("its completion", Duration::from_secs(90), || {
@@ -517,8 +516,7 @@ fn live_rows_naming_unity_catalog_tables_are_each_written_to_their_own() {
         matches!(d.send(1, &rows), Err(smeltr::io::Unsent::Waits)),
         "the named tables are opened first"
     );
-    d.prepare(&rows).expect("opened");
-    let refused = d.send(1, &rows).expect("delivered");
+    let refused = harness::fake::hand_over(&*d, 1, &rows).expect("delivered");
     let refused: Vec<(usize, &str)> = refused.iter().map(|r| (r.doc, r.reason.as_str())).collect();
     assert!(
         refused.len() == 1 && refused[0].0 == 3 && refused[0].1.contains("TABLE_DOES_NOT_EXIST"),

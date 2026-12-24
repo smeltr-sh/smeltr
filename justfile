@@ -343,7 +343,7 @@ check-package package: need-nextest stable
 # only, a patch fixes and adds no step. `just cut-release <release> force` does not check the semver rule above.
 [doc("Record a release, commit it and tag it.")]
 cut-release release force="": (has-notes release) (record-release if release =~ '^[0-9]+\.[0-9]+\.[0-9]+$' { release } else { error('a release is named major.minor.patch, like 1.0.0') } if force =~ '^(force)?$' { force } else { error('the only word allowed after the release is force') })
-    git add tests/fixtures/releases
+    git add tests/fixtures/releases website/src/lib/api-releases
     git commit -S -m "Release {{release}}"
     git tag -s "v{{release}}" -m "Release {{release}}"
     @echo Nothing is pushed yet. Start the release workflow with: git push --atomic origin {{ `git branch --show-current` }} v{{release}}
@@ -373,8 +373,9 @@ has-notes release: need-node
 # Run from the commit being released, once. Every later build must start on
 # what this one leaves and still read what it sends (`src/releases.rs`).
 [private]
-record-release $SMELTR_RECORD_RELEASE $SMELTR_RECORD_FORCE="": need-rust need-nextest (clean-release-branch SMELTR_RECORD_RELEASE)
+record-release $SMELTR_RECORD_RELEASE $SMELTR_RECORD_FORCE="": need-rust need-nextest need-node (clean-release-branch SMELTR_RECORD_RELEASE)
     cargo nextest run --lib --run-ignored only -E "test(=releases::record_release)"
+    node website/scripts/record-api.js {{SMELTR_RECORD_RELEASE}}
 
 # The checks build with the newest stable, so they see its new lints.
 # `check-rust`, `clippy` and `deny` wait on this rather than run beside it: rustup may

@@ -270,7 +270,7 @@ pub struct CompiledTopology {
     pub dlq_of: HashMap<DestId, Vec<DestId>>,
     /// What each Parquet destination writes, route by route. Filled with `dlq_of`, since a DLQ takes the same rows.
     pub records: HashMap<DestId, Records>,
-    /// Each destination that may hold a variant as Parquet's variant (`DestinationKind::holds_native_variants`).
+    /// Each destination that may hold a variant with its type (`DestinationKind::holds_native_variants`).
     /// Filled with `dlq_of`.
     pub(crate) native_variants: HashSet<DestId>,
     /// What each destination writes of a row (`DestinationKind::payload`). Filled with `dlq_of`; one missing writes the

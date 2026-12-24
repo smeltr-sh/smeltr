@@ -338,7 +338,7 @@ impl DestinationSpec for IcebergDestinationDto {
             other_keys: to_other_keys(*other_keys, other_keys_column),
             changes: changes.to_plan(),
             count_distinct_values: *count_distinct_values,
-            bloom_filters: Default::default(),
+            listed: Default::default(),
         })
     }
 

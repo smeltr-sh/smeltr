@@ -5,7 +5,7 @@ import dgram from 'node:dgram';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { test as base, expect, goto, type Api } from '../fleet';
+import { test as base, expect, freePort, goto, type Api } from '../fleet';
 import { FakeElasticsearch, type SinkMode } from '../sinks';
 import { described, workerDetail } from '../moves/admin';
 
@@ -216,6 +216,63 @@ test('a source that cannot start is an issue, and the rest of its deployment run
   await expect(admin.getByRole('button', { name: /^All\s*1$/ })).toBeVisible();
 
   await new Promise((closed) => taken.close(closed));
+  await expect(admin.getByText('No active issues.')).toBeVisible({ timeout: 40_000 });
+});
+
+test('a destination that cannot be set up is an issue before anything is sent to it, and the rest of its deployment runs', async ({
+  admin,
+  api,
+  fleet,
+  leader,
+  sink,
+}) => {
+  const es = await sink();
+  await api.post('/api/secrets', {
+    name: 'intake-key',
+    custody: 'leader-stored',
+    description: '',
+    value: 'one\ntwo',
+  });
+  const metrics = metricsTo(es.url);
+  const intake = (version: number) => ({
+    id: 'intake',
+    type: 'http',
+    url: es.url,
+    credentials: { 'X-Key': { secret: 'intake-key', version } },
+  });
+  await deploy(api, 'unusable-key', ['east'], {
+    east: {
+      ...metrics,
+      destinations: [...metrics.destinations!, intake(1)],
+      // A source nothing sends to, so the destination it feeds is sent nothing.
+      sources: [
+        ...metrics.sources!,
+        {
+          id: 'syslog',
+          type: 'socketReceiver',
+          framing: 'syslog',
+          port: await freePort(),
+          allowFrom: ['127.0.0.1'],
+        },
+      ],
+      routes: [
+        ...metrics.routes!,
+        { id: 'to-intake', source: 'syslog', pipeline: 'pass', deliver: [{ to: ['intake'] }] },
+      ],
+    },
+  });
+  await fleet.startWorker(leader, api, 'east', 'east-1');
+
+  await goto(admin, leader, '#/status/issues');
+  const failed = issue(admin, 'Destination unreachable', 'intake', 'east');
+  await expect(failed).toContainText('line break', { timeout: 30_000 });
+  await expect.poll(() => es.indexed, { timeout: 30_000 }).toBeGreaterThan(0);
+  await expect(admin.getByRole('button', { name: /^All\s*1$/ })).toBeVisible();
+
+  await api.post('/api/secrets/intake-key/versions', { value: 'one' });
+  await deploy(api, 'usable-key', [], {
+    east: { destinations: [...metrics.destinations!, intake(2)] },
+  });
   await expect(admin.getByText('No active issues.')).toBeVisible({ timeout: 40_000 });
 });
 
