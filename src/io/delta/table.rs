@@ -3503,24 +3503,59 @@ mod tests {
     /// The protocol lets a writer leave a variant unshredded whatever `delta.enableVariantShredding` says. It says a
     /// writer should follow the other three, which this one does not.
     #[test]
-    fn a_property_of_how_files_are_written_refuses_no_table_and_leaves_its_files_schema() {
-        let record = st(&[("v", DataType::Variant), ("host", DataType::Str)]);
-        let schema_of = |configuration: Value| {
-            let table = table_with(&record, &["host"], |a| {
+    fn a_property_of_how_files_are_written_changes_nothing_in_this_writers_files() {
+        use ::parquet::basic::Compression;
+        use ::parquet::column::page::Page;
+        use ::parquet::file::reader::{FileReader, SerializedFileReader};
+        let configured = |configuration: Value| {
+            move |a: &mut Value| {
                 if let Some(m) = a.get_mut("metaData") {
                     m["configuration"] = configuration.clone();
                 }
-            });
+            }
+        };
+        let record = st(&[("v", DataType::Variant), ("host", DataType::Str)]);
+        let schema_of = |configuration: Value| {
+            let table = table_with(&record, &["host"], configured(configuration));
             table.open(&record, &["host"]).unwrap().written
         };
         let plain = schema_of(json!({}));
         for (property, value) in [
             ("delta.enableVariantShredding", "true"),
-            ("delta.parquet.compression.codec", "gzip"),
-            ("delta.parquet.format.version", "2.12.0"),
             ("delta.writePartitionColumnsToParquet", "false"),
         ] {
             assert_eq!(schema_of(json!({property: value})), plain, "{property}");
+        }
+
+        let record = st(&[("a", DataType::Str)]);
+        let properties = json!({"delta.parquet.compression.codec": "gzip", "delta.parquet.format.version": "2.12.0"});
+        let table = table_with(&record, &[], configured(properties));
+        let mut committer = table.open(&record, &[]).unwrap();
+        for value in ["x", "y"] {
+            let file = written(&table, &committer, &[value]);
+            committer.commit(&[file]).unwrap();
+        }
+        let checkpoint = checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        let checkpointed = format!("_delta_log/{}", checkpoint.files[0].name);
+        committer.snapshot.checkpointed(checkpoint);
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
+        let actions = table.commit(3).unwrap();
+        let compacted = adds(&actions)[0]["path"].as_str().unwrap();
+        for path in [&checkpointed, compacted] {
+            let path = Path::from(format!("tbl/{path}"));
+            let bytes = table
+                .runtime
+                .block_on(async { table.store.inner.get(&path).await.unwrap().bytes().await })
+                .unwrap();
+            let file = SerializedFileReader::new(bytes).unwrap();
+            assert_eq!(
+                file.metadata().row_group(0).column(0).compression(),
+                Compression::SNAPPY,
+                "{path}"
+            );
+            let mut pages = file.get_row_group(0).unwrap().get_column_page_reader(0).unwrap();
+            let data = pages.find(|page| !matches!(page, Ok(Page::DictionaryPage { .. })));
+            assert!(matches!(data, Some(Ok(Page::DataPage { .. }))), "{path}");
         }
     }
 

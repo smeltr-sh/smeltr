@@ -482,7 +482,8 @@ fn checkpoint_schema() -> Arc<ArrowSchema> {
     schema_of(&COLUMNS)
 }
 
-/// A checkpoint's schema with only the columns `actions`, in their order: every field the protocol gives each action.
+/// A checkpoint's schema with only the columns `actions`, in their order: every field the protocol gives each action,
+/// but `stats_parsed` and `partitionValues_parsed`, which are typed copies of `stats` and `partitionValues`.
 fn schema_of(actions: &[&str]) -> Arc<ArrowSchema> {
     let string_map = || {
         let entries = Fields::from(vec![
