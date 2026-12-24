@@ -129,7 +129,9 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
     <dd>
       Check that the port is open on every worker, that the sender's address reaches them, and that
       its endpoint names the receiver's port. A receiver with <code>trustedAuthorities</code> refuses
-      a connection without a certificate that chains to one of them.
+      a connection without a certificate that chains to one of them. A receiver with a Source error on
+      the Issues page takes no connections until you fix the error, unless a receiver of another signal
+      is open on its port.
     </dd>
     <dt><strong>Every export gets 401</strong></dt>
     <dd>
@@ -143,8 +145,9 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
     </dd>
     <dt><strong>Every export gets 503</strong></dt>
     <dd>
-      Check the source's status. A blocked receiver takes nothing until its destinations take
-      records again. A full one takes more with more workers.
+      Check the source's status. A receiver with a Source error on the Issues page takes nothing
+      until you fix the error. A blocked receiver takes nothing until its destinations take records
+      again. A full one takes more with more workers.
     </dd>
     <dt><strong>The same records arrive twice</strong></dt>
     <dd>
@@ -322,9 +325,9 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
     </dd>
     <dt><strong>503</strong>, with <code>Retry-After</code></dt>
     <dd>
-      The receiver is full, <a href="/docs/delivery#hold">blocked</a> or stopping, or the sender took
-      more than 30 seconds to send the whole body. It refuses a new export at once, and a stopping receiver
-      answers every export it holds. An exporter may send it again.
+      The receiver is full, <a href="/docs/delivery#hold">blocked</a>, stopping or not open, or the
+      sender took more than 30 seconds to send the whole body. It refuses a new export at once, and
+      a stopping receiver answers every export it has. An exporter may send it again.
     </dd>
     <dt><strong>401</strong></dt>
     <dd>
@@ -365,10 +368,10 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
 
   <h2 id="health">Health check</h2>
   <p>
-    <code>GET /health</code> on the receiver's port answers 200 while every receiver on it takes
-    exports and 503 while one is full, blocked or stopping. It needs no token. Point a balancer's
-    health check or a readiness probe at it, so a busy worker gets no exports until it can take
-    them. With <code>trustedAuthorities</code>
+    <code>GET /health</code> on the receiver's port answers 200 while every open receiver on it
+    takes exports and 503 while one is full, blocked or stopping. It needs no token. Point a
+    balancer's health check or a readiness probe at it, so a busy worker gets no exports until it
+    can take them. With <code>trustedAuthorities</code>
     with authorities it needs a client certificate like any other request.
   </p>
 

@@ -278,13 +278,13 @@ const UNLISTED: &[Route] = &[
         method: "POST",
         path: "/api/branches/{name}/deploy",
         what: "Approve and deploy: squash the branch onto main (or push to the remote), point the fleet at it, drop the branch. No query.",
-        body: "{ confirm?: boolean (deploy even if a group does not load, or reads a consumer group another group reads from a different start) }",
+        body: "{ confirm?: boolean (deploy even if the answer lists `problems`) }",
     },
     Route {
         method: "POST",
         path: "/api/main/deploy",
         what: "Deploy a commit already in main's history (this is also rollback). No query.",
-        body: "{ commit: string, confirm?: boolean (deploy even if a group does not load, or reads a consumer group another group reads from a different start) }",
+        body: "{ commit: string, confirm?: boolean (deploy even if the answer lists `problems`) }",
     },
     // -- captures and samples --
     Route {
@@ -481,12 +481,6 @@ const UNLISTED: &[Route] = &[
         method: "GET",
         path: "/api/logs",
         what: "One page of fleet log rows the caller may read: an administrator every row, anyone else those of the groups they view. Query: level (comma-separated), worker, group, class, type (part of one), typeExact (true matches type whole), service, q, sinceMillis, untilMillis, limit, before, after.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/health",
-        what: "Each worker thread's last heartbeat, as `threads`, in the groups the caller views, and `silentAfterMs`, how long a worker may go without a heartbeat before it is silent. No query.",
         body: "",
     },
     Route {
@@ -1018,8 +1012,8 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
     ("PUT", "/api/me/agent-instructions"),
 ];
 
-// The routes the sources register, and the ungated list, which `tests/gate-tests.rs` also holds the gate to, here to
-// check the catalog against.
+// The routes the sources register, and the list of those that need no session, here to check the catalog against.
+// `tests/gate-tests.rs` holds the gate to that list too.
 #[cfg(test)]
 #[path = "../../../tests/harness/routes.rs"]
 mod routes;
@@ -1047,7 +1041,7 @@ mod tests {
             CATALOG.iter().any(|r| r.method == method && r.path == path)
                 || LEFT_OUT
                     .iter()
-                    .chain(routes::UNGATED)
+                    .chain(routes::SESSIONLESS)
                     .any(|(m, p)| *m == method && *p == path)
         };
         let unknown: Vec<_> = registered.iter().filter(|(m, p)| !known(m, p)).collect();

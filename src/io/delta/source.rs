@@ -67,8 +67,16 @@ struct Table {
     columns: Arc<Columns>,
     /// While the table is read whole, what its files are listed from.
     whole: Option<Snapshot>,
-    /// When the commit the source read last was written. It tells another table's log from this one.
-    made: Option<i64>,
+    /// The last commit the source read. Its time tells another table's log from this one.
+    made: Made,
+}
+
+/// A commit's `version`, and when it was written (`at`, in milliseconds since the epoch). `at` is None when the log does
+/// not have the commit.
+#[derive(PartialEq)]
+struct Made {
+    version: i64,
+    at: Option<i64>,
 }
 
 /// How the source's fields are read from the table's files.
@@ -105,7 +113,7 @@ impl DeltaLog {
             .ok_or_else(|| format!("there is no Delta table at {}", self.config.table.name()))
     }
 
-    fn table(&self, snapshot: Snapshot) -> Result<Table, String> {
+    fn table(&self, made: Made, snapshot: Snapshot) -> Result<Table, String> {
         Ok(Table {
             version: snapshot.version,
             columns: Arc::new(Columns::of(
@@ -116,14 +124,14 @@ impl DeltaLog {
             protocol: snapshot.protocol.clone(),
             metadata: snapshot.metadata.clone(),
             whole: Some(snapshot),
-            made: None,
+            made,
         })
     }
 
-    /// When the commit `version` was written, in milliseconds since the epoch, or None when the log does not hold it.
-    fn made(&self, version: i64) -> Result<Option<i64>, String> {
+    fn made(&self, version: i64) -> Result<Made, String> {
         let found = self.log.objects().head(&self.log.path(&commit_name(version))?)?;
-        Ok(found.map(|found| found.last_modified.timestamp_millis()))
+        let at = found.map(|found| found.last_modified.timestamp_millis());
+        Ok(Made { version, at })
     }
 
     /// The read that starts at the first commit made at `millis` or later: the whole table when the log no longer goes
@@ -162,9 +170,11 @@ impl DeltaLog {
         let mut held = self.table.lock();
         let table = match held.take() {
             Some(table) if table.version == version && table.whole.is_some() => table,
-            _ => self.table(Snapshot::load_at(&self.log, "", version)?.ok_or_else(|| expired(version))?)?,
+            _ => self.table(
+                self.made(version)?,
+                Snapshot::load_at(&self.log, "", version)?.ok_or_else(|| expired(version))?,
+            )?,
         };
-        let table = held.insert(table);
         let snapshot = table.whole.as_ref().expect("loaded above");
         if snapshot.version != version {
             return Err(expired(version));
@@ -206,7 +216,20 @@ impl DeltaLog {
             }
             at += 1;
             Ok(())
-        })
+        })?;
+        self.still_there(&table)?;
+        *held = Some(table);
+        Ok(())
+    }
+
+    /// Call this after each read. Returns `Err` if another table has replaced `table`. Checking after the read shows that
+    /// what was read is `table`'s: another table's log at the same place may already have the same versions.
+    fn still_there(&self, table: &Table) -> Result<(), String> {
+        let same = table.made.at.is_some() && self.made(table.made.version)? == table.made;
+        if !same && self.snapshot(i64::MAX)?.metadata.id != table.metadata.id {
+            return Err("another table replaced it".to_string());
+        }
+        Ok(())
     }
 
     /// The files commit `version` adds that hold rows to send. False when the log has no such commit yet.
@@ -214,20 +237,8 @@ impl DeltaLog {
         let mut held = self.table.lock();
         let table = match held.take() {
             Some(table) => table,
-            None => Table {
-                made: self.made(version - 1)?,
-                ..self.table(self.snapshot(i64::MAX)?)?
-            },
+            None => self.table(self.made(version - 1)?, self.snapshot(i64::MAX)?)?,
         };
-        let table = held.insert(table);
-        table.whole = None;
-        // Another table's log at the same place may already hold this version.
-        if table.made.is_some() && self.made(version - 1)? != table.made {
-            if self.snapshot(i64::MAX)?.metadata.id != table.metadata.id {
-                return Err("another table replaced it".to_string());
-            }
-            table.made = None;
-        }
         let (mut protocol, mut metadata) = (None, None);
         let (mut adds, mut removed, mut files_held) = (Vec::<FileAction>::new(), HashSet::new(), self.log.grant());
         let there = self.log.lines(&commit_name(version), |line| {
@@ -245,12 +256,17 @@ impl DeltaLog {
             }
             Ok(())
         })?;
-        if !there {
-            return match passed(&self.log, version)? {
+        let made = there.then(|| self.made(version)).transpose()?;
+        self.still_there(&table)?;
+        let table = held.insert(table);
+        table.whole = None;
+        let Some(made) = made else {
+            // Commits may have landed since the read, so `version` has expired only if it is still missing.
+            return match passed(&self.log, version)? && self.made(version)?.at.is_none() {
                 true => Err(expired(version)),
                 false => Ok(false),
             };
-        }
+        };
         // An earlier commit's schema is older than the one the table was opened with, and reads its files no better.
         if version > table.version {
             if protocol.is_some() || metadata.is_some() {
@@ -261,6 +277,7 @@ impl DeltaLog {
             }
             table.version = version;
         }
+        table.made = made;
         // A file removed and added again under its own path only gains a deletion vector.
         adds.retain(|add| !removed.remove(add.path()));
         let rewrites = !removed.is_empty();
@@ -369,12 +386,8 @@ impl TableLog for DeltaLog {
             Read::Table(version) => self.whole(version, each).map(|()| true),
             Read::Commit(version) => self.commit(version, each),
         }?;
-        let mut held = self.table.lock();
-        let Some(table) = held.as_mut().filter(|_| there) else {
-            return Ok(None);
-        };
-        table.made = self.made(read.version())?;
-        Ok(Some(table.metadata.id.clone()))
+        let held = self.table.lock();
+        Ok(held.as_ref().filter(|_| there).map(|table| table.metadata.id.clone()))
     }
 
     fn open(&self, file: &File) -> Result<TableFile, String> {
@@ -483,19 +496,21 @@ fn reads(protocol: &Protocol, metadata: &Metadata) -> Result<(), String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
-    use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
     use object_store::path::Path;
+    use object_store::{ObjectStore, ObjectStoreExt};
     use roaring::RoaringTreemap;
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::io::delta::fake_store::FakeStore;
     use crate::io::object_source::ObjectSource;
     use crate::io::objects;
-    use crate::io::table_source::tests::{POLL, at_commit, keep, lapsing, read, replaced, stopped};
+    use crate::io::table_source::tests::{POLL, at_commit, found, keep, lapsing, read, replaced, stopped};
     use crate::io::{Progress, Source};
 
     /// A Delta table in memory, whose log and files a test writes.
@@ -596,8 +611,13 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn log(&self, config: TableSourceConfig<DeltaTable>) -> DeltaLog {
+            self.log_in(self.store.clone(), config)
+        }
+
+        /// The log of the table at this one's place in `store`.
+        fn log_in(&self, store: Arc<dyn ObjectStore>, config: TableSourceConfig<DeltaTable>) -> DeltaLog {
             let objects = Objects {
-                store: self.store.clone(),
+                store,
                 runtime: self.runtime.clone(),
                 stall_after: Duration::from_secs(5),
                 memory: MemoryBank::new(1 << 28).open(RESERVE),
@@ -913,6 +933,113 @@ pub(crate) mod tests {
                 assert_eq!(read(&mut source, rows.len()), rows);
                 recreate(&mut lake, &new);
                 replaced(&mut source);
+            }
+        }
+    }
+
+    /// A bucket whose table is `old` for its first `requests` requests, and `new` from then on.
+    fn recreated(old: &Arc<InMemory>, new: &Arc<InMemory>, requests: usize) -> Arc<FakeStore> {
+        Arc::new(FakeStore {
+            inner: old.clone(),
+            then: Some((AtomicUsize::new(requests), new.clone())),
+            ..FakeStore::default()
+        })
+    }
+
+    /// Recreated before each request in turn, by a table with fewer commits, as many, or more.
+    #[test]
+    fn a_table_recreated_between_any_two_requests_is_never_read_as_the_old_one() {
+        let mut old = Lake::new(json!({}), &[]);
+        for id in 1..=3 {
+            let add = old.rows(&format!("{id}.parquet"), &[id]);
+            old.commit(&[add]);
+        }
+        let made = |lake: &Lake, version| lake.log(config(StartPosition::Earliest)).made(version).unwrap().at;
+        for commits in [1, 2, 3, 5] {
+            let mut new = Lake::new(json!({}), &[]);
+            // The two are told apart by when their commits were written.
+            while made(&new, 0) <= made(&old, 3) || made(&new, 1).is_none() {
+                recreate(&mut new, &(7..7 + commits).collect::<Vec<_>>());
+            }
+            let whole = [Read::Table(2), Read::Commit(3), Read::Commit(4), Read::Commit(5)];
+            let mut answered_by_old = false;
+            for (reads, requests) in [&whole[..], &[0, 1, 2, 3, 4, 5].map(Read::Commit)[..]]
+                .into_iter()
+                .flat_map(|reads| (0..60).map(move |requests| (reads, requests)))
+            {
+                let store = recreated(&old.store, &new.store, requests);
+                let log = old.log_in(store.clone(), config(StartPosition::Earliest));
+                for &read in reads {
+                    let mut paths = Vec::new();
+                    let Ok(Some(id)) = log.files(read, &mut |path, _| paths.push(path.to_string())) else {
+                        break;
+                    };
+                    for path in paths {
+                        let of_new = path.starts_with("new-");
+                        assert_eq!(
+                            of_new,
+                            id == "another",
+                            "{path} of {read:?}, as {id}, {commits} commits, after {requests} requests"
+                        );
+                    }
+                }
+                answered_by_old |= store
+                    .then
+                    .as_ref()
+                    .is_some_and(|(left, _)| left.load(Ordering::Relaxed) > 0);
+            }
+            assert!(answered_by_old, "a table is recreated after every request");
+            for requests in 0..60 {
+                let store = recreated(&old.store, &new.store, requests);
+                let found = found(old.log_in(store, config(StartPosition::Earliest)), at_commit(3));
+                let of_new = |name: &str| found.iter().any(|found| found.ends_with(name));
+                assert!(
+                    of_new("new-7.parquet") || !found.iter().any(|name| name.contains("new-")),
+                    "{found:?} of a source that resumed, {commits} commits, after {requests} requests"
+                );
+            }
+        }
+    }
+
+    /// Changed before each request in turn, by two commits, or by one that replaces the table in place.
+    #[test]
+    fn a_table_that_changes_between_any_two_requests_is_read_on() {
+        let mut lake = Lake::new(json!({}), &[]);
+        for id in 1..=2 {
+            let add = lake.rows(&format!("{id}.parquet"), &[id]);
+            lake.commit(&[add]);
+        }
+        let (old, next) = (Arc::new(lake.store.fork()), lake.next);
+        for in_place in [false, true] {
+            lake.store = Arc::new(old.fork());
+            lake.next = next;
+            for id in 3..=4 {
+                let mut actions = vec![lake.rows(&format!("{id}.parquet"), &[id])];
+                if in_place && id == 3 {
+                    actions.push(renewed("another"));
+                }
+                lake.commit(&actions);
+            }
+            for requests in 0..60 {
+                let store = recreated(&old, &lake.store, requests);
+                let log = lake.log_in(store, config(StartPosition::Earliest));
+                // A commit of more files than are taken at once is read again.
+                for version in [0, 1, 2, 2, 3, 4] {
+                    let mut failures = 0;
+                    let id = loop {
+                        match log.files(Read::Commit(version), &mut |_, _| {}) {
+                            Ok(Some(id)) => break id,
+                            Ok(None) => {}
+                            Err(why) => {
+                                failures += 1;
+                                let place = format!("commit {version}, after {requests} requests");
+                                assert!(!why.contains("add a new source"), "{why}, {place}");
+                                assert!(in_place && failures == 1, "{why}, {place}");
+                            }
+                        }
+                    };
+                    assert!(id == "t" || in_place, "{id}");
+                }
             }
         }
     }

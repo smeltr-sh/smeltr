@@ -272,17 +272,51 @@ test('approving a change where a group does not load asks twice, then deploys it
     .getByRole('dialog', { name: 'approve & deploy' })
     .getByRole('button', { name: 'Approve & deploy', exact: true })
     .click();
-  const first = admin.getByRole('dialog', { name: 'does not load' });
-  await expect(first).toContainText('At "Route to gone", this group does not load: default:');
+  const first = admin.getByRole('dialog', { name: 'problems found' });
+  await expect(first).toContainText('Worker group default: route');
   await admin.screenshot({ path: test.info().outputPath('approve-does-not-load.png') });
   await first.getByRole('button', { name: 'Continue' }).click();
   const anyway = admin.getByRole('dialog', { name: 'deploy anyway' });
-  await expect(anyway).toContainText('The workers in default will refuse "Route to gone"');
+  await expect(anyway).toContainText('Worker group default will keep its old configuration.');
   await admin.screenshot({ path: test.info().outputPath('approve-deploy-anyway.png') });
   await anyway.getByRole('button', { name: 'Deploy anyway' }).click();
 
   await expect(admin).not.toHaveURL(/#\/changes\/review/);
   expect(await branchNames(api)).toEqual([]);
+});
+
+test('approving a change with an error in a pipeline says its sources will stop', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await api.put('/api/areas/shared/pipelines/bad?branch=uncompiled', {
+    id: 'bad',
+    name: 'Bad',
+    steps: [{ id: 's', type: 'code', body: 'x = nope;' }],
+  });
+  await api.put('/api/areas/shared/sources-and-routes?branch=uncompiled', {
+    sources: [{ id: 'web', type: 'metrics', bucketSeconds: 60 }],
+    routes: [{ id: 'r1', source: 'web', pipeline: 'bad' }],
+  });
+  await api.openChange('uncompiled', 'Misspell a field');
+
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await goto(admin, leader, '#/changes/review/uncompiled');
+  await admin.getByRole('button', { name: 'Approve & deploy' }).click();
+  await admin
+    .getByRole('dialog', { name: 'approve & deploy' })
+    .getByRole('button', { name: 'Approve & deploy', exact: true })
+    .click();
+  await admin
+    .getByRole('dialog', { name: 'problems found' })
+    .getByRole('button', { name: 'Continue' })
+    .click();
+  const anyway = admin.getByRole('dialog', { name: 'deploy anyway' });
+  await expect(anyway).toContainText('Until you deploy a fix, these will not run: source web.');
+  await admin.screenshot({ path: test.info().outputPath('approve-uncompiled.png') });
+  await anyway.getByRole('button', { name: 'Cancel' }).click();
+  expect(await branchNames(api)).toContain('uncompiled');
 });
 
 test('approving a change where two groups read one consumer group from different starts asks in its own words', async ({
@@ -317,14 +351,12 @@ test('approving a change where two groups read one consumer group from different
     .getByRole('dialog', { name: 'approve & deploy' })
     .getByRole('button', { name: 'Approve & deploy', exact: true })
     .click();
-  const first = admin.getByRole('dialog', { name: 'different starts' });
+  const first = admin.getByRole('dialog', { name: 'problems found' });
   await expect(first).toContainText('different starts');
   await admin.screenshot({ path: test.info().outputPath('approve-different-starts.png') });
   await first.getByRole('button', { name: 'Continue' }).click();
   const anyway = admin.getByRole('dialog', { name: 'deploy anyway' });
-  await expect(anyway).toContainText(
-    'The workers of the groups that share the consumer group will run "Two starts"',
-  );
+  await expect(anyway).toContainText('Worker group west will run the new configuration.');
   await admin.screenshot({ path: test.info().outputPath('approve-starts-deploy-anyway.png') });
   await anyway.getByRole('button', { name: 'Deploy anyway' }).click();
 

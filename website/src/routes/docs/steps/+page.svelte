@@ -99,8 +99,8 @@
     <dt><strong>A save shows an error on a step</strong></dt>
     <dd>
       The pipeline is saved. The error shows on the step and names what is wrong, such as an If
-      condition that is not a bool. A worker group that does not load it keeps running what it ran,
-      so fix the step before you deploy. Deploy asks you to confirm first.
+      condition that is not a bool. Fix the step before you deploy. If you deploy with the error,
+      Deploy asks you to confirm first and says what the error affects.
     </dd>
   </dl>
 

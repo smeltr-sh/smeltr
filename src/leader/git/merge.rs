@@ -13,8 +13,8 @@ use crate::config_file::{self, SectionMerge};
 pub struct BroughtCurrent {
     /// The merge commit, or `None` when the branch was already current.
     pub commit: Option<String>,
-    /// Set when the merged branch does not load. Not a refusal: the merge landed, and this says what to fix.
-    pub does_not_load: Option<String>,
+    /// The first problem with deploying the merged branch. Not a refusal: the merge landed, and this says what to fix.
+    pub problem: Option<String>,
 }
 
 #[derive(Debug)]
@@ -67,7 +67,7 @@ pub struct Pick {
 /// Without `choices`, a merge that needs none lands, and one that does is returned as `Conflicts` with nothing
 /// written. With them, the merge lands only if `main` and the branch are still where the choices were made and
 /// every conflict has one. The conflict belongs to the author, who wrote the content (W4). A merge that lands but
-/// does not load is `does_not_load` rather than an error -- see the comment at the check.
+/// has a problem to deploy is `problem` rather than a refusal -- see the comment at the check.
 pub fn bring_current(
     data_dir: &Path,
     branch: &str,
@@ -98,7 +98,7 @@ pub fn bring_current(
     if ahead_behind_in(&repo, branch)?.1 == 0 {
         return Ok(BringCurrent::Done(BroughtCurrent {
             commit: None,
-            does_not_load: None,
+            problem: None,
         }));
     }
 
@@ -264,13 +264,12 @@ pub fn bring_current(
     // Reported, not refused. A branch is work in progress, and a merge is how its author first sees what `main`
     // did to their change -- refusing would leave them unable to look at the thing they have to fix, and unable to
     // fix it beforehand, since the fix names what only `main` holds. Deploy is where it asks.
-    let broken = problems_at(&path, &tree.to_string())?
-        .does_not_load
-        .into_iter()
-        .next()
-        .map(|GroupProblem { group, why }| {
-            format!("worker group {group:?} does not load on this branch now: {why}. Fix it here before deploying")
-        });
+    let problem = problems_at(&path, &tree.to_string())?.into_iter().next().map(|p| {
+        format!(
+            "worker group {:?} has a problem on this branch now: {} Fix it here before deploying",
+            p.group, p.why
+        )
+    });
 
     let commit = commit_tree_in(
         &repo,
@@ -287,7 +286,7 @@ pub fn bring_current(
     })?;
     Ok(BringCurrent::Done(BroughtCurrent {
         commit: Some(commit.to_string()),
-        does_not_load: broken,
+        problem,
     }))
 }
 

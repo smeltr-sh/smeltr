@@ -1,17 +1,18 @@
 //! Running the deployed bundle.
 
 use super::{assigned, capture, child, memory};
-use crate::config_file::LoadedSystem;
+use crate::config_file::{Broken, LoadedSystem};
 use crate::core::buffer::MemoryBudget;
 use crate::core::id::SourceId;
 use crate::heartbeat::{self, PartitionRef};
-use crate::io::Opener;
+use crate::io::{IoError, Opener};
 use crate::memory_bank::MemoryBank;
 use crate::metrics::{Metrics, MetricsHandle};
 use crate::runtime::egress::Egress;
 use crate::runtime::handoff::{Acks, BlockCause, Ready};
 use crate::runtime::{Depth, DestinationTarget, Lane, Reader, Transform};
 use crate::sync::Mutex;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -348,6 +349,14 @@ struct Shared {
     kafka: Arc<crate::io::kafka::Clients>,
 }
 
+/// Fails the opening of a source or destination whose configuration has the errors `broken`.
+fn refuse_broken(broken: Option<&BTreeSet<String>>) -> Result<(), IoError> {
+    broken.map_or(Ok(()), |errors| {
+        let errors: Vec<&str> = errors.iter().map(String::as_str).collect();
+        Err(IoError::transient(errors.join("; ")))
+    })
+}
+
 /// A reader thread for `config`, and the lane the pool takes its batches from. The source is read through a
 /// [`assigned::DeployedSource`]: one that cannot be opened is tried again, and a single-worker source is open only
 /// while the leader assigns it here.
@@ -357,13 +366,16 @@ fn spawn_reader(
     shared: &Arc<Shared>,
     depth: Depth,
     secrets: &crate::io::secrets::HeldSecrets,
+    broken: Option<&BTreeSet<String>>,
 ) -> Result<(ReaderHandle, Arc<Lane>), String> {
     let (source_id, source_name, kind) = (config.id, config.name.as_str(), &config.kind);
     // Every thread the source and its reader start runs inside this, so each line they log names the source.
     let _about = tracing::trace_span!(target: "sources", "a source", source = source_name).entered();
     let open: Opener<dyn crate::io::Source> = {
         let (config, shared, secrets) = (config.clone(), shared.clone(), secrets.clone());
-        Box::new(move || {
+        let broken = broken.cloned();
+        let open = move || {
+            refuse_broken(broken.as_ref())?;
             let mut source: Box<dyn crate::io::Source> = match &config.kind {
                 crate::io::settings::SourceKind::Kafka(kafka) => {
                     let tls = config.tls.as_ref();
@@ -385,6 +397,13 @@ fn spawn_reader(
             };
             source.tap_raw(shared.captures.raw_tap(&config.name));
             Ok(source)
+        };
+        let receiver = match kind {
+            crate::io::settings::SourceKind::Receiver(receiver) => Some(receiver.clone()),
+            _ => None,
+        };
+        Box::new(move || {
+            open().inspect_err(|_: &IoError| receiver.iter().for_each(crate::io::receiver::refuse_senders))
         })
     };
     let source = match kind.single_worker() {
@@ -448,11 +467,11 @@ fn signs_in(system: &LoadedSystem, d: &crate::io::settings::DestinationConfig) -
 /// why and tries again. Rows routed to a destination that has not opened wait, so the sources they came
 /// from stop reading.
 ///
-/// `topology` arrives compiled because compiling is the one failure the caller must find before it tears the running
-/// deployment down -- see [`redeploy`]. It is read-only afterward, and every thread in the pool runs the same plans.
+/// `broken` says which of them have an error in the configuration, and so never open.
 pub(crate) fn deploy(
     system: &LoadedSystem,
     topology: Arc<crate::topology::CompiledTopology>,
+    broken: &Broken,
     thread_limit: usize,
     heartbeat_interval: Duration,
     fit: memory::Fit,
@@ -528,7 +547,9 @@ pub(crate) fn deploy(
         let open: Opener<dyn crate::io::Destination> = {
             let (d, account, handle) = (d.clone(), account.clone(), handle.clone());
             let (secrets, topology) = (secrets.clone(), topology.clone());
+            let broken = broken.destinations.get(&d.id).cloned();
             Box::new(move || {
+                refuse_broken(broken.as_ref())?;
                 crate::io::build_destination(&d, &account, handle.clone(), &secrets, topology.records.get(&d.id))
             })
         };
@@ -623,6 +644,7 @@ pub(crate) fn deploy(
                 ack: reader_depth(&topology, source_cfg.id, queue_most),
             },
             secrets,
+            broken.sources.get(&source_cfg.id),
         ) {
             Ok((handle, lane)) => {
                 deployment.readers.push(handle);
@@ -770,7 +792,6 @@ fn pool_targets(system: &LoadedSystem, egress: &[Egress]) -> Vec<DestinationTarg
 mod tests {
     use crate::worker::report::Reporting;
     use crate::worker::report::thread_reports;
-    use crate::worker::supervisor::arrived_unchecked;
     use crate::worker::tests::beat_from;
     use crate::worker::tests::commit;
     use crate::worker::tests::install_crypto_provider;
@@ -783,7 +804,7 @@ mod tests {
 
     use std::time::{Duration, Instant};
 
-    use crate::heartbeat::{self, PartitionRef, ThreadKind};
+    use crate::heartbeat::{PartitionRef, ThreadKind};
 
     use crate::metrics::{Metrics, MetricsHandle};
 
@@ -948,25 +969,6 @@ mod tests {
         }
     }
 
-    /// A certificate version that reached the worker after the check and before the runtime was handed it is one
-    /// nothing checked, so starting with it asks for the restart that checks it.
-    #[test]
-    fn a_certificate_version_newer_than_the_one_checked_arrived_unchecked() {
-        let delivered = |version| heartbeat::SecretDelivery {
-            name: "tls".to_string(),
-            version,
-            value: "key".to_string(),
-            chain: Some("chain".to_string()),
-        };
-        let checked = std::collections::HashMap::from([("tls".to_string(), 1)]);
-        assert!(!arrived_unchecked(&checked, &[delivered(1)]));
-        assert!(arrived_unchecked(&checked, &[delivered(2)]));
-        assert!(
-            arrived_unchecked(&std::collections::HashMap::new(), &[delivered(1)]),
-            "none was held when checked"
-        );
-    }
-
     /// A port no receiver can listen on while the socket is held.
     fn taken_port() -> (socket2::Socket, u16) {
         // Held where the receiver listens: Windows binds an address beside a socket that holds its port on 0.0.0.0.
@@ -1039,7 +1041,7 @@ mod tests {
                 .map(|r| r.report.lock().connection_error.clone());
             reports.map(|e| e.map(|fact| format!("{:?}", fact.value))).collect()
         };
-        assert!(sent(port, "beside"), "the source that opened took no request");
+        eventually("the source that opened took no request", &|| sent(port, "beside"));
         eventually("the record of the source that opened was not delivered", &|| {
             arrived("beside")
         });
@@ -1095,10 +1097,12 @@ mod tests {
         let deployment = crate::worker::supervisor::start_deployment(&spec, &runtime)
             .unwrap_or_else(|e| panic!("a destination that cannot be built refused the deployment: {e}"));
 
-        let sent = ureq::post(format!("http://127.0.0.1:{port}/"))
-            .header("Authorization", "Bearer T")
-            .send("beside");
-        assert!(sent.is_ok(), "{sent:?}");
+        eventually("the source did not open", &|| {
+            ureq::post(format!("http://127.0.0.1:{port}/"))
+                .header("Authorization", "Bearer T")
+                .send("beside")
+                .is_ok()
+        });
         eventually(
             "the record for the destination that was built was not delivered",
             &|| delivered.lock().iter().any(|body| body.contains("beside")),

@@ -62,8 +62,8 @@ const PEOPLE_BODY_LIMIT: usize = 1 << 30;
 /// large upload over a slow link finishes.
 const BODY_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Every route the leader serves: the operator routes behind `auth`'s gate, the worker and open routes beside them,
-/// and the GUI for any path that is not an API route. `certificates` is `None` on a leader serving plain HTTP.
+/// Every route the leader serves: the operator and public routes behind `auth`'s gate, the worker routes beside them, and
+/// the GUI for any path that is not an API route. `certificates` is `None` on a leader serving plain HTTP.
 pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certificates::Tls>>) -> Router {
     let stateful = admin_router()
         .route("/api/map", get(map::get_map))
@@ -257,10 +257,10 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
             .with_state(auth.clone()),
     );
 
-    // `route_layer` covers only the routes above it; the auth routes below are merged after it because a person
-    // with no session has to be able to reach them.
+    // Merged after the limit, so a caller nobody knows cannot send a large body.
     let people = people
         .layer(axum::extract::DefaultBodyLimit::max(PEOPLE_BODY_LIMIT))
+        .merge(public_router(auth.clone()))
         .route_layer(axum::middleware::from_fn_with_state(
             auth.clone(),
             gate::require_principal,
@@ -270,15 +270,13 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         .merge(routes)
         .merge(certificates::router(auth.clone(), certificates.clone(), state.clone()))
         .merge(acme::router(auth.clone(), certificates.clone()))
-        .merge(auth_router(auth.clone()))
-        .route("/api/docs", get(docs::list))
-        .route("/api/docs/page", get(docs::page))
         // Before the SPA fallback, so an API path nobody serves answers as an API. Without it a mistyped route
         // returns `index.html` with a `200`, and a caller parses a login page as its data.
         .route("/api/{*rest}", axum::routing::any(unknown_api))
-        .fallback(assets::serve)
         .layer(axum::middleware::from_fn(gate::shape))
-        .layer(axum::middleware::from_fn(gate::uncached));
+        .layer(axum::middleware::from_fn(gate::uncached))
+        // After those two layers, which are for the API's answers.
+        .fallback(assets::serve);
     // Outside `shape`, which reads a refusal's body.
     with_body_layers(app)
         // Outermost, so every answer carries the browser hardening headers, the assets and the fallback included.
@@ -326,10 +324,13 @@ pub fn openapi() -> serde_json::Value {
     route_list::openapi(&listed_routes())
 }
 
-/// The routes for signing in, signing out, and asking who you are. Never behind the gate -- a person with no
-/// session has to be able to reach them -- so each checks for itself what it needs.
-fn auth_router(auth: gate::Auth) -> Router {
+/// The routes [`policy::Need::Public`] names: signing in and out, the docs and the health check. Each that needs a
+/// session checks for it itself.
+fn public_router(auth: gate::Auth) -> Router {
     Router::new()
+        .route("/api/health", get(status::health))
+        .route("/api/docs", get(docs::list))
+        .route("/api/docs/page", get(docs::page))
         .route("/api/auth/session", get(auth::session).delete(auth::logout))
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/session/activity", post(auth::activity))
@@ -348,11 +349,10 @@ async fn unknown_api(uri: axum::http::Uri) -> axum::response::Response {
     )
 }
 
-/// Operator routes: groups, enrollment codes, revocation, health and the roster. Unauthenticated on its own;
+/// Operator routes: groups, enrollment codes, revocation and the roster. Unauthenticated on its own;
 /// [`compose`] takes this back with whatever gate the caller wrapped around it.
 fn admin_router() -> Router<AppState> {
     Router::new()
-        .route("/api/health", get(status::health))
         .route("/api/system", get(status::system_info))
         .route("/api/warnings", get(status::list_warnings))
         .route("/api/metrics", get(status::warning_metrics))

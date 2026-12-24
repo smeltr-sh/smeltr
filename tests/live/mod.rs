@@ -10,7 +10,15 @@ pub const MAINTAIN_EVERY: std::time::Duration = std::time::Duration::from_millis
 
 /// Runs `maintenance` on every table a writer here has open, as the worker the leader gives them to does.
 pub fn maintain(maintenance: smeltr::io::table::Maintenance) {
-    smeltr::io::table::assign(smeltr::io::table::listed());
+    maintain_in("", maintenance);
+}
+
+/// [`maintain`], on the tables whose location names `namespace` alone: tests that run beside this one have tables open
+/// too, and may count on nothing else changing them.
+pub fn maintain_in(namespace: &str, maintenance: smeltr::io::table::Maintenance) {
+    let mut tables = smeltr::io::table::listed();
+    tables.retain(|table| table.place.contains(namespace));
+    smeltr::io::table::assign(tables);
     smeltr::io::table::maintain_now(maintenance);
 }
 

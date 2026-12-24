@@ -2,9 +2,9 @@
 //! written only where none is.
 
 mod checkpoint;
-#[cfg(test)]
-pub(crate) use checkpoint::tests::Aged;
 mod default;
+#[cfg(test)]
+pub(crate) mod fake_store;
 mod identity;
 pub mod log;
 pub(crate) mod schema;

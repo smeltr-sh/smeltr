@@ -281,21 +281,13 @@ fn spawn_worker(base: &str, code: &str, state_dir: &std::path::Path) -> std::pro
 
 /// Waits for the leader to have heard a heartbeat, rather than for the worker to say it sent one.
 ///
-/// `/api/health` is built from heartbeats received, so an entry there is a request this worker made, over TLS it
-/// verified, that the leader accepted. `/api/workers` is the wrong question: it lists every worker that ever
-/// enrolled, heartbeating or not, so it reads as success for a worker whose every heartbeat is failing the
-/// handshake.
+/// A thread in `/api/workers` is built from a heartbeat received, so one there shows that the leader accepted a request
+/// this worker made, over TLS it verified. A worker there with no thread has only enrolled: its every heartbeat may be
+/// failing the handshake.
 fn heartbeating(base: &str, ca_pem: &[u8], within: Duration) -> bool {
     let agent = smeltr::heartbeat::agent_trusting(Some(ca_pem), true, smeltr::heartbeat::REQUEST_BUDGET).unwrap();
     wait_for("the leader to hear a heartbeat", within, || {
-        let health = agent
-            .get(format!("{base}/api/health"))
-            .call()
-            .ok()
-            .and_then(|mut response| response.body_mut().read_json::<serde_json::Value>().ok());
-        health
-            .is_some_and(|h| h["threads"].as_array().is_some_and(|t| !t.is_empty()))
-            .then_some(())
+        (!heard_from(&agent, base).is_empty()).then_some(())
     })
     .is_ok()
 }
@@ -364,15 +356,14 @@ fn an_enrollment_code_never_outlives_the_authority_it_pins_to() {
     );
 }
 
-/// The workers `/api/health` has threads from.
-#[cfg(unix)]
+/// The threads the leader at `base` has heard from.
 fn heard_from(agent: &ureq::Agent, base: &str) -> Vec<serde_json::Value> {
     agent
-        .get(format!("{base}/api/health"))
+        .get(format!("{base}/api/workers"))
         .call()
         .ok()
         .and_then(|mut response| response.body_mut().read_json::<serde_json::Value>().ok())
-        .and_then(|health| health["threads"].as_array().cloned())
+        .map(|workers| crate::harness::threads(&workers))
         .unwrap_or_default()
 }
 

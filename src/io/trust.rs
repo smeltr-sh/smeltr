@@ -129,11 +129,19 @@ pub(crate) struct Presented {
 }
 
 /// What `tls` presents, or `None` when it names no certificate. A certificate this worker cannot obtain is an
-/// error here, never a connection that silently falls back to presenting nothing.
+/// error here, never a connection that silently falls back to presenting nothing. So is one that cannot authenticate
+/// from `tls`'s side, which the far end would refuse at the handshake.
 pub(crate) fn presented(tls: &Tls, secrets: &HeldSecrets) -> Result<Option<Presented>, IoError> {
     tls.certificate
         .as_deref()
-        .map(|name| held_certificate(&tls.of, name, secrets))
+        .map(|name| {
+            let presented = held_certificate(&tls.of, name, secrets)?;
+            refuse_unless_usable(&presented.chain_pem, tls.side).map_err(|why| {
+                let verb = if tls.side == Side::Server { "serves" } else { "presents" };
+                IoError::transient(format!("{} {verb} a certificate {why}", tls.of))
+            })?;
+            Ok(presented)
+        })
         .transpose()
 }
 

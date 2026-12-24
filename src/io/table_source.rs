@@ -477,10 +477,14 @@ impl<L: TableLog> TableQueue<L> {
             return Err(why);
         }
         let there = id.is_some();
-        let mut state = self.state();
         if let Some(id) = id {
-            state.id = id;
+            let before = self.state().id.clone();
+            if !before.is_empty() && before != id && self.replaced(&before, read)? {
+                return Err("another table replaced it".to_string());
+            }
+            self.state().id = id;
         }
+        let mut state = self.state();
         if state.next.is_none() {
             // The start is fixed from here on, whichever worker holds the source.
             state.begin(read);
@@ -707,6 +711,21 @@ pub(crate) mod tests {
                 return why.message;
             }
         }
+    }
+
+    /// The names of the files a source of `log` finds from `from` on, until it finds no more or cannot read on.
+    pub(crate) fn found(log: impl TableLog, from: Progress) -> Vec<String> {
+        let ledgers = crate::io::ledger::tests::folder("table-found");
+        let queue = TableQueue::new("t", log, POLL, &MemoryBank::new(1 << 28), &ledgers);
+        let mut found = Vec::new();
+        if queue.resume(from).is_ok() {
+            while let Ok(received) = queue.receive(10, POLL, HOUR)
+                && !received.is_empty()
+            {
+                found.extend(received.into_iter().map(|message| message.handle));
+            }
+        }
+        found
     }
 
     /// The progress of a source of `log` whose files each lapse until it gives them up.

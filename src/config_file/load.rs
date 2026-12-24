@@ -443,7 +443,6 @@ fn named_by(file: &FileConfig) -> (Vec<NamedSecret>, Vec<NamedCertificate>) {
         for (_, name) in named_certificates {
             certificates.push(NamedCertificate {
                 name: name.trim().to_string(),
-                what: owner.to_string(),
             });
         }
     }
@@ -3249,8 +3248,7 @@ mod tests {
         assert_eq!(kafka.start, StartPosition::Earliest);
     }
 
-    /// A certificate a worker cannot obtain has to refuse the deploy before the running one is stopped, which is
-    /// what `named_certificates` is asked, as `named_secrets` is for a SASL password.
+    /// A worker is sent the certificates `named_certificates` lists, as it is the credentials `named_secrets` does.
     #[test]
     fn a_certificate_is_one_the_bundle_names() {
         let on_source = tls_source(r#", "certificate": "acme""#);
@@ -3259,7 +3257,6 @@ mod tests {
             loaded.topology.named_certificates,
             vec![crate::io::secrets::NamedCertificate {
                 name: "acme".to_string(),
-                what: "source \"kafka-main\"".to_string(),
             }]
         );
     }

@@ -21,9 +21,11 @@ object is keyed by a string id, unique in its scope.
 
 One rule governs the plane: **a problem is said as soon as it is known, and
 the person decides**. A save that adds an error lands and answers with the
-errors it added. Approving a change, or deploying a commit from History, where
-a group does not load asks the person to confirm first; the workers in that
-group refuse it and keep what they run. Configuration moves in one direction,
+errors it added. Approving a change, or deploying a commit from History, asks
+the person to confirm first where a group has an error. A group that does not
+load keeps what it runs. A group that loads runs the commit without the sources
+and destinations its compile errors affect
+([control-plane.md](control-plane.md#lifecycle)). Configuration moves in one direction,
 from the wire format through validation into a resolved topology and then into
 live objects, and no runtime concern reaches back into the file format. A
 save edits the files it read and writes them back; nothing reconstructs a file
@@ -300,9 +302,8 @@ flowchart LR
   M --> P[the pointer too,<br/>unless a rollback holds it]
 ```
 
-A group that does not load at the `main` followed is its workers' to refuse:
-they keep what they run and raise Not deploying its target, and the fix is
-approved on top of it. A rollback is a person's choice and holds the fleet
+The fleet moves to the `main` followed even where a group has an error there, as
+it does once a person confirms a deploy. The fix is approved on top of it. A rollback is a person's choice and holds the fleet
 through approvals and follows alike, until `main`'s head is released from
 History.
 

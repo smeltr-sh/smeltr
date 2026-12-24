@@ -180,6 +180,7 @@ const COVERED: &[&str] = &[
     "compacted after a deletion vector",
     "compacted after a position delete file",
     "compacted after an equality delete",
+    "a full-size file compacted for its deleted rows",
     "orphans removed",
     "old file the table reaches kept",
     "orphans removed after expiry",
@@ -1425,11 +1426,32 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
     };
     commit_deletes(&mut other, &store, vec![delete]);
 
+    // An equality delete does not say how many rows of a file it deletes, so only small files are rewritten after one.
+    let full_size = how != "an equality delete" && rng.chance(2);
+    if full_size {
+        let mut fake = fake.lock();
+        let table = fake.table.as_mut().ok_or("no table was made")?;
+        (table.properties).insert("write.target-file-size-bytes".to_string(), "1".to_string());
+    }
     let rewritten = super::tests::compaction(&mut other, Maintenance::Daily)?;
     if rewritten == 0 {
         return Err(format!("no files were compacted after {how}"));
     }
-    let mut kept: Vec<i64> = data_ids(&other)?.into_iter().flat_map(|(_, ids)| ids).collect();
+    let left = data_ids(&other)?;
+    let untouched = files
+        .iter()
+        .filter(|(path, _)| left.iter().any(|(left, _)| left == path))
+        .count();
+    if full_size {
+        if untouched != files.len() - 1 {
+            return Err(format!(
+                "{untouched} of {} full-size files are left after {how} of one's rows",
+                files.len()
+            ));
+        }
+        reached.push("a full-size file compacted for its deleted rows".into());
+    }
+    let mut kept: Vec<i64> = left.into_iter().flat_map(|(_, ids)| ids).collect();
     kept.sort();
     let mut expected: Vec<i64> = taken.into_iter().filter(|id| !deleted.contains(id)).collect();
     expected.sort();
@@ -1580,7 +1602,7 @@ fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> 
 fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
     let (fake, aged) = (
         Arc::new(Mutex::new(Fake::default())),
-        Arc::new(crate::io::delta::Aged::default()),
+        Arc::new(crate::io::delta::fake_store::FakeStore::default()),
     );
     let config = IcebergDestinationConfig {
         table: IcebergTable {

@@ -46,9 +46,11 @@
     <li>
       <strong>Main comes in.</strong> The leader fetches the host on a timer and on
       <strong>Sync now</strong>. When the host's <code>main</code> moves, the leader deploys the new
-      commit. A worker group that does not load it keeps running what it ran, and Status reports
-      <strong>Deployed config does not load</strong> until a later commit fixes it. While a sync
-      fails, Status reports <strong>Remote not followed</strong> with the reason.
+      commit. If a pipeline's code or a route's condition has an error, the sources that feed it
+      stop, and Status reports <strong>Source error</strong> with the reason. If a worker group does
+      not load the commit, the group keeps running what it ran, and Status reports
+      <strong>Deployed config does not load</strong>. Either lasts until a later commit fixes it.
+      While a sync fails, Status reports <strong>Remote not followed</strong> with the reason.
     </li>
   </ol>
   <h3 id="remote-settings">Connect a host</h3>
