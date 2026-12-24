@@ -1449,11 +1449,7 @@ mod tests {
         let repo = repo_at(&data).unwrap();
         let left_at = git::main_head(&repo);
         let commit = save(&data, "work", &[("groups/west/routes.json", b"[]")], "edit west");
-        let ann = Actor {
-            recorded: Default::default(),
-            id: "u-ann".into(),
-            display_name: "Ann".into(),
-        };
+        let ann = Actor::account("u-ann", "Ann");
         git::open_change(&repo, "work", "Edit west", "", &ann).unwrap();
         git::comment_on_change(&repo, "work", "fine by me", None, None, &ann).unwrap();
 
@@ -1482,11 +1478,7 @@ mod tests {
         seed_main(&data, &["west"]);
         let repo = repo_at(&data).unwrap();
         let head = save(&data, "work", &[("groups/west/routes.json", b"[]")], "edit west");
-        let ann = Actor {
-            recorded: Default::default(),
-            id: "u-ann".into(),
-            display_name: "Ann".into(),
-        };
+        let ann = Actor::account("u-ann", "Ann");
         git::open_change(&repo, "work", "Edit west", "", &ann).unwrap();
         let req: CommentRequest = serde_json::from_value(serde_json::json!({
             "body": "why this one?",
@@ -1541,16 +1533,8 @@ mod tests {
         seed_main(&data, &["west"]);
         let repo = repo_at(&data).unwrap();
         save(&data, "work", &[("groups/west/routes.json", b"[]")], "edit west");
-        let ann = Actor {
-            recorded: Default::default(),
-            id: "u-ann".into(),
-            display_name: "Ann".into(),
-        };
-        let bob = Actor {
-            recorded: Default::default(),
-            id: "u-bob".into(),
-            display_name: "Bob".into(),
-        };
+        let ann = Actor::account("u-ann", "Ann");
+        let bob = Actor::account("u-bob", "Bob");
         git::open_change(&repo, "work", "Edit west", "", &ann).unwrap();
         git::review_change(&repo, "work", git::Verdict::ChangesRequested, "name the route", &bob).unwrap();
         git::review_change(&repo, "work", git::Verdict::Approved, "", &bob).unwrap();
