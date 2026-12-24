@@ -123,8 +123,9 @@ impl<S: Send + Sync> FromRequestParts<S> for Addressed {
             .find(|(name, _)| *name == "area")
             .map(|(_, area)| area.to_string());
         // A route under `/api/areas/{area}` always has one; its absence is the router's mistake, not the caller's.
-        let area = area
-            .ok_or_else(|| Envelope::<Save>::refused(Refusal::internal("this route names no area")).into_response())?;
+        let area = area.ok_or_else(|| {
+            Envelope::<Save>::refused(Refusal::internal("Route is missing an area parameter")).into_response()
+        })?;
         let Query(q) = Query::<BranchQuery>::from_request_parts(parts, state)
             .await
             .map_err(IntoResponse::into_response)?;
@@ -205,7 +206,7 @@ impl Reading {
         let started = branch == git::MAIN_BRANCH || git::branch_exists(&repo, branch)?;
         let branch = if started { branch } else { git::MAIN_BRANCH };
         let commit = git::branch_tip(&repo, branch)
-            .ok_or_else(|| Refusal::not_found(format!("there is no branch {branch:?} to read")))?;
+            .ok_or_else(|| Refusal::not_found(format!("Branch {branch:?} does not exist")))?;
         Ok(Reading {
             repo,
             branch: branch.to_string(),

@@ -106,8 +106,7 @@ fn next_hue(taken: &[u16]) -> u16 {
 /// `list_groups_in` and the commit the listing hands back for a later write to base itself on.
 fn resolve_branch_commit(repo: &Path, branch: &str) -> Result<String, Refusal> {
     if git::branch_exists(repo, branch)? {
-        git::branch_tip(repo, branch)
-            .ok_or_else(|| Refusal::not_found(format!("there is no branch {branch:?} to read")))
+        git::branch_tip(repo, branch).ok_or_else(|| Refusal::not_found(format!("Branch {branch:?} does not exist")))
     } else {
         git::main_head(repo).ok_or_else(|| Refusal::internal(format!("{} has no commit", git::MAIN_BRANCH)))
     }
