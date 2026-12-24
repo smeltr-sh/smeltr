@@ -643,7 +643,7 @@ pub(crate) mod tests {
     const HOUR: Duration = Duration::from_secs(3600);
 
     /// How long a test waits for rows it expects.
-    const DEADLINE: Duration = Duration::from_secs(30);
+    pub(crate) const DEADLINE: Duration = Duration::from_secs(30);
 
     /// How often a test's source looks for a new commit.
     pub(crate) const POLL: Duration = Duration::from_millis(20);

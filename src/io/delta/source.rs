@@ -500,7 +500,7 @@ pub(crate) mod tests {
     use crate::io::delta::fake_store::FakeStore;
     use crate::io::object_source::ObjectSource;
     use crate::io::objects;
-    use crate::io::table_source::tests::{POLL, at_commit, found, keep, lapsing, read, replaced, stopped};
+    use crate::io::table_source::tests::{DEADLINE, POLL, at_commit, found, keep, lapsing, read, replaced, stopped};
     use crate::io::{Progress, Source};
 
     /// A Delta table in memory, whose log and files a test writes.
@@ -991,9 +991,12 @@ pub(crate) mod tests {
             for version in 0..lake.next {
                 lake.delete(&format!("_delta_log/{}", commit_name(version)));
             }
-            let gone = Instant::now() + 5 * POLL;
-            while Instant::now() < gone {
-                let _ = crate::fake::poll(&mut source, 10, 1 << 20, POLL);
+            let deadline = Instant::now() + DEADLINE;
+            while crate::fake::poll(&mut source, 10, 1 << 20, POLL).is_ok() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the source never noticed that its table is gone"
+                );
             }
             recreate(&mut lake, &new);
             replaced(&mut source);
