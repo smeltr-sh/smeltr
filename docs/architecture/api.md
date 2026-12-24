@@ -1,7 +1,7 @@
 # API
 
 The leader answers three families of HTTP routes, told apart by the credential a
-caller holds. All are under `/api/` but the ACME challenge and `/health`.
+caller holds. All except the ACME challenge and `/health` are under `/api/`.
 Workers call under `/api/worker/` with the token they enrolled for. People,
 through the GUI and their AI agent, and scripts with a key call the rest of
 `/api/` as operators. A few routes are open: a caller needs some of them to get

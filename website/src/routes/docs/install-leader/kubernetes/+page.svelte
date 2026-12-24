@@ -67,7 +67,7 @@
   </p>
   <p>
     The readiness probe on <code>/health</code> takes the leader out of the Service while it cannot read
-    its database. Browsers and workers cannot reach the leader through the Service until it can.
+    its database. Browsers and workers cannot reach the leader through the Service until it recovers.
   </p>
   <p>
     The leader makes its data directory and the secrets encryption key's directory private to
