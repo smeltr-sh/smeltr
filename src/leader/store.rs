@@ -338,6 +338,8 @@ pub struct SecurityEvent {
     pub at: i64,
     /// [`Actor::id`]: a user id, or a reserved one for what no person asked for.
     pub actor: String,
+    /// [`Actor::by_agent`].
+    pub(crate) by_agent: bool,
     /// What was attempted, in a fixed vocabulary: `login`, `logout`, `password-change`, `account-create`,
     /// `account-disable`, `account-enable`, `account-delete`, `password-reset`, `revoke-sessions`, `bootstrap`,
     /// `recover`, `role-put`, `role-delete`, `account-rename`, `account-access`, `key-create`, `key-revoke`.
@@ -388,6 +390,8 @@ pub struct Actor {
     /// A user id, or one of the reserved ids below. What a security event names.
     pub id: String,
     pub display_name: String,
+    /// Whether it was the account's agent that acted.
+    pub(crate) by_agent: bool,
     /// The request this actor made, when a request made it.
     pub recorded: Recorded,
 }
@@ -410,42 +414,40 @@ impl Actor {
     /// A request that carried no session. Only a refused sign-in is recorded this way; nothing anonymous reaches
     /// a mutation.
     pub(crate) const ANONYMOUS_ID: &'static str = "anonymous";
+    /// What follows an account's name when its agent acted.
+    pub(crate) const AGENT_SUFFIX: &'static str = " (agent)";
 
     pub fn system() -> Actor {
-        Actor::reserved(Actor::SYSTEM_ID, "smeltr-leader")
+        Actor::new(Actor::SYSTEM_ID, "smeltr-leader")
     }
 
     pub(crate) fn host() -> Actor {
-        Actor::reserved(Actor::HOST_ID, "smeltr-host")
+        Actor::new(Actor::HOST_ID, "smeltr-host")
     }
 
     pub fn anonymous() -> Actor {
-        Actor::reserved(Actor::ANONYMOUS_ID, "anonymous")
+        Actor::new(Actor::ANONYMOUS_ID, "anonymous")
     }
 
-    fn reserved(id: &str, display_name: &str) -> Actor {
+    fn new(id: &str, display_name: &str) -> Actor {
         Actor {
             id: id.to_string(),
             display_name: display_name.to_string(),
+            by_agent: false,
             recorded: Recorded::default(),
         }
     }
 
     /// An account, as the gate resolved it.
     pub fn account(id: &str, display_name: &str) -> Actor {
-        Actor {
-            id: id.to_string(),
-            display_name: display_name.to_string(),
-            recorded: Recorded::default(),
-        }
+        Actor::new(id, display_name)
     }
 
     /// An account's agent acting for it: its account, named as its.
     pub fn agent_of(id: &str, display_name: &str) -> Actor {
         Actor {
-            id: id.to_string(),
-            display_name: format!("{display_name} (agent)"),
-            recorded: Recorded::default(),
+            by_agent: true,
+            ..Actor::new(id, &format!("{display_name}{}", Actor::AGENT_SUFFIX))
         }
     }
 }

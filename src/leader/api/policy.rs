@@ -151,6 +151,8 @@ pub fn need(method: &Method, path: &str) -> Need {
         (Method::GET | Method::HEAD | Method::PUT, ["me", "agent-permissions" | "agent-instructions"]) => Need::Anyone,
         // The models a person picks from for their agent.
         (Method::GET | Method::HEAD, ["agent", "models"]) => Need::Anyone,
+        // A page on a site the administrator lists for agents to read.
+        (Method::GET | Method::HEAD, ["agent", "web-page"]) => Need::Anyone,
         // A person's conversations with their agent, which their handlers keep to the person.
         (Method::GET | Method::HEAD | Method::POST, ["agent", "conversations"])
         | (Method::GET | Method::HEAD | Method::DELETE, ["agent", "conversations", _])
@@ -496,6 +498,7 @@ mod tests {
     #[test]
     fn the_models_are_anyone_s_to_read() {
         assert_eq!(get("/api/agent/models"), Need::Anyone);
+        assert_eq!(get("/api/agent/web-page"), Need::Anyone);
     }
 
     #[test]

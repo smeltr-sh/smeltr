@@ -1666,8 +1666,8 @@ fn destination_unreachable(snapshot: &[ThreadHealth], heartbeat_interval: Durati
                 Severity::Failed,
                 None,
                 format!(
-                    "destination {dest_id} cannot be reached: its egress connection has failed; check the broker \
-                     or cluster is up, reachable from the worker, and that its credentials are still valid; {}",
+                    "destination {dest_id} cannot be set up or reached: check its settings and credentials, and that its \
+                     service is up and reachable from the worker; {}",
                     spread_clause(reporting, running)
                 ),
             )
@@ -6484,7 +6484,11 @@ mod tests {
         assert_eq!(w.subject_id, "2");
         assert_eq!(w.group.as_deref(), Some("g"));
         assert_eq!(w.severity, Severity::Failed);
-        assert!(w.message.contains("destination 2 cannot be reached"), "{}", w.message);
+        assert!(
+            w.message.contains("destination 2 cannot be set up or reached"),
+            "{}",
+            w.message
+        );
 
         // Recovered: the egress thread reports 1.0 again, same as `clear_stall` does on the next success.
         let recovered = vec![egress_thread_health(

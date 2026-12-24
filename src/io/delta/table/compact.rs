@@ -1,9 +1,12 @@
-//! Compaction of a Delta table. The table's assigned worker takes the live files from its newest checkpoint, rewrites
-//! each group of a partition's small files (`compact::rewrites`) into one file without the rows their deletion vectors
-//! delete, and commits it in place of the group, as data the table already had (`dataChange` false). A row keeps its
-//! row id and commit version when the table tracks rows: the new file holds them in the table's materialized columns.
-//! Before each commit the log is read since the checkpoint, and a group another writer removed or gave a deletion
-//! vector meanwhile is left as it is; the file written for it is an orphan file, which orphan-file removal deletes.
+//! Compaction of a Delta table. The table's assigned worker takes the live files from its newest checkpoint, and
+//! rewrites each group of a partition's small files (`compact::rewrites`) into one file without the rows their deletion
+//! vectors delete. A row keeps its row id and commit version when the table tracks rows: the new file holds them in the
+//! table's materialized columns.
+//!
+//! Groups are committed together, their new files in place of the files they replace, as data the table already had
+//! (`dataChange` false). Before each commit the log is read since the checkpoint, and a group another writer removed or
+//! gave a deletion vector meanwhile is left as it is; the file written for it is an orphan file, which orphan-file
+//! removal deletes.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -14,11 +17,11 @@ use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
 use parquet::file::properties::WriterProperties;
 use serde_json::{Value, json};
 
-use super::{DeltaMaintainer, Fit, add_action, fits, high_water_mark, size_bytes};
+use super::{Added, DeltaMaintainer, Fit, add_action, add_lines, fits, high_water_mark, size_bytes};
 use crate::core::time::now_millis;
 use crate::io::compact::{self, By, Inherited, Input, Rewrite};
 use crate::io::delta::checkpoint;
-use crate::io::delta::log::{Action, Checkpoint, DomainMetadata, Live, Snapshot, commit_name, each_since, line};
+use crate::io::delta::log::{Action, Checkpoint, Live, Snapshot, commit_name, each_since, line};
 use crate::io::delta::schema::file_field;
 use crate::io::files::{CommitError, DataFile, Partition, Retry};
 use crate::io::parquet::FileWriter;
@@ -33,6 +36,14 @@ pub(super) struct Rewrites {
     pub(super) file_bytes: usize,
 }
 
+/// Files of a group, rewritten and not yet committed.
+struct Replacement {
+    /// Each with its add action.
+    replaced: Vec<(Live, Value)>,
+    /// None when every row of them was deleted.
+    file: Option<Added>,
+}
+
 /// The live files compaction may rewrite, and the grant that holds them.
 pub(super) struct LiveFiles {
     /// Each file's add action, as the checkpoint has it.
@@ -42,9 +53,9 @@ pub(super) struct LiveFiles {
 
 impl DeltaMaintainer {
     /// Rewrites the small files of the table `fit` shows as `maintenance` says, from the live files of its newest
-    /// checkpoint that no commit since has changed, each group in a commit of its own. Gives how many groups were
-    /// rewritten. When a group fails, tries every other group, then gives the first failure
-    /// as Err.
+    /// checkpoint that no commit since has changed. Commits the groups rewritten each time their new files add up to
+    /// the target file size, so a table of many partitions takes few commits. Gives how many groups were rewritten.
+    /// When a group fails, tries every other group, then gives the first failure as Err.
     pub(super) fn compact(&self, fit: &mut Fit, maintenance: Maintenance) -> Result<usize, String> {
         let Some(Rewrites { options, file_bytes }) = &self.rewrites else {
             return Ok(0);
@@ -58,28 +69,29 @@ impl DeltaMaintainer {
         let LiveFiles { files, held } = self.live_files(fit, checkpoint)?;
         let files = (files.into_iter()).map(|(live, add)| (live.partition_values.clone(), live.size, (live, add)));
         let groups = compact::rewrites(files, target, maintenance, |_| 2);
-        let (mut rewritten, mut failed) = (0, None);
+        let mut batch: Vec<Replacement> = Vec::new();
+        let mut done = Vec::new();
         for group in groups {
-            // Another writer may have changed the table into one this writer does not support since the last group.
+            // Another writer may have changed the table into one this writer does not support since the last commit.
             fits(&fit.snapshot)?;
-            match self.rewrite(fit, &group, options) {
-                Ok(committed) => rewritten += usize::from(committed),
+            match self.rewrite(fit, group, options) {
+                Ok(replacement) => batch.push(replacement),
                 // A group that fails does not stop the others.
-                Err(why) => failed = failed.or(Some(why)),
+                Err(why) => done.push(Err(why)),
+            }
+            if batch.iter().flat_map(|r| &r.file).map(|f| f.bytes).sum::<u64>() >= target {
+                done.push(self.commit(fit, std::mem::take(&mut batch)));
             }
         }
+        done.push(self.commit(fit, batch));
         // The live files are given back only once every group is rewritten or skipped.
         drop(held);
-        failed.map_or(Ok(rewritten), Err)
+        done.into_iter().sum()
     }
 
     /// The live files of `checkpoint` that no commit since has changed.
     pub(super) fn live_files(&self, fit: &Fit, checkpoint: &Checkpoint) -> Result<LiveFiles, String> {
-        let mut changed = HashSet::new();
-        each_since(&self.log, &fit.snapshot, |action, _| {
-            changed.insert(action.path().to_string());
-            Ok(())
-        })?;
+        let changed = self.changed(fit)?;
         let mut files = Vec::new();
         let mut held = self.log.grant();
         checkpoint::for_each_live(&self.log, checkpoint, |live, add| {
@@ -94,15 +106,24 @@ impl DeltaMaintainer {
         Ok(LiveFiles { files, held })
     }
 
-    /// Rewrites `group`, each file with its add action, into one file, and commits it in their place. Gives whether
-    /// the commit succeeded: false when another writer changed one of the files first.
-    fn rewrite(&self, fit: &mut Fit, group: &[(Live, Value)], options: &WriterProperties) -> Result<bool, String> {
+    /// The path of each file that a commit since the table's newest checkpoint added or removed.
+    fn changed(&self, fit: &Fit) -> Result<HashSet<String>, String> {
+        let mut changed = HashSet::new();
+        each_since(&self.log, &fit.snapshot, |action, _| {
+            changed.insert(action.path().to_string());
+            Ok(())
+        })?;
+        Ok(changed)
+    }
+
+    /// Rewrites `group`, whose files each come with their add action, into one file.
+    fn rewrite(&self, fit: &Fit, group: Vec<(Live, Value)>, options: &WriterProperties) -> Result<Replacement, String> {
         let objects = self.log.objects().clone();
         let (row_id, row_version) = materialized(&fit.snapshot);
         let mut inputs = Vec::new();
         // Holds the group's deletion vectors until the group is rewritten.
         let mut vectors_held = objects.memory.grant();
-        for (live, _) in group {
+        for (live, _) in &group {
             let input = checkpoint::input(&self.log, &self.root, live, &mut vectors_held)?;
             inputs.push((input, live));
         }
@@ -174,36 +195,40 @@ impl DeltaMaintainer {
             record_count: written.rows,
             metadata: Some(Arc::new(written.metadata)),
             sketches: Vec::new(),
+            sort_order: None,
         });
-        let paths: Vec<&str> = group.iter().map(|(live, _)| live.path.as_str()).collect();
+        let file = file
+            .map(|file| add_action(&self.root, &fit.snapshot, &fit.schema, &file, now_millis(), false))
+            .transpose()?;
+        Ok(Replacement { replaced: group, file })
+    }
+
+    /// Commits `batch` in one commit, leaving out each replacement whose files another writer changed first. Returns
+    /// how many of `batch` were committed.
+    fn commit(&self, fit: &mut Fit, mut batch: Vec<Replacement>) -> Result<usize, String> {
         let mut retry = Retry::new(Instant::now(), self.log.stall_after());
-        loop {
+        while !batch.is_empty() {
             fit.advance(&self.log)?;
-            let mut touched = false;
-            each_since(&self.log, &fit.snapshot, |action, _| {
-                touched |= paths.contains(&action.path());
-                Ok(())
-            })?;
-            if touched {
-                return Ok(false);
-            }
-            if self.commit_rewrite(fit, group, file.as_ref())? {
-                return Ok(true);
+            let changed = self.changed(fit)?;
+            batch.retain(|r| r.replaced.iter().all(|(live, _)| !changed.contains(&live.path)));
+            if batch.is_empty() || self.commit_together(fit, &batch)? {
+                break;
             }
             let Some(wait) = retry.next(&CommitError::Conflict, Instant::now()) else {
-                return Ok(false);
+                return Ok(0);
             };
             std::thread::sleep(wait);
         }
+        Ok(batch.len())
     }
 
-    /// Commits `file`, or no file when it is None, in place of the files of `group`, at the version after the table's.
-    /// Gives whether the commit succeeded: false when another writer's commit took that version.
-    fn commit_rewrite(&self, fit: &mut Fit, group: &[(Live, Value)], file: Option<&DataFile>) -> Result<bool, String> {
+    /// Commits `batch` at the version after the table's. Returns whether the commit succeeded: false when another
+    /// writer's commit took that version.
+    fn commit_together(&self, fit: &mut Fit, batch: &[Replacement]) -> Result<bool, String> {
         let now = now_millis();
         let version = fit.snapshot.version + 1;
         let mut lines = vec![line("commitInfo", &fit.snapshot.commit_info(now, "OPTIMIZE"))];
-        for (_, add) in group {
+        for (_, add) in batch.iter().flat_map(|r| &r.replaced) {
             let mut remove = json!({"deletionTimestamp": now, "dataChange": false, "extendedFileMetadata": true});
             for key in [
                 "path",
@@ -219,24 +244,7 @@ impl DeltaMaintainer {
             }
             lines.push(line("remove", &remove));
         }
-        if let Some(file) = file {
-            let mut add = add_action(&self.root, &fit.snapshot, &fit.schema, file, now)?;
-            add["dataChange"] = json!(false);
-            if let Some(high) = high_water_mark(&fit.snapshot)? {
-                let high = high + file.record_count as i64;
-                add["baseRowId"] = json!(high - file.record_count as i64 + 1);
-                add["defaultRowCommitVersion"] = json!(version);
-                lines.push(line("add", &add));
-                let domain = DomainMetadata {
-                    domain: super::ROW_TRACKING.into(),
-                    configuration: json!({"rowIdHighWaterMark": high}).to_string(),
-                    removed: false,
-                };
-                lines.push(line("domainMetadata", &domain));
-            } else {
-                lines.push(line("add", &add));
-            }
-        }
+        lines.extend(add_lines(&fit.snapshot, version, batch.iter().flat_map(|r| &r.file))?);
         let actions = lines
             .iter()
             .map(|l| Action::parse(l))

@@ -1032,6 +1032,36 @@ fn a_query_its_source_stops_reading_closes_and_no_row_is_lost() {
     }
 }
 
+/// The database stops a source's query when the source goes away, rather than running it to its end for no one.
+#[test]
+fn a_query_whose_source_is_gone_is_cancelled() {
+    for server in servers("a_query_whose_source_is_gone_is_cancelled") {
+        let mut reader = Owner::sign_in(&server, READER);
+        let mark = unique("gone");
+        let mut running = || {
+            reader.one(&format!(
+                "SELECT CAST(COUNT(*) AS CHAR) FROM information_schema.PROCESSLIST \
+                 WHERE INFO LIKE '%{mark}%' AND ID <> CONNECTION_ID()"
+            ))
+        };
+        // Neither server ends it because its client is gone, as MySQL ends a `SLEEP`.
+        let query = format!(
+            "SELECT COUNT(*) AS id, '{mark}' AS mark FROM information_schema.COLUMNS a, \
+             information_schema.COLUMNS b, information_schema.COLUMNS c"
+        );
+        let mut s = source(&server, config(&query, Mode::EveryPoll, &[("id", DataType::I64)]));
+        harness::wait_until("the query to run", Duration::from_secs(30), || {
+            let got = fake::poll(&mut s, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
+            assert!(got.is_empty(), "the query is still running");
+            running() == "1"
+        });
+        drop(s);
+        harness::wait_until("the query to be cancelled", Duration::from_secs(10), || {
+            running() == "0"
+        });
+    }
+}
+
 /// A grant for a driver's results, with nothing to borrow above its account's reserve.
 fn held() -> smeltr::io::sql_source::DriverGrant {
     smeltr::io::sql_source::DriverGrant::of(

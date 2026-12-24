@@ -948,6 +948,37 @@ test('a person sets what their agent may use from their name', async ({ admin, a
   });
 });
 
+test('an administrator lists the sites agents may read', async ({ admin, api, leader }) => {
+  const model = await FakeModel.start();
+  try {
+    await agentsOn(api, model);
+    await goto(admin, leader, '#/admin/system/agents');
+    await admin.reload();
+    const sites = admin.getByRole('group', { name: /^Sites agents may read\b/ });
+    const site = sites.getByRole('textbox', { name: 'site' });
+    const save = admin.getByRole('button', { name: 'Save', exact: true });
+    await sites.getByRole('button', { name: '+ site' }).click();
+    await site.fill('https://docs.example.com/logs');
+    await expect(admin.getByText('is not a valid host name')).toBeVisible();
+    await expect(save).toBeDisabled();
+    await sites.getByRole('button', { name: 'remove' }).click();
+    await expect(site).toHaveCount(0);
+    for (const name of ['Docs.Example.com', 'wiki']) {
+      await sites.getByRole('button', { name: '+ site' }).click();
+      await site.last().fill(name);
+    }
+    await save.click();
+    await expect(save).toBeDisabled();
+    await expect(site.first()).toHaveValue('docs.example.com');
+    expect((await api.get('/api/settings/agent')).settings.sites).toEqual([
+      'docs.example.com',
+      'wiki',
+    ]);
+  } finally {
+    await model.stop();
+  }
+});
+
 test('an administrator instructs every agent, and a person adds instructions for their own', async ({
   admin,
   api,

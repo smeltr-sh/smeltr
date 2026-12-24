@@ -5,6 +5,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+use tokio_util::sync::CancellationToken;
+
 /// The innermost cause beneath `e`: what a driver's own wrappers hide when the server sent no message, such as which
 /// certificate check failed under "error performing TLS handshake".
 pub(crate) fn cause(e: &(dyn std::error::Error + 'static)) -> String {
@@ -23,7 +25,7 @@ pub enum Encrypted {
     Require,
 }
 
-/// The longest a driver waits for the server to accept its connection.
+/// The longest a driver waits for the server to accept its connection, and a [`Shell`] for it to take a cancel.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// The longest a [`Shell`] waits on one open, and on one call's work. A poll's statement is bounded by its batch, so
 /// work past this is a database that has stopped answering, or a whole result its source has no room for. The
@@ -63,6 +65,11 @@ pub(crate) trait Connection: Sized {
     type Opening: Clone;
 
     fn open(opening: Self::Opening) -> impl Future<Output = Result<Self, Failure>>;
+
+    /// Asks the server to stop the statement this connection runs, over another connection opened from `opening`: a
+    /// server need not notice that a connection closed until the statement ends. Best effort, so a failure is not
+    /// reported.
+    fn cancel(&self, opening: Self::Opening) -> impl Future<Output = ()>;
 
     /// Known closed while idle, so the next call opens another without trying it. False where the client cannot
     /// tell.
@@ -110,24 +117,45 @@ impl<C: Connection> Shell<C> {
     /// connection may also have taken `work` before it closed, so a write run again may be written twice: a destination
     /// that writes through a shell delivers at least once.
     pub(crate) fn call<T>(&mut self, work: impl for<'c> Fn(&'c mut C) -> Work<'c, T>) -> Result<T, String> {
+        self.call_until(&CancellationToken::new(), work)
+    }
+
+    /// Runs `work` as [`Shell::call`] does, until `unwanted` says nothing waits for its result.
+    pub(crate) fn call_until<T>(
+        &mut self,
+        unwanted: &CancellationToken,
+        work: impl for<'c> Fn(&'c mut C) -> Work<'c, T>,
+    ) -> Result<T, String> {
         let reused = self.opened.as_ref().is_some_and(|o| !o.connection.closed());
-        match self.attempt(&work) {
-            Err(failure) if reused && failure.found_closed => self.attempt(&work),
+        match self.attempt(unwanted, &work) {
+            Err(failure) if reused && failure.found_closed => self.attempt(unwanted, &work),
             result => result,
         }
         .map_err(|failure| failure.text)
     }
 
-    fn attempt<T>(&mut self, work: &impl for<'c> Fn(&'c mut C) -> Work<'c, T>) -> Result<T, Failure> {
+    fn attempt<T>(
+        &mut self,
+        unwanted: &CancellationToken,
+        work: &impl for<'c> Fn(&'c mut C) -> Work<'c, T>,
+    ) -> Result<T, Failure> {
         let mut opened = match self.opened.take().filter(|o| !o.connection.closed()) {
             Some(opened) => opened,
             None => Opened::open(self.opening.clone())?,
         };
         let connection = &mut opened.connection;
-        let result = (opened.runtime)
-            .block_on(async { tokio::time::timeout(CALL_TIMEOUT, work(connection)).await })
-            // The call stopped mid-way, perhaps inside a transaction; the connection's state is unknown.
-            .map_err(|_| unanswered::<C>())?;
+        // An `Err` here is a call that stopped mid-way, perhaps inside a transaction; the connection's state is
+        // unknown.
+        let result = opened.runtime.block_on(async {
+            let ended = tokio::select! {
+                ended = tokio::time::timeout(CALL_TIMEOUT, work(connection)) => ended.map_err(|_| unanswered::<C>()),
+                () = unwanted.cancelled() => Err(format!("{}: cancelled, no longer waiting for the result", C::NAME)),
+            };
+            if ended.is_err() {
+                let _ = tokio::time::timeout(CONNECT_TIMEOUT, connection.cancel(self.opening.clone())).await;
+            }
+            ended
+        })?;
         if !result.as_ref().is_err_and(|failure| failure.broken) {
             self.opened = Some(opened);
         }
@@ -137,4 +165,59 @@ impl<C: Connection> Shell<C> {
 
 fn unanswered<C: Connection>() -> String {
     format!("{} did not answer within {CALL_TIMEOUT:?}", C::NAME)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// How many connections were opened, and how many statements cancelled.
+    #[derive(Default)]
+    struct Counts {
+        opened: AtomicUsize,
+        cancelled: AtomicUsize,
+    }
+
+    struct Counted;
+
+    impl Connection for Counted {
+        const NAME: &'static str = "Counted";
+        type Opening = Arc<Counts>;
+
+        async fn open(counts: Arc<Counts>) -> Result<Counted, Failure> {
+            counts.opened.fetch_add(1, Ordering::SeqCst);
+            Ok(Counted)
+        }
+
+        async fn cancel(&self, counts: Arc<Counts>) {
+            counts.cancelled.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_call_nothing_waits_for_is_cancelled_and_its_connection_dropped() {
+        let counts = Arc::new(Counts::default());
+        let mut shell = Shell::<Counted>::new(counts.clone());
+        assert_eq!(shell.call(|_| Box::pin(async { Ok(1) })), Ok(1));
+        assert_eq!(counts.cancelled.load(Ordering::SeqCst), 0, "it answered");
+
+        let unwanted = CancellationToken::new();
+        unwanted.cancel();
+        let ended = shell.call_until::<()>(&unwanted, |_| Box::pin(std::future::pending()));
+        assert_eq!(
+            ended,
+            Err("Counted: cancelled, no longer waiting for the result".to_string())
+        );
+        assert_eq!(counts.cancelled.load(Ordering::SeqCst), 1);
+
+        assert_eq!(shell.call(|_| Box::pin(async { Ok(2) })), Ok(2));
+        assert_eq!(
+            counts.opened.load(Ordering::SeqCst),
+            2,
+            "the stopped call's connection is not used again"
+        );
+    }
 }

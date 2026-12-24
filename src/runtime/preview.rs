@@ -9,7 +9,7 @@ use crate::core::time::DateTime;
 use crate::io::SourceRecord;
 use crate::metrics::MetricsHandle;
 use crate::plan::config::{Answer, Payload};
-use crate::plan::fields::Placement;
+use crate::plan::fields::{ColumnList, Placement};
 use crate::topology::{CompiledTopology, route_masks};
 
 use super::encode::{Cause, Egress, Ingest, run_and_encode};
@@ -298,10 +298,17 @@ pub(crate) fn preview_routes_at(
                                 .map(Placement::name)
                                 .into_iter()
                                 .zip(doc.placements)
-                                .chain([
-                                    ("id", doc.doc_id_by_dest.into_iter().find_map(|(_, v)| v).or(doc.doc_id)),
-                                    ("bloomFilters", doc.bloom_filters.map(|names| names.join(", "))),
-                                ])
+                                .chain([("id", doc.doc_id_by_dest.into_iter().find_map(|(_, v)| v).or(doc.doc_id))])
+                                .chain(ColumnList::ALL.map(|list| {
+                                    let names = doc.listed.as_ref().map(|listed| match list {
+                                        ColumnList::BloomFilters => &listed.bloom_filters,
+                                        ColumnList::SortOrder => &listed.sort_order,
+                                    });
+                                    (
+                                        list.name(),
+                                        names.filter(|names| !names.is_empty()).map(|names| names.join(", ")),
+                                    )
+                                }))
                                 .filter_map(|(name, value)| Some((name, value?)))
                                 .collect(),
                         })

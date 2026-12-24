@@ -1,8 +1,8 @@
 <!--
-  A map edited as rows: each row a key and the columns `cells` draws for its value. The rows are the editing state
-  and the caller rebuilds its map from them on `onchange`: a key mid-edit is briefly blank or a duplicate, and must
-  not lose its row. A row whose key an earlier row already names is not written, and says so under the row, where
-  `refusal` says why else a row cannot be saved.
+  A map edited as rows: each row a key and the columns `cells` draws for its value. A list of names is rows with a key
+  and no value. The rows are the editing state and the caller rebuilds its map from them on `onchange`: a key mid-edit
+  is briefly blank or a duplicate, and must not lose its row. A row whose key an earlier row already names is not
+  written, and says so under the row, where `refusal` says why else a row cannot be saved.
 -->
 <script module lang="ts">
   /** Whether `rows[i]` names a key an earlier row already names, and so is not written. */
@@ -49,13 +49,13 @@
     blank: () => R;
     help: Snippet;
     /** The value's columns for `row`, after its key. */
-    cells: Snippet<[R]>;
+    cells?: Snippet<[R]>;
     /** Why row `i` cannot be saved other than for a repeated key, or nothing. */
     refusal?: (i: number) => string | undefined;
     /** What else to say under `row`, when it is not refused. */
     below?: Snippet<[R]>;
     /** Called after any row changes. */
-    onchange: () => void;
+    onchange?: () => void;
   } = $props();
 
   const readOnly = !editable();
@@ -64,7 +64,7 @@
 <Field {field} {label} group optional {help}>
   <div class="rows">
     {#each rows as row, i (i)}
-      <div class="row">
+      <div class={['row', !cells && 'alone']}>
         <input
           type="text"
           class="key"
@@ -72,17 +72,17 @@
           value={row.key}
           oninput={(e) => {
             row.key = e.currentTarget.value;
-            onchange();
+            onchange?.();
           }}
           aria-label={keyLabel}
         />
-        {@render cells(row)}
+        {@render cells?.(row)}
         {#if !readOnly}<CrossButton
             removes
             label="remove"
             onclick={() => {
               rows.splice(i, 1);
-              onchange();
+              onchange?.();
             }}
           />{/if}
       </div>
@@ -120,6 +120,15 @@
   .row > :global(input) {
     flex: none;
     font-family: var(--mono);
+  }
+
+  /* A key with no value beside it takes the field's width. */
+  .alone {
+    width: auto;
+  }
+
+  .alone > :global(input) {
+    flex: 1;
   }
 
   /* What the save would refuse or leave out, said in the row that caused it. */

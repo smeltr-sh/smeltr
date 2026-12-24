@@ -59,14 +59,28 @@ jobs:
                   [
                       "git", "diff", "--unified=60", f"{os.environ['BASE_SHA']}...{sha}", "--",
                       "gui-frontend/src", "src", "website", "docs",
-                      ":!*.test.*", ":!*.spec.*", ":!*__tests__/*", ":!*THIRD-PARTY-NOTICES*", ":!gui-frontend/src/demo/recorded*",
+                      ":!*.test.*", ":!*.spec.*", ":!*__tests__/*", ":!*THIRD-PARTY-NOTICES*", ":!gui-frontend/src/demo/recorded*", ":!src/*fuzz*.rs",
                   ],
                   text=True,
                   errors="replace",
               )
 
-          def added_lines(diff_text):
-              return [line[1:] for line in diff_text.splitlines() if line.startswith("+") and not line.startswith("+++ ")]
+          def hunks(sha):
+              for file_diff in re.split(r"^(?=diff --git )", diff(sha), flags=re.MULTILINE):
+                  header, *file_hunks = re.split(r"^@@.*\n", file_diff, flags=re.MULTILINE)
+                  path = header.partition("\n")[0].rpartition(" b/")[2]
+                  for hunk in file_hunks:
+                      yield path, hunk
+
+          def without(marker, hunk):
+              return "\n".join(line[1:] for line in hunk.splitlines() if not line.startswith((marker, "\\")))
+
+          def sentences(path, text):
+              line_end = {
+                  "md": r"\n\s*\n|\n(?=\s*[-*|#] ?)",
+                  "svelte": r"\n\s*\n|(?=<)|(?<=>)|(?<=[;{}])\n",
+              }.get(path.rpartition(".")[2], r"\n")
+              return [" ".join(sentence.split()) for sentence in re.split(rf"(?<=[.!?|])\s+|{line_end}", text) if sentence.strip()]
 
           last_reviewed_sha = subprocess.check_output(
               [
@@ -76,18 +90,31 @@ jobs:
               ],
               text=True,
           ).strip()
-          reviewed = set(added_lines(diff(last_reviewed_sha))) if last_reviewed_sha else set()
+          head_hunks = list(hunks(os.environ["HEAD_SHA"]))
+          known = {sentence for path, hunk in head_hunks for sentence in sentences(path, without("+", hunk))}
+          if last_reviewed_sha:
+              known |= {sentence for path, hunk in hunks(last_reviewed_sha) for sentence in sentences(path, without("-", hunk))}
+
+          comments = subprocess.check_output(
+              [
+                  "gh", "api", "--paginate", f"repos/{repo}/issues/{pr}/comments",
+                  "--jq", '.[] | select(.user.login == "github-actions[bot]").body',
+              ],
+              text=True,
+          )
+          suggestions = re.findall(r'→ "(.+)" \(', comments)
+
+          def is_suggested(sentence):
+              return any(sentence in suggestion or suggestion in sentence for suggestion in suggestions)
 
           new_lines = []
           background = []
-          for file_diff in re.split(r"^(?=diff --git )", diff(os.environ["HEAD_SHA"]), flags=re.MULTILINE):
-              header, *hunks = re.split(r"^@@.*\n", file_diff, flags=re.MULTILINE)
-              path = header.partition("\n")[0].rpartition(" b/")[2]
-              for hunk in hunks:
-                  new_in_hunk = [line for line in added_lines(hunk) if line not in reviewed]
-                  if new_in_hunk:
-                      new_lines += [f"`{path}`:", *new_in_hunk]
-                      background += [f"`{path}`:", *(line[1:] for line in hunk.splitlines() if not line.startswith("-"))]
+          for path, hunk in head_hunks:
+              text = without("-", hunk)
+              new_in_hunk = [sentence for sentence in sentences(path, text) if sentence not in known and not is_suggested(sentence)]
+              if new_in_hunk:
+                  new_lines += [f"`{path}`:", *new_in_hunk]
+                  background += [f"`{path}`:", text]
 
           if not new_lines:
               print("No new user-visible text; skipping.")
@@ -106,14 +133,9 @@ jobs:
           - Flag awkward phrasing, unnecessary jargon, wordiness, robotic/stilted wording, vague errors that don't tell the user what to do, or ambiguous labels.
           - Do NOT be pedantic. Do NOT nitpick grammar when a sentence already reads naturally.
           - Do NOT comment on code logic, architecture, internal comments, tests, line counts, or formatting.
-          - Use the background to learn what the new lines are about, such as why an error happens. Suggest changes only to the new lines, never to the background.
           - A new line can start or end in the middle of a sentence. Do NOT flag it for that.
           - Keep suggestions short and actionable: a tight before -> after bullet with the file path and at most a 1-line reason. No preamble, no essays, no "What I checked" section.
           - If there are no suggestions that genuinely improve clarity, respond with EXACTLY: NO_SUGGESTIONS
-
-          Output format when there are suggestions:
-          Copy suggestions (clarity):
-          - `<file>`: "<before>" → "<after>" (<short reason>)
 
           Background:
           ```
@@ -123,7 +145,13 @@ jobs:
           New lines:
           ```
           {"\n".join(new_lines)[:max_chars]}
-          ```"""
+          ```
+
+          Use the background to learn what the new lines are about, such as why an error happens. Suggest changes only to the new lines, never to the background.
+
+          Output format when there are suggestions:
+          Copy suggestions (clarity):
+          - `<file>`: "<before>" → "<after>" (<short reason>)"""
 
           payload = json.dumps({
               "contents": [{"parts": [{"text": prompt}]}],

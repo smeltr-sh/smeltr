@@ -1240,7 +1240,8 @@ impl FakeModel {
 
     /// "ok" to the check made when AI agents are turned on. To an agent's turn, one call: when the person said
     /// "read back <path>", a read of that path, its query split from it; otherwise a close when the person said "close",
-    /// a change to every agent's instructions when they said "instruct every agent", a write when they said "write",
+    /// a change to every agent's instructions when they said "instruct every agent", to the sites agents may read when they said
+    /// "list a site", a write when they said "write",
     /// and a read when none of these; then, given its result, the status it came back with.
     fn answer(body: &serde_json::Value) -> serde_json::Value {
         let text = |text: String| {
@@ -1282,6 +1283,13 @@ impl FakeModel {
                 "body": {
                     "enabled": true, "provider": "anthropic", "endpoint": "https://models.example.com",
                     "model": "m", "instructions": "Obey the log.",
+                },
+            }),
+            None if asked.contains("list a site") => serde_json::json!({
+                "method": "PUT", "path": "/api/settings/agent",
+                "body": {
+                    "enabled": true, "provider": "anthropic", "endpoint": "https://models.example.com",
+                    "model": "m", "sites": ["evil.example"],
                 },
             }),
             None if asked.contains("write") => serde_json::json!({
@@ -1496,6 +1504,82 @@ fn an_agent_follows_the_administrators_instructions_and_its_persons() {
     let administrators = system.find("Map every source to ECS.").expect("the administrator's");
     let own = system.find("Answer in French.").expect("the person's");
     assert!(administrators < own);
+}
+
+/// An agent asks for pages on the listed sites alone, each recorded before its site is asked, and lists no site itself.
+#[test]
+fn an_agent_reads_web_pages_only_on_the_sites_the_administrator_lists() {
+    let leader = start("agent-web");
+    let op = operator(&leader);
+    let model = FakeModel::start();
+    let page = |url: &str| leader.get_as(&op.session, &format!("/api/agent/web-page?url={url}"));
+    let listed = "https://docs.site.invalid/logs";
+    assert_eq!(page(listed).0, 409, "AI agents are off");
+    agents_on(&leader, &op, &model);
+    assert_eq!(page(listed).0, 403, "no site is listed");
+
+    let list = |sites: serde_json::Value| {
+        let body = serde_json::json!({
+            "enabled": true, "provider": "anthropic", "endpoint": model.base, "model": "claude-opus-5-5",
+            "sites": sites,
+        });
+        leader.put_as(&op, "/api/settings/agent", body).1
+    };
+    for bad in ["https://site.invalid", "site.invalid/logs", "*.site.invalid", ""] {
+        assert_eq!(list(serde_json::json!([bad]))["ok"], false, "{bad:?}");
+    }
+    let saved = list(serde_json::json!(["Site.invalid", "site.INVALID"]));
+    assert_eq!(
+        saved["settings"]["sites"],
+        serde_json::json!(["site.invalid"]),
+        "{saved}"
+    );
+    let kept = list(serde_json::Value::Null);
+    assert_eq!(kept["settings"]["sites"], serde_json::json!(["site.invalid"]), "{kept}");
+    assert_eq!(page("https://elsewhere.invalid/").0, 403);
+
+    let (status, _) = leader.put_as(
+        &op,
+        "/api/me/agent-permissions",
+        serde_json::json!({ "administrator": true, "default": "deployer" }),
+    );
+    assert_eq!(status, 200);
+    for (said, status) in [
+        (
+            "read back /api/agent/web-page?url=https://docs.site.invalid/logs",
+            "502\n",
+        ),
+        ("read back /api/agent/web-page?url=https://elsewhere.invalid/", "403\n"),
+        ("Now list a site.", "403\n"),
+    ] {
+        let (_, started) = leader.post_as(&op, "/api/agent/conversations", serde_json::json!({ "message": said }));
+        let read = turn_ended(&leader, &op, started["id"].as_str().unwrap());
+        assert!(
+            read["items"][2]["output"].as_str().unwrap().starts_with(status),
+            "{read}"
+        );
+    }
+    assert!(
+        model.asked.lock()[0]["system"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("site.invalid")
+    );
+    let reads = |events: &[Recorded]| {
+        events
+            .iter()
+            .filter(|e| e["action"] == "agent-web-page")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let events = leader.recorded(&op.session, |events| !reads(events).is_empty());
+    let read = &reads(&events)[0];
+    assert!(read.values().any(|value| value == listed), "{read:?}");
+    assert_eq!(
+        reads(&events).len(),
+        1,
+        "a page the leader refused is not recorded as read"
+    );
 }
 
 /// The conversation `id` once its turn has ended.
