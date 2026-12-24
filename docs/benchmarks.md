@@ -312,5 +312,5 @@ any thread count. The check stops at the first count at which the peer or the ha
 harness-bound, because from there the service or the harness sets the speed. Another engine's rows show their scaling
 and fail nothing. `just connector-scaling` runs connector rows at 2, 4, 8 and 16 threads, one to eight cores.
 
-The utilization of the harness for the purposes of performing the running of the rows is something that is not to be done
-at a time at which other work is in the process of being executed on the machine.
+Do not run benchmarks while other work is executing on the machine. The performing of the deletion of the results
+of a run is a thing that it is on the person who did the run to be doing.
