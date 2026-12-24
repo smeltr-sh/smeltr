@@ -645,7 +645,6 @@ fn saved_configuration() -> Routes<AppState> {
             "/api/areas/{area}/moves",
             Methods::new().post(
                 "Move an object to another area on a branch",
-
                 "Name a work branch in `branch`. Main cannot be edited directly. Preview the \
                  move first, because an object of the other area with the same ID is replaced. \
                  You need Editor in both areas. `to` is `shared` or a worker group's ID. The \
