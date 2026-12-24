@@ -795,6 +795,39 @@ mod tests {
         }
     }
 
+    /// The Iceberg and Delta pages quote this text under Compaction errors.
+    #[test]
+    fn a_damaged_file_gives_an_error_that_the_docs_quote() {
+        let schema = Arc::new(ArrowSchema::new(vec![longs("n")]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from_iter_values(0..1000))]).unwrap();
+        let snappy = parquet::file::properties::WriterProperties::builder()
+            .set_compression(parquet::basic::Compression::SNAPPY)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut whole = Vec::new();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(&mut whole, batch.schema(), Some(snappy)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let end = whole.len();
+        let objects = objects();
+        for damaged in [
+            // The page's header, then its compressed values.
+            4..24,
+            end / 4..end / 2,
+            // The metadata, then the magic number after it.
+            end - 100..end - 8,
+            end - 4..end,
+        ] {
+            let mut bytes = whole.clone();
+            bytes[damaged.clone()].fill(0xff);
+            let input = put_bytes(&objects, "t/damaged.parquet", bytes);
+            let read = table::for_each_batch(&objects, &input.path, input.size, |_| true, |_| Ok(()));
+            let why = read.unwrap_err();
+            let quoted = "could not read t/damaged.parquet as Parquet: ";
+            assert!(why.starts_with(quoted), "{damaged:?} of {end}: {why}");
+        }
+    }
+
     fn longs(name: &str) -> Field {
         Field::new(name, Arrow::Int64, true)
     }

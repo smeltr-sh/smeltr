@@ -595,7 +595,7 @@
     </dd>
     <dt><strong>Smeltr cannot read a data file</strong></dt>
     <dd>
-      The error contains <code>not Parquet</code>, <code>Parquet error</code>,
+      The error contains <code>not Parquet</code>, <code>could not read … as Parquet</code>,
       <code>carries no field id</code>
       or <code>in a file and … in the table</code>. Rewrite the table’s data files as Parquet with
       your query engine. If your query engine cannot read the file either, restore the file in

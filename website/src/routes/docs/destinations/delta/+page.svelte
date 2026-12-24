@@ -481,9 +481,7 @@
       <strong>the table is …; only an external table is supported</strong>
     </dt>
     <dd>The table is managed, or of another type. Name an external Delta table.</dd>
-    <dt>
-      <strong>Unity Catalog refused credentials for the table's storage (…): …</strong>
-    </dt>
+    <dt><strong>Unity Catalog refused credentials for the table's storage (…): …</strong></dt>
     <dd>
       Check the service principal's access to write the table. See
       <a href="#unity-catalog-databricks">Set up Databricks</a>.
@@ -533,9 +531,9 @@
     </dd>
     <dt><strong>Smeltr cannot read a data file</strong></dt>
     <dd>
-      The error contains <code>Parquet error</code> or <code>in a file and … in the table</code>.
-      Rewrite the table's data files with your query engine. If your query engine cannot read the
-      file either, restore the file in storage.
+      The error contains <code>could not read … as Parquet</code>
+      or <code>in a file and … in the table</code>. Rewrite the table's data files with your query
+      engine. If your query engine cannot read the file either, restore the file in storage.
     </dd>
     <dt><strong>Smeltr cannot read a deletion vector</strong></dt>
     <dd>

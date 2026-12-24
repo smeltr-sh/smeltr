@@ -453,7 +453,7 @@ impl<'a> Batches<'a> {
     ) -> Result<Option<RecordBatch>, E> {
         loop {
             if let Some(batch) = self.rows.as_mut().and_then(Iterator::next) {
-                let batch = batch.map_err(|e| format!("reading {}: {e}", self.path))?;
+                let batch = batch.map_err(|e| unread(self.path, e))?;
                 hold(self.held.saturating_add(batch.get_array_memory_size()))?;
                 return Ok(Some(batch));
             }
@@ -497,8 +497,8 @@ impl<'a> Batches<'a> {
     }
 }
 
-fn unread(path: &Path, why: ParquetError) -> String {
-    format!("{path} is no Parquet file Smeltr reads: {why}")
+fn unread(path: &Path, why: impl std::fmt::Display) -> String {
+    format!("could not read {path} as Parquet: {why}")
 }
 
 /// Returns `field`, a file's column, with each INT96 timestamp in microseconds: in nanoseconds, as it reads otherwise,
