@@ -184,7 +184,7 @@
     "path": "/api/me/agent-instructions",
     "summary": "Read the instructions your agent follows",
     "access": "Signed-in account",
-    "note": "administratorInstructions are the ones an administrator wrote for every agent."
+    "note": "administratorInstructions are written by an administrator for every agent."
   },
   {
     "group": "access",

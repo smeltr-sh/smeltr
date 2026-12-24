@@ -708,7 +708,7 @@
       {
         "condition": "groupNotDeployed",
         "group": "east",
-        "message": "worker is heartbeating for group \"east\", but what is deployed holds no configuration for it; configure and deploy a change that adds groups/east/system.json, or move the worker to a group that exists",
+        "message": "worker is heartbeating for group \"east\", but the deployed configuration lacks it; deploy a change adding groups/east/system.json or move the worker to an existing group",
         "severity": "warning",
         "sinceMillis": 1767225600000,
         "subjectId": "worker-1",
@@ -987,7 +987,7 @@
       {
         "condition": "groupNotDeployed",
         "group": "east",
-        "message": "worker is heartbeating for group \"east\", but what is deployed holds no configuration for it; configure and deploy a change that adds groups/east/system.json, or move the worker to a group that exists",
+        "message": "worker is heartbeating for group \"east\", but the deployed configuration lacks it; deploy a change adding groups/east/system.json or move the worker to an existing group",
         "severity": "warning",
         "sinceMillis": 1767225600000,
         "subjectId": "worker-1",
