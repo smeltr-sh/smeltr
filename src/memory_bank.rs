@@ -144,9 +144,9 @@ impl BankState {
         borrowed <= self.borrowable(capacity).saturating_sub(self.borrowed)
     }
 
-    /// Takes `of_reserve` of `account`'s reserve and `borrowed` of the bank for `grant`, which takes the reserve's turn
-    /// when it takes any of the reserve.
-    fn hold(&mut self, account: u64, grant: u64, of_reserve: usize, borrowed: usize) {
+    /// Takes `of_reserve` of `account`'s reserve and `borrowed` of the bank. `turn` names the grant that gets the
+    /// reserve's turn if any of the reserve is taken. It is None for a grant taken whole, which never takes the turn.
+    fn hold(&mut self, account: u64, turn: Option<u64>, of_reserve: usize, borrowed: usize) {
         self.borrowed += borrowed;
         assert!(
             self.accounts.contains_key(&account),
@@ -155,8 +155,8 @@ impl BankState {
         self.change(account, |account| {
             account.of_reserve += of_reserve;
             account.borrowed += borrowed;
-            if of_reserve > 0 {
-                account.turn = Some(grant);
+            if of_reserve > 0 && turn.is_some() {
+                account.turn = turn;
             }
         });
     }
@@ -266,13 +266,7 @@ impl MemoryAccount {
     /// A grant of `bytes`, taken whole, or `None` while there is no room.
     pub fn try_take(self: &Arc<Self>, bytes: usize) -> Result<Option<MemoryGrant>, TooLarge> {
         let mut grant = self.grant();
-        Ok(match grant.try_grow(bytes)? {
-            true => {
-                grant.done_growing();
-                Some(grant)
-            }
-            false => None,
-        })
+        Ok(grant.take(bytes, None)?.then_some(grant))
     }
 
     /// A grant of nothing yet, for something that grows as it arrives, such as a request whose body arrives read by read.
@@ -398,6 +392,12 @@ impl MemoryGrant {
     /// Takes `bytes` more if there is room now: from its account's reserve while the reserve's turn is free or its own,
     /// then borrowed, within its account's share and while no claim waits. All or nothing: `false` takes nothing.
     pub(crate) fn try_grow(&mut self, bytes: usize) -> Result<bool, TooLarge> {
+        self.take(bytes, Some(self.id))
+    }
+
+    /// Takes `bytes` more as [`MemoryGrant::try_grow`] does. `turn` names the grant that gets the reserve's turn if any
+    /// of the reserve is taken. It is None for a grant taken whole, which never takes the turn.
+    fn take(&mut self, bytes: usize, turn: Option<u64>) -> Result<bool, TooLarge> {
         let bank = &self.account.bank;
         let account = self.account.id;
         let mut state = bank.state.lock();
@@ -415,7 +415,7 @@ impl MemoryGrant {
                 return Ok(false);
             }
         }
-        state.hold(account, self.id, of_reserve, borrowed);
+        state.hold(account, turn, of_reserve, borrowed);
         self.of_reserve += of_reserve;
         self.borrowed += borrowed;
         Ok(true)
@@ -580,12 +580,7 @@ impl Claim {
             return Ok(false);
         }
         state.leave_line(self.id);
-        state.hold(account, self.room.id, of_reserve, borrowed);
-        if let Some(a) = state.accounts.get_mut(&account)
-            && a.turn == Some(self.room.id)
-        {
-            a.turn = None;
-        }
+        state.hold(account, None, of_reserve, borrowed);
         drop(state);
         self.room.of_reserve += of_reserve;
         self.room.borrowed += borrowed;
@@ -694,6 +689,24 @@ mod tests {
         assert!(!a.try_add(41).unwrap(), "nor more than the bank has left");
         drop(a);
         assert_eq!(bank.borrowed(), 30, "a gives back all it added");
+    }
+
+    /// A reserve with room for every taker refuses none of them, even when they take at the same moment.
+    #[test]
+    fn grants_taken_whole_at_the_same_moment_all_take_the_reserve() {
+        let account = MemoryBank::new(0).open(80);
+        std::thread::scope(|threads| {
+            for _ in 0..8 {
+                threads.spawn(|| {
+                    for _ in 0..10_000 {
+                        assert!(
+                            account.try_take(10).unwrap().is_some(),
+                            "the reserve has room for all eight"
+                        );
+                    }
+                });
+            }
+        });
     }
 
     /// Rule 2: a grant takes its account's reserve first, then borrows.
