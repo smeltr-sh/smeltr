@@ -4,6 +4,8 @@ name: Check
 
 on:
   pull_request:
+    # Nothing the check runs tests a workflow.
+    paths-ignore: ['.github/workflows/**']
   workflow_dispatch:
 
 permissions:
