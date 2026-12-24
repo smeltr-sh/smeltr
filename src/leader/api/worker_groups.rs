@@ -7,8 +7,8 @@
 //! caller's own branch holds now. Each one is marked deployed when `main` holds it too. It also names `shared`'s
 //! hue. `shared` is not a group.
 //!
-//! A group's color lives in `Store`, not its manifest: `PUT /api/worker-groups/{id}/hue` sets it directly, for any
-//! id, unbranched and undeployed, alongside the git-backed identity and name every other route here manages.
+//! A group's color lives in `Store`, not its manifest: `PUT /api/worker-groups/{id}/hue` sets it directly, unbranched
+//! and undeployed, alongside the git-backed identity and name every other route here manages.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -239,9 +239,8 @@ fn held(groups: Vec<WorkerGroupOut>, access: &Access) -> Vec<WorkerGroupOut> {
 pub(crate) struct CreateWorkerGroupRequest {
     id: String,
     name: String,
-    /// The hue to draw the group in, in degrees. Absent takes the first default no group holds. Any hue is accepted --
-    /// an admin choosing one has something specific in mind, and picking again is the whole cost of getting it
-    /// wrong.
+    /// The hue to draw the group in, in degrees. When it is absent, the group takes the first default that no group
+    /// uses.
     #[serde(default)]
     hue: Option<u16>,
 }
@@ -355,7 +354,10 @@ fn create_group_in(
         Err(e) => return Envelope::refused(Refusal::internal(e)),
     }
 
-    let hue = req.hue.unwrap_or_else(|| next_hue(&taken));
+    let hue = match req.hue.map_or_else(|| Ok(next_hue(&taken)), on_the_wheel) {
+        Ok(hue) => hue,
+        Err(e) => return Envelope::refused(e),
+    };
     let edit = git::FileEdit {
         path: "system.json".to_string(),
         content: Some(group_manifest(Some(req.name))),
@@ -480,9 +482,31 @@ pub(crate) struct SetGroupHueRequest {
     hue: u16,
 }
 
-/// Sets `id`'s color directly in the store: immediate, unbranched, and never gated on `id` naming a real group --
-/// `shared`'s hue is set the same way, and a color set for an id that never becomes a group, or one later
-/// abandoned on an unmerged branch, is an orphan row that costs nothing.
+/// Refuses a hue outside 0 to 359, the degrees of the color wheel.
+fn on_the_wheel(hue: u16) -> Result<u16, Refusal> {
+    match hue {
+        0..360 => Ok(hue),
+        _ => Err(Refusal::invalid(format!("hue is {hue}; send a number from 0 to 359"))),
+    }
+}
+
+/// Refuses an id that is neither `shared` nor a worker group on any branch. Any branch counts, because a group takes its
+/// color before it is deployed.
+fn takes_a_color(data_dir: &Path, id: &str) -> Result<(), Refusal> {
+    let repo = git::repo_path(data_dir);
+    let mut groups = vec![config_file::SHARED_DIR.to_string()];
+    for tip in git::branch_tips(&repo)?.values() {
+        groups.extend(tree::groups_at(&repo, tip)?);
+    }
+    match groups.iter().any(|group| group == id) {
+        true => Ok(()),
+        false => Err(Refusal::not_found(format!(
+            "there is no worker group {id} on any branch"
+        ))),
+    }
+}
+
+/// Sets `id`'s color directly in the store: immediate and unbranched. `shared`'s hue is set the same way.
 pub(crate) async fn set_group_hue(
     axum::extract::State(state): axum::extract::State<AppState>,
     Extension(actor): Extension<Actor>,
@@ -491,8 +515,11 @@ pub(crate) async fn set_group_hue(
 ) -> Envelope {
     let store = state.store.clone();
     let event = crate::leader::accounts::event_for(&actor, "group-hue", &format!("{id}: {}", req.hue), "ok");
-    let set = blocking(move || store.set_group_hue(&id, req.hue, Some(&event))).await;
-    set.map(|()| Empty).into()
+    let set = blocking(move || -> Result<(), Refusal> {
+        takes_a_color(&leader_data_dir(), &id)?;
+        Ok(store.set_group_hue(&id, on_the_wheel(req.hue)?, Some(&event))?)
+    });
+    set.await.map(|()| Empty).into()
 }
 
 pub(crate) async fn update_worker_group(
