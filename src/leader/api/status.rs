@@ -1,7 +1,7 @@
 //! The leader's health, its warnings and the fleet's flow, streams and workers, as the Status page reads them.
 
 use crate::core::time::{millis, now_millis};
-use crate::leader::api::gate::store_unavailable_because;
+use crate::leader::api::gate::{self, store_unavailable_because};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::registry::ThreadHealth;
 use crate::leader::store::StoreError;
@@ -42,8 +42,8 @@ struct Answering {
 
 /// `GET /health`: whether this leader is up and reads its store, for a load balancer or a Kubernetes probe. Anyone may
 /// ask.
-pub(crate) async fn answering(State(store): State<std::sync::Arc<store::Store>>) -> Response {
-    match run_store(store, |s| s.any_user_exists()).await {
+pub(crate) async fn answering(State(auth): State<gate::Auth>) -> Response {
+    match run_store(auth.store, |s| s.any_user_exists()).await {
         Ok(_) => Envelope::ok(Answering {
             version: crate::version::RELEASE.unwrap_or(crate::version::VERSION),
         })

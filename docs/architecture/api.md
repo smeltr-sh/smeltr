@@ -4,11 +4,11 @@ The leader answers three families of HTTP routes, told apart by the credential a
 caller holds. All except the ACME challenge and `/health` are under `/api/`.
 Workers call under `/api/worker/` with the token they enrolled for. People,
 through the GUI and their AI agent, and scripts with a key call the rest of
-`/api/` as operators. A few routes are open: a caller needs some of them to get
+`/api/` as operators. A few routes are public: a caller needs some of them to get
 a credential in the first place, and the docs and `/health` reveal nothing
 secret. The gate judges an operator request from its method and path alone,
 against one table of what each route needs, before any handler reads it. Every
-JSON answer of an operator or open route has one shape, and its status says
+JSON answer of an operator or public route has one shape, and its status says
 whether it succeeded. What the API answers never holds a secret's value.
 
 ```mermaid
@@ -16,14 +16,15 @@ flowchart LR
   worker[Worker] -- Bearer token --> wgate{the worker's token} --> w["/api/worker/"]
   person[Person: GUI, agent] -- session cookie --> o["/api/, outside /api/worker/"]
   script[Script: key account] -- Bearer token --> o
-  anyone[Anyone] --> open["open routes"]
-  o --> gate{the gate: what the operator route needs}
+  anyone[Anyone] --> public["public routes, outside /api/worker/"]
+  o --> gate{the gate: what the route needs}
+  public --> gate
   gate --> handler[handler]
 ```
 
 ## Families
 
-**Open.** `/api/worker/enroll`, `/api/worker/authority`, `/api/auth/login`,
+**Public.** `/api/worker/enroll`, `/api/worker/authority`, `/api/auth/login`,
 `/api/auth/oidc/*` and the ACME challenge,
 `/.well-known/acme-challenge/{token}`, are how a caller gets a credential or
 what it needs to trust one. `/api/docs*` is the user docs. `/health` reports the
@@ -48,8 +49,9 @@ A person holds one of three levels in each area (viewer, editor, deployer), or
 is an administrator ([security.md](security.md), Identity and access). Each
 operator route needs one of: a level in the area its path names, a level in
 at least one area, any account, or an administrator. The gate decides the need
-from the method and path alone, against one table, and a route
-the table does not name is for administrators. A route whose area is in its
+from the method and path alone, against one table. The same table names the
+public routes, which the gate lets through without a credential, and a route the
+table does not name is for administrators. A route whose area is in its
 body or its branch needs a level in at least one area, and its handler checks
 the rest once it knows the area.
 
@@ -69,7 +71,7 @@ is not cut off.
 
 ## The answer
 
-Every JSON route of the operator and open families answers
+Every JSON route of the operator and public families answers
 `{ok, errors[], ...fields}`. `ok` repeats the status: a 2xx answers `true`, a
 4xx or 5xx `false`, and no failure is answered at 200. On a 2xx, `errors` holds
 warnings. The gate, a body that cannot be parsed, a wrong method and an unknown
@@ -91,7 +93,7 @@ path answer the same shape.
 | 502 | a service the leader asked failed |
 | 503 | try later |
 
-The routes that answer bytes are the exceptions: the authority's PEM (open),
+The routes that answer bytes are the exceptions: the authority's PEM (public),
 and a lookup file, the ledger stream and the git repository (worker). A failure
 there is a status with no envelope.
 

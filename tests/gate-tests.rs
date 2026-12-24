@@ -294,14 +294,14 @@ const OPERATOR_ROUTES: &[&str] = &[
     "/api/settings/oidc",
 ];
 
-/// The property the whole slice exists for: every route the leader registers, but those [`routes::UNGATED`] names,
+/// The property the whole slice exists for: every route the leader registers, but those [`routes::SESSIONLESS`] names,
 /// refuses a caller with no session, whatever its method.
 #[test]
 fn every_operator_route_refuses_an_anonymous_caller() {
     let leader = start("anonymous");
     let registered = routes::registered();
     let open: Vec<_> = (registered.iter())
-        .filter(|(m, p)| !routes::UNGATED.contains(&(m.as_str(), p.as_str())))
+        .filter(|(m, p)| !routes::SESSIONLESS.contains(&(m.as_str(), p.as_str())))
         .filter_map(|(method, path)| {
             // A sample value for each parameter: the gate answers before any handler reads one.
             let path: String = (path.split('/'))

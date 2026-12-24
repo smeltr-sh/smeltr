@@ -38,7 +38,7 @@ use crate::leader::sessions::{Refused, Sessions};
 use crate::leader::store::{Actor, AuthSource, PresentedKey, Recorded, Store, StoreError, UserRecord};
 use crate::leader::throttle::{LoginThrottle, client};
 
-use crate::leader::api::policy;
+use crate::leader::api::policy::{self, Need};
 use crate::logs::PerMinute;
 
 /// The header an unsafe request echoes its session's CSRF value in.
@@ -228,7 +228,7 @@ fn is_safe(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
-/// The gate. Every operator route is behind it; the public auth routes are not.
+/// The gate. Every API route is behind it but a worker's.
 pub(crate) async fn require_principal(
     State(auth): State<Auth>,
     req: axum::extract::Request,
@@ -236,6 +236,9 @@ pub(crate) async fn require_principal(
 ) -> Response {
     let path = req.uri().path().to_string();
     let method = req.method().clone();
+    if policy::need(&method, &path) == Need::Public {
+        return next.run(req).await;
+    }
 
     if let Some(key) = presented_key(req.headers()) {
         if presented_token(req.headers(), auth.origin.cookie_name()).is_some() {
@@ -486,36 +489,27 @@ pub(crate) async fn traced(req: axum::extract::Request, next: axum::middleware::
     response
 }
 
-/// Whether `path` answers as the API does: the operator, worker and open routes, and the health check.
-fn is_api(path: &str) -> bool {
-    path.starts_with("/api/") || path == "/health"
-}
-
 /// Every answer of the API is about this request and this moment (`docs/architecture/api.md`): a cache that
 /// kept one would give it out again later, or to someone else.
 pub(crate) async fn uncached(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let api = is_api(req.uri().path());
     let mut response = next.run(req).await;
-    if api {
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
-    }
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
     response
 }
 
 /// What the framework answers before a handler runs -- a body that cannot be read, a query or path that does not
-/// parse, a wrong method -- in the envelope every operator and open route answers, its text the one error. A
+/// parse, a wrong method -- in the envelope every operator and public route answers, its text the one error. A
 /// handler's own failure already is one. The worker family carries no envelope (`docs/architecture/api.md`), so it
 /// is left as it is.
 pub(crate) async fn shape(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let path = req.uri().path().to_string();
     let method = req.method().to_string();
-    let api = is_api(&path);
-    let enveloped = api && !path.starts_with("/api/worker/");
+    let enveloped = !path.starts_with("/api/worker/");
     let response = next.run(req).await;
     let status = response.status();
-    if !api || !(status.is_client_error() || status.is_server_error()) {
+    if !(status.is_client_error() || status.is_server_error()) {
         return response;
     }
     // A handler's own refusal says why on the response (`Envelope`), and is answered as it is.

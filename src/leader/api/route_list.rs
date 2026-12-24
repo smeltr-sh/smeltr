@@ -331,6 +331,7 @@ fn access(method: &Method, path: &str) -> String {
         Need::Area { level, .. } => format!("{} in this area", named(level)),
         Need::Somewhere(level) => format!("{} in at least one area", named(level)),
         Need::Anyone => "Signed-in account".to_string(),
+        Need::Public => "Public".to_string(),
         Need::Administrator => "Administrator".to_string(),
     }
 }

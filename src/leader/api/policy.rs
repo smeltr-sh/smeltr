@@ -29,6 +29,8 @@ pub enum Need {
     Somewhere(Level),
     /// Any account at all: what a person sets about themselves.
     Anyone,
+    /// Nothing: the gate lets every caller through. A sign-in route then judges the caller itself.
+    Public,
     Administrator,
 }
 
@@ -37,7 +39,7 @@ impl Need {
         match self {
             Need::Area { area, level } => access.allows(area, *level),
             Need::Somewhere(level) => access.somewhere(*level),
-            Need::Anyone => true,
+            Need::Anyone | Need::Public => true,
             Need::Administrator => access.is_administrator(),
         }
     }
@@ -47,7 +49,7 @@ impl Need {
         match self {
             Need::Area { area, level } => format!("this needs {} in {area}", level.as_str()),
             Need::Somewhere(level) => format!("this needs {} in at least one area", level.as_str()),
-            Need::Anyone => String::new(),
+            Need::Anyone | Need::Public => String::new(),
             Need::Administrator => "this needs an administrator".to_string(),
         }
     }
@@ -75,6 +77,9 @@ pub fn changes_nothing(method: &Method, path: &str) -> bool {
 
 /// What `method` on `path` needs.
 pub fn need(method: &Method, path: &str) -> Need {
+    if path == "/health" {
+        return Need::Public;
+    }
     let Some(rest) = path.strip_prefix("/api/") else {
         return Need::Administrator;
     };
@@ -157,6 +162,13 @@ pub fn need(method: &Method, path: &str) -> Need {
         (Method::GET | Method::HEAD | Method::POST, ["agent", "conversations"])
         | (Method::GET | Method::HEAD | Method::DELETE, ["agent", "conversations", _])
         | (Method::POST, ["agent", "conversations", _, "messages" | "stop" | "context"]) => Need::Anyone,
+
+        // The user docs, and how a caller signs in.
+        (Method::GET | Method::HEAD, ["docs"] | ["docs", "page"])
+        | (Method::GET | Method::HEAD | Method::DELETE, ["auth", "session"])
+        | (Method::POST, ["auth", "login"] | ["auth", "session", "activity"])
+        | (Method::PUT, ["auth", "password"])
+        | (Method::GET | Method::HEAD, ["auth", "oidc"] | ["auth", "oidc", "start" | "callback"]) => Need::Public,
 
         _ => Need::Administrator,
     }
@@ -514,6 +526,39 @@ mod tests {
         ] {
             assert_eq!(need(&method, path), Need::Anyone, "{method} {path}");
         }
+    }
+
+    /// The API reference calls a route public exactly where the gate lets every caller through. A browser's session
+    /// routes are among them, since each checks the session itself.
+    #[test]
+    fn the_reference_and_the_gate_agree_on_what_is_public() {
+        let reference = include_str!("../../../website/src/lib/operator-api.json");
+        let operations: Vec<serde_json::Value> = serde_json::from_str(reference).unwrap();
+        let mut public = 0;
+        for operation in &operations {
+            // A route on the route list has its access from the table already.
+            let Some(access) = operation["access"].as_str() else {
+                continue;
+            };
+            let method = Method::from_bytes(operation["method"].as_str().unwrap().as_bytes()).unwrap();
+            let path = operation["path"].as_str().unwrap();
+            let open = need(&method, path) == Need::Public;
+            assert_eq!(
+                open,
+                access.starts_with("Public") || access == "Browser session",
+                "{method} {path}: {access}"
+            );
+            public += usize::from(open);
+        }
+        assert!(public >= 11, "only {public} public operations were found");
+    }
+
+    #[test]
+    fn a_route_beside_a_public_one_needs_an_administrator() {
+        for path in ["/healthy", "/api/docs/other", "/api/auth/other"] {
+            assert_eq!(get(path), Need::Administrator, "{path}");
+        }
+        assert_eq!(need(&Method::PUT, "/api/docs/page"), Need::Administrator);
     }
 
     #[test]

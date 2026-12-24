@@ -1018,8 +1018,8 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
     ("PUT", "/api/me/agent-instructions"),
 ];
 
-// The routes the sources register, and the ungated list, which `tests/gate-tests.rs` also holds the gate to, here to
-// check the catalog against.
+// The routes the sources register, and the list of those that need no session, here to check the catalog against.
+// `tests/gate-tests.rs` holds the gate to that list too.
 #[cfg(test)]
 #[path = "../../../tests/harness/routes.rs"]
 mod routes;
@@ -1047,7 +1047,7 @@ mod tests {
             CATALOG.iter().any(|r| r.method == method && r.path == path)
                 || LEFT_OUT
                     .iter()
-                    .chain(routes::UNGATED)
+                    .chain(routes::SESSIONLESS)
                     .any(|(m, p)| *m == method && *p == path)
         };
         let unknown: Vec<_> = registered.iter().filter(|(m, p)| !known(m, p)).collect();
