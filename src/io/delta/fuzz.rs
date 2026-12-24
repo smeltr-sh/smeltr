@@ -662,7 +662,10 @@ fn narrow(rng: &mut Rng, apart: &mut Rng, metadata: &mut Value, record: &DataTyp
             continue;
         }
         if let DataType::Struct(..) | DataType::Variant = t {
-            if !partitions.contains(&column["name"]) && rng.chance(3) {
+            // A struct with an identity below the top level stays one, so the writer must still refuse the table.
+            let identity = (column["type"]["fields"].as_array().into_iter().flatten())
+                .any(|f| f["metadata"].get("delta.identity.step").is_some());
+            if !partitions.contains(&column["name"]) && rng.chance(3) && !identity {
                 column["type"] = json!({"type": "map", "keyType": "string", "valueType": "string",
                     "valueContainsNull": true});
                 reach(format!(
@@ -773,6 +776,22 @@ fn type_changes(field: &Value) -> Vec<Value> {
         .as_array()
         .cloned()
         .unwrap_or_default()
+}
+
+/// Moves each field out of `ty`, a type in a schema's JSON, into `out` by its path, at any depth of structs and of
+/// arrays' elements. A struct's own type is then the same whatever its fields.
+fn fields_by_path(ty: &mut Value, path: &str, out: &mut BTreeMap<String, Value>) {
+    if ty["type"] == "array" {
+        fields_by_path(&mut ty["elementType"], &format!("{path}[]"), out);
+    }
+    let Some(Value::Array(fields)) = ty.get_mut("fields").map(Value::take) else {
+        return;
+    };
+    for mut field in fields {
+        let path = crate::io::parquet::at(path, field["name"].as_str().expect("a field has a name"));
+        fields_by_path(&mut field["type"], &path, out);
+        out.insert(path, field);
+    }
 }
 
 /// The domain that holds a row-tracking table's highest row id, `high`.
@@ -2229,6 +2248,10 @@ impl Run {
     /// refused; any other must be taken.
     fn files(&mut self) -> Result<Vec<DataFile>, String> {
         let committer = self.committer.as_ref().expect("a writer is open");
+        // The file writer would refuse every row, because a file would have no column.
+        if committer.written.fields().is_empty() {
+            return Ok(Vec::new());
+        }
         let rows = 1 + self.rng.below(3);
         let columns = top_level(&self.record, &self.other_keys);
         let mut pool = BufferPool::new();
@@ -2306,6 +2329,13 @@ impl Run {
                 Ok(p) => p,
                 Err(why) if why.contains("a key may hold") => {
                     reach("partition key too long");
+                    continue;
+                }
+                // This happens with a column that is not nullable and whose default is an empty string.
+                Err(why)
+                    if why.contains("Delta reads an empty partition value as null")
+                        && committer.partitions.iter().any(|p| !p.nullable) =>
+                {
                     continue;
                 }
                 // A value of the record's wider type that the table's narrower column cannot hold.
@@ -2546,7 +2576,13 @@ impl Run {
             _ if identity.is_some() && rng.chance(10) => {
                 reach("other identity change");
                 let field = &mut schema.fields[identity.expect("checked above")];
-                field.metadata.insert("delta.identity.step".into(), json!(3));
+                // Keep the step's sign: with the other sign, the column would repeat values it already gave.
+                let step = field.metadata["delta.identity.step"]
+                    .as_i64()
+                    .expect("a step is a long");
+                field
+                    .metadata
+                    .insert("delta.identity.step".into(), json!(3 * step.signum()));
                 metadata.schema_string = schema.to_json();
                 lines.push(json!({"metaData": metadata}));
             }
@@ -2953,18 +2989,18 @@ impl Run {
                 )?
                 .to_json();
                 let fields = |schema: &str| {
-                    let schema: Value = serde_json::from_str(schema).unwrap();
-                    schema["fields"].as_array().cloned().unwrap_or_default()
+                    let mut fields = BTreeMap::new();
+                    fields_by_path(&mut serde_json::from_str(schema).unwrap(), "", &mut fields);
+                    fields
                 };
                 let widens = (protocol["writerFeatures"].as_array())
                     .is_some_and(|f| f.contains(&json!("typeWidening")))
                     && metadata["configuration"]["delta.enableTypeWidening"] == "true";
                 let after = fields(changed["schemaString"].as_str().unwrap());
-                for old in fields(&before) {
-                    let Some(new) = after.iter().find(|f| f["name"] == old["name"]) else {
-                        continue;
+                for (name, old) in fields(&before) {
+                    let Some(new) = after.get(&name) else {
+                        return Err(format!("commit {version} drops {name}"));
                     };
-                    let name = &old["name"];
                     let (was, kept) = (type_changes(&old), type_changes(new));
                     if !kept.starts_with(&was) {
                         return Err(format!("commit {version} loses {name}'s type changes {was:?}"));
@@ -2985,7 +3021,7 @@ impl Run {
                             _ => return Err(format!("commit {version} changes {name} from {from} to {to}")),
                         },
                     };
-                    let partition = (metadata["partitionColumns"].as_array()).is_some_and(|p| p.contains(name));
+                    let partition = (metadata["partitionColumns"].as_array()).is_some_and(|p| p.contains(&json!(name)));
                     let iceberg = metadata["configuration"]["delta.enableIcebergCompatV2"] == "true";
                     if !widens || partition || !widens_to(from, to) || (iceberg && from == "date") {
                         return Err(format!("commit {version} changes {name} from {from} to {to}"));
