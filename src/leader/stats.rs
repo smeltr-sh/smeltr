@@ -495,7 +495,7 @@ fn pipeline_stats(
     PipelineStats {
         rows_out: (rows_in - steps.iter().map(|s| s.dropped).sum::<f64>()).max(0.0),
         rows_in,
-        micros_per_row: (rows_in > 0.0).then(|| spent / rows_in),
+        micros_per_row: (rows_in > 0.0).then_some(spent / rows_in),
         steps,
         rate: shape.rate(&rows_by_bucket),
         per_row: shape.per_row(&spent_by_bucket, &rows_by_bucket),
