@@ -38,7 +38,7 @@ use crate::memory_bank::MemoryBank;
 use crate::plan::fields::SourceMeta;
 use crate::sync::Mutex;
 
-/// The reader features the source supports.
+/// The reader features Smeltr supports.
 const READER_FEATURES: [&str; 7] = [
     "columnMapping",
     "deletionVectors",
@@ -61,7 +61,6 @@ pub(crate) struct DeltaLog {
 /// The table as of `version`.
 struct Table {
     version: i64,
-    protocol: Protocol,
     columns: Arc<Columns>,
     /// While the table is read whole, what its files are listed from.
     whole: Option<Snapshot>,
@@ -81,7 +80,8 @@ struct Made {
 struct Columns {
     /// The table's column for each of the source's fields.
     fields: Vec<StructField>,
-    /// The table metadata that `fields` were taken from.
+    /// The table protocol and metadata that `fields` were taken from.
+    protocol: Protocol,
     metadata: Metadata,
     /// The column that holds the version of the commit that last changed each row, in a table that tracks rows.
     row_version: Option<String>,
@@ -121,7 +121,6 @@ impl DeltaLog {
                 &snapshot.metadata,
                 &self.config.fields,
             )?),
-            protocol: snapshot.protocol.clone(),
             whole: Some(snapshot),
             made,
         })
@@ -267,10 +266,9 @@ impl DeltaLog {
         // An earlier commit's schema is older than the one the table was opened with, and reads its files no better.
         if version > table.version {
             if protocol.is_some() || metadata.is_some() {
-                let protocol = protocol.unwrap_or_else(|| table.protocol.clone());
+                let protocol = protocol.unwrap_or_else(|| table.columns.protocol.clone());
                 let metadata = metadata.unwrap_or_else(|| table.columns.metadata.clone());
                 table.columns = Arc::new(Columns::of(&protocol, &metadata, &self.config.fields)?);
-                table.protocol = protocol;
             }
             table.version = version;
         }
@@ -397,7 +395,7 @@ impl TableLog for DeltaLog {
         } = file;
         let mut held = self.log.grant();
         let mut input = checkpoint::input(&self.log, &self.root, live, &mut held)?;
-        let (mut in_file, by) = table::in_file(&columns.metadata, &columns.fields, live)?;
+        let (mut in_file, by) = table::in_file(&columns.protocol, &columns.metadata, &columns.fields, live)?;
         let versions = changed_in.zip(columns.row_version.as_ref());
         if let Some(((_, name), base)) = versions.zip(live.default_row_commit_version) {
             input.inherited.push(Inherited {
@@ -456,6 +454,7 @@ impl Columns {
         }
         Ok(Columns {
             fields: columns,
+            protocol: protocol.clone(),
             metadata: metadata.clone(),
             row_version: (metadata.flag("delta.enableRowTracking") == Some(true))
                 .then(|| metadata.property("delta.rowTracking.materializedRowCommitVersionColumnName"))

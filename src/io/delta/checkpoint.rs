@@ -419,8 +419,9 @@ impl Out {
     }
 }
 
-/// The schema of a checkpoint of the table `snapshot` shows. Each `add` has its statistics as JSON, and typed with its
-/// partition values, as `delta.checkpoint.writeStatsAsJson` and `delta.checkpoint.writeStatsAsStruct` say
+/// The schema of a checkpoint of the table `snapshot` shows. Each `add` has its statistics as JSON, as typed fields
+/// beside typed partition values, or both, as `delta.checkpoint.writeStatsAsJson` and
+/// `delta.checkpoint.writeStatsAsStruct` say
 /// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#checkpoints).
 fn table_schema(snapshot: &Snapshot) -> Result<Arc<ArrowSchema>, String> {
     let json = snapshot.metadata.flag("delta.checkpoint.writeStatsAsJson") != Some(false);
@@ -441,8 +442,8 @@ fn table_schema(snapshot: &Snapshot) -> Result<Arc<ArrowSchema>, String> {
     Ok(Arc::new(ArrowSchema::new(columns)))
 }
 
-/// Returns `batch` with the field `name` of its `add` column as `values` gives it, from the field and what it holds
-/// now. A `batch` without that field is returned as it is.
+/// Returns `batch` with the field `name` of its `add` column replaced by what `values` returns for that field and its
+/// current contents. A `batch` without that field is returned as it is.
 fn with_add_field(
     batch: RecordBatch,
     name: &str,
@@ -458,7 +459,8 @@ fn with_add_field(
     RecordBatch::try_new(schema, columns).map_err(|e| format!("a checkpoint's rows: {e}"))
 }
 
-/// The partition values of each of `adds` as `partitions`, null where a value does not read as its column's type.
+/// The partition values of each of `adds` as `partitions`, null where a value cannot be read as its column's
+/// type.
 fn typed_partition_values(adds: &StructArray, partitions: &Fields) -> Result<ArrayRef, String> {
     let values = adds
         .column_by_name("partitionValues")
@@ -483,8 +485,8 @@ fn typed_partition_values(adds: &StructArray, partitions: &Fields) -> Result<Arr
     )))
 }
 
-/// The statistics of each of `adds` as `field`. An add with a statistic that does not read as its column's type has its
-/// row count alone, which the protocol requires of a file with a deletion vector.
+/// The statistics of each of `adds` as `field`. An add with a statistic that cannot be read as its column's type has
+/// only its row count, which the protocol requires for a file with a deletion vector.
 fn typed_stats(adds: &StructArray, field: &FieldRef) -> Result<ArrayRef, String> {
     let texts = adds
         .column_by_name("stats")
@@ -506,8 +508,8 @@ fn typed_stats(adds: &StructArray, field: &FieldRef) -> Result<ArrayRef, String>
     Ok(typed.column(0).clone())
 }
 
-/// Returns `conformed`, the actions of `batch`, with the `stats` of each `add` that has only `stats_parsed`. A statistic
-/// that is not of its column's type in the table `snapshot` shows is left out.
+/// Returns `conformed`, the actions of `batch`, with `stats` filled in for each `add` that has only `stats_parsed`.
+/// A statistic that is not of its column's type in the table `snapshot` shows is left out.
 fn with_json_stats(conformed: RecordBatch, batch: &RecordBatch, snapshot: &Snapshot) -> Result<RecordBatch, String> {
     let typed = batch
         .column_by_name("add")
@@ -813,7 +815,7 @@ pub(crate) fn to_json(array: &ArrayRef) -> Result<Vec<Value>, String> {
         .collect()
 }
 
-/// Each row of `array` as JSON's text; None for a null row. A null in a struct or a map is left out unless `nulls`.
+/// Each row of `array` as JSON text; None for a null row. A null in a struct or a map is left out unless `nulls`.
 fn to_text(array: &ArrayRef, nulls: bool) -> Result<Vec<Option<String>>, String> {
     let unread = |e: ArrowError| format!("a checkpoint holds a column of a type Smeltr does not read: {e}");
     let field = Arc::new(Field::new("value", array.data_type().clone(), true));

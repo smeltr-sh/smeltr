@@ -454,7 +454,7 @@ fn primitive_arrow(p: &str) -> Option<Arrow> {
 }
 
 /// The typed fields a checkpoint's `add` may have: `partitionValues_parsed`, when the table is partitioned, and then
-/// `stats_parsed`. Each column goes by its physical name, and is of the type a data file has it as.
+/// `stats_parsed`. Each column goes by its physical name, and has the type it has in a data file.
 pub(crate) fn typed_fields(snapshot: &Snapshot) -> Result<Vec<Field>, String> {
     let schema = StructType::of(&snapshot.protocol, &snapshot.metadata)?;
     let typed = |ty: &Type| match ty {
