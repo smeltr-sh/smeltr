@@ -248,6 +248,14 @@ impl Primitive {
         })
     }
 
+    /// Whether two of its values compare: those of every type but variant, geometry and geography do.
+    pub(crate) fn is_comparable(&self) -> bool {
+        let Primitive::Other(name) = self else {
+            return true;
+        };
+        name != "variant" && !name.starts_with("geometry") && !name.starts_with("geography")
+    }
+
     pub(crate) fn parse(name: &str) -> Primitive {
         match name {
             "boolean" => Primitive::Boolean,
