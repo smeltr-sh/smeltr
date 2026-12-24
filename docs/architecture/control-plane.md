@@ -154,6 +154,13 @@ table open, and only the assigned worker maintains it, on a thread of its own:
 - Once a day, it also removes the table's orphan files, and rewrites any
   partition's small files once there are two.
 
+An Iceberg table can have a sort order. Every file the destination writes to it
+is sorted, so its rows are sorted once, when they are written. When Smeltr
+cannot sort by the order, it writes the files unsorted. The rewrite of sorted
+files merges them, which keeps the order without sorting again. Files not in the
+table's sort order (such as files written before the order was set, or left
+unsorted by another writer) are compacted separately and stay unsorted.
+
 Each run reads the table again, and changes nothing in a table this writer does
 not support. The other writers' commits go ahead as before. A table's
 assignment carries no progress, and the leader forgets it once no worker it

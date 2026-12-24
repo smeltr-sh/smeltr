@@ -15,6 +15,10 @@ use crate::live;
 
 use std::time::Duration;
 
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int64Type;
+use iceberg::spec::{DataContentType, PrimitiveLiteral};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
@@ -655,6 +659,128 @@ fn live_statistics_trino_recomputes_while_the_destination_commits_join_the_count
         (counted - held).abs() < held * 0.05,
         "the statistics count {counted} values of n, and the table holds {held}"
     );
+}
+
+/// Trino creates a table with a sort order. Every file the destination writes to it is in that order, and says so.
+/// Compaction merges those files into one, still in it, without the row Trino deleted, and Trino reads the rest.
+#[test]
+fn live_a_table_trino_gave_a_sort_order_is_written_and_compacted_in_it() {
+    let name = "live_a_table_trino_gave_a_sort_order_is_written_and_compacted_in_it";
+    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+        return;
+    };
+    let query = |sql: &str| live::trino_query(&trino, sql).unwrap_or_else(|e| panic!("Trino: {e}: {sql}"));
+    for format_version in [2, 3] {
+        let namespace = harness::unique("smeltr");
+        polaris.make_namespace(std::slice::from_ref(&namespace));
+        let table = format!("iceberg.\"{namespace}\".in_order");
+        query(&format!(
+            "CREATE TABLE {table} (host varchar, n bigint) \
+             WITH (format_version = {format_version}, sorted_by = ARRAY['host', 'n DESC NULLS LAST'])"
+        ));
+        let plan = harness::compile_ok(vec![harness::code(
+            0,
+            "host: str; n: i64; Object.assign($, json(_raw));",
+        )]);
+        let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
+        let mut d = open(&polaris, writer, &namespace, "in_order", &[], format_version, &plan);
+        // Rows by host, each of `n` or null, in no order.
+        let mut held: Vec<(String, Option<i64>)> = Vec::new();
+        for batch in 0..4i64 {
+            let texts: Vec<String> = (0..50i64)
+                .map(|i| {
+                    let (host, n) = (format!("h{}", (i * 7 + batch) % 5), batch * 100 + (i * 13) % 50);
+                    let n = (i % 9 != 0).then_some(n);
+                    held.push((host.clone(), n));
+                    format!(r#"{{"host":"{host}","n":{}}}"#, serde_json::json!(n))
+                })
+                .collect();
+            let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+            deliver(d.as_mut(), batch as u64, rows(&plan, &texts));
+        }
+        // How many files are in the table's order, once each is checked to be in the order it says.
+        let in_order = || {
+            let metadata = polaris.table(std::slice::from_ref(&namespace), "in_order");
+            let read = read_back(&polaris.s3, &metadata);
+            let default = metadata["metadata"]["default-sort-order-id"]
+                .as_i64()
+                .expect("a sort order");
+            let data = (read.files.iter())
+                .filter(|f| f.entry.as_ref().expect("read by iceberg").content_type() == DataContentType::Data);
+            let marked = (data.clone()).filter(|f| f.sort_order_id.map(i64::from) == Some(default));
+            for file in marked.clone() {
+                let key = file
+                    .path
+                    .strip_prefix(&format!("s3://{BUCKET}/"))
+                    .expect("in the bucket");
+                let rows = file_rows(&polaris.s3, key);
+                let source = |row: usize, column: &str| match column {
+                    "host" => Some(PrimitiveLiteral::String(rows[row].0.clone())),
+                    _ => rows[row].1.map(PrimitiveLiteral::Long),
+                };
+                let order = i32::try_from(default).unwrap();
+                let first = iceberg_read_back::out_of_order(&read.metadata, order, rows.len(), source).unwrap();
+                assert_eq!(first, None, "the first row of {key} out of order");
+            }
+            (marked.count(), data.count())
+        };
+        assert_eq!(in_order(), (4, 4));
+
+        // Each value of `n` is one row's.
+        let deleted = held.iter().find_map(|(_, n)| *n).expect("a row with a value");
+        query(&format!("DELETE FROM {table} WHERE n = {deleted}"));
+        held.retain(|(_, n)| *n != Some(deleted));
+        let left = held.len();
+        live::maintain(smeltr::io::table::Maintenance::Daily);
+        assert_eq!(in_order(), (1, 1));
+
+        held.sort();
+        let of = |sql: &str| -> Vec<(String, Option<i64>)> {
+            let rows = query(sql).into_iter();
+            rows.map(|row| (row[0].as_str().expect("a host").to_string(), row[1].as_i64()))
+                .collect()
+        };
+        assert_eq!(
+            of(&format!("SELECT host, n FROM {table} ORDER BY host, n NULLS FIRST")),
+            held
+        );
+        let h3 = of(&format!(
+            "SELECT host, n FROM {table} WHERE host = 'h3' ORDER BY n NULLS FIRST"
+        ));
+        held.retain(|(host, _)| host == "h3");
+        assert_eq!(h3, held);
+
+        // Trino's own files are merged with the destination's, whether or not they say they are in order.
+        query(&format!(
+            "INSERT INTO {table} (host, n) VALUES ('h9', 1), ('h0', 2), ('h3', 3)"
+        ));
+        deliver(d.as_mut(), 9, rows(&plan, &[r#"{"host":"h2","n":5}"#]));
+        live::maintain(smeltr::io::table::Maintenance::Daily);
+        in_order();
+        let count = query(&format!("SELECT count(*) FROM {table}"));
+        assert_eq!(count[0][0].as_u64(), Some(left as u64 + 4));
+    }
+}
+
+/// The host and `n` of each row of the Parquet file at `key` of the bucket.
+fn file_rows(s3: &str, key: &str) -> Vec<(String, Option<i64>)> {
+    let bytes = (ureq::get(format!("{s3}/{BUCKET}/{key}")).call().expect("read"))
+        .body_mut()
+        .read_to_vec()
+        .unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).expect("a Parquet file");
+    let mut rows = Vec::new();
+    for batch in reader.build().unwrap() {
+        let batch = batch.expect("a readable row group");
+        let host = batch.column_by_name("host").expect("a host").as_string::<i32>().clone();
+        let n = batch
+            .column_by_name("n")
+            .expect("an n")
+            .as_primitive::<Int64Type>()
+            .clone();
+        rows.extend(host.iter().map(|host| host.expect("a host").to_string()).zip(n.iter()));
+    }
+    rows
 }
 
 /// Another writer's changes, as a source that reads the table meanwhile sends them. An update marks the rows it
