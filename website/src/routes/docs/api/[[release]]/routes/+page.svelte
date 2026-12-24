@@ -1,5 +1,6 @@
 <script lang="ts">
   import GuideLayout from '#lib/components/GuideLayout.svelte';
+  import Prose from '#lib/components/Prose.svelte';
   const sections = [
     { id: 'access', title: 'Accounts and sign-in' },
     { id: 'admin', title: 'Administration' },
@@ -19,7 +20,16 @@
     data.operations.map((op) => ({
       ...op,
       id: slug(op),
-      search: [op.method, op.path, op.summary, op.access, op.query, op.schema, op.note]
+      search: [
+        op.method,
+        op.path,
+        op.summary,
+        op.access,
+        op.queryFields,
+        op.query,
+        op.schema,
+        op.note,
+      ]
         .join(' ')
         .toLowerCase(),
     })),
@@ -134,9 +144,9 @@
     directory separators in <code>&#123;path&#125;</code>.
   </p>
   <p>
-    Save edited JSON examples as <code>request.json</code> in a private directory. In the body
-    fields, <code>?</code> marks an optional field. Review writes before running them against a live
-    leader. See
+    Save edited JSON examples as <code>request.json</code> in a private directory. In the query and
+    body fields, <code>?</code> marks an optional field. Review writes before running them against a
+    live leader. See
     <a href="/docs/api/access">authentication and HTTP errors</a>.
   </p>
   {#if ready}
@@ -196,12 +206,15 @@
               {/each}
             </p>
           {/if}
+          {#if op.queryFields}<p>
+              <strong>Query fields</strong> · <code>{op.queryFields}</code>
+            </p>{/if}
           {#if op.query}<p><strong>Query example</strong> · <code>{op.query}</code></p>{/if}
           {#if op.save}<p>
               Choose a work branch. Set <code>base</code> to its last read commit. On 409, compare your
               edits with the new revision before retrying.
             </p>{/if}
-          {#if op.note}<p>{op.note}</p>{/if}
+          {#if op.note}<p><Prose text={op.note} /></p>{/if}
           {#if op.body !== undefined}
             <p><strong>Body fields</strong> · <code>{op.schema}</code></p>
             <p><strong>JSON request body</strong></p>

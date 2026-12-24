@@ -49,10 +49,10 @@ pub(crate) const SECRET_KEY: &str = crate::leader::oidc::CLIENT_SECRET_KEY;
 pub(crate) const DEFAULT_GROUPS_CLAIM: &str = "groups";
 
 /// Where a sign-in starts. Reached at an alias origin, it first sends the browser to the configured one.
-pub(crate) const START_PATH: &str = "/api/auth/oidc/start";
+const START_PATH: &str = "/api/auth/oidc/start";
 
 /// Where the provider sends a person back. Registered with the provider under the leader's configured origin.
-pub(crate) const CALLBACK_PATH: &str = "/api/auth/oidc/callback";
+const CALLBACK_PATH: &str = "/api/auth/oidc/callback";
 
 /// How long a person has at the provider before the flow they started is forgotten.
 const FLOW_LIFE: Duration = Duration::from_secs(10 * 60);
