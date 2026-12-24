@@ -761,6 +761,13 @@
   let bloomFilters = $derived(
     !readOnly && connections?.iceberg && result?.ok ? (result.bloom_filters ?? []) : [],
   );
+  /** A warning for each text field with a value too long to search in the data streams the pipeline reaches. */
+  let longText = $derived(
+    (!readOnly && connections?.dataStreams && result?.ok ? (result.long_text ?? []) : []).map(
+      (field) =>
+        `Choose an Elasticsearch type, such as \`wildcard\` or \`text\`, for \`${field}\` in a schema that this pipeline produces. Without one, a search on the field does not find values longer than 1,024 characters, and the sample has some.`,
+    ),
+  );
   let running = $state(false);
   let autoRun = $state(true);
   let requestError = $state('');
@@ -1701,7 +1708,7 @@
           </div>
 
           <PipelineFindings
-            warnings={unplacedWarnings.map((w) => w.message)}
+            warnings={[...unplacedWarnings.map((w) => w.message), ...longText]}
             recommended={[...recommendedBySchema].map(([schema, missing]) => ({
               schema,
               fields: missing.map((m) => m.path),

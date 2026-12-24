@@ -183,6 +183,9 @@ pub struct Preview {
     /// The fields the rows show to be worth a bloom filter (`bloom_filter_fields`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bloom_filters: Vec<String>,
+    /// The fields with a value in the rows that is too long to search in Elasticsearch (`long_text_fields`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub long_text: Vec<String>,
     /// The answer to `PreviewRequest::after_dot`. Absent where the dot follows no value: it is in a string, a comment
     /// or a number.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -863,6 +866,7 @@ pub fn run_preview(
             fixes,
             missing,
             bloom_filters: vec![],
+            long_text: vec![],
         });
     }
 
@@ -1000,6 +1004,7 @@ pub fn run_preview(
     let (found, fixes, missing) = schema_warnings(produces, &plan, &sampled, first);
     warnings.extend(found.iter().map(warn));
     let bloom_filters = bloom_filter_fields(&plan, rows.iter().filter_map(|(r, _)| r.json.as_ref()));
+    let long_text = long_text_fields(&plan, &mapped, rows.iter().filter_map(|(r, _)| r.json.as_ref()));
     let unfiltered = filter.as_ref().map(|_| rows.len() as u32);
     let rows = rows
         .into_iter()
@@ -1023,6 +1028,7 @@ pub fn run_preview(
         fixes,
         missing,
         bloom_filters,
+        long_text,
         as_sample,
         verdict,
     })
@@ -1190,6 +1196,35 @@ fn bloom_filter_fields<'a>(plan: &Plan, rows: impl Iterator<Item = &'a serde_jso
         .filter(|(_, slot)| matches!(plan.slot_layout[*slot], DataType::Str | DataType::I64))
         .map(|(name, _)| name)
         .filter(|name| plan::compile::column_misfit(plan, ColumnList::BloomFilters, name).is_none() && worth_one(name))
+        .collect()
+}
+
+/// The text fields of `plan`'s record with a value in `rows` that is longer than Elasticsearch indexes under the
+/// mapping smeltr gives text. A field that `mapped` names is left out, because its author chose its mapping.
+fn long_text_fields<'a>(
+    plan: &Plan,
+    mapped: &crate::io::elastic_mapping::Mapped,
+    rows: impl Iterator<Item = &'a serde_json::Value> + Clone,
+) -> Vec<String> {
+    let long = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .is_some_and(|text| text.chars().count() as u64 > crate::io::elastic_mapping::IGNORE_ABOVE)
+    };
+    (plan.tree.without_internal().leaves().into_iter())
+        .filter(|(_, slot)| match &plan.slot_layout[*slot] {
+            DataType::Array(element) => **element == DataType::Str,
+            ty => *ty == DataType::Str,
+        })
+        .map(|(name, _)| name)
+        .filter(|name| {
+            let keys: Vec<String> = plan::tree::segments(name).map(|key| key.into_owned()).collect();
+            !mapped.contains_key(&keys)
+                && rows.clone().any(|row| {
+                    let held = keys.iter().try_fold(row, |at, key| at.get(key));
+                    held.is_some_and(|value| long(value) || value.as_array().is_some_and(|all| all.iter().any(long)))
+                })
+        })
         .collect()
 }
 
@@ -1757,6 +1792,22 @@ mod tests {
             let code = format!("{written} __destination.bloomFilters{own};");
             assert_eq!(filters_suggested(20, &code), Vec::<String>::new(), "{own}");
         }
+    }
+
+    #[test]
+    fn text_past_what_a_keyword_indexes_is_told_where_no_schema_maps_it() {
+        let config = producing(r#"["stamped"]"#)
+            .replace(
+                r#"{"field":"@timestamp","type":"datetime"}"#,
+                r#"{"field":"chosen","type":"str","elasticsearch":{"type":"wildcard"}}"#,
+            )
+            .replace(
+                r#""body":"x = 1;""#,
+                r#""body":"let long = \"é\".repeat(1025); event.original = long; tags = [\"a\", long]; chosen = long; fits = \"é\".repeat(1024);""#,
+            );
+        let row = serde_json::from_value(serde_json::json!({"_raw": "x"})).unwrap();
+        let table = crate::heartbeat::CaptureBatch::pasted(vec![row]);
+        assert_eq!(previewed_over(config, &table).long_text, ["event.original", "tags"]);
     }
 
     #[test]

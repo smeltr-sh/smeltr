@@ -169,7 +169,7 @@
         "title": "Sources and destinations",
         "items": [
           {
-            "text": "Turn on auto-create on an Elasticsearch destination to create data streams from your pipelines. Smeltr creates an index template for each one, with the field types from your pipelines and schemas. To set an ILM policy, name your own component templates on the destination. Auto-create is off by default.",
+            "text": "Turn on auto-create on an Elasticsearch destination to create data streams from your pipelines. Smeltr creates an index template for each one, with the field types from your pipelines and schemas. To set an ILM policy, name your own component templates on the destination. Auto-create is off by default. The pipeline editor warns when a text value is too long to search.",
             "prs": [1871]
           },
           {
