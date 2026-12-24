@@ -36,7 +36,7 @@ flowchart LR
 | source | its own, as many as its connections need, and transform threads for a filled source | receives a stream, decompresses and frames it into payloads, hands them over in batches | connections, and hardware threads for a filled source |
 | reader | one per source | tracks each batch for commit, queues it for transform, stops the source while the queue is full; for a filled source, gives transform room to fill and serves the source | nothing: one thread |
 | transform | one pool, sized by hardware threads | decodes payloads into records, routes, runs pipelines, encodes records into payloads | hardware threads |
-| egress | one per destination | paces what is handed over, prepares a hand-over that would wait, hands over again what was not delivered, reports what was | nothing: one thread |
+| egress | one per destination | opens the destination, paces what is handed over, prepares a hand-over that would wait, hands over again what was not delivered, reports what was | nothing: one thread |
 | destination | its own, as many as its connections need | frames payloads into what its system takes, compresses, sends | connections |
 
 Every path a record takes through these stages, and what each one commits,
@@ -177,7 +177,7 @@ destination that delivers a batch in order waits a throttle out itself, since
 its rows cannot go back behind those after them.
 
 Every destination is handed each delivery unit by the transform thread that
-made it, as soon as the budget has room for it. The budget is the only gate. A
+made it, once the destination is open and the budget has room for it. A
 hand-over never waits on the network: one that would, such as an Avro record
 whose schema is not yet registered, is left to the egress thread, which
 prepares it and hands it over. The egress thread answers for what was handed
@@ -205,11 +205,12 @@ feeding it and nothing else.
 
 A destination is handed a delivery unit whole, after the batch has run
 clean. Its own threads send it without waiting, and it reports what was
-delivered and each record refused as it learns of them. It builds without
-reaching its system, so a deployment starts during an outage and reports it
-as a connection error. A payload on its way out carries the topic or index
-it is bound for, an identity and a partition key; the last two are separate
-on purpose.
+delivered and each record refused as it learns of them. Its egress thread
+opens it, and tries again until it opens, so a deployment starts during an
+outage and reports it. Only a Kafka destination that signs in with a Kerberos
+keytab needs to reach an external server to open (to fetch a ticket first). A
+payload on its way out carries the topic or index it is bound for, an identity
+and a partition key; the last two are separate on purpose.
 
 ## Queues are the memory budget
 

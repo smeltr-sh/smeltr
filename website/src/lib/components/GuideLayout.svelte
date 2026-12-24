@@ -6,11 +6,13 @@
     title,
     description,
     sections,
+    indexed = true,
     children,
   }: {
     title: string;
     description: string;
     sections: { id: string; title: string }[];
+    indexed?: boolean;
     children: Snippet;
   } = $props();
 </script>
@@ -20,7 +22,7 @@
   <meta name="description" content={description} />
 </svelte:head>
 
-<DocsLayout {sections}>
+<DocsLayout {sections} {indexed}>
   <article>
     {@render children()}
   </article>

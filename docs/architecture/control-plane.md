@@ -154,10 +154,11 @@ table open, and only the assigned worker maintains it, on a thread of its own:
 - Once a day, it also removes the table's orphan files, and rewrites any
   partition's small files once there are two.
 
-An Iceberg table can have a sort order. Smeltr sorts each file as it writes it,
-so rows are only sorted once. When Smeltr cannot sort by the order, it writes
-the files unsorted. Compacting sorted files merges them, preserving the order
-without re-sorting.
+An Iceberg table can have a sort order. A pipeline can name one: the destination
+sets it on a table it creates, and, with `evolve schema` on, on a table that
+never had one. Smeltr sorts each file as it writes it, so rows are only sorted
+once. When Smeltr cannot sort by the order, it writes the files unsorted.
+Compacting sorted files merges them, preserving the order without re-sorting.
 
 Small files not in the table's sort order (such as files written before the
 order was set, or left unsorted by another writer) are sorted during compaction.
@@ -222,11 +223,13 @@ deployment stops, so the worker starts the last commit that ran here again.
 It reports why the target did not start, and does not try the target again
 on a timer: each try would stop the deployment that works.
 
-A source that cannot be opened, such as a receiver whose port another process
-uses, does not fail the start. The rest of the deployment runs, the worker
-tries the source again until it opens, and the leader raises an issue that says
-why the source is not read. A destination that cannot be built does fail the
-start: without it, the records routed to it would be committed undelivered.
+A source or destination that fails to open does not prevent startup. For example,
+a receiver whose port is in use or a destination whose Kerberos server does not
+respond cannot be opened. The rest of the deployment runs, the worker tries
+again until it opens, and the leader raises an issue that says why it is not
+open. Until a destination opens, each source with records for it stops
+committing once it has a batch for that destination, and stops reading once its
+queue is full.
 
 ## A worker asked to stop ends its deployment, then says so, then exits
 

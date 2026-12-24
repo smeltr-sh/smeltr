@@ -14,15 +14,14 @@
 
   // On a narrow screen the whole sidebar folds behind a button.
   let toggle: HTMLButtonElement;
+  // A page with an address for each release has one entry.
+  const here = $derived(page.data.nav ?? page.url.pathname);
   let expanded = $state(false);
 
   /** The groups a reader folded or opened, by title. */
   let flipped = $state(new Set<string>());
   function isOpen(group: Group): boolean {
-    return (
-      (open || pagesOf(group).some((l) => l.href === page.url.pathname)) !==
-      flipped.has(group.title)
-    );
+    return (open || pagesOf(group).some((l) => l.href === here)) !== flipped.has(group.title);
   }
   function flip(group: Group) {
     const next = new Set(flipped);
@@ -33,9 +32,7 @@
 </script>
 
 {#snippet navLink(link: Link)}
-  <a href={link.href} aria-current={page.url.pathname === link.href ? 'page' : undefined}
-    >{link.title}</a
-  >
+  <a href={link.href} aria-current={here === link.href ? 'page' : undefined}>{link.title}</a>
 {/snippet}
 
 <svelte:window

@@ -2419,6 +2419,7 @@ impl Run {
                 record_count,
                 metadata,
                 sketches: Vec::new(),
+                sort_order: None,
             };
             self.ours.insert(
                 key(&file),

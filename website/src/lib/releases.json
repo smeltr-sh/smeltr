@@ -201,8 +201,8 @@
             "prs": [1744]
           },
           {
-            "text": "The pipeline editor now suggests bloom filters for a pipeline that writes to an Iceberg table. It looks in the sample for fields that hold IP addresses, or single words that differ from record to record. Choose Add to put them in the pipeline. Check that people search for those fields before you add them.",
-            "prs": [1752]
+            "text": "The pipeline editor now suggests bloom filters for a pipeline that writes to an Iceberg table. It looks in the sample for fields that hold IP addresses, or single-word or whole-number values that differ from record to record. Choose Add to put them in the pipeline. Check that people search for those fields before you add them.",
+            "prs": [1752, 1769]
           },
           {
             "text": "An Iceberg destination now follows six more of the table's properties: `write.parquet.page-size-bytes`, `write.parquet.page-row-limit`, `write.parquet.page-version`, `write.parquet.dict-size-bytes`, `write.parquet.dict-encoding-enabled.column.<name>` and `write.parquet.stats-enabled.column.<name>`. Before, it ignored them. A table that does not set `write.parquet.dict-size-bytes` now gets dictionaries of up to 2 MiB. Before, they were up to 1 MiB.",
@@ -265,6 +265,10 @@
             "prs": [1737, 1762]
           },
           {
+            "text": "A pipeline can now set the sort order of the Iceberg tables it writes. Set `__destination.sortOrder` to the columns that most of your queries filter on, the most important first, such as `[\"host\", \"time\"]`. Smeltr sets the order on each table it creates. An existing table gets the order only if evolve schema is on and the table never had one. Before, you had to set the order with another tool.",
+            "prs": [1749]
+          },
+          {
             "text": "A Delta destination with maintain table on now checks every hour for old log entries to delete. Before, it deleted them when it wrote a checkpoint.",
             "prs": [1640]
           },
@@ -306,8 +310,8 @@
             "prs": [1702]
           },
           {
-            "text": "To write a script that calls the leader's API, start with the new API pages in the docs. The API reference lists every request a script can send. For each request, it shows the access it needs and an example.",
-            "prs": [1703]
+            "text": "To write a script that calls the leader's API, start with the new API pages in the docs. In the API reference, choose your release to see every request it supports. For each request, the reference shows the access it needs and an example.",
+            "prs": [1703, 1760]
           }
         ]
       },
@@ -433,8 +437,12 @@
             "prs": [1737]
           },
           {
-            "text": "You can now choose Stop while Run waits for a slow query in a PostgreSQL or MySQL source's form. The form keeps the columns the worker found. You can then change the query and run it again. Stop ends only the wait in the form. The database may keep running the query for up to 5 minutes. If you do not choose Stop, Run waits up to 5 minutes for a row. Before, the form could keep waiting until you closed it.",
-            "prs": [1750]
+            "text": "You can now choose Stop while Run waits for a slow query in a PostgreSQL or MySQL source's form. The worker then asks the database to cancel the query. The form keeps the columns the worker found, and you can change the query and run it again. If you do not choose Stop, Run waits up to 5 minutes for a row. Before, the form could keep waiting until you closed it.",
+            "prs": [1750, 1770]
+          },
+          {
+            "text": "When you remove or change a PostgreSQL or MySQL source while its query runs, the worker now asks the database to cancel the query. Before, the database could keep running it for up to 5 minutes.",
+            "prs": [1770]
           }
         ]
       },
@@ -464,6 +472,10 @@
           {
             "text": "When a receiver, a Kafka source or a source that reads a queue can't start, the worker now runs the rest of the deployment. For example, a receiver can't start while its port is taken. The worker keeps trying to start the source. Until the source starts, a Source error on the Issues page gives the reason. Before, the worker went back to its last working deployment. It tried the new one again only after another deploy or a restart.",
             "prs": [1728]
+          },
+          {
+            "text": "When a destination can't be set up (for example, while its Kerberos server isn't responding), the worker now runs the rest of the deployment. The worker keeps trying to set up the destination. Until then, the sources that send to it wait, and a Destination unreachable issue on the Issues page gives the reason. Before, the worker went back to its last working deployment. It tried the new one again only after another deploy or a restart.",
+            "prs": [1755]
           },
           {
             "text": "A script that configures single sign-on with `PUT /api/settings/oidc` can now omit `groupsClaim` to keep the stored value. To go back to `groups`, send an empty `groupsClaim`. Before, omitting it reset the groups claim to `groups`.",

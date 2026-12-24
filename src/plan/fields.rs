@@ -102,10 +102,6 @@ pub const SOURCE_BYTES: &str = "__source.bytes";
 /// The `__destination` field a pipeline sets to give a row its document ID.
 pub(crate) const DOC_ID: &str = "__destination.id";
 
-/// The `__destination` field a pipeline sets to the fields it asks a table's data files to carry a bloom filter on: a
-/// list written out in the code, so every name is known, and checked, as the pipeline compiles.
-pub(crate) const BLOOM_FILTERS: &str = "__destination.bloomFilters";
-
 /// The `__source` fields that read a record's topic, each under the name its kind gives it.
 pub(crate) const TOPIC_FIELDS: [&str; 4] = ["__source.topic", "__source.url", "__source.remote", "__source.database"];
 
@@ -749,6 +745,36 @@ impl Placement {
             Placement::Index => "__destination.index",
             Placement::Prefix => "__destination.prefix",
             Placement::Table => "__destination.table",
+        }
+    }
+}
+
+/// A `__destination` field that lists columns of the table a row goes to. The list is written out in the code, so every
+/// name is known, and checked, as the pipeline compiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ColumnList {
+    /// The columns the table's data files carry a bloom filter on.
+    BloomFilters,
+    /// The columns the table's data files are sorted by, the first before the rest.
+    SortOrder,
+}
+
+impl ColumnList {
+    pub const ALL: [ColumnList; 2] = [ColumnList::BloomFilters, ColumnList::SortOrder];
+
+    /// Its name under `__destination`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            ColumnList::BloomFilters => "bloomFilters",
+            ColumnList::SortOrder => "sortOrder",
+        }
+    }
+
+    /// The field a pipeline binds.
+    pub(crate) fn field(self) -> &'static str {
+        match self {
+            ColumnList::BloomFilters => "__destination.bloomFilters",
+            ColumnList::SortOrder => "__destination.sortOrder",
         }
     }
 }

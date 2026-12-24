@@ -195,6 +195,7 @@ impl DeltaMaintainer {
             record_count: written.rows,
             metadata: Some(Arc::new(written.metadata)),
             sketches: Vec::new(),
+            sort_order: None,
         });
         let file = file
             .map(|file| add_action(&self.root, &fit.snapshot, &fit.schema, &file, now_millis(), false))

@@ -291,14 +291,14 @@
     "name": "smeltr_destination_healthy",
     "kind": "gauge",
     "labels": ["destination"],
-    "what": "1 while the destination takes writes, 0 after a failed send."
+    "what": "1 while the destination takes writes. 0 after a send fails, or while the destination can't be set up."
   },
   {
     "group": "Destinations",
     "name": "smeltr_destination_stalls_total",
     "kind": "counter",
     "labels": ["destination"],
-    "what": "Failed sends that marked the destination unhealthy."
+    "what": "Failed sends and failed setup attempts. Each marks the destination unhealthy."
   },
   {
     "group": "Destinations",

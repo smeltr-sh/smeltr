@@ -71,9 +71,9 @@ const LAG_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// What smeltr calls itself to a broker.
 const CLIENT_ID: &str = "smeltr";
 
-/// Budget for the question a destination asks its broker before its producer is built (`message_ceiling`). A broker
-/// that cannot answer in this time gets librdkafka's defaults and a deployment that goes ahead. Destinations are built
-/// one after another, so an unreachable broker costs a deployment this much per destination.
+/// Budget for the question a destination asks its broker before its producer is built (`message_ceiling`). For a broker
+/// that cannot answer in this time, the destination uses librdkafka's defaults. Each destination asks on its own egress
+/// thread, so an unreachable broker delays only that destination.
 const MESSAGE_CEILING_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// librdkafka's own `batch.size` and `message.max.bytes`. A producer keeps this batch unless its broker takes less.
@@ -1714,15 +1714,6 @@ impl KafkaDestination {
         let (ceiling, ceiling_from) =
             message_ceiling(&producer_config, &config.default_topic).unwrap_or((DEFAULT_BATCH_BYTES, "default"));
         let (message_bytes, batch_bytes) = request_sizes(ceiling);
-        tracing::info!(
-            name: "message_ceiling", target: "destinations",
-            topic = %config.default_topic,
-            ceiling_bytes = ceiling,
-            ceiling_from,
-            message_bytes,
-            batch_bytes,
-            "sized the producer's requests for its broker"
-        );
         for (key, bytes) in [("message.max.bytes", message_bytes), ("batch.size", batch_bytes)] {
             if producer_config.get(key).is_none() {
                 producer_config.set(key, bytes.to_string());
@@ -1746,6 +1737,15 @@ impl KafkaDestination {
         };
         let spread = spreads(producer_config.get("partitioner"));
         let producer: BaseProducer<DeliveryTracker> = producer_config.create_with_context(tracker)?;
+        tracing::info!(
+            name: "message_ceiling", target: "destinations",
+            topic = %config.default_topic,
+            ceiling_bytes = ceiling,
+            ceiling_from,
+            message_bytes,
+            batch_bytes,
+            "sized the producer's requests for its broker"
+        );
         // The first token now, so the first delivery does not wait on a sign-in. Later ones come through its polls.
         entra::sign_in_unpolled(producer.client(), producer_config.get("sasl.oauthbearer.config"));
         Ok(KafkaDestination {

@@ -386,6 +386,7 @@ pub(super) mod tests {
             record_count: ids.len() as u64,
             metadata: None,
             sketches: Vec::new(),
+            sort_order: committer.fit.order.applied(),
         };
         put(store, &path, bytes);
         file
@@ -688,6 +689,7 @@ pub(super) mod tests {
                 record_count: 1,
                 metadata: None,
                 sketches: Vec::new(),
+                sort_order: None,
             };
             put(&store, &path, bytes);
             committer.commit(&[file]).unwrap();
@@ -1254,6 +1256,7 @@ pub(super) mod tests {
                 record_count: 1,
                 metadata: None,
                 sketches: Vec::new(),
+                sort_order: None,
             };
             put(&store, &path, bytes);
             committer.commit(&[file]).unwrap();

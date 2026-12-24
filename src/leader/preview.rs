@@ -20,7 +20,7 @@ use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::plan;
 use crate::plan::compile::Plan;
 use crate::plan::config::CompileError;
-use crate::plan::fields::SourceMeta;
+use crate::plan::fields::{ColumnList, SourceMeta};
 use crate::plan::output::{RowFilter, run_to_json_marked};
 use crate::plan::resolve::Origin;
 use crate::plan::tree;
@@ -1159,18 +1159,23 @@ fn schema_warnings(
 /// The fewest records that must have a field before its values show whether it is worth a bloom filter.
 const BLOOM_FILTER_SAMPLE: usize = 20;
 
-/// The text fields of `plan`'s record that people are likely to search for one exact value, by the values in `rows`.
-/// Empty where the pipeline sets `__destination.bloomFilters` itself.
+/// The text and whole-number fields of `plan`'s record that people are likely to search for one exact value, by the
+/// values in `rows`. Empty where the pipeline sets `__destination.bloomFilters` itself.
 fn bloom_filter_fields<'a>(plan: &Plan, rows: impl Iterator<Item = &'a serde_json::Value> + Clone) -> Vec<String> {
-    if plan.bloom_filters_slot.is_some() {
+    if plan.column_list_slots[ColumnList::BloomFilters as usize].is_some() {
         return Vec::new();
     }
     let worth_one = |name: &str| {
         let value = |row: &'a serde_json::Value| {
             let held = plan::tree::segments(name).try_fold(row, |at, key| at.get(key.as_ref()))?;
-            held.as_str().filter(|text| !text.is_empty())
+            let text = match held {
+                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::Number(number) => number.to_string(),
+                _ => return None,
+            };
+            Some(text).filter(|text| !text.is_empty())
         };
-        let values: Vec<&str> = rows.clone().filter_map(value).collect();
+        let values: Vec<String> = rows.clone().filter_map(value).collect();
         // A filter lets a reader skip nothing for a value that most of a file's row groups contain, so the values must
         // vary. An address qualifies even when the sample has few different ones.
         let vary = values.iter().collect::<HashSet<_>>().len() * 2 >= values.len();
@@ -1182,9 +1187,9 @@ fn bloom_filter_fields<'a>(plan: &Plan, rows: impl Iterator<Item = &'a serde_jso
             && (values.iter().all(|v| v.parse::<std::net::IpAddr>().is_ok()) || (vary && one_word))
     };
     (plan.tree.without_internal().leaves().into_iter())
-        .filter(|(_, slot)| plan.slot_layout[*slot] == DataType::Str)
+        .filter(|(_, slot)| matches!(plan.slot_layout[*slot], DataType::Str | DataType::I64))
         .map(|(name, _)| name)
-        .filter(|name| plan::compile::bloom_filter_misfit(plan, name).is_none() && worth_one(name))
+        .filter(|name| plan::compile::column_misfit(plan, ColumnList::BloomFilters, name).is_none() && worth_one(name))
         .collect()
 }
 
@@ -1718,7 +1723,7 @@ mod tests {
 
     #[test]
     fn bloom_filters_are_suggested_for_addresses_and_for_words_that_vary() {
-        let suggested = |value: &str| !filters_suggested(20, &format!("x = {value};")).is_empty();
+        let suggested = |value: &str| filters_suggested(20, &format!("x = {value};")).contains(&"x".to_string());
         assert!(suggested(r#"`user${n}`"#), "one word that differs in each record");
         assert!(suggested(r#"`user${n % 10}`"#), "half of the values differ");
         assert!(!suggested(r#"`user${n % 9}`"#), "fewer than half differ");
@@ -1727,7 +1732,13 @@ mod tests {
         assert!(!suggested(r#"`user ${n}`"#), "more than one word");
         assert!(!suggested(r#"`{"n":${n}}`"#), "JSON");
         assert!(suggested(r#"`${n}`"#), "text that holds numbers");
-        assert!(!suggested("n"), "a field of a number type");
+        assert!(suggested("n"), "a whole number that differs in each record");
+        assert!(
+            suggested("n + 9007199254740993"),
+            "a whole number too large for JavaScript"
+        );
+        assert!(!suggested("n % 9"), "a whole number of which fewer than half differ");
+        assert!(!suggested("n + 0.5"), "a number with a fraction");
         assert!(!suggested("[`user${n}`]"), "an array");
         assert!(!suggested(r#""""#), "no text");
     }
@@ -1735,13 +1746,13 @@ mod tests {
     #[test]
     fn bloom_filters_are_suggested_by_the_records_that_hold_a_field_once_there_are_enough() {
         let code = r#"source.ip = `10.0.0.${n}`; if (n < 20) { user = `u${n}`; } if (n < 19) { rare = `r${n}`; }"#;
-        assert_eq!(filters_suggested(40, code), ["source.ip", "user"]);
+        assert_eq!(filters_suggested(40, code), ["n", "source.ip", "user"]);
     }
 
     #[test]
     fn a_pipeline_that_sets_its_own_bloom_filters_is_suggested_none() {
         let written = "a = `u${n}`; b = `v${n}`;";
-        assert_eq!(filters_suggested(20, written), ["a", "b"]);
+        assert_eq!(filters_suggested(20, written), ["a", "b", "n"]);
         for own in [r#" = ["a"]"#, " = [] as array<str>"] {
             let code = format!("{written} __destination.bloomFilters{own};");
             assert_eq!(filters_suggested(20, &code), Vec::<String>::new(), "{own}");

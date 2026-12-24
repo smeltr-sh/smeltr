@@ -5,12 +5,13 @@ use smeltr::core::id::DestId;
 use std::time::Duration;
 
 use crate::harness::fake::{AsyncDestination, FakeDestination};
-use smeltr::io::{BatchCompletion, BatchId, Destination, IoError, OutgoingRecord, OwnedRecord, SalvageTarget};
+use smeltr::io::{BatchCompletion, BatchId, Destination, IoError, Opener, OutgoingRecord, OwnedRecord, SalvageTarget};
 use smeltr::memory_bank::MemoryBank;
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::runtime::egress::{Egress, EgressHandle};
 use smeltr::runtime::handoff::{Acks, BlockCause, Ready, Report, Reports, Returned};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// The queue budget these tests run under: a destination's egress queue budget.
 const BUDGET: usize = 16_000_000;
@@ -257,6 +258,110 @@ fn a_destination_that_never_drains_is_stalled_and_acknowledges_nothing() {
         })
     });
     assert!(h.poll_completions().unwrap().is_empty(), "nothing was delivered");
+}
+
+/// What opens `dest` once `ready` is set, and fails until then.
+fn opens_once(ready: &Arc<AtomicBool>, dest: &AsyncDestination) -> Opener<dyn Destination> {
+    let (ready, dest) = (ready.clone(), dest.clone());
+    Box::new(move || match ready.load(Ordering::Relaxed) {
+        true => Ok(Box::new(dest.clone())),
+        false => Err(IoError::transient("no ticket")),
+    })
+}
+
+/// A destination that cannot open is reported down before anything is sent to it, and has no room, however large the
+/// delivery unit. Once it opens it is reported up, and takes what waited.
+#[test]
+fn a_destination_is_tried_until_it_opens_and_then_takes_what_waited() {
+    let (registry, ready) = (Arc::new(Metrics::new()), Arc::new(AtomicBool::new(false)));
+    let dest = AsyncDestination::new();
+    dest.complete_on_send();
+    let egress = Egress::start_or_open(
+        DestId::new(0),
+        "d",
+        Err(opens_once(&ready, &dest)),
+        timeout(),
+        BUDGET,
+        crate::harness::account(BUDGET),
+        MetricsHandle::new(registry.clone(), "egress-0"),
+    );
+    let mut h = Handle::of(&egress);
+    let healthy = |want: f64| {
+        (registry.snapshot().into_iter()).any(|s| {
+            s.key.name == "smeltr_destination_healthy" && matches!(s.value, MetricValue::Gauge(v) if v == want)
+        })
+    };
+
+    wait_until("the destination to be reported down", timeout(), || healthy(0.0));
+    assert!(!offer(&mut h, 1, &[OutgoingRecord::new(b"row")]), "it has no room");
+    assert!(!has_room(&h, BUDGET * 2), "how much fits is known once it opens");
+
+    ready.store(true, Ordering::Relaxed);
+    wait_until("the destination to take what waited", timeout(), || {
+        offer(&mut h, 1, &[OutgoingRecord::new(b"row")])
+    });
+    assert!(healthy(1.0), "it is reported up");
+    assert_eq!(completions(&mut h, 1).unwrap()[0].batch, 1);
+    assert_eq!(dest.sent(), 1);
+}
+
+/// A destination that never opens does not hold up a stop, and what is handed over after it is refused.
+#[test]
+fn a_stop_ends_the_wait_for_a_destination_that_cannot_open() {
+    let tries = Arc::new(AtomicUsize::new(0));
+    let egress = Egress::start_or_open(
+        DestId::new(0),
+        "d",
+        Err(Box::new({
+            let tries = tries.clone();
+            move || {
+                tries.fetch_add(1, Ordering::Relaxed);
+                Err(IoError::transient("no ticket"))
+            }
+        })),
+        timeout(),
+        BUDGET,
+        crate::harness::account(BUDGET),
+        metrics(),
+    );
+    let mut h = Handle::of(&egress);
+    // The wait before the sixth try is over a second.
+    wait_until("five tries", timeout(), || tries.load(Ordering::Relaxed) >= 5);
+
+    let began = std::time::Instant::now();
+    drop(egress);
+    assert!(began.elapsed() < Duration::from_millis(500), "it stopped at once");
+
+    let rows = [OwnedRecord::from(&OutgoingRecord::new(b"row"))];
+    let room = h.try_take(&rows).unwrap().expect("a closed queue needs no room");
+    assert!(h.egress.send(1, rows.to_vec(), room, &h.reports).is_err());
+}
+
+/// A stopping deployment does not try again to open a destination, so a try that takes long delays the stop once.
+#[test]
+fn a_finishing_destination_that_has_not_opened_is_not_tried_again() {
+    let tries = Arc::new(AtomicUsize::new(0));
+    let egress = Egress::start_or_open(
+        DestId::new(0),
+        "d",
+        Err(Box::new({
+            let tries = tries.clone();
+            move || {
+                tries.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(SETTLED);
+                Err(IoError::transient("no ticket"))
+            }
+        })),
+        timeout(),
+        BUDGET,
+        crate::harness::account(BUDGET),
+        metrics(),
+    );
+    wait_until("the first try", timeout(), || tries.load(Ordering::Relaxed) >= 1);
+    egress.finish();
+    // Without the stop, the waits before the next three tries are under half a second.
+    std::thread::sleep(SETTLED * 10);
+    assert_eq!(tries.load(Ordering::Relaxed), 1);
 }
 
 /// A delivery failure is re-sent from here, not re-run upstream.
