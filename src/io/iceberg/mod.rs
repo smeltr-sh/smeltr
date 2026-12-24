@@ -24,6 +24,7 @@ pub mod metadata;
 pub(crate) mod puffin;
 mod read;
 pub(crate) mod schema;
+pub(crate) mod sort;
 pub(crate) mod source;
 pub(crate) mod statistics;
 pub(crate) mod table;
