@@ -258,7 +258,7 @@ impl DeltaMaintainer {
 }
 
 /// Whether the `maintenance` run rewrites the file that the add action `add` adds, for the rows the file has lost
-/// (`compact::worn`). Its statistics give its number of rows, which includes deleted rows
+/// (`compact::worn`). The file's statistics give its number of rows, including the deleted rows
 /// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#per-file-statistics).
 pub(super) fn worn(maintenance: Maintenance, add: &Value) -> bool {
     let Some(deleted) = add["deletionVector"]["cardinality"].as_i64() else {
