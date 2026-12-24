@@ -10,7 +10,9 @@ use smeltr::core::error::ExceptionKind;
 use smeltr::core::id::{DestId, FunctionId, SourceId};
 use smeltr::format::encoding::Encoding;
 use smeltr::io::settings::SourceMetas;
-use smeltr::io::{BatchId, Destination, IoError, PartitionLag, Rejection, Source, SourceRecord, TopicPartition};
+use smeltr::io::{
+    BatchId, Destination, IoError, ListedColumns, PartitionLag, Rejection, Source, SourceRecord, TopicPartition,
+};
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::plan::compile::compile;
 use smeltr::plan::config::{Answer, OnException, Payload, PipelineConfig, Step, Wrap};
@@ -1030,14 +1032,15 @@ fn pipeline_set_placement_and_id_reach_the_destination_unserialized() {
     );
 }
 
-/// Each row carries the bloom filters its own branch names, and rows naming the same ones share one list.
+/// Each row carries the bloom filters and the sort order its own branch names, and rows naming the same share one copy.
 #[test]
-fn pipeline_set_bloom_filters_reach_the_destination_with_each_row() {
+fn the_columns_a_pipeline_lists_reach_the_destination_with_each_row() {
     let body = r#"
         a = _raw; b = _raw;
-        if (_raw == "both") { __destination.bloomFilters = ["a", "b"]; }
-        else if (_raw == "one") { __destination.bloomFilters = ["b"]; }"#;
-    let texts = ["both", "none", "one", "both"];
+        if (_raw == "both") { __destination.bloomFilters = ["a", "b"]; __destination.sortOrder = ["b", "a"]; }
+        else if (_raw == "one") { __destination.sortOrder = ["b"]; }
+        else if (_raw == "mixed") { __destination.bloomFilters = ["a", "b"]; __destination.sortOrder = ["b"]; }"#;
+    let texts = ["both", "none", "one", "mixed", "both"];
     let src = FakeSource::new((0..).zip(texts).map(|(offset, text)| record(text, offset, 0)));
     let mut w = worker(plain_route(), vec![pipeline(0, vec![code(0, body)])], &src);
     let dest = FakeDestination::new();
@@ -1046,17 +1049,23 @@ fn pipeline_set_bloom_filters_reach_the_destination_with_each_row() {
     tick(&mut w).unwrap();
 
     let sent = dest.sent();
-    let named: Vec<Option<Vec<String>>> = sent
-        .iter()
-        .map(|r| r.bloom_filters.as_ref().map(|l| l.to_vec()))
-        .collect();
-    let list = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
-    assert_eq!(named, [list(&["a", "b"]), None, list(&["b"]), list(&["a", "b"])]);
+    let listed: Vec<Option<ListedColumns>> = sent.iter().map(|r| r.listed.as_deref().cloned()).collect();
+    let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let both = Some(ListedColumns {
+        bloom_filters: list(&["a", "b"]),
+        sort_order: list(&["b", "a"]),
+    });
+    let one = Some(ListedColumns {
+        bloom_filters: Vec::new(),
+        sort_order: list(&["b"]),
+    });
+    let mixed = Some(ListedColumns {
+        bloom_filters: list(&["a", "b"]),
+        sort_order: list(&["b"]),
+    });
+    assert_eq!(listed, [both.clone(), None, one, mixed, both]);
     assert!(
-        std::sync::Arc::ptr_eq(
-            sent[0].bloom_filters.as_ref().unwrap(),
-            sent[3].bloom_filters.as_ref().unwrap()
-        ),
+        std::sync::Arc::ptr_eq(sent[0].listed.as_ref().unwrap(), sent[4].listed.as_ref().unwrap()),
         "one copy for both rows"
     );
     assert!(

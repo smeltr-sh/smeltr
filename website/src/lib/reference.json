@@ -3631,6 +3631,12 @@
       "what": "The columns that an Iceberg destination writes bloom filters for, such as `[\"src_ip\", \"dst_ip\"]`. Write the names in quotes. Name a nested column by its path, such as `source.ip`. Each must be a text, number, time or bytes field of the record that the pipeline sends. The pipeline does not deploy with any other name."
     },
     {
+      "name": "__destination.sortOrder",
+      "type": "array<str>",
+      "setBy": "pipeline",
+      "what": "The columns that an Iceberg table's files are sorted by, the most important first, such as `[\"host\", \"time\"]`. A table that already has a sort order keeps it. Write the names in quotes. Name a nested column by its path, such as `source.ip`. Each must be a text, number, time, bytes or true/false field of the record that the pipeline sends. The pipeline will fail to deploy if any other field is named."
+    },
+    {
       "name": "__destination.index",
       "type": "str",
       "setBy": "pipeline",

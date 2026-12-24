@@ -174,6 +174,7 @@ impl DeltaMaintainer {
             record_count: written.rows,
             metadata: Some(Arc::new(written.metadata)),
             sketches: Vec::new(),
+            sort_order: None,
         });
         let paths: Vec<&str> = group.iter().map(|(live, _)| live.path.as_str()).collect();
         let mut retry = Retry::new(Instant::now(), self.log.stall_after());

@@ -12,8 +12,8 @@
     { id: 'example', title: 'Configure the destination' },
     { id: 'verify', title: 'Verify the first write' },
     { id: 'maintenance', title: 'Manage retention, cleanup and compaction' },
-    { id: 'sort-order', title: 'Sort order' },
     { id: 'bloom-filters', title: 'Bloom filters' },
+    { id: 'sort-order', title: 'Sort order' },
     { id: 'distinct-value-counts', title: 'Distinct-value counts' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'settings', title: 'Settings' },
@@ -85,9 +85,9 @@
     </li>
     <li>
       <code>evolveSchema</code> adds optional columns for new fields, and the
-      <a href="#bloom-filters">bloom filters</a> that your pipelines name. Turn it off if you approve
-      schema changes separately. With this option off, you must add any missing columns before deploying
-      the route.
+      <a href="#bloom-filters">bloom filters</a> and <a href="#sort-order">sort order</a> that your pipelines
+      name. Turn it off if you approve schema changes separately. With this option off, you must add any
+      missing columns before deploying the route.
     </li>
     <li>
       <code>maintainTable</code> expires snapshots, compacts small files and removes orphan files. Turn
@@ -292,35 +292,6 @@
     > after one day. Smeltr uses multipart uploads for files larger than 8 MiB. A worker crash or a timeout
     during an abort can leave an upload unfinished.
   </p>
-  <h2 id="sort-order">Sort order</h2>
-  <p>
-    If most of your queries filter on the same column, such as <code>host</code>, give the table a
-    sort order that starts with that column. Each file then keeps rows with the same value together,
-    which can let a query engine read less of the file.
-  </p>
-  <p>
-    Set the sort order with your query engine. In Trino, set the table’s
-    <a href="https://trino.io/docs/current/connector/iceberg.html#sorted-tables"
-      ><code>sorted_by</code></a
-    >
-    property. Smeltr follows a new sort order without a restart.
-  </p>
-  <ul>
-    <li>Smeltr sorts each new file.</li>
-    <li>
-      Check that your workers have CPU to spare before you set or change the sort order. The next
-      daily compaction sorts every small file that is not in the new order.
-    </li>
-    <li>
-      Keep <code>maintainTable</code> on, or have another tool compact the files. Smeltr sorts each
-      file in memory, which makes the files smaller. <a href="#maintenance">Compaction</a> then merges
-      them into larger sorted files.
-    </li>
-    <li>
-      To sort full-size files that are not in the current order, rewrite them with your query
-      engine. Compaction leaves them as they are.
-    </li>
-  </ul>
   <h2 id="bloom-filters">Bloom filters</h2>
   <p>
     Add a bloom filter to a column that people search for one exact value, such as an IP address or
@@ -369,6 +340,54 @@
       several filters and many partitions, Smeltr may close files early to free memory. The files
       are then smaller. To avoid that, name fewer columns or lower the limit.
     </li>
+  </ul>
+  <h2 id="sort-order">Sort order</h2>
+  <p>
+    If most of your queries filter on the same column, such as <code>host</code>, give the table a
+    sort order that starts with that column. Each file then keeps rows with the same value together,
+    which can let a query engine read less of the file.
+  </p>
+  <ul>
+    <li>
+      Check that your workers have CPU to spare before you set or change the sort order. The next
+      daily compaction sorts every small file that is not in the new order.
+    </li>
+    <li>
+      Keep <code>maintainTable</code> on, or have another tool compact the files. Smeltr sorts each
+      file in memory, which makes the files smaller. <a href="#maintenance">Compaction</a> then merges
+      them into larger sorted files.
+    </li>
+    <li>
+      To sort full-size files that are not in the current order, rewrite them with your query
+      engine. Compaction leaves them as they are.
+    </li>
+  </ul>
+  <p>
+    Name the columns in a <a href="/docs/steps/code">Code step</a> of the pipeline that writes the
+    table. Put the column that most of your queries filter on first. Name a nested column by its
+    path, such as <code>source.ip</code>.
+  </p>
+  <pre><code>{@html highlight('__destination.sortOrder = ["host", "time"];')}</code></pre>
+  <ul>
+    <li>When Smeltr creates a table, it sets the sort order that its first records name.</li>
+    <li>
+      To set the sort order of a table that already exists, keep <code>evolveSchema</code> on. Smeltr
+      then sets the order when a record first names one. It does this only if the table never had a sort
+      order.
+    </li>
+    <li>
+      Smeltr never changes a sort order that a table already has. To change it, use your query
+      engine. In Trino, set the table’s
+      <a href="https://trino.io/docs/current/connector/iceberg.html#sorted-tables"
+        ><code>sorted_by</code></a
+      >
+      property. Smeltr follows a new sort order without a restart.
+    </li>
+    <li>
+      If several pipelines name different sort orders for one table, the table keeps the first one
+      it gets.
+    </li>
+    <li>Each column is sorted from low to high, with nulls first.</li>
   </ul>
   <h2 id="distinct-value-counts">Distinct-value counts</h2>
   <p>
@@ -480,11 +499,6 @@
     <dd>Use a table where each partition transform takes a single column.</dd>
     <dt><strong>another writer changed the table's partition spec</strong></dt>
     <dd>Smeltr reloads the partition scheme and rewrites the records automatically.</dd>
-    <dt><strong>another writer changed the table's sort order</strong></dt>
-    <dd>
-      You do not need to do anything. Smeltr reads the new sort order and retries the uncommitted
-      records automatically.
-    </dd>
     <dt>
       <strong>the table's sort order cannot be applied, so its files are written unsorted</strong>
     </dt>
@@ -624,8 +638,9 @@
 
   <p>
     Smeltr writes to the configured <code>table</code> unless the record specifies another table in
-    the same namespace. A <a href="#bloom-filters">bloom filter</a> belongs to the whole table, not only
-    to the record that names it.
+    the same namespace. A <a href="#bloom-filters">bloom filter</a> and a
+    <a href="#sort-order">sort order</a> belong to the whole table, not only to the record that names
+    them.
   </p>
   <FieldsTable names={kind(DESTINATIONS, 'iceberg').reads ?? []} />
   <h2 id="columns">Schema and partitions</h2>

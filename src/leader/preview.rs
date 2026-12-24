@@ -20,7 +20,7 @@ use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::plan;
 use crate::plan::compile::Plan;
 use crate::plan::config::CompileError;
-use crate::plan::fields::SourceMeta;
+use crate::plan::fields::{ColumnList, SourceMeta};
 use crate::plan::output::{RowFilter, run_to_json_marked};
 use crate::plan::resolve::Origin;
 use crate::plan::tree;
@@ -1162,7 +1162,7 @@ const BLOOM_FILTER_SAMPLE: usize = 20;
 /// The text and whole-number fields of `plan`'s record that people are likely to search for one exact value, by the
 /// values in `rows`. Empty where the pipeline sets `__destination.bloomFilters` itself.
 fn bloom_filter_fields<'a>(plan: &Plan, rows: impl Iterator<Item = &'a serde_json::Value> + Clone) -> Vec<String> {
-    if plan.bloom_filters_slot.is_some() {
+    if plan.column_list_slots[ColumnList::BloomFilters as usize].is_some() {
         return Vec::new();
     }
     let worth_one = |name: &str| {
@@ -1189,7 +1189,7 @@ fn bloom_filter_fields<'a>(plan: &Plan, rows: impl Iterator<Item = &'a serde_jso
     (plan.tree.without_internal().leaves().into_iter())
         .filter(|(_, slot)| matches!(plan.slot_layout[*slot], DataType::Str | DataType::I64))
         .map(|(name, _)| name)
-        .filter(|name| plan::compile::bloom_filter_misfit(plan, name).is_none() && worth_one(name))
+        .filter(|name| plan::compile::column_misfit(plan, ColumnList::BloomFilters, name).is_none() && worth_one(name))
         .collect()
 }
 

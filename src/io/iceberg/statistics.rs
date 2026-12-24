@@ -270,6 +270,7 @@ mod tests {
             record_count: 1,
             metadata: None,
             sketches,
+            sort_order: None,
         }
     }
 

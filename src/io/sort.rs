@@ -17,7 +17,7 @@ use crate::io::table::ROWS_PER_BATCH;
 
 /// A table's sort order. One with no keys sorts nothing.
 #[derive(Clone, Debug)]
-pub(crate) struct SortOrder {
+pub struct SortOrder {
     /// What the table calls it, which each file sorted by it names.
     pub(crate) id: i32,
     pub(crate) keys: Arc<[SortKey]>,
@@ -100,6 +100,11 @@ impl Sorter {
             order: order.clone(),
             converter: RowConverter::new(fields).map_err(|e| e.to_string())?,
         })
+    }
+
+    /// The order it sorts by.
+    pub(crate) fn order(&self) -> &SortOrder {
+        &self.order
     }
 
     fn keys(&self, batch: &RecordBatch) -> Result<Rows, String> {

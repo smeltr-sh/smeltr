@@ -154,10 +154,12 @@ table open, and only the assigned worker maintains it, on a thread of its own:
 - Once a day, it also removes the table's orphan files, and rewrites any
   partition's small files once there are two.
 
-An Iceberg table can have a sort order. Smeltr sorts each file as it writes it,
-so its rows are sorted only once. When Smeltr cannot sort by the order, it
-writes the files unsorted. Compacting sorted files merges them, which keeps the
-order without sorting again.
+An Iceberg table can have a sort order. A pipeline can name one: the destination
+sets it on a table it creates, and, with `evolve schema` on, on a table that
+never had one. Smeltr sorts each file as it writes it, so its rows are sorted
+only once. When Smeltr cannot sort by the order, it writes the files unsorted.
+Compacting sorted files merges them, which keeps the order without sorting
+again.
 
 Small files not in the table's sort order (such as files written before the
 order was set, or left unsorted by another writer) are sorted during compaction.
