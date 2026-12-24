@@ -111,7 +111,8 @@ jobs:
           background = []
           for path, hunk in head_hunks:
               text = without("-", hunk)
-              new_in_hunk = [sentence for sentence in sentences(path, text) if sentence not in known and not is_suggested(sentence)]
+              # A string split over two lines leaves a quote or a backslash on its sentences.
+              new_in_hunk = [sentence for sentence in sentences(path, text) if sentence not in known and not is_suggested(sentence.strip('" \\'))]
               if new_in_hunk:
                   new_lines += [f"`{path}`:", *new_in_hunk]
                   background += [f"`{path}`:", text]
