@@ -17,11 +17,11 @@ use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
 use parquet::file::properties::WriterProperties;
 use serde_json::{Value, json};
 
-use super::{DeltaMaintainer, Fit, add_action, fits, high_water_mark, size_bytes};
+use super::{DeltaMaintainer, Fit, add_action, add_lines, fits, high_water_mark, size_bytes};
 use crate::core::time::now_millis;
 use crate::io::compact::{self, By, Inherited, Input, Rewrite};
 use crate::io::delta::checkpoint;
-use crate::io::delta::log::{Action, Checkpoint, DomainMetadata, Live, Snapshot, commit_name, each_since, line};
+use crate::io::delta::log::{Action, Checkpoint, Live, Snapshot, commit_name, each_since, line};
 use crate::io::delta::schema::file_field;
 use crate::io::files::{CommitError, DataFile, Partition, Retry};
 use crate::io::parquet::FileWriter;
@@ -47,7 +47,7 @@ struct Replacement {
 struct NewFile {
     add: Value,
     bytes: u64,
-    rows: i64,
+    rows: u64,
 }
 
 /// The live files compaction may rewrite, and the grant that holds them.
@@ -210,7 +210,7 @@ impl DeltaMaintainer {
                 Some(NewFile {
                     add,
                     bytes: written.size,
-                    rows: rows as i64,
+                    rows,
                 })
             }
         };
@@ -258,24 +258,9 @@ impl DeltaMaintainer {
             }
             lines.push(line("remove", &remove));
         }
-        let mut high_water_mark = high_water_mark(&fit.snapshot)?;
-        for file in batch.iter().flat_map(|r| &r.file) {
-            let mut add = file.add.clone();
-            if let Some(high) = &mut high_water_mark {
-                add["baseRowId"] = json!(*high + 1);
-                add["defaultRowCommitVersion"] = json!(version);
-                *high += file.rows;
-            }
-            lines.push(line("add", &add));
-        }
-        if let Some(high) = high_water_mark {
-            let domain = DomainMetadata {
-                domain: super::ROW_TRACKING.into(),
-                configuration: json!({"rowIdHighWaterMark": high}).to_string(),
-                removed: false,
-            };
-            lines.push(line("domainMetadata", &domain));
-        }
+        let files = batch.iter().flat_map(|r| &r.file);
+        let adds = files.map(|f| (f.add.clone(), f.rows)).collect();
+        lines.extend(add_lines(&fit.snapshot, version, adds)?);
         let actions = lines
             .iter()
             .map(|l| Action::parse(l))

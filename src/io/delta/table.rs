@@ -400,7 +400,6 @@ impl Committer for DeltaCommitter {
         self.txn_version += 1;
         let now = now_millis();
         let version = self.snapshot.version + 1;
-        let mut high_water_mark = high_water_mark(&self.snapshot).map_err(CommitError::Transient)?;
         let mut commit_info = self.snapshot.commit_info(now, "WRITE");
         commit_info["operationParameters"] = json!({"mode": "Append"});
         commit_info["isBlindAppend"] = json!(true);
@@ -426,24 +425,13 @@ impl Committer for DeltaCommitter {
         if let Some(raised) = &raised {
             lines.push(line("metaData", &raised.metadata));
         }
+        let mut adds = Vec::new();
         for file in files {
-            let mut add =
+            let add =
                 add_action(&self.root, &self.snapshot, &self.schema, file, now).map_err(CommitError::Transient)?;
-            if let Some(high) = &mut high_water_mark {
-                add["baseRowId"] = json!(*high + 1);
-                add["defaultRowCommitVersion"] = json!(version);
-                *high += file.record_count as i64;
-            }
-            lines.push(line("add", &add));
+            adds.push((add, file.record_count));
         }
-        if let Some(high) = high_water_mark {
-            let domain = DomainMetadata {
-                domain: ROW_TRACKING.into(),
-                configuration: json!({"rowIdHighWaterMark": high}).to_string(),
-                removed: false,
-            };
-            lines.push(line("domainMetadata", &domain));
-        }
+        lines.extend(add_lines(&self.snapshot, version, adds).map_err(CommitError::Transient)?);
         let actions = lines
             .iter()
             .map(|l| Action::parse(l))
@@ -773,6 +761,30 @@ fn add_action(
         add["stats"] = json!(stats.to_string());
     }
     Ok(add)
+}
+
+/// The `add` line of each of `adds`, which come with their number of rows, for a commit at `version`. In a table that
+/// tracks rows, each file takes row ids of its own, and a last line raises the high-water mark.
+fn add_lines(snapshot: &Snapshot, version: i64, adds: Vec<(Value, u64)>) -> Result<Vec<String>, String> {
+    let mut high_water_mark = high_water_mark(snapshot)?;
+    let mut lines = Vec::new();
+    for (mut add, rows) in adds {
+        if let Some(high) = &mut high_water_mark {
+            add["baseRowId"] = json!(*high + 1);
+            add["defaultRowCommitVersion"] = json!(version);
+            *high += rows as i64;
+        }
+        lines.push(line("add", &add));
+    }
+    if let Some(high) = high_water_mark {
+        let domain = DomainMetadata {
+            domain: ROW_TRACKING.into(),
+            configuration: json!({"rowIdHighWaterMark": high}).to_string(),
+            removed: false,
+        };
+        lines.push(line("domainMetadata", &domain));
+    }
+    Ok(lines)
 }
 
 /// The table as this worker maintains it (`TableChanges::maintain_table`). It keeps nothing the destination's writes
