@@ -1798,8 +1798,14 @@ pub(crate) mod tests {
                 Ok(())
             });
 
-            assert_eq!(done.is_ok(), read.is_some(), "{done:?}");
             assert_eq!(paths, Vec::from_iter(read));
+            match done {
+                Ok(()) => assert!(read.is_some(), "a path that is no text was read"),
+                Err(why) => assert!(
+                    why.starts_with("a file has a column of type Binary that cannot be read as Utf8: "),
+                    "{why}"
+                ),
+            }
         }
     }
 
