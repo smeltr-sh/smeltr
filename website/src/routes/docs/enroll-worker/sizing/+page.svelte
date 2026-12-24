@@ -117,7 +117,10 @@
   </p>
 
   <h3 id="share-memory">Change how memory is shared</h3>
-  <p>Change a weight when one part of a worker runs short of memory while another has room:</p>
+  <p>
+    Change a weight when one part of a worker runs short of memory while another has room. To see
+    how much each part uses, select the worker on Status and open <strong>Memory by part</strong>.
+  </p>
   <ul>
     <li><code>worker.runtime.sources_weight</code> for sources</li>
     <li><code>worker.runtime.destinations_weight</code> for destinations</li>
@@ -125,8 +128,9 @@
   </ul>
   <p>
     Raise a weight to give that part more memory. The other parts then get less. Each weight is 1 by
-    default. A weight of 2 counts that part twice when the worker divides its memory. It does not
-    double the part's memory.
+    default. At 1, the parts can still differ in size, because the worker first sizes them by the
+    sources and destinations it runs. A weight then multiplies a part's share. A weight of 2 counts
+    the part twice, but does not double its memory.
   </p>
   <p>
     This table shows the memory each part can use beyond its minimum. The example worker may use 16
