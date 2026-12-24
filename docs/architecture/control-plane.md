@@ -158,6 +158,12 @@ table open, and only the assigned worker maintains it, on a thread of its own:
   them out. In Iceberg, only deletes that name one data file count, because the
   count comes from the table's metadata.
 
+A partition's small files are merged in the order they were written. When rows
+arrive in time order, each new file has rows from a short stretch of time, and a
+query for a time range can skip the other files. The order decides only which
+files are merged together. A wrong write time can make a query slower, but never
+changes a row.
+
 An Iceberg table can have a sort order. A pipeline can name one: the destination
 sets it on a table it creates, and, with `evolve schema` on, on a table that
 never had one. Smeltr sorts each file as it writes it, so rows are only sorted

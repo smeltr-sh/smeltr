@@ -30,35 +30,37 @@ use crate::io::table::{self, Batches, Maintenance};
 use crate::memory_bank::{MemoryAccount, MemoryGrant};
 
 /// The data files of `files` to rewrite together. Each group is at most `target` bytes, unless its first `fewest` files
-/// add up to more. `files` gives each one's partition, size in bytes and name. A file under three quarters of the
-/// target is small, as in Iceberg's own compaction
+/// add up to more. `files` gives each one's partition, size in bytes, when it was written, and name. A file under three
+/// quarters of the target is small, as in Iceberg's own compaction
 /// (https://iceberg.apache.org/docs/latest/maintenance/#compact-data-files). A partition's small files are rewritten
 /// once they add up to the target or, on the daily run, once there are as many as `fewest` says for it. A file that is
-/// `worn` is rewritten too, of any size and even alone.
-pub(crate) fn rewrites<P: Ord, F>(
-    files: impl IntoIterator<Item = (P, u64, F)>,
+/// `worn` is rewritten too, of any size and even alone. A partition's small files are grouped in the order they were
+/// written, so that a new file's rows are close in time, and a query for a time range can skip the other files.
+pub(crate) fn rewrites<P: Ord, W: Ord + Copy, F>(
+    files: impl IntoIterator<Item = (P, u64, W, F)>,
     target: u64,
     maintenance: Maintenance,
     fewest: impl Fn(&P) -> usize,
     worn: impl Fn(&F) -> bool,
 ) -> Vec<Vec<F>> {
     let small = target / 4 * 3;
-    let mut candidates: BTreeMap<P, Vec<(u64, F)>> = BTreeMap::new();
-    for (partition, bytes, file) in files {
+    let mut candidates: BTreeMap<P, Vec<(u64, W, F)>> = BTreeMap::new();
+    for (partition, bytes, written, file) in files {
         if bytes < small || worn(&file) {
-            candidates.entry(partition).or_default().push((bytes, file));
+            candidates.entry(partition).or_default().push((bytes, written, file));
         }
     }
     let mut groups = Vec::new();
     for (partition, mut files) in candidates {
         let fewest = fewest(&partition);
-        if maintenance == Maintenance::Hourly && files.iter().map(|(bytes, _)| bytes).sum::<u64>() < target {
+        if maintenance == Maintenance::Hourly && files.iter().map(|(bytes, ..)| bytes).sum::<u64>() < target {
             continue;
         }
-        files.sort_by_key(|(bytes, _)| *bytes);
+        // The files that are not small come last, so that they do not split the small ones into smaller groups.
+        files.sort_by_key(|(bytes, written, _)| (*bytes >= small, *written));
         let mut group: Vec<F> = Vec::new();
         let mut filled = 0;
-        for (bytes, file) in files {
+        for (bytes, _, file) in files {
             // A file that is not small is here because it is worn, so it makes a group alone.
             let alone = group.len() == 1 && filled >= small;
             if filled + bytes > target && (group.len() >= fewest || alone) {
@@ -676,24 +678,24 @@ mod tests {
     fn a_worn_file_of_any_size_is_rewritten_even_alone() {
         let worn = |file: &&str| file.starts_with("worn");
         let files = [
-            ("a", 200, "worn large"),
-            ("a", 200, "large"),
-            ("b", 10, "worn small"),
-            // A worn file joins the small files of its partition, up to the target.
-            ("c", 80, "worn 1"),
-            ("c", 10, "small 1"),
-            ("c", 5, "small 2"),
-            ("c", 90, "worn 2"),
+            ("a", 200, 1, "worn large"),
+            ("a", 200, 2, "large"),
+            ("b", 10, 3, "worn small"),
+            // A worn file joins the small files of its partition, up to the target, and comes after them.
+            ("c", 80, 4, "worn 1"),
+            ("c", 10, 5, "small 1"),
+            ("c", 90, 6, "worn 2"),
+            ("c", 5, 7, "small 2"),
             // A small file that is worn waits for the next one, as any small file does.
-            ("d", 40, "worn 3"),
-            ("d", 70, "small 3"),
+            ("d", 40, 8, "worn 3"),
+            ("d", 70, 9, "small 3"),
         ];
         assert_eq!(
             rewrites(files, 100, Maintenance::Daily, |_| 2, worn),
             [
                 vec!["worn large"],
                 vec!["worn small"],
-                vec!["small 2", "small 1", "worn 1"],
+                vec!["small 1", "small 2", "worn 1"],
                 vec!["worn 2"],
                 vec!["worn 3", "small 3"]
             ]
@@ -723,35 +725,35 @@ mod tests {
     #[test]
     fn small_files_are_rewritten_by_partition_hourly_once_they_fill_the_target_and_daily_once_there_are_two() {
         let files = [
-            // Small, filling the target of 100 between them, packed smallest first.
-            ("a", 40, "a1"),
-            ("a", 30, "a2"),
-            ("a", 20, "a3"),
-            ("a", 10, "a4"),
+            // Small, filling the target of 100 between them.
+            ("a", 40, 1, "a1"),
+            ("a", 30, 2, "a2"),
+            ("a", 20, 3, "a3"),
+            ("a", 10, 4, "a4"),
             // Not small.
-            ("a", 75, "a5"),
+            ("a", 75, 5, "a5"),
             // Two small files short of the target.
-            ("b", 10, "b1"),
-            ("b", 20, "b2"),
+            ("b", 10, 1, "b1"),
+            ("b", 20, 2, "b2"),
             // A small file alone.
-            ("c", 10, "c1"),
+            ("c", 10, 1, "c1"),
         ];
         assert_eq!(
             rewrites(files, 100, Maintenance::Hourly, |_| 2, |_| false),
-            [vec!["a4", "a3", "a2", "a1"]]
+            [vec!["a1", "a2", "a3", "a4"]]
         );
         assert_eq!(
             rewrites(files, 100, Maintenance::Daily, |_| 2, |_| false),
-            [vec!["a4", "a3", "a2", "a1"], vec!["b1", "b2"]]
+            [vec!["a1", "a2", "a3", "a4"], vec!["b1", "b2"]]
         );
         // A group closes before the file that would take it past the target, and a file left alone stays.
-        let files = [("a", 60, "a1"), ("a", 60, "a2"), ("a", 60, "a3")];
+        let files = [("a", 60, 1, "a1"), ("a", 60, 2, "a2"), ("a", 60, 3, "a3")];
         assert_eq!(
             rewrites(files, 100, Maintenance::Hourly, |_| 2, |_| false),
             [vec!["a1", "a2"]]
         );
         // Where one file is worth rewriting, it is due daily, and is taken from the end of a larger group too.
-        let files = files.into_iter().chain([("b", 10, "b1"), ("c", 80, "c1")]);
+        let files = files.into_iter().chain([("b", 10, 1, "b1"), ("c", 80, 1, "c1")]);
         assert_eq!(
             rewrites(files.clone(), 100, Maintenance::Daily, |_| 1, |_| false),
             [vec!["a1"], vec!["a2"], vec!["a3"], vec!["b1"]]
@@ -759,6 +761,24 @@ mod tests {
         assert_eq!(
             rewrites(files, 100, Maintenance::Hourly, |_| 1, |_| false),
             [vec!["a1"], vec!["a2"], vec!["a3"]]
+        );
+    }
+
+    #[test]
+    fn a_partition_s_files_are_grouped_in_the_order_they_were_written() {
+        let files = [
+            ("a", 60, 5, "a5"),
+            ("a", 10, 4, "a4"),
+            ("a", 60, 1, "a1"),
+            ("a", 10, 6, "a6"),
+            ("b", 60, 3, "b3"),
+            ("a", 60, 3, "a3"),
+            ("b", 10, 1, "b1"),
+            ("a", 10, 2, "a2"),
+        ];
+        assert_eq!(
+            rewrites(files, 100, Maintenance::Daily, |_| 2, |_| false),
+            [vec!["a1", "a2"], vec!["a3", "a4"], vec!["a5", "a6"], vec!["b1", "b3"]]
         );
     }
 
