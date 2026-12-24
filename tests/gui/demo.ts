@@ -12,6 +12,8 @@ export const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const TARGET = path.resolve(REPO, process.env.CARGO_TARGET_DIR ?? 'target');
 const SERVICE = path.join(TARGET, 'debug', 'smeltr-demo');
 const SITE = path.join(REPO, 'gui-frontend', 'dist-demo');
+/** Holds the docs' search index, `pagefind/`, which the website serves beside the demo. */
+const DOCS = path.join(REPO, 'website', 'leader-docs');
 const TYPES: Record<string, string> = {
   '.html': 'text/html',
   '.js': 'text/javascript',
@@ -55,8 +57,9 @@ function site(servicePort: number): http.Server {
       req.pipe(out);
       return;
     }
-    const file = path.join(SITE, path.normalize(url.pathname));
-    if (!file.startsWith(SITE) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+    const root = url.pathname.startsWith('/pagefind/') ? DOCS : SITE;
+    const file = path.join(root, path.normalize(url.pathname));
+    if (!file.startsWith(root) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
       res.writeHead(404).end();
       return;
     }

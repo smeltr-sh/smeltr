@@ -153,10 +153,12 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 ```
 
-## Bundled JavaScript
+## Bundled JavaScript and WebAssembly
 
 The GUI renders the agent's Markdown with markdown-it, bundled into
-`gui-frontend/dist` with the packages it uses.
+`gui-frontend/dist` with the packages it uses. Its docs panel searches with
+Pagefind, in `website/leader-docs/pagefind`. The Rust crates in the
+table below are compiled into Pagefind's WebAssembly.
 
 | package | license |
 | --- | --- |
@@ -166,6 +168,12 @@ The GUI renders the agent's Markdown with markdown-it, bundled into
 | `uc.micro` | MIT |
 | `punycode.js` | MIT |
 | `entities` | BSD-2-Clause |
+| `pagefind` | MIT |
+| `fflate`, in Pagefind | MIT |
+| `pagefind_stem` (Rust) | MIT AND BSD-3-Clause |
+| `hifijson` (Rust) | MIT |
+| `bit-set`, `bit-vec`, `write-json`, `wasm-bindgen` (Rust) | MIT OR Apache-2.0 |
+| `minicbor` (Rust) | BlueOak-1.0.0, <https://blueoakcouncil.org/license/1.0.0> |
 
 The MIT packages carry the same license text, reproduced once below, under
 their copyright notices:
@@ -177,6 +185,16 @@ their copyright notices:
 > Copyright (c) 2015 Vitaly Puzrin. (linkify-it)
 
 > Copyright Mathias Bynens <https://mathiasbynens.be/> (uc.micro, punycode.js)
+
+> Copyright (c) Pagefind (pagefind)
+
+> Copyright (c) 2020 Arjun Barrett (fflate)
+
+> Copyright (c) 2017 Jakob Demler (pagefind_stem)
+
+> Copyright (c) 2023 The Rust Project Developers (bit-set, bit-vec)
+
+> Copyright (c) 2014 Alex Crichton (wasm-bindgen)
 
 ```
 Permission is hereby granted, free of charge, to any person
@@ -238,6 +256,40 @@ Redistributions in binary form must reproduce the above copyright notice, this l
 
 THIS IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS,
 EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+`pagefind_stem`'s word stemmers are generated from the Snowball project:
+
+```
+Copyright (c) 2001, Dr Martin Porter
+Copyright (c) 2004,2005, Richard Boulton
+Copyright (c) 2013, Yoshiki Shibukawa
+Copyright (c) 2006,2007,2009,2010,2011,2014-2019, Olly Betts
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+  1. Redistributions of source code must retain the above copyright notice,
+     this list of conditions and the following disclaimer.
+  2. Redistributions in binary form must reproduce the above copyright notice,
+     this list of conditions and the following disclaimer in the documentation
+     and/or other materials provided with the distribution.
+  3. Neither the name of the Snowball project nor the names of its contributors
+     may be used to endorse or promote products derived from this software
+     without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
 ## Bundled data

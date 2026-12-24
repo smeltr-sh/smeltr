@@ -108,25 +108,20 @@ export function settingId(setting: string): string {
 }
 
 /** What the panel can open at: each section, and in one that lists settings, each setting. A setting's entry starts
- * with its name as code, then two spaces (`SettingsTable.svelte`, by way of `docs-markdown.js`). */
+ * with its name as code (`SettingsTable.svelte`, by way of `docs-markdown.js`). Two spaces follow the name, or for a
+ * startup setting, `env` and its environment variable. A startup setting's name is its entry's id, which docs links
+ * use. */
 export function partsOf(page: DocsPageDto): { id: string; text: string }[] {
   return page.sections.flatMap((s) => {
-    const [opening, ...settings] = sectionText(page.path, s).split(/^(?=`[^`\n]+` {2})/m);
+    const [opening, ...settings] = sectionText(page.path, s).split(/^(?=`[^`\n]+` (?: |env ))/m);
     return [
       { id: s.id, text: opening },
-      ...settings.map((text) => ({ id: settingId(text.split('`')[1]), text })),
+      ...settings.map((text) => {
+        const [, name, after] = text.split('`');
+        return { id: after === ' env ' ? name : settingId(name), text };
+      }),
     ];
   });
-}
-
-/** A search hit's snippet, which is cut from Markdown, as plain text. Its heading is left out: the hit shows it. */
-export function snippetText(snippet: string): string {
-  return snippet
-    .replace(/^#+ .*$/gm, '')
-    .replace(/!?\[([^\]]*)\]\([^)]*\)?/g, '$1')
-    .replace(/[*`|]|-{3,}|\\(?=[^\w\s])/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
 }
 
 /** The docs of each page of the GUI, or of each tab of a page that has them. */
@@ -172,7 +167,7 @@ const PAGE_DOCS: {
     alerts: '/docs/operations#alerts',
     logging: '/docs/operations#logs',
   },
-  'agent-permissions': '/docs/agent#permissions',
+  'agent-permissions': '/docs/agent#instructions',
   agent: '/docs/agent#ask',
 };
 

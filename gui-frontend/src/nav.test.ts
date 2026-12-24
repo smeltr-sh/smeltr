@@ -614,7 +614,7 @@ describe('what the person signed in is offered', () => {
     await signInAs({ administrator: false, areas: { shared: 'viewer' } }, true);
     expect(sentFrom(parseRoute('#/me/agent-permissions'))).toBeNull();
     expect(section(parseRoute('#/me/agent-permissions'))).toBeNull();
-    expect(trail(parseRoute('#/me/agent-permissions'))).toEqual([{ label: 'Agent permissions' }]);
+    expect(trail(parseRoute('#/me/agent-permissions'))).toEqual([{ label: 'My agent' }]);
   });
 
   it('lets anyone talk to their own agent once AI agents are on', async () => {
