@@ -162,7 +162,10 @@ impl DeltaLog {
         let mut held = self.table.lock();
         let table = match held.take() {
             Some(table) if table.version == version && table.whole.is_some() => table,
-            _ => self.table(Snapshot::load_at(&self.log, "", version)?.ok_or_else(|| expired(version))?)?,
+            _ => Table {
+                made: self.made(version)?,
+                ..self.table(Snapshot::load_at(&self.log, "", version)?.ok_or_else(|| expired(version))?)?
+            },
         };
         let table = held.insert(table);
         let snapshot = table.whole.as_ref().expect("loaded above");
@@ -206,7 +209,21 @@ impl DeltaLog {
             }
             at += 1;
             Ok(())
-        })
+        })?;
+        self.still_there(table, version)
+    }
+
+    /// Call this after each read, with the commit whose time `table.made` holds as `version`. Returns `Err` if another
+    /// table has replaced `table`. Checking after the read shows that what was read is `table`'s: another table's log at
+    /// the same place may already have the same versions.
+    fn still_there(&self, table: &mut Table, version: i64) -> Result<(), String> {
+        if table.made.is_some() && self.made(version)? != table.made {
+            if self.snapshot(i64::MAX)?.metadata.id != table.metadata.id {
+                return Err("another table replaced it".to_string());
+            }
+            table.made = None;
+        }
+        Ok(())
     }
 
     /// The files commit `version` adds that hold rows to send. False when the log has no such commit yet.
@@ -221,15 +238,9 @@ impl DeltaLog {
         };
         let table = held.insert(table);
         table.whole = None;
-        // Another table's log at the same place may already hold this version.
-        if table.made.is_some() && self.made(version - 1)? != table.made {
-            if self.snapshot(i64::MAX)?.metadata.id != table.metadata.id {
-                return Err("another table replaced it".to_string());
-            }
-            table.made = None;
-        }
         let (mut protocol, mut metadata) = (None, None);
         let (mut adds, mut removed, mut files_held) = (Vec::<FileAction>::new(), HashSet::new(), self.log.grant());
+        let made = self.made(version)?;
         let there = self.log.lines(&commit_name(version), |line| {
             match Action::parse(line)? {
                 Action::Protocol(p) => protocol = Some(p),
@@ -244,7 +255,8 @@ impl DeltaLog {
                 _ => {}
             }
             Ok(())
-        })?;
+        })? && made.is_some();
+        self.still_there(table, version - 1)?;
         if !there {
             return match passed(&self.log, version)? {
                 true => Err(expired(version)),
@@ -261,6 +273,7 @@ impl DeltaLog {
             }
             table.version = version;
         }
+        table.made = made;
         // A file removed and added again under its own path only gains a deletion vector.
         adds.retain(|add| !removed.remove(add.path()));
         let rewrites = !removed.is_empty();
@@ -369,12 +382,8 @@ impl TableLog for DeltaLog {
             Read::Table(version) => self.whole(version, each).map(|()| true),
             Read::Commit(version) => self.commit(version, each),
         }?;
-        let mut held = self.table.lock();
-        let Some(table) = held.as_mut().filter(|_| there) else {
-            return Ok(None);
-        };
-        table.made = self.made(read.version())?;
-        Ok(Some(table.metadata.id.clone()))
+        let held = self.table.lock();
+        Ok(held.as_ref().filter(|_| there).map(|table| table.metadata.id.clone()))
     }
 
     fn open(&self, file: &File) -> Result<TableFile, String> {
@@ -483,19 +492,25 @@ fn reads(protocol: &Protocol, metadata: &Metadata) -> Result<(), String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
-    use object_store::ObjectStoreExt;
+    use async_trait::async_trait;
+    use futures_util::stream::BoxStream;
     use object_store::memory::InMemory;
     use object_store::path::Path;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
     use roaring::RoaringTreemap;
     use serde_json::{Value, json};
 
     use super::*;
     use crate::io::object_source::ObjectSource;
     use crate::io::objects;
-    use crate::io::table_source::tests::{POLL, at_commit, keep, lapsing, read, replaced, stopped};
+    use crate::io::table_source::tests::{POLL, at_commit, found, keep, lapsing, read, replaced, stopped};
     use crate::io::{Progress, Source};
 
     /// A Delta table in memory, whose log and files a test writes.
@@ -596,8 +611,13 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn log(&self, config: TableSourceConfig<DeltaTable>) -> DeltaLog {
+            self.log_in(self.store.clone(), config)
+        }
+
+        /// The log of the table at this one's place in `store`.
+        fn log_in(&self, store: Arc<dyn ObjectStore>, config: TableSourceConfig<DeltaTable>) -> DeltaLog {
             let objects = Objects {
-                store: self.store.clone(),
+                store,
                 runtime: self.runtime.clone(),
                 stall_after: Duration::from_secs(5),
                 memory: MemoryBank::new(1 << 28).open(RESERVE),
@@ -913,6 +933,128 @@ pub(crate) mod tests {
                 assert_eq!(read(&mut source, rows.len()), rows);
                 recreate(&mut lake, &new);
                 replaced(&mut source);
+            }
+        }
+    }
+
+    /// A store whose table is recreated between two requests: `old` answers the first `left` of them, and `new` the
+    /// rest.
+    #[derive(Debug)]
+    struct Recreated {
+        old: Arc<InMemory>,
+        new: Arc<InMemory>,
+        left: AtomicUsize,
+    }
+
+    impl Recreated {
+        fn now(&self) -> &Arc<InMemory> {
+            let one_less = |left: usize| left.checked_sub(1);
+            match self.left.try_update(Ordering::Relaxed, Ordering::Relaxed, one_less) {
+                Ok(_) => &self.old,
+                Err(_) => &self.new,
+            }
+        }
+    }
+
+    impl std::fmt::Display for Recreated {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Recreated({}, {})", self.old, self.new)
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for Recreated {
+        async fn put_opts(&self, to: &Path, bytes: PutPayload, o: PutOptions) -> object_store::Result<PutResult> {
+            self.now().put_opts(to, bytes, o).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            to: &Path,
+            o: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.now().put_multipart_opts(to, o).await
+        }
+
+        async fn get_opts(&self, from: &Path, o: GetOptions) -> object_store::Result<GetResult> {
+            self.now().get_opts(from, o).await
+        }
+
+        fn delete_stream(
+            &self,
+            paths: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.now().delete_stream(paths)
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.now().list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+            self.now().list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(&self, from: &Path, to: &Path, o: CopyOptions) -> object_store::Result<()> {
+            self.now().copy_opts(from, to, o).await
+        }
+    }
+
+    /// Recreated before each request in turn, by a table with fewer commits, as many, or more.
+    #[test]
+    fn a_table_recreated_between_any_two_requests_is_never_read_as_the_old_one() {
+        let mut old = Lake::new(json!({}), &[]);
+        for id in 1..=3 {
+            let add = old.rows(&format!("{id}.parquet"), &[id]);
+            old.commit(&[add]);
+        }
+        let made = |lake: &Lake, version| lake.log(config(StartPosition::Earliest)).made(version).unwrap();
+        for commits in [1, 2, 3, 5] {
+            let mut new = Lake::new(json!({}), &[]);
+            // The two are told apart by when their commits were written.
+            while made(&new, 0) <= made(&old, 3) || made(&new, 1).is_none() {
+                recreate(&mut new, &(7..7 + commits).collect::<Vec<_>>());
+            }
+            let mut requests = 0;
+            loop {
+                let store = Arc::new(Recreated {
+                    old: old.store.clone(),
+                    new: new.store.clone(),
+                    left: AtomicUsize::new(requests),
+                });
+                let log = old.log_in(store.clone(), config(StartPosition::Earliest));
+                let reads = [Read::Table(2), Read::Commit(3), Read::Commit(4), Read::Commit(5)];
+                for read in reads {
+                    let mut paths = Vec::new();
+                    let Ok(Some(id)) = log.files(read, &mut |path, _| paths.push(path.to_string())) else {
+                        break;
+                    };
+                    for path in paths {
+                        let of_new = path.starts_with("new-");
+                        assert_eq!(
+                            of_new,
+                            id == "another",
+                            "{path} of {read:?}, as {id}, {commits} commits, after {requests} requests"
+                        );
+                    }
+                }
+                if store.left.load(Ordering::Relaxed) > 0 {
+                    break;
+                }
+                requests += 1;
+            }
+            for requests in 0..2 * requests {
+                let store = Arc::new(Recreated {
+                    old: old.store.clone(),
+                    new: new.store.clone(),
+                    left: AtomicUsize::new(requests),
+                });
+                let found = found(old.log_in(store, config(StartPosition::Earliest)), at_commit(3));
+                let of_new = |name: &str| found.iter().any(|found| found.ends_with(name));
+                assert!(
+                    of_new("new-7.parquet") || !found.iter().any(|name| name.contains("new-")),
+                    "{found:?} of a source that resumed, {commits} commits, after {requests} requests"
+                );
             }
         }
     }
