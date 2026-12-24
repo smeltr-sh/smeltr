@@ -1,5 +1,5 @@
 //! Compaction of a Delta table. The table's assigned worker takes the live files from its newest checkpoint, and
-//! rewrites each group of a partition's small files (`compact::rewrites`) into one file without the rows their deletion
+//! rewrites each group of a partition's files (`compact::rewrites`) into one file without the rows their deletion
 //! vectors delete. A row keeps its row id and commit version when the table tracks rows: the new file holds them in the
 //! table's materialized columns.
 //!
@@ -52,7 +52,7 @@ pub(super) struct LiveFiles {
 }
 
 impl DeltaMaintainer {
-    /// Rewrites the small files of the table `fit` shows as `maintenance` says, from the live files of its newest
+    /// Rewrites the files that are due for `maintenance` in the table `fit` shows, from the live files of its newest
     /// checkpoint that no commit since has changed. Commits the groups rewritten each time their new files add up to
     /// the target file size, so a table of many partitions takes few commits. Gives how many groups were rewritten.
     /// When a group fails, tries every other group, then gives the first failure as Err.
@@ -68,7 +68,7 @@ impl DeltaMaintainer {
             .unwrap_or(*file_bytes) as u64;
         let LiveFiles { files, held } = self.live_files(fit, checkpoint)?;
         let files = (files.into_iter()).map(|(live, add)| (live.partition_values.clone(), live.size, (live, add)));
-        let groups = compact::rewrites(files, target, maintenance, |_| 2);
+        let groups = compact::rewrites(files, target, maintenance, |_| 2, |(_, add)| worn(maintenance, add));
         let mut batch: Vec<Replacement> = Vec::new();
         let mut done = Vec::new();
         for group in groups {
@@ -255,6 +255,20 @@ impl DeltaMaintainer {
         fit.snapshot.committed(actions);
         Ok(true)
     }
+}
+
+/// Whether the `maintenance` run rewrites the file that the add action `add` adds, for the rows the file has lost
+/// (`compact::worn`). The statistics that give its number of rows are JSON text or, in a checkpoint, a struct. That
+/// number includes deleted rows
+/// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#per-file-statistics).
+pub(super) fn worn(maintenance: Maintenance, add: &Value) -> bool {
+    let Some(deleted) = add["deletionVector"]["cardinality"].as_i64() else {
+        return false;
+    };
+    let text: Option<Value> = (add["stats"].as_str()).and_then(|stats| serde_json::from_str(stats).ok());
+    let rows = &text.as_ref().unwrap_or(&add["stats_parsed"])["numRecords"];
+    rows.as_i64()
+        .is_some_and(|rows| compact::worn(maintenance, deleted, rows))
 }
 
 /// Returns the materialized row id and row commit version columns of the table `snapshot` shows, by physical name, when

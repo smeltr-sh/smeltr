@@ -772,6 +772,16 @@ fn live_a_table_trino_gave_a_sort_order_is_written_and_compacted_in_it() {
         live::maintain(smeltr::io::table::Maintenance::Daily);
         assert_eq!(in_order(), (1, 1));
         assert_eq!(of(&rows), before);
+
+        // The one file is rewritten for the rows Trino deletes from it, and Trino's deletes go with the old file.
+        let deletes = format!("SELECT count(*) FROM iceberg.\"{namespace}\".\"in_order$files\" WHERE content <> 0");
+        query(&format!("DELETE FROM {table} WHERE host = 'h4'"));
+        assert_eq!(query(&deletes)[0][0].as_u64(), Some(1));
+        let before = of(&rows);
+        live::maintain(smeltr::io::table::Maintenance::Daily);
+        assert_eq!(query(&deletes)[0][0].as_u64(), Some(0));
+        assert_eq!(in_order(), (1, 1));
+        assert_eq!(of(&rows), before);
     }
 }
 

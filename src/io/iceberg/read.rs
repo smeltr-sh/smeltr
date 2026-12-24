@@ -114,6 +114,18 @@ impl Deletes {
             .filter(|d| file.deleted_by(d, &self.unpartitioned))
             .collect())
     }
+
+    /// How many rows of each data file are known to be deleted, by the file's path. A delete that may cover several
+    /// files does not say how many rows it deletes in each, so it is not counted.
+    pub(super) fn counts(&self) -> HashMap<&str, i64> {
+        let mut counts = HashMap::new();
+        for delete in &self.files {
+            if let Some(path) = &delete.entry.referenced_data_file {
+                *counts.entry(path.as_str()).or_default() += delete.entry.record_count;
+            }
+        }
+        counts
+    }
 }
 
 /// The place of the column with field id `id` in `schema`.
