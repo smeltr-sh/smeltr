@@ -24,7 +24,7 @@ use super::{BatchId, IoError, Meta, PAYLOAD_RESERVE, Progress, RecordChunkBuilde
 use crate::io::http::said;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::ApiSourceConfig;
-use crate::memory_bank::{Claim, MemoryAccount, MemoryBank, MemoryGrant, Refused};
+use crate::memory_bank::{Claim, GrowingGrant, MemoryAccount, MemoryBank, MemoryGrant, Refused};
 
 /// How long one request may take, connecting and reading the answer included. Long enough to read an answer of
 /// [`PAYLOAD_RESERVE`] at about 1 MiB/s.
@@ -115,7 +115,7 @@ pub(crate) struct Page {
 trait Fetch: Send {
     /// Its answer to `url`, its body taken into `held` as it is read, twice over: once read and once handed over to the
     /// reader. What `claim` was granted is taken first.
-    fn ask(&mut self, url: &str, held: &mut MemoryGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered>;
+    fn ask(&mut self, url: &str, held: &mut GrowingGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered>;
 }
 
 /// Why a request got no answer to read.
@@ -209,7 +209,7 @@ impl UreqFetch {
         &self,
         url: &str,
         auth: &[(String, String)],
-        held: &mut MemoryGrant,
+        held: &mut GrowingGrant,
         claim: &mut Option<Claim>,
     ) -> Result<Answer, Unanswered> {
         let sent = match (self.post, &self.body) {
@@ -266,7 +266,7 @@ impl UreqFetch {
 }
 
 impl Fetch for UreqFetch {
-    fn ask(&mut self, url: &str, held: &mut MemoryGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered> {
+    fn ask(&mut self, url: &str, held: &mut GrowingGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered> {
         let Some(mut sign_in) = self.sign_in.take() else {
             return self.send(url, &[], held, claim);
         };
@@ -283,7 +283,7 @@ impl UreqFetch {
         &self,
         sign_in: &mut Box<dyn Authorize>,
         url: &str,
-        held: &mut MemoryGrant,
+        held: &mut GrowingGrant,
         claim: &mut Option<Claim>,
     ) -> Result<Answer, Unanswered> {
         let mut refusals = 0;
@@ -487,7 +487,7 @@ impl<A: Api, F: Fetch> Poller<A, F> {
             }
         }
         let url = self.request.clone().expect("a request");
-        let mut held = self.account.grant();
+        let mut held = self.account.growing_grant();
         let answer = self.fetch.ask(&url, &mut held, &mut self.claim);
         // Its body is held, or it is asked again: what the claim was granted past it goes back.
         if !matches!(answer, Err(Unanswered::NoRoom { .. })) {
@@ -555,7 +555,7 @@ impl<A: Api, F: Fetch> Poller<A, F> {
         self.current = Some(Current {
             url: Arc::from(url.as_str()),
             records: page.records,
-            _held: held,
+            _held: held.finished(),
             held_back: None,
             next: page.next,
         });
@@ -786,7 +786,7 @@ mod tests {
     }
 
     impl Fetch for Scripted {
-        fn ask(&mut self, url: &str, held: &mut MemoryGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered> {
+        fn ask(&mut self, url: &str, held: &mut GrowingGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered> {
             self.asked.lock().push(url.to_string());
             let answer = self.answers.pop_front().unwrap_or_else(|| Ok(ok("")))?;
             held.try_grow_from(claim.as_mut(), HELD_PER_BYTE * answer.body.len())?;
