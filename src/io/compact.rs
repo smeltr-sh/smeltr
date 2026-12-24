@@ -504,6 +504,9 @@ pub(crate) struct RewrittenFile {
 /// often the merge looks at every input for the next rows.
 const MERGED_ROWS: usize = 1024;
 
+/// The largest sorted file cluster size a merge takes when the destination sets none, however much memory the worker has.
+const MOST_DEFAULT_CLUSTER_BYTES: u64 = 16 << 30;
+
 /// The most memory a rewrite's row group uses before it ends, even if the table sets a larger row group size. A rewrite
 /// that asked for more memory than the worker has would fail every time. The upload and the inputs use the rest.
 fn most_of_row_group(memory: &MemoryAccount) -> usize {
@@ -598,7 +601,7 @@ impl Rewrite<'_> {
                     } = &mut opened[at];
                     let decoded = live.batches.decoded_bytes();
                     live.next(&self.reading(input, kept, MERGED_ROWS), &mut |bytes| {
-                        self.objects.resize(held, (bytes + decoded).max(held.bytes()))
+                        held.resize((bytes + decoded).max(held.bytes()))
                     })
                 };
                 (inputs, sorter.merge(inputs, next, &mut write)?)
@@ -608,7 +611,7 @@ impl Rewrite<'_> {
                 for input in inputs {
                     let (input, kept) = input?;
                     let mut held = self.objects.memory.grant();
-                    let hold = |bytes| self.objects.resize(&mut held, bytes);
+                    let hold = |bytes| held.resize(bytes);
                     self.reading(&input, &kept, table::ROWS_PER_BATCH)
                         .rows(self.objects, hold, &mut write)?;
                     read += 1;
@@ -641,7 +644,7 @@ impl Rewrite<'_> {
         let file_holds = 2 * row_group + writer.most_codec_bytes() + PART_BYTES;
         let cluster_bytes = match self.sorted_file_cluster_bytes {
             Some(bytes) => bytes as u64,
-            None => (memory.largest() as u64).min(16 << 30),
+            None => (memory.largest() as u64).min(MOST_DEFAULT_CLUSTER_BYTES),
         }
         .max(self.target);
         let mut needed = file_holds;
@@ -650,7 +653,7 @@ impl Rewrite<'_> {
         for input in inputs {
             let (input, kept) = input?;
             let mut held = memory.grant();
-            let hold = &mut |bytes| self.objects.resize(&mut held, bytes);
+            let hold = &mut |bytes| held.resize(bytes);
             let live = self.reading(&input, &kept, MERGED_ROWS).open(self.objects, hold)?;
             let most = live.batches.most_bytes();
             if opened.len() >= 2
@@ -671,7 +674,7 @@ impl Rewrite<'_> {
         let mut planned = memory.grant();
         // Two files are merged even where the most they could use can never fit. Then each takes what it uses.
         if needed <= memory.largest().saturating_sub(memory.held()) {
-            self.objects.take_more(&mut planned, needed)?;
+            planned.take_more(needed)?;
             for input in &mut opened {
                 input.held.join(planned.split(input.live.batches.most_bytes()));
             }
@@ -743,7 +746,7 @@ impl NewFile<'_> {
         // Rows stay in memory until their sorted copy is written.
         let copy = if self.writer.is_sorted() { in_progress } else { 0 };
         let holds = in_progress + copy + self.writer.codec_bytes() + self.upload.pending();
-        self.objects.resize(held, holds.max(held.bytes()))?;
+        held.resize(holds.max(held.bytes()))?;
         Ok(full)
     }
 
@@ -1040,7 +1043,6 @@ mod tests {
             runtime: crate::io::objects::runtime().unwrap(),
             stall_after: std::time::Duration::from_secs(10),
             memory: crate::memory_bank::ample(),
-            room: None,
         }
     }
 

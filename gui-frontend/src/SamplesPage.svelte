@@ -68,11 +68,7 @@
   );
 
   async function loadTests() {
-    try {
-      tests = (await listTests()).tests;
-    } catch (e) {
-      reported(e);
-    }
+    tests = (await listTests()).tests;
   }
   loadTests();
 
@@ -94,16 +90,12 @@
   load();
 
   async function download(s: SampleSummary) {
-    try {
-      const { sample } = await getSample(s.id);
-      if (sample)
-        downloadRecords(
-          s.name,
-          tableRecords(sample).map((held) => held.record),
-        );
-    } catch (e) {
-      reported(e);
-    }
+    const { sample } = await getSample(s.id);
+    if (sample)
+      downloadRecords(
+        s.name,
+        tableRecords(sample).map((held) => held.record),
+      );
   }
 
   /** The names of the tests run over sample `id`, which an edit to it changes the input of. */

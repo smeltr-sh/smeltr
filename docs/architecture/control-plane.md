@@ -146,7 +146,8 @@ table, and its source starts afresh.
 
 A table a destination maintains is assigned the same way, by the destination
 and the table's location. Every worker writing it lists it while it has the
-table open, and only the assigned worker maintains it, on a thread of its own:
+table open, and only the assigned worker maintains it. Maintenance has its own
+thread and its own [memory bank](runtime-stages.md#queues-are-the-memory-budget):
 
 - Every hour, it expires an Iceberg table's snapshots or cleans a Delta table's
   log, and rewrites a partition's small files once they add up to the table's
@@ -176,10 +177,8 @@ column can skip whole files.
 A merge takes small sorted files, oldest first, until they add up to the sorted
 file cluster size. That size is never less than the target file size. A merge
 takes at least two files. It has a part of each file in memory at once, so it
-takes fewer files when a part of each would not fit in the most memory the
-destination could ever hold. It asks for all the memory it needs before it
-merges. When that memory is not free, the merge waits in line for the whole
-amount. The partition's other small files go to the next merge.
+takes fewer files when a part of each would not fit in the worker's memory for
+table maintenance. The partition's other small files go to the next merge.
 
 Small files not in the table's sort order (such as files written before the
 order was set, or left unsorted by another writer) are sorted during compaction.

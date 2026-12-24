@@ -216,7 +216,7 @@ and a partition key; the last two are separate on purpose.
 
 ## Queues are the memory budget
 
-A worker sets aside every reserve, and shares the rest through two memory banks
+A worker sets aside every reserve, and shares the rest through memory banks
 ([definitions](../definitions.md#memory)), one for sources and one for egress
 queues, so a source never stops a queue from draining. A destination reserves
 one batch, and its queue borrows above it. The records the captures a worker
@@ -226,7 +226,15 @@ takes one grant for its rows and what sending them holds, so it is queued only
 with room for its own sending. Pacing keeps each queue to its share of
 its bank, so a busy destination takes what idle ones leave. A delivery
 unit too large for its account goes in parts that fit; a record too large alone
-meets the `Unprocessable` answer. A file destination is not paced: it commits
+meets the `Unprocessable` answer.
+
+When a destination maintains its table, the worker takes a third bank out of
+what the egress queues would share. Only table maintenance uses it. So
+maintenance never waits on a slow destination, and a delivery never waits on
+maintenance. The cost is that the queues cannot use this memory while no
+maintenance runs.
+
+A file destination is not paced: it commits
 its files before what it holds fills its share. When its codecs' state and
 bloom filters need more than its account charges for open files, they hold
 memory no account charges, and an open file uploads what it has encoded so far,

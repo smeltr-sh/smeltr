@@ -286,7 +286,6 @@ impl SourceTable for IcebergLog {
             runtime,
             stall_after: STALL_AFTER,
             memory: sources.open(RESERVE),
-            room: None,
         };
         Ok(IcebergLog::new(
             config.clone(),

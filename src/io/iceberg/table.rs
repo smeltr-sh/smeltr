@@ -71,7 +71,7 @@ use crate::io::sort::SortOrder;
 use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, not_evolved, sweep};
 use crate::io::vended::{self, Credential};
 use crate::io::{IoError, ListedColumns};
-use crate::memory_bank::MemoryGrant;
+use crate::memory_bank::{MemoryAccount, MemoryGrant};
 use crate::plan::config::OtherKeys;
 
 /// The keys a catalog vends S3 credentials under (Iceberg's S3FileIOProperties).
@@ -189,7 +189,6 @@ fn target(
             runtime: runtime.clone(),
             stall_after: d.stall_after,
             memory: account.clone(),
-            room: None,
         },
     )
     .map_err(refused)?;
@@ -1101,25 +1100,25 @@ impl Committer for IcebergCommitter {
 }
 
 impl Maintain for IcebergMaintainer {
-    fn maintain(&mut self, maintenance: Maintenance) {
-        let objects = self.objects.clone();
-        let mut fit = match objects.waiting(|| self.read()) {
+    fn maintain(&mut self, maintenance: Maintenance, memory: &Arc<MemoryAccount>) {
+        self.objects.memory = memory.clone();
+        let mut fit = match self.read() {
             Ok(fit) => fit,
             Err(why) => {
                 tracing::warn!(name: "table_not_maintained", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table could not be read for its maintenance: the worker tries again in an hour");
                 return;
             }
         };
-        if let Err(why) = objects.waiting(|| self.expire(&mut fit)) {
+        if let Err(why) = self.expire(&mut fit) {
             tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table's snapshots could not all be expired: the worker tries again in an hour");
         }
         if maintenance == Maintenance::Daily
             && gc_enabled(&fit.metadata)
-            && let Err(why) = objects.waiting(|| fit.sweep(SystemTime::now() - ORPHAN_AGE))
+            && let Err(why) = fit.sweep(SystemTime::now() - ORPHAN_AGE)
         {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
         }
-        if let Err(why) = objects.waiting(|| self.compact(&mut fit, maintenance)) {
+        if let Err(why) = self.compact(&mut fit, maintenance) {
             tracing::warn!(name: "files_not_compacted", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table's files could not all be compacted");
         }
     }
@@ -1179,7 +1178,7 @@ impl IcebergCommitter {
         IcebergMaintainer {
             catalog: self.catalog.another(),
             subject: self.subject.clone(),
-            objects: self.fit.objects.maintaining(),
+            objects: self.fit.objects.clone(),
             config: self.config.clone(),
         }
     }
@@ -1506,7 +1505,7 @@ impl Fit {
         let mut reach = |uri: &str, held: &mut MemoryGrant| {
             let new = reachable.insert(self.location.key_of(uri)?);
             if new {
-                self.objects.take_more(held, uri.len())?;
+                held.take_more(uri.len())?;
             }
             Ok::<_, String>(new)
         };
@@ -1558,7 +1557,7 @@ impl Fit {
         if !config.count_distinct_values {
             return None;
         }
-        let written = self.objects.waiting(|| self.write_statistics(snapshot, files));
+        let written = self.write_statistics(snapshot, files);
         let statistics = written.unwrap_or_else(|why| {
             tracing::warn!(name: "statistics_not_written", target: "destinations", destination = subject, table = %config.table.name, error = %why, "the commit's distinct-value counts could not be added to the table's: the commit goes on without them");
             None
@@ -1874,7 +1873,7 @@ impl Fit {
     fn carried(&self, parent: &Snapshot, snapshot_id: i64) -> Result<Vec<ManifestFile>, String> {
         let mut held = self.objects.memory.grant();
         let mut list = manifest::read_manifest_list(&self.get(&parent.manifest_list, &mut held)?)?;
-        self.objects.take_more(&mut held, size_of_val(list.as_slice()))?;
+        held.take_more(size_of_val(list.as_slice()))?;
         // A list written before format version 2 may lack counts a version 2 list must carry: they are counted from
         // the manifest itself.
         for m in &mut list {
@@ -1929,7 +1928,7 @@ impl Fit {
             let read = manifest::read_manifest(&self.get(&list[i].manifest_path, &mut held)?, &list[i])?;
             // The entries' own size. The manifest's bytes, still counted after they are let go, stand in for the
             // strings the entries copied from them.
-            self.objects.take_more(&mut held, size_of_val(read.as_slice()))?;
+            held.take_more(size_of_val(read.as_slice()))?;
             entries.extend(read);
         }
         self.put_manifest(spec, snapshot_id, &manifest::merge(entries, snapshot_id))
@@ -2539,7 +2538,6 @@ mod tests {
                 runtime: objects::runtime().unwrap(),
                 stall_after: Duration::from_secs(10),
                 memory: crate::memory_bank::ample(),
-                room: None,
             },
         )
         .unwrap();
@@ -2637,7 +2635,6 @@ mod tests {
                     runtime: objects::runtime().unwrap(),
                     stall_after: Duration::from_secs(10),
                     memory: crate::memory_bank::ample(),
-                    room: None,
                 },
             )
         };
@@ -3979,7 +3976,9 @@ mod tests {
             }
             snapshots.reverse();
         }
-        committer.maintainer().maintain(Maintenance::Hourly);
+        committer
+            .maintainer()
+            .maintain(Maintenance::Hourly, &crate::memory_bank::ample());
         committer.reload().unwrap();
         // Orphan-file removal deletes what only the expired snapshots used.
         committer.fit.sweep(SystemTime::now() + Duration::from_secs(1)).unwrap();
@@ -4018,7 +4017,7 @@ mod tests {
                     s.timestamp_ms -= 6 * 24 * 60 * 60 * 1000;
                 }
             }
-            crate::io::table::maintain_assigned();
+            crate::io::table::maintain_assigned(&crate::memory_bank::ample());
             assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 2);
         }
     }
@@ -4040,10 +4039,10 @@ mod tests {
         assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 3);
 
         crate::io::table::assign(Vec::new());
-        crate::io::table::maintain_assigned();
+        crate::io::table::maintain_assigned(&crate::memory_bank::ample());
         assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 3);
         crate::io::table::assign(crate::io::table::listed());
-        crate::io::table::maintain_assigned();
+        crate::io::table::maintain_assigned(&crate::memory_bank::ample());
         assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 1);
     }
 
@@ -4066,7 +4065,9 @@ mod tests {
                 let table = fake.table.as_mut().unwrap();
                 table.properties.insert("gc.enabled".into(), "false".into());
             }
-            committer.maintainer().maintain(Maintenance::Daily);
+            committer
+                .maintainer()
+                .maintain(Maintenance::Daily, &crate::memory_bank::ample());
             let runtime = committer.fit.objects.runtime.clone();
             let left = runtime.block_on(aged.inner.head(&Path::from(orphan.as_str()))).is_ok();
             assert_eq!(left, gc_off, "gc off: {gc_off}");
@@ -4091,7 +4092,9 @@ mod tests {
             table.properties.insert("encryption.key-id".into(), "k".into());
         }
 
-        committer.maintainer().maintain(Maintenance::Daily);
+        committer
+            .maintainer()
+            .maintain(Maintenance::Daily, &crate::memory_bank::ample());
 
         let runtime = committer.fit.objects.runtime.clone();
         assert!(runtime.block_on(aged.inner.head(&Path::from(orphan.as_str()))).is_ok());

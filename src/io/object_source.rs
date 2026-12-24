@@ -1400,7 +1400,6 @@ fn rows(
         runtime: runtime.clone(),
         stall_after: GET_TIMEOUT,
         memory: shared.reading.clone(),
-        room: None,
     };
     let mut held = 0;
     let hold = |bytes: usize| {
