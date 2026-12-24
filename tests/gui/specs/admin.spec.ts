@@ -3,7 +3,7 @@
 // its own; the API only arranges what a test is not about.
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { test, expect, goto, withKey, type Api } from '../fleet';
+import { test, expect, goto, settled, withKey, type Api } from '../fleet';
 import { FakeModel, MODEL_KEY, request, say, summary } from '../model';
 import {
   described,
@@ -744,6 +744,48 @@ test('a field a person tabs to stops above the Save bar riding on the agent pane
   const field = (await exceptions.boundingBox())!;
   const bar = (await admin.locator('.save-bar').boundingBox())!;
   expect(field.y + field.height).toBeLessThan(bar.y + 1);
+});
+
+test('a list of conversations that answers late leaves the one just started open in the agent panel', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  const model = await FakeModel.start();
+  try {
+    await agentsOn(api, model);
+    // The first list is read before the conversation starts, and answers after it.
+    let answer = () => {};
+    const started = new Promise<void>((done) => (answer = done));
+    await admin.route(
+      '**/api/agent/conversations',
+      async (route) => {
+        const listed = await route.fetch();
+        await started;
+        await route.fulfill({ response: listed });
+      },
+      { times: 1 },
+    );
+    await goto(admin, leader, '#/admin/secrets');
+    await admin.reload();
+    await admin.getByRole('button', { name: 'Agent panel', exact: true }).click();
+    const agent = admin.getByRole('complementary', { name: 'Agent' });
+    model.answer([say('Three are deployed.')]);
+    const box = agent.getByRole('textbox', { name: 'Message' });
+    await box.fill('Which sources are deployed?');
+    await box.press('Enter');
+    await expect(agent.getByText('Three are deployed.')).toBeVisible();
+    const late = admin.waitForEvent('requestfinished', (r) =>
+      r.url().endsWith('/api/agent/conversations'),
+    );
+    answer();
+    await late;
+    await settled(admin);
+    await expect(agent.getByText('Three are deployed.')).toBeVisible();
+    await expect(agent.getByRole('combobox', { name: 'Conversation' })).not.toHaveValue('');
+  } finally {
+    await model.stop();
+  }
 });
 
 test('the agent panel drags taller within limits, and keeps its height', async ({
