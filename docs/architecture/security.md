@@ -224,15 +224,15 @@ An agent can also read **web pages** through the leader, limited to sites (and
 their subdomains) that an administrator lists. If no sites are listed, agents
 cannot read web pages. No agent can change the list, regardless of its
 permissions. The leader opens a page over HTTPS or plain HTTP, sends no
-credentials, and returns a redirect's URL instead of following it, so each URL
-is checked against the list. A site on the leader's own network is opened like
-any other once listed, and may offer only plain HTTP, where anyone on the
-network path can read or modify the page. Each page request is recorded in the
-audit log before it is opened. HTML is converted to text one page at a time in a
-separate process that stops if it exceeds its memory or time limit, so no page
-can crash the leader. The agent controls the URL it requests, which can include
-data it has read (for example, in the path or query string), so only list sites
-the administrator trusts with that data.
+credentials, and returns a redirect's URL instead of following it, so each
+destination is checked against the list. A site on the leader's own network is
+opened like any other once listed, and may offer only plain HTTP, where anyone
+on the network path can read or modify the page. Each page request is recorded
+in the audit log before it is opened. HTML is converted to text one page at a
+time in a separate process that stops if it exceeds its memory or time limit, so
+no page can crash the leader. The agent controls the URL it requests, which can
+include data it has read (for example, in the path or query string), so only
+list sites the administrator trusts with that data.
 
 ```text
   person's level ───┐
