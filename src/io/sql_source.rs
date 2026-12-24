@@ -309,11 +309,11 @@ impl Drop for Attempt {
     fn drop(&mut self) {
         let read = self.grant.split(self.grant.bytes());
         let mut handed = self.from.0.borrow_mut();
-        match self.claim.as_mut() {
-            _ if self.answered => handed.held.join(read),
+        if self.answered {
+            handed.held.join(read);
+        } else if let Some(claim) = &mut self.claim {
             // What came of the claim's room stays the claim's, for the next attempt.
-            Some(claim) => claim.keep(read),
-            None => drop(read),
+            claim.keep(read);
         }
         handed.claim = self.claim.take();
     }
@@ -565,7 +565,8 @@ impl Failed {
     }
 }
 
-/// What a statement's thread sends back: the driver, the source's grant and claim it was handed, and its answer.
+/// What a statement's thread sends back: the driver, the grant for the answered rows, the source's claim, and the
+/// answer.
 struct Ran<D> {
     driver: D,
     held: MemoryGrant,
@@ -607,7 +608,7 @@ pub struct SqlSource<D: Driver> {
     /// one as it hands them over, so a poll can run while the last poll's rows are still being handed out.
     held: MemoryGrant,
     /// The claim that holds the source's place in line for room past its reserve, taken by a poll that got none. It is
-    /// held until that poll's rows are read, and goes to the driver with the poll's grant.
+    /// kept until that poll's rows are read, and goes to the driver with the poll's statement.
     claim: Option<Claim>,
     config: SqlSourceConfig,
     /// The result column each field is read from, found on the first result.
@@ -2344,8 +2345,6 @@ mod tests {
         assert!(s.connection_error().unwrap().contains("must be unique"));
     }
 
-    /// The ledger is a file of its own, holding its own reserve: the source's account holds only rows not yet handed
-    /// out.
     /// The room to sort a poll's keys is taken whole, so the reserve's turn is free after the poll.
     #[test]
     fn a_compared_poll_leaves_the_reserves_turn_free() {
@@ -2362,6 +2361,8 @@ mod tests {
         );
     }
 
+    /// The ledger is a file of its own, holding its own reserve: the source's account holds only rows not yet handed
+    /// out.
     #[test]
     fn comparing_keeps_its_ledger_off_the_sources_account() {
         let driver = Scripted::default();
