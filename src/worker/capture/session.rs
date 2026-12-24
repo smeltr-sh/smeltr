@@ -287,7 +287,7 @@ impl Session {
         let cost = header + row.size();
         // A row the worker has no memory left for ends the capture as its byte limit would: both are bytes it may
         // not hold.
-        let room = self.bytes + cost <= self.invitation.max_bytes && self.memory.try_add(cost).unwrap_or(false);
+        let room = self.bytes + cost <= self.invitation.max_bytes && self.memory.try_take_more(cost).unwrap_or(false);
         if !room {
             self.end = Some(CaptureEnd::Bytes);
             return false;
@@ -1164,7 +1164,7 @@ pub(crate) mod tests {
         let one = captured(&["12345"]);
         let bank = MemoryBank::new(4 * one.size() + 100);
         let source = bank.open(0);
-        let mut payload = source.grant();
+        let mut payload = source.growing_grant();
         assert!(
             payload.try_grow(100).unwrap(),
             "the payload did not borrow all there is"

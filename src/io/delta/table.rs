@@ -570,8 +570,8 @@ impl DeltaCommitter {
             schema,
             identities,
             generated,
+            partitions,
         } = evolved(&log, &mut snapshot, record, other_keys, &arrow, changes)?;
-        let partitions = partition_columns(&snapshot.metadata, &schema).map_err(IoError::rejected)?;
         let defaulted = schema::defaulted(&arrow, &schema);
         let written = files(&arrow, &schema, &defaulted);
         let sequences = Arc::new(Sequences::new(generated, log.clone()));
@@ -661,7 +661,7 @@ impl DeltaCommitter {
             "another writer changed the default of a column the record does not write"
         } else if widened && !schema::only_widened(&self.schema, &now.schema) {
             "another writer changed a column the record writes"
-        } else if partition_columns(&self.snapshot.metadata, &now.schema)? != self.partitions {
+        } else if now.partitions != self.partitions {
             "another writer changed the table's partitioning"
         } else {
             if !widened {
@@ -687,12 +687,12 @@ impl DeltaCommitter {
             &self.other_keys,
             &arrow,
             self.changes,
-        )
-        .map_err(|e| e.to_string())?;
+        );
         // Committing the columns reads any commit another writer made first, and the files open now must fit the table as that leaves it.
         if let Err(why) = self.fit() {
             return Err(Refused::Unfit(self.unfit.insert(why).clone()));
         }
+        let evolved = evolved.map_err(|e| e.to_string())?;
         let generating = generated(&self.identities, &self.arrow, &self.snapshot.metadata.partition_columns)?;
         if evolved.generated != generating {
             return Err(
@@ -873,8 +873,8 @@ impl Maintain for DeltaMaintainer {
     }
 }
 
-/// The table as `snapshot` shows it, read for files of `record`, which carry `arrow`: its schema and identity columns,
-/// and how the record's columns change its schema. Err when this writer cannot write it.
+/// The table as `snapshot` shows it, read for files of `record`, which carry `arrow`: its schema, identity columns and
+/// partition columns, and how the record's columns change its schema. Err when this writer cannot write it.
 fn seen(
     snapshot: &Snapshot,
     record: &DataType,
@@ -910,6 +910,7 @@ fn seen(
         return Err(why);
     }
     let evolved = Evolved {
+        partitions: partition_columns(&snapshot.metadata, &evolution.schema)?,
         schema: current,
         identities,
         generated,
@@ -981,6 +982,8 @@ struct Evolved {
     /// The table's identity columns, and the ones of them the record's files generate.
     identities: Vec<Identity>,
     generated: Vec<Identity>,
+    /// The table's partition columns, as its schema will have them once the record's columns are added.
+    partitions: Vec<PartitionColumn>,
 }
 
 /// The schema that files of `record` are written with, before the table names their columns: under `each`,
@@ -1341,11 +1344,15 @@ fn variants(snapshot: &Snapshot) -> Variants {
     }
 }
 
-/// The table's partition columns when it lets a writer widen its columns, as `schema::table_schema` takes them.
-fn widens(snapshot: &Snapshot) -> Option<&[String]> {
-    let supported = (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == "typeWidening");
+/// How the table lets a writer widen its columns, or None when it does not.
+fn widens(snapshot: &Snapshot) -> Option<schema::TypeWidening> {
+    let has = |features: &Option<Vec<String>>, feature: &str| features.iter().flatten().any(|f| f == feature);
+    let (readers, writers) = (&snapshot.protocol.reader_features, &snapshot.protocol.writer_features);
     let enabled = snapshot.metadata.flag("delta.enableTypeWidening") == Some(true);
-    (supported && enabled).then_some(snapshot.metadata.partition_columns.as_slice())
+    (has(writers, "typeWidening") && enabled).then(|| schema::TypeWidening {
+        partition_columns: snapshot.metadata.partition_columns.clone(),
+        timestamp_ntz: has(readers, "timestampNtz") && has(writers, "timestampNtz"),
+    })
 }
 
 /// The highest row id a row-tracking table has given, -1 when none; None when the table tracks no rows or suspends it.
@@ -2178,6 +2185,41 @@ mod tests {
         );
     }
 
+    /// Without the feature the table's own type stays, and the record's time is written as its date.
+    #[test]
+    fn a_date_column_is_widened_to_a_time_only_where_the_table_has_the_feature_for_it() {
+        let record = st(&[("t", DataType::DateTime)]);
+        let written = |readers: &[&str], writers: &[&str]| {
+            let table = table_with(&record, &[], |a| {
+                if let Some(p) = a.get_mut("protocol") {
+                    *p = json!({"minReaderVersion": 3, "minWriterVersion": 7,
+                                "readerFeatures": readers, "writerFeatures": writers});
+                }
+                if let Some(m) = a.get_mut("metaData") {
+                    let schema = json!({"type": "struct", "fields": [
+                        {"name": "t", "type": "date", "nullable": true, "metadata": {}}]});
+                    m["schemaString"] = json!(schema.to_string());
+                    m["configuration"] = json!({"delta.enableTypeWidening": "true"});
+                }
+            });
+            let committer = table.open(&record, &[]).unwrap();
+            (
+                committer.written.field(0).data_type().clone(),
+                table.commit(1).is_some(),
+            )
+        };
+
+        let time = Arrow::Timestamp(arrow_schema::TimeUnit::Microsecond, None);
+        let (with, without) = (["typeWidening", "timestampNtz"], ["typeWidening"]);
+        assert_eq!(written(&with, &with), (time, true));
+        assert_eq!(written(&without, &without), (Arrow::Date32, false));
+        assert_eq!(
+            written(&without, &with),
+            (Arrow::Date32, false),
+            "a feature listed for writers alone"
+        );
+    }
+
     /// A row-tracking table whose rows are given up to id 9, and that sets `configuration`.
     fn row_tracking_table(record: &DataType, configuration: Value) -> Table {
         let table = Table::new();
@@ -2384,6 +2426,24 @@ mod tests {
         assert!(committer.sequences.computed(&committer.schema).is_empty());
         committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
         assert!(!table.commit(1).unwrap().iter().any(|a| a.get("metaData").is_some()));
+    }
+
+    #[test]
+    fn a_table_partitioned_by_a_type_this_writer_cannot_write_is_refused_before_anything_is_committed() {
+        for t in ["decimal(10,2)", "binary"] {
+            let table = table_with(&st(&[("a", DataType::Str)]), &[], |action| {
+                if let Some(m) = action.get_mut("metaData") {
+                    let schema = json!({"type": "struct", "fields": [
+                        {"name": "a", "type": "string", "nullable": true, "metadata": {}},
+                        {"name": "p", "type": t, "nullable": true, "metadata": {}}]});
+                    m["schemaString"] = json!(schema.to_string());
+                    m["partitionColumns"] = json!(["p"]);
+                }
+            });
+            let why = table.refused(&st(&[("a", DataType::Str), ("b", DataType::Str)]), &[]);
+            assert!(why.contains("the table is partitioned by p"), "{why}");
+            assert!(table.commit(1).is_none(), "{t}: a refused table gained a commit");
+        }
     }
 
     #[test]
@@ -2707,6 +2767,37 @@ mod tests {
         );
         assert!(matches!(committer.commit(&files), Err(CommitError::Unfit(_))));
         assert!(table.commit(3).is_none(), "the open files are not committed");
+    }
+
+    #[test]
+    fn a_partitioning_this_writer_cannot_write_that_arrives_before_a_keys_column_refuses_the_open_files() {
+        let route = DataType::Struct(vec![("host".into(), DataType::Str)], true);
+        let table = Table::new();
+        let mut committer = table.open_with(&route, &[], &OtherKeys::Each).unwrap();
+        let files = [file(&committer, &[], &[], None)];
+        let mut meta = action(&table.commit(0).unwrap(), "metaData").clone();
+        let schema = json!({"type": "struct", "fields": [
+            {"name": "host", "type": "string", "nullable": true, "metadata": {}},
+            {"name": "p", "type": "decimal(10,2)", "nullable": true, "metadata": {}}]});
+        meta["schemaString"] = json!(schema.to_string());
+        meta["partitionColumns"] = json!(["p"]);
+        table.take_next(&[json!({"metaData": meta})]);
+        let widened = DataType::Struct(
+            vec![("host".into(), DataType::Str), ("k".into(), DataType::Variant)],
+            true,
+        );
+
+        let refused = committer.widen(&widened);
+
+        assert!(
+            matches!(&refused, Err(Refused::Unfit(why)) if why.contains("the table is partitioned by p")),
+            "{refused:?}"
+        );
+        assert!(matches!(committer.commit(&files), Err(CommitError::Unfit(_))));
+        assert!(
+            table.commit(2).is_none(),
+            "neither the key's column nor the open files are committed"
+        );
     }
 
     #[test]

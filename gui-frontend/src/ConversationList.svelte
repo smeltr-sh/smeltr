@@ -3,7 +3,6 @@
 -->
 <script lang="ts">
   import { ago } from './time';
-  import { reported } from './errors.svelte';
   import { firstLineText } from './markdown';
   import { listConversations, refused, type ConversationSummaryDto } from './api';
 
@@ -12,13 +11,9 @@
   let conversations = $state<ConversationSummaryDto[]>([]);
 
   export async function refresh() {
-    try {
-      const listed = await listConversations();
-      if (refused(listed)) return;
-      conversations = listed.conversations;
-    } catch (e) {
-      reported(e);
-    }
+    const listed = await listConversations();
+    if (refused(listed)) return;
+    conversations = listed.conversations;
   }
 
   $effect(() => {

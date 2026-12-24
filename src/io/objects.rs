@@ -113,11 +113,8 @@ impl Objects {
             return held.resize(bytes);
         };
         let mut room = room.lock();
-        match held.try_grow_from(room.claim.as_mut(), more) {
-            Ok(()) => {
-                held.done_growing();
-                Ok(())
-            }
+        match held.try_take_more_from(room.claim.as_mut(), more) {
+            Ok(()) => Ok(()),
             Err(Refused::NoRoom { .. }) => {
                 room.refused += more;
                 Err(format!("this worker has no memory free for {more} more bytes now"))
@@ -127,7 +124,7 @@ impl Objects {
     }
 
     /// Takes `bytes` more for `held`, as [`Objects::resize`] does.
-    pub(crate) fn grow(&self, held: &mut MemoryGrant, bytes: usize) -> Result<(), String> {
+    pub(crate) fn take_more(&self, held: &mut MemoryGrant, bytes: usize) -> Result<(), String> {
         self.resize(held, held.bytes() + bytes)
     }
 
@@ -1718,7 +1715,7 @@ mod tests {
         };
         let mut held = objects.memory.grant();
         assert!(
-            objects.grow(&mut held, 50).is_err(),
+            objects.take_more(&mut held, 50).is_err(),
             "a destination's own read is refused at once"
         );
         drop(held);
@@ -1731,7 +1728,7 @@ mod tests {
                 maintaining.waiting(|| {
                     runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let mut held = maintaining.memory.grant();
-                    maintaining.grow(&mut held, 50)?;
+                    maintaining.take_more(&mut held, 50)?;
                     Ok(held.bytes())
                 })
             }
@@ -1742,6 +1739,33 @@ mod tests {
         assert_eq!(run.join().unwrap(), Ok(50));
         assert_eq!(runs.load(std::sync::atomic::Ordering::Relaxed), 2);
         assert_eq!(bank.borrowed(), 0, "the claim's room went back to the bank");
+    }
+
+    /// A maintenance run and its destination's deliveries take from one reserve, and neither is refused while the
+    /// reserve has room for both.
+    #[test]
+    fn a_maintenance_run_and_deliveries_take_the_reserve_at_the_same_moment() {
+        let maintaining = Objects {
+            store: Arc::new(object_store::memory::InMemory::new()),
+            runtime: runtime().unwrap(),
+            stall_after: Duration::from_secs(10),
+            memory: crate::memory_bank::MemoryBank::new(0).open(20),
+            room: None,
+        }
+        .maintaining();
+        let times = 0..20_000;
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                for _ in times.clone() {
+                    let mut held = maintaining.memory.grant();
+                    maintaining.take_more(&mut held, 10).expect("room for the run");
+                }
+            });
+            for _ in times.clone() {
+                let delivering = maintaining.memory.try_take(10).unwrap();
+                assert!(delivering.is_some(), "room for the delivery");
+            }
+        });
     }
 
     /// A compaction refused memory for one group still runs again, though the next group's commit writes statistics, which
@@ -1759,7 +1783,7 @@ mod tests {
         .maintaining();
         let grown = |bytes: usize| {
             let mut held = objects.memory.grant();
-            objects.grow(&mut held, bytes).map(|()| held)
+            objects.take_more(&mut held, bytes).map(|()| held)
         };
         let mut delivering = Some(bank.open(0).try_take(90).unwrap().expect("the bank is empty"));
         let mut asked = Vec::new();
