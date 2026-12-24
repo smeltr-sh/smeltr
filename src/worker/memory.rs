@@ -523,10 +523,11 @@ fn warn_if_overcommitted(parts: &[Part], limit: Option<u64>) -> bool {
 /// Logs a warning when destination `d` sets a larger sorted file cluster size than `maintenance`, the worker's memory
 /// for table maintenance. Returns whether it did.
 pub(super) fn warn_of_smaller_sorted_file_clusters(d: &DestinationConfig, maintenance: usize) -> bool {
-    let DestinationKind::Iceberg(config) = &d.kind else {
-        return false;
+    let set = match &d.kind {
+        DestinationKind::Iceberg(i) => i.changes.sorted_file_cluster_bytes,
+        DestinationKind::Delta(d) => d.changes.sorted_file_cluster_bytes,
+        _ => None,
     };
-    let set = config.changes.sorted_file_cluster_bytes;
     let Some(target) = set.filter(|&target| d.kind.maintains_table() && target > maintenance) else {
         return false;
     };
@@ -596,23 +597,23 @@ mod tests {
 
     #[test]
     fn a_sorted_file_cluster_size_that_the_memory_can_never_hold_is_warned_of() {
-        let warned = |settings: &str, largest: usize| {
-            let bundle = format!(
-                r#"{{ "version": 1, "destinations": [
-                    {{ "id": "lake", "type": "iceberg", "catalog": "https://catalog", "namespace": "web", "table": "logs"{settings} }}
-                ] }}"#
-            );
+        const ICEBERG: &str = r#""type": "iceberg", "catalog": "https://catalog", "namespace": "web", "table": "logs""#;
+        const DELTA: &str = r#""type": "delta", "location": "s3://lake/t""#;
+        let warned = |table: &str, settings: &str, maintenance: usize| {
+            let bundle = format!(r#"{{ "version": 1, "destinations": [{{ "id": "lake", {table}{settings} }}] }}"#);
             let loaded = crate::config_file::load_str(&bundle).expect("the bundle loads");
-            warn_of_smaller_sorted_file_clusters(&loaded.topology.destinations[0], largest)
+            warn_of_smaller_sorted_file_clusters(&loaded.topology.destinations[0], maintenance)
         };
-        assert!(!warned("", 1), "none is set");
-        let set = r#", "sortedFileClusterBytes": "4 GiB""#;
-        assert!(!warned(set, 4096 * MIB));
-        assert!(warned(set, 4095 * MIB));
-        let unmaintained = r#", "sortedFileClusterBytes": "4 GiB", "maintainTable": false"#;
-        assert!(!warned(unmaintained, MIB), "the destination merges nothing");
+        for table in [ICEBERG, DELTA] {
+            assert!(!warned(table, "", 1), "none is set");
+            let set = r#", "sortedFileClusterBytes": "4 GiB""#;
+            assert!(!warned(table, set, 4096 * MIB));
+            assert!(warned(table, set, 4095 * MIB));
+            let unmaintained = r#", "sortedFileClusterBytes": "4 GiB", "maintainTable": false"#;
+            assert!(!warned(table, unmaintained, MIB), "the destination merges nothing");
+        }
         let s3_tables = r#", "sortedFileClusterBytes": "4 GiB", "signingName": "s3tables", "region": "us-east-1""#;
-        assert!(!warned(s3_tables, 0), "S3 Tables maintains its tables itself");
+        assert!(!warned(ICEBERG, s3_tables, 0), "S3 Tables maintains its tables itself");
     }
 
     #[test]
