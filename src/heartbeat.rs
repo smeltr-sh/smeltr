@@ -598,7 +598,7 @@ pub struct SourceKey {
 #[serde(rename_all = "camelCase")]
 pub struct TableKey {
     pub(crate) destination: String,
-    pub(crate) place: String,
+    pub place: String,
 }
 
 /// What an assignment is for: a single-worker source to read, or a table to maintain. Kept in an assignment's key
