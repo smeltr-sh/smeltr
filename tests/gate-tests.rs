@@ -2918,12 +2918,29 @@ fn the_openapi_file_is_what_a_leader_answers() {
     let (_, listed) = contract.call(&leader, &[viewer], listing, None);
     assert_eq!(listed["branches"][0]["name"], "rename-logs");
 
-    let described = contract.document["paths"].as_object().unwrap();
-    let described: usize = described
-        .values()
-        .map(|methods| methods.as_object().unwrap().len())
-        .sum();
-    assert_eq!(contract.called.len(), described, "called only {:?}", contract.called);
+    let system = ("GET", "/api/system", "/api/system");
+    assert_eq!(contract.call(&leader, &[viewer], system, None).0, 200);
+
+    // The reference's examples cover the rest, and `the_references_examples_are_what_a_leader_answers` checks them
+    // against a leader.
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/api-examples.json");
+    let examples: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(examples).unwrap()).unwrap();
+    for (route, methods) in contract.document["paths"].as_object().unwrap() {
+        for (method, operation) in methods.as_object().unwrap() {
+            let place = format!("/paths/{}/{method}", route.replace('/', "~1"));
+            let answer = &operation["responses"]["200"]["content"];
+            if contract.called.contains(&place) || answer["application/json"].is_null() {
+                continue;
+            }
+            let name = format!("{} {route}", method.to_uppercase());
+            let example = examples.get(&name).unwrap_or_else(|| panic!("{name} has no example"));
+            let fits = contract.fits(
+                &format!("{place}/responses/200/content/application~1json/schema"),
+                example,
+            );
+            assert_eq!(fits, Ok(()), "{name}: {example}");
+        }
+    }
 }
 
 /// A key whose last use cannot be written still works, and the failure is logged under `accounts`, with the other sign-in lines.

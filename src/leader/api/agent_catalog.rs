@@ -424,70 +424,8 @@ const UNLISTED: &[Route] = &[
     // -- workers and the map --
     Route {
         method: "GET",
-        path: "/api/map",
-        what: "The fleet's compiled topology for a branch as nodes and edges by group, filtered to visible groups. Query: branch.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/map/measurements",
-        what: "What the map's nodes report now, plus the branch commit to spot a stale topology. Query: branch.",
-        body: "",
-    },
-    Route {
-        method: "GET",
         path: "/api/areas/{area}/stats",
         what: "One node's counts in a group; the area is a worker group's id. Query: branch, kind (source|pipeline|destination), id, windowMinutes (default 10).",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/flow",
-        what: "Each source's reading against its normal, in rows per second, filtered to the caller's groups. No query.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/series/metrics",
-        what: "Every stored metric: whether it counts, and each label with the values its series hold (`group` is the worker group; `worker` only on the flow counters). No query.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/series",
-        what: "One stored metric over a window, as points per series. Query: metric, filter (label:value, comma-separated), by (the labels to split by, comma-separated; if empty, adds all into one), windowMinutes (default 60, max 30 days), draw (perSecond|totals: a counter's rate, or what each minute, hour or day added up to), utcOffsetMinutes, agoMinutes (the window ends this long before now). To show the person a chart, link `#/status/metrics` with the same query, on a line of its own: the reply then draws that chart above the link; repeat metric= to draw several metrics on one chart; add top=N for how many series to draw on their own, marks=1 for deploys and issues, weekBefore=1 for the same window a week before.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/streams",
-        what: "Fields each parser produced and unmatched row keys per source, filtered to visible groups. No query.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/warnings",
-        what: "The warning catalog as `warnings`, filtered to what the caller sees. `info=true` adds its info entries: facts that \
-               ask nothing of anyone.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/metrics",
-        what: "The warnings the caller sees, in Prometheus text, as a scraper reads them; `/api/warnings` gives them as JSON. No query.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/logs",
-        what: "One page of fleet log rows the caller may read: an administrator every row, anyone else those of the groups they view. Query: level (comma-separated), worker, group, class, type (part of one), typeExact (true matches type whole), service, q, sinceMillis, untilMillis, limit, before, after.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/system",
-        what: "Version, release, a newer published release and the last look for one, and the Kafka SASL mechanisms \
-               this build offers. No query.",
         body: "",
     },
     Route {
@@ -519,54 +457,6 @@ const UNLISTED: &[Route] = &[
         path: "/api/worker-groups/{id}/hue",
         what: "Set a group's (or shared's) display hue right away, with no branch. No query.",
         body: "{ hue: number }",
-    },
-    Route {
-        method: "GET",
-        path: "/api/workers",
-        what: "The worker roster, as `workers`, each with its `status` and its `threads`: every worker for an administrator, and for anyone else those heartbeating in a group they view; and `silentAfterMs`, how long a worker may go without a heartbeat before it is silent. No query.",
-        body: "",
-    },
-    Route {
-        method: "POST",
-        path: "/api/workers/{worker_id}/revoke",
-        what: "Revoke a worker's credential; its single-worker sources move to another worker. No query.",
-        body: "",
-    },
-    Route {
-        method: "POST",
-        path: "/api/workers/{worker_id}/restart",
-        what: "Ask a heartbeating worker to restart its deployment on its next heartbeat. No query.",
-        body: "",
-    },
-    Route {
-        method: "POST",
-        path: "/api/workers/{worker_id}/shutdown",
-        what: "Ask a heartbeating worker to stop and exit on its next heartbeat. No query.",
-        body: "",
-    },
-    Route {
-        method: "DELETE",
-        path: "/api/workers/{worker_id}",
-        what: "Remove a worker that is revoked or silent, for good; refused while it heartbeats. No query.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/enrollment-codes",
-        what: "Enrollment codes and their state. No query.",
-        body: "",
-    },
-    Route {
-        method: "POST",
-        path: "/api/enrollment-codes",
-        what: "Mint an enrollment code (returns the secret and a join command). No query.",
-        body: "{ groupId?: string, kind?: 'permanent'|'ephemeral', maxUses?: number, lifetimeHours?: number }",
-    },
-    Route {
-        method: "DELETE",
-        path: "/api/enrollment-codes/{id}",
-        what: "Withdraw an enrollment code. No query.",
-        body: "",
     },
     // -- accounts and roles --
     Route {
@@ -1032,6 +922,23 @@ mod tests {
             .unwrap();
         let hits = format!("the newest {} hits", crate::leader::api::chat::SEARCH_HITS);
         assert!(route.what.contains(&hits), "{}", route.what);
+    }
+
+    /// How many operator routes are registered outside the route list. A new route goes on the list, so this only falls.
+    const NOT_LISTED: usize = 160;
+
+    #[test]
+    fn a_new_route_goes_on_the_route_list() {
+        let listed = listed_routes();
+        let on_the_list = |method: &str, path: &str| listed.iter().any(|route| route.is(method, path));
+        let not_listed = (routes::registered().iter())
+            .filter(|(method, path)| !path.starts_with("/api/worker/") && !on_the_list(method, path))
+            .count();
+        assert_eq!(
+            not_listed, NOT_LISTED,
+            "operator routes registered outside the route list. Put a new route on the list (`api::listed_routes`). \
+             When a route moves onto it, lower NOT_LISTED."
+        );
     }
 
     #[test]
