@@ -938,7 +938,7 @@ test('a destination refusing rows and one that cannot be reached are each their 
   await expect(refused).toContainText('mapper_parsing_exception', { timeout: 30_000 });
   await expect(refused).toContainText("fix the destination's schema");
   const unreachable = issue(admin, 'Destination unreachable', 'search', 'north');
-  await expect(unreachable).toContainText('cannot be reached', { timeout: 30_000 });
+  await expect(unreachable).toContainText('cannot be set up or reached', { timeout: 30_000 });
 
   await admin.getByRole('link', { name: 'Map' }).click();
   await band(admin, 'west')
