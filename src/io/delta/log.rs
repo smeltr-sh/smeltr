@@ -385,9 +385,9 @@ pub struct DomainMetadata {
 pub struct Sidecar {
     pub(crate) path: String,
     pub(crate) size_in_bytes: i64,
-    modification_time: i64,
+    pub(crate) modification_time: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    tags: Option<BTreeMap<String, String>>,
+    pub(crate) tags: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -912,6 +912,15 @@ fn checkpoints(log: &Log, after: Option<i64>, through: i64) -> Result<Vec<(Name,
         version <= through
     })?;
     Ok(found)
+}
+
+/// The sidecars that the log's checkpoints name.
+pub(crate) fn sidecars(log: &Log) -> Result<Vec<Sidecar>, String> {
+    let mut named = Vec::new();
+    for (_, entry) in checkpoints(log, None, i64::MAX)? {
+        named.extend(read_checkpoint(log, 0, vec![entry], &mut State::default())?.sidecars);
+    }
+    Ok(named)
 }
 
 /// What reading a checkpoint or a commit gathers.

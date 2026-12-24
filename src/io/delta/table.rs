@@ -861,7 +861,11 @@ impl Maintain for DeltaMaintainer {
             tracing::warn!(name: "log_not_cleaned", target: "destinations", destination = subject, error = %why, "the table's expired log entries could not be deleted: the worker tries again in an hour");
         }
         if maintenance == Maintenance::Daily
-            && let Err(why) = objects.waiting(|| checkpoint::sweep(&self.log, &self.root, &fit))
+            && let Err(why) = objects
+                .waiting(|| checkpoint::sweep(&self.log, &self.root, &fit))
+                .and_then(|_| {
+                    objects.waiting(|| checkpoint::sweep_sidecars(&self.log, &fit.snapshot().metadata, now_millis()))
+                })
         {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = subject, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
         }

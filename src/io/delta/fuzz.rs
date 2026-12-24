@@ -151,6 +151,7 @@ const COVERED: &[&str] = &[
     "checkpointInterval",
     "writeStatsAsJson",
     "writeStatsAsStruct",
+    "checkpointPolicy",
     "logRetentionDuration",
     "enableExpiredLogCleanup",
     "dataSkippingNumIndexedCols",
@@ -240,6 +241,8 @@ const COVERED: &[&str] = &[
     "open refused",
     "restart",
     "checkpoint checked",
+    "V2 checkpoint checked",
+    "sidecar in two checkpoints",
     "log cleaned",
     "files compacted",
     "other deletion vector",
@@ -1575,6 +1578,19 @@ impl Replay {
     }
 }
 
+impl Replay {
+    /// Whether the table's checkpoints are V2.
+    fn asks_v2(&self) -> bool {
+        let feature = |p: &Value| {
+            p["readerFeatures"]
+                .as_array()
+                .is_some_and(|f| f.contains(&json!("v2Checkpoint")))
+        };
+        self.protocol.as_ref().is_some_and(feature)
+            && (self.metadata.as_ref()).is_some_and(|m| m["configuration"]["delta.checkpointPolicy"] == "v2")
+    }
+}
+
 /// Whether the checkpoints of a table in the state `replay` hold statistics as JSON, and typed.
 fn statistics_as(replay: &Replay) -> (bool, bool) {
     let metadata = replay.metadata.as_ref().expect("a table has metadata");
@@ -1620,6 +1636,8 @@ struct Run {
     history: BTreeMap<i64, Vec<u8>>,
     /// The checkpoints already held to the commits.
     checked: BTreeSet<String>,
+    /// The sidecars those name.
+    sidecars: BTreeSet<String>,
     /// Files whose commit failed, to be committed again.
     pending: Option<Vec<DataFile>>,
     /// The keys of files a commit acknowledged.
@@ -1679,6 +1697,7 @@ fn run(seed: u64) -> Result<(), String> {
         committer: None,
         history: BTreeMap::new(),
         checked: BTreeSet::new(),
+        sidecars: BTreeSet::new(),
         pending: None,
         acked: BTreeSet::new(),
         ours: BTreeMap::new(),
@@ -2014,6 +2033,11 @@ impl Run {
                 reach("iceberg deletion vectors");
                 refused = true;
             }
+        }
+        // Drawn from a copy, so that this draw does not change what each seed reaches.
+        if let Some(policy) = Rng::seeded(self.apart.0).pick(&[None, Some("classic"), Some("v2"), Some("v2")]) {
+            metadata["configuration"]["delta.checkpointPolicy"] = json!(policy);
+            reach("checkpointPolicy");
         }
         // Every file is then full-size, and compacted only for its deleted rows.
         if features.contains(&json!("deletionVectors")) && self.apart.chance(4) {
@@ -2769,7 +2793,8 @@ impl Run {
         // A checkpoint the table's properties keep from being written is no concern here: the log reads without it.
         // That checkpoint cleans no log, so a log cleaned is this writer's doing, and `finish` can tell whether it may
         // have been.
-        if let Ok(written) = checkpoint::write(&self.log, &snapshot) {
+        // Its sidecars are full at once, so its next checkpoint can keep them.
+        if let Ok(written) = checkpoint::write_split(&self.log, &snapshot, 1) {
             reach("other checkpoint");
             self.put_unknown_fields(&written.files[0].name)?;
         }
@@ -2880,17 +2905,35 @@ impl Run {
         Ok(replay)
     }
 
-    /// The state a classic checkpoint holds.
-    fn read_checkpoint(&self, name: &str, size: u64) -> Result<Replay, String> {
+    /// The state a checkpoint has, in its one top-level file and its sidecars.
+    fn read_checkpoint(&mut self, name: &str, size: u64) -> Result<Replay, String> {
         let mut replay = Replay::default();
+        let (mut files, mut v2) = (vec![name.to_string()], false);
         for action in checkpoint::top_level(&self.log, name, size)? {
-            replay.apply(action);
+            match action {
+                Action::Sidecar(sidecar) => files.push(checkpoint::sidecar_name(&sidecar.path)),
+                Action::CheckpointMetadata(_) => v2 = true,
+                action => replay.apply(action),
+            }
         }
-        let (bytes, _held) = self.log.get(name)?.ok_or_else(|| format!("{name} is gone"))?;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
-            .and_then(|b| b.build())
-            .map_err(|e| format!("{name}: {e}"))?;
-        for batch in reader {
+        if v2 != replay.asks_v2() {
+            return Err(format!("{name} is a V2 checkpoint: {v2}"));
+        }
+        if v2 {
+            reach("V2 checkpoint checked");
+        }
+        if files[1..].iter().any(|sidecar| !self.sidecars.insert(sidecar.clone())) {
+            reach("sidecar in two checkpoints");
+        }
+        let mut batches = Vec::new();
+        for file in &files {
+            let (bytes, _held) = self.log.get(file)?.ok_or_else(|| format!("{file} is gone"))?;
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+                .and_then(|b| b.build())
+                .map_err(|e| format!("{file}: {e}"))?;
+            batches.extend(reader);
+        }
+        for batch in batches {
             let batch = batch.map_err(|e| format!("{name}: {e}"))?;
             for (column, add) in [("add", true), ("remove", false)] {
                 let Some(actions) = batch.column_by_name(column) else {
