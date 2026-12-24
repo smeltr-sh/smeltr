@@ -1553,10 +1553,6 @@ fn insert(object: &mut Map<String, Value>, path: &[String], value: Value) {
 
 #[cfg(test)]
 mod tests {
-    use crate::sync::Mutex;
-    use std::collections::VecDeque;
-    use std::fmt;
-    use std::ops::Range;
     use std::time::Duration;
 
     use ::parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
@@ -1566,151 +1562,30 @@ mod tests {
     };
     use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema, TimeUnit};
     use futures_util::StreamExt;
-    use futures_util::stream::BoxStream;
     use object_store::path::Path;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
-        PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    };
+    use object_store::{ObjectStore, ObjectStoreExt, PutMode};
     use tokio_util::bytes::Bytes;
 
     use super::*;
     use crate::core::buffer::BufferPool;
     use crate::core::column::{Column, StrBuilder, VarType};
     use crate::format::record::RecordView;
+    use crate::io::delta::fake_store::{FakeStore, Fault};
     use crate::io::parquet::{Chunk, Columns};
 
     /// 2017-11-16T22:31:08 UTC.
     const SPEC_TIME: i64 = 1_510_871_468_000_000;
 
-    /// What goes wrong with the store's next create.
-    #[derive(Clone, Copy, Debug)]
-    pub(super) enum Fault {
-        /// It is written, and its answer is an error.
-        Lost,
-        /// It is not written, and its answer is an error.
-        Dropped,
-        /// Its answer is an error, and it is written only when the test lands it.
-        Late,
-        /// Another writer's commit, while one is armed in `taken`, takes the version this writer's commit would have
-        /// taken.
-        Taken,
-    }
-
-    /// An in-memory bucket whose creates fail as armed.
-    #[derive(Debug, Default)]
-    pub(super) struct Faulty {
-        pub(super) inner: crate::io::delta::Aged,
-        faults: Mutex<VecDeque<Fault>>,
-        pub(super) late: Mutex<Option<(Path, PutPayload)>>,
-        pub(super) taken: Mutex<Option<PutPayload>>,
-        /// While set, a put that may overwrite, such as a checkpoint's, fails.
-        pub(super) refuse_overwrites: std::sync::atomic::AtomicBool,
-    }
-
-    impl fmt::Display for Faulty {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "Faulty({})", self.inner)
-        }
-    }
-
-    fn lost_answer() -> object_store::Error {
-        object_store::Error::Generic {
-            store: "Faulty",
-            source: "the connection reset before the answer".into(),
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ObjectStore for Faulty {
-        async fn put_opts(
-            &self,
-            location: &Path,
-            payload: PutPayload,
-            opts: PutOptions,
-        ) -> object_store::Result<PutResult> {
-            let fault = if matches!(opts.mode, PutMode::Create) {
-                self.faults.lock().pop_front()
-            } else if self.refuse_overwrites.load(std::sync::atomic::Ordering::Relaxed) {
-                Some(Fault::Dropped)
-            } else {
-                None
-            };
-            match fault {
-                None => self.inner.put_opts(location, payload, opts).await,
-                Some(Fault::Lost) => {
-                    self.inner.put_opts(location, payload, opts).await?;
-                    Err(lost_answer())
-                }
-                Some(Fault::Dropped) => Err(lost_answer()),
-                Some(Fault::Late) => {
-                    *self.late.lock() = Some((location.clone(), payload));
-                    Err(lost_answer())
-                }
-                Some(Fault::Taken) => {
-                    let theirs = self.taken.lock().take();
-                    if let Some(theirs) = theirs {
-                        self.inner.put_opts(location, theirs, opts.clone()).await?;
-                    }
-                    self.inner.put_opts(location, payload, opts).await
-                }
-            }
-        }
-
-        async fn put_multipart_opts(
-            &self,
-            location: &Path,
-            opts: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart_opts(location, opts).await
-        }
-
-        async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
-            self.inner.get_opts(location, options).await
-        }
-
-        async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> object_store::Result<Vec<Bytes>> {
-            self.inner.get_ranges(location, ranges).await
-        }
-
-        fn delete_stream(
-            &self,
-            locations: BoxStream<'static, object_store::Result<Path>>,
-        ) -> BoxStream<'static, object_store::Result<Path>> {
-            self.inner.delete_stream(locations)
-        }
-
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-            self.inner.list(prefix)
-        }
-
-        fn list_with_offset(
-            &self,
-            prefix: Option<&Path>,
-            offset: &Path,
-        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-            self.inner.list_with_offset(prefix, offset)
-        }
-
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-
-        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> object_store::Result<()> {
-            self.inner.copy_opts(from, to, options).await
-        }
-    }
-
     /// A table at `tbl/` in a bucket of its own.
     pub(super) struct Table {
-        pub(super) store: Arc<Faulty>,
+        pub(super) store: Arc<FakeStore>,
         pub(super) runtime: Arc<tokio::runtime::Runtime>,
     }
 
     impl Table {
         pub(super) fn new() -> Table {
             Table {
-                store: Arc::new(Faulty::default()),
+                store: Arc::new(FakeStore::default()),
                 runtime: objects::runtime().unwrap(),
             }
         }

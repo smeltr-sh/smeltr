@@ -951,25 +951,17 @@ fn covered(name: &str) -> Option<i64> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use crate::sync::Mutex;
     use std::collections::BTreeMap;
-    use std::fmt;
-    use std::ops::Range;
     use std::time::Duration;
 
     use arrow_array::builder::{ListBuilder, StringBuilder};
     use arrow_array::{Date32Array, Decimal128Array, Float64Array, TimestampMillisecondArray};
-    use async_trait::async_trait;
     use futures_util::StreamExt;
-    use futures_util::stream::BoxStream;
-    use object_store::memory::InMemory;
     use object_store::path::Path;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    };
+    use object_store::{ObjectStore, ObjectStoreExt};
 
     use super::*;
+    use crate::io::delta::fake_store::FakeStore;
     use crate::io::delta::log::commit_name;
     use crate::io::objects::{Objects, runtime};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -977,85 +969,14 @@ pub(crate) mod tests {
 
     const ME: &str = "me";
 
-    /// An in-memory store that lists each object in `aged` that many days older than it is, as no test can wait for.
-    #[derive(Debug, Default)]
-    pub(crate) struct Aged {
-        pub(crate) inner: Arc<InMemory>,
-        pub(crate) aged: Mutex<HashMap<String, u64>>,
-    }
-
-    impl fmt::Display for Aged {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "Aged({})", self.inner)
-        }
-    }
-
-    #[async_trait]
-    impl ObjectStore for Aged {
-        async fn put_opts(
-            &self,
-            location: &Path,
-            payload: PutPayload,
-            opts: PutOptions,
-        ) -> object_store::Result<PutResult> {
-            self.inner.put_opts(location, payload, opts).await
-        }
-
-        async fn put_multipart_opts(
-            &self,
-            location: &Path,
-            opts: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart_opts(location, opts).await
-        }
-
-        async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
-            self.inner.get_opts(location, options).await
-        }
-
-        async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> object_store::Result<Vec<Bytes>> {
-            self.inner.get_ranges(location, ranges).await
-        }
-
-        fn delete_stream(
-            &self,
-            locations: BoxStream<'static, object_store::Result<Path>>,
-        ) -> BoxStream<'static, object_store::Result<Path>> {
-            self.inner.delete_stream(locations)
-        }
-
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-            let aged = self.aged.lock().clone();
-            self.inner
-                .list(prefix)
-                .map(move |meta| {
-                    meta.map(|mut meta| {
-                        if let Some(days) = aged.get(meta.location.as_ref()) {
-                            meta.last_modified -= Duration::from_secs(days * 24 * 60 * 60);
-                        }
-                        meta
-                    })
-                })
-                .boxed()
-        }
-
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-
-        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> object_store::Result<()> {
-            self.inner.copy_opts(from, to, options).await
-        }
-    }
-
-    fn table() -> (Arc<Aged>, Log) {
-        let store = Arc::new(Aged::default());
+    fn table() -> (Arc<FakeStore>, Log) {
+        let store = Arc::new(FakeStore::default());
         let log = on(&store, crate::memory_bank::ample());
         (store, log)
     }
 
     /// The log of the table in `store`, counting what it holds on `memory`.
-    fn on(store: &Arc<Aged>, memory: Arc<crate::memory_bank::MemoryAccount>) -> Log {
+    fn on(store: &Arc<FakeStore>, memory: Arc<crate::memory_bank::MemoryAccount>) -> Log {
         let (store, runtime) = (store.clone(), runtime().unwrap());
         Log::new(
             Objects {
