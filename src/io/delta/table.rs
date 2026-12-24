@@ -863,9 +863,7 @@ impl Maintain for DeltaMaintainer {
         if maintenance == Maintenance::Daily
             && let Err(why) = objects
                 .waiting(|| checkpoint::sweep(&self.log, &self.root, &fit))
-                .and_then(|_| {
-                    objects.waiting(|| checkpoint::sweep_sidecars(&self.log, &fit.snapshot().metadata, now_millis()))
-                })
+                .and(objects.waiting(|| checkpoint::sweep_sidecars(&self.log, &fit)))
         {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = subject, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
         }
@@ -3228,6 +3226,35 @@ mod tests {
             (false, true),
             "the second sweep comes within the day"
         );
+    }
+
+    #[test]
+    fn daily_maintenance_deletes_unused_sidecars_even_when_the_orphan_files_cannot_be_removed() {
+        let table = table_with(&st(&[("a", DataType::Str)]), &[], |a| {
+            if let Some(p) = a.get_mut("protocol") {
+                *p = json!({"minReaderVersion": 3, "minWriterVersion": 7,
+                            "readerFeatures": ["v2Checkpoint"], "writerFeatures": ["v2Checkpoint"]});
+            }
+        });
+        let committer = table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
+        // A file outside the table's bucket stops the removal of orphan files.
+        let foreign = json!({"path": "s3://other/x.parquet", "partitionValues": {}, "size": 1, "modificationTime": 1,
+                             "dataChange": true});
+        table.put(1, &[json!({"add": foreign})]);
+        let sidecar = Path::from("tbl/_delta_log/_sidecars/unused.parquet");
+        table
+            .runtime
+            .block_on(table.store.inner.put(&sidecar, vec![0].into()))
+            .unwrap();
+        table.store.aged.lock().insert(sidecar.to_string(), 3);
+        let mut maintainer = maintainer(&committer);
+        assert!(checkpoint::sweep(&maintainer.log, &maintainer.root, &maintainer.read().unwrap()).is_err());
+
+        let left = || table.runtime.block_on(table.store.inner.head(&sidecar)).is_ok();
+        maintainer.maintain(Maintenance::Hourly);
+        assert!(left());
+        maintainer.maintain(Maintenance::Daily);
+        assert!(!left());
     }
 
     /// The table's small files rewritten as a run of `committer`'s maintenance rewrites them, on the table as it is

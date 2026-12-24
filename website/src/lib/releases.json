@@ -289,7 +289,7 @@
             "prs": [1640]
           },
           {
-            "text": "Delta destinations now write V2 checkpoints to a table that has the `v2Checkpoint` feature and sets `delta.checkpointPolicy` to `v2`. Before, they wrote classic checkpoints to every table.",
+            "text": "Delta destinations now write V2 checkpoints to a table that has the `v2Checkpoint` feature and sets `delta.checkpointPolicy` to `v2`. Before, they wrote classic checkpoints to every table. With maintain table on, they also delete the sidecar files that no checkpoint uses, once a day.",
             "prs": [1867]
           },
           {

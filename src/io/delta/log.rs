@@ -914,13 +914,13 @@ fn checkpoints(log: &Log, after: Option<i64>, through: i64) -> Result<Vec<(Name,
     Ok(found)
 }
 
-/// The sidecars that the log's checkpoints name.
-pub(crate) fn sidecars(log: &Log) -> Result<Vec<Sidecar>, String> {
-    let mut named = Vec::new();
+/// Calls `each` with every sidecar a checkpoint in the log names.
+pub(crate) fn each_sidecar(log: &Log, mut each: impl FnMut(Sidecar) -> Result<(), String>) -> Result<(), String> {
     for (_, entry) in checkpoints(log, None, i64::MAX)? {
-        named.extend(read_checkpoint(log, 0, vec![entry], &mut State::default())?.sidecars);
+        let checkpoint = read_checkpoint(log, 0, vec![entry], &mut State::default())?;
+        checkpoint.sidecars.into_iter().try_for_each(&mut each)?;
     }
-    Ok(named)
+    Ok(())
 }
 
 /// What reading a checkpoint or a commit gathers.

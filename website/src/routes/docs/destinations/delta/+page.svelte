@@ -213,7 +213,7 @@
   </p>
   <ul>
     <li>Every hour, it checks for old log entries to delete and small files to compact.</li>
-    <li>Once a day, it also checks for orphan files to delete.</li>
+    <li>Once a day, it also checks for orphan files and unused sidecar files to delete.</li>
   </ul>
   <h3>Old log entries</h3>
   <p>
@@ -221,6 +221,14 @@
     default retention period is 30 days. The assigned worker keeps the checkpoint needed to read the
     retained history. Set <code>delta.enableExpiredLogCleanup</code> to <code>false</code> to keep every
     log entry.
+  </p>
+  <h3>Unused sidecar files</h3>
+  <p>
+    V2 checkpoints keep their lists of data files in sidecar files, in <code
+      >_delta_log/_sidecars/</code
+    >. Once a day, the assigned worker deletes sidecar files that no checkpoint uses. It keeps every
+    sidecar file for at least a day. Set <code>delta.enableExpiredLogCleanup</code> to
+    <code>false</code> to keep them all, along with old log entries.
   </p>
   <h3>Orphan files</h3>
   <p>
@@ -235,9 +243,9 @@
     </li>
   </ul>
   <p>
-    Orphan files include files removed from the table and files left behind by failed writes. The
-    assigned worker never deletes a file whose name, or the name of a folder it is in, starts with
-    <code>_</code> or <code>.</code>, such as the files in <code>_delta_log/</code>.
+    Orphan files include files removed from the table and files left behind by failed writes. A file
+    is not an orphan file if its name, or the name of a folder it is in, starts with <code>_</code>
+    or <code>.</code>, such as the files in <code>_delta_log/</code>.
   </p>
   <h3>Compaction</h3>
   <p>

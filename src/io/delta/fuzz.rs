@@ -45,7 +45,7 @@ use crate::format::bytes_text::BytesForm;
 use crate::format::record::RecordView;
 use crate::fuzz::{self, Coverage, Rng};
 use crate::io::delta::fake_store::Fault;
-use crate::io::delta::log::{DeletionVector, FileAction, Name, file_key};
+use crate::io::delta::log::{DeletionVector, FileAction, Name, each_sidecar, file_key};
 use crate::io::parquet::{Chunk, Columns};
 use crate::plan::config::OtherKeys;
 
@@ -243,6 +243,7 @@ const COVERED: &[&str] = &[
     "checkpoint checked",
     "V2 checkpoint checked",
     "sidecar in two checkpoints",
+    "named sidecar kept",
     "log cleaned",
     "files compacted",
     "other deletion vector",
@@ -1823,6 +1824,14 @@ impl Run {
         self.harvest()?;
 
         let after = keys()?;
+        each_sidecar(&self.log, |sidecar| {
+            let key = self.log.path(&checkpoint::sidecar_name(&sidecar.path))?;
+            reach("named sidecar kept");
+            match after.contains(key.as_ref()) {
+                true => Ok(()),
+                false => Err(format!("maintenance deleted {key}, which a checkpoint names")),
+            }
+        })?;
         let maintains = self.changes.maintain_table && self.assigned;
         for key in named
             .iter()

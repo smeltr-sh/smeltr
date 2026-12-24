@@ -37,7 +37,7 @@ use arrow_json::ReaderBuilder;
 use arrow_json::writer::{EncoderOptions, make_encoder};
 use arrow_schema::{ArrowError, DataType as Arrow, Field, FieldRef, Fields, Schema as ArrowSchema};
 use object_store::path::Path;
-use parquet::arrow::ArrowWriter;
+use parquet::arrow::{ArrowSchemaConverter, ArrowWriter, parquet_to_arrow_schema};
 use parquet::basic::Compression;
 use parquet::errors::ParquetError;
 use parquet::file::properties::WriterProperties;
@@ -46,8 +46,8 @@ use serde_json::{Value, json};
 use tokio_util::bytes::Bytes;
 
 use super::log::{
-    Action, Checkpoint, DeletionVector, Entry, FileAction, Live, Log, Metadata, Name, Sidecar, Snapshot, each_since,
-    file_key, last_checkpoint, sidecars, uuid,
+    Action, Checkpoint, DeletionVector, Entry, FileAction, Live, Log, Metadata, Name, Sidecar, Snapshot, each_sidecar,
+    each_since, file_key, last_checkpoint, uuid,
 };
 use super::schema;
 use super::table::{Fit, partition_values};
@@ -213,10 +213,9 @@ pub(crate) fn for_each_live(
     })
 }
 
-/// Calls `each` with every `RecordBatch` of the file actions in the `add` and `remove` columns of the newest
-/// checkpoint of `snapshot`, in the schema `checkpoint_schema` gives: from each of its parts, Parquet or JSON, and,
-/// for a V2 checkpoint, from its sidecars, which list the actions its parts point to. An `add` that has its statistics
-/// only typed has them as JSON too. Err when a part or sidecar cannot be read, or `each` fails.
+/// Calls `each` with every `RecordBatch` of the file actions, the columns `FILES`, of the newest checkpoint of
+/// `snapshot`: from each of its parts, Parquet or JSON, and, for a V2 checkpoint, from its sidecars, which list the
+/// actions its parts point to. An `add` that has its statistics only typed has them as JSON too. Err when a part or sidecar cannot be read, or `each` fails.
 pub(crate) fn for_each_file_batch(
     log: &Log,
     snapshot: &Snapshot,
@@ -518,9 +517,12 @@ impl Sidecars<'_> {
         if size < self.group_bytes as u64 / 4 {
             return Ok(false);
         }
+        let written = ArrowSchemaConverter::new().convert(&self.schema);
+        let read_back = written.and_then(|parquet| parquet_to_arrow_schema(&parquet, None));
+        let read_back = read_back.map_err(|e| format!("the sidecars' schema: {e}"))?;
         let (mut same, mut rows) = (true, 0);
         table::for_each_batch(self.log.objects(), &self.log.path(name)?, size, is_files, |batch| {
-            same = same && batch.schema().fields() == self.schema.fields();
+            same = same && batch.schema().fields() == read_back.fields();
             if same {
                 let kept = filtered(conformed(&batch, schema_of(&FILES))?, keep)?;
                 same = kept.num_rows() == batch.num_rows();
@@ -1029,25 +1031,24 @@ fn retention_ms(metadata: &Metadata, key: &str) -> Result<Option<i64>, String> {
 /// Deletes the sidecars that no checkpoint in the log names, but for those that were less than a day old at the last
 /// midnight UTC, which may belong to a checkpoint still being written
 /// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#metadata-cleanup).
-pub(crate) fn sweep_sidecars(log: &Log, metadata: &Metadata, now: i64) -> Result<(), String> {
-    if metadata.flag("delta.enableExpiredLogCleanup") == Some(false) {
-        return Ok(());
+pub(crate) fn sweep_sidecars(log: &Log, fit: &Fit) -> Result<usize, String> {
+    let Snapshot { protocol, metadata, .. } = fit.snapshot();
+    if !protocol.reads("v2Checkpoint") || metadata.flag("delta.enableExpiredLogCleanup") == Some(false) {
+        return Ok(0);
     }
-    let before = now - now.rem_euclid(DAY_MS) - DAY_MS;
-    let mut old = Vec::new();
-    log.list(Some(SIDECARS), |entry| {
-        if entry.modified < before && entry.name.starts_with(SIDECARS) {
-            old.push(entry.name);
+    let (mut named, mut held) = (HashSet::new(), log.grant());
+    each_sidecar(log, |sidecar| {
+        let key = log.path(&sidecar_name(&sidecar.path))?;
+        let len = key.as_ref().len();
+        if named.insert(key) {
+            log.objects().grow(&mut held, len)?;
         }
-        true
+        Ok(())
     })?;
-    if old.is_empty() {
-        return Ok(());
-    }
-    let named: HashSet<String> = sidecars(log)?.iter().map(|s| sidecar_name(&s.path)).collect();
-    (old.iter())
-        .filter(|name| !named.contains(*name))
-        .try_for_each(|name| log.delete(name))
+    let since_midnight = now_millis().rem_euclid(DAY_MS);
+    // `rem_euclid` never gives a negative number, so the cast to u64 is exact.
+    let before = SystemTime::now() - Duration::from_millis((since_midnight + DAY_MS) as u64);
+    table::sweep(log.objects(), &[log.path(SIDECARS)?], |key| named.contains(key), before)
 }
 
 /// Deletes the log entries that are older than the table's log retention and before the newest checkpoint, as the
@@ -1863,6 +1864,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_full_sidecar_with_typed_statistics_and_partition_values_of_any_type_is_kept() {
+        let (_, log) = table();
+        let mut a1 = add_with(
+            "a1",
+            Some(&json!({"numRecords": 1, "minValues": {"col-n": 1, "col-price": 1.5,
+            "col-at": "2026-01-01T00:00:00.000Z", "col-s": {"col-x": 1}}})),
+        );
+        a1["add"]["partitionValues"] = json!({"col-day": "2026-01-01"});
+        create_typed(&log, &[V2, ("delta.checkpoint.writeStatsAsStruct", "true")], &[a1]);
+        let first = write_split(&log, &load(&log), 1).unwrap();
+        ours(&log, 1, &[]);
+
+        let second = write_split(&log, &load(&log), 1).unwrap();
+
+        let typed = &file_rows(&log, &second)[5]["add"]["stats_parsed"]["minValues"];
+        assert!(typed["col-at"].is_string(), "{typed}");
+        assert_eq!((second.version, second.sidecars), (1, first.sidecars));
+    }
+
+    #[test]
     fn a_sidecar_with_statistics_in_another_form_is_written_again() {
         let (_, log) = table();
         let stats = json!({"numRecords": 1});
@@ -1883,10 +1904,10 @@ pub(crate) mod tests {
     fn a_sidecar_no_checkpoint_names_is_deleted_a_day_after_the_midnight_that_follows_it() {
         let keep_log = ("delta.enableExpiredLogCleanup", "false");
         for (config, days, deleted) in [(&[V2][..], 1, false), (&[V2], 2, true), (&[V2, keep_log], 2, false)] {
-            let (_, log) = table();
+            let (store, log) = table();
             create(&log, config, &["a0"]);
-            let snapshot = load(&log);
-            let checkpoint = write(&log, &snapshot).unwrap();
+            let fit = Fit::of(load(&log)).unwrap();
+            let checkpoint = write(&log, fit.snapshot()).unwrap();
             let theirs = put_parquet(&log, &sidecar_name("theirs.parquet"), &[add("a0")]);
             let lines = [
                 json!({"checkpointMetadata": {"version": 0}}),
@@ -1896,10 +1917,15 @@ pub(crate) mod tests {
             let uuid_named = "00000000000000000000.checkpoint.80a083e8-7026-4e79-81be-64bd76c43a11.json";
             log.put(uuid_named, body.join("\n").into_bytes()).unwrap();
             put_parquet(&log, &sidecar_name("orphan.parquet"), &[add("a0")]);
+            put_parquet(&log, "_sidecars_backup/x.parquet", &[add("a0")]);
+            for name in listing(&log) {
+                store.aged.lock().insert(log.path(&name).unwrap().to_string(), days);
+            }
 
-            sweep_sidecars(&log, &snapshot.metadata, now_millis() + days * DAY_MS).unwrap();
+            assert_eq!(sweep_sidecars(&log, &fit), Ok(deleted as usize));
 
             let left = listing(&log);
+            assert!(left.contains(&"_sidecars_backup/x.parquet".to_string()));
             assert_eq!(
                 !left.contains(&sidecar_name("orphan.parquet")),
                 deleted,
