@@ -2227,7 +2227,7 @@ fn undo_file_in(
         };
         if !did_not_load {
             return Envelope::refused(Refusal::invalid(format!(
-                "{path} reads as objects: undo the changes to each of them instead"
+                "{path} reads as objects: undo the changes to each object instead"
             )));
         }
     }
