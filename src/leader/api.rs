@@ -404,8 +404,8 @@ fn area_configuration() -> Routes<AppState> {
                  patterns and schemas. To replace one of those lists, start from the one here \
                  and change it. Samples and tests are not included. If a file cannot be read, \
                  the answer is 500. `errors` then names the file, and `config` has what is in \
-                 the other files. Do not send an incomplete list back, because the objects \
-                 missing from it are removed.",
+                 the other files. Do not send an incomplete list back, as any missing objects \
+                 will be removed.",
                 config::get_config,
             ),
         )
@@ -418,8 +418,8 @@ fn area_configuration() -> Routes<AppState> {
                  wrong with a file. Its `path` starts with `shared/`, or with `groups/` and the \
                  worker group's ID. To read or repair the file, use \
                  `/api/areas/{area}/files/{path}`. For `groups/east/pipelines/broken.json`, \
-                 `area` is `east` and `path` is `pipelines/broken.json`. You can \
-                 delete the file only if its `deletable` is true.",
+                 `area` is `east` and `path` is `pipelines/broken.json`. You can delete the \
+                 file only if `deletable` is true.",
                 config::get_unreadable,
             ),
         )
@@ -442,7 +442,7 @@ fn area_configuration() -> Routes<AppState> {
             Methods::new().put(
                 "Replace an area's destinations on a branch",
                 "Name a work branch in `branch`. Main cannot be edited directly. Send every \
-                 destination that the area should have, because one that you leave out is \
+                 destination that the area should have; any omitted destinations will be \
                  removed. Start from `config.destinations` in `GET /api/areas/{area}`. The save \
                  goes through even if it breaks something, and `errors` then says what is \
                  broken.",
@@ -454,9 +454,9 @@ fn area_configuration() -> Routes<AppState> {
             Methods::new().put(
                 "Replace an area's grok patterns on a branch",
                 "Name a work branch in `branch`. Main cannot be edited directly. Send every \
-                 pattern that the area should have, because one that you leave out is removed. \
-                 Start from `config.grokPatterns` in `GET /api/areas/{area}`. The save goes \
-                 through even if it breaks something, and `errors` then says what is broken.",
+                 pattern that the area should have; any omitted patterns will be removed. Start \
+                 from `config.grokPatterns` in `GET /api/areas/{area}`. The save goes through \
+                 even if it breaks something, and `errors` then says what is broken.",
                 config::put_grok_patterns,
             ),
         )
@@ -465,8 +465,9 @@ fn area_configuration() -> Routes<AppState> {
             Methods::new().put(
                 "Replace an area's schemas on a branch",
                 "Name a work branch in `branch`. Main cannot be edited directly. Send every \
-                 schema that the area should have, with all its fields, because one that you \
-                 leave out is removed. Start from `config.schemas` in `GET /api/areas/{area}`.",
+                 schema that the area should have, including all its fields; any omitted \
+                 schemas will be removed. Start from `config.schemas` in `GET \
+                 /api/areas/{area}`.",
                 config::put_schemas,
             ),
         )
@@ -475,11 +476,11 @@ fn area_configuration() -> Routes<AppState> {
             Methods::new().put(
                 "Replace an area's lookup tables on a branch",
                 "Name a work branch in `branch`. Main cannot be edited directly. Send every \
-                 table that the area should have, because one that you leave out is removed. \
-                 Start from `config.lookupTables` in `GET /api/areas/{area}`. To replace the \
-                 rows of a `csv` table, send the file's whole text in `contents`. For a new \
-                 `csv` table, also set `path` to an empty string. To use a file you uploaded, \
-                 set `path` to the path that `POST /api/areas/{area}/lookups/upload` returns.",
+                 table that the area should have; any omitted tables will be removed. Start \
+                 from `config.lookupTables` in `GET /api/areas/{area}`. To replace the rows of \
+                 a `csv` table, send the file's whole text in `contents`. For a new `csv` \
+                 table, also set `path` to an empty string. To use a file you uploaded, set \
+                 `path` to the path that `POST /api/areas/{area}/lookups/upload` returns.",
                 config::put_lookup_tables,
             ),
         )
