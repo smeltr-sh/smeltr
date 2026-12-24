@@ -67,7 +67,11 @@
   <ul>
     <li>
       Give the account the <code>manage_index_templates</code> cluster privilege, and the
-      <code>manage</code> and <code>create_doc</code> privileges on the data streams.
+      <code>manage</code> and <code>create_doc</code> privileges on the data streams. If the
+      destination also writes to an existing index, give the account
+      <code>view_index_metadata</code>
+      and
+      <code>create_doc</code> on that index.
     </li>
     <li>
       Check that each pipeline that writes here sets a time in <code>@timestamp</code>. If you send

@@ -402,7 +402,9 @@
           an index template for it. After that, change them in Elasticsearch. The destination adds
           your pipelines' new fields to the data streams it created. It changes no other index or
           data stream. The credential needs the <code>manage_index_templates</code> cluster
-          privilege, and the <code>manage</code> and <code>create_doc</code> privileges on the data streams.
+          privilege, and the <code>manage</code> and <code>create_doc</code> privileges on the data
+          streams. To write to an existing index too, it needs <code>view_index_metadata</code> and
+          <code>create_doc</code> on that index.
         {/snippet}
         <Toggle
           bind:checked={
