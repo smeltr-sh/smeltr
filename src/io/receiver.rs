@@ -690,9 +690,12 @@ impl RawTap for OtlpReceivers {
     }
 }
 
-/// The ports this process serves OTLP on, by address.
-fn otlp_ports() -> &'static Mutex<HashMap<SocketAddr, Weak<OtlpPort>>> {
-    static PORTS: OnceLock<Mutex<HashMap<SocketAddr, Weak<OtlpPort>>>> = OnceLock::new();
+/// The OTLP receivers of each address, and the port that serves them once one is open.
+type OtlpPorts = HashMap<SocketAddr, (Arc<OtlpReceivers>, Weak<OtlpPort>)>;
+
+/// The addresses this process has OTLP receivers on.
+fn otlp_ports() -> &'static Mutex<OtlpPorts> {
+    static PORTS: OnceLock<Mutex<OtlpPorts>> = OnceLock::new();
     PORTS.get_or_init(Default::default)
 }
 
@@ -708,11 +711,12 @@ impl OtlpPort {
         secrets: &HeldSecrets,
     ) -> Result<Joined, IoError> {
         let mut ports = otlp_ports().lock();
-        let port = match ports.get(&config.listen).and_then(Weak::upgrade) {
+        let (receivers, serving) = ports.entry(config.listen).or_default();
+        let port = match serving.upgrade() {
             Some(port) => port,
             None => {
-                let port = Arc::new(OtlpPort::serve(config, tls, secrets)?);
-                ports.insert(config.listen, Arc::downgrade(&port));
+                let port = Arc::new(OtlpPort::serve(config, receivers.clone(), tls, secrets)?);
+                *serving = Arc::downgrade(&port);
                 port
             }
         };
@@ -729,12 +733,16 @@ impl OtlpPort {
         Ok(Joined { port, signal, server })
     }
 
-    fn serve(config: &ReceiverConfig, tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<OtlpPort, IoError> {
+    fn serve(
+        config: &ReceiverConfig,
+        receivers: Arc<OtlpReceivers>,
+        tls: Option<&Tls>,
+        secrets: &HeldSecrets,
+    ) -> Result<OtlpPort, IoError> {
         use axum::routing::{get, post};
 
         let listener = TcpListener::from(bound(config.listens())?);
         let tls = http_tls(tls, secrets)?;
-        let receivers = Arc::new(OtlpReceivers::default());
         let mut router = axum::Router::new().route(HEALTH_PATH, get(otlp_health));
         for signal in [Signal::Logs, Signal::Metrics, Signal::Traces] {
             router = router
@@ -2029,7 +2037,7 @@ fn payload(body: Vec<u8>, content_type: &str) -> Cutter {
     Cutter::Filed(Framed::of(|out| out.push(&body)), Arc::new(filed))
 }
 
-/// Whether every receiver on an OTLP port takes exports, as [`health`] answers for one.
+/// Whether every open receiver on an OTLP port takes exports, as [`health`] answers for one.
 async fn otlp_health(State(receivers): State<Arc<OtlpReceivers>>) -> Response {
     let servers = receivers.servers();
     match servers.iter().find(|s| !s.shared.ready()) {
@@ -3277,12 +3285,15 @@ fn socket(listen: Listen) -> std::io::Result<socket2::Socket> {
 pub(crate) fn refuse_senders(receiver: &ReceiverConfig) {
     let listen = receiver.listens();
     // Held as `OtlpPort::join` holds it, so no port starts on the socket while it is stopped.
-    let ports = otlp_ports().lock();
-    if let (Receiver::Otlp(signal), Some(port)) =
-        (&receiver.receiver, ports.get(&listen.address).and_then(Weak::upgrade))
-    {
-        port.receivers.0.lock().entry(*signal).or_default();
-    } else if let (Transport::Tcp, Some(handed)) = (listen.transport, inherited().lock().get(&listen)) {
+    let mut ports = otlp_ports().lock();
+    if let Receiver::Otlp(signal) = &receiver.receiver {
+        let (receivers, port) = ports.entry(listen.address).or_default();
+        receivers.0.lock().entry(*signal).or_default();
+        if port.strong_count() > 0 {
+            return;
+        }
+    }
+    if let (Transport::Tcp, Some(handed)) = (listen.transport, inherited().lock().get(&listen)) {
         let _ = handed.shutdown(std::net::Shutdown::Read);
     }
 }
@@ -4648,9 +4659,9 @@ mod tests {
         refuse_senders(&metrics);
         let _logs = open(&logs);
         for _ in 0..2 {
-            refuse_senders(&metrics);
             assert_eq!(sent(Signal::Logs), 200);
             assert_eq!(sent(Signal::Metrics), 503, "an exporter sends it again");
+            refuse_senders(&metrics);
         }
         assert_eq!(sent(Signal::Traces), 404, "no receiver takes it");
         let _metrics = open(&metrics);

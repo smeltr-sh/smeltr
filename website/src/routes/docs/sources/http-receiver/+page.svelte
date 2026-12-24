@@ -97,7 +97,8 @@
     <dd>
       Check that the port is open on every worker and that the sender's address reaches them. A
       receiver with <code>trustedAuthorities</code> refuses a connection with no certificate that chains
-      to them.
+      to them. A receiver with a Source error on the Issues page takes no connections until you fix the
+      error.
     </dd>
     <dt><strong>Every request is answered 401</strong></dt>
     <dd>
