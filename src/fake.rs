@@ -1,4 +1,4 @@
-//! In-memory sources and destinations for tests.
+//! In-memory sources and destinations for tests, and a git host.
 //!
 //! Test-only: the crate's unit tests reach it as `crate::fake`, and `tests/harness` compiles this same file as its
 //! own `fake`. The module that holds it must have `io`, `plan` and `sync` as its own items, as the crate root does and

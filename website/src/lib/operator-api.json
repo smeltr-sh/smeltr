@@ -1203,7 +1203,7 @@
     "path": "/api/areas/:area/sources/:id/chart",
     "summary": "Read a source throughput chart",
     "access": "Viewer in this area",
-    "query": "fromMillis=1735689600000&toMillis=1735693200000",
+    "query": "fromMillis=1767052800000&toMillis=1767225600000",
     "note": "Both timestamps are required. Optional windowMillis selects the comparison window."
   },
   {
@@ -1260,7 +1260,7 @@
     "path": "/api/areas/:area/sources/:id/senders/chart",
     "summary": "Read throughput for one sender over a time range",
     "access": "Viewer in this area",
-    "query": "field=host&value=web01&fromMillis=1735689600000&toMillis=1735693200000",
+    "query": "field=host&value=web01&fromMillis=1767052800000&toMillis=1767225600000",
     "note": "Identify the sender by field and value. Optional windowMillis controls the comparison window."
   },
   {
@@ -1531,7 +1531,7 @@
     "path": "/api/series",
     "summary": "Query a metric across a time window",
     "access": "Viewer in at least one area",
-    "query": "metric=smeltr_rows_polled_total&windowMinutes=60",
+    "query": "metric=smeltr_rows_polled_total&windowMinutes=1440",
     "note": "Use a metric name from the catalog. Optional filter takes comma-separated label:value pairs. by groups labels. draw, agoMinutes and utcOffsetMinutes adjust the chart."
   },
   {

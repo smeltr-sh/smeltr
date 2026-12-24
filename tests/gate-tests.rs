@@ -85,12 +85,19 @@ fn start(label: &str) -> Leader {
 
 /// A leader with extra environment set, for the settings an operator can also put in the store.
 fn start_with(label: &str, extra: &[(&str, &str)]) -> Leader {
+    start_over(label, extra, |_| {})
+}
+
+/// [`start_with`], on a data directory that `prepare` fills first.
+fn start_over(label: &str, extra: &[(&str, &str)], prepare: impl Fn(&std::path::Path)) -> Leader {
     let _permit = StartPermit::acquire();
     // Each attempt gets its own directory as well as its own port: a leader that got as far as creating an
     // account wrote one, and a second attempt over the same data prints no password to wait for.
     let mut last = String::new();
     for _ in 0..4 {
-        match serve(&scratch(label), extra) {
+        let dir = scratch(label);
+        prepare(&dir.join("leader"));
+        match serve(&dir, extra) {
             Ok(leader) => return leader,
             Err(said) => {
                 // The port was free when the OS named it and taken by the time the leader bound it. Rare, and
@@ -4792,12 +4799,17 @@ fn only_an_administrator_reads_the_alert_settings() {
     assert_eq!(status, 403, "{body}");
 }
 
-/// The API reference's example body for `method` on `path`.
-fn reference_example(method: &str, path: &str) -> serde_json::Value {
+/// The API reference's entry for `method` on `path`.
+fn reference_operation(method: &str, path: &str) -> serde_json::Value {
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/operator-api.json");
     let operations: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
     let named = |op: &&serde_json::Value| op["method"] == method && op["path"] == path;
-    operations.iter().find(named).expect("the reference has it")["body"].clone()
+    operations.iter().find(named).expect("the reference has it").clone()
+}
+
+/// The API reference's example body for `method` on `path`.
+fn reference_example(method: &str, path: &str) -> serde_json::Value {
+    reference_operation(method, path)["body"].clone()
 }
 
 /// The API reference's example of a saved sample is one the leader saves. A column with its own `value` has it in
@@ -4845,48 +4857,90 @@ const BY_HAND: &[(&str, &str)] = &[
     ("POST /api/settings/updates/check", "only a release build checks"),
 ];
 
+const HOUR: i64 = 3_600_000;
+const DAY: i64 = 24 * HOUR;
+/// How wide a bucket of a source's rows is.
+const BUCKET: i64 = 300_000;
+
+/// The start of 2026, which is when a leader answers in the API reference.
+const START: i64 = 1_767_225_600_000;
+
+/// When a leader answered, and the step its times are rounded to.
+#[derive(Clone, Copy)]
+struct Clock {
+    now: i64,
+    step: i64,
+}
+
+impl Clock {
+    /// To the hour, so what expires in a day shows as a day later, however long the run took.
+    fn now() -> Clock {
+        Clock {
+            now: now_millis(),
+            step: HOUR,
+        }
+    }
+
+    /// The start of the current `step`. A time that a leader takes from its buckets keeps its distance from it.
+    fn begun(step: i64) -> Clock {
+        Clock {
+            now: now_millis().div_euclid(step) * step,
+            step,
+        }
+    }
+
+    /// `millis` as the reference shows it, or `None` if it is not a time near `now`.
+    fn shown(self, millis: i64) -> Option<i64> {
+        // A leader's own authority lasts ten years.
+        let near = -366 * DAY..11 * 366 * DAY;
+        let steps = (millis - self.now + self.step / 2).div_euclid(self.step);
+        near.contains(&(millis - self.now)).then_some(START + steps * self.step)
+    }
+}
+
 /// A leader's `answer` as the API reference shows it: a list keeps its first entry, and what changes from run to run
-/// has a fixed value. `now` is when it answered, which becomes the start of 2026. Each of `stand_ins` is an address the
+/// has a fixed value. Each of `stand_ins` is an address the
 /// reference names, and what stood in for it.
 fn as_an_example(
     leader: &Leader,
     stand_ins: &[(&str, String)],
-    now: i64,
+    clock: Clock,
     answer: &serde_json::Value,
 ) -> serde_json::Value {
     use serde_json::Value;
-    const START: i64 = 1_767_225_600_000;
-    const HOUR: i64 = 3_600_000;
     const HEX: &str = "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2";
-    // To the hour, so what expires in a day is a day on, however long the run took.
-    let moved = |millis: i64| START + (millis - now + HOUR / 2).div_euclid(HOUR) * HOUR;
-    // A leader's own authority lasts ten years.
-    let recent = |millis: &i64| (-366 * 24 * HOUR..11 * 366 * 24 * HOUR).contains(&(millis - now));
     match answer {
         // A log's field is its name and its value.
         Value::Array(pair) if matches!(&pair[..], [Value::String(_), Value::Object(_)]) => answer.clone(),
+        // A chart's point is its time and its rate.
+        Value::Array(pair) if matches!(&pair[..], [Value::Number(_), Value::Number(_)]) => (pair.iter())
+            .map(|one| as_an_example(leader, stand_ins, clock, one))
+            .collect(),
         Value::Array(list) => (list.iter().take(1))
-            .map(|one| as_an_example(leader, stand_ins, now, one))
+            .map(|one| as_an_example(leader, stand_ins, clock, one))
             .collect(),
         Value::Object(fields) => {
             let shown = |(name, value): (&String, &Value)| {
                 let shown = match name.as_str() {
+                    // A stream's key and a sender's value are names.
+                    "key" if fields.contains_key("rows") => value.clone(),
+                    "value" if fields.contains_key("saidNormal") => value.clone(),
                     "csrf" | "key" | "temporaryPassword" | "value" if value.is_string() => "REDACTED".into(),
                     "lastSeenMillisAgo" => 1000.into(),
                     // The lookup file's own date, the same on every run.
                     "buildEpoch" => value.clone(),
                     "id" if value.is_number() => 1.into(),
-                    _ => as_an_example(leader, stand_ins, now, value),
+                    _ => as_an_example(leader, stand_ins, clock, value),
                 };
                 (name.clone(), shown)
             };
             fields.iter().map(shown).collect()
         }
-        Value::Number(number) => match number.as_i64() {
-            Some(millis) if recent(&millis) => moved(millis).into(),
-            Some(seconds) if recent(&seconds.saturating_mul(1000)) => (moved(seconds * 1000) / 1000).into(),
-            _ => answer.clone(),
-        },
+        Value::Number(number) => {
+            let seconds = |n: i64| Some(clock.shown(n.checked_mul(1000)?)? / 1000);
+            let time = number.as_i64().and_then(|n| clock.shown(n).or_else(|| seconds(n)));
+            time.map_or(answer.clone(), Value::from)
+        }
         Value::String(text) => {
             let home = format!(
                 "{}{}",
@@ -4941,9 +4995,9 @@ fn taken(
     answer
 }
 
-/// Enrolls `worker-1`. Returns a function that sends its heartbeat, which reports one warning, and returns the status
-/// the leader answered.
-fn reporting_worker(leader: &Leader, op: &Operator) -> impl Fn() -> u16 {
+/// Enrolls `worker-1`. Returns a function that sends its heartbeat, which reports one warning and `streams`, and
+/// returns the status the leader answered.
+fn reporting_worker(leader: &Leader, op: &Operator, streams: serde_json::Value) -> impl Fn() -> u16 {
     use serde_json::json;
     let made = |path: &str, body| taken(leader, op, "POST", path, Some(body));
     let code = made(
@@ -4955,9 +5009,9 @@ fn reporting_worker(leader: &Leader, op: &Operator) -> impl Fn() -> u16 {
         json!({ "code": code["code"]["value"], "workerId": "worker-1" }),
     );
     let bearer = format!("Bearer {}", enrolled["token"].as_str().unwrap());
-    let beat = json!({ "workerId": "worker-1", "accepts": ["restart", "shutdown"], "threads": [
+    let beat = json!({ "workerId": "worker-1", "smeltrVersion": smeltr::version::VERSION, "accepts": ["restart", "shutdown"], "threads": [
         { "threadId": "t0", "groupId": "east", "partitionsOwned": [], "metrics": [] },
-    ], "groupId": "east", "bootId": 1, "logs": [
+    ], "groupId": "east", "bootId": 1, "streams": streams, "logs": [
         { "seq": 1, "timestampMs": now_millis(), "level": "warn", "class": "pipelines", "type": "source_error",
           "thread": "t0", "message": "source error",
           "fields": [["error", { "kind": "str", "value": "Connection refused" }]] },
@@ -4995,21 +5049,29 @@ impl Exemplar {
     /// Sends the example request of `name` and keeps the answer. `real` gives values for what the example leaves for
     /// the reader to fill in.
     fn example(&mut self, name: &str, real: &[(&str, serde_json::Value)]) {
+        self.example_at(Clock::now(), name, real);
+    }
+
+    /// [`Exemplar::example`], for an answer that is shown by `clock`.
+    fn example_at(&mut self, clock: Clock, name: &str, real: &[(&str, serde_json::Value)]) {
         let (method, path) = name.split_once(' ').unwrap();
-        let body = reference_example(method, path);
-        let body = (!body.is_null()).then(|| {
-            let mut text = body.to_string();
-            for (shown, real) in &self.stand_ins {
-                text = text.replace(shown, real);
-            }
-            let mut body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let operation = reference_operation(method, path);
+        let filled = |text: String| (self.stand_ins.iter()).fold(text, |text, (shown, real)| text.replace(shown, real));
+        let body = (!operation["body"].is_null()).then(|| {
+            let mut body: serde_json::Value = serde_json::from_str(&filled(operation["body"].to_string())).unwrap();
             for (field, real) in real {
                 body[*field] = real.clone();
             }
             body
         });
-        let answer = self.call(method, &path.replace(":name", "rename-logs"), body);
-        let shown = as_an_example(&self.leader, &self.stand_ins, now_millis(), &answer);
+        let query = filled(operation["query"].as_str().unwrap_or_default().into());
+        let at = path
+            .replace(":name", "rename-logs")
+            .replace(":area", "east")
+            .replace(":section", "pipelines")
+            .replace(":id", if path.contains("/sources/") { "events" } else { "parse" });
+        let answer = self.call(method, &format!("{at}?{query}"), body);
+        let shown = as_an_example(&self.leader, &self.stand_ins, clock, &answer);
         self.answers.push((name.into(), shown));
     }
 }
@@ -5057,7 +5119,7 @@ fn tls_examples() -> Vec<(String, serde_json::Value)> {
     ];
     let mut on = Exemplar::new(start_with("reference-tls", &[TLS_ON]), stand_ins);
     // A rotation waits for this worker to have the new authority. With no worker it would end at once.
-    assert_eq!(reporting_worker(&on.leader, &on.op)(), 200);
+    assert_eq!(reporting_worker(&on.leader, &on.op, json!(null))(), 200);
     on.example("POST /api/certificates", &[]);
     on.example("PUT /api/settings/tls", &[]);
     on.example("POST /api/settings/tls/rotation", &[]);
@@ -5065,7 +5127,7 @@ fn tls_examples() -> Vec<(String, serde_json::Value)> {
         |on: &Exemplar| on.call("GET", "/api/settings/tls", None)["rotation"]["incoming"]["fingerprint"].clone();
     on.example("GET /api/settings/tls", &[]);
     let begun = incoming(&on);
-    let in_two_days = now_millis() + 48 * 3_600_000;
+    let in_two_days = now_millis() + 2 * DAY;
     on.example(
         "PUT /api/settings/tls/rotation/deadline",
         &[("incoming", begun.clone()), ("deadlineMillis", in_two_days.into())],
@@ -5079,6 +5141,160 @@ fn tls_examples() -> Vec<(String, serde_json::Value)> {
     let public = json!(["leader.example.com"]);
     on.example("PUT /api/settings/tls/acme", &[("names", public)]);
     on.example("POST /api/settings/tls/acme/order", &[]);
+    on.answers
+}
+
+/// Commits `files` of the group `east` to `branch` of `leader`'s repository.
+fn commit_to_east(leader: &Leader, branch: &str, files: &[(&str, serde_json::Value)]) {
+    use smeltr::leader::git;
+    let repo = git::repo_path(&leader.data_dir);
+    let tip = git::branch_tip(&repo, branch).unwrap();
+    let edits: Vec<_> = (files.iter())
+        .map(|(path, content)| git::FileEdit {
+            path: format!("groups/east/{path}"),
+            content: Some(content.to_string().into_bytes()),
+        })
+        .collect();
+    let author = smeltr::leader::store::Actor::system();
+    git::commit_edits(&repo, branch, &tip, Some(&tip), &edits, "east", &author).unwrap();
+}
+
+/// Writes at least 29 days of rows for the source `events`, 600 in each bucket, and for two of its senders, 60 each.
+/// The last bucket ends an hour from now, so none is missing while the examples are asked for.
+fn weeks_of_rows(data_dir: &std::path::Path) {
+    std::fs::create_dir_all(data_dir).unwrap();
+    let file = data_dir.join("registry.db");
+    drop(smeltr::leader::series::RegistryStore::open(&file).unwrap());
+    let mut store = rusqlite::Connection::open(file).unwrap();
+    let until = now_millis() + HOUR;
+    let since = (until - 29 * DAY).div_euclid(DAY) * DAY;
+    let rows = store.transaction().unwrap();
+    let labels = serde_json::json!([["group", "east"], ["source", "events"], ["worker", "worker-1"]]).to_string();
+    let series = "INSERT INTO series (metric, labels_json, kind) VALUES ('smeltr_rows_polled_total', ?1, 'counter')";
+    rows.execute(series, [&labels]).unwrap();
+    let id = rows.last_insert_rowid();
+    let point = "INSERT INTO series_points (series_id, tier, bucket_ms, value) VALUES (?1, 2, ?2, 600)";
+    for bucket in (since..until).step_by(BUCKET as usize) {
+        rows.execute(point, [id, bucket]).unwrap();
+    }
+    for day in (since..until).step_by(DAY as usize) {
+        let buckets = usize::try_from((until - day).min(DAY) / BUCKET).unwrap();
+        let every: Vec<u8> = (0..36)
+            .map(|byte| (0..8).filter(|bit| byte * 8 + bit < buckets).map(|bit| 1 << bit).sum())
+            .collect();
+        let field = "INSERT INTO sender_fields VALUES ('east', 'events', 'host', ?1, ?2, 0)";
+        rows.execute(field, rusqlite::params![day, every]).unwrap();
+        // A field with one value names no sender.
+        for sender in ["web01", "web02"] {
+            let value = "INSERT INTO sender_values VALUES ('east', 'events', 'host', ?1, ?2, ?3, ?4)";
+            rows.execute(value, rusqlite::params![sender, day, every, vec![60_u8; buckets]])
+                .unwrap();
+        }
+    }
+    rows.commit().unwrap();
+}
+
+/// The examples only a leader whose fleet has run for weeks can answer.
+fn fleet_examples() -> Vec<(String, serde_json::Value)> {
+    use serde_json::json;
+    // A chart has a point for each hour, so the charts are shown as of the start of an hour.
+    let hour = Clock::begun(HOUR);
+    let charted = [START - 2 * DAY, START].map(|shown| (shown, hour.now - START + shown));
+    let stand_ins = charted
+        .map(|(shown, real)| (&*shown.to_string().leak(), real.to_string()))
+        .to_vec();
+    let leader = start_over("reference-fleet", &[], weeks_of_rows);
+    let mut on = Exemplar::new(leader, stand_ins);
+
+    let login = |required: &[&str]| {
+        let fields: Vec<_> = (required.iter())
+            .map(|field| json!({ "field": field, "type": "str", "requirement": "required" }))
+            .collect();
+        json!({ "id": "login", "title": "Login", "fields": fields })
+    };
+    on.call("POST", "/api/branches", Some(json!({ "name": "work" })));
+    let files = [
+        ("system.json", json!({ "version": 6, "name": "East" })),
+        (
+            "sources.json",
+            json!([{
+                "id": "events", "type": "kafka", "brokers": "kafka.example.org:9092", "topics": ["events"],
+                "groupId": "smeltr",
+            }]),
+        ),
+        (
+            "destinations.json",
+            json!([{ "id": "archive", "type": "kafka", "brokers": "kafka.example.org:9092", "defaultTopic": "archive" }]),
+        ),
+        (
+            "routes.json",
+            json!([{ "id": "all", "source": "events", "pipeline": "parse", "deliver": [{ "to": ["archive"] }] }]),
+        ),
+        (
+            "pipelines/parse.json",
+            json!({ "id": "parse", "name": "Parse", "produces": ["login"], "steps": [
+                { "id": "clean", "type": "call", "pipeline": "clean" },
+            ] }),
+        ),
+        (
+            "pipelines/clean.json",
+            json!({ "id": "clean", "name": "Clean", "steps": [
+                { "id": "host", "type": "code", "body": "$.host = \"web01\";" },
+            ] }),
+        ),
+        ("schemas/login.json", login(&["host"])),
+        (
+            "lookup-tables.json",
+            json!([{ "id": "sites", "type": "inline", "headers": ["ip"], "rows": [["192.0.2.1"]] }]),
+        ),
+        ("grok-patterns.json", json!([{ "id": "STATUS", "pattern": "[0-9]+" }])),
+    ];
+    commit_to_east(&on.leader, "work", &files);
+    on.call("POST", "/api/branches/work/open", Some(json!({ "title": "Add East" })));
+    on.call("POST", "/api/branches/work/deploy", Some(json!({ "confirm": true })));
+    on.call("POST", "/api/branches", Some(json!({ "name": "rename-logs" })));
+    commit_to_east(
+        &on.leader,
+        "rename-logs",
+        &[("schemas/login.json", login(&["host", "user"]))],
+    );
+
+    let total = json!({
+        "name": "order.total", "declared": false, "suggested": "f64", "present": 12, "bools": 0, "ints": 2,
+        "floats": 10, "strings": 0, "arrays": 0, "objects": 0, "failed": 0,
+    });
+    let streams = json!({
+        "parsers": [{
+            "source": "events", "route": "all", "pipeline": "parse", "step": "json", "rows": 12, "fields": [total],
+        }],
+        "unmatched": [{ "source": "events", "rows": 7, "keys": [{ "key": "audit", "rows": 7 }] }],
+    });
+    assert_eq!(reporting_worker(&on.leader, &on.op, streams)(), 200);
+    for name in [
+        "GET /api/areas/:area/sources/:id/chart",
+        "GET /api/areas/:area/sources/:id/senders/chart",
+    ] {
+        on.example_at(hour, name, &[]);
+    }
+    on.example_at(Clock::begun(BUCKET), "GET /api/areas/:area/sources/:id/senders", &[]);
+    for name in [
+        "GET /api/areas/:area/:section/:id/connections",
+        "GET /api/areas/:area/pipeline-callers",
+        "GET /api/areas/:area",
+        "GET /api/areas/:area/pipelines",
+        "GET /api/areas/:area/pipelines/:id",
+        "GET /api/areas/:area/pipelines/:id/export/contents",
+        "GET /api/areas/:area/stats",
+        "GET /api/branches/:name/schema-findings",
+        "GET /api/flow",
+        "GET /api/map",
+        "GET /api/map/measurements",
+        "GET /api/series",
+        "GET /api/series/metrics",
+        "GET /api/streams",
+    ] {
+        on.example(name, &[]);
+    }
     on.answers
 }
 
@@ -5235,7 +5451,7 @@ fn the_references_examples_are_what_a_leader_answers() {
         .unwrap();
     let commit = text(&call("GET", "/api/worker-groups", None), "commit");
     let (_, key) = key_for(&leader, &op, &account);
-    let heartbeat = reporting_worker(&leader, &op);
+    let heartbeat = reporting_worker(&leader, &op, json!(null));
     assert_eq!(heartbeat(), 200);
     let code = call("GET", "/api/enrollment-codes", None)["codes"][0].clone();
 
@@ -5261,15 +5477,14 @@ fn the_references_examples_are_what_a_leader_answers() {
     let author = smeltr::leader::store::Actor::system();
     smeltr::leader::git::commit_edits(&repo, broken, &tip, Some(&tip), &edits, "broken", &author).unwrap();
     // A warning the source and one of its senders gave two hours ago, for the examples that mark one.
-    let hour = 3_600_000;
-    let warned = now_millis() - 2 * hour;
+    let warned = now_millis() - 2 * HOUR;
     let history = rusqlite::Connection::open(leader.data_dir.join("registry.db")).unwrap();
     for (fact, object) in [
         ("sourceRowsBelow", "events"),
         ("sender_rows_below", r#"["events","host","web01"]"#),
     ] {
         let subject = json!(["east", object]).to_string();
-        let row = rusqlite::params![fact, subject, warned, warned + hour];
+        let row = rusqlite::params![fact, subject, warned, warned + HOUR];
         let add = "INSERT INTO fact_history (entry, subject, started_ms, ended_ms) VALUES (?1, ?2, ?3, ?4)";
         history.execute(add, row).unwrap();
     }
@@ -5294,7 +5509,6 @@ fn the_references_examples_are_what_a_leader_answers() {
         "/moves",
         "/undo",
         "/:name/deploy",
-        "/stats",
         "/main/diff",
         "/main/deploy",
         "/close",
@@ -5405,7 +5619,7 @@ fn the_references_examples_are_what_a_leader_answers() {
         turn_ended(&leader, &op, &id);
         id
     };
-    let elsewhere = [tls_examples(), git_examples()].concat();
+    let elsewhere = [tls_examples(), git_examples(), fleet_examples()].concat();
     let mut answers = std::collections::BTreeMap::new();
     let mut refused = Vec::new();
     for operation in operations {
@@ -5462,7 +5676,7 @@ fn the_references_examples_are_what_a_leader_answers() {
         // The reference shows an upload's name with a fixed hash, so swap in the name this leader gave it.
         let query = match answers.get("POST /api/areas/:area/lookups/upload") {
             Some(upload) => query.replace(
-                &text(&as_an_example(&leader, &[], 0, upload), "path"),
+                &text(&as_an_example(&leader, &[], Clock::now(), upload), "path"),
                 &text(upload, "path"),
             ),
             None => query.into(),
@@ -5473,9 +5687,8 @@ fn the_references_examples_are_what_a_leader_answers() {
             "/api/areas/:area/lookups/mmdb" => format!("{query}&branch={broken}"),
             _ => query.replace("https%3A%2F%2Fdocs.example.com", &site),
         };
-        // An example that names no branch reads main, where the others have saved nothing. Stats run after a deployment,
-        // so main has something for them.
-        let on = if query.contains("branch=") || !path.starts_with("/api/areas/") || path.ends_with("/stats") {
+        // An example that names no branch reads main, where the others have saved nothing.
+        let on = if query.contains("branch=") || !path.starts_with("/api/areas/") {
             ""
         } else {
             "&branch=rename-logs"
@@ -5505,9 +5718,9 @@ fn the_references_examples_are_what_a_leader_answers() {
         answers.insert(name, answer);
     }
     assert!(refused.is_empty(), "{refused:#?}");
-    let now = now_millis();
+    let clock = Clock::now();
     let examples =
-        (answers.iter()).map(|(name, answer)| (name.clone(), as_an_example(&leader, &stand_ins, now, answer)));
+        (answers.iter()).map(|(name, answer)| (name.clone(), as_an_example(&leader, &stand_ins, clock, answer)));
     crate::website_reference_tests::matches_the_code(
         "api-examples.json",
         examples.chain(elsewhere).collect(),

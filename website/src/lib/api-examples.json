@@ -193,7 +193,14 @@
   "GET /api/areas/:area": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "config": {
-      "destinations": [],
+      "destinations": [
+        {
+          "brokers": "kafka.example.org:9092",
+          "defaultTopic": "archive",
+          "id": "archive",
+          "type": "kafka"
+        }
+      ],
       "grokPatterns": [
         {
           "id": "STATUS",
@@ -214,38 +221,90 @@
           "type": "inline"
         }
       ],
-      "name": "East region",
+      "name": "East",
       "pipelines": [
         {
-          "id": "parse",
-          "name": "Parse",
-          "steps": []
+          "id": "clean",
+          "name": "Clean",
+          "steps": [
+            {
+              "body": "$.host = \"web01\";",
+              "disabled": false,
+              "filter": null,
+              "id": "host",
+              "type": "code"
+            }
+          ]
         }
       ],
-      "routes": [],
+      "routes": [
+        {
+          "condition": null,
+          "deliver": [
+            {
+              "to": [
+                "archive"
+              ]
+            }
+          ],
+          "id": "all",
+          "pipeline": "parse",
+          "source": "events"
+        }
+      ],
       "schemas": [
         {
-          "fields": [],
-          "id": "events",
-          "title": "Events"
+          "fields": [
+            {
+              "field": "host",
+              "requirement": "required",
+              "type": "str"
+            }
+          ],
+          "id": "login",
+          "title": "Login"
         }
       ],
-      "sources": [],
+      "sources": [
+        {
+          "brokers": "kafka.example.org:9092",
+          "groupId": "smeltr",
+          "id": "events",
+          "topics": [
+            "events"
+          ],
+          "type": "kafka"
+        }
+      ],
       "version": 6
     },
     "errors": [],
     "ok": true
   },
   "GET /api/areas/:area/:section/:id/connections": {
-    "downstream": [],
-    "drawnIn": [],
+    "downstream": [
+      {
+        "area": "east",
+        "id": "all",
+        "kind": "route"
+      }
+    ],
+    "drawnIn": [
+      "east"
+    ],
     "errors": [],
     "groups": [
       "east"
     ],
     "iceberg": false,
     "ok": true,
-    "upstream": []
+    "upstream": [
+      {
+        "area": "east",
+        "id": "events",
+        "kind": "source"
+      }
+    ]
   },
   "GET /api/areas/:area/files/*path": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
@@ -296,7 +355,11 @@
     }
   },
   "GET /api/areas/:area/pipeline-callers": {
-    "callers": {},
+    "callers": {
+      "clean": [
+        "parse"
+      ]
+    },
     "errors": [],
     "ok": true
   },
@@ -306,9 +369,17 @@
     "ok": true,
     "pipelines": [
       {
-        "id": "parse",
-        "name": "Parse",
-        "steps": []
+        "id": "clean",
+        "name": "Clean",
+        "steps": [
+          {
+            "body": "$.host = \"web01\";",
+            "disabled": false,
+            "filter": null,
+            "id": "host",
+            "type": "code"
+          }
+        ]
       }
     ]
   },
@@ -319,12 +390,25 @@
     "pipeline": {
       "id": "parse",
       "name": "Parse",
-      "steps": []
+      "produces": [
+        "login"
+      ],
+      "steps": [
+        {
+          "disabled": false,
+          "filter": null,
+          "id": "clean",
+          "pipeline": "clean",
+          "type": "call"
+        }
+      ]
     }
   },
   "GET /api/areas/:area/pipelines/:id/export/contents": {
     "credentials": [],
-    "destinations": [],
+    "destinations": [
+      "archive"
+    ],
     "errors": [],
     "grokPatterns": [],
     "lookupTables": [],
@@ -335,15 +419,19 @@
         "name": "Parse"
       }
     ],
-    "routes": [],
-    "schemas": [],
-    "sources": [],
-    "tests": [
+    "routes": [
       {
-        "id": "parse-test",
-        "sample": "example"
+        "id": "all",
+        "name": "events → Parse"
       }
-    ]
+    ],
+    "schemas": [
+      "login"
+    ],
+    "sources": [
+      "events"
+    ],
+    "tests": []
   },
   "GET /api/areas/:area/samples": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
@@ -383,10 +471,22 @@
   },
   "GET /api/areas/:area/sources/:id/chart": {
     "errors": [],
-    "expected": [],
+    "expected": [
+      {
+        "fromMillis": 1767052800000,
+        "high": 2.6,
+        "low": 1.4,
+        "toMillis": 1767056400000
+      }
+    ],
     "ok": true,
     "pointMillis": 3600000,
-    "points": []
+    "points": [
+      [
+        1767052800000,
+        2.0
+      ]
+    ]
   },
   "GET /api/areas/:area/sources/:id/past": {
     "errors": [],
@@ -406,12 +506,43 @@
     "errors": [],
     "fields": [
       {
-        "added": true,
+        "added": false,
         "checked": true,
         "field": "host",
         "new": false,
-        "pick": null,
-        "senders": []
+        "pick": {
+          "state": "watched",
+          "values": [
+            "web01"
+          ]
+        },
+        "senders": [
+          {
+            "below": false,
+            "expected": [
+              {
+                "fromMillis": 1767139200000,
+                "high": 0.3,
+                "low": 0.1,
+                "toMillis": 1767139500000
+              }
+            ],
+            "high": 0.3,
+            "low": 0.1,
+            "markedBy": null,
+            "now": 0.2,
+            "points": [
+              [
+                1767139200000,
+                0.2
+              ]
+            ],
+            "saidNormal": false,
+            "sinceMillis": null,
+            "value": "web01",
+            "warned": 0
+          }
+        ]
       }
     ],
     "ok": true,
@@ -420,10 +551,22 @@
   },
   "GET /api/areas/:area/sources/:id/senders/chart": {
     "errors": [],
-    "expected": [],
+    "expected": [
+      {
+        "fromMillis": 1767052800000,
+        "high": 0.3,
+        "low": 0.1,
+        "toMillis": 1767056400000
+      }
+    ],
     "ok": true,
     "pointMillis": 3600000,
-    "points": []
+    "points": [
+      [
+        1767052800000,
+        0.2
+      ]
+    ]
   },
   "GET /api/areas/:area/sources/:id/senders/past": {
     "errors": [],
@@ -450,7 +593,14 @@
     "pipeline": {
       "rowsIn": 0.0,
       "rowsOut": 0.0,
-      "steps": []
+      "steps": [
+        {
+          "dropped": 0.0,
+          "errored": 0.0,
+          "micros": 0.0,
+          "step": "host"
+        }
+      ]
     },
     "windowMillis": 3600000
   },
@@ -583,7 +733,14 @@
   },
   "GET /api/branches/:name/schema-findings": {
     "errors": [],
-    "findings": [],
+    "findings": [
+      {
+        "breaks": true,
+        "group": "east",
+        "message": "Login requires `user`; the rows lack it.",
+        "pipeline": "parse"
+      }
+    ],
     "ok": true
   },
   "GET /api/branches/:name/tests": {
@@ -734,7 +891,15 @@
   },
   "GET /api/flow": {
     "errors": [],
-    "normals": [],
+    "normals": [
+      {
+        "group": "east",
+        "high": 2.6,
+        "low": 1.4,
+        "now": 2.0,
+        "subjectId": "events"
+      }
+    ],
     "ok": true
   },
   "GET /api/health": {
@@ -811,32 +976,69 @@
   },
   "GET /api/map": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
-    "delivers": [],
+    "delivers": [
+      {
+        "destination": "archive",
+        "group": "east",
+        "pipeline": "parse",
+        "route": "all"
+      }
+    ],
     "errors": [],
     "exceptions": [],
     "groupErrors": [],
-    "nodes": [],
+    "nodes": [
+      {
+        "authorId": "events",
+        "group": "east",
+        "kind": "source",
+        "name": "events",
+        "shared": false,
+        "system": "kafka",
+        "type": "kafka",
+        "warning": true
+      }
+    ],
     "ok": true,
     "poison": [],
-    "routes": [],
+    "routes": [
+      {
+        "group": "east",
+        "name": "events → Parse",
+        "pipeline": "parse",
+        "route": "all",
+        "source": "events"
+      }
+    ],
     "unmatched": []
   },
   "GET /api/map/measurements": {
     "bucketMillis": 10000,
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
-    "groupWarnings": [
+    "groupWarnings": [],
+    "nodes": [
       {
-        "condition": "groupNotDeployed",
+        "expected": {
+          "high": 2.6,
+          "low": 1.4
+        },
         "group": "east",
-        "message": "worker is heartbeating for group \"east\", but the deployed configuration does not include it; deploy a change adding groups/east/system.json or move the worker to an existing group",
-        "severity": "warning",
-        "sinceMillis": 1767225600000,
-        "subjectId": "worker-1",
-        "subjectKind": "worker"
+        "id": "events",
+        "kind": "source",
+        "warnings": [
+          {
+            "condition": "streamUnrouted",
+            "group": "east",
+            "message": "source events in worker group \"east\": no route took stream audit in the last hour.",
+            "severity": "warning",
+            "sinceMillis": 1767225600000,
+            "subjectId": "events",
+            "subjectKind": "source"
+          }
+        ]
       }
     ],
-    "nodes": [],
     "nowMillis": 1767225600000,
     "ok": true
   },
@@ -913,15 +1115,42 @@
     "counter": true,
     "draw": "perSecond",
     "errors": [],
-    "fromMillis": 1767222000000,
+    "fromMillis": 1767139200000,
     "metric": "smeltr_rows_polled_total",
     "ok": true,
-    "pointMillis": 10000,
-    "series": []
+    "pointMillis": 300000,
+    "series": [
+      {
+        "name": "",
+        "points": [
+          [
+            1767139200000,
+            2.0
+          ]
+        ],
+        "values": []
+      }
+    ]
   },
   "GET /api/series/metrics": {
     "errors": [],
-    "metrics": [],
+    "metrics": [
+      {
+        "counter": true,
+        "labels": {
+          "group": [
+            "east"
+          ],
+          "source": [
+            "events"
+          ],
+          "worker": [
+            "worker-1"
+          ]
+        },
+        "name": "smeltr_rows_polled_total"
+      }
+    ],
     "ok": true
   },
   "GET /api/settings/agent": {
@@ -1137,8 +1366,57 @@
   "GET /api/streams": {
     "errors": [],
     "ok": true,
-    "parsers": [],
-    "unmatched": []
+    "parsers": [
+      {
+        "fields": [
+          {
+            "arrays": 0,
+            "bools": 0,
+            "declared": false,
+            "failed": 0,
+            "firstSeenMs": 1767225600000,
+            "floats": 10,
+            "ints": 2,
+            "lastSeenMs": 1767225600000,
+            "name": "order.total",
+            "objects": 0,
+            "present": 12,
+            "strings": 0,
+            "suggested": "f64",
+            "times": 0
+          }
+        ],
+        "fieldsDropped": 0,
+        "firstSeenMs": 1767225600000,
+        "groupId": "east",
+        "lastSeenMs": 1767225600000,
+        "pipeline": "parse",
+        "route": "all",
+        "rows": 12,
+        "source": "events",
+        "step": "json"
+      }
+    ],
+    "unmatched": [
+      {
+        "firstSeenMs": 1767225600000,
+        "groupId": "east",
+        "keys": [
+          {
+            "condition": "__source.topic == \"audit\"",
+            "firstSeenMs": 1767225600000,
+            "key": "audit",
+            "lastSeenMs": 1767225600000,
+            "recent": true,
+            "rows": 7
+          }
+        ],
+        "keysDropped": 0,
+        "lastSeenMs": 1767225600000,
+        "rows": 7,
+        "source": "events"
+      }
+    ]
   },
   "GET /api/warnings": {
     "errors": [],
@@ -1191,6 +1469,7 @@
             "lastSeenMillisAgo": 1000,
             "metrics": [],
             "partitionsOwned": [],
+            "smeltrVersion": "1.5.1",
             "stopAfterUnreachableSecs": null,
             "threadId": "t0",
             "workerId": "worker-1"

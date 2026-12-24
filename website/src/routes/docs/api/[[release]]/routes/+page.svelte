@@ -71,7 +71,7 @@
     section: 'pipelines',
     id: 'OBJECT_ID',
     name: 'NAME',
-    path: 'pipelines/parse.json',
+    path: 'pipelines/broken.json',
     session: 'SESSION',
     worker_id: 'WORKER_ID',
     key: 'KEY_ID',
