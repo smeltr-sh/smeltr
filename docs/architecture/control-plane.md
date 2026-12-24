@@ -160,14 +160,15 @@ writes the files unsorted. Compacting sorted files merges them, which keeps the
 order without sorting again.
 
 Small files not in the table's sort order (such as files written before the
-order was set, or left unsorted by another writer) are sorted by the rewrite. The
-daily run does this even for one file alone in its partition. A later run merges
-the sorted files. Full-size files are never rewritten, so they stay unsorted.
+order was set, or left unsorted by another writer) are sorted during compaction.
+The daily run does this even if a partition has only one small file. A later run
+merges the sorted files. Full-size files are never rewritten, so they stay
+unsorted.
 
 One commit to an Iceberg table can replace small files in many partitions. The
-run commits each time its new files add up to the target file size. A table of
-many partitions then takes few commits, and a worker that stops loses only the
-rewriting since its last commit.
+run commits each time its new files add up to the target file size. This keeps
+the number of commits low for a table with many partitions. If a worker stops,
+it loses only the work done since its last commit.
 
 Each run reads the table again, and changes nothing in a table this writer does
 not support. The other writers' commits go ahead as before. A table's
