@@ -75,7 +75,7 @@ impl<K: Ord + Copy, C> Pending<K, C> {
             return;
         };
         let keys = self.held.entry(batch).or_default();
-        if keys.last() != Some(&key) {
+        if keys.last() != Some(&key) && !keys.contains(&key) {
             // A record read again: the piece waits for this batch too.
             if piece.finished() {
                 count(&mut self.waiting, &piece.done_by, false);
@@ -240,6 +240,22 @@ mod tests {
         assert!(p.take_in_order().is_empty(), "the first holds the others back");
         p.done(10);
         assert_eq!(p.take_in_order(), [(1, 1), (2, 2), (3, 3)]);
+    }
+
+    /// Rule 1: a batch holds a piece once, even if it takes other pieces' records between that piece's.
+    #[test]
+    fn a_batch_that_goes_back_to_a_piece_holds_it_once() {
+        let mut pending: Pending<u64, ()> = Pending::default();
+        pending.open(1, ());
+        pending.open(2, ());
+        for key in [1, 2, 1] {
+            pending.hold(7, key);
+        }
+        assert_eq!(pending.pieces[&1].batches, 1);
+        pending.end(1);
+        pending.end(2);
+        pending.done(7);
+        assert_eq!(pending.take_each(), [(1, ()), (2, ())]);
     }
 
     /// Rule 5: each on its own, a finished piece is taken whatever is open before it.
