@@ -1106,7 +1106,7 @@ fn fits(snapshot: &Snapshot) -> Result<(), String> {
         let value = metadata.property(key).unwrap_or(default);
         if !value.eq_ignore_ascii_case(default) {
             return Err(format!(
-                "the table sets {key} to {value}, and this writer's checkpoints keep stats as JSON only"
+                "the table sets {key} to {value}; checkpoints support JSON statistics only"
             ));
         }
     }
@@ -1151,7 +1151,7 @@ fn mapping(protocol: &Protocol, metadata: &Metadata) -> Result<Mapping, String> 
             };
             Ok(Mapping::Name { max_column_id, iceberg })
         }
-        other => Err(format!("the table maps columns by {other}, which this writer does not")),
+        other => Err(format!("column mapping mode {other} is not supported")),
     }
 }
 
@@ -2053,7 +2053,7 @@ mod tests {
             configured("delta.columnMapping.mode", "Name")(a);
         })
         .refused(&record, &[]);
-        assert!(why.contains("maps columns by Name"), "{why}");
+        assert!(why.contains("column mapping mode Name is not supported"), "{why}");
         let why =
             table_with(&record, &[], configured("delta.checkpoint.writeStatsAsStruct", "true")).refused(&record, &[]);
         assert!(why.contains("writeStatsAsStruct to true"), "{why}");
