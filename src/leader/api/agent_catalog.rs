@@ -910,6 +910,8 @@ mod routes;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     /// The catalog entry names the hits a search answers with. A string cannot be built from the constant, so this
@@ -924,21 +926,187 @@ mod tests {
         assert!(route.what.contains(&hits), "{}", route.what);
     }
 
-    /// How many operator routes are registered outside the route list. A new route goes on the list, so this only falls.
-    const NOT_LISTED: usize = 160;
+    /// The routes still registered outside the route list. A route that moves onto the list leaves this one, and no
+    /// route is added to this one.
+    const NOT_LISTED: &[&str] = &[
+        "GET /api/accounts",
+        "POST /api/accounts",
+        "DELETE /api/accounts/{id}",
+        "PATCH /api/accounts/{id}",
+        "POST /api/accounts/{id}/keys",
+        "DELETE /api/accounts/{id}/keys/{key}",
+        "POST /api/accounts/{id}/reset-password",
+        "POST /api/accounts/{id}/revoke-sessions",
+        "GET /api/agent/conversations",
+        "POST /api/agent/conversations",
+        "DELETE /api/agent/conversations/{id}",
+        "GET /api/agent/conversations/{id}",
+        "POST /api/agent/conversations/{id}/context",
+        "POST /api/agent/conversations/{id}/messages",
+        "POST /api/agent/conversations/{id}/stop",
+        "GET /api/agent/models",
+        "GET /api/agent/web-page",
+        "GET /api/areas/{area}",
+        "PUT /api/areas/{area}/destinations",
+        "DELETE /api/areas/{area}/files/{*path}",
+        "GET /api/areas/{area}/files/{*path}",
+        "PUT /api/areas/{area}/files/{*path}",
+        "PUT /api/areas/{area}/grok-patterns",
+        "POST /api/areas/{area}/imports",
+        "PUT /api/areas/{area}/lookups",
+        "GET /api/areas/{area}/lookups/columns",
+        "GET /api/areas/{area}/lookups/file",
+        "GET /api/areas/{area}/lookups/mmdb",
+        "POST /api/areas/{area}/lookups/upload",
+        "POST /api/areas/{area}/moves",
+        "GET /api/areas/{area}/pipeline-callers",
+        "GET /api/areas/{area}/pipelines",
+        "DELETE /api/areas/{area}/pipelines/{id}",
+        "GET /api/areas/{area}/pipelines/{id}/export",
+        "GET /api/areas/{area}/pipelines/{id}/export/contents",
+        "POST /api/areas/{area}/preview/imports",
+        "POST /api/areas/{area}/preview/moves",
+        "POST /api/areas/{area}/preview/pipeline",
+        "POST /api/areas/{area}/preview/routes",
+        "POST /api/areas/{area}/preview/schema-import",
+        "GET /api/areas/{area}/samples",
+        "POST /api/areas/{area}/samples",
+        "DELETE /api/areas/{area}/samples/{id}",
+        "GET /api/areas/{area}/samples/{id}",
+        "PUT /api/areas/{area}/samples/{id}",
+        "PUT /api/areas/{area}/schemas",
+        "PUT /api/areas/{area}/sources-and-routes",
+        "GET /api/areas/{area}/sources/{id}/chart",
+        "POST /api/areas/{area}/sources/{id}/mark",
+        "GET /api/areas/{area}/sources/{id}/past",
+        "PUT /api/areas/{area}/sources/{id}/preset",
+        "POST /api/areas/{area}/sources/{id}/reset-history",
+        "GET /api/areas/{area}/sources/{id}/senders",
+        "GET /api/areas/{area}/sources/{id}/senders/chart",
+        "PUT /api/areas/{area}/sources/{id}/senders/fields",
+        "POST /api/areas/{area}/sources/{id}/senders/mark",
+        "GET /api/areas/{area}/sources/{id}/senders/past",
+        "GET /api/areas/{area}/stats",
+        "POST /api/areas/{area}/test-runs",
+        "GET /api/areas/{area}/tests",
+        "DELETE /api/areas/{area}/tests/{id}",
+        "GET /api/areas/{area}/tests/{id}",
+        "PUT /api/areas/{area}/tests/{id}",
+        "POST /api/areas/{area}/undo",
+        "GET /api/areas/{area}/unreadable",
+        "GET /api/areas/{area}/{section}/{id}/connections",
+        "POST /api/auth/login",
+        "GET /api/auth/oidc",
+        "PUT /api/auth/password",
+        "DELETE /api/auth/session",
+        "GET /api/auth/session",
+        "POST /api/auth/session/activity",
+        "DELETE /api/branches/{name}",
+        "PATCH /api/branches/{name}",
+        "POST /api/branches/{name}/bring-current",
+        "POST /api/branches/{name}/close",
+        "POST /api/branches/{name}/comments",
+        "POST /api/branches/{name}/deploy",
+        "GET /api/branches/{name}/diff",
+        "POST /api/branches/{name}/open",
+        "POST /api/branches/{name}/overwrite",
+        "POST /api/branches/{name}/reviews",
+        "GET /api/branches/{name}/schema-findings",
+        "POST /api/branches/{name}/test-runs",
+        "GET /api/branches/{name}/tests",
+        "POST /api/branches/{name}/threads/{id}",
+        "GET /api/branches/{name}/timeline",
+        "POST /api/captures",
+        "GET /api/captures/mine",
+        "POST /api/captures/paste",
+        "DELETE /api/captures/{session}",
+        "GET /api/captures/{session}",
+        "GET /api/captures/{session}/records",
+        "POST /api/captures/{session}/stop",
+        "GET /api/certificates",
+        "POST /api/certificates",
+        "PUT /api/certificates/{name}",
+        "GET /api/docs",
+        "GET /api/docs/page",
+        "POST /api/main/deploy",
+        "GET /api/main/diff",
+        "GET /api/main/history",
+        "GET /api/me/agent-instructions",
+        "PUT /api/me/agent-instructions",
+        "GET /api/me/agent-permissions",
+        "PUT /api/me/agent-permissions",
+        "POST /api/preview/certificate",
+        "POST /api/preview/format",
+        "POST /api/preview/line-breaker",
+        "POST /api/preview/onboard",
+        "POST /api/preview/schema-export",
+        "POST /api/preview/schema-read",
+        "GET /api/preview/schema-standards",
+        "POST /api/preview/sql",
+        "GET /api/roles",
+        "DELETE /api/roles/{name}",
+        "PUT /api/roles/{name}",
+        "GET /api/secrets",
+        "POST /api/secrets",
+        "DELETE /api/secrets/{name}",
+        "POST /api/secrets/{name}/references",
+        "POST /api/secrets/{name}/verify",
+        "POST /api/secrets/{name}/versions",
+        "DELETE /api/secrets/{name}/versions/{version}",
+        "GET /api/settings/agent",
+        "PUT /api/settings/agent",
+        "GET /api/settings/alerts",
+        "PUT /api/settings/alerts/channels",
+        "PUT /api/settings/alerts/mail",
+        "POST /api/settings/alerts/test",
+        "GET /api/settings/encryption-key",
+        "POST /api/settings/encryption-key/regenerate",
+        "GET /api/settings/git-remote",
+        "PUT /api/settings/git-remote",
+        "POST /api/settings/git-remote/sync",
+        "GET /api/settings/log-levels",
+        "PUT /api/settings/log-levels",
+        "GET /api/settings/oidc",
+        "PUT /api/settings/oidc",
+        "GET /api/settings/sessions",
+        "PUT /api/settings/sessions",
+        "GET /api/settings/tls",
+        "PUT /api/settings/tls",
+        "GET /api/settings/tls/acme",
+        "PUT /api/settings/tls/acme",
+        "POST /api/settings/tls/acme/order",
+        "DELETE /api/settings/tls/rotation",
+        "POST /api/settings/tls/rotation",
+        "POST /api/settings/tls/rotation/cutover",
+        "PUT /api/settings/tls/rotation/deadline",
+        "GET /api/settings/updates",
+        "PUT /api/settings/updates",
+        "POST /api/settings/updates/check",
+        "GET /api/settings/workers",
+        "PUT /api/settings/workers",
+        "GET /api/worker-groups",
+        "POST /api/worker-groups",
+        "DELETE /api/worker-groups/{id}",
+        "PUT /api/worker-groups/{id}",
+        "PUT /api/worker-groups/{id}/hue",
+    ];
 
     #[test]
     fn a_new_route_goes_on_the_route_list() {
         let listed = listed_routes();
         let on_the_list = |method: &str, path: &str| listed.iter().any(|route| route.is(method, path));
-        let not_listed = (routes::registered().iter())
+        let not_listed: BTreeSet<String> = (routes::registered().iter())
             .filter(|(method, path)| !path.starts_with("/api/worker/") && !on_the_list(method, path))
-            .count();
-        assert_eq!(
-            not_listed, NOT_LISTED,
-            "operator routes registered outside the route list. Put a new route on the list (`api::listed_routes`). \
-             When a route moves onto it, lower NOT_LISTED."
+            .map(|(method, path)| format!("{method} {path}"))
+            .collect();
+        let expected: BTreeSet<String> = NOT_LISTED.iter().map(ToString::to_string).collect();
+        let new: Vec<_> = not_listed.difference(&expected).collect();
+        assert!(
+            new.is_empty(),
+            "put these on the route list (`api::listed_routes`): {new:#?}"
         );
+        let moved: Vec<_> = expected.difference(&not_listed).collect();
+        assert!(moved.is_empty(), "take these out of NOT_LISTED: {moved:#?}");
     }
 
     #[test]

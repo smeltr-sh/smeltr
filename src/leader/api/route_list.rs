@@ -1,5 +1,5 @@
-//! The route list: each operator route and public route registered once, with what it does and the types its handler
-//! takes and answers.
+//! The route list, for the routes under `/api/` outside `/api/worker/`: each route on it is registered once, with what
+//! it does and the types its handler takes and answers.
 //!
 //! ```mermaid
 //! flowchart LR
