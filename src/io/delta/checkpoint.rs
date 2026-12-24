@@ -486,8 +486,8 @@ fn typed_partition_values(adds: &StructArray, partitions: &Fields) -> Result<Arr
     )))
 }
 
-/// The statistics of each of `adds` as `field`. A statistic that cannot be read as its column's type is null, and so are
-/// all of an add's when they are no JSON.
+/// The statistics of each of `adds` as `field`. A statistic that cannot be read as its column's type is null. All of an
+/// add's statistics are null when they are not JSON.
 fn typed_stats(adds: &StructArray, field: &FieldRef) -> Result<ArrayRef, String> {
     let texts = adds
         .column_by_name("stats")
@@ -574,7 +574,7 @@ impl Rows {
 }
 
 /// `rows`, each a JSON object, as columns of `schema`. A key `schema` does not name is left out. A value that cannot be
-/// read as its column's type is null when `lenient`, and Err otherwise.
+/// read as its column's type is null when `lenient`, and is an Err otherwise.
 fn from_json(rows: &[String], schema: Arc<ArrowSchema>, lenient: bool) -> Result<RecordBatch, String> {
     let wrong = |e: ArrowError| format!("an action is not what the protocol says it is: {e}");
     if rows.is_empty() {
