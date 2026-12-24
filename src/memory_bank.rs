@@ -377,8 +377,19 @@ impl MemoryGrant {
     /// # Panics
     /// When `claim` is of another account.
     pub(crate) fn try_grow_from(&mut self, claim: Option<&mut Claim>, bytes: usize) -> Result<(), Refused> {
+        self.take_from(claim, bytes, Some(self.id))
+    }
+
+    /// Takes `bytes` more whole, as [`MemoryGrant::try_add`] does, using what `claim` was granted first. It refuses and
+    /// panics as [`MemoryGrant::try_grow_from`] does.
+    pub(crate) fn try_add_from(&mut self, claim: Option<&mut Claim>, bytes: usize) -> Result<(), Refused> {
+        self.take_from(claim, bytes, None)
+    }
+
+    /// Takes `bytes` more as [`MemoryGrant::take`] does, taking what `claim` was granted first.
+    fn take_from(&mut self, claim: Option<&mut Claim>, bytes: usize, turn: Option<u64>) -> Result<(), Refused> {
         let from_room = claim.as_ref().map_or(0, |claim| bytes.min(claim.room.bytes()));
-        if !self.try_grow(bytes - from_room)? {
+        if !self.take(bytes - from_room, turn)? {
             return Err(Refused::NoRoom {
                 need: self.bytes() + bytes,
             });
@@ -425,13 +436,7 @@ impl MemoryGrant {
     /// did; `false` takes nothing. It holds no turn, so grants that grow piece by piece for as long as they are held
     /// grow side by side.
     pub(crate) fn try_add(&mut self, bytes: usize) -> Result<bool, TooLarge> {
-        Ok(match self.account.try_take(bytes)? {
-            Some(more) => {
-                self.join(more);
-                true
-            }
-            None => false,
-        })
+        self.take(bytes, None)
     }
 
     /// Takes `bytes` more, as [`MemoryGrant::try_add`] does. Err says why it cannot: the bank has no room now, or never
@@ -687,6 +692,11 @@ mod tests {
         }
         assert_eq!((a.bytes(), b.bytes(), bank.borrowed()), (30, 30, 60));
         assert!(!a.try_add(41).unwrap(), "nor more than the bank has left");
+        assert_eq!(
+            a.try_add(71),
+            Err(TooLarge { bytes: 101, most: 100 }),
+            "never room for all it would hold"
+        );
         drop(a);
         assert_eq!(bank.borrowed(), 30, "a gives back all it added");
     }
