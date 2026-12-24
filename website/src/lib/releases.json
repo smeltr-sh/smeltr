@@ -277,7 +277,7 @@
             "prs": [1868]
           },
           {
-            "text": "You can now change how a worker shares its memory between sources, destinations and table maintenance. Set `worker.runtime.sources_weight`, `worker.runtime.destinations_weight` or `worker.runtime.maintenance_weight` in the worker's startup settings. Raise a weight to give that part more memory, and the others less. If you set no weights, nothing changes.",
+            "text": "You can now change how a worker shares its memory between sources, destinations and table maintenance. Set `worker.runtime.sources_weight`, `worker.runtime.destinations_weight` or `worker.runtime.maintenance_weight` in the worker's startup settings. Raise a weight to give that part more memory, and the others less. Each weight is 1 by default.",
             "prs": [1878]
           },
           {
