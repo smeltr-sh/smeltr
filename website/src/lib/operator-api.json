@@ -930,7 +930,7 @@
     "path": "/api/areas/:area/lookups/columns",
     "summary": "Discover lookup columns and inferred types",
     "access": "Viewer in this area",
-    "query": "path=lookups/sites.csv&type=csv",
+    "query": "path=lookups/3b47dd3c7c5252e5-sites.csv&type=csv",
     "note": "Required type is csv or mmdb. Optional delimiter selects the CSV separator. Optional branch selects a work branch. Use at for a specific commit."
   },
   {
@@ -939,7 +939,7 @@
     "path": "/api/areas/:area/lookups/file",
     "summary": "Read a UTF-8 CSV lookup and its revision",
     "access": "Viewer in this area",
-    "query": "path=lookups/sites.csv",
+    "query": "path=lookups/3b47dd3c7c5252e5-sites.csv",
     "note": "Use a path under lookups/. Optional branch selects a work branch. Use at for a specific commit."
   },
   {
@@ -1730,7 +1730,7 @@
     "path": "/api/branches/:name/diff",
     "summary": "Compare a branch with its base",
     "access": "Viewer in affected areas",
-    "query": "path=shared%2Fpipelines%2Fparse.json",
+    "query": "path=groups%2Feast%2Fpipelines%2Fparse.json",
     "note": "Omit path to return the entire change."
   },
   {

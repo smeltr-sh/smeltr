@@ -4744,16 +4744,7 @@ const BY_HAND: &[(&str, &str)] = &[
     ("GET /api/docs/page", "a build for the tests holds no docs"),
     ("GET /api/logs", "a leader's warnings depend on its build"),
     ("GET /api/system", "only a release build has a release"),
-    (
-        "POST /api/areas/:area/sources/:id/mark",
-        "needs a warning of the past year",
-    ),
-    (
-        "POST /api/areas/:area/sources/:id/senders/mark",
-        "needs a warning of the past year",
-    ),
     ("POST /api/branches/:name/overwrite", "needs a git remote"),
-    ("POST /api/certificates", "needs a leader that serves TLS"),
     (
         "POST /api/settings/encryption-key/regenerate",
         "needs a lost encryption key",
@@ -4761,7 +4752,6 @@ const BY_HAND: &[(&str, &str)] = &[
     ("POST /api/settings/alerts/test", "calls a mail server"),
     ("POST /api/settings/git-remote/sync", "calls a git remote"),
     ("POST /api/settings/tls/acme/order", "calls a certificate authority"),
-    ("POST /api/settings/tls/rotation", "needs a leader that serves TLS"),
     (
         "POST /api/settings/tls/rotation/cutover",
         "needs a leader that serves TLS",
@@ -4773,12 +4763,29 @@ const BY_HAND: &[(&str, &str)] = &[
     ("PUT /api/settings/agent", "calls a model provider"),
     ("PUT /api/settings/git-remote", "calls a git remote"),
     ("PUT /api/settings/oidc", "calls an identity provider"),
-    ("PUT /api/settings/tls", "needs a leader that serves TLS"),
     ("PUT /api/settings/tls/acme", "calls a certificate authority"),
     (
         "PUT /api/settings/tls/rotation/deadline",
         "needs a leader that serves TLS",
     ),
+];
+
+/// More examples written by hand. The test still sends their requests, and checks that the leader refuses each with this
+/// status and message.
+const REFUSED: &[(&str, u16, &str)] = &[
+    (
+        "POST /api/areas/:area/sources/:id/mark",
+        404,
+        "no warning of the past year",
+    ),
+    (
+        "POST /api/areas/:area/sources/:id/senders/mark",
+        404,
+        "no warning of the past year",
+    ),
+    ("POST /api/certificates", 409, "serves plain HTTP"),
+    ("PUT /api/settings/tls", 409, "does not serve TLS itself"),
+    ("POST /api/settings/tls/rotation", 409, "does not serve TLS itself"),
 ];
 
 /// A leader's `answer` as the API reference shows it: a list keeps its first entry, and what changes from run to run
@@ -4902,11 +4909,11 @@ fn the_references_examples_are_what_a_leader_answers() {
     // A change of its own to deploy, since the examples close the other one.
     made(
         "/api/worker-groups?branch=work",
-        json!({ "id": "west", "name": "West" }),
+        json!({ "id": "east", "name": "East" }),
     );
     let parse = json!({ "id": "parse", "name": "Parse", "steps": [] });
-    call("PUT", "/api/areas/west/pipelines/parse?branch=work", Some(parse));
-    made("/api/branches/work/open", json!({ "title": "Add West" }));
+    call("PUT", "/api/areas/east/pipelines/parse?branch=work", Some(parse));
+    made("/api/branches/work/open", json!({ "title": "Add East" }));
     made("/api/branches/work/comments", json!({ "body": "Why?" }));
     let timeline = call("GET", "/api/branches/work/timeline", None);
     let comment = (timeline["events"].as_array().unwrap().iter())
@@ -4914,7 +4921,7 @@ fn the_references_examples_are_what_a_leader_answers() {
         .unwrap();
     let commit = text(&call("GET", "/api/worker-groups", None), "commit");
     let (_, key) = key_for(&leader, &op, &account);
-    // A worker that has reported once.
+    // A worker that has reported.
     let code = made(
         "/api/enrollment-codes",
         json!({ "kind": "permanent", "maxUses": 1, "lifetimeHours": 1 }),
@@ -4925,16 +4932,13 @@ fn the_references_examples_are_what_a_leader_answers() {
     );
     let bearer = format!("Bearer {}", text(&enrolled, "token"));
     let beat = json!({ "workerId": "worker-1", "accepts": ["restart", "shutdown"], "threads": [
-        { "threadId": "t0", "groupId": "west", "partitionsOwned": [], "metrics": [] },
+        { "threadId": "t0", "groupId": "east", "partitionsOwned": [], "metrics": [] },
     ] });
-    let (status, _) = with_headers(
-        &leader,
-        &[("authorization", &bearer)],
-        "POST",
-        "/api/worker/heartbeat",
-        Some(beat),
-    );
-    assert_eq!(status, 200);
+    let heartbeat = || {
+        let bearer = [("authorization", bearer.as_str())];
+        with_headers(&leader, &bearer, "POST", "/api/worker/heartbeat", Some(beat.clone())).0
+    };
+    assert_eq!(heartbeat(), 200);
 
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/operator-api.json");
     let mut operations: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
@@ -4979,7 +4983,8 @@ fn the_references_examples_are_what_a_leader_answers() {
             place(&made_first).filter(|_| !read).unwrap_or(made_first.len()),
         )
     });
-    for (by_hand, _) in BY_HAND {
+    let by_hand = BY_HAND.iter().map(|(name, _)| name);
+    for by_hand in by_hand.chain(REFUSED.iter().map(|(name, ..)| name)) {
         let (method, path) = by_hand.split_once(' ').unwrap();
         let named = operations
             .iter()
@@ -5034,11 +5039,11 @@ fn the_references_examples_are_what_a_leader_answers() {
     };
     // Saving a capture as a sample ends it, and pasting records ends the one before, so each example gets its own.
     let captured = || {
-        let records = json!({ "group": "west", "records": [{ "_raw": "test" }] });
+        let records = json!({ "group": "east", "records": [{ "_raw": "test" }] });
         text(&made("/api/captures/paste", records)["capture"], "session")
     };
     let export = ureq::get(format!(
-        "{}/api/areas/west/pipelines/parse/export?branch=work",
+        "{}/api/areas/east/pipelines/parse/export?branch=work",
         leader.base
     ))
     .header("cookie", &op.session.cookie)
@@ -5083,12 +5088,8 @@ fn the_references_examples_are_what_a_leader_answers() {
             "/api/certificates/:name" => "collector",
             _ => "token",
         };
-        let area = match path.rsplit('/').next() {
-            // The pipeline is in shared by then.
-            Some("undo") => "shared",
-            Some("stats") => "west",
-            _ => "east",
-        };
+        // The pipeline is in shared by then.
+        let area = if path.ends_with("/undo") { "shared" } else { "east" };
         let mut at = path
             .replace(":area", area)
             .replace(":id", &id)
@@ -5105,14 +5106,15 @@ fn the_references_examples_are_what_a_leader_answers() {
         if let Some(capture) = body.as_mut().and_then(|body| body.get_mut("capture")) {
             *capture = captured().into();
         }
-        // An upload is named for what it contains.
-        let sites = answers
-            .get("POST /api/areas/:area/lookups/upload")
-            .map(|answer| text(answer, "path"));
-        let query = query.replace("lookups/sites.csv", sites.as_deref().unwrap_or_default());
+        // The reference shows an upload's name with a fixed hash, so swap in the name this leader gave it.
+        let query = match answers.get("POST /api/areas/:area/lookups/upload") {
+            Some(upload) => query.replace(&text(&as_an_example(&leader, 0, upload), "path"), &text(upload, "path")),
+            None => query.into(),
+        };
         let query = query.replace("OLD_REV", &commit).replace("NEW_REV", "main");
-        // An example that names no branch reads main, where the others have saved nothing.
-        let on = if query.contains("branch=") || !path.starts_with("/api/areas/") || area == "west" {
+        // An example that names no branch reads main, where the others have saved nothing. Stats run after a deployment,
+        // so main has something for them.
+        let on = if query.contains("branch=") || !path.starts_with("/api/areas/") || path.ends_with("/stats") {
             ""
         } else {
             "&branch=rename-logs"
@@ -5120,14 +5122,21 @@ fn the_references_examples_are_what_a_leader_answers() {
         let at = format!("{at}?{query}{on}");
         let answers_part = "--cut\r\nContent-Disposition: form-data; name=\"answers\"\r\n\r\n{}\r\n";
         let decided = if operation["answers"] == true { answers_part } else { "" };
+        // However long the run takes, no answer calls the worker silent.
+        heartbeat();
         let (status, answer) = match operation["file"].as_str() {
             Some(file) if file.ends_with(".zip") => uploaded(&at, decided, file, &export),
             Some(file) => uploaded(&at, decided, file, b"ip,site\n192.0.2.1,Lyon\n"),
             None if path == "/api/auth/password" => leader.put_as(&changing, &at, body.unwrap()),
             None => with_headers(&leader, &headers, method, &at, body),
         };
+        let message = answer["errors"][0]["message"].as_str().unwrap_or_default();
+        if let Some((_, code, why)) = REFUSED.iter().find(|(refused, ..)| *refused == name) {
+            assert!(status == *code && message.contains(why), "{name}: {status} {answer}");
+            continue;
+        }
         if !(200..300).contains(&status) || answer["ok"] == false {
-            refused.push(format!("{name}: {status} {}", answer["errors"][0]["message"]));
+            refused.push(format!("{name}: {status} {message}"));
         }
         answers.insert(name, answer);
     }

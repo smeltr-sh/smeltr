@@ -350,7 +350,7 @@
   "GET /api/areas/:area/stats": {
     "bucketMillis": 10000,
     "errors": [],
-    "group": "west",
+    "group": "east",
     "id": "parse",
     "kind": "pipeline",
     "nowMillis": 1767225600000,
@@ -471,9 +471,16 @@
     "ok": true
   },
   "GET /api/branches/:name/diff": {
-    "diff": "",
+    "diff": "diff --git a/groups/east/pipelines/parse.json b/groups/east/pipelines/parse.json\n@@ -0,0 +1,5 @@\n+{\n+  \"id\": \"parse\",\n+  \"name\": \"Parse\",\n+  \"steps\": []\n+}\n\\ No newline at end of file\n",
     "errors": [],
-    "files": [],
+    "files": [
+      {
+        "added": 5,
+        "path": "groups/east/pipelines/parse.json",
+        "removed": 0,
+        "status": "A"
+      }
+    ],
     "ok": true
   },
   "GET /api/branches/:name/schema-findings": {
@@ -640,7 +647,7 @@
       {
         "authorityExpiresMillis": null,
         "commit": null,
-        "groupId": "west",
+        "groupId": "east",
         "kind": null,
         "lastSeenMillisAgo": 1000,
         "metrics": [],
@@ -652,12 +659,12 @@
     ]
   },
   "GET /api/main/diff": {
-    "diff": "diff --git a/groups/west/system.json b/groups/west/system.json\n@@ -0,0 +1,4 @@\n+{\n+  \"version\": 6,\n+  \"name\": \"West\"\n+}\n\\ No newline at end of file\ndiff --git a/groups/west/pipelines/parse.json b/groups/west/pipelines/parse.json\n@@ -0,0 +1,5 @@\n+{\n+  \"id\": \"parse\",\n+  \"name\": \"Parse\",\n+  \"steps\": []\n+}\n\\ No newline at end of file\n",
+    "diff": "diff --git a/groups/east/system.json b/groups/east/system.json\n@@ -0,0 +1,4 @@\n+{\n+  \"version\": 6,\n+  \"name\": \"East\"\n+}\n\\ No newline at end of file\ndiff --git a/groups/east/pipelines/parse.json b/groups/east/pipelines/parse.json\n@@ -0,0 +1,5 @@\n+{\n+  \"id\": \"parse\",\n+  \"name\": \"Parse\",\n+  \"steps\": []\n+}\n\\ No newline at end of file\n",
     "errors": [],
     "files": [
       {
         "added": 4,
-        "path": "groups/west/system.json",
+        "path": "groups/east/system.json",
         "removed": 0,
         "status": "A"
       }
@@ -700,8 +707,8 @@
     "groupWarnings": [
       {
         "condition": "groupNotDeployed",
-        "group": "west",
-        "message": "worker is heartbeating for group \"west\", but what is deployed holds no configuration for it; configure and deploy a change that adds groups/west/system.json, or move the worker to a group that exists",
+        "group": "east",
+        "message": "worker is heartbeating for group \"east\", but what is deployed holds no configuration for it; configure and deploy a change that adds groups/east/system.json, or move the worker to a group that exists",
         "severity": "warning",
         "sinceMillis": 1767225600000,
         "subjectId": "worker-1",
@@ -979,8 +986,8 @@
     "warnings": [
       {
         "condition": "groupNotDeployed",
-        "group": "west",
-        "message": "worker is heartbeating for group \"west\", but what is deployed holds no configuration for it; configure and deploy a change that adds groups/west/system.json, or move the worker to a group that exists",
+        "group": "east",
+        "message": "worker is heartbeating for group \"east\", but what is deployed holds no configuration for it; configure and deploy a change that adds groups/east/system.json, or move the worker to a group that exists",
         "severity": "warning",
         "sinceMillis": 1767225600000,
         "subjectId": "worker-1",
@@ -1019,7 +1026,7 @@
           {
             "authorityExpiresMillis": null,
             "commit": null,
-            "groupId": "west",
+            "groupId": "east",
             "kind": null,
             "lastSeenMillisAgo": 1000,
             "metrics": [],
