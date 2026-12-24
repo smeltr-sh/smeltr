@@ -242,7 +242,7 @@ pub(crate) struct CreateWorkerGroupRequest {
     /// The hue to draw the group in, in degrees. When it is absent, the group takes the first default that no group
     /// uses.
     #[serde(default)]
-    hue: Option<u16>,
+    hue: Option<i64>,
 }
 
 /// What a group's `system.json` holds: the bundle format's version, and a display name when one was given. A group
@@ -479,13 +479,13 @@ pub(crate) async fn delete_worker_group(
 
 #[derive(serde::Deserialize)]
 pub(crate) struct SetGroupHueRequest {
-    hue: u16,
+    hue: i64,
 }
 
 /// Refuses a hue outside 0 to 359, the degrees of the color wheel.
-fn on_the_wheel(hue: u16) -> Result<u16, Refusal> {
-    match hue {
-        0..360 => Ok(hue),
+fn on_the_wheel(hue: i64) -> Result<u16, Refusal> {
+    match u16::try_from(hue) {
+        Ok(hue @ 0..360) => Ok(hue),
         _ => Err(Refusal::invalid(format!("hue is {hue}; send a number from 0 to 359"))),
     }
 }
@@ -661,7 +661,7 @@ mod tests {
     }
 
     /// A group created with the color an admin picked rather than the next default.
-    fn request_hued(id: &str, name: &str, hue: u16) -> CreateWorkerGroupRequest {
+    fn request_hued(id: &str, name: &str, hue: i64) -> CreateWorkerGroupRequest {
         CreateWorkerGroupRequest {
             id: id.to_string(),
             name: name.to_string(),

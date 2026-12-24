@@ -2963,11 +2963,11 @@ fn deleting_a_missing_role_is_recorded_as_refused() {
 fn a_map_color_needs_a_worker_group_and_a_number_on_the_wheel() {
     let leader = start("wrong-hue");
     let op = operator(&leader);
-    let set = |id: &str, hue: u32| {
+    let set = |id: &str, hue: i64| {
         let path = format!("/api/worker-groups/{id}/hue");
         leader.put_as(&op, &path, serde_json::json!({ "hue": hue }))
     };
-    let create = |id: &str, hue: u32| {
+    let create = |id: &str, hue: i64| {
         let group = serde_json::json!({ "id": id, "name": id, "hue": hue });
         leader.post_as(&op, "/api/worker-groups?branch=work", group)
     };
@@ -2983,12 +2983,14 @@ fn a_map_color_needs_a_worker_group_and_a_number_on_the_wheel() {
         answer["errors"][0]["message"],
         "there is no worker group esat on any branch"
     );
-    for (status, answer) in [set("east", 360), create("west", 360)] {
-        assert_eq!(status, 422, "{answer}");
-        assert_eq!(
-            answer["errors"][0]["message"],
-            "hue is 360; send a number from 0 to 359"
-        );
+    for hue in [-1, 360, 70_000] {
+        for (status, answer) in [set("east", hue), create("west", hue)] {
+            assert_eq!(status, 422, "{answer}");
+            assert_eq!(
+                answer["errors"][0]["message"],
+                format!("hue is {hue}; send a number from 0 to 359")
+            );
+        }
     }
     let (_, listed) = leader.get_as(&op.session, "/api/worker-groups?branch=work");
     let east = listed["groups"].as_array().unwrap().iter().find(|g| g["id"] == "east");
