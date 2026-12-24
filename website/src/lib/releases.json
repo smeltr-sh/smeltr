@@ -304,6 +304,10 @@
           {
             "text": "To write a script that calls the leader's API, start with the new API pages in the docs. The API reference lists every request a script can send. For each request, it shows the access it needs and an example.",
             "prs": [1703]
+          },
+          {
+            "text": "Anyone who can reach your leader can now read its docs without signing in. To read them from a script or an AI tool, call `GET /api/docs` and `GET /api/docs/page` on your leader. Before, both needed a signed-in account or an API key.",
+            "prs": [1772]
           }
         ]
       },
