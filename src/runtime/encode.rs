@@ -777,8 +777,8 @@ mod tests {
 
     use crate::config_file;
 
-    /// A chunk carries its variants' own bytes only on a route that reaches a destination that may hold a variant as
-    /// Parquet's variant.
+    /// A chunk carries its variants' own bytes only on a route that reaches a destination that may hold a variant with
+    /// its type.
     #[test]
     fn only_a_route_to_a_native_variant_destination_cuts_variant_bytes() {
         let columnar = |destination: &str| {
@@ -805,6 +805,9 @@ mod tests {
         assert_eq!(columnar(iceberg), [true]);
         let delta = r#"{ "id": "out", "type": "delta", "location": "s3://lake/t" }"#;
         assert_eq!(columnar(delta), [true]);
+        let postgres = r#"{ "id": "out", "type": "postgres", "host": "db", "database": "d", "user": "u",
+                            "tls": "disable", "table": "t" }"#;
+        assert_eq!(columnar(postgres), [true]);
         assert_eq!(columnar(objects), [false]);
         let native = r#"{ "id": "out", "type": "s3", "bucket": "logs", "format": "parquet", "variant": "native" }"#;
         assert_eq!(columnar(native), [true]);

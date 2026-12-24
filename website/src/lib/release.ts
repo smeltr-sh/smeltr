@@ -17,5 +17,10 @@ export function taggedFile(path: string, version: string): string {
   return `https://raw.githubusercontent.com/${repository}/v${version}/${path}`;
 }
 
+/** Orders releases newest first. */
+export function newestFirst(a: string, b: string): number {
+  return b.localeCompare(a, undefined, { numeric: true });
+}
+
 /** The license, as the repository carries it. */
 export const license = `https://github.com/${repository}/blob/main/LICENSE`;

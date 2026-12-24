@@ -127,6 +127,11 @@ read from its handler's types, and who may call it from the gate's table. A
 test calls every listed route on a running leader and checks what it takes and
 answers against that description.
 
+Cutting a release records the whole API reference in the repository. The
+website offers every recorded release's reference and opens on the newest, so
+script authors can check the API for the release they run. The cost is one copy
+of the reference for each release.
+
 ## Compatibility
 
 The GUI and the agent ship in the binary and meet no other build, so they move

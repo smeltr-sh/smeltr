@@ -13,8 +13,8 @@ export const REQUIREMENT_MARK: Record<Requirement, string> = {
   optional: 'optional',
 };
 
-/** The recommended fields a list names before a button shows the rest, so a standard's long list stays short. */
-export const RECOMMENDED_NAMED = 5;
+/** The fields a list names before a button shows the rest, so a standard's long list stays short. */
+export const NAMED_FIRST = 5;
 
 /** Each schema id the pipelines produce, with the ids of the pipelines that produce it. */
 export function producersOf(

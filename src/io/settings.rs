@@ -540,7 +540,8 @@ impl DestinationKind {
             .map(|why| (Some("partitionBy"), why))
     }
 
-    /// Whether this destination may hold a variant as Parquet's variant, and so reads its bytes (`parquet::Schema`).
+    /// Whether this destination may hold a variant with its type, as Parquet's variant or in a JSON column, and so
+    /// reads its bytes (`parquet::Schema`).
     pub(crate) fn holds_native_variants(&self) -> bool {
         match self {
             DestinationKind::Iceberg(_) | DestinationKind::Delta(_) | DestinationKind::Postgres(_) => true,
