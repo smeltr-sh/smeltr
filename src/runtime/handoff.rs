@@ -194,7 +194,8 @@ impl Ready {
         }
     }
 
-    /// Every lane goes in the queue, and every waiting thread is woken, for a change they all have to see: a close.
+    /// Every lane goes in the queue, and every waiting thread is woken, for a change to a destination's queue that they
+    /// all have to see, such as a close.
     pub(crate) fn wake_all(&self) {
         self.every();
         self.arrived.notify_all();

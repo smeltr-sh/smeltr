@@ -106,9 +106,7 @@ fn a_schema_exports_each_field_as_it_says_it_maps() {
         }
         Ok(())
     });
-    if !fuzz::replaying() {
-        cov.assert_complete();
-    }
+    cov.assert_complete();
 }
 
 /// Fields under `prefix`, each row before the fields under it.

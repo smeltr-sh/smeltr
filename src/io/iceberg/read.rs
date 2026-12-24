@@ -214,7 +214,7 @@ impl Files<'_> {
                 return Err(ReadFailure::Lost(reading(&too_large)));
             }
             // `size as usize` is exact: it is at most MAX_METADATA_BYTES.
-            let grown = self.objects.grow(held, got.meta.size as usize);
+            let grown = self.objects.take_more(held, got.meta.size as usize);
             grown.map_err(|why| ReadFailure::Later(reading(&why)))?;
             let bytes = got.bytes().await.map_err(|e| ReadFailure::Later(reading(&e)))?;
             Ok(bytes.to_vec())
@@ -234,7 +234,7 @@ impl Files<'_> {
     /// The files `manifest` lists, deleted ones too, their sequence numbers explicit.
     pub(super) fn listed(&self, manifest: &ManifestFile, held: &mut MemoryGrant) -> Result<Vec<Listed>, String> {
         let entries = manifest::read_manifest(&self.get(&manifest.manifest_path, held)?, manifest)?;
-        self.objects.grow(held, size_of_val(entries.as_slice()))?;
+        self.objects.take_more(held, size_of_val(entries.as_slice()))?;
         Ok((entries.into_iter())
             .map(|entry| Listed {
                 spec_id: manifest.partition_spec_id,
@@ -283,7 +283,7 @@ impl Files<'_> {
             by_values.push((columns, self.equality_deleted(&delete.entry, &types, by, held)?));
         }
         let deleted = self.positions_deleted(file, deletes)?;
-        self.objects.grow(held, deleted.serialized_size())?;
+        self.objects.take_more(held, deleted.serialized_size())?;
         let input = Input {
             deleted,
             path: self.location.key_of(&file.file_path)?,
@@ -369,7 +369,8 @@ impl Files<'_> {
                     .collect::<Result<Vec<_>, String>>()?;
                 let bytes = key.iter().flatten().map(Vec::len).sum::<usize>();
                 if deleted.insert(key) {
-                    self.objects.grow(held, bytes + size_of::<Vec<Option<Vec<u8>>>>())?;
+                    self.objects
+                        .take_more(held, bytes + size_of::<Vec<Option<Vec<u8>>>>())?;
                 }
             }
             Ok(())

@@ -193,7 +193,7 @@ impl DeltaLog {
         let (mut last, mut last_held, mut at) = (HashMap::new(), self.log.grant(), 0);
         each_since(&self.log, snapshot, |action, _| {
             if last.insert(action.key.clone(), at).is_none() {
-                (self.log.objects()).grow(&mut last_held, action.key.len() + size_of::<(String, usize)>())?;
+                (self.log.objects()).take_more(&mut last_held, action.key.len() + size_of::<(String, usize)>())?;
             }
             at += 1;
             Ok(())
@@ -242,7 +242,8 @@ impl DeltaLog {
                 Action::Protocol(p) => protocol = Some(p),
                 Action::Metadata(m) => metadata = Some(*m),
                 Action::File(f) if f.data_change => {
-                    (self.log.objects()).grow(&mut files_held, line.len() + f.key.len() + size_of::<FileAction>())?;
+                    (self.log.objects())
+                        .take_more(&mut files_held, line.len() + f.key.len() + size_of::<FileAction>())?;
                     match f.add {
                         true => adds.push(f),
                         false => drop(removed.insert(f.path().to_string())),
@@ -375,16 +376,14 @@ impl TableLog for DeltaLog {
         }
     }
 
-    fn files(&self, read: Read, each: &mut dyn FnMut(&str, File)) -> Result<Option<String>, String> {
+    fn files(&self, read: Read, each: &mut dyn FnMut(&str, File)) -> Result<(String, bool), String> {
         let there = match read {
             Read::Table(version) => self.whole(version, each).map(|()| true),
             Read::Commit(version) => self.commit(version, each),
         }?;
         let held = self.table.lock();
-        Ok(held
-            .as_ref()
-            .filter(|_| there)
-            .map(|table| table.columns.metadata.id.clone()))
+        let table = held.as_ref().expect("a read that did not fail keeps its table");
+        Ok((table.columns.metadata.id.clone(), there))
     }
 
     fn open(&self, file: &File) -> Result<TableFile, String> {
@@ -495,7 +494,7 @@ pub(super) fn needs(what: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
     use object_store::memory::InMemory;
@@ -508,7 +507,7 @@ pub(crate) mod tests {
     use crate::io::delta::fake_store::FakeStore;
     use crate::io::object_source::ObjectSource;
     use crate::io::objects;
-    use crate::io::table_source::tests::{POLL, at_commit, found, keep, lapsing, read, replaced, stopped};
+    use crate::io::table_source::tests::{DEADLINE, POLL, at_commit, found, keep, lapsing, read, replaced, stopped};
     use crate::io::{Progress, Source};
 
     /// A Delta table in memory, whose log and files a test writes.
@@ -984,6 +983,33 @@ pub(crate) mod tests {
         }
     }
 
+    /// The source reads while its table is gone. The new table has fewer commits than the source has read, as many, or
+    /// more.
+    #[test]
+    fn a_source_that_found_no_table_is_opened_again_on_the_one_made_since() {
+        for new in [vec![7], vec![7, 8], vec![7, 8, 9, 10]] {
+            let mut lake = Lake::new(json!({}), &[]);
+            for id in 1..=2 {
+                let add = lake.rows(&format!("{id}.parquet"), &[id]);
+                lake.commit(&[add]);
+            }
+            let mut source = lake.source(config(StartPosition::Latest));
+            assert_eq!(read(&mut source, 0), Vec::<i64>::new());
+            for version in 0..lake.next {
+                lake.delete(&format!("_delta_log/{}", commit_name(version)));
+            }
+            let deadline = Instant::now() + DEADLINE;
+            while crate::fake::poll(&mut source, 10, 1 << 20, POLL).is_ok() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the source never noticed that its table is gone"
+                );
+            }
+            recreate(&mut lake, &new);
+            replaced(&mut source);
+        }
+    }
+
     /// A bucket whose table is `old` for its first `requests` requests, and `new` from then on.
     fn recreated(old: &Arc<InMemory>, new: &Arc<InMemory>, requests: usize) -> Arc<FakeStore> {
         Arc::new(FakeStore {
@@ -1018,7 +1044,7 @@ pub(crate) mod tests {
                 let log = old.log_in(store.clone(), config(StartPosition::Earliest));
                 for &read in reads {
                     let mut paths = Vec::new();
-                    let Ok(Some(id)) = log.files(read, &mut |path, _| paths.push(path.to_string())) else {
+                    let Ok((id, true)) = log.files(read, &mut |path, _| paths.push(path.to_string())) else {
                         break;
                     };
                     for path in paths {
@@ -1075,8 +1101,8 @@ pub(crate) mod tests {
                     let mut failures = 0;
                     let id = loop {
                         match log.files(Read::Commit(version), &mut |_, _| {}) {
-                            Ok(Some(id)) => break id,
-                            Ok(None) => {}
+                            Ok((id, true)) => break id,
+                            Ok((_, false)) => {}
                             Err(why) => {
                                 failures += 1;
                                 let place = format!("commit {version}, after {requests} requests");

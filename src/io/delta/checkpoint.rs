@@ -85,7 +85,7 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String
     each_since(log, snapshot, |f, ours| {
         if !ours && touched.insert(f.key.clone(), at).is_none() {
             log.objects()
-                .grow(&mut held, f.key.len() + size_of::<(String, usize)>())?;
+                .take_more(&mut held, f.key.len() + size_of::<(String, usize)>())?;
         }
         at += 1;
         Ok(())
@@ -217,7 +217,7 @@ pub(crate) fn sweep(log: &Log, root: &Location, fit: &Fit) -> Result<usize, Stri
         for key in [Some(object(root, &names.path)?), dv].into_iter().flatten() {
             let len = key.as_ref().len();
             if reachable.insert(key) {
-                log.objects().grow(&mut held, len)?;
+                log.objects().take_more(&mut held, len)?;
             }
         }
         Ok(())
@@ -291,7 +291,7 @@ pub(crate) fn input(log: &Log, root: &Location, live: &Live, held: &mut MemoryGr
         Some(dv) => deleted_rows(log, root, dv)?,
         None => RoaringTreemap::new(),
     };
-    log.objects().grow(held, deleted.serialized_size())?;
+    log.objects().take_more(held, deleted.serialized_size())?;
     Ok(Input {
         path: object(root, &live.path)?,
         size: live.size,

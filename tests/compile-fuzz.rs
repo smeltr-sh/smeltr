@@ -3117,7 +3117,7 @@ fn generated_pipelines_compile_or_refuse_and_mean_the_same_however_written() {
             )
         )),
     });
-    if fuzz::replaying() {
+    if !fuzz::expects_coverage() {
         return;
     }
     let seeds = seeds.end - seeds.start;

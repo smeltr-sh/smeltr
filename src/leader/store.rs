@@ -32,7 +32,8 @@ pub(crate) struct WorkerCredentialRecord {
 
 /// What a worker being gone means to the leader. The enrollment code that brings a worker in decides it, and the worker
 /// keeps it for its life.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub enum WorkerKind {
     /// Kept until revoked. It comes back from a restart as itself, from its own state directory, so while it is
     /// gone it is missed.

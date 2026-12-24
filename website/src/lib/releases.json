@@ -59,6 +59,10 @@
             "prs": [1714]
           },
           {
+            "text": "Editors and scripts that change a source's warning settings: deploy the source before picking its warning preset, choosing its sender fields, or resetting its history. The leader now refuses these changes with 404 if the source is not deployed. Before, it saved them, even for a source that did not exist.",
+            "prs": [1849]
+          },
+          {
             "text": "Scripts that send `POST /api/branches/{name}/close` or `POST /api/branches/{name}/deploy`: before you upgrade, check what they send as the body. Send either the JSON that the route takes, with the header `Content-Type: application/json`, or no body and no `Content-Type` header. With curl, `curl -X POST` without `-d` sends no body. The leader now refuses any other body. Before, it ignored a body it could not read.",
             "prs": [1714]
           },
@@ -463,6 +467,10 @@
           {
             "text": "A Delta destination can now open a table whose checkpoint has a footer larger than 64 KiB. A table with hundreds of columns can have one. Before, the destination failed with the error `Parquet file too small`.",
             "prs": [1737]
+          },
+          {
+            "text": "Delta and Iceberg destinations now leave a table unchanged when they cannot write a partition column's type. An Iceberg destination also leaves a table unchanged when it cannot use the table's data or metadata location. Before, these destinations could add columns for new record fields before refusing the table.",
+            "prs": [1852, 1862, 1876]
           },
           {
             "text": "You can now choose Stop while Run waits for a slow query in a PostgreSQL or MySQL source's form. The worker then asks the database to cancel the query. The form keeps the columns the worker found, and you can change the query and run it again. If you do not choose Stop, Run waits up to 5 minutes for a row. Before, the form could keep waiting until you closed it.",
