@@ -87,7 +87,9 @@ sources handed over has committed, then closes and is built again for what
 was measured, so it reads on from what committed. Every source on it waits for
 the slowest of them. A single-worker source hands over its progress after
 each commit, and whichever worker it is assigned to next resumes
-from there.
+from there. An object source that stops finishes the objects it has started to
+fetch and fetches no other. An object it cannot finish before the stop's time
+runs out is read again from its start.
 
 A receiver answers a request once it is in the inbox, so a sender never waits
 on a destination; a stop delivers what the inbox holds, and a crash loses

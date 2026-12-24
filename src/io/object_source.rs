@@ -489,6 +489,8 @@ pub struct ObjectSource {
     /// whatever the others do. It carries its message.
     reads: Pending<u64, u64>,
     blocked: bool,
+    /// Its deployment is stopping: it receives nothing more and starts no fetch.
+    stopping: bool,
     /// Objects and messages this source could not read since it opened, carried by each report of one.
     unreadable: u64,
     /// Why the last receive failed, until one succeeds.
@@ -556,6 +558,7 @@ impl ObjectSource {
             ahead_target: 1,
             reads: Pending::default(),
             blocked: false,
+            stopping: false,
             unreadable: 0,
             receive_error: None,
             received_none: false,
@@ -638,7 +641,7 @@ impl ObjectSource {
     /// Takes what the receive under way answers within `timeout` into `held` and `waiting`, starting one first if
     /// `ask` and none is.
     fn receive(&mut self, timeout: Duration, ask: bool) -> Result<(), IoError> {
-        if self.receiving.is_none() && ask {
+        if self.receiving.is_none() && ask && !self.stopping {
             let (queue, visibility) = (self.queue.clone(), self.visibility);
             let receive = move || queue.receive(RECEIVE_MAX, RECEIVE_WAIT, visibility);
             self.receiving = Some(call("object-source-receive", receive)?);
@@ -701,7 +704,8 @@ impl ObjectSource {
     /// Starts fetching waiting objects until `ahead_target` are being fetched beside the one being read. One whose fetch
     /// cannot be started gives up its message.
     fn fetch_ahead(&mut self) {
-        while self.fetching.len() <= self.ahead_target
+        while !self.stopping
+            && self.fetching.len() <= self.ahead_target
             && let Some((message, object)) = self.waiting.pop_front()
         {
             if !self.held.lock().contains_key(&message) {
@@ -1002,7 +1006,7 @@ impl Source for ObjectSource {
                 if self.next_rows(deadline) {
                     continue;
                 }
-                if !records.is_empty() || !self.waiting.is_empty() || Instant::now() >= deadline {
+                if !records.is_empty() || !self.waiting.is_empty() || self.stopping || Instant::now() >= deadline {
                     break;
                 }
                 self.receive(deadline.saturating_duration_since(Instant::now()), true)?;
@@ -1040,6 +1044,13 @@ impl Source for ObjectSource {
     fn release(&mut self) -> Result<(), IoError> {
         self.blocked = false;
         Ok(())
+    }
+
+    /// Answers true until it has handed out every record of the objects it had started to fetch. The messages of the
+    /// other objects show again on the queue after the source is dropped.
+    fn stop_taking(&mut self) -> bool {
+        self.stopping = true;
+        !self.fetching.is_empty()
     }
 
     fn keep_membership(&mut self, _timeout: Duration) -> Result<(), IoError> {
@@ -2478,6 +2489,40 @@ mod tests {
         );
         assert_eq!(source.room.held(), 0, "what a fetch given up held is not given back");
         assert!(queue.deleted.lock().is_empty());
+    }
+
+    #[test]
+    fn a_stopping_source_hands_out_the_files_it_started_and_no_other() {
+        let keys: Vec<String> = (0..6).map(|i| format!("{i}.parquet")).collect();
+        // More rows than a fetch queues, so the files started are still being fetched when the source stops.
+        let files: Vec<(&str, RecordBatch)> = keys.iter().map(|k| (k.as_str(), table_rows(6000, 1000))).collect();
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let (mut source, queue) = table_source(&files, &keys);
+        let poll = |source: &mut ObjectSource| {
+            let batch = crate::fake::poll(source, 1000, 1 << 20, Duration::from_millis(50)).unwrap();
+            source.commit(&batch.ids).unwrap();
+            batch.records.len()
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut read = 0;
+        while read == 0 {
+            assert!(Instant::now() < deadline, "no row came");
+            read = poll(&mut source);
+        }
+        let started = source.fetching.len();
+        assert!((1..keys.len()).contains(&started), "{started} files started");
+        while source.stop_taking() {
+            assert!(
+                Instant::now() < deadline,
+                "the files started were not read to their end"
+            );
+            read += poll(&mut source);
+        }
+        // Row 1 of each file is deleted and row 2 not kept.
+        assert_eq!(read, started * 5998);
+        assert_eq!(poll(&mut source), 0, "it starts no other file");
+        drop(source);
+        assert_eq!(queue.deleted.lock().len(), started, "only the files read are finished");
     }
 
     #[test]
