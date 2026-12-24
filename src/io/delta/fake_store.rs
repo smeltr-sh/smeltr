@@ -1,0 +1,136 @@
+//! The store the table tests write to and read from.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
+};
+
+use crate::sync::Mutex;
+
+/// What goes wrong with the store's next create.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Fault {
+    /// It is written, and its answer is an error.
+    Lost,
+    /// It is not written, and its answer is an error.
+    Dropped,
+    /// Its answer is an error, and it is written only when the test lands it.
+    Late,
+    /// Another writer's commit, while one is armed in `taken`, takes the version this writer's commit would have
+    /// taken.
+    Taken,
+}
+
+/// An in-memory bucket that does what no test can wait for or bring about in a real one.
+#[derive(Debug, Default)]
+pub(crate) struct FakeStore {
+    pub(crate) inner: Arc<InMemory>,
+    /// Each object here is listed that many days older than it is.
+    pub(crate) aged: Mutex<HashMap<String, u64>>,
+    pub(super) faults: Mutex<VecDeque<Fault>>,
+    pub(super) late: Mutex<Option<(Path, PutPayload)>>,
+    pub(super) taken: Mutex<Option<PutPayload>>,
+    /// While set, a put that may overwrite, such as a checkpoint's, fails.
+    pub(super) refuse_overwrites: AtomicBool,
+    /// The bucket that answers in place of `inner` once this many more requests are answered.
+    pub(super) then: Option<(AtomicUsize, Arc<InMemory>)>,
+}
+
+impl FakeStore {
+    /// Counts the request being made, and returns the bucket that answers it.
+    fn now(&self) -> &InMemory {
+        let one_less = |left: usize| left.checked_sub(1);
+        match &self.then {
+            Some((left, then)) if left.try_update(Ordering::Relaxed, Ordering::Relaxed, one_less).is_err() => then,
+            _ => &self.inner,
+        }
+    }
+}
+
+impl fmt::Display for FakeStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FakeStore({})", self.inner)
+    }
+}
+
+fn lost_answer() -> object_store::Error {
+    object_store::Error::Generic {
+        store: "FakeStore",
+        source: "the connection reset before the answer".into(),
+    }
+}
+
+#[async_trait]
+impl ObjectStore for FakeStore {
+    async fn put_opts(&self, to: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        let fault = if matches!(opts.mode, PutMode::Create) {
+            self.faults.lock().pop_front()
+        } else if self.refuse_overwrites.load(Ordering::Relaxed) {
+            Some(Fault::Dropped)
+        } else {
+            None
+        };
+        let now = self.now();
+        match fault {
+            None => now.put_opts(to, payload, opts).await,
+            Some(Fault::Lost) => {
+                now.put_opts(to, payload, opts).await?;
+                Err(lost_answer())
+            }
+            Some(Fault::Dropped) => Err(lost_answer()),
+            Some(Fault::Late) => {
+                *self.late.lock() = Some((to.clone(), payload));
+                Err(lost_answer())
+            }
+            Some(Fault::Taken) => {
+                let theirs = self.taken.lock().take();
+                if let Some(theirs) = theirs {
+                    now.put_opts(to, theirs, opts.clone()).await?;
+                }
+                now.put_opts(to, payload, opts).await
+            }
+        }
+    }
+
+    async fn put_multipart_opts(&self, to: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+        self.now().put_multipart_opts(to, opts).await
+    }
+
+    async fn get_opts(&self, from: &Path, opts: GetOptions) -> Result<GetResult> {
+        self.now().get_opts(from, opts).await
+    }
+
+    fn delete_stream(&self, paths: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
+        self.now().delete_stream(paths)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        let aged = self.aged.lock().clone();
+        let older = move |mut meta: ObjectMeta| {
+            if let Some(days) = aged.get(meta.location.as_ref()) {
+                meta.last_modified -= Duration::from_secs(days * 24 * 60 * 60);
+            }
+            meta
+        };
+        self.now().list(prefix).map(move |meta| meta.map(&older)).boxed()
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.now().list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> Result<()> {
+        self.now().copy_opts(from, to, opts).await
+    }
+}

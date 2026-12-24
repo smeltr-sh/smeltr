@@ -1397,26 +1397,23 @@ fn a_leader_set_in_its_config_file_is_never_reached_through_a_proxy() {
     standalone.finish(outcome);
 }
 
-/// A commit that loads but will not start costs nothing that was running: the worker starts again what it ran
-/// before, reports why the new commit did not start, and stays there rather than stopping it to try again.
+/// A runtime that ends before it is ready is started again, so a failure that passes costs one more start and the
+/// worker runs the new commit.
 #[test]
 #[cfg(unix)]
-fn a_commit_that_will_not_start_leaves_the_worker_on_what_it_ran_before() {
+fn a_commit_that_fails_to_start_once_is_started_again() {
     use std::os::unix::fs::PermissionsExt;
     // A copy, so that the file the worker starts its runtimes from can be replaced.
-    let dir = temp_dir("restores-last-good-binary");
+    let dir = temp_dir("starts-again-binary");
     std::fs::create_dir_all(&dir).unwrap();
     let binary = dir.join("smeltr");
     std::fs::copy(env!("CARGO_BIN_EXE_smeltr"), &binary).unwrap();
-    let standalone = Standalone::start_from("restores-last-good", &Reach::LOOPBACK, &binary);
+    let standalone = Standalone::start_from("starts-again", &Reach::LOOPBACK, &binary);
     let outcome = (|| {
         let (first, _) = standalone
             .running_runtime(Duration::from_secs(40))
             .ok_or("the worker never reported a running runtime")?;
-        let good = standalone.worker().ok_or("no worker")?["commit"]
-            .as_str()
-            .ok_or("the worker reported no commit")?
-            .to_string();
+        let before = standalone.worker().ok_or("no worker")?["commit"].clone();
 
         // The next runtime puts the real binary back and exits before it is ready; the one after it starts.
         let once = dir.join("once");
@@ -1429,35 +1426,16 @@ fn a_commit_that_will_not_start_leaves_the_worker_on_what_it_ran_before() {
             "http://127.0.0.1:1",
         )?;
 
-        let restored = wait_for(
-            &format!("the worker to go back to commit {good}"),
-            Duration::from_secs(60),
-            || {
-                standalone.worker().filter(|w| {
-                    w["commit"].as_str() == Some(good.as_str())
-                        && w["supervising"]["incarnation"].as_u64().is_some_and(|n| n > first + 1)
-                        && w["supervising"]["phase"].as_str() == Some("running")
-                })
-            },
-        )
-        .map_err(|late| format!("{late}: {:#?}", standalone.worker()))?;
-        let failure = restored["supervising"]["failure"].as_str().unwrap_or_default();
-        if !failure.contains("exited before it reported itself ready") {
-            return Err(format!(
-                "the worker should say why the commit did not start: {restored:#}"
-            ));
-        }
-
-        // Not tried again on a timer: each try would stop the deployment that works.
-        let settled = restored["supervising"]["incarnation"].as_u64();
-        std::thread::sleep(A_FEW_BEATS);
-        if standalone.incarnation() != settled {
-            return Err(format!(
-                "the worker stopped what it went back to: now {:?}",
-                standalone.incarnation()
-            ));
-        }
-        Ok(())
+        wait_for("the worker to run the new commit", Duration::from_secs(60), || {
+            standalone.worker().filter(|w| {
+                w["commit"].is_string()
+                    && w["commit"] != before
+                    && w["supervising"]["incarnation"].as_u64().is_some_and(|n| n > first + 1)
+                    && w["supervising"]["phase"].as_str() == Some("running")
+            })
+        })
+        .map(|_| ())
+        .map_err(|late| format!("{late}: {:#?}", standalone.worker()))
     })();
     standalone.finish(outcome);
 }
@@ -1665,8 +1643,8 @@ fn a_receiver_answers_a_request_sent_while_its_runtime_was_being_replaced() {
             }
         }
 
-        // The receiver answers before its runtime reports itself ready, and a runtime lost before then refuses its
-        // commit: the one killed is the one the worker reports running the receiver.
+        // The receiver answers before its runtime reports itself ready, so the one killed is the one the worker
+        // reports running the receiver.
         let (first, runtime) = wait_for(
             "the worker to report the receiver's runtime",
             Duration::from_secs(30),
@@ -1696,6 +1674,45 @@ fn a_receiver_answers_a_request_sent_while_its_runtime_was_being_replaced() {
             return Err(format!("the destination took {delivered:?}"));
         }
         Ok(())
+    })();
+    standalone.finish(outcome);
+}
+
+/// While a receiver cannot open, a sender is refused rather than left waiting on the socket the supervisor holds. Once
+/// a deployed fix lets the receiver open, it answers on that port.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_receiver_that_cannot_open_refuses_senders_until_it_opens() {
+    let reach = Reach {
+        receivers: Some("127.0.0.1"),
+        ..Reach::LOOPBACK
+    };
+    let standalone = Standalone::start_reaching("receiver-closed", &reach);
+    let outcome = (|| {
+        let (before, _) = standalone
+            .running_runtime(Duration::from_secs(40))
+            .ok_or("the worker never reported a running runtime")?;
+        let (intake, _) = collector("127.0.0.1");
+        let at = free_loopback();
+        let receiver = |token: &str| {
+            format!(
+                r#"{{"id":"hook","type":"httpReceiver","port":{},"tokens":{{"t":"{token}"}}}}"#,
+                at.port()
+            )
+        };
+
+        standalone.deploy(&[receiver("SMELTR_TEST_UNSET")], &intake)?;
+        wait_for("the worker to run the deployment", Duration::from_secs(60), || {
+            standalone.incarnation().is_some_and(|now| now > before).then_some(())
+        })?;
+        wait_for("a sender to be refused", Duration::from_secs(10), || {
+            std::net::TcpStream::connect(at).is_err().then_some(())
+        })?;
+
+        standalone.deploy(&[receiver("SMELTR_WORKER_GROUP")], &intake)?;
+        wait_for("the receiver to answer", Duration::from_secs(60), || {
+            (post(at, "standalone", "after") == Some(200)).then_some(())
+        })
     })();
     standalone.finish(outcome);
 }

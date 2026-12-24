@@ -731,7 +731,7 @@ fn live_a_table_trino_gave_a_sort_order_is_written_and_compacted_in_it() {
         query(&format!("DELETE FROM {table} WHERE n = {deleted}"));
         held.retain(|(_, n)| *n != Some(deleted));
         let left = held.len();
-        live::maintain(smeltr::io::table::Maintenance::Daily);
+        live::maintain_in(&namespace, smeltr::io::table::Maintenance::Daily);
         assert_eq!(in_order(), (1, 1));
 
         held.sort();
@@ -756,10 +756,10 @@ fn live_a_table_trino_gave_a_sort_order_is_written_and_compacted_in_it() {
         ));
         deliver(d.as_mut(), 9, rows(&plan, &[r#"{"host":"h2","n":5}"#]));
         // The first run sorts what is in no order, and the second merges what it sorted.
-        live::maintain(smeltr::io::table::Maintenance::Daily);
+        live::maintain_in(&namespace, smeltr::io::table::Maintenance::Daily);
         let (sorted, files) = in_order();
         assert_eq!(sorted, files);
-        live::maintain(smeltr::io::table::Maintenance::Daily);
+        live::maintain_in(&namespace, smeltr::io::table::Maintenance::Daily);
         assert_eq!(in_order(), (1, 1));
         let count = query(&format!("SELECT count(*) FROM {table}"));
         assert_eq!(count[0][0].as_u64(), Some(left as u64 + 4));
@@ -769,7 +769,17 @@ fn live_a_table_trino_gave_a_sort_order_is_written_and_compacted_in_it() {
         let before = of(&rows);
         query(&format!("ALTER TABLE {table} SET PROPERTIES sorted_by = ARRAY['n']"));
         assert_eq!(in_order(), (0, 1));
-        live::maintain(smeltr::io::table::Maintenance::Daily);
+        live::maintain_in(&namespace, smeltr::io::table::Maintenance::Daily);
+        assert_eq!(in_order(), (1, 1));
+        assert_eq!(of(&rows), before);
+
+        // The one file is rewritten for the rows Trino deletes from it, and Trino's deletes go with the old file.
+        let deletes = format!("SELECT count(*) FROM iceberg.\"{namespace}\".\"in_order$files\" WHERE content <> 0");
+        query(&format!("DELETE FROM {table} WHERE host = 'h4'"));
+        assert_eq!(query(&deletes)[0][0].as_u64(), Some(1));
+        let before = of(&rows);
+        live::maintain_in(&namespace, smeltr::io::table::Maintenance::Daily);
+        assert_eq!(query(&deletes)[0][0].as_u64(), Some(0));
         assert_eq!(in_order(), (1, 1));
         assert_eq!(of(&rows), before);
     }

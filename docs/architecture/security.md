@@ -368,15 +368,16 @@ STARTTLS or TLS only.
 **A bundle names a credential and never carries one.** A committed value
 would sit in history forever, appear in every review and travel to every
 worker that fetched the tree. So a credential is declared once, by name, and
-the declaration says where the value lives. A named credential a worker cannot
-obtain refuses the deploy and leaves the running one alone.
+the declaration says where the value lives. A source or
+destination whose credential the worker does not have does not open, and the
+rest of the deployment runs.
 
 Two custodies. **Worker-local**: an environment variable on the worker's own
 host; the leader learns the name and nothing else, which is how an operator
 declines to hand smeltr a credential at all. **Leader-stored**: the value is
 sealed in the leader's store and the bundle holds a name and a version. The
-version is exact: a deployment runs the version its bundle quotes or does not
-run, so rotation is two steps, storing a value and then committing the bundle
+version is exact: a source or destination opens with the version its bundle
+quotes or does not open, so rotation is two steps, storing a value and then committing the bundle
 that quotes it, reviewed like any other change. A value is never readable
 back; an admin may ask whether a candidate matches, bounded and logged. Each
 version keeps its format beside it -- text, a private key or a service
@@ -455,17 +456,13 @@ halves cannot drift apart: the list refuses a chain and a key that do not
 belong together, and one version holds both. A new version keeps every
 purpose the newest version has, server or client, as its Extended Key Usage
 says. A connector naming the entry may present it from either side it is
-usable from, and a worker that could not present a new version refuses to
-restart onto it and keeps presenting the old one. A new version the leader
-stores itself, renewing an entry it keeps, is not checked this way; a worker
-refusing one is raised as Not deploying its target, naming why.
+usable from. A new version the leader stores itself, renewing an entry it
+keeps, is not checked this way.
 
-A worker is sent the entry's chain with its key. Before it tears down what it
-runs, it refuses a certificate it could not present the way its bundle
-presents it: connecting out, or serving a receiver's senders. A new version it
-refuses leaves the running deployment running on the version it was started
-with, and the worker reports why. The worker keeps only the newest version, so
-a runtime that exits after that starts on nothing until the entry is replaced.
+A worker is sent the entry's chain with its key, and keeps only the newest
+version. A source or destination does not open with a certificate it could not
+present the way it needs to: connecting out, or serving a receiver's senders.
+The leader raises an issue that says why, and a usable new version opens it.
 
 An entry is uploaded, issued by the leader under the authority it already
 holds, for the names and the lifetime an admin gives, so a sender verifies it

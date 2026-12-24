@@ -865,7 +865,7 @@ impl Maintain for DeltaMaintainer {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = subject, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
         }
         if let Err(why) = objects.waiting(|| self.compact(&mut fit, maintenance)) {
-            tracing::warn!(name: "files_not_compacted", target: "destinations", destination = subject, error = %why, "the table's small files could not all be rewritten: the worker tries again in an hour");
+            tracing::warn!(name: "files_not_compacted", target: "destinations", destination = subject, error = %why, "the table's files could not all be compacted");
         }
     }
 }
@@ -1553,10 +1553,6 @@ fn insert(object: &mut Map<String, Value>, path: &[String], value: Value) {
 
 #[cfg(test)]
 mod tests {
-    use crate::sync::Mutex;
-    use std::collections::VecDeque;
-    use std::fmt;
-    use std::ops::Range;
     use std::time::Duration;
 
     use ::parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
@@ -1566,151 +1562,30 @@ mod tests {
     };
     use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema, TimeUnit};
     use futures_util::StreamExt;
-    use futures_util::stream::BoxStream;
     use object_store::path::Path;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
-        PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    };
+    use object_store::{ObjectStore, ObjectStoreExt, PutMode};
     use tokio_util::bytes::Bytes;
 
     use super::*;
     use crate::core::buffer::BufferPool;
     use crate::core::column::{Column, StrBuilder, VarType};
     use crate::format::record::RecordView;
+    use crate::io::delta::fake_store::{FakeStore, Fault};
     use crate::io::parquet::{Chunk, Columns};
 
     /// 2017-11-16T22:31:08 UTC.
     const SPEC_TIME: i64 = 1_510_871_468_000_000;
 
-    /// What goes wrong with the store's next create.
-    #[derive(Clone, Copy, Debug)]
-    pub(super) enum Fault {
-        /// It is written, and its answer is an error.
-        Lost,
-        /// It is not written, and its answer is an error.
-        Dropped,
-        /// Its answer is an error, and it is written only when the test lands it.
-        Late,
-        /// Another writer's commit, while one is armed in `taken`, takes the version this writer's commit would have
-        /// taken.
-        Taken,
-    }
-
-    /// An in-memory bucket whose creates fail as armed.
-    #[derive(Debug, Default)]
-    pub(super) struct Faulty {
-        pub(super) inner: crate::io::delta::Aged,
-        faults: Mutex<VecDeque<Fault>>,
-        pub(super) late: Mutex<Option<(Path, PutPayload)>>,
-        pub(super) taken: Mutex<Option<PutPayload>>,
-        /// While set, a put that may overwrite, such as a checkpoint's, fails.
-        pub(super) refuse_overwrites: std::sync::atomic::AtomicBool,
-    }
-
-    impl fmt::Display for Faulty {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "Faulty({})", self.inner)
-        }
-    }
-
-    fn lost_answer() -> object_store::Error {
-        object_store::Error::Generic {
-            store: "Faulty",
-            source: "the connection reset before the answer".into(),
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ObjectStore for Faulty {
-        async fn put_opts(
-            &self,
-            location: &Path,
-            payload: PutPayload,
-            opts: PutOptions,
-        ) -> object_store::Result<PutResult> {
-            let fault = if matches!(opts.mode, PutMode::Create) {
-                self.faults.lock().pop_front()
-            } else if self.refuse_overwrites.load(std::sync::atomic::Ordering::Relaxed) {
-                Some(Fault::Dropped)
-            } else {
-                None
-            };
-            match fault {
-                None => self.inner.put_opts(location, payload, opts).await,
-                Some(Fault::Lost) => {
-                    self.inner.put_opts(location, payload, opts).await?;
-                    Err(lost_answer())
-                }
-                Some(Fault::Dropped) => Err(lost_answer()),
-                Some(Fault::Late) => {
-                    *self.late.lock() = Some((location.clone(), payload));
-                    Err(lost_answer())
-                }
-                Some(Fault::Taken) => {
-                    let theirs = self.taken.lock().take();
-                    if let Some(theirs) = theirs {
-                        self.inner.put_opts(location, theirs, opts.clone()).await?;
-                    }
-                    self.inner.put_opts(location, payload, opts).await
-                }
-            }
-        }
-
-        async fn put_multipart_opts(
-            &self,
-            location: &Path,
-            opts: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart_opts(location, opts).await
-        }
-
-        async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
-            self.inner.get_opts(location, options).await
-        }
-
-        async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> object_store::Result<Vec<Bytes>> {
-            self.inner.get_ranges(location, ranges).await
-        }
-
-        fn delete_stream(
-            &self,
-            locations: BoxStream<'static, object_store::Result<Path>>,
-        ) -> BoxStream<'static, object_store::Result<Path>> {
-            self.inner.delete_stream(locations)
-        }
-
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-            self.inner.list(prefix)
-        }
-
-        fn list_with_offset(
-            &self,
-            prefix: Option<&Path>,
-            offset: &Path,
-        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-            self.inner.list_with_offset(prefix, offset)
-        }
-
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-
-        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> object_store::Result<()> {
-            self.inner.copy_opts(from, to, options).await
-        }
-    }
-
     /// A table at `tbl/` in a bucket of its own.
     pub(super) struct Table {
-        pub(super) store: Arc<Faulty>,
+        pub(super) store: Arc<FakeStore>,
         pub(super) runtime: Arc<tokio::runtime::Runtime>,
     }
 
     impl Table {
         pub(super) fn new() -> Table {
             Table {
-                store: Arc::new(Faulty::default()),
+                store: Arc::new(FakeStore::default()),
                 runtime: objects::runtime().unwrap(),
             }
         }
@@ -3900,6 +3775,71 @@ mod tests {
         expected.sort();
         assert_eq!(removed, expected);
         assert_eq!(table.commit(version + 2), None, "partition a's files stay");
+    }
+
+    /// The number of rows is read from statistics as text or as a checkpoint's struct.
+    #[test]
+    fn a_full_size_file_is_rewritten_daily_once_over_5_percent_of_its_rows_are_deleted() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str)]);
+        let mut committer = table.open(&record, &[]).unwrap();
+        // Every file is full-size.
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 4,
+        });
+        let values: Vec<String> = (0..40).map(|i| format!("r{i}")).collect();
+        let values: Vec<&str> = values.iter().map(String::as_str).collect();
+        let files = [(); 3].map(|()| written(&table, &committer, &values));
+        committer.commit(&files).unwrap();
+        let version = committer.snapshot.version;
+        // Another writer deletes 3 rows of the first file and 2 of the second, in deletion vector files: a version, then
+        // the vector's size, its magic number and bitmap, and a checksum.
+        let mut lines = Vec::new();
+        for (file, deleted) in files.iter().zip([3u64, 2]) {
+            let mut vector = 1681511377u32.to_le_bytes().to_vec();
+            let positions: roaring::RoaringTreemap = (0..deleted).collect();
+            positions.serialize_into(&mut vector).unwrap();
+            let mut dv_file = vec![1];
+            dv_file.extend((vector.len() as u32).to_be_bytes());
+            dv_file.extend(&vector);
+            dv_file.extend([0; 4]);
+            let dv_path = Path::from(format!("tbl/dv{deleted}.bin"));
+            (table.runtime)
+                .block_on(table.store.inner.put(&dv_path, dv_file.into()))
+                .unwrap();
+            let mut add = add(&committer, file, 0).unwrap();
+            lines.push(json!({"remove": {"path": add["path"], "dataChange": true, "deletionTimestamp": 1}}));
+            add["deletionVector"] = json!({"storageType": "p", "pathOrInlineDv": format!("s3://b/tbl/dv{deleted}.bin"),
+                                           "offset": 1, "sizeInBytes": vector.len(), "cardinality": deleted});
+            lines.push(json!({"add": add}));
+        }
+        table.put(version + 1, &lines);
+        committer.advance().unwrap();
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+
+        assert_eq!(compact(&committer, Maintenance::Hourly), Ok(0), "not due yet");
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
+
+        let actions = table.commit(version + 2).unwrap();
+        let path = &add(&committer, &files[0], 0).unwrap()["path"];
+        assert_eq!(action(&actions, "remove")["path"], *path);
+        let [added] = adds(&actions)[..] else {
+            panic!("one file in place of one")
+        };
+        let stats: Value = serde_json::from_str(added["stats"].as_str().unwrap()).unwrap();
+        assert_eq!(stats["numRecords"], json!(37));
+        assert_eq!(table.commit(version + 3), None);
+
+        let deleted = json!({"cardinality": 3});
+        let of = |key: &str, stats: Value| {
+            super::compact::worn(Maintenance::Daily, &json!({"deletionVector": deleted, key: stats}))
+        };
+        assert!(of("stats", json!("{\"numRecords\":40}")) && !of("stats", json!("{\"numRecords\":60}")));
+        assert!(of("stats_parsed", json!({"numRecords": 40})) && !of("stats_parsed", json!({"numRecords": 60})));
+        assert!(!of("stats", json!("{}")), "a file whose rows are not known");
     }
 
     #[test]

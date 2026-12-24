@@ -10,9 +10,10 @@
 //! deterministic PRNG over a seed range, from `harness::fuzz`: a failure names its seed, and the fuzzer checks that
 //! its seeds reached every option it knows.
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -57,7 +58,11 @@ const RECEIVER_LIMITS: &[(usize, &str)] = &[(2 << 10, "limit under 2 KiB"), (usi
 
 fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
     let (listen, connect) = receiver::random_addresses(rng, ipv6);
-    let port = receiver::free_port(connect);
+    // A process remembers which signals each address has, so a case needs a port that no earlier case used.
+    static USED: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+    let port = std::iter::repeat_with(|| receiver::free_port(connect))
+        .find(|port| USED.lock().unwrap().insert(*port))
+        .unwrap();
     let tls = receiver::random_tls(rng);
     let mut signals: Vec<Signal> = SIGNALS.into_iter().filter(|_| rng.chance(2)).collect();
     if signals.is_empty() {

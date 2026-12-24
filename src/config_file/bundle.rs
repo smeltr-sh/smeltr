@@ -18,8 +18,8 @@
 //! every group draws on (design doc, Control plane). A group runs `shared/` merged with its own subtree, which is
 //! what `load_group_dir` reads; `load_bundle_dir` reads a lone bundle at a root.
 //!
-//! The strict loaders assemble one `FileConfig` and hand it to `config_file::validate`, so a loaded bundle is always
-//! runnable. `read_bundle_dir_raw` is the lenient read the GUI shows a broken bundle through.
+//! The strict loaders assemble one `FileConfig` and resolve it. [`load_bundle_dir`] and [`load_group_dir`] compile it too,
+//! so what they load is always runnable. `read_bundle_dir_raw` is the lenient read the GUI shows a broken bundle through.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -387,16 +387,16 @@ fn assemble_at(
         grok_patterns: parts.grok_patterns,
         schemas: parts.schemas,
     };
-    let loaded = super::validate(file, declared_at).map_err(BundleError::Load);
+    let loaded =
+        super::load::from_file_config_at(file, declared_at, &super::Resolved::default()).map_err(BundleError::Load);
     match &loaded {
         Ok(system) => tracing::trace!(
             name: "loaded", target: "deploy",
             pipelines = system.pipelines.len(),
-            validated = system.compiled.is_some(),
             "a bundle was read"
         ),
         Err(e) => {
-            tracing::trace!(name: "refused", target: "deploy", error = %e, "a bundle was read but did not validate")
+            tracing::trace!(name: "refused", target: "deploy", error = %e, "a bundle was read but did not load")
         }
     }
     loaded
@@ -404,10 +404,12 @@ fn assemble_at(
 
 /// Read and validate a bundle directory. A relative lookup path in it resolves against `root`.
 pub fn load_bundle_dir(root: &Path) -> Result<LoadedSystem, BundleError> {
-    load_bundle_from(&mut DirFileSet { root }, &BundleAt::Dir(root.to_path_buf()))
+    load_bundle_from(&mut DirFileSet { root }, &BundleAt::Dir(root.to_path_buf()))?
+        .validated()
+        .map_err(BundleError::Load)
 }
 
-/// Read and validate one bundle out of `files`. A relative lookup path in it resolves against `at`, which is where
+/// Read one bundle out of `files`, not yet compiled. A relative lookup path in it resolves against `at`, which is where
 /// `files` reads from -- a directory, or a commit.
 #[tracing::instrument(level = "trace", target = "deploy", name = "a bundle load", skip_all, fields(at = %at))]
 fn load_bundle_from(files: &mut dyn FileSet, at: &BundleAt) -> Result<LoadedSystem, BundleError> {
@@ -527,10 +529,12 @@ pub fn load_group_dir(root: &Path, group_id: &str) -> Result<LoadedSystem, Bundl
         &mut DirFileSet { root: &group_root },
         &BundleAt::Dir(group_root.clone()),
         group_id,
-    )
+    )?
+    .validated()
+    .map_err(BundleError::Load)
 }
 
-/// Read and validate what `group_id` runs, out of any two file sets: `shared/` and the group's own subtree. `*_at`
+/// Read what `group_id` runs, not yet compiled, out of any two file sets: `shared/` and the group's own subtree. `*_at`
 /// is where each was read from, which is what a relative lookup path declared in it resolves against.
 ///
 /// The seam that lets the leader ask whether a commit -- or a tree it has merged but not committed -- would load,

@@ -81,8 +81,9 @@
   <p>
     To deploy, a Deployer sends an empty JSON object to <code>POST /api/branches/:name/deploy</code
     >. This changes running configuration. Leave <code>confirm</code> false unless you have reviewed the
-    specific risk reported by the leader. A group that cannot load the new configuration can keep running
-    its previous revision.
+    specific risk reported by the leader. A group that cannot load the new configuration keeps running
+    its previous one. A group that loads it with errors runs it without the sources and destinations that
+    the errors affect.
   </p>
   <h2 id="history">Check what is running</h2>
   <pre><code>smeltr "https://leader.example.com/api/main/history?limit=5"</code></pre>

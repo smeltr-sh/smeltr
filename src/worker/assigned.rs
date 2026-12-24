@@ -443,12 +443,9 @@ struct Assignee {
 }
 
 impl DeployedSource {
-    /// A source every worker reads. It is opened here, so a deployment that has started listens on its ports. If it
-    /// cannot be opened, the first poll tries again and reports why.
+    /// A source every worker reads.
     pub(crate) fn unassigned(open: Opener<dyn Source>) -> DeployedSource {
-        let mut source = DeployedSource::new(None, open, Some(Progress::default()));
-        let _ = source.open_due();
-        source
+        DeployedSource::new(None, open, Some(Progress::default()))
     }
 
     fn new(assignee: Option<Assignee>, open: Opener<dyn Source>, resume_from: Option<Progress>) -> DeployedSource {

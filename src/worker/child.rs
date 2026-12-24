@@ -10,7 +10,7 @@
 //!
 //! ```text
 //!   supervisor                              runtime child
-//!       |--- Start: commit, group, secrets ----->|   loads, compiles, opens connectors
+//!       |--- Start: commit, group, secrets ----->|   loads, compiles
 //!       |<-- Ready ------------------------------|   only now is it running
 //!       |<-- Report: threads, logs, progress ----|   on its own interval, while it runs
 //!       |--- Capture: an invitation ------------>|
@@ -204,10 +204,10 @@ pub(crate) struct StartSpec {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum FromRuntime {
-    /// Loaded, compiled, connectors open, threads running. Not a heartbeat: it is said once, and says the startup
+    /// Loaded, compiled, threads running. Not a heartbeat: it is said once, and says the startup
     /// steps completed rather than that the process is alive.
     Ready { incarnation: u64 },
-    /// It could not start. The supervisor keeps whatever was running and retries the latest target.
+    /// It could not start. The supervisor tries the latest target again on a backoff.
     Failed { incarnation: u64, reason: String },
     /// What is running, as of now.
     Report {

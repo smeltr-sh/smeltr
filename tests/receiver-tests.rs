@@ -1170,8 +1170,8 @@ fn otlp_receivers_of_each_signal_share_a_port() {
     drop(traces);
     assert_eq!(
         post("/v1/traces", b"{}").0,
-        404,
-        "a stopped receiver's signal is no longer taken"
+        503,
+        "an exporter retries a closed receiver's signal until it opens again"
     );
     let sent = std::thread::spawn(move || post("/v1/logs", log));
     let records = poll_until(&mut logs, 1);
