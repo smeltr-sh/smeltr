@@ -12,3 +12,6 @@ static
 
 # Written by `just openapi`.
 src/lib/openapi.json
+
+# Written by `just cut-release`.
+src/lib/api-releases

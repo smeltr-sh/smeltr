@@ -306,8 +306,8 @@
             "prs": [1702]
           },
           {
-            "text": "To write a script that calls the leader's API, start with the new API pages in the docs. The API reference lists every request a script can send. For each request, it shows the access it needs and an example.",
-            "prs": [1703]
+            "text": "To write a script that calls the leader's API, start with the new API pages in the docs. In the API reference, choose your release to see every request it supports. For each request, the reference shows the access it needs and an example.",
+            "prs": [1703, 1760]
           }
         ]
       },
