@@ -103,10 +103,10 @@ pub(crate) trait TableLog: Send + Sync {
     /// reached yet.
     fn start(&self) -> Result<Option<Read>, String>;
 
-    /// Calls `each` with every file `read` is of that holds rows to send, and the path that names the file in the
-    /// table. Answers the table's id, or None when the log has no such commit yet. Err when the log no longer holds
-    /// what `read` needs.
-    fn files(&self, read: Read, each: &mut dyn FnMut(&str, Self::File)) -> Result<Option<String>, String>;
+    /// Calls `each` with every file of `read` that has rows to send, and with the path that names the file in the
+    /// table. Answers the table's id, with false when the log does not have the commit yet. Err when the log no longer
+    /// has what `read` needs.
+    fn files(&self, read: Read, each: &mut dyn FnMut(&str, Self::File)) -> Result<(String, bool), String>;
 
     /// How the table reads `file`.
     fn open(&self, file: &Self::File) -> Result<TableFile, String>;
@@ -461,7 +461,7 @@ impl<L: TableLog> TableQueue<L> {
         };
         let version = read.version();
         let (mut files, mut more, mut unread) = (Vec::new(), false, None);
-        let id = {
+        let (id, there) = {
             let ledger = self.ledger.lock();
             self.log.files(read, &mut |path, file| {
                 let name = format!("{version}/{path}");
@@ -476,15 +476,12 @@ impl<L: TableLog> TableQueue<L> {
         if let Some(why) = unread {
             return Err(why);
         }
-        let there = id.is_some();
-        if let Some(id) = id {
-            let before = self.state().id.clone();
-            if !before.is_empty() && before != id && self.replaced(&before, read)? {
-                return Err("another table replaced it".to_string());
-            }
-            self.state().id = id;
+        let before = self.state().id.clone();
+        if !before.is_empty() && before != id && self.replaced(&before, read)? {
+            return Err("another table replaced it".to_string());
         }
         let mut state = self.state();
+        state.id = id;
         if state.next.is_none() {
             // The start is fixed from here on, whichever worker holds the source.
             state.begin(read);
@@ -771,17 +768,17 @@ pub(crate) mod tests {
             Ok(Some(Read::Table(0)))
         }
 
-        fn files(&self, read: Read, each: &mut dyn FnMut(&str, ())) -> Result<Option<String>, String> {
+        fn files(&self, read: Read, each: &mut dyn FnMut(&str, ())) -> Result<(String, bool), String> {
             let files = match read {
                 Read::Table(_) => self.whole,
                 Read::Commit(_) if self.refused.load(Ordering::Relaxed) => return Err("refused".to_string()),
                 Read::Commit(version) => match self.commits.lock().get(usize::try_from(version).unwrap() - 1) {
                     Some(&files) => files,
-                    None => return Ok(None),
+                    None => return Ok(("t".to_string(), false)),
                 },
             };
             (0..files).for_each(|at| each(&format!("part/{at}"), ()));
-            Ok(Some("t".to_string()))
+            Ok(("t".to_string(), true))
         }
 
         fn open(&self, _: &()) -> Result<TableFile, String> {

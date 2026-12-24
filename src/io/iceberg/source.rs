@@ -350,7 +350,7 @@ impl TableLog for IcebergLog {
         })
     }
 
-    fn files(&self, read: Read, each: &mut dyn FnMut(&str, File)) -> Result<Option<String>, String> {
+    fn files(&self, read: Read, each: &mut dyn FnMut(&str, File)) -> Result<(String, bool), String> {
         let (Read::Table(version) | Read::Commit(version)) = read;
         let mut held = self.table.lock();
         // A failed read keeps no table, so the next read asks the catalog what became of its snapshot.
@@ -380,7 +380,7 @@ impl TableLog for IcebergLog {
             },
         };
         *held = Some(table);
-        Ok(there.then(|| self.uuid.clone()))
+        Ok((self.uuid.clone(), there))
     }
 
     fn open(&self, file: &File) -> Result<TableFile, String> {
