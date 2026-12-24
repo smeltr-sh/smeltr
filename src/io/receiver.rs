@@ -1038,7 +1038,7 @@ fn cut(records: Cutter, remote: &str) -> Option<(ChunkRows, usize)> {
         Cutter::Each(cuts) => Framed::of(|out| {
             for i in 0..cuts.len() {
                 out.push(cuts.record(i));
-                filed.push(cuts.filed(i).cloned().unwrap_or_default());
+                filed.push(cuts.filed(i).clone());
             }
         }),
     };
