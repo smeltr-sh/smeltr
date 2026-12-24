@@ -199,15 +199,13 @@ impl DeltaLog {
             at += 1;
             Ok(())
         })?;
-        if let Some(checkpoint) = &snapshot.checkpoint {
-            checkpoint::for_each_live(&self.log, checkpoint, |live, _| {
-                let key = super::log::file_key(&live.path, live.deletion_vector.as_ref());
-                if !last.contains_key(&key) {
-                    give(live);
-                }
-                Ok(())
-            })?;
-        }
+        checkpoint::for_each_live(&self.log, snapshot, |live, _| {
+            let key = super::log::file_key(&live.path, live.deletion_vector.as_ref());
+            if !last.contains_key(&key) {
+                give(live);
+            }
+            Ok(())
+        })?;
         at = 0;
         each_since(&self.log, snapshot, |action, _| {
             if action.add && last.get(&action.key) == Some(&at) {

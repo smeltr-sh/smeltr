@@ -20,7 +20,7 @@ use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use serde_json::{Map, Value, json};
 
 use super::default::{self, CURRENT_DEFAULT};
-use super::log::{Metadata, Protocol, uuid};
+use super::log::{Metadata, Protocol, Snapshot, uuid};
 use crate::core::column::DataType;
 use crate::io::compact;
 use crate::io::parquet::{at, columns, other_keys_columns, variant_group, written_type};
@@ -451,6 +451,51 @@ fn primitive_arrow(p: &str) -> Option<Arrow> {
     }
     let decimal = || decimal(p).map(|(precision, scale)| Arrow::Decimal128(precision, scale));
     kind(p).map(|kind| default::arrow(&kind)).or_else(decimal)
+}
+
+/// The typed fields a checkpoint's `add` may have: `partitionValues_parsed`, when the table is partitioned, and then
+/// `stats_parsed`. Each column goes by its physical name, and is of the type a data file has it as.
+pub(crate) fn typed_fields(snapshot: &Snapshot) -> Result<Vec<Field>, String> {
+    let schema = StructType::of(&snapshot.protocol, &snapshot.metadata)?;
+    let typed = |ty: &Type| match ty {
+        Type::Primitive(p) => primitive_arrow(p).map(|arrow| match arrow {
+            // Arrow parses and writes a zone given by its name only with `chrono-tz`.
+            Arrow::Timestamp(unit, Some(_)) => Arrow::Timestamp(unit, Some("+00:00".into())),
+            other => other,
+        }),
+        _ => None,
+    };
+    let bound = |ty: &Type| typed(ty).filter(|t| !matches!(t, Arrow::Boolean | Arrow::Binary | Arrow::Struct(_)));
+    let (partitions, data): (Vec<_>, Vec<_>) =
+        (schema.fields.iter()).partition(|field| snapshot.metadata.partition_columns.contains(&field.name));
+    let named = |(name, ty): (&str, Option<Arrow>)| Some(Field::new(name, ty?, true));
+    let statistics = [
+        ("numRecords", Some(Arrow::Int64)),
+        ("tightBounds", Some(Arrow::Boolean)),
+        ("minValues", nested(&data, &bound)),
+        ("maxValues", nested(&data, &bound)),
+        ("nullCount", nested(&data, &|_| Some(Arrow::Int64))),
+    ];
+    let statistics = Arrow::Struct(statistics.into_iter().filter_map(named).collect());
+    let fields = [
+        ("partitionValues_parsed", nested(&partitions, &typed)),
+        ("stats_parsed", Some(statistics)),
+    ];
+    Ok(fields.into_iter().filter_map(named).collect())
+}
+
+/// A struct of `fields` by their physical names, each a struct of its own fields or what `leaf` types it as. A field
+/// `leaf` has no type for is left out. None when no field is left.
+fn nested(fields: &[&StructField], leaf: &impl Fn(&Type) -> Option<Arrow>) -> Option<Arrow> {
+    let typed = |field: &&StructField| {
+        let ty = match &field.data_type {
+            Type::Struct(s) => nested(&s.fields.iter().collect::<Vec<_>>(), leaf),
+            other => leaf(other),
+        };
+        Some(Field::new(field.physical_name(), ty?, true))
+    };
+    let fields: Fields = fields.iter().filter_map(typed).collect();
+    (!fields.is_empty()).then_some(Arrow::Struct(fields))
 }
 
 /// Whether the primitive the log names `from` widens to the one it names `to`: as Iceberg widens it when `iceberg`,
