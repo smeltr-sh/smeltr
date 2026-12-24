@@ -404,6 +404,48 @@ test('A1: a viewer captures a deployed source from the map and downloads it', as
 
 // A1, a viewer: they capture a source feeding a pipeline from its editor's sample menu and run the pipeline over it,
 // unsaved; the menu offers it again after a reload.
+test('A1: a pipeline that answers late leaves the new one gone back to as it was', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await api.put(`/api/areas/shared/pipelines/tidy${ON}`, { id: 'tidy', name: 'tidy', steps: [] });
+  await goto(admin, leader, '#/build/pipelines/new');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await name.fill('mine');
+
+  let answer = () => {};
+  let read = () => {};
+  const held = new Promise<void>((done) => (read = done));
+  const back = new Promise<void>((done) => (answer = done));
+  const tidy = /\/pipelines\/tidy(\?|$)/;
+  await admin.route(tidy, async (route) => {
+    const response = await route.fetch();
+    read();
+    await back;
+    await route.fulfill({ response });
+  });
+  await goto(admin, leader, '#/build/pipelines/tidy');
+  await held;
+  await admin.goBack();
+  await expect(name).toHaveValue('mine');
+  const late = admin.waitForEvent('requestfinished', (r) => tidy.test(r.url()));
+  answer();
+  await late;
+  await settled(admin);
+  await expect(name).toHaveValue('mine');
+
+  // Saving "mine" adds a pipeline and does not overwrite "tidy".
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect
+    .poll(async () =>
+      (await api.get(`/api/areas/shared/pipelines${ON}`)).pipelines
+        .map((p: { name: string }) => p.name)
+        .sort(),
+    )
+    .toEqual(['mine', 'tidy']);
+});
+
 test('A1: a viewer runs a pipeline over a capture without saving it', async ({
   api,
   leader,

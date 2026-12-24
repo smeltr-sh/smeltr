@@ -404,8 +404,10 @@
     loading = true;
     loadFailed = false;
     result = lastGoodResult = null;
+    let current = true;
     getPipeline(id)
       .then((res) => {
+        if (!current) return;
         if (res.ok && res.pipeline) {
           const loadedSteps = stepsFromDto(res.pipeline.steps);
           loadedId = res.pipeline.id;
@@ -424,12 +426,15 @@
         }
       })
       .catch((e) => {
-        loadFailed = true;
+        if (current) loadFailed = true;
         reported(e);
       })
       .finally(() => {
-        loading = false;
+        if (current) loading = false;
       });
+    return () => {
+      current = false;
+    };
   });
 
   // -- changed on this branch -------------------------------------------
