@@ -5225,7 +5225,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
     exact: true,
   });
   await aboutCluster.click();
-  await expect(admin.getByText(/merges less when memory runs short/)).toBeVisible();
+  await expect(admin.getByText(/smaller than this setting when memory runs short/)).toBeVisible();
   await admin.screenshot({
     path: test.info().outputPath('iceberg-sorted-file-cluster-size-help.png'),
   });
