@@ -445,11 +445,12 @@ fn a_message_is_deleted_once_every_record_of_every_object_is_committed() {
     let mut source = s.source(Framing::Lines, HOUR);
     let batches = poll_each(&mut source, 6);
     let records: Vec<SourceRecord> = batches.iter().flat_map(|b| b.records.clone()).collect();
-    assert_eq!(raw(&records), ["1", "2", "3", "4", "1", "2"]);
-    let offsets: Vec<i64> = records.iter().map(crate::harness::offset).collect();
+    let offsets = records.iter().map(crate::harness::offset);
+    let mut read: Vec<(&str, i64)> = raw(&records).into_iter().zip(offsets).collect();
+    read.sort_unstable();
     assert_eq!(
-        offsets,
-        [0, 1, 0, 1, 0, 1],
+        read,
+        [("1", 0), ("1", 0), ("2", 1), ("2", 1), ("3", 0), ("4", 1)],
         "each read of an object counts its records from its start"
     );
     // The poll after the last record sees its object end.
@@ -459,7 +460,7 @@ fn a_message_is_deleted_once_every_record_of_every_object_is_committed() {
     }
     assert!(
         s.deleted().is_empty(),
-        "the second read of a is not committed to its end"
+        "one read of an object is not committed to its end"
     );
     commit(&mut source, &batches[5]);
     assert_eq!(s.deleted_once(&mut source, 1), ["m"]);
@@ -475,7 +476,9 @@ fn an_object_is_finished_once_its_batches_are_done_whatever_was_read_before_it()
     s.announce("first", &["a"]);
     s.announce("second", &["b"]);
     let mut source = s.source(Framing::Lines, HOUR);
-    let [a, b]: [Batches; 2] = poll_each(&mut source, 2).try_into().unwrap();
+    let mut batches = poll_each(&mut source, 2);
+    batches.sort_by_key(|batch| raw(batch).concat());
+    let [a, b]: [Batches; 2] = batches.try_into().unwrap();
     assert_eq!((raw(&a), raw(&b)), (vec!["1"], vec!["2"]));
     assert!(poll_briefly(&mut source).is_empty());
     commit(&mut source, &b);
@@ -515,7 +518,9 @@ fn objects_are_fetched_ahead_of_the_one_read() {
     while records.len() < keys.len() && started.elapsed() < WAIT {
         records.extend(fake::poll(&mut source, 1000, 1 << 20, WAIT).unwrap());
     }
-    assert_eq!(raw(&records), keys);
+    let mut read = raw(&records);
+    read.sort_unstable();
+    assert_eq!(read, keys);
     // Read one after another, each object's HEAD and GET take 16 calls.
     let serial = call * 2 * keys.len() as u32;
     assert!(
@@ -602,7 +607,8 @@ fn an_unreadable_object_leaves_its_message_on_the_queue() {
     let visibility = Duration::from_millis(400);
     let mut source = s.source(Framing::Lines, visibility);
     let records = poll(&mut source);
-    assert_eq!(raw(&records), ["x", "x"]);
+    // The object named beside the missing one is read only if its records arrive before the other is found missing.
+    assert!([&["x"][..], &["x", "x"]].contains(&&raw(&records)[..]));
     // The test event is finished and kept hidden until its delete answers; the unreadable are left to lapse.
     let extended = extended(&s);
     assert!(
@@ -643,9 +649,9 @@ fn a_record_over_the_longest_makes_its_object_unreadable() {
     s.announce("lines", &["lines.gz"]);
     s.announce("fits", &["fits"]);
     let records = poll(&mut s.source_up_to(Framing::Lines, HOUR, 1024));
-    assert_eq!(records.len(), 2, "{:?}", raw(&records));
-    assert_eq!(records[0].bytes().unwrap(), b"short");
-    assert_eq!(records[1].bytes().unwrap(), [b'c'; 1024]);
+    let mut read = raw(&records);
+    read.sort_unstable();
+    assert_eq!(read, ["c".repeat(1024), "short".to_string()]);
     s.announce("whole", &["bomb.gz"]);
     assert!(poll_briefly(&mut s.source_up_to(Framing::Object, HOUR, 1024)).is_empty());
 }

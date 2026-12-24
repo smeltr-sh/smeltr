@@ -3941,6 +3941,48 @@ mod tests {
     }
 
     #[test]
+    fn compaction_merges_files_in_the_order_they_were_written() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str)]);
+        let mut committer = table.open(&record, &[]).unwrap();
+        let mut rng = crate::fuzz::Rng::seeded(1);
+        let mut file = |rows: usize| {
+            let values: Vec<String> = (0..rows).map(|_| rng.next_u64().to_string()).collect();
+            let values: Vec<&str> = values.iter().map(String::as_str).collect();
+            written(&table, &committer, &values)
+        };
+        let files = [1000, 1, 1000, 2].map(&mut file);
+        // The log lists the last written first.
+        let adds: Vec<Value> = (files.iter().enumerate().rev())
+            .map(|(at, file)| json!({"add": add(&committer, file, at as i64).unwrap()}))
+            .collect();
+        table.put(committer.snapshot.version + 1, &adds);
+        committer.advance().unwrap();
+        // Room for one large file and one small, but not for two large ones.
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: files[0].size_bytes as usize * 8 / 5,
+        });
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        let version = committer.snapshot.version;
+
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(2));
+
+        let rows: Vec<i64> = [1, 2]
+            .into_iter()
+            .filter_map(|n| table.commit(version + n))
+            .flat_map(|actions| self::adds(&actions).into_iter().cloned().collect::<Vec<Value>>())
+            .map(|add| {
+                let stats: Value = serde_json::from_str(add["stats"].as_str().unwrap()).unwrap();
+                stats["numRecords"].as_i64().unwrap()
+            })
+            .collect();
+        assert_eq!(rows, [1001, 1002]);
+    }
+
+    #[test]
     fn groups_are_committed_together_until_their_files_add_up_to_the_target() {
         let table = Table::new();
         let record = st(&[("a", DataType::Str), ("p", DataType::Str)]);

@@ -67,7 +67,10 @@ impl DeltaMaintainer {
             .and_then(size_bytes)
             .unwrap_or(*file_bytes) as u64;
         let LiveFiles { files, held } = self.live_files(fit, checkpoint)?;
-        let files = (files.into_iter()).map(|(live, add)| (live.partition_values.clone(), live.size, (live, add)));
+        let files = (files.into_iter()).map(|(live, add)| {
+            let written = add["modificationTime"].as_i64();
+            (live.partition_values.clone(), live.size, written, (live, add))
+        });
         let groups = compact::rewrites(files, target, maintenance, |_| 2, |(_, add)| worn(maintenance, add));
         let mut batch: Vec<Replacement> = Vec::new();
         let mut done = Vec::new();

@@ -476,6 +476,72 @@ pub(crate) fn unprintable(c: char) -> bool {
 #[cfg(test)]
 pub(crate) mod fuzz;
 
+// -- system settings --------------------------------------------------------
+
+/// The Sessions tab of Admin -> System. Seconds on the wire, because a unit in the value is a second thing to
+/// parse; the form converts to the minutes and hours a person thinks in.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSettingsDto {
+    #[serde(flatten)]
+    pub lifetimes: sessions::Lifetimes,
+    /// What the form may offer, so the bounds live in one place rather than being restated in the GUI and drifting.
+    pub min_seconds: u64,
+    pub max_seconds: u64,
+}
+
+impl From<sessions::Lifetimes> for SessionSettingsDto {
+    fn from(l: sessions::Lifetimes) -> SessionSettingsDto {
+        SessionSettingsDto {
+            lifetimes: l,
+            min_seconds: sessions::MIN_LIFETIME.as_secs(),
+            max_seconds: sessions::MAX_LIFETIME.as_secs(),
+        }
+    }
+}
+
+/// `GET /api/settings/sessions`: the deadlines in force.
+pub async fn get_session_settings(State(auth): State<Auth>) -> Response {
+    Envelope::ok(SessionSettingsDto::from(auth.sessions.lifetimes())).into_response()
+}
+
+/// `PUT /api/settings/sessions`.
+pub async fn put_session_settings(
+    State(auth): State<Auth>,
+    actor: axum::Extension<Actor>,
+    Json(request): Json<sessions::Lifetimes>,
+) -> Response {
+    let lifetimes = match sessions::Lifetimes::new(request.idle, request.absolute) {
+        Ok(lifetimes) => lifetimes,
+        Err(e) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, &e),
+    };
+
+    // One writer at a time, across the durable write and the in-memory install together. SQLite serializes the
+    // two commits on its own, but the tasks awaiting them can resume in the other order -- so the leader would
+    // enforce one pair while the store, and the next restart, held the other.
+    let _ordered = auth.settings_writes.lock().await;
+
+    // Durable first, with its security event logged once the write commits: a leader that enforced a deadline it
+    // would forget on restart is the outcome worth avoiding, and a change to how long a session lives must not land
+    // without a line saying who made it.
+    let event = accounts::event_for(
+        &actor,
+        "session-timeouts",
+        "leader",
+        &format!(
+            "idle={}s absolute={}s",
+            lifetimes.idle.as_secs(),
+            lifetimes.absolute.as_secs()
+        ),
+    );
+    let store = auth.store.clone();
+    if let Err(e) = blocking(move || store.put_settings(&[lifetimes.entry()], Some(&event))).await {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, &e.to_string());
+    }
+    auth.sessions.set_lifetimes(lifetimes);
+    Envelope::ok(SessionSettingsDto::from(lifetimes)).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,70 +750,4 @@ mod tests {
             StatusCode::CONFLICT
         );
     }
-}
-
-// -- system settings --------------------------------------------------------
-
-/// The Sessions tab of Admin -> System. Seconds on the wire, because a unit in the value is a second thing to
-/// parse; the form converts to the minutes and hours a person thinks in.
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionSettingsDto {
-    #[serde(flatten)]
-    pub lifetimes: sessions::Lifetimes,
-    /// What the form may offer, so the bounds live in one place rather than being restated in the GUI and drifting.
-    pub min_seconds: u64,
-    pub max_seconds: u64,
-}
-
-impl From<sessions::Lifetimes> for SessionSettingsDto {
-    fn from(l: sessions::Lifetimes) -> SessionSettingsDto {
-        SessionSettingsDto {
-            lifetimes: l,
-            min_seconds: sessions::MIN_LIFETIME.as_secs(),
-            max_seconds: sessions::MAX_LIFETIME.as_secs(),
-        }
-    }
-}
-
-/// `GET /api/settings/sessions`: the deadlines in force.
-pub async fn get_session_settings(State(auth): State<Auth>) -> Response {
-    Envelope::ok(SessionSettingsDto::from(auth.sessions.lifetimes())).into_response()
-}
-
-/// `PUT /api/settings/sessions`.
-pub async fn put_session_settings(
-    State(auth): State<Auth>,
-    actor: axum::Extension<Actor>,
-    Json(request): Json<sessions::Lifetimes>,
-) -> Response {
-    let lifetimes = match sessions::Lifetimes::new(request.idle, request.absolute) {
-        Ok(lifetimes) => lifetimes,
-        Err(e) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, &e),
-    };
-
-    // One writer at a time, across the durable write and the in-memory install together. SQLite serializes the
-    // two commits on its own, but the tasks awaiting them can resume in the other order -- so the leader would
-    // enforce one pair while the store, and the next restart, held the other.
-    let _ordered = auth.settings_writes.lock().await;
-
-    // Durable first, with its security event logged once the write commits: a leader that enforced a deadline it
-    // would forget on restart is the outcome worth avoiding, and a change to how long a session lives must not land
-    // without a line saying who made it.
-    let event = accounts::event_for(
-        &actor,
-        "session-timeouts",
-        "leader",
-        &format!(
-            "idle={}s absolute={}s",
-            lifetimes.idle.as_secs(),
-            lifetimes.absolute.as_secs()
-        ),
-    );
-    let store = auth.store.clone();
-    if let Err(e) = blocking(move || store.put_settings(&[lifetimes.entry()], Some(&event))).await {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, &e.to_string());
-    }
-    auth.sessions.set_lifetimes(lifetimes);
-    Envelope::ok(SessionSettingsDto::from(lifetimes)).into_response()
 }
