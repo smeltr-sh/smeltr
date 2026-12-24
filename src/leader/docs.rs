@@ -4,6 +4,7 @@
 //! build.rs embeds them from the website's build, which `just frontends` runs; a binary built without that build has
 //! none. Each page is cut into sections at its headings; the first section is the page's opening, under its title.
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
@@ -72,7 +73,10 @@ impl Docs {
     /// then every other section. The API pages come after all of those, in the same order, because their many
     /// headings would otherwise fill the hits. A query with the word "API" ranks them with the rest.
     pub fn search(&self, query: &str) -> Vec<Hit> {
-        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        let mut words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        // Anyone may search, and a query of one word repeated thousands of times would keep a serving thread busy.
+        let mut seen = HashSet::new();
+        words.retain(|word| seen.insert(word.clone()));
         if words.is_empty() {
             return Vec::new();
         }
@@ -219,6 +223,14 @@ mod tests {
         assert_eq!(found("consumer").len(), 2);
         assert!(found("").is_empty());
         assert!(found("zzzz-no-such-word").is_empty());
+    }
+
+    #[test]
+    fn a_search_of_a_repeated_word_finds_what_the_word_finds() {
+        let docs = docs();
+        let once = docs.search("consumer kafka");
+        assert!(!once.is_empty());
+        assert_eq!(docs.search("consumer Consumer consumer kafka consumer"), once);
     }
 
     #[test]
