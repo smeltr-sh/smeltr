@@ -2203,10 +2203,11 @@ mod tests {
                 }
             });
             let committer = table.open(&record, &[]).unwrap();
-            (
-                committer.written.field(0).data_type().clone(),
-                table.commit(1).is_some(),
-            )
+            let changed = table.commit(1).is_some();
+            if readers.contains(&"timestampNtz") == writers.contains(&"timestampNtz") {
+                crate::delta_read_back::read(table.store.inner.clone(), "s3://b/tbl/", i64::from(changed)).unwrap();
+            }
+            (committer.written.field(0).data_type().clone(), changed)
         };
 
         let time = Arrow::Timestamp(arrow_schema::TimeUnit::Microsecond, None);

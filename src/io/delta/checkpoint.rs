@@ -1041,7 +1041,7 @@ pub(crate) fn sweep_sidecars(log: &Log, fit: &Fit) -> Result<usize, String> {
         let key = log.path(&sidecar_name(&sidecar.path))?;
         let len = key.as_ref().len();
         if named.insert(key) {
-            log.objects().grow(&mut held, len)?;
+            log.objects().take_more(&mut held, len)?;
         }
         Ok(())
     })?;
