@@ -59,10 +59,15 @@ impl IcebergMaintainer {
             listed.into_iter().partition(|l| l.entry.content == FileContent::Data);
         let deletes = Deletes::new(deletes, &fit.metadata);
         let target = WriteSettings::of(&fit.metadata.properties, &self.config).file_bytes as u64;
-        let small = (data.into_iter())
+        let files = (data.into_iter())
             .filter(|l| l.spec_id == fit.spec.spec_id)
             .map(|l| ((l.partition(), fit.sorted(&l)), l.entry.file_size_in_bytes as u64, l));
-        let groups = compact::rewrites(small, target, maintenance, |(_, sorted)| fit.fewest(*sorted));
+        let deleted = deletes.counts();
+        let worn = |file: &Listed| {
+            let deleted = deleted.get(file.entry.file_path.as_str());
+            deleted.is_some_and(|&deleted| compact::worn(deleted, file.entry.record_count))
+        };
+        let groups = compact::rewrites(files, target, maintenance, |(_, sorted)| fit.fewest(*sorted), worn);
         let most = |group: &[Listed]| match fit.sorted(&group[0]) {
             true => compact::MERGED_FILES,
             false => group.len(),
@@ -72,7 +77,9 @@ impl IcebergMaintainer {
         let mut done = Vec::new();
         for mut group in groups {
             // A sorted file left over alone waits for the next run.
-            while (group.first()).is_some_and(|file| group.len() >= fit.fewest(fit.sorted(file))) {
+            while (group.first())
+                .is_some_and(|file| group.len() >= fit.fewest(fit.sorted(file)) || group.iter().any(worn))
+            {
                 let applying = (group.iter())
                     .map(|file| deletes.of(file))
                     .collect::<Result<Vec<_>, _>>();
@@ -275,11 +282,8 @@ impl Fit {
             let entries = manifest::read_manifest(&self.get(&m.manifest_path, &mut held)?, &m)?;
             let names = |e: &DataFileEntry| match e.content {
                 FileContent::Data => replaced.contains(e.file_path.as_str()),
-                // A deletion vector of a rewritten file is deleted with it.
-                _ => {
-                    e.content_offset.is_some()
-                        && (e.referenced_data_file.as_deref()).is_some_and(|f| replaced.contains(f))
-                }
+                // Deletes that name only a rewritten file are deleted with it.
+                _ => (e.referenced_data_file.as_deref()).is_some_and(|f| replaced.contains(f)),
             };
             for e in entries.iter().filter(|e| e.status != Status::Deleted) {
                 let newer = e.sequence_number.is_some_and(|s| s > read.sequence_number);
@@ -493,7 +497,8 @@ pub(super) mod tests {
         (entry, puffin)
     }
 
-    /// A position delete file of `partition` that deletes each position of each data file `deleted` names.
+    /// A position delete file of `partition` that deletes each position of each data file `deleted` names. Its entry
+    /// has the lowest and highest of their paths, and names no data file, as Trino writes it.
     pub(in crate::io::iceberg::table) fn position_delete(
         committer: &IcebergCommitter,
         partition: Vec<Option<Literal>>,
@@ -521,6 +526,11 @@ pub(super) mod tests {
             records,
             bytes.len(),
         );
+        let paths = || deleted.iter().map(|(path, _)| *path);
+        let entry = match paths().min().zip(paths().max()) {
+            Some((lowest, highest)) => entry.bounded(DELETED_FILE_PATH, lowest.into(), highest.into()),
+            None => entry,
+        };
         (entry, bytes)
     }
 
@@ -1093,6 +1103,14 @@ pub(super) mod tests {
         assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(0), "sorted once");
         assert_eq!(marks(&committer, "b"), [None]);
         assert!(live_files(&committer).iter().any(|e| e.file_path == full));
+
+        // Once it is rewritten for its deleted rows, it is in the sort order too.
+        let deleted: Vec<u64> = (0..20_000).collect();
+        let vector = deletion_vector(&committer, host("b"), &full, &deleted);
+        commit_deletes(&mut committer, &store, vec![vector]);
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
+        assert!(marks(&committer, "b").iter().all(|mark| *mark == Some(1)));
+        assert_eq!(lineage(&committer, "b").len(), 280_000);
     }
 
     #[test]
@@ -1149,6 +1167,73 @@ pub(super) mod tests {
         assert_eq!(marks(&committer, "b"), [Some(1)]);
         let live = live_files(&committer);
         assert_eq!(data_of(&live, "b")[0].record_count, 4 * 200_000);
+    }
+
+    /// A daily run rewrites even a full-size file that is alone in its partition, for its deleted rows. This covers
+    /// position delete files and deletion vectors, sorted or not. The deletes are removed with the file. A file that
+    /// lost fewer rows, or lost them to a delete file covering several files, is left as it is.
+    #[test]
+    fn a_full_size_file_alone_in_its_partition_is_rewritten_once_over_5_percent_of_its_rows_are_deleted() {
+        use super::super::super::sort::tests::{declare, field};
+        for (format_version, sorted) in [(2, false), (3, false), (2, true), (3, true)] {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let url = serve(fake.clone());
+            let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+            let store = Arc::new(InMemory::new());
+            let config = config(&url, &["host"]);
+            drop(committer(&url, &config, &record, &store));
+            {
+                let mut fake = fake.lock();
+                let table = fake.table.as_mut().unwrap();
+                table.format_version = format_version;
+                table.next_row_id = (format_version == 3).then_some(100);
+                // Every file is full-size.
+                (table.properties).insert("write.target-file-size-bytes".to_string(), "4".to_string());
+                if sorted {
+                    let column = table.schemas[0].fields.iter().find(|f| f.name == "id").unwrap().id;
+                    declare(table, 1, vec![field(column, "identity")]);
+                }
+            }
+            let mut committer = committer(&url, &config, &record, &store);
+            let ids: Vec<i64> = (0..40).collect();
+            let [worn, kept, shared, other] =
+                ["a", "b", "c", "c"].map(|of| commit_rows(&mut committer, &store, of, &ids));
+            let deletes = |committer: &IcebergCommitter, of: &str, file: &str, at: &[u64]| match format_version {
+                3 => deletion_vector(committer, host(of), file, at),
+                _ => position_delete(
+                    committer,
+                    host(of),
+                    &at.iter().map(|&at| (file, at as i64)).collect::<Vec<_>>(),
+                ),
+            };
+            let mut files = vec![
+                deletes(&committer, "a", &worn, &[0, 7, 39]),
+                deletes(&committer, "b", &kept, &[0, 7]),
+            ];
+            if format_version == 2 {
+                let both: Vec<_> = (0..20)
+                    .flat_map(|at| [(shared.as_str(), at), (other.as_str(), at)])
+                    .collect();
+                files.push(position_delete(&committer, host("c"), &both));
+            }
+            let left = files.len() - 1;
+            commit_deletes(&mut committer, &store, files);
+
+            assert_eq!(compaction(&mut committer, Maintenance::Hourly), Ok(0), "not due yet");
+            assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
+
+            let live = live_files(&committer);
+            let [file] = data_of(&live, "a")[..] else {
+                panic!("one file in place of one")
+            };
+            let expected: Vec<_> = (1..39).filter(|id| *id != 7).map(Some).collect();
+            assert_eq!(rows(&committer, &store, &file.file_path)["id"], expected);
+            assert_eq!(live.iter().filter(|e| e.content != FileContent::Data).count(), left);
+            for path in [&kept, &shared, &other] {
+                assert!(live.iter().any(|e| e.file_path == *path));
+            }
+            assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(0), "rewritten once");
+        }
     }
 
     #[test]

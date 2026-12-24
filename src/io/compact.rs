@@ -33,45 +33,51 @@ use crate::memory_bank::{MemoryAccount, MemoryGrant};
 /// add up to more. `files` gives each one's partition, size in bytes and name. A file under three quarters of the
 /// target is small, as in Iceberg's own compaction
 /// (https://iceberg.apache.org/docs/latest/maintenance/#compact-data-files). A partition's small files are rewritten
-/// once they add up to the target or, on the daily run, once there are as many as `fewest` says for it.
+/// once they add up to the target or, on the daily run, once there are as many as `fewest` says for it. The daily run
+/// also rewrites each file that is `worn`, of any size and even alone.
 pub(crate) fn rewrites<P: Ord, F>(
     files: impl IntoIterator<Item = (P, u64, F)>,
     target: u64,
     maintenance: Maintenance,
     fewest: impl Fn(&P) -> usize,
+    worn: impl Fn(&F) -> bool,
 ) -> Vec<Vec<F>> {
-    let mut small: BTreeMap<P, Vec<(u64, F)>> = BTreeMap::new();
+    let mut candidates: BTreeMap<P, Vec<(u64, F)>> = BTreeMap::new();
     for (partition, bytes, file) in files {
-        if bytes < target / 4 * 3 {
-            small.entry(partition).or_default().push((bytes, file));
+        if bytes < target / 4 * 3 || maintenance == Maintenance::Daily && worn(&file) {
+            candidates.entry(partition).or_default().push((bytes, file));
         }
     }
     let mut groups = Vec::new();
-    for (partition, mut files) in small {
+    for (partition, mut files) in candidates {
         let fewest = fewest(&partition);
-        let due = match maintenance {
-            Maintenance::Daily => files.len() >= fewest,
-            Maintenance::Hourly => files.iter().map(|(bytes, _)| bytes).sum::<u64>() >= target,
-        };
-        if !due {
+        let enough = |group: &[F]| group.len() >= fewest || group.iter().any(&worn);
+        if maintenance == Maintenance::Hourly && files.iter().map(|(bytes, _)| bytes).sum::<u64>() < target {
             continue;
         }
         files.sort_by_key(|(bytes, _)| *bytes);
         let mut group: Vec<F> = Vec::new();
         let mut filled = 0;
         for (bytes, file) in files {
-            if filled + bytes > target && group.len() >= fewest {
+            if filled + bytes > target && enough(&group) {
                 groups.push(std::mem::take(&mut group));
                 filled = 0;
             }
             filled += bytes;
             group.push(file);
         }
-        if group.len() >= fewest {
+        if enough(&group) {
             groups.push(group);
         }
     }
     groups
+}
+
+/// Whether a file that has lost `deleted` of its `rows` is worth rewriting for that alone: once more than 5% are
+/// deleted, as in Delta's own compaction
+/// (https://github.com/delta-io/delta/blob/master/spark/src/main/scala/org/apache/spark/sql/delta/sources/DeltaSQLConf.scala).
+pub(crate) fn worn(deleted: i64, rows: i64) -> bool {
+    deleted > rows / 20
 }
 
 /// How a file's column is found among the table's, and what a column the file lacks reads as: the value `initial`
@@ -665,6 +671,48 @@ mod tests {
     }
 
     #[test]
+    fn a_worn_file_of_any_size_is_rewritten_daily_even_alone() {
+        let worn = |file: &&str| file.starts_with("worn");
+        let files = [
+            ("a", 200, "worn large"),
+            ("a", 200, "large"),
+            ("b", 10, "worn small"),
+            // A worn file joins the small files of its partition, up to the target.
+            ("c", 80, "worn 1"),
+            ("c", 10, "small 1"),
+            ("c", 5, "small 2"),
+            ("c", 90, "worn 2"),
+        ];
+        assert_eq!(
+            rewrites(files, 100, Maintenance::Daily, |_| 2, worn),
+            [
+                vec!["worn large"],
+                vec!["worn small"],
+                vec!["small 2", "small 1", "worn 1"],
+                vec!["worn 2"]
+            ]
+        );
+        let hourly = rewrites(files, 100, Maintenance::Hourly, |_| 2, worn);
+        assert!(
+            hourly.is_empty(),
+            "{hourly:?}: no partition's small files fill the target"
+        );
+    }
+
+    #[test]
+    fn a_file_is_worn_once_more_than_5_percent_of_its_rows_are_deleted() {
+        for (deleted, rows, expected) in [
+            (5, 100, false),
+            (6, 100, true),
+            (1, 20, false),
+            (1, 19, true),
+            (0, 1, false),
+        ] {
+            assert_eq!(worn(deleted, rows), expected, "{deleted} of {rows}");
+        }
+    }
+
+    #[test]
     fn small_files_are_rewritten_by_partition_hourly_once_they_fill_the_target_and_daily_once_there_are_two() {
         let files = [
             // Small, filling the target of 100 between them, packed smallest first.
@@ -681,24 +729,27 @@ mod tests {
             ("c", 10, "c1"),
         ];
         assert_eq!(
-            rewrites(files, 100, Maintenance::Hourly, |_| 2),
+            rewrites(files, 100, Maintenance::Hourly, |_| 2, |_| false),
             [vec!["a4", "a3", "a2", "a1"]]
         );
         assert_eq!(
-            rewrites(files, 100, Maintenance::Daily, |_| 2),
+            rewrites(files, 100, Maintenance::Daily, |_| 2, |_| false),
             [vec!["a4", "a3", "a2", "a1"], vec!["b1", "b2"]]
         );
         // A group closes before the file that would take it past the target, and a file left alone stays.
         let files = [("a", 60, "a1"), ("a", 60, "a2"), ("a", 60, "a3")];
-        assert_eq!(rewrites(files, 100, Maintenance::Hourly, |_| 2), [vec!["a1", "a2"]]);
+        assert_eq!(
+            rewrites(files, 100, Maintenance::Hourly, |_| 2, |_| false),
+            [vec!["a1", "a2"]]
+        );
         // Where one file is worth rewriting, it is due daily, and is taken from the end of a larger group too.
         let files = files.into_iter().chain([("b", 10, "b1"), ("c", 80, "c1")]);
         assert_eq!(
-            rewrites(files.clone(), 100, Maintenance::Daily, |_| 1),
+            rewrites(files.clone(), 100, Maintenance::Daily, |_| 1, |_| false),
             [vec!["a1"], vec!["a2"], vec!["a3"], vec!["b1"]]
         );
         assert_eq!(
-            rewrites(files, 100, Maintenance::Hourly, |_| 1),
+            rewrites(files, 100, Maintenance::Hourly, |_| 1, |_| false),
             [vec!["a1"], vec!["a2"], vec!["a3"]]
         );
     }

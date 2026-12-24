@@ -68,7 +68,7 @@ impl DeltaMaintainer {
             .unwrap_or(*file_bytes) as u64;
         let LiveFiles { files, held } = self.live_files(fit, checkpoint)?;
         let files = (files.into_iter()).map(|(live, add)| (live.partition_values.clone(), live.size, (live, add)));
-        let groups = compact::rewrites(files, target, maintenance, |_| 2);
+        let groups = compact::rewrites(files, target, maintenance, |_| 2, |(_, add)| worn(add));
         let mut batch: Vec<Replacement> = Vec::new();
         let mut done = Vec::new();
         for group in groups {
@@ -255,6 +255,17 @@ impl DeltaMaintainer {
         fit.snapshot.committed(actions);
         Ok(true)
     }
+}
+
+/// Whether the file that the add action `add` adds has lost enough of its rows to be rewritten for it
+/// (`compact::worn`). The statistics that give its number of rows are JSON text or, in a checkpoint, a struct. That
+/// number includes deleted rows
+/// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#per-file-statistics).
+pub(super) fn worn(add: &Value) -> bool {
+    let text: Option<Value> = (add["stats"].as_str()).and_then(|stats| serde_json::from_str(stats).ok());
+    let rows = &text.as_ref().unwrap_or(&add["stats_parsed"])["numRecords"];
+    let deleted = &add["deletionVector"]["cardinality"];
+    (deleted.as_i64().zip(rows.as_i64())).is_some_and(|(deleted, rows)| compact::worn(deleted, rows))
 }
 
 /// Returns the materialized row id and row commit version columns of the table `snapshot` shows, by physical name, when
