@@ -756,11 +756,14 @@ test('a list of conversations that answers late leaves the one just started open
     await agentsOn(api, model);
     // The first list is read before the conversation starts, and answers after it.
     let answer = () => {};
+    let read = () => {};
+    const held = new Promise<void>((done) => (read = done));
     const started = new Promise<void>((done) => (answer = done));
     await admin.route(
       '**/api/agent/conversations',
       async (route) => {
         const listed = await route.fetch();
+        read();
         await started;
         await route.fulfill({ response: listed });
       },
@@ -773,6 +776,7 @@ test('a list of conversations that answers late leaves the one just started open
     model.answer([say('Three are deployed.')]);
     const box = agent.getByRole('textbox', { name: 'Message' });
     await box.fill('Which sources are deployed?');
+    await held;
     await box.press('Enter');
     await expect(agent.getByText('Three are deployed.')).toBeVisible();
     const late = admin.waitForEvent('requestfinished', (r) =>
