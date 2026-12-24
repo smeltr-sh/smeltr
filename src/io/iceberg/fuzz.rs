@@ -40,7 +40,7 @@ use futures_util::TryStreamExt;
 use iceberg::spec::PrimitiveLiteral;
 use object_store::memory::InMemory;
 
-use super::tests::{Fake, Fault, serve};
+use super::tests::{Fake, Fault, open, serve};
 use super::*;
 use crate::core::buffer::BufferPool;
 use crate::core::column::{Column, StrBuilder, VarType};
@@ -1107,8 +1107,7 @@ fn committer(
         catalog,
         d,
         config,
-        loaded.metadata,
-        loaded.metadata_location,
+        loaded,
         schema,
         Objects {
             store: store.clone(),
@@ -1167,7 +1166,7 @@ fn key_arrives(
             .and_then(|t| t.schema().cloned())
             .is_some_and(|s| s.fields.iter().any(|f| f.name == "zz_new_key"))
     };
-    match committer.widen(config, record, &DataType::Struct(widened, true)) {
+    match (committer.widen(config, record, &DataType::Struct(widened, true))).map_err(String::from) {
         Ok(_) if config.changes.evolve_schema && added(fake) => Ok("new key added"),
         Err(why) if !config.changes.evolve_schema && why.contains("has no columns for: zz_new_key.") => {
             match schemas(fake) == before {
