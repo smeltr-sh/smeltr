@@ -1,9 +1,12 @@
-# A pull request runs `just check`: the checks the files it changes since origin/main can break. Main runs everything
-# nightly (`nightly.yml`). A newer push to the pull request cancels the run on the older one.
+# A pull request runs `just check`: the checks the files it changes since origin/main can break. One that changes only
+# workflows runs none. Main runs everything nightly (`nightly.yml`). A newer push to the pull request cancels the run on
+# the older one.
 name: Check
 
 on:
   pull_request:
+    # Nothing the check runs tests a workflow.
+    paths-ignore: ['.github/workflows/**']
   workflow_dispatch:
 
 permissions:
