@@ -83,26 +83,35 @@ pub(crate) fn worn(maintenance: Maintenance, deleted: i64, rows: i64) -> bool {
 }
 
 /// How a file's column is found among the table's, and what a column the file lacks reads as: the value `initial`
-/// holds as one row under its key, or null when it holds none. Delta finds a column by its physical name, and a
-/// lacking column reads as null, but a partition column as its partition value. Iceberg finds it by its
-/// field id, and a lacking column reads as its initial default.
+/// has in one row under its key, or null when it has none.
 #[derive(Debug)]
 pub(crate) enum By {
+    /// By physical name, as Delta does. `initial` has the partition values.
     Name { initial: HashMap<String, ArrayRef> },
+    /// By field id, as Iceberg does. `initial` has the initial defaults.
     FieldId { initial: HashMap<String, ArrayRef> },
+    /// By field id, as Delta does in a table that maps columns by id. `initial` has the partition values. A column
+    /// named in `unmapped` has no field id and is found by that name.
+    ColumnId {
+        initial: HashMap<String, ArrayRef>,
+        unmapped: Vec<String>,
+    },
 }
 
 impl By {
     fn key<'a>(&self, field: &'a Field) -> Option<&'a str> {
         match self {
             By::Name { .. } => Some(field.name()),
-            By::FieldId { .. } => field.metadata().get(PARQUET_FIELD_ID_META_KEY).map(String::as_str),
+            By::ColumnId { unmapped, .. } if unmapped.contains(field.name()) => Some(field.name()),
+            By::FieldId { .. } | By::ColumnId { .. } => {
+                field.metadata().get(PARQUET_FIELD_ID_META_KEY).map(String::as_str)
+            }
         }
     }
 
     /// Returns the column `field`, filled for `rows` rows, for a file that lacks it, as `By` says.
     fn lacking(&self, field: &Field, rows: usize) -> Result<ArrayRef, String> {
-        let (By::Name { initial } | By::FieldId { initial }) = self;
+        let (By::Name { initial } | By::FieldId { initial } | By::ColumnId { initial, .. }) = self;
         let Some(one) = self.key(field).and_then(|key| initial.get(key)) else {
             return Ok(new_null_array(field.data_type(), rows));
         };
@@ -127,7 +136,7 @@ impl By {
         use Arrow::{Date32, Decimal128, Float32, Float64, Int8, Int16, Int32, Int64, Null, Timestamp};
         use arrow_schema::TimeUnit::{Microsecond, Nanosecond};
         let from = array.data_type();
-        let delta = matches!(self, By::Name { .. });
+        let delta = !matches!(self, By::FieldId { .. });
         let widens = match (from, to) {
             (Int8, Int16 | Int32 | Int64) | (Int16, Int32 | Int64) | (Int32, Int64) | (Float32, Float64) => true,
             // Delta's `Decimal(p + k1, s + k2)` where `k1 >= k2 >= 0`, and Iceberg's wider precision of one scale.
@@ -1267,12 +1276,16 @@ mod tests {
     #[test]
     fn a_column_widens_only_as_its_tables_format_reads_it() {
         use arrow_schema::TimeUnit::{Microsecond, Nanosecond};
-        let (delta, iceberg) = (
+        let iceberg = By::FieldId {
+            initial: HashMap::new(),
+        };
+        let (named, mapped) = (
             By::Name {
                 initial: HashMap::new(),
             },
-            By::FieldId {
+            By::ColumnId {
                 initial: HashMap::new(),
+                unmapped: Vec::new(),
             },
         );
         let widens = |by: &By, from: ArrayRef, to: Arrow| by.widen(&from, &to).is_ok();
@@ -1285,40 +1298,42 @@ mod tests {
                     .unwrap(),
             ) as ArrayRef
         };
-        for (to, in_delta, in_iceberg) in [
-            (Arrow::Int64, true, true),
-            (Arrow::Float64, true, false),
-            (Arrow::Decimal128(10, 0), true, false),
-            (Arrow::Decimal128(9, 0), false, false),
-            (Arrow::Utf8, false, false),
-        ] {
-            assert_eq!(widens(&delta, ints(), to.clone()), in_delta, "Delta, int to {to}");
-            assert_eq!(widens(&iceberg, ints(), to.clone()), in_iceberg, "Iceberg, int to {to}");
+        for delta in [named, mapped] {
+            for (to, in_delta, in_iceberg) in [
+                (Arrow::Int64, true, true),
+                (Arrow::Float64, true, false),
+                (Arrow::Decimal128(10, 0), true, false),
+                (Arrow::Decimal128(9, 0), false, false),
+                (Arrow::Utf8, false, false),
+            ] {
+                assert_eq!(widens(&delta, ints(), to.clone()), in_delta, "Delta, int to {to}");
+                assert_eq!(widens(&iceberg, ints(), to.clone()), in_iceberg, "Iceberg, int to {to}");
+            }
+            for (to, in_delta, in_iceberg) in [
+                (Arrow::Decimal128(7, 1), true, true),
+                (Arrow::Decimal128(7, 2), true, false),
+                (Arrow::Decimal128(6, 2), true, false),
+                (Arrow::Decimal128(6, 3), false, false),
+            ] {
+                assert_eq!(
+                    widens(&delta, decimals(), to.clone()),
+                    in_delta,
+                    "Delta, decimal(5, 1) to {to}"
+                );
+                assert_eq!(
+                    widens(&iceberg, decimals(), to.clone()),
+                    in_iceberg,
+                    "Iceberg, decimal(5, 1) to {to}"
+                );
+            }
+            assert!(widens(&delta, dates(), Arrow::Timestamp(Microsecond, None)));
+            assert!(!widens(&delta, dates(), Arrow::Timestamp(Nanosecond, None)));
+            assert!(widens(&iceberg, dates(), Arrow::Timestamp(Nanosecond, None)));
+            // Neither format narrows nanoseconds to microseconds.
+            let nanos = Arc::new(arrow_array::TimestampNanosecondArray::from(vec![7])) as ArrayRef;
+            assert!(!widens(&delta, nanos.clone(), Arrow::Timestamp(Microsecond, None)));
+            assert!(!widens(&iceberg, nanos, Arrow::Timestamp(Microsecond, None)));
         }
-        for (to, in_delta, in_iceberg) in [
-            (Arrow::Decimal128(7, 1), true, true),
-            (Arrow::Decimal128(7, 2), true, false),
-            (Arrow::Decimal128(6, 2), true, false),
-            (Arrow::Decimal128(6, 3), false, false),
-        ] {
-            assert_eq!(
-                widens(&delta, decimals(), to.clone()),
-                in_delta,
-                "Delta, decimal(5, 1) to {to}"
-            );
-            assert_eq!(
-                widens(&iceberg, decimals(), to.clone()),
-                in_iceberg,
-                "Iceberg, decimal(5, 1) to {to}"
-            );
-        }
-        assert!(widens(&delta, dates(), Arrow::Timestamp(Microsecond, None)));
-        assert!(!widens(&delta, dates(), Arrow::Timestamp(Nanosecond, None)));
-        assert!(widens(&iceberg, dates(), Arrow::Timestamp(Nanosecond, None)));
-        // Neither format narrows nanoseconds to microseconds.
-        let nanos = Arc::new(arrow_array::TimestampNanosecondArray::from(vec![7])) as ArrayRef;
-        assert!(!widens(&delta, nanos.clone(), Arrow::Timestamp(Microsecond, None)));
-        assert!(!widens(&iceberg, nanos, Arrow::Timestamp(Microsecond, None)));
     }
 
     /// The rows of the file at `key`, a value of each of its columns.

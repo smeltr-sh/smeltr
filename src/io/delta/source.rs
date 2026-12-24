@@ -22,13 +22,12 @@ use super::log::{
     passed,
 };
 use super::schema::{StructField, StructType, file_field};
-use super::table::partition_value;
 use super::unity::Operation;
 use super::{checkpoint, table};
 use crate::core::column::DataType;
 use crate::io::IoError;
 use crate::io::arrow_values;
-use crate::io::compact::{By, Inherited};
+use crate::io::compact::Inherited;
 use crate::io::object_source::TableFile;
 use crate::io::objects::{Location, Objects};
 use crate::io::secrets::HeldSecrets;
@@ -63,7 +62,6 @@ pub(crate) struct DeltaLog {
 struct Table {
     version: i64,
     protocol: Protocol,
-    metadata: Metadata,
     columns: Arc<Columns>,
     /// While the table is read whole, what its files are listed from.
     whole: Option<Snapshot>,
@@ -75,6 +73,8 @@ struct Table {
 struct Columns {
     /// The table's column for each of the source's fields.
     fields: Vec<StructField>,
+    /// The table metadata that `fields` were taken from.
+    metadata: Metadata,
     /// The column that holds the version of the commit that last changed each row, in a table that tracks rows.
     row_version: Option<String>,
 }
@@ -114,7 +114,6 @@ impl DeltaLog {
                 &self.config.fields,
             )?),
             protocol: snapshot.protocol.clone(),
-            metadata: snapshot.metadata.clone(),
             whole: Some(snapshot),
             made: None,
         })
@@ -223,7 +222,7 @@ impl DeltaLog {
         table.whole = None;
         // Another table's log at the same place may already hold this version.
         if table.made.is_some() && self.made(version - 1)? != table.made {
-            if self.snapshot(i64::MAX)?.metadata.id != table.metadata.id {
+            if self.snapshot(i64::MAX)?.metadata.id != table.columns.metadata.id {
                 return Err("another table replaced it".to_string());
             }
             table.made = None;
@@ -255,9 +254,9 @@ impl DeltaLog {
         if version > table.version {
             if protocol.is_some() || metadata.is_some() {
                 let protocol = protocol.unwrap_or_else(|| table.protocol.clone());
-                let metadata = metadata.unwrap_or_else(|| table.metadata.clone());
+                let metadata = metadata.unwrap_or_else(|| table.columns.metadata.clone());
                 table.columns = Arc::new(Columns::of(&protocol, &metadata, &self.config.fields)?);
-                (table.protocol, table.metadata) = (protocol, metadata);
+                table.protocol = protocol;
             }
             table.version = version;
         }
@@ -374,7 +373,7 @@ impl TableLog for DeltaLog {
             return Ok(None);
         };
         table.made = self.made(read.version())?;
-        Ok(Some(table.metadata.id.clone()))
+        Ok(Some(table.columns.metadata.id.clone()))
     }
 
     fn open(&self, file: &File) -> Result<TableFile, String> {
@@ -385,18 +384,7 @@ impl TableLog for DeltaLog {
         } = file;
         let mut held = self.log.grant();
         let mut input = checkpoint::input(&self.log, &self.root, live, &mut held)?;
-        let mut initial = HashMap::new();
-        let mut in_file = Vec::new();
-        for column in &columns.fields {
-            let field = file_field(column)?;
-            // A partition column's value is in the log. Its file may hold it too.
-            if let Some(value) = live.partition_values.get(column.physical_name()) {
-                let value = partition_value(value.as_deref(), field.data_type())
-                    .map_err(|e| format!("the partition value of {}: {e}", column.name))?;
-                initial.insert(column.physical_name().to_string(), value);
-            }
-            in_file.push(field);
-        }
+        let (mut in_file, by) = table::in_file(&columns.metadata, &columns.fields, live)?;
         let versions = changed_in.zip(columns.row_version.as_ref());
         if let Some(((_, name), base)) = versions.zip(live.default_row_commit_version) {
             input.inherited.push(Inherited {
@@ -413,7 +401,7 @@ impl TableLog for DeltaLog {
                 .map(|column| file_field(&column.unmapped()))
                 .collect::<Result<Fields, String>>()?,
             schema: Arc::new(ArrowSchema::new(in_file)),
-            by: By::Name { initial },
+            by,
             input,
             kept: Box::new(move |batch| {
                 Ok(changed.map(|(column, version)| {
@@ -453,6 +441,7 @@ impl Columns {
         }
         Ok(Columns {
             fields: columns,
+            metadata: metadata.clone(),
             row_version: (metadata.flag("delta.enableRowTracking") == Some(true))
                 .then(|| metadata.property("delta.rowTracking.materializedRowCommitVersionColumnName"))
                 .flatten()
@@ -553,15 +542,36 @@ pub(crate) mod tests {
         /// Writes a file of `columns` and gives its add action.
         fn file(&self, path: &str, columns: &[(&str, ArrayRef)]) -> Value {
             let rows = RecordBatch::try_from_iter_with_nullable(columns.iter().map(|(n, c)| (*n, c.clone(), true)));
-            let rows = rows.unwrap();
+            self.batch(path, &rows.unwrap())
+        }
+
+        /// Writes a file of `rows` and gives its add action.
+        fn batch(&self, path: &str, rows: &RecordBatch) -> Value {
             let mut bytes = Vec::new();
             let mut writer = parquet::arrow::ArrowWriter::try_new(&mut bytes, rows.schema(), None).unwrap();
-            writer.write(&rows).unwrap();
+            writer.write(rows).unwrap();
             writer.close().unwrap();
             let size = bytes.len();
             self.put(path, bytes);
             json!({"add": {"path": path, "partitionValues": {}, "size": size, "modificationTime": 1,
                            "dataChange": true}})
+        }
+
+        /// Writes a file of `columns`, each under its field id when it has one, and gives its add action.
+        fn file_of_ids(&self, path: &str, columns: &[(Option<i32>, &str, Int64Array)]) -> Value {
+            let fields: Vec<Field> = (columns.iter())
+                .map(|(id, name, _)| {
+                    let id = id.map(|id| (parquet::arrow::PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string()));
+                    Field::new(*name, Arrow::Int64, true).with_metadata(id.into_iter().collect::<HashMap<_, _>>())
+                })
+                .collect();
+            let columns = (columns.iter())
+                .map(|(_, _, c)| Arc::new(c.clone()) as ArrayRef)
+                .collect();
+            self.batch(
+                path,
+                &RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap(),
+            )
         }
 
         /// Writes a file of a row for each of `ids`, whose body names it, and gives its add action.
@@ -1019,6 +1029,63 @@ pub(crate) mod tests {
         lake.commit(&[add]);
         let mut source = lake.source(config(StartPosition::Earliest));
         assert_eq!(read(&mut source, 1), [7]);
+    }
+
+    /// A table whose columns `id` and `body` have the column ids 1 and 2, mapped by id, partitioned by `partition_by`.
+    fn mapped_by_id(configuration: Value, partition_by: &[&str]) -> Lake {
+        let mut lake = Lake::new(json!({}), &["columnMapping"]);
+        let mapped = |name: &str, ty: &str, id: i64| {
+            json!({"name": name, "type": ty, "nullable": true,
+                   "metadata": {"delta.columnMapping.physicalName": name, "delta.columnMapping.id": id}})
+        };
+        let mut configuration = configuration;
+        configuration["delta.columnMapping.mode"] = json!("id");
+        let columns = json!([mapped("id", "long", 1), mapped("body", "string", 2)]);
+        lake.commit(&[metadata(&columns, configuration, partition_by)]);
+        lake
+    }
+
+    #[test]
+    fn a_table_that_maps_columns_by_id_is_read_by_its_files_field_ids() {
+        let tracking = json!({"delta.enableRowTracking": "true",
+                              "delta.rowTracking.materializedRowCommitVersionColumnName": "_row_version"});
+        let mut lake = mapped_by_id(tracking, &["body"]);
+        // The file names the table's column `id` otherwise, and gives its name to a column the table does not have.
+        let columns = [
+            (Some(9), "id", Int64Array::from(vec![70, 80])),
+            (Some(1), "other", Int64Array::from(vec![7, 7])),
+            (None, "_row_version", Int64Array::from(vec![Some(1), None])),
+        ];
+        let mut add = lake.file_of_ids("a.parquet", &columns);
+        add["add"]["partitionValues"] = json!({"body": "row 7"});
+        add["add"]["defaultRowCommitVersion"] = json!(2);
+        lake.commit(&[add]);
+        let mut source = lake.source(config(StartPosition::Earliest));
+        assert_eq!(read(&mut source, 2), [7, 7]);
+
+        let mut changed = lake.file_of_ids("b.parquet", &columns);
+        changed["add"]["partitionValues"] = json!({"body": "row 7"});
+        changed["add"]["defaultRowCommitVersion"] = json!(3);
+        lake.commit(&[changed]);
+        assert_eq!(read(&mut source, 1), [7], "the first row is as commit 1 left it");
+    }
+
+    #[test]
+    fn a_file_without_field_ids_is_refused_in_a_table_that_maps_columns_by_id() {
+        let mut lake = mapped_by_id(json!({}), &[]);
+        let add = lake.rows("a.parquet", &[1]);
+        lake.commit(&[add]);
+        let mut source = lake.source(config(StartPosition::Earliest));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let why = loop {
+            assert!(std::time::Instant::now() < deadline, "the file was not refused");
+            let batch = crate::fake::poll(&mut source, 1000, 1 << 20, POLL).unwrap();
+            assert!(batch.records.is_empty());
+            if let Some(read) = source.read_once() {
+                break read.unwrap_err();
+            }
+        };
+        assert!(why.contains("a file's field id carries no field id"), "{why}");
     }
 
     #[test]
