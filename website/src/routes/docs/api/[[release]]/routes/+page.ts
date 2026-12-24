@@ -19,7 +19,7 @@ async function operations(release: string) {
 // The leader's docs panel and the site's search read the page that names no release, so that page shows this commit's
 // API. On the site, it opens the newest release.
 export async function load({ params: { release } }: { params: { release?: string } }) {
-  if (release && !choices.includes(release)) error(404, 'No such release');
+  if (release && !choices.includes(release)) error(404, 'No API reference for this release');
   return {
     release,
     choices,

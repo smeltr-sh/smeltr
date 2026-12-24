@@ -182,7 +182,7 @@
         </summary>
         <div class="detail">
           <p>
-            {#if data.release}<strong>Shown for</strong> · {data.release} ·{/if}
+            {#if data.release}<strong>Release</strong> · {data.release} ·{/if}
             <strong>Access</strong> · {op.access} ·
             <a href={'#' + op.id} aria-label={'Permanent link to ' + op.method + ' ' + op.path}
               >Permalink</a
