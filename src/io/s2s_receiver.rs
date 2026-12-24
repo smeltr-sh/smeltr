@@ -90,9 +90,6 @@ pub(super) struct Cuts {
     ends: Vec<u32>,
     /// The index of the first record each filed set is for, in order; it is for every record up to the next's.
     filed: Vec<(usize, Arc<Filed>)>,
-    /// The records already taken, and the filed sets passed.
-    taken: usize,
-    filed_taken: usize,
 }
 
 impl Cuts {
@@ -105,7 +102,7 @@ impl Cuts {
         self.ends.push(self.bytes.len() as u32);
     }
 
-    /// How many records it holds, taken or not.
+    /// How many records it has.
     pub(super) fn len(&self) -> usize {
         self.ends.len()
     }
@@ -123,7 +120,7 @@ impl Cuts {
     }
 
     fn is_empty(&self) -> bool {
-        self.taken == self.ends.len()
+        self.ends.is_empty()
     }
 
     fn append(&mut self, other: Cuts) {
@@ -141,28 +138,6 @@ impl Cuts {
             size += (next - first) * filed.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
         }
         size
-    }
-}
-
-impl Iterator for Cuts {
-    type Item = (Vec<u8>, Arc<Filed>);
-
-    fn next(&mut self) -> Option<(Vec<u8>, Arc<Filed>)> {
-        let end = *self.ends.get(self.taken)? as usize;
-        let start = match self.taken {
-            0 => 0,
-            i => self.ends[i - 1] as usize,
-        };
-        while self
-            .filed
-            .get(self.filed_taken + 1)
-            .is_some_and(|(first, _)| *first <= self.taken)
-        {
-            self.filed_taken += 1;
-        }
-        self.taken += 1;
-        let filed = self.filed[self.filed_taken].1.clone();
-        Some((self.bytes[start..end].to_vec(), filed))
     }
 }
 
@@ -1486,6 +1461,12 @@ mod tests {
     /// Breaks an event before each line that starts `ERROR`.
     const AT_ERROR: &str = r"([\r\n]+)ERROR";
 
+    fn texts(records: &Cuts) -> Vec<String> {
+        (0..records.len())
+            .map(|i| String::from_utf8(records.record(i).to_vec()).unwrap())
+            .collect()
+    }
+
     /// The records each event of `stream` closes, as text, and the oldest id held open after it.
     fn records_of(
         rules: &BTreeMap<String, LineBreaker>,
@@ -1499,8 +1480,7 @@ mod tests {
         while let Some(event) = decoder.next_event().unwrap() {
             let filed = filed(&event).unwrap();
             let records = channels.take(event, filed, Instant::now());
-            let text = records.map(|(r, _)| String::from_utf8(r).unwrap()).collect();
-            out.push((text, channels.holding_from(0)));
+            out.push((texts(&records), channels.holding_from(0)));
         }
         out
     }
@@ -1737,12 +1717,8 @@ mod tests {
         assert!(channels.take(event, filed, now).is_empty());
         assert_eq!(channels.next_quiet(), Some(now + QUIET));
         assert!(channels.close_quiet(now + QUIET / 2).is_empty());
-        let closed: Vec<Vec<u8>> = channels.close_quiet(now + QUIET).map(|(r, _)| r).collect();
-        assert_eq!(
-            closed,
-            [b"ERROR one\n  at a\npart".to_vec()],
-            "what it holds is its last event"
-        );
+        let closed = texts(&channels.close_quiet(now + QUIET));
+        assert_eq!(closed, ["ERROR one\n  at a\npart"], "what it holds is its last event");
         assert_eq!((channels.holding_from(0), channels.next_quiet()), (None, None));
     }
 
@@ -1798,11 +1774,8 @@ mod tests {
             5 + 4 * 4 + 4 * 9,
             "each record its bytes, its end and its copy of the filed set"
         );
-        let taken: Vec<(Vec<u8>, Arc<Filed>)> = cuts.by_ref().collect();
-        assert!(cuts.is_empty());
-        let records: Vec<&[u8]> = taken.iter().map(|(r, _)| &r[..]).collect();
-        assert_eq!(records, [&b"a"[..], b"bc", b"d", b"e"]);
-        let shared = taken.iter().map(|(_, f)| Arc::ptr_eq(f, &filed));
+        assert_eq!(texts(&cuts), ["a", "bc", "d", "e"]);
+        let shared = (0..cuts.len()).map(|i| Arc::ptr_eq(cuts.filed(i), &filed));
         assert_eq!(
             shared.collect::<Vec<_>>(),
             [true, true, true, false],
