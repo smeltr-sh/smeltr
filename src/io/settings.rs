@@ -495,6 +495,15 @@ impl DestinationKind {
         )
     }
 
+    /// Whether the destination maintains its table ([`TableChanges::maintain_table`]).
+    pub(crate) fn maintains_table(&self) -> bool {
+        match self {
+            DestinationKind::Iceberg(i) => i.changes.maintain_table,
+            DestinationKind::Delta(d) => d.changes.maintain_table,
+            _ => false,
+        }
+    }
+
     /// What this destination writes of an object's other keys, where it writes the route's record type: as Parquet,
     /// Iceberg, Delta, Avro or CSV. `None` for one that writes each row as egress made it.
     pub(crate) fn other_keys(&self) -> Option<&OtherKeys> {

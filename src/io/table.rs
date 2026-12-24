@@ -31,6 +31,7 @@ use crate::format::bytes_text::BytesForm;
 use crate::heartbeat::TableKey;
 use crate::io::objects::{Objects, fetched_bytes};
 use crate::io::parquet::{OTHER_KEYS, RowGroups};
+use crate::memory_bank::MemoryAccount;
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, valid_date_days};
 use crate::plan::config::OtherKeys;
 
@@ -155,8 +156,8 @@ const MAINTENANCE_PAUSE: Duration = Duration::from_secs(60);
 /// Maintains one table with a copy of its committer, which commits as another writer of the table would, so no commit
 /// of the destination waits on maintenance.
 pub(crate) trait Maintain: Send {
-    /// Runs `maintenance` on the table as it is now, to the end. What it leaves undone it logs.
-    fn maintain(&mut self, maintenance: Maintenance);
+    /// Runs `maintenance` on the table as it is now, to the end, in `memory`. It logs what it leaves undone.
+    fn maintain(&mut self, maintenance: Maintenance, memory: &Arc<MemoryAccount>);
 }
 
 /// What this process knows of one table it may maintain.
@@ -233,26 +234,28 @@ pub fn listed() -> Vec<TableKey> {
         .collect()
 }
 
-/// Starts the thread that maintains the tables assigned to this worker, in turn, for as long as the process lives.
-pub(crate) fn start_maintaining() -> std::io::Result<()> {
-    crate::sync::spawn("smeltr-table-maintenance", || {
+/// Starts the thread that maintains the tables assigned to this worker, in turn, for as long as the process lives. Its
+/// runs take their memory from `memory`, which nothing else takes from, so a run never waits on what a destination
+/// holds.
+pub(crate) fn start_maintaining(memory: Arc<MemoryAccount>) -> std::io::Result<()> {
+    crate::sync::spawn("smeltr-table-maintenance", move || {
         loop {
             std::thread::sleep(MAINTENANCE_PAUSE);
-            maintain_assigned();
+            maintain_assigned(&memory);
         }
     })
     .map(drop)
 }
 
 /// Runs the maintenance due on each table assigned to this worker, one table at a time.
-pub(crate) fn maintain_assigned() {
-    maintain_each(MaintainedTable::due);
+pub(crate) fn maintain_assigned(memory: &Arc<MemoryAccount>) {
+    maintain_each(memory, MaintainedTable::due);
 }
 
 /// Runs on each table assigned to this worker the kind of maintenance `due` gives it, one table at a time. The table's
 /// copy is run outside the lock, so its committers open and close meanwhile; a copy whose table closed meanwhile, or
 /// was opened again, is let go.
-fn maintain_each(mut due: impl FnMut(&mut MaintainedTable) -> Option<Maintenance>) {
+fn maintain_each(memory: &Arc<MemoryAccount>, mut due: impl FnMut(&mut MaintainedTable) -> Option<Maintenance>) {
     let assigned: Vec<TableKey> = (TABLES.lock().iter())
         .filter(|(_, t)| t.assigned && t.keeper.is_some())
         .map(|(key, _)| key.clone())
@@ -267,7 +270,7 @@ fn maintain_each(mut due: impl FnMut(&mut MaintainedTable) -> Option<Maintenance
         // A panic fails this table's run only. The keeper reads the table again at the start of each run, so it is
         // kept for the next.
         let started = Instant::now();
-        let run = std::panic::AssertUnwindSafe(|| keeper.maintain(maintenance));
+        let run = std::panic::AssertUnwindSafe(|| keeper.maintain(maintenance, memory));
         if let Err(panic) = std::panic::catch_unwind(run) {
             let panic = crate::logs::panic_text(&*panic);
             tracing::error!(name: "table_maintenance_panicked", target: "destinations", destination = %key.destination, place = %key.place, %panic, "the table's maintenance failed: the worker tries again at its next run");
@@ -291,8 +294,8 @@ fn ran(key: &TableKey, took: Duration) {
 }
 
 /// Runs `maintenance` on each table assigned to this worker, due or not.
-pub fn maintain_now(maintenance: Maintenance) {
-    maintain_each(|_| Some(maintenance));
+pub fn maintain_now(maintenance: Maintenance, memory: &Arc<MemoryAccount>) {
+    maintain_each(memory, |_| Some(maintenance));
 }
 
 /// Takes the tables the leader has assigned to this worker, whole: each one this leaves out is no longer assigned to
@@ -345,7 +348,7 @@ pub(crate) fn for_each_batch(
     mut each: impl FnMut(RecordBatch) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut held = objects.memory.grant();
-    let mut hold = |bytes| objects.resize(&mut held, bytes);
+    let mut hold = |bytes| held.resize(bytes);
     let mut batches = Batches::open(objects, path, size, wanted, ROWS_PER_BATCH, &mut hold)?;
     while let Some(batch) = batches.next(&mut hold)? {
         each(batch)?;
@@ -1025,7 +1028,6 @@ mod tests {
             runtime: crate::io::objects::runtime().unwrap(),
             stall_after: Duration::from_secs(10),
             memory: crate::memory_bank::ample(),
-            room: None,
         };
         let keys = [
             "t/data/kept",
@@ -1078,7 +1080,7 @@ mod tests {
     struct Noted(Arc<crate::sync::Mutex<Vec<Maintenance>>>);
 
     impl Maintain for Noted {
-        fn maintain(&mut self, maintenance: Maintenance) {
+        fn maintain(&mut self, maintenance: Maintenance, _: &Arc<MemoryAccount>) {
             self.0.lock().push(maintenance);
         }
     }
@@ -1094,11 +1096,11 @@ mod tests {
         let listed = Listed::new(table("s3://b/maintained"), keeper);
         let (other, others) = noted();
         let _other = Listed::new(table("s3://b/maintained-elsewhere"), other);
-        maintain_assigned();
+        maintain_assigned(&crate::memory_bank::ample());
         assert!(runs.lock().is_empty(), "no maintenance before the assignment");
         assign(vec![table("s3://b/maintained")]);
-        maintain_assigned();
-        maintain_assigned();
+        maintain_assigned(&crate::memory_bank::ample());
+        maintain_assigned(&crate::memory_bank::ample());
         assert_eq!(
             *runs.lock(),
             [Maintenance::Daily],
@@ -1114,10 +1116,10 @@ mod tests {
                 .insert(maintenance, ago(maintenance));
         };
         backdate(Maintenance::Hourly);
-        maintain_assigned();
+        maintain_assigned(&crate::memory_bank::ample());
         backdate(Maintenance::Daily);
         backdate(Maintenance::Hourly);
-        maintain_assigned();
+        maintain_assigned(&crate::memory_bank::ample());
         assert_eq!(
             *runs.lock(),
             [Maintenance::Daily, Maintenance::Hourly, Maintenance::Daily]
@@ -1125,7 +1127,7 @@ mod tests {
         assert!(others.lock().is_empty(), "a table assigned to another worker");
         drop(listed);
         backdate(Maintenance::Hourly);
-        maintain_assigned();
+        maintain_assigned(&crate::memory_bank::ample());
         assert_eq!(runs.lock().len(), 3, "a table no committer has open");
     }
 
@@ -1133,7 +1135,7 @@ mod tests {
     struct Panics(Arc<crate::sync::Mutex<usize>>);
 
     impl Maintain for Panics {
-        fn maintain(&mut self, _: Maintenance) {
+        fn maintain(&mut self, _: Maintenance, _: &Arc<MemoryAccount>) {
             *self.0.lock() += 1;
             panic!("a file no rule reads");
         }
@@ -1160,9 +1162,9 @@ mod tests {
         let _noted = Listed::new(table("s3://b/runs"), keeper);
         assign(vec![table("s3://b/panics"), table("s3://b/runs")]);
 
-        maintain_now(Maintenance::Hourly);
+        maintain_now(Maintenance::Hourly, &crate::memory_bank::ample());
         assert_eq!(*noted.lock(), [Maintenance::Hourly]);
-        maintain_now(Maintenance::Hourly);
+        maintain_now(Maintenance::Hourly, &crate::memory_bank::ample());
         assert_eq!(*runs.lock(), 2, "the table is tried again on a later run");
     }
 
@@ -1297,7 +1299,6 @@ mod tests {
             runtime: crate::io::objects::runtime().unwrap(),
             stall_after: Duration::from_secs(10),
             memory: crate::memory_bank::ample(),
-            room: None,
         };
         let (path, size) = (Path::from("wide.parquet"), file.len() as u64);
         (objects.runtime)
