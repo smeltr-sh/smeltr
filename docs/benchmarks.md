@@ -313,3 +313,5 @@ harness-bound, because from there the service or the harness sets the speed. Ano
 and fail nothing. `just connector-scaling` runs connector rows at 2, 4, 8 and 16 threads, one to eight cores.
 
 Do not run benchmarks while other work runs on the machine. Delete the results when you are done.
+
+Each run writes its results to a file. The file name holds the date of the run.
