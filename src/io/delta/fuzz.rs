@@ -2965,7 +2965,11 @@ impl Run {
                     };
                     let partition = (metadata["partitionColumns"].as_array()).is_some_and(|p| p.contains(name));
                     let iceberg = metadata["configuration"]["delta.enableIcebergCompatV2"] == "true";
-                    if !widens || partition || !widens_to(from, to) || (iceberg && from == "date") {
+                    let lists = |features: &str| {
+                        (protocol[features].as_array()).is_some_and(|f| f.contains(&json!("timestampNtz")))
+                    };
+                    let unlisted = to == "timestamp_ntz" && !(lists("readerFeatures") && lists("writerFeatures"));
+                    if !widens || partition || !widens_to(from, to) || (iceberg && from == "date") || unlisted {
                         return Err(format!("commit {version} changes {name} from {from} to {to}"));
                     }
                     let mut change = json!({"fromType": from, "toType": to});
