@@ -2306,21 +2306,19 @@ fn what_the_leader_did_for_itself_names_no_person() {
     );
 }
 
-/// Who wrote a commit is the server's to say. A body naming somebody else changes nothing.
+/// Who wrote a commit is the server's to say. A body naming somebody else is refused.
 #[test]
 fn a_client_cannot_name_the_author() {
     let leader = start("attribution-forged");
     let op = operator(&leader);
-    let (status, created) = leader.post_as(
-        &op,
-        "/api/worker-groups?branch=work",
-        serde_json::json!({
-            "id": "west",
-            "name": "West",
-            "author": "Somebody Else",
-            "authorId": "u_someone_else",
-        }),
-    );
+    let create = |group| leader.post_as(&op, "/api/worker-groups?branch=work", group);
+    let (status, refused) = create(serde_json::json!({
+        "id": "west",
+        "name": "West",
+        "author": "Somebody Else",
+    }));
+    assert_eq!(status, 422, "{refused}");
+    let (status, created) = create(serde_json::json!({ "id": "west", "name": "West" }));
     assert_eq!(status, 200, "{created}");
     leader.post_as(
         &op,
@@ -2332,7 +2330,6 @@ fn a_client_cannot_name_the_author() {
     let (_, history) = leader.get_as(&op.session, "/api/main/history?limit=5");
     let newest = &history["commits"][0];
     assert_eq!(newest["author"], "Administrator", "{history}");
-    assert_ne!(newest["authorId"], "u_someone_else", "{history}");
 }
 
 // -- what the first review found --------------------------------------------
