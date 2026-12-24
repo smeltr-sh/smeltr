@@ -96,9 +96,9 @@ and a lookup file, the ledger stream and the git repository (worker). A failure
 there is a status with no envelope.
 
 An answer may add fields. Every answer under `/api/` and at `/health` is
-`Cache-Control: no-store`, and every refusal there is logged by the layer that shapes them,
-whether or not the route said anything where it failed: a 4xx at debug, a 5xx at
-error, with the method, the path, the status and what was said.
+`Cache-Control: no-store`, and every refusal there is logged by the layer that
+shapes them, whether or not the route said anything where it failed: a 4xx at
+debug, a 5xx at error, with the method, the path, the status and what was said.
 
 ## Names
 
