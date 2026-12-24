@@ -15,7 +15,6 @@
 <script lang="ts">
   import { CHANGE_EVENT, SAVED_EVENT, listBranches, type BranchDto } from './api';
   import { count } from './time';
-  import { reported } from './errors.svelte';
 
   let {
     branch,
@@ -47,11 +46,11 @@
   $effect(() => {
     // Reading `branch` here is what subscribes this to a branch switch.
     void branch;
-    void load().catch(reported);
+    void load();
   });
 
   $effect(() => {
-    const again = () => void load().catch(reported);
+    const again = () => void load();
     addEventListener(SAVED_EVENT, again);
     addEventListener(CHANGE_EVENT, again);
     // A deploy deletes the branch and moves to History, so arriving

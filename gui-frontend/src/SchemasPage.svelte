@@ -131,13 +131,9 @@
   async function exported(id: string, format: ExportFormat) {
     const own = [...schemas, ...sharedSchemas].find((s) => s.id === id);
     if (!own) return;
-    try {
-      const written = await exportSchema($state.snapshot(own), format);
-      if (written.ok) downloadJson(fileName(id, format), written.document);
-      else reported(new Error(written.errors.map((e) => e.message).join(' ')));
-    } catch (e) {
-      reported(e);
-    }
+    const written = await exportSchema($state.snapshot(own), format);
+    if (written.ok) downloadJson(fileName(id, format), written.document);
+    else reported(new Error(written.errors.map((e) => e.message).join(' ')));
   }
 
   /** A declared schema's description: its own, or its title. */
