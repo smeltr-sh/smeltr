@@ -265,9 +265,7 @@ fn run_reader_loop(
     let mut handing = true;
     while Instant::now() < deadline {
         handing = handing && reader.stop_taking();
-        if handing {
-            let _ = reader.step(&lane.batches, &acks, TICK_MAX_ROWS, batch_bytes, TICK_TIMEOUT);
-        }
+        let step = handing.then(|| reader.step(&lane.batches, &acks, TICK_MAX_ROWS, batch_bytes, TICK_TIMEOUT));
         reader.apply(acks.drain());
         if reader.retire_and_commit().is_err() {
             break;
@@ -280,7 +278,9 @@ fn run_reader_loop(
         if matches!(reader.block_cause, Some(BlockCause::Held | BlockCause::Refused)) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        if !matches!(step, Some(Ok(crate::runtime::Polled::Handed))) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     if !reader.drained() {
         tracing::info!(name: "drain_incomplete", target: "pipelines", "a source stopped with some in-flight batches uncommitted, so they are read again by the next deployment");
@@ -1129,6 +1129,95 @@ mod tests {
         let took = began.elapsed();
         stop_deployment(deployment);
         assert!(took < Duration::from_secs(4), "the start took {took:?}");
+    }
+
+    /// A source that still has records to hand over, one to a batch.
+    struct Holding(usize);
+
+    impl crate::io::Source for Holding {
+        fn poll_batch(
+            &mut self,
+            _: crate::io::BatchId,
+            _: usize,
+            _: usize,
+            _: Duration,
+        ) -> Result<Vec<crate::io::SourceRecord>, crate::io::IoError> {
+            let holds = self.stop_taking();
+            self.0 = self.0.saturating_sub(1);
+            Ok(Vec::from_iter(
+                holds.then(|| crate::io::SourceRecord::of_topic(b"held", "held", 0, 0)),
+            ))
+        }
+
+        fn commit(&mut self, _: &[crate::io::BatchId]) -> Result<(), crate::io::IoError> {
+            Ok(())
+        }
+
+        fn stop_taking(&mut self) -> bool {
+            self.0 > 0
+        }
+    }
+
+    /// Stops a reader whose source has `held` records, and starts taking its batches `after` the stop, from a queue with
+    /// room for `room` batches. Returns how many batches arrived and how long the stop took.
+    fn stopped(held: usize, room: usize, after: Duration) -> (usize, Duration) {
+        use crate::runtime::handoff::{Report, Taken, reports};
+        let Ok(topology) = crate::topology::compile_topology(&[], &[]) else {
+            panic!("an empty topology compiles");
+        };
+        let ready = Arc::new(crate::runtime::handoff::Ready::new());
+        let id = crate::core::id::SourceId::new(0);
+        let of = crate::runtime::LaneSource {
+            id,
+            name: None,
+            source: Box::new(Holding(held)),
+            captures: None,
+            writers: None,
+        };
+        let batch_bytes = crate::io::SourceRecord::of_topic(b"held", "held", 0, 0).size();
+        let depth = crate::runtime::Depth {
+            lane: room,
+            batch_bytes,
+            ack: 1 << 20,
+        };
+        let metrics = MetricsHandle::new(Arc::new(Metrics::new()), "reader-0");
+        let (reader, lane, _) = crate::runtime::lane(&topology, of, ready.clone(), depth, metrics);
+        // Stands in for the transform pool: it reports each batch finished as it takes it.
+        let (finished, acks) = reports(id, ready.lane());
+        let stop = Arc::new(Stop::default());
+        let began = Instant::now();
+        stop.raise(began + DRAIN_TIMEOUT);
+        let reading = std::thread::spawn({
+            let lane = lane.clone();
+            move || run_reader_loop(reader, lane, acks, stop, Arc::default(), batch_bytes)
+        });
+        std::thread::sleep(after);
+        let mut arrived = 0;
+        while !reading.is_finished() {
+            if let Taken::Batch(taken) = lane.batches.pop(Duration::from_millis(1)) {
+                arrived += 1;
+                finished.send(Report::Finished { batch: taken.batch });
+            }
+        }
+        reading.join().unwrap();
+        (arrived, began.elapsed())
+    }
+
+    /// A stop hands over what a source has as fast as transform takes it.
+    #[test]
+    fn a_stop_does_not_rest_between_the_batches_a_source_still_holds() {
+        const BATCHES: usize = 2_000;
+        let (arrived, took) = stopped(BATCHES, 100, Duration::ZERO);
+        assert_eq!(arrived, BATCHES);
+        assert!(took < Duration::from_secs(10), "the stop took {took:?}");
+    }
+
+    /// The last batch a source hands over reaches transform even if the queue was full at the poll that returned it.
+    #[test]
+    fn a_stop_hands_over_a_last_batch_the_queue_refused() {
+        let (arrived, took) = stopped(2, 1, TICK_TIMEOUT * 2);
+        assert_eq!(arrived, 2);
+        assert!(took < DRAIN_TIMEOUT / 2, "the stop took {took:?}");
     }
 
     /// A thread waiting to try again stops at once, so a source that cannot open does not hold up the next deployment.

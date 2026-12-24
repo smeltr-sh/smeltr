@@ -567,7 +567,9 @@ impl Source for DeployedSource {
     }
 
     fn stop_taking(&mut self) -> bool {
-        self.inner.as_mut().is_some_and(|s| s.stop_taking())
+        // With the backlog full, no poll reads the source, so it hands nothing over.
+        let paused = self.assignee.as_ref().is_some_and(|a| a.outbox.paused());
+        !paused && self.inner.as_mut().is_some_and(|s| s.stop_taking())
     }
 
     fn take_dropped(&mut self) -> u64 {
@@ -682,6 +684,10 @@ mod tests {
 
         fn held_bytes(&self) -> Option<u64> {
             Some(3)
+        }
+
+        fn stop_taking(&mut self) -> bool {
+            true
         }
     }
 
@@ -1199,6 +1205,8 @@ mod tests {
         assert!(assigned.paused());
         source.commit(&[BATCH]).expect("a commit");
         assert_eq!(fake.records.committed().len(), 1, "a full backlog stopped a commit");
+
+        assert!(!source.stop_taking(), "a stop waits for a source no poll reads");
 
         // Taken down to between the marks: still paused, so a backlog at the bound does not flap.
         assert_eq!(assigned.take_progress(1).len(), 1);

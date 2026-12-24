@@ -2493,7 +2493,7 @@ mod tests {
 
     #[test]
     fn a_stopping_source_hands_out_the_files_it_started_and_no_other() {
-        let keys: Vec<String> = (0..6).map(|i| format!("{i}.parquet")).collect();
+        let keys: Vec<String> = (0..12).map(|i| format!("{i}.parquet")).collect();
         // More rows than a fetch queues, so the files started are still being fetched when the source stops.
         let files: Vec<(&str, RecordBatch)> = keys.iter().map(|k| (k.as_str(), table_rows(6000, 1000))).collect();
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
