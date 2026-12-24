@@ -556,6 +556,7 @@
     </dd>
   </dl>
   <h3 id="compaction-errors">Compaction errors</h3>
+  <p>If more than one entry matches the error, use the first.</p>
   <dl>
     <dt><strong>Not enough memory</strong></dt>
     <dd>
@@ -569,22 +570,22 @@
       <code>The operation lacked valid authentication credentials</code>. Allow the identity Smeltr
       uses to read and write the table’s data files. See <a href="#sign-in">storage permissions</a>.
     </dd>
-    <dt><strong>Storage does not answer or returns an error</strong></dt>
-    <dd>
-      The error contains <code>no answer within</code> or <code>Generic … error</code>. Check that
-      the worker can reach storage. If it can, the rest of the error gives the cause. If storage was
-      down and is back, you do not need to do anything. Smeltr tries again at its next check.
-    </dd>
     <dt><strong>The catalog does not answer</strong></dt>
     <dd>
       The error contains the catalog’s address and then <code>failed</code>. Check that the worker
       can reach the catalog. If the catalog was down and is back, you do not need to do anything.
       Smeltr tries again at its next check.
     </dd>
-    <dt><strong>The catalog refuses the commit</strong></dt>
+    <dt><strong>The catalog refuses a request</strong></dt>
     <dd>
       The error contains <code>the catalog refused</code>. Find the same error under
       <a href="#catalog-and-storage-access">Catalog and storage access</a>, and do what it says.
+    </dd>
+    <dt><strong>Storage does not answer or returns an error</strong></dt>
+    <dd>
+      The error contains <code>no answer within</code> or <code>Generic … error</code>. Check that
+      the worker can reach storage. If it can, the rest of the error gives the cause. If storage was
+      down and is back, you do not need to do anything. Smeltr tries again at its next check.
     </dd>
     <dt><strong>A file is missing from storage</strong></dt>
     <dd>
