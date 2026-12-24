@@ -22,7 +22,7 @@ use crate::core::time::now_millis;
 use crate::io::compact::{self, By, Inherited, Rewrite};
 use crate::io::delta::checkpoint;
 use crate::io::delta::log::{Action, Checkpoint, Live, Metadata, Snapshot, commit_name, each_since, line};
-use crate::io::delta::schema::{StructField, file_field};
+use crate::io::delta::schema::{StructField, file_field, reads_changes};
 use crate::io::files::{CommitError, DataFile, Partition, Retry};
 use crate::io::parquet::FileWriter;
 use crate::io::table::{Maintenance, ROW_GROUPS};
@@ -72,6 +72,7 @@ impl DeltaMaintainer {
         let target = (fit.snapshot.metadata.property("delta.targetFileSize"))
             .and_then(size_bytes)
             .unwrap_or(*file_bytes) as u64;
+        reads_changes(&fit.snapshot.protocol, &fit.schema)?;
         let LiveFiles { files, held } = self.live_files(fit, checkpoint)?;
         let files = (files.into_iter()).map(|(live, add)| {
             let written = add["modificationTime"].as_i64();
@@ -265,7 +266,9 @@ fn materialized(snapshot: &Snapshot) -> [Option<String>; 2] {
 /// columns by id, a file's column is found by its field id
 /// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#reader-requirements-for-column-mapping).
 pub(crate) fn in_file(metadata: &Metadata, columns: &[StructField], live: &Live) -> Result<(Vec<Field>, By), String> {
-    let by_id = metadata.property("delta.columnMapping.mode") == Some("id");
+    // `StructType::of` gives a column an id only where the table maps its columns.
+    let mapped = columns.iter().any(|column| column.column_id().is_some());
+    let by_id = mapped && metadata.property("delta.columnMapping.mode") == Some("id");
     let mut initial = HashMap::new();
     let mut fields = Vec::new();
     for column in columns {

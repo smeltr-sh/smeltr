@@ -146,6 +146,7 @@ const COVERED: &[&str] = &[
     "mapping name without maxColumnId",
     "mapping without maxColumnId written",
     "mapping unsupported",
+    "mapping ignored",
     "check constraint",
     "checkpointInterval",
     "writeStatsAsJson",
@@ -507,13 +508,14 @@ fn protocol(rng: &mut Rng) -> (Value, bool) {
 }
 
 /// Random table properties, and whether the writer must refuse them. An `iceberg` table is IcebergCompatV2, and
-/// mostly maps its columns as one must.
+/// mostly maps its columns as one must. A mode is ignored where the table's `protocol` maps no columns.
 fn configuration(
     rng: &mut Rng,
     metadata: &mut Value,
     record: &DataType,
     other_keys: &OtherKeys,
     iceberg: bool,
+    maps: bool,
 ) -> bool {
     let mut refused = false;
     let set = |metadata: &mut Value, key: &str, value: &str| {
@@ -567,15 +569,15 @@ fn configuration(
         }
         3 => {
             set(metadata, "delta.columnMapping.mode", rng.pick(&["ID", "Name", "other"]));
-            reach("mapping unsupported");
-            refused = true;
+            reach(if maps { "mapping unsupported" } else { "mapping ignored" });
+            refused = maps;
         }
         _ => {}
     }
     if iceberg {
         set(metadata, "delta.enableIcebergCompatV2", "true");
         reach("iceberg enabled");
-        if !matches!(draw, 1..=3) {
+        if !maps || !matches!(draw, 1..=3) {
             reach("iceberg unmapped");
             refused = true;
         }
@@ -1863,6 +1865,7 @@ impl Run {
         let mut actions: Vec<Value> = body.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         let mut refused = false;
         let mut iceberg = false;
+        let mut maps = false;
         for action in &mut actions {
             if let Some(p) = action.get_mut("protocol") {
                 let (mut random, refuses) = protocol(rng);
@@ -1873,11 +1876,24 @@ impl Run {
                     }
                     iceberg = features.contains(&json!("icebergCompatV2")) && !rng.chance(4);
                 }
+                // Most tables map columns by a protocol that lets them. Drawn from a copy, so the seeds reach what they
+                // reached before the move existed.
+                if !Rng::seeded(self.apart.0).chance(4) {
+                    if let Some(features) = random.get_mut("readerFeatures").and_then(Value::as_array_mut) {
+                        if !features.contains(&json!("columnMapping")) {
+                            features.push(json!("columnMapping"));
+                        }
+                    } else if random["minReaderVersion"] == 1 {
+                        random["minReaderVersion"] = json!(2);
+                    }
+                }
+                let read: Protocol = serde_json::from_value(random.clone()).unwrap();
+                maps = read.min_reader_version == 2 || read.reads("columnMapping");
                 *p = random;
                 refused |= refuses;
             }
             if let Some(m) = action.get_mut("metaData") {
-                refused |= configuration(rng, m, &earlier, &self.other_keys, iceberg);
+                refused |= configuration(rng, m, &earlier, &self.other_keys, iceberg, maps);
             }
         }
         // A table of writer features knows type widening and identity columns more often than the protocol draw alone
@@ -2052,7 +2068,7 @@ impl Run {
         self.pending = None;
         let before = self.latest();
         let no_max = self.load().is_ok_and(|s| {
-            matches!(s.metadata.property("delta.columnMapping.mode"), Some("name" | "id"))
+            matches!(schema::mapping_mode(&s.protocol, &s.metadata), "name" | "id")
                 && s.metadata.property("delta.columnMapping.maxColumnId").is_none()
         });
         let missing = self.load().is_err();
@@ -2455,7 +2471,7 @@ impl Run {
     fn other_commit(&mut self) -> Result<(), String> {
         let snapshot = self.load()?;
         let mut metadata = snapshot.metadata.clone();
-        let mut schema = StructType::parse(&metadata.schema_string)?;
+        let mut schema = StructType::of(&snapshot.protocol, &metadata)?;
         let rng = &mut self.rng;
         let mut lines = vec![other_info(&snapshot)];
         // A column another writer may widen: one not partitioning a table that knows type widening.
@@ -2610,7 +2626,7 @@ impl Run {
                     nullable: true,
                     metadata: Map::new(),
                 };
-                if let Ok(Mapping::Name { max_column_id, .. }) = mapping(&metadata) {
+                if let Ok(Mapping::Name { max_column_id, .. }) = mapping(&snapshot.protocol, &metadata) {
                     // A table without maxColumnId has its highest id in its schema, as this other writer drops none.
                     let id = max_column_id.max(ids(&schema).into_iter().max().unwrap_or(0)) + 1;
                     field.metadata.insert("delta.columnMapping.id".into(), json!(id));
@@ -2929,7 +2945,13 @@ impl Run {
                 .collect();
             let ours = actions.iter().any(|a| a["commitInfo"]["engineInfo"] == "smeltr");
             let changed = actions.iter().find_map(|a| a.get("metaData"));
-            if let (true, Some(changed), Some(before)) = (ours, changed, metadata["schemaString"].as_str()) {
+            if let (true, Some(changed), true) = (ours, changed, metadata.is_object()) {
+                // Without the physical names and ids that a table which maps no columns ignores, and a commit drops.
+                let before = StructType::of(
+                    &serde_json::from_value(protocol.clone()).unwrap(),
+                    &serde_json::from_value(metadata.clone()).unwrap(),
+                )?
+                .to_json();
                 let fields = |schema: &str| {
                     let schema: Value = serde_json::from_str(schema).unwrap();
                     schema["fields"].as_array().cloned().unwrap_or_default()
@@ -2938,7 +2960,7 @@ impl Run {
                     .is_some_and(|f| f.contains(&json!("typeWidening")))
                     && metadata["configuration"]["delta.enableTypeWidening"] == "true";
                 let after = fields(changed["schemaString"].as_str().unwrap());
-                for old in fields(before) {
+                for old in fields(&before) {
                     let Some(new) = after.iter().find(|f| f["name"] == old["name"]) else {
                         continue;
                     };
