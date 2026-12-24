@@ -1,14 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import {
-  docs,
-  docsFor,
-  docsOfType,
-  groupOf,
-  partsOf,
-  sectionText,
-  settingId,
-  snippetText,
-} from './docs.svelte';
+import { docs, docsFor, docsOfType, groupOf, partsOf, sectionText, settingId } from './docs.svelte';
 import { DESTINATION_TYPES } from './destinations';
 import { parseRoute } from './nav';
 import { SOURCE_TYPES } from './sources';
@@ -89,14 +80,6 @@ describe('sectionText', () => {
   });
 });
 
-it('snippetText leaves the words of a piece of Markdown', () => {
-  expect(
-    snippetText(
-      '…tls.\n\n## Set it\n\n1\\. Use `host` in **[the form](/docs/x)**.\n\n| a | --- |…',
-    ),
-  ).toBe('…tls. 1. Use host in the form. a …');
-});
-
 it('partsOf gives each setting a part of its own', () => {
   const text =
     '## Settings\n\nSee below.\n\n`brokers`  string required\n\nThe brokers.\n\n`start`  position\n\n`earliest`\n\nThe oldest.';
@@ -107,6 +90,18 @@ it('partsOf gives each setting a part of its own', () => {
   };
   expect(partsOf(page).map((p) => p.id)).toEqual(['settings', 'setting:brokers', 'setting:start']);
   expect(partsOf(page)[2].text).toContain('The oldest.');
+});
+
+it("partsOf gives a startup setting its name as its part's id, as on the site", () => {
+  const text =
+    '### Worker\n\n`worker.enabled` env `SMELTR_WORKER_ENABLED`  default `false`\n\nRuns one.\n\n`worker.leader.url` env `SMELTR_LEADER_URL`  default unset\n\nThe address.';
+  const page = {
+    path: '/docs/reference',
+    title: 'Startup configuration reference',
+    sections: [{ id: 'worker', level: 3, heading: 'Worker', text }],
+  };
+  expect(partsOf(page).map((p) => p.id)).toEqual(['worker', 'worker.enabled', 'worker.leader.url']);
+  expect(partsOf(page)[2].text).toContain('The address.');
 });
 
 it('every setting a form names has its entry in the docs', () => {

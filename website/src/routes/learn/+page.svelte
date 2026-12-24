@@ -1,6 +1,6 @@
 <script lang="ts">
   import VideoPlayer from '#lib/components/VideoPlayer.svelte';
-  import { search } from '#lib/pagefind.ts';
+  import { search } from '#lib/docs-nav/pagefind.ts';
   import {
     courseLength,
     courses,

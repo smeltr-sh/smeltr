@@ -232,6 +232,8 @@ parquet-variant = "60"
 arrow-cast = "60"
 arrow-schema = "60"
 arrow-buffer = "60"
+# Compares rows of several columns to sort a table's files.
+arrow-row = "60"
 arrow-select = "60"
 # A table's files may hold its variants shredded, across typed columns, which this writes and reassembles.
 parquet-variant-compute = "60"
@@ -413,12 +415,14 @@ inherits = "release"
 lto = "fat"
 codegen-units = 1
 
-# rdkafka-sys 4.11.1 on smeltr-sh's fork, with three changes. Its build.rs hands librdkafka's CMake AWS-LC's headers:
+# rdkafka-sys 4.11.1 on smeltr-sh's fork, with four changes. Its build.rs hands librdkafka's CMake AWS-LC's headers:
 # over AWS-LC, `openssl-sys` names AWS-LC's headers but no root, so CMake found the build host's OpenSSL headers and
 # the link failed. Its librdkafka is smeltr-sh's fork, which counts each `rd_kafka_produce_batch` call and each
 # delivery report in the producer's queue once, rather than once a record, so the Kafka destination's threads do
 # not queue on that count's lock. A fetch request waits no longer than `fetch.queue.backoff.ms` while a partition whose
 # queue is full waits to rejoin the next request, so a Kafka source's fill queue that drains is fetched from again within
-# `fetch.queue.backoff.ms`.
+# `fetch.queue.backoff.ms`. Its mock broker, which tests use, ends a consumer group's rebalance once every member has
+# asked for its partitions, so no member is refused and made to join again. librdkafka's own ends it once the group's
+# leader member has asked.
 [patch.crates-io]
-rdkafka-sys = { git = "https://github.com/smeltr-sh/rust-rdkafka", rev = "e8d73f73a10904f98c9aa81ff35d988d9a48e3a9" }
+rdkafka-sys = { git = "https://github.com/smeltr-sh/rust-rdkafka", rev = "0ecc879462ff44793c78c61e3107bd40d77dcce0" }
