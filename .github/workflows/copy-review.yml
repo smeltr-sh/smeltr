@@ -120,14 +120,13 @@ jobs:
               "- Utilization of the aforementioned functionality necessitates that the pipeline be in a state of having been deployed prior to the commencement thereof.",
               "- The utilization of retries is a thing that is performed by the leader in the event that a worker,",
           ]
-          fresh = ["- Error: operation failed (invalid state).", "  which has stopped, does not answer within 30 seconds."]
+          fresh = ["- Error: operation failed (invalid state).", "- Prior to the initiation of a backup, it is incumbent upon the administrator to effectuate the cessation of all workers.", "  which has stopped, does not answer within 30 seconds."]
           head = "diff --git a/docs/a.md b/docs/a.md\nnew file mode 100644\n--- /dev/null\n+++ b/docs/a.md\n@@ -0,0 +1,4 @@\n"
-          context = head + "\n".join([" " + old[0], "+" + fresh[0], " " + old[1], "+" + fresh[1]])
-          dropped = head + "\n".join(["+" + fresh[0], "+" + fresh[1]])
+          context = head + "\n".join([" " + old[0], "+" + fresh[0], "+" + fresh[1], " " + old[1], "+" + fresh[2]])
           rule = "- Ignore strings that are unchanged context lines."
           assert rule in prompt
           strong = prompt.replace(rule, "- Suggest changes only to lines that start with `+`. The other lines were already reviewed and are there for context.")
-          variants = {"A now": prompt.replace(relevant_diff, context), "B rule": strong.replace(relevant_diff, context), "C dropped": strong.replace(relevant_diff, dropped)}
+          variants = {"A now": prompt.replace(relevant_diff, context), "B rule": strong.replace(relevant_diff, context), "D list": strong.replace(relevant_diff, context).replace("lines that start with `+`. The other lines were already reviewed and are there for context.", "the new lines listed below. The diff also holds lines that were already reviewed, for context.").replace("Diff:", "New lines:\n" + "\n".join(fresh) + "\n\nDiff:")}
           def ask(v):
               body = {"contents": [{"parts": [{"text": variants[v[0]]}]}], "generationConfig": {"thinkingConfig": {"thinkingLevel": "high"}}}
               out = subprocess.run(["curl", "-sS", "--max-time", "100", "--retry", "2", "--variable", "%GEMINI_API_KEY", "--expand-header", "x-goog-api-key: {{GEMINI_API_KEY:trim}}", "--json", "@-", url], input=json.dumps(body), text=True, capture_output=True).stdout
@@ -135,6 +134,6 @@ jobs:
               return v, "".join(p.get("text", "") for p in d["candidates"][0]["content"]["parts"]) if "candidates" in d else out[:300]
           with ThreadPoolExecutor(12) as pool:
               for v, t in pool.map(ask, [(k, n) for k in variants for n in range(4)]):
-                  print("=====", v, "OLD1", "aforementioned" in t, "OLD2", "utilization of retries" in t, "NEW", "operation failed" in t)
+                  print("=====", v, "OLD1", "aforementioned" in t, "OLD2", "utilization of retries" in t, "ERR", "operation failed" in t, "CLUMSY", "incumbent" in t)
                   print(t[:900])
           PY
