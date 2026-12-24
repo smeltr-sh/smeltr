@@ -1,9 +1,11 @@
 // The published index covers explicit operator and browser routes, excluding
 // the unknown-path fallback and the separate worker protocol.
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import catalog from '../src/lib/operator-api.json' with { type: 'json' };
 import openapi from '../src/lib/openapi.json' with { type: 'json' };
 import { listed } from '../src/lib/openapi.ts';
+import { current, opening, slug, unreleased } from '../src/lib/api-reference.ts';
+import { newestFirst } from '../src/lib/release.ts';
 
 const read = (file) => readFileSync(new URL('../../src/leader/' + file, import.meta.url), 'utf8');
 const oidc = read('api/oidc.rs');
@@ -55,4 +57,36 @@ for (const [path, operations] of Object.entries(openapi.paths))
         throw Error('No default shown for ' + field + ' of ' + method.toUpperCase() + ' ' + path);
     }
   }
+// What the API reference opens when its address names no release, by the operation linked to.
+const added = slug(current[0]);
+const older = current.slice(1);
+for (const [linked, opens] of [
+  ['', '1.10.0'],
+  ['access', '1.10.0'],
+  [slug(current[1]), '1.10.0'],
+  [added, unreleased],
+])
+  if (opening(linked, '1.10.0', older) !== opens)
+    throw Error(`Linked to "${linked}", it opens ${opening(linked, '1.10.0', older)}`);
+if (['1.9.0', '1.10.0', '1.10.1'].sort(newestFirst).join() !== '1.10.1,1.10.0,1.9.0')
+  throw Error('Releases are not newest first');
+// Each release since 1.5.1, the first with an API reference, keeps the operations it shipped with.
+const at = (path) => new URL('../' + path, import.meta.url);
+const kept = at('src/lib/api-releases/');
+const recorded = existsSync(kept)
+  ? readdirSync(kept)
+      .map((file) => file.replace('.json', ''))
+      .sort(newestFirst)
+  : [];
+const shipped = readFileSync(at('../tests/fixtures/releases/releases.txt'), 'utf8')
+  .trim()
+  .split(/\s+/)
+  .sort(newestFirst);
+const expected = shipped.slice(0, shipped.indexOf('1.5.0'));
+if (recorded.join() !== expected.join())
+  throw Error(`API references are kept for [${recorded}], and [${expected}] were released`);
+for (const release of recorded)
+  for (const op of JSON.parse(readFileSync(new URL(release + '.json', kept), 'utf8')))
+    if (!op.method || !op.path || !op.group || !op.summary || !op.access)
+      throw Error(`${release} keeps an incomplete operation: ${op.method} ${op.path}`);
 console.log('Checked ' + catalog.length + ' API operations against the leader router.');

@@ -130,6 +130,7 @@ const COVERED: &[&str] = &[
     "file in no order",
     "sort order changed by another writer",
     "sorted files merged",
+    "unsorted files sorted",
     "partition null",
     "partition path shortened",
     "partitioning refused",
@@ -1248,8 +1249,8 @@ fn spec_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
 }
 
 /// Another writer gives the table a sort order between batches, twice. No batch is written again: the files after the
-/// commit that read the new order are in it, and every row is in the table once. Once compaction merges the table's
-/// files, each file still is in the order its entry says, and the files of the table's last order are one.
+/// commit that read the new order are in it, and every row is in the table once. After a compaction, every file is in
+/// the table's last order, and after another they are one.
 fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
     let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
     let config = IcebergDestinationConfig {
@@ -1291,8 +1292,8 @@ fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resul
     drop(dest);
     let mut committer =
         committer(&config, w.d, w.secrets, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
-    for compacted in [false, true] {
-        if compacted {
+    for compactions in 0..=2 {
+        if compactions > 0 {
             super::tests::compaction(&mut committer, Maintenance::Daily)?;
         }
         let ids: Vec<i64> = (live_ids(&fake, &store, w.runtime, w.leaves)?.into_iter())
@@ -1312,15 +1313,19 @@ fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resul
         }
         let last = sorted_by(&table);
         let of_last = read.files.iter().filter(|f| f.sort_order_id == last).count();
-        match (last, compacted) {
+        match (last, compactions) {
             // The batch whose commit read the new order was written before it, and the two after are in it.
-            (Some(_), false) if of_last < 2 => {
+            (Some(_), 0) if of_last < 2 => {
                 return Err(format!("{of_last} files are of the table's sort order {last:?}"));
             }
-            (Some(_), true) if of_last != 1 => {
-                return Err(format!("compaction left {of_last} files of the table's sort order"));
+            (Some(_), 1) if of_last != read.files.len() => {
+                return Err(format!("compaction sorted {of_last} of {} files", read.files.len()));
             }
-            (Some(_), true) => reached.push("sorted files merged".into()),
+            (Some(_), 1) => reached.push("unsorted files sorted".into()),
+            (Some(_), 2) if read.files.len() != 1 => {
+                return Err(format!("compaction left {} sorted files", read.files.len()));
+            }
+            (Some(_), 2) => reached.push("sorted files merged".into()),
             _ => {}
         }
     }

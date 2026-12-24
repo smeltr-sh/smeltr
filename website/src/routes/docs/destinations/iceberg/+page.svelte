@@ -241,8 +241,9 @@
       size.
     </li>
     <li>
-      <strong>Daily check.</strong> A partition qualifies if it has at least two small files, even if
-      their combined size is below the target.
+      <strong>Daily check.</strong> A partition qualifies if it has at least two small files, even
+      if their combined size is below the target. One small file is enough if it is not in the
+      table’s current <a href="#sort-order">sort order</a>.
     </li>
   </ul>
   <p>
@@ -344,17 +345,19 @@
     sort order that starts with that column. Each file then keeps rows with the same value together,
     which can let a query engine read less of the file.
   </p>
-  <p>Before you set a sort order, check what it costs:</p>
   <ul>
-    <li>Sorting uses more worker CPU.</li>
+    <li>
+      Check that your workers have CPU to spare before you set or change the sort order. The next
+      daily compaction sorts every small file that is not in the new order.
+    </li>
     <li>
       Keep <code>maintainTable</code> on, or have another tool compact the files. Smeltr sorts each
       file in memory, which makes the files smaller. <a href="#maintenance">Compaction</a> then merges
       them into larger sorted files.
     </li>
     <li>
-      Compaction does not sort files that are not in the table’s current sort order, such as files
-      written before you set or changed it. To sort them, rewrite them with your query engine.
+      To sort full-size files that are not in the current order, rewrite them with your query
+      engine. Compaction leaves them as they are.
     </li>
   </ul>
   <p>

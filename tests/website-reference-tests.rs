@@ -2603,8 +2603,13 @@ fn every_docs_link_has_its_page_and_heading() {
     ] {
         for found in link.captures_iter(source) {
             links += 1;
-            let file = site.join(&found[1][1..]).join("+page.svelte");
-            let page = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", &found[0]));
+            let folder = site.join(&found[1][1..]);
+            let released = folder
+                .with_file_name("[[release]]")
+                .join(folder.file_name().expect("a page"));
+            let page = std::fs::read_to_string(folder.join("+page.svelte"))
+                .or_else(|_| std::fs::read_to_string(released.join("+page.svelte")))
+                .unwrap_or_else(|e| panic!("{}: {e}", &found[0]));
             if let Some(id) = found.get(2) {
                 let heading = format!("id=\"{}\"", id.as_str());
                 assert!(page.contains(&heading), "{} has no {heading}", &found[1]);

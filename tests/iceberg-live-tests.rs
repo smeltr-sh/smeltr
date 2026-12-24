@@ -102,8 +102,7 @@ fn rows(plan: &Plan, texts: &[&str]) -> Vec<OwnedRecord> {
 
 /// Opens the table `rows` write, hands them over as batch `batch`, commits, and waits until the commit lands.
 fn deliver(d: &mut dyn Destination, batch: u64, rows: Vec<OwnedRecord>) {
-    d.prepare(&rows).expect("opened");
-    let refused = d.send(batch, &rows).expect("delivered");
+    let refused = harness::fake::hand_over(d, batch, &rows).expect("delivered");
     assert!(refused.is_empty(), "{refused:?}");
     d.finish();
     let done = harness::wait_for(&format!("batch {batch} to finish"), Duration::from_secs(90), || {
@@ -368,8 +367,7 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
         r#"{"n":4000000000,"ratio":1,"day":"2026-10-30T00:00:00Z","at":"2026-10-30T00:00:00Z"}"#,
     ];
     let rows = rows(&plan, &texts);
-    d.prepare(&rows).expect("opened");
-    let refused = d.send(1, &rows).expect("delivered");
+    let refused = harness::fake::hand_over(&*d, 1, &rows).expect("delivered");
     let refused: Vec<(usize, String)> = refused.into_iter().map(|r| (r.doc, r.reason)).collect();
     assert_eq!(
         refused,
@@ -467,8 +465,7 @@ fn live_a_table_it_may_not_create_is_written_once_it_may() {
     let d = open(&polaris, writer, &namespace, "t", &[], 2, &plan);
 
     let rows = rows(&plan, &[r#"{"n":1}"#]);
-    d.prepare(&rows).expect("answered");
-    let refused = d.send(1, &rows).expect("answered");
+    let refused = harness::fake::hand_over(&*d, 1, &rows).expect("answered");
     assert!(
         matches!(&refused[..], [r] if r.reason.contains("ForbiddenException") && r.reason.contains(&namespace)),
         "{refused:?}"
@@ -479,8 +476,7 @@ fn live_a_table_it_may_not_create_is_written_once_it_may() {
     harness::wait_until("the table to open", Duration::from_secs(90), || {
         d.finish();
         d.poll_completions().expect("answered");
-        d.prepare(&rows).expect("answered");
-        d.send(2, &rows).expect("answered").is_empty()
+        harness::fake::hand_over(&*d, 2, &rows).expect("answered").is_empty()
     });
     d.finish();
     harness::wait_until("the batch to finish", Duration::from_secs(90), || {
@@ -754,15 +750,28 @@ fn live_a_table_trino_gave_a_sort_order_is_written_and_compacted_in_it() {
         held.retain(|(host, _)| host == "h3");
         assert_eq!(h3, held);
 
-        // Trino's own files are merged with the destination's, whether or not they say they are in order.
+        // Trino's own files end in the table's order with the destination's, whether or not they say they are in it.
         query(&format!(
             "INSERT INTO {table} (host, n) VALUES ('h9', 1), ('h0', 2), ('h3', 3)"
         ));
         deliver(d.as_mut(), 9, rows(&plan, &[r#"{"host":"h2","n":5}"#]));
+        // The first run sorts what is in no order, and the second merges what it sorted.
         live::maintain(smeltr::io::table::Maintenance::Daily);
-        in_order();
+        let (sorted, files) = in_order();
+        assert_eq!(sorted, files);
+        live::maintain(smeltr::io::table::Maintenance::Daily);
+        assert_eq!(in_order(), (1, 1));
         let count = query(&format!("SELECT count(*) FROM {table}"));
         assert_eq!(count[0][0].as_u64(), Some(left as u64 + 4));
+
+        // The files of an order the table no longer has are sorted in its new one, and Trino reads the same rows.
+        let rows = format!("SELECT host, n FROM {table} ORDER BY host, n NULLS FIRST");
+        let before = of(&rows);
+        query(&format!("ALTER TABLE {table} SET PROPERTIES sorted_by = ARRAY['n']"));
+        assert_eq!(in_order(), (0, 1));
+        live::maintain(smeltr::io::table::Maintenance::Daily);
+        assert_eq!(in_order(), (1, 1));
+        assert_eq!(of(&rows), before);
     }
 }
 
