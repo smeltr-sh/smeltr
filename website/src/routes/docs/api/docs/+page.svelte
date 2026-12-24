@@ -20,7 +20,7 @@
     >
     returns <code>pages</code>, each with a <code>path</code>, <code>title</code> and
     <code>headings</code>. With <code>q</code>, the response instead contains <code>hits</code> for sections
-    matching every query word. Reading the documentation needs no API key.
+    matching every query word. You don't need to sign in or use an API key.
   </p>
   <pre><code
       >{'leader=https://leader.example.org\ncurl -sS -G "$leader/api/docs" --data-urlencode "q=worker group" | jq \'.hits\'\ncurl -sS "$leader/api/docs" | jq \'.pages[] | {path,title}\' '}</code
