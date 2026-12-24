@@ -102,7 +102,7 @@ jobs:
               ],
               text=True,
           )
-          suggestions = re.findall(r'→ "(.*)" \(', comments)
+          suggestions = re.findall(r'→ "(.+)" \(', comments)
 
           def is_suggested(sentence):
               return any(sentence in suggestion or suggestion in sentence for suggestion in suggestions)
