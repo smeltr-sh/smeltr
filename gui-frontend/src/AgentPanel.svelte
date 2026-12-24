@@ -7,7 +7,6 @@
   import Conversation from './Conversation.svelte';
   import CrossButton from './CrossButton.svelte';
   import Divider from './Divider.svelte';
-  import { reported } from './errors.svelte';
   import { store, stored } from './stored';
   import { firstLineText } from './markdown';
   import { listConversations, refused, type ConversationSummaryDto } from './api';
@@ -28,14 +27,10 @@
   let body = $state<HTMLElement>();
 
   async function refresh() {
-    try {
-      const listed = await listConversations();
-      if (refused(listed)) return;
-      conversations = listed.conversations;
-      if (open && !conversations.some((c) => c.id === open)) open = '';
-    } catch (e) {
-      reported(e);
-    }
+    const listed = await listConversations();
+    if (refused(listed)) return;
+    conversations = listed.conversations;
+    if (open && !conversations.some((c) => c.id === open)) open = '';
   }
 
   $effect(() => {
