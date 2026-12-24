@@ -14,7 +14,7 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, Int64Array, ListArray, MapArray, RecordBatch, RecordBatchOptions, StructArray,
     UInt32Array, new_null_array,
 };
-use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema};
+use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
 use object_store::path::Path;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::file::metadata::ParquetMetaData;
@@ -170,22 +170,6 @@ fn cast(array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
         .map_err(|e| format!("a column is {} in a file and {to} in the table: {e}", array.data_type()))
 }
 
-/// Returns the key and value fields of `entries`, a map's entry struct, renamed to `to`'s names and given `to`'s
-/// metadata. They are matched by place, key first and value second, because a file may name them anything.
-pub(crate) fn named_as(entries: &Field, to: &Field) -> Fields {
-    let (Arrow::Struct(parts), Arrow::Struct(names)) = (entries.data_type(), to.data_type()) else {
-        unreachable!("a map's entries are a struct");
-    };
-    (parts.iter().zip(names))
-        .map(|(part, name)| {
-            part.as_ref()
-                .clone()
-                .with_name(name.name())
-                .with_metadata(name.metadata().clone())
-        })
-        .collect()
-}
-
 /// Returns `array` as a column of type `to`. Fields are matched `by`. A struct field `array` lacks takes what `by`
 /// gives it, and one `to` lacks is dropped. Any other difference of type is `differ`'s to settle, and Err is `differ`'s.
 /// Err too when a struct field of `array` has no key to be matched by.
@@ -229,12 +213,17 @@ pub(crate) fn conform(
                 .map_err(|e| format!("a column of type {}: {e}", array.data_type()))?;
             Ok(Arc::new(conformed))
         }
-        (Arrow::Map(from, _), Arrow::Map(entries, sorted)) => {
+        (Arrow::Map(..), Arrow::Map(entries, sorted)) => {
+            let Arrow::Struct(parts) = entries.data_type() else {
+                unreachable!("a map's entries are a struct");
+            };
             let map = array.as_map();
-            let parts = named_as(from, entries);
-            let from = StructArray::new(parts, map.entries().columns().to_vec(), map.entries().nulls().cloned());
-            let from = Arc::new(from) as ArrayRef;
-            let conformed = conform(&from, entries.data_type(), by, differ)?.as_struct().clone();
+            // By place, because a file may give a map's key and value any name, and Delta need not give them field ids.
+            let columns = (map.entries().columns().iter().zip(parts))
+                .map(|(column, part)| conform(column, part.data_type(), by, differ))
+                .collect::<Result<Vec<_>, String>>()?;
+            let conformed = StructArray::try_new(parts.clone(), columns, map.entries().nulls().cloned())
+                .map_err(|e| format!("a column of type {}: {e}", array.data_type()))?;
             let conformed = MapArray::try_new(
                 entries.clone(),
                 map.offsets().clone(),
@@ -1271,6 +1260,54 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(read.column(0).as_primitive::<Int64Type>().values().to_vec(), [1]);
+    }
+
+    #[test]
+    fn a_maps_key_and_value_are_matched_by_place_when_they_have_no_field_ids() {
+        use arrow_array::Int32Array;
+        let id = |id: &str| HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())]);
+        let map = |value: Vec<Field>| {
+            let entries = vec![
+                Field::new("key", Arrow::Int32, false),
+                Field::new("value", Arrow::Struct(value.into()), true),
+            ];
+            Field::new("key_value", Arrow::Struct(entries.into()), false)
+        };
+        let n = |ty: Arrow| Field::new("n", ty, true).with_metadata(id("2"));
+        let (from, to) = (
+            map(vec![n(Arrow::Int32)]),
+            map(vec![
+                n(Arrow::Int64),
+                Field::new("added", Arrow::Int64, true).with_metadata(id("3")),
+            ]),
+        );
+        let ints = |values: Vec<i32>| Arc::new(Int32Array::from(values)) as ArrayRef;
+        let Arrow::Struct(parts) = from.data_type().clone() else {
+            unreachable!()
+        };
+        let Arrow::Struct(value) = parts[1].data_type().clone() else {
+            unreachable!()
+        };
+        let values = Arc::new(StructArray::new(value, vec![ints(vec![7, 8])], None));
+        let entries = StructArray::new(parts, vec![ints(vec![1, 2]), values], None);
+        let offsets = arrow_buffer::OffsetBuffer::from_lengths([2]);
+        let array = Arc::new(MapArray::new(Arc::new(from), offsets, entries, None, false)) as ArrayRef;
+        let by = By::ColumnId {
+            initial: HashMap::new(),
+            unmapped: Vec::new(),
+        };
+        let read = by.conform(&array, &Arrow::Map(Arc::new(to), false)).unwrap();
+        let read = read.as_map();
+        assert_eq!(
+            read.keys()
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .values()
+                .to_vec(),
+            [1, 2]
+        );
+        let value = read.values().as_struct();
+        assert_eq!(value.column(0).as_primitive::<Int64Type>().values().to_vec(), [7, 8]);
+        assert_eq!(value.column(1).null_count(), 2);
     }
 
     #[test]

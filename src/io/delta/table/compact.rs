@@ -294,7 +294,7 @@ pub(crate) fn in_file(metadata: &Metadata, columns: &[StructField], live: &Live)
 /// the same way
 /// (https://github.com/delta-io/delta-kernel-rs/blob/e3581cf0079cd1353fb68c5b2fb53f974ead40fb/kernel/src/expressions/scalars.rs#L1015).
 /// Err when `value` does not parse as the type of `to`.
-pub(crate) fn partition_value(value: Option<&str>, to: &Arrow) -> Result<ArrayRef, String> {
+fn partition_value(value: Option<&str>, to: &Arrow) -> Result<ArrayRef, String> {
     let value = value.filter(|v| !v.is_empty());
     let fails = arrow_cast::CastOptions {
         safe: false,
