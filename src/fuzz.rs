@@ -2,7 +2,8 @@
 //! knows was reached.
 //!
 //! A fuzzer runs a seed range in `cargo test`. A failure names its seed: `SMELTR_FUZZ_SEED=n` runs seed `n` alone,
-//! and `SMELTR_FUZZ_SEEDS=n` runs `n` seeds rather than the fuzzer's default.
+//! `SMELTR_FUZZ_SEEDS=n` runs `n` seeds rather than the fuzzer's default, and `SMELTR_FUZZ_ROUND=n` runs the range moved
+//! on by `n` times its length. Round 0 is the range itself, and no two rounds share a seed.
 //!
 //! Test-only and std-only: the crate's unit tests reach it as `crate::fuzz`, and `tests/harness` and the `smeltr`
 //! binary's tests compile this same file as their own `fuzz`, so it can name nothing from any of them.
@@ -50,24 +51,30 @@ impl Rng {
     }
 }
 
-/// `SMELTR_FUZZ_SEED` is set: one seed is replayed, so what holds only over a range is not checked.
-pub(crate) fn replaying() -> bool {
-    env_u64("SMELTR_FUZZ_SEED").is_some()
+/// Whether the seeds run are expected to reach every option. One replayed seed is not, and neither is a round past 0:
+/// each fuzzer's range was chosen to reach them all, and the seeds after it may miss one.
+pub(crate) fn expects_coverage() -> bool {
+    env_u64("SMELTR_FUZZ_SEED").is_none() && env_u64("SMELTR_FUZZ_ROUND").unwrap_or(0) == 0
 }
 
 fn env_u64(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|s| s.parse().ok())
 }
 
-/// The seeds to run: `default`, or what `SMELTR_FUZZ_SEED` or `SMELTR_FUZZ_SEEDS` asks for in its place.
+/// The seeds to run: `default`, or what `SMELTR_FUZZ_SEED`, `SMELTR_FUZZ_SEEDS` and `SMELTR_FUZZ_ROUND` ask for in its
+/// place.
 pub(crate) fn seeds(default: Range<u64>) -> Range<u64> {
     if let Some(n) = env_u64("SMELTR_FUZZ_SEED") {
         return n..n + 1;
     }
-    match env_u64("SMELTR_FUZZ_SEEDS") {
-        Some(n) => default.start..default.start + n,
-        None => default,
-    }
+    let count = env_u64("SMELTR_FUZZ_SEEDS").unwrap_or(default.end - default.start);
+    round(default.start, count, env_u64("SMELTR_FUZZ_ROUND").unwrap_or(0))
+}
+
+/// Round `n` of the range of `count` seeds from `start`.
+fn round(start: u64, count: u64, n: u64) -> Range<u64> {
+    let start = start + n * count;
+    start..start + count
 }
 
 /// Runs `check` on each of `seeds(default)` and fails naming every seed that returned an error or panicked, not only
@@ -100,8 +107,8 @@ pub(crate) fn hardware_threads() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }
 
-/// Runs `check` on exactly `seeds`, on `threads` threads, as [`run_parallel_on`] does, whatever `SMELTR_FUZZ_SEED`
-/// and `SMELTR_FUZZ_SEEDS` ask for.
+/// Runs `check` on exactly `seeds`, on `threads` threads, as [`run_parallel_on`] does, whatever `SMELTR_FUZZ_SEED`,
+/// `SMELTR_FUZZ_SEEDS` and `SMELTR_FUZZ_ROUND` ask for.
 fn parallel<T: Send>(threads: usize, seeds: Range<u64>, check: impl Fn(u64) -> Result<T, String> + Sync) -> Vec<T> {
     let total = seeds.end - seeds.start;
     let next = std::sync::atomic::AtomicU64::new(seeds.start);
@@ -188,9 +195,9 @@ impl Coverage {
         self.expected.difference(&self.reached).map(String::as_str).collect()
     }
 
-    /// Fails naming each option no seed reached. A replayed seed is not expected to reach them all.
+    /// Fails, naming each option no seed reached, when the seeds are expected to reach them all.
     pub(crate) fn assert_complete(&self) {
-        if replaying() {
+        if !expects_coverage() {
             return;
         }
         let missed = self.missed();
@@ -201,6 +208,13 @@ impl Coverage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounds_follow_each_other_and_share_no_seed() {
+        assert_eq!(round(1, 1200, 0), 1..1201);
+        assert_eq!(round(1, 1200, 1), 1201..2401);
+        assert_eq!(round(1, 1200, 2), 2401..3601);
+    }
 
     #[test]
     fn a_parallel_run_runs_the_seeds_the_environment_asks_for() {
