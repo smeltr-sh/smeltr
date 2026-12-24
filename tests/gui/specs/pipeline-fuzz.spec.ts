@@ -1,7 +1,8 @@
 // The pipeline journey fuzzer. Each seed is one author on a fresh leader of their own, with a theme and a window size
 // the seed draws, editing one pipeline's steps through the GUI for many moves in a row: adding each kind of step at
-// any place and depth, deleting, moving, disabling, editing, opening and closing them, previewing them on a sample and
-// pausing the records after one, saving, discarding, reloading and leaving the editor. The moves are in
+// any place and depth, deleting, moving, disabling, editing, opening and closing them, previewing them on a sample,
+// adding the bloom filters the editor suggests, pausing the records after one, saving, discarding, reloading and
+// leaving the editor. The moves are in
 // `moves/pipeline.ts`. After every move the steps on screen must be the ones the model holds, with no card left over
 // and the pause where the model put it, and what is on screen must work (`onscreen.ts`); after a save, the leader's
 // copy must be the model's too.
@@ -16,6 +17,7 @@ import { THEMES, VIEWPORTS } from '../gui-fuzz';
 import {
   ARRAY_CALLEE,
   CALLEES,
+  CLIENT,
   ON,
   PIPELINE,
   PIPELINE_SEEDS,
@@ -23,9 +25,9 @@ import {
   expectedPause,
   pauseOnScreen,
   strayCards,
-  RAWS,
   noteErrors,
   SAMPLE,
+  SAMPLED,
   TABLE,
   newModel,
   nextMove,
@@ -55,7 +57,13 @@ for (const seed of seeds(PIPELINE_SEEDS)) {
           {
             type: 'eval',
             id: `${id}-set`,
-            assignments: [{ target: `${id}.at`, expr: id === ARRAY_CALLEE ? '[1, 2]' : '1' }],
+            assignments:
+              id === ARRAY_CALLEE
+                ? [
+                    { target: `${id}.at`, expr: '[1, 2]' },
+                    { target: CLIENT, expr: '`10.0.0.${_raw}`' },
+                  ]
+                : [{ target: `${id}.at`, expr: '1' }],
           },
         ],
       });
@@ -63,12 +71,26 @@ for (const seed of seeds(PIPELINE_SEEDS)) {
     await api.put(`/api/areas/shared/samples/${encodeURIComponent(SAMPLE)}${ON}`, {
       id: SAMPLE,
       name: SAMPLE,
-      ...pasted(RAWS.map((_raw) => ({ _raw }))),
+      ...pasted(SAMPLED),
     });
     await api.put(`/api/areas/shared/pipelines/${PIPELINE}${ON}`, {
       id: PIPELINE,
       name: PIPELINE,
       steps: [],
+    });
+    // The pipeline reaches Iceberg, so the editor suggests bloom filters.
+    await api.put(`/api/areas/shared/destinations${ON}`, [
+      {
+        id: 'lake',
+        type: 'iceberg',
+        catalog: 'https://catalog.example.com',
+        namespace: 'web',
+        table: 'log',
+      },
+    ]);
+    await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+      sources: [{ id: 'in', type: 'kafka', brokers: '127.0.0.1:9', topics: ['t'], groupId: 'g' }],
+      routes: [{ id: 'in', source: 'in', pipeline: PIPELINE, deliver: [{ to: ['lake'] }] }],
     });
     const problems: string[] = [];
     listen(page, leader, problems);

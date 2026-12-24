@@ -2450,6 +2450,8 @@ export interface PreviewResult {
   schema_findings?: number;
   /** The fields the schemas the pipeline produces require or recommend and its rows lack. */
   missing?: MissingField[];
+  /** The fields the rows show to be worth a bloom filter. Absent where the pipeline sets its own. */
+  bloom_filters?: string[];
   /** Answers `PreviewRequest.asSample`. */
   as_sample?: CaptureBatchDto;
 }
@@ -5151,6 +5153,8 @@ export type ConnectionsResponse = {
   groups: string[];
   /** Of `groups`, those whose map draws it. */
   drawnIn: string[];
+  /** Whether any destination in `downstream` is an Iceberg one. */
+  iceberg: boolean;
 };
 
 /** The section of an area's path that holds each kind of object. */

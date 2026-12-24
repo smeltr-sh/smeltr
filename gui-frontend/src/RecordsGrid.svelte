@@ -84,7 +84,7 @@
   import { TableSort } from './sort.svelte';
   import { formatDiffValue } from './diff';
   import { rowDifferences, type RowDifference } from './testDiff';
-  import { RECOMMENDED_NAMED } from './schemas';
+  import { NAMED_FIRST } from './schemas';
   import ShowAll from './ShowAll.svelte';
   import {
     countStates,
@@ -976,7 +976,7 @@
                               </p>
                               {@const listed = lackingAll.has(schema)
                                 ? recommended
-                                : recommended.slice(0, RECOMMENDED_NAMED)}
+                                : recommended.slice(0, NAMED_FIRST)}
                               {#each listed as m (m.path)}
                                 <span class="mono lacking">{m.path}</span>
                                 <span class="mono lacking">{m.written_as}</span>
