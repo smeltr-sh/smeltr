@@ -174,14 +174,15 @@ impl IcebergMaintainer {
         })
     }
 
-    /// Commits `batch`, rewritten from `read`, in one snapshot. When another writer changed one of its files first, commits
-    /// each replacement in a snapshot of its own, so only the changed group is left as it is. Gives how many were
-    /// committed.
+    /// Commits `batch`, rewritten from `read`, in one snapshot. When another writer changed one of its files first,
+    /// commits each half of the batch the same way, down to a single group, so only the changed group is left as it is.
+    /// Returns how many of `batch` were committed.
     fn commit(&mut self, fit: &mut Fit, read: &Snapshot, batch: &[Replacement]) -> Result<usize, String> {
         match self.commit_together(fit, read, batch)? {
             Committed::Yes => Ok(batch.len()),
             Committed::Changed if batch.len() > 1 => {
-                let each: Vec<_> = batch.chunks(1).map(|one| self.commit(fit, read, one)).collect();
+                let halves = batch.chunks(batch.len().div_ceil(2));
+                let each: Vec<_> = halves.map(|half| self.commit(fit, read, half)).collect();
                 each.into_iter().sum()
             }
             Committed::Changed | Committed::Behind => Ok(0),
@@ -1342,12 +1343,13 @@ pub(super) mod tests {
         let store = Arc::new(InMemory::new());
         let config = config(&url, &["host"]);
         let mut committer = committer(&url, &config, &record, &store);
-        commit_rows(&mut committer, &store, "a", &[1]);
-        commit_rows(&mut committer, &store, "a", &[2]);
         let changed = commit_rows(&mut committer, &store, "b", &[3, 4]);
         commit_rows(&mut committer, &store, "b", &[5]);
-        commit_rows(&mut committer, &store, "c", &[6]);
-        commit_rows(&mut committer, &store, "c", &[7]);
+        let others = ["a", "c", "d", "e", "f", "g", "h"];
+        for host in others {
+            commit_rows(&mut committer, &store, host, &[6]);
+            commit_rows(&mut committer, &store, host, &[7]);
+        }
         {
             let mut fake = fake.lock();
             let table = fake.table.as_mut().unwrap();
@@ -1360,16 +1362,16 @@ pub(super) mod tests {
         let mut other = self::committer(&url, &config, &record, &store);
         let deletes = deletion_vector(&other, host("b"), &changed, &[0]);
         commit_deletes(&mut other, &store, vec![deletes]);
+        let before = other.fit.metadata.snapshots.len();
 
-        assert_eq!(maintainer.compact(&mut fit, Maintenance::Daily), Ok(2));
+        assert_eq!(maintainer.compact(&mut fit, Maintenance::Daily), Ok(7));
 
         committer.reload().unwrap();
         let live = live_files(&committer);
-        assert_eq!(
-            ["a", "b", "c"].map(|host| data_of(&live, host).len()),
-            [1, 2, 1],
-            "only host b's files stay"
-        );
+        assert_eq!(data_of(&live, "b").len(), 2, "host b's files stay");
+        assert_eq!(others.map(|host| data_of(&live, host).len()), [1; 7]);
+        let commits = committer.fit.metadata.snapshots.len() - before;
+        assert_eq!(commits, 3, "the groups are committed by halves, of four, two and one");
         // The next run reads that delete.
         assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
         let live = live_files(&committer);
