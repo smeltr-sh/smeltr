@@ -133,14 +133,9 @@ jobs:
           - Flag awkward phrasing, unnecessary jargon, wordiness, robotic/stilted wording, vague errors that don't tell the user what to do, or ambiguous labels.
           - Do NOT be pedantic. Do NOT nitpick grammar when a sentence already reads naturally.
           - Do NOT comment on code logic, architecture, internal comments, tests, line counts, or formatting.
-          - Use the background to learn what the new lines are about, such as why an error happens. Suggest changes only to the new lines, never to the background.
           - A new line can start or end in the middle of a sentence. Do NOT flag it for that.
           - Keep suggestions short and actionable: a tight before -> after bullet with the file path and at most a 1-line reason. No preamble, no essays, no "What I checked" section.
           - If there are no suggestions that genuinely improve clarity, respond with EXACTLY: NO_SUGGESTIONS
-
-          Output format when there are suggestions:
-          Copy suggestions (clarity):
-          - `<file>`: "<before>" → "<after>" (<short reason>)
 
           Background:
           ```
@@ -150,7 +145,13 @@ jobs:
           New lines:
           ```
           {"\n".join(new_lines)[:max_chars]}
-          ```"""
+          ```
+
+          Use the background to learn what the new lines are about, such as why an error happens. Suggest changes only to the new lines, never to the background.
+
+          Output format when there are suggestions:
+          Copy suggestions (clarity):
+          - `<file>`: "<before>" → "<after>" (<short reason>)"""
 
           payload = json.dumps({
               "contents": [{"parts": [{"text": prompt}]}],
