@@ -1,7 +1,7 @@
 // What a person does in the docs panel (`gui-frontend/src/DocsPanel.svelte`), for the GUI fuzzer: browse the contents,
 // follow a link, search, go back, drag it wider or narrower, and close it with Escape. Each move checks that the panel
 // then shows what was asked for, and that nothing beside it changed.
-import type { Locator, Page } from '@playwright/test';
+import { expect, type Locator, type Page } from '@playwright/test';
 import { DOCS_MOVES, type DocsMove } from '../gui-fuzz';
 import type { Rng } from '../fuzz';
 import { settled } from '../fleet';
@@ -75,7 +75,8 @@ const MOVES: Record<
   async search(page, panel, rng, problems) {
     const query = rng.pick(QUERIES);
     await panel.getByRole('searchbox').fill(query);
-    await settled(page);
+    const answer = panel.locator('.hit').or(panel.getByText(/^No results/));
+    await expect(answer.first(), `docs: "${query}" shows no answer`).toBeVisible();
     const hits = await panel.locator('.hit').count();
     const none = await panel.getByText(/^No results/).count();
     if (hits > 0 === none > 0) problems.push(`docs: "${query}" shows ${hits} hits, ${none} notes`);
