@@ -1,8 +1,8 @@
-//! The leader's routes under `/api/`, as its sources register them, and those outside the gate. Shared by the agent
+//! The leader's routes under `/api/`, as its sources register them, and those that need no session. Shared by the agent
 //! catalog's test, which holds the catalog to them, and `gate-tests`, which holds the gate to them.
 
-/// Routes outside the gate: signing in, the docs, and what workers and enrollment use.
-pub const UNGATED: &[(&str, &str)] = &[
+/// Routes that do not refuse a caller with no session: the public ones, and what workers and enrollment use.
+pub const SESSIONLESS: &[(&str, &str)] = &[
     ("GET", "/api/auth/session"),
     ("POST", "/api/auth/login"),
     ("DELETE", "/api/auth/session"),
@@ -12,6 +12,7 @@ pub const UNGATED: &[(&str, &str)] = &[
     ("GET", "/api/auth/oidc/start"),
     ("GET", "/api/auth/oidc/callback"),
     ("GET", "/api/docs"),
+    ("GET", "/api/health"),
     ("GET", "/api/docs/page"),
     ("POST", "/api/worker/heartbeat"),
     ("POST", "/api/worker/capture-report"),

@@ -1807,7 +1807,10 @@ impl Smeltr {
     /// Panics with the worker's reason when it refuses the deployment or has exited.
     fn check(&self, run: &str) {
         let console = std::fs::read_to_string(self.data_dir.join("console.log")).unwrap_or_default();
-        if let Some(refused) = console.lines().find(|l| l.contains("does not load")) {
+        if let Some(refused) = console
+            .lines()
+            .find(|l| l.contains("does not load") || l.contains("source error") && l.contains("pipeline "))
+        {
             panic!("{run}: the worker refused the deployment: {refused}");
         }
         assert!(running(self.process.id()), "{run}: the worker exited: {console}");

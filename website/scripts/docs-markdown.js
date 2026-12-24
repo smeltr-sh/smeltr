@@ -225,7 +225,7 @@ writeFileSync(
     '',
     '> Smeltr is a log and event pipeline. These are its user docs, one Markdown file per page.',
     '',
-    'To call the API, read `/docs/api/<release>/routes.md` for the release your leader runs, such as `/docs/api/1.5.1/routes.md`. `GET /health` on the leader gives its release as `version`.',
+    'To call the API, read `/docs/api/<release>/routes.md` for the release your leader runs, such as `/docs/api/1.5.1/routes.md`. `GET /api/health` on the leader gives its release as `version`.',
     '',
     '## Docs',
     '',

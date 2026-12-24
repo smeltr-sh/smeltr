@@ -1755,7 +1755,7 @@ impl Store {
     /// The one method here that returns a value, and it cannot be asked for one: it answers "what does this group
     /// lack", never "what is the value of X". A pair that is worker-local, unknown, no longer held, or sealed under
     /// a key the leader no longer has is passed over, so it reaches the worker as a credential it does not have --
-    /// the same fact as an unset variable, refusing the deploy and leaving the running one alone.
+    /// the same fact as an unset variable, and what names it does not open.
     pub fn secrets_for_delivery(
         &self,
         entitled: &[(String, i64)],

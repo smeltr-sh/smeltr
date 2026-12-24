@@ -104,7 +104,7 @@ document's systems.
 
 | area | status |
 |---|---|
-| Worker groups, registry, heartbeat, `/api/health`, Cluster page (Control plane) | built; the Cluster page is not the Status area `gui-design.md` describes. Windows does not read a container's job-object limit |
+| Worker groups, registry, heartbeat, `/api/workers`, Cluster page (Control plane) | built; the Cluster page is not the Status area `gui-design.md` describes. Windows does not read a container's job-object limit |
 | A default worker group (Control plane) | built |
 | Worker↔leader authentication, TLS, enrollment codes, authority rotation for every certificate source (Security) | built |
 | A certificate ordered from a certificate authority over ACME and renewed (Security) | built: TLS-ALPN-01, HTTP-01, and DNS-01 through Cloudflare |

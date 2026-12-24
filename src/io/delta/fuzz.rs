@@ -242,6 +242,7 @@ const COVERED: &[&str] = &[
     "files compacted",
     "other deletion vector",
     "compacted after a deletion vector",
+    "one file compacted for its deleted rows",
     "several groups in one commit",
     "orphans removed",
     "old file the table names kept",
@@ -1964,6 +1965,10 @@ impl Run {
                 refused = true;
             }
         }
+        // Every file is then full-size, and compacted only for its deleted rows.
+        if features.contains(&json!("deletionVectors")) && self.apart.chance(4) {
+            metadata["configuration"]["delta.targetFileSize"] = json!("1");
+        }
         if features.contains(&json!("rowTracking")) {
             match self.rng.below(3) {
                 0 => {}
@@ -3198,7 +3203,7 @@ impl Run {
                 .collect();
             // Each partition's rows before the compaction less those after it.
             let mut lost: BTreeMap<String, i64> = BTreeMap::new();
-            let mut groups = 0;
+            let (mut groups, mut removed) = (0, BTreeMap::<String, usize>::new());
             for line in &lines {
                 if let Some(remove) = line.get("remove").filter(|r| r["dataChange"] == json!(false)) {
                     let path = remove["path"].as_str().unwrap_or_default();
@@ -3210,6 +3215,7 @@ impl Run {
                         reach("compacted after a deletion vector");
                     }
                     *lost.entry(remove["partitionValues"].to_string()).or_default() += rows - deleted;
+                    *removed.entry(remove["partitionValues"].to_string()).or_default() += 1;
                 }
                 if let Some(add) = line.get("add").filter(|a| a["dataChange"] == json!(false)) {
                     let rows =
@@ -3220,6 +3226,10 @@ impl Run {
             }
             if groups > 1 {
                 reach("several groups in one commit");
+            }
+            // Two files make a group; one is rewritten alone only for its deleted rows.
+            if removed.values().any(|files| *files == 1) {
+                reach("one file compacted for its deleted rows");
             }
             if let Some((partition, rows)) = lost.iter().find(|(_, rows)| **rows != 0) {
                 return Err(format!("commit {version} compacts {partition} and loses {rows} rows"));

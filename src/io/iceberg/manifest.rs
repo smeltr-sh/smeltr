@@ -29,6 +29,7 @@ use serde_json::{Value as Json, json};
 use crate::io::table::{self, Bound};
 
 use super::metadata::{Literal, NestedField, PartitionSpec, Primitive, ROW_LINEAGE_VERSION, Schema, Transform, Type};
+use super::read::DELETED_FILE_PATH;
 
 /// `commit.manifest.target-size-bytes`'s default: the size a merged manifest is packed up to.
 pub(crate) const TARGET_SIZE_BYTES: u64 = 8 * 1024 * 1024;
@@ -238,6 +239,18 @@ pub(crate) struct Stats {
     upper_bounds: BTreeMap<i32, Vec<u8>>,
 }
 
+impl Stats {
+    /// Returns the path of the one data file a position delete file deletes from, when its lowest and highest data file
+    /// paths are the same. Iceberg's own reader reads them this way
+    /// (https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/util/ContentFileUtil.java), and
+    /// some writers name the data file in no other way.
+    fn one_data_file(&self) -> Option<String> {
+        let lowest = self.lower_bounds.get(&DELETED_FILE_PATH)?;
+        let highest = self.upper_bounds.get(&DELETED_FILE_PATH)?;
+        String::from_utf8(lowest.clone()).ok().filter(|_| lowest == highest)
+    }
+}
+
 /// One data file in a manifest. A `None` sequence number or snapshot id is one inherited from the manifest's entry
 /// in the manifest list.
 #[derive(Clone, Debug, PartialEq)]
@@ -305,6 +318,14 @@ impl DataFileEntry {
             sort_order_id: None,
             carried: Vec::new(),
         }
+    }
+
+    /// The entry with `lowest` and `highest` as the bounds of the column whose field id is `id`.
+    #[cfg(test)]
+    pub(super) fn bounded(mut self, id: i32, lowest: Vec<u8>, highest: Vec<u8>) -> DataFileEntry {
+        self.stats.lower_bounds.insert(id, lowest);
+        self.stats.upper_bounds.insert(id, highest);
+        self
     }
 
     /// The entry without its statistics and the other fields that only a manifest written again needs.
@@ -809,6 +830,13 @@ pub fn read_manifest(bytes: &[u8], manifest: &ManifestFile) -> Result<Vec<DataFi
                     inherited
                 }
             };
+            let stats = Stats {
+                column_sizes: int_map(field(file, "column_sizes"), |v| long(Some(v), "column_sizes"))?,
+                value_counts: int_map(field(file, "value_counts"), |v| long(Some(v), "value_counts"))?,
+                null_value_counts: int_map(field(file, "null_value_counts"), |v| long(Some(v), "null_value_counts"))?,
+                lower_bounds: int_map(field(file, "lower_bounds"), |v| bytes_of(Some(v), "lower_bounds"))?,
+                upper_bounds: int_map(field(file, "upper_bounds"), |v| bytes_of(Some(v), "upper_bounds"))?,
+            };
             Ok(DataFileEntry {
                 status,
                 snapshot_id: optional_long("snapshot_id")?.or(Some(manifest.added_snapshot_id)),
@@ -819,23 +847,16 @@ pub fn read_manifest(bytes: &[u8], manifest: &ManifestFile) -> Result<Vec<DataFi
                 partition,
                 record_count,
                 file_size_in_bytes: long(field(file, "file_size_in_bytes"), "file_size_in_bytes")?,
-                stats: Stats {
-                    column_sizes: int_map(field(file, "column_sizes"), |v| long(Some(v), "column_sizes"))?,
-                    value_counts: int_map(field(file, "value_counts"), |v| long(Some(v), "value_counts"))?,
-                    null_value_counts: int_map(field(file, "null_value_counts"), |v| {
-                        long(Some(v), "null_value_counts")
-                    })?,
-                    lower_bounds: int_map(field(file, "lower_bounds"), |v| bytes_of(Some(v), "lower_bounds"))?,
-                    upper_bounds: int_map(field(file, "upper_bounds"), |v| bytes_of(Some(v), "upper_bounds"))?,
-                },
+                referenced_data_file: (field(file, "referenced_data_file"))
+                    .map(|v| string(Some(v), "referenced_data_file"))
+                    .transpose()?
+                    .or_else(|| stats.one_data_file()),
+                stats,
                 first_row_id,
                 content: match field(file, "content") {
                     Some(v) => FileContent::from_code(int(Some(v), "content")?)?,
                     None => FileContent::Data,
                 },
-                referenced_data_file: (field(file, "referenced_data_file"))
-                    .map(|v| string(Some(v), "referenced_data_file"))
-                    .transpose()?,
                 content_offset: (field(file, "content_offset"))
                     .map(|v| long(Some(v), "content_offset"))
                     .transpose()?,

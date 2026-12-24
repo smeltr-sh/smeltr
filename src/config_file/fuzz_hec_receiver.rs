@@ -140,15 +140,15 @@ const HELD: [(&str, bool); 4] = [
     ("a value with no certificate", true),
 ];
 
-/// The chain beside each of [`HELD`], issued once for every seed.
-static CHAINS: std::sync::LazyLock<[Option<String>; 4]> = std::sync::LazyLock::new(|| {
+/// The chain and key of each of [`HELD`], issued once for every seed.
+static CERTIFICATES: std::sync::LazyLock<[Option<(String, String)>; 4]> = std::sync::LazyLock::new(|| {
     use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose};
 
     let issue = |edit: fn(&mut CertificateParams)| {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(vec!["smeltr-test".to_string()]).unwrap();
         edit(&mut params);
-        Some(params.self_signed(&key).unwrap().pem())
+        Some((params.self_signed(&key).unwrap().pem(), key.serialize_pem()))
     };
     [
         issue(|_| {}),
@@ -563,20 +563,20 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     if let Some(name) = named {
         let (what, refuses) = HELD[case.held];
         let mut held = HeldSecrets::default();
+        let (chain, key) = CERTIFICATES[case.held].clone().unzip();
         held.take([SecretDelivery {
             name: name.to_string(),
             version: 1,
-            value: "key".to_string(),
-            chain: CHAINS[case.held].clone(),
+            value: key.unwrap_or_else(|| "key".to_string()),
+            chain,
         }]);
         // A value with no certificate is held as a secret, so the certificate goes missing rather than unusable.
-        // The tokens are missing too, which is not what is asked here.
-        let mut errors: Vec<String> = (system.topology.missing_secrets(&held).into_iter())
-            .filter(|e| e.contains("the certificate"))
-            .collect();
-        errors.extend(system.topology.certificate_errors(&held));
-        if errors.is_empty() == refuses {
-            return Err(format!("a worker holding {what} came to {errors:?}"));
+        let tls = (system.topology.sources.iter())
+            .find_map(|s| s.tls.as_ref())
+            .ok_or("the receiver names a certificate and speaks no TLS")?;
+        let refused = crate::io::trust::presented(tls, &held).err();
+        if refused.is_some() != refuses {
+            return Err(format!("a worker holding {what} came to {refused:?}"));
         }
     }
     Ok(())

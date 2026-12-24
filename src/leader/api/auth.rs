@@ -1,8 +1,8 @@
 //! Signing in, signing out, and what the GUI asks to find out whether it is signed in at all.
 //!
-//! These routes are outside the gate. `GET /api/auth/session` answers anonymously and
-//! `POST /api/auth/login` has no session to check, so both are public; the rest carry a session and are gated by
-//! hand here rather than by the middleware, because a session that must change its password may still use them.
+//! The gate lets these routes through (`policy::Need::Public`). `GET /api/auth/session` answers a caller with no
+//! session, and `POST /api/auth/login` has no session to check. The routes that need a session check for it here,
+//! because a session that must change its password may still use them.
 //!
 //! Every response is `no-store`. A session DTO in a shared cache is a session handed to whoever gets the cached
 //! copy.
