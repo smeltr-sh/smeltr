@@ -16,10 +16,18 @@
   import { SHOWN, listHash, mapHash, objectHash, rows, summary, type Row } from './connections';
   import { names } from './names.svelte';
 
-  let { kind, id }: { kind: ConnectionKind; id: string } = $props();
+  let {
+    kind,
+    id,
+    answer = $bindable(null),
+  }: {
+    kind: ConnectionKind;
+    id: string;
+    /** What the leader answered, or null until it has. */
+    answer?: ConnectionsResponse | null;
+  } = $props();
 
   let open = $state(false);
-  let answer = $state<ConnectionsResponse | null>(null);
   let failed = $state(false);
   $effect(() => {
     const asked = { kind, id };
