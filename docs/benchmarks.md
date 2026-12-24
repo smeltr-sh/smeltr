@@ -79,15 +79,21 @@ end that takes whatever the worker gives it.
   the memory of a host with 15 GB. Not measured at more threads. The Kafka source reads the end of one topic that all
   its rows share; the topic grows to the largest input any row reads. A SQL source reads a table of 1 million rows over
   and over, so its input never runs out. Its query starts again at the first row after the last, and counts the laps in
-  a column of its own.
+  a column of its own. Trino fills the table a Delta or Iceberg source reads, with its target file size set to
+  16 MB. The S3 SQS source reads S3 and SQS at one endpoint, nginx in front of SeaweedFS and ElasticMQ.
 - **A receiver row** sends from the harness's host through a relay container to the worker, which delivers to a sink on
-  that host. On the shaped link the relay's link is shaped, so each request and its answer cross the link once.
+  that host. On the shaped link the relay's link is shaped, so each request and its answer cross the link once. The S2S
+  receiver takes the lines from 64 forwarders that the harness simulates, each on a connection of its own. They ask for
+  no acknowledgements, which is
+  [a forwarder's default](https://help.splunk.com/en/splunk-enterprise/forward-and-process-data/forwarding-and-receiving-data/10.2/perform-advanced-configuration/protect-against-loss-of-in-flight-data).
 - **A destination row** sends to an HTTP receiver on this host, which answers each request once the destination has its
   records, and writes to the destination's service. The Prometheus receiver gives the remote write destination its
-  metric records. Destinations that write files close one every 5 seconds, the least they allow. The GCS destination
-  row finishes each file at 4 MiB, under the 8 MiB at which an upload becomes multipart, because its emulator refuses
-  multipart uploads ([fake-gcs-server#852](https://github.com/fsouza/fake-gcs-server/issues/852)). Its row times no
-  multipart upload, so its rate is not like for like with the S3 and Azure Blob rows, whose files go up to 512 MiB.
+  metric records. The PostgreSQL destination writes to a table whose trigger discards every row, so the row does not
+  time PostgreSQL's disk. Destinations that write files close one every 5 seconds, the least they allow. The GCS
+  destination row finishes each file at 4 MiB, under the 8 MiB at which an upload becomes multipart, because its
+  emulator refuses multipart uploads ([fake-gcs-server#852](https://github.com/fsouza/fake-gcs-server/issues/852)).
+  Its row times no multipart upload, so its rate is not like for like with the S3 and Azure Blob rows, whose files go
+  up to 512 MiB.
 - **Cleanup.** When a row ends, whether it succeeds or fails, the harness deletes the topic, bucket, container, queue,
   directory, table or index that the row made. The Kafka source's shared topic is kept on purpose, so later runs do not
   seed it again.
@@ -112,10 +118,6 @@ measuring a perfect network.
 
 ### Not covered
 
-- **The S2S receiver.** Only a universal forwarder speaks S2S, and the one in `tests/live/compose.live.yaml` clones to
-  three test receivers.
-- **The S3 SQS source.** It takes S3 and SQS at one endpoint, and SeaweedFS has no SQS. The S3 list source's row times
-  how it fetches objects.
 - **The HTTP GET and Okta sources.** They read one page per poll, so a rate measures the poll interval.
 - **The Log Analytics destination.** It has no emulator.
 - **The metrics and logs sources.** They cross no network.
