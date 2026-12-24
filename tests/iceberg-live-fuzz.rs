@@ -233,6 +233,40 @@ struct Case {
     writers: Vec<Vec<Batch>>,
     /// Whether the table keeps 2 snapshots and lets any older go, so maintenance expires snapshots.
     expire: bool,
+    /// The sort order another engine gives the table; none when it is empty.
+    order: Vec<SortTerm>,
+}
+
+/// One field of a sort order: the leaf it sorts by, its transform, and how it orders the leaf's values.
+#[derive(Clone, Debug)]
+struct SortTerm {
+    leaf: String,
+    transform: String,
+    descending: bool,
+    nulls_last: bool,
+}
+
+/// Up to three fields of `leaves` to sort by, or none.
+fn sort_order(rng: &mut Rng, leaves: &[(String, &str)], coverage: &mut Coverage) -> Vec<SortTerm> {
+    let fields = rng.below(4);
+    (0..fields)
+        .map(|_| {
+            let (leaf, kind) = rng.pick(leaves);
+            let transform = match (*kind, rng.below(4)) {
+                ("datetime", at) => ["year", "month", "day", "hour"][at].to_string(),
+                ("str" | "i64", 0) => format!("bucket[{}]", 1 + rng.below(16)),
+                ("str" | "i64", 1) => format!("truncate[{}]", 1 + rng.below(8)),
+                _ => "identity".to_string(),
+            };
+            coverage.reach(format!("sort order {}", transform.split('[').next().unwrap()));
+            SortTerm {
+                leaf: leaf.clone(),
+                transform,
+                descending: rng.chance(2),
+                nulls_last: rng.chance(2),
+            }
+        })
+        .collect()
 }
 
 impl Case {
@@ -243,7 +277,7 @@ impl Case {
             .collect();
         format!(
             "columns {:?}, partitionBy {:?}, formatVersion {}, namespace {:?}, table {:?}, earlier {:?}, {:?}, namesKeys {}, inFlight {}, \
-             maxObjectBytes {}, batches {writers:?}, maintain {}, expire {}",
+             maxObjectBytes {}, batches {writers:?}, maintain {}, expire {}, sort order {:?}",
             self.columns,
             self.partition_by,
             self.format_version,
@@ -255,12 +289,13 @@ impl Case {
             self.in_flight,
             self.max_object_bytes,
             self.changes.maintain_table,
-            self.expire
+            self.expire,
+            self.order
         )
     }
 }
 
-fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
+fn case(rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> Case {
     let mut pool = COLUMNS.to_vec();
     let mut columns = Vec::new();
     for _ in 0..1 + rng.below(5) {
@@ -435,6 +470,7 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
         changes,
         writers,
         expire,
+        order: sort_order(orders, &leaves, coverage),
     }
 }
 
@@ -449,6 +485,8 @@ struct Seen {
     compacted: bool,
     /// Maintenance expired snapshots.
     expired: bool,
+    /// A file of several rows is in the table's sort order.
+    sorted: bool,
 }
 
 #[test]
@@ -502,13 +540,23 @@ fn live_generated_tables_hold_every_row_once() {
             "files compacted",
             "snapshots expired",
             "read by a source",
+            "sort order identity",
+            "sort order year",
+            "sort order month",
+            "sort order day",
+            "sort order hour",
+            "sort order bucket",
+            "sort order truncate",
+            "file in the sort order",
         ]
         .map(String::from),
     );
     let mut coverage = Coverage::new(expected);
     fuzz::run(SEEDS, |seed| {
         let mut rng = Rng::seeded(seed);
-        let case = case(&mut rng, &mut coverage);
+        // Drawn apart, so the seeds reach what they reached before tables had sort orders.
+        let mut orders = Rng::seeded(!seed);
+        let case = case(&mut rng, &mut orders, &mut coverage);
         let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run(&polaris, &principal, &trino, seed, &case)
         }))
@@ -538,6 +586,9 @@ fn live_generated_tables_hold_every_row_once() {
         }
         if seen.expired {
             coverage.reach("snapshots expired");
+        }
+        if seen.sorted {
+            coverage.reach("file in the sort order");
         }
         Ok(())
     });
@@ -642,6 +693,8 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
         drive(d.as_mut(), &plan, has_tags(columns), std::slice::from_ref(batch));
         sent.extend(batch.rows.iter().map(|r| (id_of(r), r.clone())));
     }
+    // The columns the earlier table lacks are not there to sort by yet, so such an order is set beside the writers.
+    let ordered = case.order.is_empty() || set_sort_order(polaris, &namespace, &case.table, &case.order);
     for batch in case.writers.iter().flatten() {
         sent.extend(batch.rows.iter().map(|r| (id_of(r), r.clone())));
     }
@@ -654,11 +707,13 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
         // Maintenance runs on a thread of its own, as the worker's does, beside the writers' commits.
         let maintaining = scope.spawn(|| {
             let mut retention_set = !case.expire;
+            let mut ordered = ordered;
             for run in 0.. {
                 if written.load(std::sync::atomic::Ordering::Acquire) {
                     break;
                 }
                 retention_set = retention_set || keep_two_snapshots(polaris, &namespace, &case.table);
+                ordered = ordered || set_sort_order(polaris, &namespace, &case.table, &case.order);
                 live::maintain(if run % 2 == 0 {
                     Maintenance::Hourly
                 } else {
@@ -731,6 +786,44 @@ fn keep_two_snapshots(polaris: &Polaris, namespace: &[String], table: &str) -> b
         "history.expire.min-snapshots-to-keep": "2",
     }}]});
     polaris.call("POST", &live::table_path(namespace, table), updates).0 == 200
+}
+
+/// Gives the table the sort order `order`, as another engine would. False while the table is not made yet or lacks a
+/// column of it, or when another commit took the catalog's version first.
+fn set_sort_order(polaris: &Polaris, namespace: &[String], table: &str, order: &[SortTerm]) -> bool {
+    let path = live::table_path(namespace, table);
+    let (200, answer) = polaris.call("GET", &path, Value::Null) else {
+        return false;
+    };
+    let current = &answer["metadata"]["current-schema-id"];
+    let schemas = answer["metadata"]["schemas"].as_array().expect("schemas");
+    let schema = (schemas.iter().find(|s| s["schema-id"] == *current)).expect("the current schema");
+    let id_of = |leaf: &str| {
+        let mut held = schema;
+        for name in leaf.split('.') {
+            let fields = held.get("fields").or_else(|| held["type"].get("fields"))?.as_array()?;
+            held = fields.iter().find(|f| f["name"] == name)?;
+        }
+        held["id"].as_i64()
+    };
+    let fields: Option<Vec<Value>> = (order.iter())
+        .map(|term| {
+            Some(json!({
+                "source-id": id_of(&term.leaf)?,
+                "transform": term.transform,
+                "direction": if term.descending { "desc" } else { "asc" },
+                "null-order": if term.nulls_last { "nulls-last" } else { "nulls-first" },
+            }))
+        })
+        .collect();
+    let Some(fields) = fields else {
+        return false;
+    };
+    let updates = json!({"requirements": [], "updates": [
+        {"action": "add-sort-order", "sort-order": {"order-id": 1, "fields": fields}},
+        {"action": "set-default-sort-order", "sort-order-id": -1},
+    ]});
+    polaris.call("POST", &path, updates).0 == 200
 }
 
 /// The key of the table's location in the bucket.
@@ -843,19 +936,30 @@ fn row_json(row: &BTreeMap<String, Val>, tags: bool) -> String {
 /// destination.
 const REACH_DESTINATION: Duration = Duration::from_secs(120);
 
-/// Hands `batches` over as egress would, and waits until every one has landed.
+/// Hands `batches` over as egress would, and waits until every one has landed. Batches that fail because another
+/// engine gave the table a sort order are sent again.
 fn drive(d: &mut dyn Destination, plan: &smeltr::plan::compile::Plan, tags: bool, batches: &[Batch]) {
     let mut waiting = HashSet::new();
-    let take = |d: &mut dyn Destination, waiting: &mut HashSet<u64>| {
-        for c in d.poll_completions().expect("landed") {
-            assert!(c.rejections.is_empty(), "{:?}", c.rejections);
-            assert!(waiting.remove(&c.batch), "batch {} completed unasked", c.batch);
+    let send = |d: &dyn Destination, batch: &Batch| {
+        let refused = harness::fake::hand_over(d, batch.id, &handed(plan, tags, batch)).expect("delivered");
+        assert!(refused.is_empty(), "{refused:?}");
+    };
+    let take = |d: &mut dyn Destination, waiting: &mut HashSet<u64>| match d.poll_completions() {
+        Ok(completed) => {
+            for c in completed {
+                assert!(c.rejections.is_empty(), "{:?}", c.rejections);
+                assert!(waiting.remove(&c.batch), "batch {} completed unasked", c.batch);
+            }
+        }
+        Err(e) => {
+            assert!(e.message.contains("changed the table's sort order"), "landed: {e:?}");
+            for batch in batches.iter().filter(|b| waiting.contains(&b.id)) {
+                send(d, batch);
+            }
         }
     };
     for batch in batches {
-        let rows = handed(plan, tags, batch);
-        let refused = harness::fake::hand_over(d, batch.id, &rows).expect("delivered");
-        assert!(refused.is_empty(), "{refused:?}");
+        send(d, batch);
         waiting.insert(batch.id);
         take(d, &mut waiting);
     }
@@ -967,7 +1071,7 @@ fn verify(polaris: &Polaris, namespace: &[String], case: &Case, sent: &BTreeMap<
         );
         assert!(live.insert(key_of(path)), "{path} is live twice");
         seen.shortened |= path.contains("/partition-");
-        let mut count = 0;
+        let mut ids = Vec::new();
         let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(get(s3, &key_of(path))))
             .expect("a Parquet file")
             .build()
@@ -975,10 +1079,10 @@ fn verify(polaris: &Polaris, namespace: &[String], case: &Case, sent: &BTreeMap<
         for batch in reader {
             let columns = StructArray::from(batch.expect("a readable row group"));
             for row in 0..columns.len() {
-                count += 1;
                 let Val::Long(id) = read_cell(&columns, "id", "i64", row) else {
                     panic!("{path} has a row with no id");
                 };
+                ids.push(id);
                 *found.entry(id).or_default() += 1;
                 let want = sent
                     .get(&id)
@@ -1003,7 +1107,13 @@ fn verify(polaris: &Polaris, namespace: &[String], case: &Case, sent: &BTreeMap<
                 }
             }
         }
-        assert_eq!(entry.record_count, count, "{path}'s record_count");
+        assert_eq!(entry.record_count, ids.len() as u64, "{path}'s record_count");
+        if let Some(order) = entry.sort_order_id {
+            let source = |row: usize, leaf: &str| sent[&ids[row]].get(leaf)?.literal();
+            let first = iceberg_read_back::out_of_order(&read.metadata, order, ids.len(), source).unwrap();
+            assert_eq!(first, None, "the first row of {path} out of its sort order");
+            seen.sorted |= ids.len() > 1;
+        }
         // Two files of one partition from one commit: the first rolled at its size.
         if !partitions.insert(format!("{:?} {:?}", entry.snapshot_id, entry.partition)) {
             seen.rolled = true;

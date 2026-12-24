@@ -180,6 +180,9 @@ pub struct Preview {
     /// as columns.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<crate::schema::Missing>,
+    /// The fields the rows show to be worth a bloom filter (`bloom_filter_fields`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bloom_filters: Vec<String>,
     /// The answer to `PreviewRequest::after_dot`. Absent where the dot follows no value: it is in a string, a comment
     /// or a number.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -859,6 +862,7 @@ pub fn run_preview(
             schema_findings: found.len() as u32,
             fixes,
             missing,
+            bloom_filters: vec![],
         });
     }
 
@@ -995,6 +999,7 @@ pub fn run_preview(
     }
     let (found, fixes, missing) = schema_warnings(produces, &plan, &sampled, first);
     warnings.extend(found.iter().map(warn));
+    let bloom_filters = bloom_filter_fields(&plan, rows.iter().filter_map(|(r, _)| r.json.as_ref()));
     let unfiltered = filter.as_ref().map(|_| rows.len() as u32);
     let rows = rows
         .into_iter()
@@ -1017,6 +1022,7 @@ pub fn run_preview(
         schema_findings: found.len() as u32,
         fixes,
         missing,
+        bloom_filters,
         as_sample,
         verdict,
     })
@@ -1148,6 +1154,38 @@ fn schema_warnings(
         })
         .collect();
     (warned, fixes, crate::schema::missing(produces, &findings))
+}
+
+/// The fewest records that must have a field before its values show whether it is worth a bloom filter.
+const BLOOM_FILTER_SAMPLE: usize = 20;
+
+/// The text fields of `plan`'s record that people are likely to search for one exact value, by the values in `rows`.
+/// Empty where the pipeline sets `__destination.bloomFilters` itself.
+fn bloom_filter_fields<'a>(plan: &Plan, rows: impl Iterator<Item = &'a serde_json::Value> + Clone) -> Vec<String> {
+    if plan.bloom_filters_slot.is_some() {
+        return Vec::new();
+    }
+    let worth_one = |name: &str| {
+        let value = |row: &'a serde_json::Value| {
+            let held = plan::tree::segments(name).try_fold(row, |at, key| at.get(key.as_ref()))?;
+            held.as_str().filter(|text| !text.is_empty())
+        };
+        let values: Vec<&str> = rows.clone().filter_map(value).collect();
+        // A filter lets a reader skip nothing for a value that most of a file's row groups contain, so the values must
+        // vary. An address qualifies even when the sample has few different ones.
+        let vary = values.iter().collect::<HashSet<_>>().len() * 2 >= values.len();
+        // This leaves out sentences and JSON, such as a raw record.
+        let one_word = values
+            .iter()
+            .all(|v| !v.contains(|c: char| c.is_whitespace() || c == '"'));
+        values.len() >= BLOOM_FILTER_SAMPLE
+            && (values.iter().all(|v| v.parse::<std::net::IpAddr>().is_ok()) || (vary && one_word))
+    };
+    (plan.tree.without_internal().leaves().into_iter())
+        .filter(|(_, slot)| plan.slot_layout[*slot] == DataType::Str)
+        .map(|(name, _)| name)
+        .filter(|name| plan::compile::bloom_filter_misfit(plan, name).is_none() && worth_one(name))
+        .collect()
 }
 
 /// Clear every `reuse` that would hand away a binding of a name, so `touched` can read each binding after the run.
@@ -1634,6 +1672,14 @@ mod tests {
     }
 
     fn previewed(config: String, columns: &[crate::heartbeat::CaptureColumn]) -> Preview {
+        let table = crate::heartbeat::CaptureBatch {
+            columns: columns.to_vec(),
+            rows: Vec::new(),
+        };
+        previewed_over(config, &table)
+    }
+
+    fn previewed_over(config: String, table: &crate::heartbeat::CaptureBatch) -> Preview {
         run_preview(
             PreviewRequest {
                 config,
@@ -1650,12 +1696,56 @@ mod tests {
                 locked: None,
             },
             Default::default(),
-            &crate::heartbeat::CaptureBatch {
-                columns: columns.to_vec(),
-                rows: Vec::new(),
-            },
+            table,
         )
         .body
+    }
+
+    /// The fields `code` makes of `n` that a preview over `records` numbered records suggests bloom filters for.
+    fn filters_suggested(records: usize, code: &str) -> Vec<String> {
+        let config = serde_json::json!({"version": 1, "pipelines": [{"id": "p", "name": "P", "steps": [
+            {"id": "read", "type": "parser", "input": "_raw", "kind": {"type": "json"},
+             "declared": [{"name": "n", "type": "i64"}]},
+            {"id": "write", "type": "code", "body": code},
+        ]}]});
+        let raw = |n: usize| serde_json::from_value(serde_json::json!({"_raw": format!(r#"{{"n":{n}}}"#)})).unwrap();
+        let table = crate::heartbeat::CaptureBatch::pasted((0..records).map(raw).collect());
+        let preview = previewed_over(config.to_string(), &table);
+        assert_eq!(preview.stage, None);
+        assert_eq!(preview.rows.len(), records);
+        preview.bloom_filters
+    }
+
+    #[test]
+    fn bloom_filters_are_suggested_for_addresses_and_for_words_that_vary() {
+        let suggested = |value: &str| !filters_suggested(20, &format!("x = {value};")).is_empty();
+        assert!(suggested(r#"`user${n}`"#), "one word that differs in each record");
+        assert!(suggested(r#"`user${n % 10}`"#), "half of the values differ");
+        assert!(!suggested(r#"`user${n % 9}`"#), "fewer than half differ");
+        assert!(suggested(r#"`10.0.0.${n % 2}`"#), "an address, however few there are");
+        assert!(suggested(r#""2001:db8::1""#), "an IPv6 address");
+        assert!(!suggested(r#"`user ${n}`"#), "more than one word");
+        assert!(!suggested(r#"`{"n":${n}}`"#), "JSON");
+        assert!(suggested(r#"`${n}`"#), "text that holds numbers");
+        assert!(!suggested("n"), "a field of a number type");
+        assert!(!suggested("[`user${n}`]"), "an array");
+        assert!(!suggested(r#""""#), "no text");
+    }
+
+    #[test]
+    fn bloom_filters_are_suggested_by_the_records_that_hold_a_field_once_there_are_enough() {
+        let code = r#"source.ip = `10.0.0.${n}`; if (n < 20) { user = `u${n}`; } if (n < 19) { rare = `r${n}`; }"#;
+        assert_eq!(filters_suggested(40, code), ["source.ip", "user"]);
+    }
+
+    #[test]
+    fn a_pipeline_that_sets_its_own_bloom_filters_is_suggested_none() {
+        let written = "a = `u${n}`; b = `v${n}`;";
+        assert_eq!(filters_suggested(20, written), ["a", "b"]);
+        for own in [r#" = ["a"]"#, " = [] as array<str>"] {
+            let code = format!("{written} __destination.bloomFilters{own};");
+            assert_eq!(filters_suggested(20, &code), Vec::<String>::new(), "{own}");
+        }
     }
 
     #[test]

@@ -6821,6 +6821,7 @@ dependencies = [
  "arrow-array 60.2.0",
  "arrow-buffer 60.2.0",
  "arrow-cast 60.2.0",
+ "arrow-row",
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
  "async-trait",

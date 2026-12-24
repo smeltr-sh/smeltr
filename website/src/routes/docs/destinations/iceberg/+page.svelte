@@ -12,6 +12,7 @@
     { id: 'example', title: 'Configure the destination' },
     { id: 'verify', title: 'Verify the first write' },
     { id: 'maintenance', title: 'Manage retention, cleanup and compaction' },
+    { id: 'sort-order', title: 'Sort order' },
     { id: 'bloom-filters', title: 'Bloom filters' },
     { id: 'distinct-value-counts', title: 'Distinct-value counts' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
@@ -290,6 +291,32 @@
     > after one day. Smeltr uses multipart uploads for files larger than 8 MiB. A worker crash or a timeout
     during an abort can leave an upload unfinished.
   </p>
+  <h2 id="sort-order">Sort order</h2>
+  <p>
+    If most of your queries filter on the same column, such as <code>host</code>, give the table a
+    sort order that starts with that column. Each file then keeps rows with the same value together,
+    which can let a query engine read less of the file.
+  </p>
+  <p>
+    Set the sort order with your query engine. In Trino, set the table’s
+    <a href="https://trino.io/docs/current/connector/iceberg.html#sorted-tables"
+      ><code>sorted_by</code></a
+    >
+    property. Smeltr follows a new sort order without a restart.
+  </p>
+  <ul>
+    <li>Smeltr sorts each new file.</li>
+    <li>Sorting uses more worker CPU.</li>
+    <li>
+      Keep <code>maintainTable</code> on, or have another tool compact the files. Smeltr sorts each
+      file in memory, which makes the files smaller. <a href="#maintenance">Compaction</a> then merges
+      them into larger sorted files.
+    </li>
+    <li>
+      Compaction does not sort files that are not in the table’s current sort order, such as files
+      written before you set or changed it. To sort them, rewrite them with your query engine.
+    </li>
+  </ul>
   <h2 id="bloom-filters">Bloom filters</h2>
   <p>
     Add a bloom filter to a column that people search for one exact value, such as an IP address or
@@ -301,6 +328,14 @@
     table. Name a nested column by its path, such as <code>source.ip</code>.
   </p>
   <pre><code>{@html highlight('__destination.bloomFilters = ["src_ip", "dst_ip"];')}</code></pre>
+  <p>
+    The pipeline editor can suggest columns. Open a pipeline that a route sends to this destination,
+    and choose a sample in which at least 20 records hold the field. The suggestion appears below
+    the steps when the field's values are IP addresses, or single words that differ in at least half
+    of the records, such as user names. To hide it, set
+    <code>__destination.bloomFilters</code> yourself. For no filters, set it to
+    <code>[] as array&lt;str&gt;</code>.
+  </p>
   <ul>
     <li>When Smeltr creates a table, it adds the filters that its first records name.</li>
     <li>
@@ -325,8 +360,8 @@
     </li>
     <li>
       Each filter also uses up to that much of the worker's memory in each file it has open. With
-      several filters and many partitions, a table can get more, smaller files. To avoid that, name
-      fewer columns or lower the limit.
+      several filters and many partitions, Smeltr may close files early to free memory. The files
+      are then smaller. To avoid that, name fewer columns or lower the limit.
     </li>
   </ul>
   <h2 id="distinct-value-counts">Distinct-value counts</h2>
@@ -439,6 +474,20 @@
     <dd>Use a table where each partition transform takes a single column.</dd>
     <dt><strong>another writer changed the table's partition spec</strong></dt>
     <dd>Smeltr reloads the partition scheme and rewrites the records automatically.</dd>
+    <dt><strong>another writer changed the table's sort order</strong></dt>
+    <dd>
+      You do not need to do anything. Smeltr reads the new sort order and retries the uncommitted
+      records automatically.
+    </dd>
+    <dt>
+      <strong>the table's sort order cannot be applied, so its files are written unsorted</strong>
+    </dt>
+    <dd>
+      The rows are written. To have new files sorted, give the table a sort order that Smeltr can
+      apply. Each field of the order must sort by one column, directly or by a transform that <a
+        href="#columns"><code>partitionBy</code></a
+      > supports. The column cannot be a struct, list, map, variant, geometry or geography.
+    </dd>
   </dl>
   <h3>Maintenance warnings</h3>
   <dl>
@@ -452,6 +501,17 @@
       <code>metadata-location</code> when it loads the table. Smeltr skips cleanup to protect the current
       metadata file. For access errors, check list and delete permissions on both the data and metadata
       paths.
+    </dd>
+    <dt>
+      <strong
+        >the table's small files could not all be rewritten: the worker tries again in an hour</strong
+      >
+    </dt>
+    <dd>
+      If the error ends with <code>bytes this worker can hold for it</code>, give the worker more
+      memory. Merging sorted files needs memory for part of at least two of them at once. Until the
+      worker has that much, Smeltr leaves those files as they are. For any other error, check that
+      the destination can read and write the table’s data files.
     </dd>
     <dt>
       <strong
