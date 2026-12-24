@@ -171,12 +171,8 @@ pub(crate) fn cast(array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
         safe: false,
         ..Default::default()
     };
-    arrow_cast::cast_with_options(array, to, &fails).map_err(|e| {
-        format!(
-            "a file has a column of type {} that cannot be read as {to}: {e}",
-            array.data_type()
-        )
-    })
+    arrow_cast::cast_with_options(array, to, &fails)
+        .map_err(|e| format!("cannot read file column of type {} as {to}: {e}", array.data_type()))
 }
 
 /// Returns `array` as a column of type `to`. Fields are matched `by`. A struct field `array` lacks takes what `by`

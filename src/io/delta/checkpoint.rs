@@ -575,7 +575,7 @@ impl Rows {
 /// `rows`, each a JSON object, as columns of `schema`. A key `schema` does not name is left out. A value that cannot be
 /// read as its column's type is null when `lenient`, and is an Err otherwise.
 fn from_json(rows: &[String], schema: Arc<ArrowSchema>, lenient: bool) -> Result<RecordBatch, String> {
-    let wrong = |e: ArrowError| format!("the Delta log has a value of the wrong type: {e}");
+    let wrong = |e: ArrowError| format!("Delta log contains a value with an invalid type: {e}");
     if rows.is_empty() {
         return Ok(RecordBatch::new_empty(schema));
     }
@@ -802,7 +802,7 @@ pub(crate) fn to_json(array: &ArrayRef) -> Result<Vec<Value>, String> {
 
 /// Each row of `array` as JSON text; None for a null row. A null in a struct or a map is left out unless `nulls`.
 fn to_text(array: &ArrayRef, nulls: bool) -> Result<Vec<Option<String>>, String> {
-    let unread = |e: ArrowError| format!("a checkpoint holds a column of a type Smeltr does not read: {e}");
+    let unread = |e: ArrowError| format!("checkpoint contains an unsupported column type: {e}");
     let field = Arc::new(Field::new("value", array.data_type().clone(), true));
     let options = EncoderOptions::default().with_explicit_nulls(nulls);
     let mut encoder = make_encoder(&field, array, &options).map_err(unread)?;
@@ -1806,7 +1806,7 @@ pub(crate) mod tests {
             match done {
                 Ok(()) => assert!(read.is_some(), "a path that is no text was read"),
                 Err(why) => assert!(
-                    why.starts_with("a file has a column of type Binary that cannot be read as Utf8: "),
+                    why.starts_with("cannot read file column of type Binary as Utf8: "),
                     "{why}"
                 ),
             }
@@ -1900,7 +1900,7 @@ pub(crate) mod tests {
         rows.push("add", json!({"path": 1, "size": "x"}));
         let why = rows.take().unwrap_err();
         assert!(
-            why.starts_with("the Delta log has a value of the wrong type: "),
+            why.starts_with("Delta log contains a value with an invalid type: "),
             "{why}"
         );
         assert!(why.contains("'path'"), "{why}");
