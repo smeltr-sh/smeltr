@@ -325,7 +325,7 @@ pub fn openapi() -> serde_json::Value {
     route_list::openapi(&listed_routes())
 }
 
-/// The public routes: signing in, signing out, and asking who you are. Never behind the gate -- a person with no
+/// The routes for signing in, signing out, and asking who you are. Never behind the gate -- a person with no
 /// session has to be able to reach them -- so each checks for itself what it needs.
 fn auth_router(auth: gate::Auth) -> Router {
     Router::new()
