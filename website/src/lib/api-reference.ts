@@ -10,6 +10,10 @@ const answered: Record<string, object> = examples;
 export const current = operations.map((op) => ({
   ...op,
   result: answered[op.method + ' ' + op.path] ?? op.result,
+  nextPart: op.nextPart && {
+    ...op.nextPart,
+    result: answered[`${op.method} ${op.path}?${op.nextPart.query}`],
+  },
   ...listed(op.method, op.path),
 }));
 

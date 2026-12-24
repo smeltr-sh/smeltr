@@ -11,6 +11,11 @@
     "errors": [],
     "ok": true
   },
+  "DELETE /api/areas/:area/files/*path": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true
+  },
   "DELETE /api/areas/:area/pipelines/:id": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
@@ -54,6 +59,37 @@
   "DELETE /api/secrets/:name/versions/:version": {
     "errors": [],
     "ok": true
+  },
+  "DELETE /api/settings/tls/rotation": {
+    "authority": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [],
+      "notAfterMillis": 2082585600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "smeltr leader certificate authority"
+    },
+    "entry": "leader",
+    "errors": [],
+    "names": [
+      "leader.example.com"
+    ],
+    "ok": true,
+    "restartRequired": false,
+    "rotation": null,
+    "served": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [
+        "leader.example.com"
+      ],
+      "notAfterMillis": 2082585600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "leader.example.com"
+    },
+    "servingTls": true,
+    "source": "own",
+    "supplied": false,
+    "unserved": null,
+    "workerName": null
   },
   "DELETE /api/worker-groups/:id": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
@@ -141,6 +177,19 @@
     ],
     "ok": true
   },
+  "GET /api/agent/web-page": {
+    "errors": [],
+    "next": 30720,
+    "ok": true,
+    "text": "<h1>Log fields</h1>…",
+    "url": "https://docs.example.com/logs"
+  },
+  "GET /api/agent/web-page?url=https%3A%2F%2Fdocs.example.com%2Flogs&from=30720": {
+    "errors": [],
+    "ok": true,
+    "text": "<p>The last field is zone.</p>",
+    "url": "https://docs.example.com/logs"
+  },
   "GET /api/areas/:area": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "config": {
@@ -198,6 +247,13 @@
     "ok": true,
     "upstream": []
   },
+  "GET /api/areas/:area/files/*path": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true,
+    "path": "pipelines/broken.json",
+    "text": "{"
+  },
   "GET /api/areas/:area/lookups/columns": {
     "columns": [
       "ip"
@@ -216,6 +272,28 @@
     "errors": [],
     "ok": true,
     "text": "ip,site\n192.0.2.1,Lyon\n"
+  },
+  "GET /api/areas/:area/lookups/mmdb": {
+    "buildEpoch": 1787873649,
+    "databaseType": "Test-City",
+    "errors": [],
+    "ipVersion": 4,
+    "languages": [],
+    "networks": 2,
+    "ok": true,
+    "record": {
+      "city": {
+        "names": {
+          "en": "Springfield"
+        }
+      },
+      "country": {
+        "iso_code": "US",
+        "names": {
+          "en": "United States"
+        }
+      }
+    }
   },
   "GET /api/areas/:area/pipeline-callers": {
     "callers": {},
@@ -315,7 +393,14 @@
     "ok": true,
     "preset": "balanced",
     "silences": [],
-    "warnings": []
+    "warnings": [
+      {
+        "fromMillis": 1767218400000,
+        "learned": false,
+        "markedBy": "Administrator",
+        "toMillis": 1767222000000
+      }
+    ]
   },
   "GET /api/areas/:area/sources/:id/senders": {
     "errors": [],
@@ -345,7 +430,14 @@
     "ok": true,
     "preset": "quiet",
     "silences": [],
-    "warnings": []
+    "warnings": [
+      {
+        "fromMillis": 1767218400000,
+        "learned": true,
+        "markedBy": "Administrator",
+        "toMillis": 1767222000000
+      }
+    ]
   },
   "GET /api/areas/:area/stats": {
     "bucketMillis": 10000,
@@ -417,12 +509,18 @@
   "GET /api/areas/:area/unreadable": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
-    "files": [],
+    "files": [
+      {
+        "deletable": true,
+        "path": "groups/east/pipelines/broken.json",
+        "why": "invalid JSON: EOF while parsing an object at line 1 column 1"
+      }
+    ],
     "ok": true
   },
   "GET /api/auth/oidc": {
     "errors": [],
-    "offered": false,
+    "offered": true,
     "ok": true
   },
   "GET /api/auth/session": {
@@ -644,6 +742,43 @@
     "ok": true,
     "version": "1.5.1"
   },
+  "GET /api/logs": {
+    "classes": [
+      "sources"
+    ],
+    "errors": [],
+    "limit": 50,
+    "messageLimit": 1000,
+    "nextAfter": null,
+    "nextBefore": null,
+    "ok": true,
+    "rows": [
+      {
+        "atMillis": 1767225600000,
+        "class": "pipelines",
+        "fields": [
+          [
+            "error",
+            {
+              "kind": "str",
+              "value": "Connection refused"
+            }
+          ]
+        ],
+        "group": "east",
+        "id": 1,
+        "level": "warn",
+        "message": "source error",
+        "service": null,
+        "thread": "t0",
+        "type": "source_error",
+        "workerId": "worker-1"
+      }
+    ],
+    "services": [
+      "acme"
+    ]
+  },
   "GET /api/main/diff": {
     "diff": "diff --git a/groups/east/system.json b/groups/east/system.json\n@@ -0,0 +1,4 @@\n+{\n+  \"version\": 6,\n+  \"name\": \"East\"\n+}\n\\ No newline at end of file\ndiff --git a/groups/east/pipelines/parse.json b/groups/east/pipelines/parse.json\n@@ -0,0 +1,5 @@\n+{\n+  \"id\": \"parse\",\n+  \"name\": \"Parse\",\n+  \"steps\": []\n+}\n\\ No newline at end of file\n",
     "errors": [],
@@ -801,7 +936,9 @@
       "keepDays": 90,
       "model": "claude-opus-5-5",
       "provider": "anthropic",
-      "sites": []
+      "sites": [
+        "docs.example.com"
+      ]
     }
   },
   "GET /api/settings/alerts": {
@@ -887,11 +1024,11 @@
     "errors": [],
     "ok": true,
     "settings": {
-      "clientId": "",
-      "clientSecretSet": false,
-      "enabled": false,
+      "clientId": "smeltr",
+      "clientSecretSet": true,
+      "enabled": true,
       "groupsClaim": "groups",
-      "issuer": "",
+      "issuer": "https://id.example.org",
       "redirectUri": "https://leader.example.com/api/auth/oidc/callback"
     }
   },
@@ -904,15 +1041,51 @@
     "ok": true
   },
   "GET /api/settings/tls": {
-    "authority": null,
-    "entry": null,
+    "authority": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [],
+      "notAfterMillis": 2082585600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "smeltr leader certificate authority"
+    },
+    "entry": "leader",
     "errors": [],
-    "names": [],
+    "names": [
+      "leader.example.com"
+    ],
     "ok": true,
     "restartRequired": false,
-    "rotation": null,
-    "served": null,
-    "servingTls": false,
+    "rotation": {
+      "deadlineMillis": 1767312000000,
+      "incoming": {
+        "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+        "names": [],
+        "notAfterMillis": 1798761600000,
+        "notBeforeMillis": 1767222000000,
+        "subject": "smeltr leader certificate authority"
+      },
+      "installs": "nextKey",
+      "latestDeadlineMillis": 1798761600000,
+      "notFollowing": [],
+      "source": "own",
+      "startedMillis": 1767225600000,
+      "workers": [
+        {
+          "holdsIncoming": false,
+          "id": "worker-1"
+        }
+      ]
+    },
+    "served": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [
+        "leader.example.com"
+      ],
+      "notAfterMillis": 2082585600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "leader.example.com"
+    },
+    "servingTls": true,
     "source": "own",
     "supplied": false,
     "unserved": null,
@@ -1261,7 +1434,15 @@
     "ok": true,
     "records": 1
   },
+  "POST /api/areas/:area/sources/:id/mark": {
+    "errors": [],
+    "ok": true
+  },
   "POST /api/areas/:area/sources/:id/reset-history": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/areas/:area/sources/:id/senders/mark": {
     "errors": [],
     "ok": true
   },
@@ -1330,6 +1511,10 @@
     "ok": true
   },
   "POST /api/branches/:name/open": {
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/branches/:name/overwrite": {
     "errors": [],
     "ok": true
   },
@@ -1417,6 +1602,10 @@
       "waitingOn": [],
       "workers": []
     },
+    "errors": [],
+    "ok": true
+  },
+  "POST /api/certificates": {
     "errors": [],
     "ok": true
   },
@@ -1540,6 +1729,157 @@
     "errors": [],
     "ok": true
   },
+  "POST /api/settings/alerts/test": {
+    "errors": [],
+    "host": "hooks.example.org",
+    "ok": true,
+    "status": 202
+  },
+  "POST /api/settings/encryption-key/regenerate": {
+    "errors": [],
+    "keyId": "3b47dd3c7c5252e5",
+    "ok": true,
+    "path": "/var/lib/smeltr/keys/sealing.key",
+    "state": "held",
+    "unopenable": [
+      {
+        "kind": "certificate",
+        "label": "collector",
+        "name": "collector"
+      }
+    ]
+  },
+  "POST /api/settings/git-remote/sync": {
+    "errors": [],
+    "ok": true,
+    "settings": {
+      "approvePushes": true,
+      "maxPollSeconds": 86400,
+      "minPollSeconds": 10,
+      "pollSeconds": 60,
+      "sync": {
+        "failure": null,
+        "remoteHead": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+        "syncedAt": 1767225600000
+      },
+      "tokenSet": false,
+      "url": "https://git.example.org/config.git",
+      "user": ""
+    }
+  },
+  "POST /api/settings/tls/acme/order": {
+    "authority": "",
+    "challenge": "http-01",
+    "cloudflareTokenSet": false,
+    "contact": "",
+    "directory": "https://ca.example.org/directory",
+    "dnsProvider": "cloudflare",
+    "eabHmacSet": false,
+    "eabKeyId": "",
+    "enabled": true,
+    "errors": [],
+    "httpPort": 80,
+    "keyType": "p384",
+    "lastAttemptMillis": null,
+    "lastError": null,
+    "names": [
+      "leader.example.com"
+    ],
+    "notAfterMillis": null,
+    "ok": true,
+    "orderWithinSecs": {
+      "dns-01": 900,
+      "http-01": 120,
+      "tls-alpn-01": 120
+    },
+    "ordering": {
+      "sinceMillis": 1767225600000,
+      "step": "account"
+    },
+    "renewAfterMillis": null
+  },
+  "POST /api/settings/tls/rotation": {
+    "authority": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [],
+      "notAfterMillis": 2082585600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "smeltr leader certificate authority"
+    },
+    "entry": "leader",
+    "errors": [],
+    "names": [
+      "leader.example.com"
+    ],
+    "ok": true,
+    "restartRequired": false,
+    "rotation": {
+      "deadlineMillis": 1767312000000,
+      "incoming": {
+        "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+        "names": [],
+        "notAfterMillis": 1798761600000,
+        "notBeforeMillis": 1767222000000,
+        "subject": "smeltr leader certificate authority"
+      },
+      "installs": "nextKey",
+      "latestDeadlineMillis": 1798761600000,
+      "notFollowing": [],
+      "source": "own",
+      "startedMillis": 1767225600000,
+      "workers": [
+        {
+          "holdsIncoming": false,
+          "id": "worker-1"
+        }
+      ]
+    },
+    "served": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [
+        "leader.example.com"
+      ],
+      "notAfterMillis": 2082585600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "leader.example.com"
+    },
+    "servingTls": true,
+    "source": "own",
+    "supplied": false,
+    "unserved": null,
+    "workerName": null
+  },
+  "POST /api/settings/tls/rotation/cutover": {
+    "authority": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [],
+      "notAfterMillis": 1798761600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "smeltr leader certificate authority"
+    },
+    "entry": "leader",
+    "errors": [],
+    "names": [
+      "leader.example.com"
+    ],
+    "ok": true,
+    "restartRequired": false,
+    "rotation": null,
+    "served": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [
+        "leader.example.com"
+      ],
+      "notAfterMillis": 1798761600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "leader.example.com"
+    },
+    "servingTls": true,
+    "source": "own",
+    "supplied": false,
+    "unserved": null,
+    "workerName": null
+  },
   "POST /api/worker-groups": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
@@ -1558,6 +1898,11 @@
     "ok": true
   },
   "PUT /api/areas/:area/destinations": {
+    "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+    "errors": [],
+    "ok": true
+  },
+  "PUT /api/areas/:area/files/*path": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true
@@ -1637,6 +1982,23 @@
     "name": "readers",
     "ok": true
   },
+  "PUT /api/settings/agent": {
+    "errors": [],
+    "ok": true,
+    "settings": {
+      "apiKeySet": true,
+      "contextTokens": 1000000,
+      "enabled": true,
+      "endpoint": "https://model.example.org",
+      "instructions": "",
+      "keepDays": 90,
+      "model": "claude-opus-5-5",
+      "provider": "anthropic",
+      "sites": [
+        "docs.example.com"
+      ]
+    }
+  },
   "PUT /api/settings/alerts/channels": {
     "errors": [],
     "ok": true,
@@ -1704,6 +2066,24 @@
       ]
     }
   },
+  "PUT /api/settings/git-remote": {
+    "errors": [],
+    "ok": true,
+    "settings": {
+      "approvePushes": true,
+      "maxPollSeconds": 86400,
+      "minPollSeconds": 10,
+      "pollSeconds": 60,
+      "sync": {
+        "failure": null,
+        "remoteHead": null,
+        "syncedAt": null
+      },
+      "tokenSet": false,
+      "url": "https://git.example.org/config.git",
+      "user": ""
+    }
+  },
   "PUT /api/settings/log-levels": {
     "classes": [
       "sources"
@@ -1720,6 +2100,18 @@
       "acme"
     ]
   },
+  "PUT /api/settings/oidc": {
+    "errors": [],
+    "ok": true,
+    "settings": {
+      "clientId": "smeltr",
+      "clientSecretSet": true,
+      "enabled": true,
+      "groupsClaim": "groups",
+      "issuer": "https://id.example.org",
+      "redirectUri": "https://leader.example.com/api/auth/oidc/callback"
+    }
+  },
   "PUT /api/settings/sessions": {
     "absoluteSeconds": 28800,
     "errors": [],
@@ -1727,6 +2119,116 @@
     "maxSeconds": 2592000,
     "minSeconds": 120,
     "ok": true
+  },
+  "PUT /api/settings/tls": {
+    "authority": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [],
+      "notAfterMillis": 2082585600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "smeltr leader certificate authority"
+    },
+    "entry": "leader",
+    "errors": [],
+    "names": [
+      "leader.example.com"
+    ],
+    "ok": true,
+    "restartRequired": false,
+    "rotation": null,
+    "served": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [
+        "leader.example.com"
+      ],
+      "notAfterMillis": 2082585600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "leader.example.com"
+    },
+    "servingTls": true,
+    "source": "own",
+    "supplied": false,
+    "unserved": null,
+    "workerName": null
+  },
+  "PUT /api/settings/tls/acme": {
+    "authority": "",
+    "challenge": "http-01",
+    "cloudflareTokenSet": false,
+    "contact": "",
+    "directory": "https://ca.example.org/directory",
+    "dnsProvider": "cloudflare",
+    "eabHmacSet": false,
+    "eabKeyId": "",
+    "enabled": true,
+    "errors": [],
+    "httpPort": 80,
+    "keyType": "p384",
+    "lastAttemptMillis": null,
+    "lastError": null,
+    "names": [
+      "leader.example.com"
+    ],
+    "notAfterMillis": null,
+    "ok": true,
+    "orderWithinSecs": {
+      "dns-01": 900,
+      "http-01": 120,
+      "tls-alpn-01": 120
+    },
+    "ordering": null,
+    "renewAfterMillis": null
+  },
+  "PUT /api/settings/tls/rotation/deadline": {
+    "authority": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [],
+      "notAfterMillis": 2082585600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "smeltr leader certificate authority"
+    },
+    "entry": "leader",
+    "errors": [],
+    "names": [
+      "leader.example.com"
+    ],
+    "ok": true,
+    "restartRequired": false,
+    "rotation": {
+      "deadlineMillis": 1767398400000,
+      "incoming": {
+        "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+        "names": [],
+        "notAfterMillis": 1798761600000,
+        "notBeforeMillis": 1767222000000,
+        "subject": "smeltr leader certificate authority"
+      },
+      "installs": "nextKey",
+      "latestDeadlineMillis": 1798761600000,
+      "notFollowing": [],
+      "source": "own",
+      "startedMillis": 1767225600000,
+      "workers": [
+        {
+          "holdsIncoming": false,
+          "id": "worker-1"
+        }
+      ]
+    },
+    "served": {
+      "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
+      "names": [
+        "leader.example.com"
+      ],
+      "notAfterMillis": 2082585600000,
+      "notBeforeMillis": 1767222000000,
+      "subject": "leader.example.com"
+    },
+    "servingTls": true,
+    "source": "own",
+    "supplied": false,
+    "unserved": null,
+    "workerName": null
   },
   "PUT /api/settings/updates": {
     "errors": [],

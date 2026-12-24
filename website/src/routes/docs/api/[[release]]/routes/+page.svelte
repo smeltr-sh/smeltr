@@ -78,12 +78,10 @@
     version: '2',
   };
   const leader = 'https://leader.example.com';
-  function examplePath(op: Operation) {
-    return (
-      op.path.replace(/[:*](\w+)/g, (_, key: string) => ids[key]) + (op.query ? '?' + op.query : '')
-    );
+  function examplePath(op: Operation, query = op.query) {
+    return op.path.replace(/[:*](\w+)/g, (_, key: string) => ids[key]) + (query ? '?' + query : '');
   }
-  function command(op: Operation) {
+  function command(op: Operation, query = op.query) {
     const args = ['curl --fail-with-body -sS'];
     if (op.method !== 'GET') args.push('-X ' + op.method);
     if (op.path.startsWith('/api/auth/')) {
@@ -98,7 +96,7 @@
     if (op.answers) args.push("-F 'answers={}'");
     if (op.body !== undefined) args.push('--json @request.json');
     if (op.format === 'zip') args.push('-o export.zip');
-    args.push('"' + leader + examplePath(op) + '"');
+    args.push('"' + leader + examplePath(op, query) + '"');
     return args.join(' \\\n  ');
   }
   function related(op: Operation) {
@@ -229,7 +227,7 @@
                 ></pre>
               {#if op.nextPart}
                 <p><strong>Example request for the next part</strong></p>
-                <pre><code>{command({ ...op, query: op.nextPart.query })}</code></pre>
+                <pre><code>{command(op, op.nextPart.query)}</code></pre>
                 <p><strong>Example success response for the next part</strong></p>
                 <pre><code
                     >{JSON.stringify(
