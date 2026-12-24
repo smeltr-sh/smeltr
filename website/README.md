@@ -63,7 +63,7 @@ integration website_reference_tests::`.
 
 Each docs page has a Markdown twin beside it, `/docs/x.md` for `/docs/x`, and
 `/llms.txt` lists them, for language models. A release's API reference has a twin
-too, which `/llms.txt` leaves out. `npm run build` writes them from the
+too, and `/llms.txt` says how to find it. `npm run build` writes them from the
 prerendered pages (`scripts/docs-markdown.js`). The leader's docs panel and AI agent read the
 same Markdown, from `leader-docs/docs.json`, which the build writes too and
 the binary embeds.

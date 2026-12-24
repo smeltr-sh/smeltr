@@ -57,7 +57,7 @@ for (const [path, operations] of Object.entries(openapi.paths))
         throw Error('No default shown for ' + field + ' of ' + method.toUpperCase() + ' ' + path);
     }
   }
-// What the API reference opens, by the release asked for and the operation linked to.
+// What the API reference opens when its address names no release, by the operation linked to.
 const added = slug(current[0]);
 const older = current.slice(1);
 for (const [linked, opens] of [
