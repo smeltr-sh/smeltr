@@ -398,9 +398,12 @@ fn spawn_reader(
             source.tap_raw(shared.captures.raw_tap(&config.name));
             Ok(source)
         };
-        let listens = kind.listens();
+        let receiver = match kind {
+            crate::io::settings::SourceKind::Receiver(receiver) => Some(receiver.clone()),
+            _ => None,
+        };
         Box::new(move || {
-            open().inspect_err(|_: &IoError| listens.into_iter().for_each(crate::io::receiver::refuse_senders))
+            open().inspect_err(|_: &IoError| receiver.iter().for_each(crate::io::receiver::refuse_senders))
         })
     };
     let source = match kind.single_worker() {

@@ -87,7 +87,7 @@
             "prs": [1799]
           },
           {
-            "text": "Alerts and log filters on `commit_unreadable`, `restoring`, `restore_refused` or `restart_refused`: remove them. Workers no longer log these types. A certificate's new version is now logged as `arrived` in the class `secrets`. Before, it was logged as `renewed` in the class `certificates`. Update alerts and log filters that match it.",
+            "text": "Alerts and log filters on `restoring`, `restore_refused` or `restart_refused`, or on the `restored` field of `deployed`: remove them. Workers no longer log these. A commit that a worker cannot read is now logged as `commit_refused`. Before, it was logged as `commit_unreadable`. Update alerts and log filters that match it. A worker now logs a certificate's new version as `arrived` in the class `secrets`. Before, the worker logged it as `renewed` in the class `certificates`. The leader still logs `renewed` when it renews a certificate. Update worker alerts and log filters that match the old type.",
             "prs": [1799]
           },
           {
@@ -510,7 +510,7 @@
             "prs": [1799]
           },
           {
-            "text": "When you deploy a configuration with errors, the confirmation now names each source and destination that will stop, and each worker group that will keep its old configuration.",
+            "text": "When you deploy a configuration with errors, the confirmation now names each source and destination that will not run, and each worker group that will keep its old configuration.",
             "prs": [1799]
           },
           {

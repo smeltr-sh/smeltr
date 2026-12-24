@@ -313,7 +313,7 @@ test('approving a change with an error in a pipeline says its sources will stop'
     .getByRole('button', { name: 'Continue' })
     .click();
   const anyway = admin.getByRole('dialog', { name: 'deploy anyway' });
-  await expect(anyway).toContainText('Until you deploy a fix, these will stop: source web.');
+  await expect(anyway).toContainText('Until you deploy a fix, these will not run: source web.');
   await admin.screenshot({ path: test.info().outputPath('approve-uncompiled.png') });
   await anyway.getByRole('button', { name: 'Cancel' }).click();
   expect(await branchNames(api)).toContain('uncompiled');

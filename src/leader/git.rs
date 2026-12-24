@@ -2061,7 +2061,7 @@ pub fn problems_at(repo_path: &Path, tree: &str) -> Result<Vec<DeployProblem>, G
                     problems.push(DeployProblem {
                         why: format!("{}.", errors.into_iter().collect::<Vec<_>>().join("; ")),
                         effect: format!(
-                            "Worker group {group} will run the new configuration. Until you deploy a fix, these will stop: {}.",
+                            "Worker group {group} will run the new configuration. Until you deploy a fix, these will not run: {}.",
                             stopped.join(", ")
                         ),
                         group: group.clone(),
@@ -5155,7 +5155,7 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].group, "west");
         assert!(found[0].why.contains("nope"), "{found:?}");
-        assert!(found[0].effect.ends_with("these will stop: source m."), "{found:?}");
+        assert!(found[0].effect.ends_with("these will not run: source m."), "{found:?}");
         std::fs::remove_dir_all(&data).ok();
     }
 
