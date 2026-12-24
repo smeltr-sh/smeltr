@@ -18166,7 +18166,7 @@
     },
     "/api/areas/{area}/lookups": {
       "put": {
-        "description": "Name a work branch in `branch`. Main cannot be edited directly. Send every table that the area should have; any omitted tables will be removed. Start from `config.lookupTables` in `GET /api/areas/{area}`. To replace the rows of a `csv` table, send the file's whole text in `contents`. For a new `csv` table, also set `path` to an empty string. To use a file you uploaded, set `path` to the path that `POST /api/areas/{area}/lookups/upload` returns.",
+        "description": "Name a work branch in `branch`. Main cannot be edited directly. Send every table that the area should have; any omitted tables will be removed. Start from `config.lookupTables` in `GET /api/areas/{area}`. To replace the rows of a `csv` table, send the entire file text in `contents`. For a new `csv` table, also set `path` to an empty string. To use a file you uploaded, set `path` to the path that `POST /api/areas/{area}/lookups/upload` returns.",
         "parameters": [
           {
             "in": "path",
