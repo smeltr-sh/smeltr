@@ -329,7 +329,7 @@ pub struct Metadata {
     pub(crate) created_time: Option<i64>,
     #[serde(default)]
     pub(crate) configuration: BTreeMap<String, String>,
-    /// Fields this writer does not know, carried as they are.
+    /// Fields this writer does not know, carried as they are. A Parquet checkpoint is read without them.
     #[serde(flatten)]
     pub(crate) rest: Map<String, Value>,
 }

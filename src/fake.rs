@@ -1,4 +1,4 @@
-//! In-memory sources and destinations for tests.
+//! In-memory sources and destinations for tests, and a git host.
 //!
 //! Test-only: the crate's unit tests reach it as `crate::fake`, and `tests/harness` compiles this same file as its
 //! own `fake`. The module that holds it must have `io`, `plan` and `sync` as its own items, as the crate root does and
@@ -611,4 +611,55 @@ impl Destination for FakeDestination {
     fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
         Ok(std::mem::take(&mut self.0.lock().ready))
     }
+}
+
+/// git's own `http-backend`, taking pushes, as a git host runs it: its status, headers and body.
+pub fn git_http_backend(
+    repo: &std::path::Path,
+    path: &str,
+    method: &str,
+    query: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    use std::io::Write;
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["-c", "http.receivepack=true", "http-backend"])
+        .env("GIT_PROJECT_ROOT", repo.parent().unwrap())
+        .env("GIT_HTTP_EXPORT_ALL", "1")
+        .env(
+            "PATH_INFO",
+            format!("/{}/{path}", repo.file_name().unwrap().to_string_lossy()),
+        )
+        .env("REQUEST_METHOD", method)
+        .env("QUERY_STRING", query)
+        .env("CONTENT_LENGTH", body.len().to_string())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    if let Some(content_type) = content_type {
+        cmd.env("CONTENT_TYPE", content_type);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let body = body.to_vec();
+    // On its own thread: the backend can fill its stdout before it has read all of stdin.
+    let writer = std::thread::spawn(move || stdin.write_all(&body));
+    let out = child.wait_with_output().unwrap().stdout;
+    let _ = writer.join();
+    let split = out.windows(4).position(|w| w == b"\r\n\r\n").map(|i| (i, i + 4));
+    let (head, start) = split
+        .or_else(|| out.windows(2).position(|w| w == b"\n\n").map(|i| (i, i + 2)))
+        .expect("http-backend writes its headers");
+    let mut status = 200;
+    let mut headers = Vec::new();
+    for line in String::from_utf8_lossy(&out[..head]).lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        match name.trim().eq_ignore_ascii_case("status") {
+            true => status = value.trim()[..3].parse().unwrap(),
+            false => headers.push((name.trim().to_string(), value.trim().to_string())),
+        }
+    }
+    (status, headers, out[start..].to_vec())
 }

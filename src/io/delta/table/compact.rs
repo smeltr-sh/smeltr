@@ -261,17 +261,14 @@ impl DeltaMaintainer {
 }
 
 /// Whether the `maintenance` run rewrites the file that the add action `add` adds, for the rows the file has lost
-/// (`compact::worn`). The statistics that give its number of rows are JSON text or, in a checkpoint, a struct. That
-/// number includes deleted rows
+/// (`compact::worn`). The file's statistics give its number of rows, including the deleted rows
 /// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#per-file-statistics).
 pub(super) fn worn(maintenance: Maintenance, add: &Value) -> bool {
     let Some(deleted) = add["deletionVector"]["cardinality"].as_i64() else {
         return false;
     };
-    let text: Option<Value> = (add["stats"].as_str()).and_then(|stats| serde_json::from_str(stats).ok());
-    let rows = &text.as_ref().unwrap_or(&add["stats_parsed"])["numRecords"];
-    rows.as_i64()
-        .is_some_and(|rows| compact::worn(maintenance, deleted, rows))
+    let stats: Option<Value> = (add["stats"].as_str()).and_then(|stats| serde_json::from_str(stats).ok());
+    (stats.and_then(|stats| stats["numRecords"].as_i64())).is_some_and(|rows| compact::worn(maintenance, deleted, rows))
 }
 
 /// Returns the materialized row id and row commit version columns of the table `snapshot` shows, by physical name, when
