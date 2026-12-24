@@ -546,6 +546,11 @@ impl<K> Opened<'_, K> {
         // At most the input's size, because no more rows are live than it has.
         (u128::from(self.input.size) * u128::from(live) / u128::from(rows)) as u64
     }
+
+    /// The most memory that reading the input could still need, beyond what it holds.
+    fn unheld(&self) -> usize {
+        self.live.batches.most_bytes().saturating_sub(self.held.bytes())
+    }
 }
 
 impl Rewrite<'_> {
@@ -579,9 +584,14 @@ impl Rewrite<'_> {
                 None => self.new_file(writer())?,
             };
             let row_group_full = file.write(batch, &mut file_held)?;
+            // The rows may take more bytes than in the inputs, so the last file of the split has a limit too.
+            let most = match (files.len() as u64) + 1 < most_files {
+                true => file_bytes,
+                false => 2 * self.target,
+            };
             let full = match file.writer.is_sorted() {
                 true => row_group_full,
-                false => file.writer.bytes_written() as u64 >= file_bytes && files.len() as u64 + 1 < most_files,
+                false => file.writer.bytes_written() as u64 >= most,
             };
             match full {
                 true => files.push(file.finish()?),
@@ -635,7 +645,7 @@ impl Rewrite<'_> {
     /// could ever hold. It asks for that memory in one request. Err when that memory is not free now.
     fn open<K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>>(
         &self,
-        inputs: impl Iterator<Item = Result<(Input, K), String>>,
+        mut inputs: impl Iterator<Item = Result<(Input, K), String>>,
         writer: &FileWriter,
     ) -> Result<(Vec<Opened<'_, K>>, MemoryGrant), String> {
         let memory = &self.objects.memory;
@@ -647,37 +657,37 @@ impl Rewrite<'_> {
             None => (memory.largest() as u64).min(MOST_DEFAULT_CLUSTER_BYTES),
         }
         .max(self.target);
+        let room = || memory.largest().saturating_sub(memory.held());
         let mut needed = file_holds;
         let mut opened: Vec<Opened<K>> = Vec::new();
         let mut live_bytes = 0;
-        for input in inputs {
+        while opened.len() < 2 || (live_bytes < cluster_bytes && needed <= room()) {
+            let Some(input) = inputs.next() else {
+                break;
+            };
             let (input, kept) = input?;
             let mut held = memory.grant();
             let hold = &mut |bytes| held.resize(bytes);
             let live = self.reading(&input, &kept, MERGED_ROWS).open(self.objects, hold)?;
-            let more = live.batches.most_bytes().saturating_sub(held.bytes());
-            if opened.len() >= 2
-                && (live_bytes >= cluster_bytes || needed + more > memory.largest().saturating_sub(memory.held()))
-            {
-                break;
-            }
-            needed += more;
             let input = Opened {
                 input,
                 kept,
                 live,
                 held,
             };
+            needed += input.unheld();
             live_bytes += input.live_bytes();
             opened.push(input);
         }
+        while opened.len() > 2 && needed > room() {
+            needed -= opened.pop().map_or(0, |input| input.unheld());
+        }
         let mut planned = memory.grant();
         // Two files are merged even where the most they could use can never fit. Then each takes what it uses.
-        if needed <= memory.largest().saturating_sub(memory.held()) {
+        if needed <= room() {
             planned.take_more(needed)?;
             for input in &mut opened {
-                let more = input.live.batches.most_bytes().saturating_sub(input.held.bytes());
-                input.held.join(planned.split(more));
+                input.held.join(planned.split(input.unheld()));
             }
         }
         Ok((opened, planned))
@@ -2012,8 +2022,93 @@ mod tests {
             assert!(cluster < inputs.len());
             let (written, opened) = try_cluster_of(&objects, &inputs, target, set).unwrap();
             assert_eq!(written.inputs, cluster, "{set:?} with files of {target}");
-            assert_eq!(opened, cluster + 1, "no more is read than is merged");
+            assert_eq!(opened, cluster, "no more is read than is merged");
         }
+    }
+
+    #[test]
+    fn no_file_of_a_merge_grows_far_past_the_target_when_its_rows_take_more_bytes_than_in_the_inputs() {
+        let objects = objects();
+        // Consecutive numbers take almost no bytes as differences, and the merge writes them whole.
+        let options = parquet::file::properties::WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_encoding(parquet::basic::Encoding::DELTA_BINARY_PACKED)
+            .build();
+        let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
+        let inputs: Vec<Input> = (0..4)
+            .map(|at| {
+                let numbers = Int64Array::from_iter_values(at * 1_000_000..(at + 1) * 1_000_000);
+                let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(numbers)]).unwrap();
+                let mut bytes = Vec::new();
+                let mut writer =
+                    parquet::arrow::ArrowWriter::try_new(&mut bytes, schema.clone(), Some(options.clone())).unwrap();
+                writer.write(&batch).unwrap();
+                writer.close().unwrap();
+                put_bytes(&objects, &format!("t/{at}.parquet"), bytes)
+            })
+            .collect();
+        let target = 2 << 20;
+        assert!(inputs.iter().map(|input| input.size).sum::<u64>() < target);
+        let (written, _) = merge_of(&objects, &inputs, target);
+        assert_eq!(written.files.iter().map(|file| file.rows).sum::<u64>(), 4_000_000);
+        assert!(written.bytes > 6 * target, "{} bytes", written.bytes);
+        // A file ends with the row group that fills it, of about 1 MiB.
+        let largest = written.files.iter().map(|file| file.size).max().unwrap();
+        assert!(largest < 2 * target + (2 << 20), "{largest} bytes");
+    }
+
+    #[test]
+    fn a_merge_leaves_out_files_whose_deletes_left_no_memory_for_them() {
+        const BANK: usize = 64 << 20;
+        /// Merges the first `count` of `inputs`. Reading the last one's deletes takes `deletes` bytes, which stay held.
+        /// Returns how many files the merge took, and what it held as it began to write, but for the deletes.
+        fn merged(inputs: &[Input], objects: &Objects, count: usize, deletes: usize) -> (usize, usize) {
+            let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
+            let sorter = Sorter::new(&crate::io::sort::tests::ascending(1, &["v"]), &schema).unwrap();
+            let rewrite = Rewrite {
+                objects,
+                beside: &inputs[0].path,
+                schema: &schema,
+                by: &By::Name {
+                    initial: HashMap::new(),
+                },
+                sorter: Some(&sorter),
+                target: BANK as u64,
+                sorted_file_cluster_bytes: None,
+                subject: "lake",
+            };
+            let codec = crate::io::settings::Compression::Snappy.into();
+            let row_groups = RowGroups {
+                bytes: 1 << 20,
+                uncompressed: false,
+            };
+            let held = std::cell::Cell::new(0);
+            let writer = || {
+                held.set(objects.memory.held());
+                FileWriter::of_table(schema.clone(), &codec, &[], None, row_groups)
+            };
+            let mut deletes_held = objects.memory.grant();
+            let reading = all(&inputs[..count]).enumerate().map(|(at, input)| {
+                if at == count - 1 {
+                    deletes_held.resize(deletes)?;
+                }
+                input
+            });
+            let written = rewrite.write(reading, writer, Ok).unwrap();
+            (written.inputs, held.get() - deletes)
+        }
+        let objects = Objects {
+            memory: crate::memory_bank::MemoryBank::new(BANK).open(0),
+            ..objects()
+        };
+        let inputs = sorted_numbers(&objects, 5, 200_000);
+        let (_, two) = merged(&inputs, &objects, 2, 0);
+        let (all, four) = merged(&inputs, &objects, 4, 0);
+        assert_eq!(all, 4);
+        // The fifth file's deletes leave room for more than two files, and for fewer than four.
+        let (taken, held) = merged(&inputs, &objects, 5, BANK - (two + 2 * four) / 3);
+        assert_eq!(taken, 3);
+        assert!(two < held && held < four, "the merge took its whole need first");
     }
 
     #[test]
