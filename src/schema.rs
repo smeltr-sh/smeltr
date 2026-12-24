@@ -475,7 +475,7 @@ pub(crate) fn check(schemas: &[Arc<Schema>], record: &DataType) -> Vec<Finding> 
 }
 
 /// A field a schema requires or recommends that the record lacks, as a pipeline's author is shown it.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct Missing {
     /// The field's path, as the pipeline editor shows it.
     pub path: String,

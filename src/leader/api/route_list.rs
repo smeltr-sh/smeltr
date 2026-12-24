@@ -144,9 +144,9 @@ pub(crate) trait Described<Args> {
 
 macro_rules! described {
     ($($arg:ident)*) => {
-        impl<F, Answering, Answer: Shaped, $($arg: Shaped),*> Described<($($arg,)*)> for F
+        impl<Handling, Answering, Answer: Shaped, $($arg: Shaped),*> Described<($($arg,)*)> for Handling
         where
-            F: Fn($($arg),*) -> Answering,
+            Handling: Fn($($arg),*) -> Answering,
             Answering: Future<Output = Answer>,
         {
             fn shapes(types: &mut Types) -> Shapes {
@@ -163,6 +163,7 @@ described!(A B);
 described!(A B C);
 described!(A B C D);
 described!(A B C D E);
+described!(A B C D E F);
 
 /// One route on the list.
 pub(crate) struct Listed {
@@ -296,9 +297,10 @@ pub(crate) fn for_agent(list: &[Listed]) -> Vec<agent::Route> {
             Some(query) => format!("Query: {}.", in_short(query, &types.requests)),
             None => "No query.".to_string(),
         };
-        let body = shapes
-            .body
-            .map(|body| format!("{{ {} }}", in_short(&body, &types.requests)));
+        let body = shapes.body.map(|body| match body.get("items") {
+            Some(_) => in_short(&body, &types.requests),
+            None => format!("{{ {} }}", in_short(&body, &types.requests)),
+        });
         let said = format!("{}. {}", operation.summary, operation.note);
         described.push(agent::Route {
             method: operation.method.as_str().to_string().leak(),
@@ -317,6 +319,12 @@ fn in_short(object: &Schema, types: &SchemaGenerator) -> String {
         let form = |form: &Value| in_short(form.try_into().expect("a schema's forms are schemas"), types);
         return forms.iter().map(form).collect::<Vec<_>>().join(" or ");
     }
+    if let Some(item) = object.get("items") {
+        let name = item["$ref"].as_str().and_then(|path| path.rsplit('/').next());
+        let item = name.and_then(|name| types.definitions().get(name)).unwrap_or(item);
+        let item = item.try_into().expect("a schema's items are a schema");
+        return format!("{{ {} }}[]", in_short(item, types));
+    }
     let field = |(name, schema): (String, Value)| {
         let optional = if requires(object, &name) { "" } else { "?" };
         // A null default says only that the field may be left out.
@@ -324,7 +332,16 @@ fn in_short(object: &Schema, types: &SchemaGenerator) -> String {
         let default = default.map(|default| format!(" = {default}")).unwrap_or_default();
         format!("{name}{optional}: {}{default}", type_in_short(&schema, types))
     };
-    fields(object).into_iter().map(field).collect::<Vec<_>>().join(", ")
+    let mut every: Vec<_> = fields(object).into_iter().map(field).collect();
+    // The `...` stands for the fields each kind of object has of its own.
+    let kinds = object.get("oneOf").and_then(Value::as_array).into_iter().flatten();
+    let kinds: Vec<_> = kinds
+        .map(|kind| kind["properties"]["type"]["const"].to_string())
+        .collect();
+    if !kinds.is_empty() {
+        every.push(format!("type: {}, ...", kinds.join("|")));
+    }
+    every.join(", ")
 }
 
 /// A type's values where it is a choice of a few, or else its name.
@@ -529,6 +546,11 @@ mod tests {
         assert_eq!(pipeline["x-smeltr-query"], "branch: string");
         let body = pipeline["x-smeltr-body"].as_str().unwrap();
         assert!(body.contains("steps?: Step[] = []"), "{body}");
+        // A list's items are written out, with the kinds an item may be.
+        assert_eq!(
+            paths["/api/areas/{area}/lookups"]["put"]["x-smeltr-body"],
+            "{ contents?: string, fields?: Field[], id: string, type: \"csv\"|\"inline\"|\"mmdb\", ... }[]"
+        );
         // An undo takes one of two forms.
         let undo = paths["/api/areas/{area}/undo"]["post"]["x-smeltr-body"]
             .as_str()

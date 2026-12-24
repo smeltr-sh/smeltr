@@ -7,7 +7,7 @@ use crate::io::settings::IcebergTable;
 use serde::{Deserialize, Serialize};
 
 /// Where an Iceberg table is, and how its catalog is signed in to.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct IcebergTableDto {
     /// The catalog's base address, before `/v1`.
@@ -183,7 +183,7 @@ impl IcebergTableDto {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct IcebergDestinationDto {
     #[serde(flatten)]

@@ -17,18 +17,6 @@ const UNLISTED: &[Route] = &[
     // -- config --
     Route {
         method: "GET",
-        path: "/api/areas/{area}",
-        what: "The whole bundle of one area on a branch, and the commit it was read at. Query: branch, at.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/areas/{area}/unreadable",
-        what: "Files in the area that do not parse, each with why and whether it can be deleted. Query: branch, at.",
-        body: "",
-    },
-    Route {
-        method: "GET",
         path: "/api/areas/{area}/files/{*path}",
         what: "One file's raw text and commit, by its path within the area. GET .../unreadable answers each file's full repository path: drop the leading shared/ or groups/<id>/. Query: branch.",
         body: "",
@@ -46,34 +34,10 @@ const UNLISTED: &[Route] = &[
         body: "",
     },
     Route {
-        method: "PUT",
-        path: "/api/areas/{area}/destinations",
-        what: "Replace the area's whole destinations list on a branch. Query: branch.",
-        body: "DestinationDto[] (each { id, exceptions?, type, ...kind fields }, as GET /api/areas/{area} returns them)",
-    },
-    Route {
         method: "POST",
         path: "/api/preview/certificate",
         what: "Describe the certificates in a PEM (subject, expiry, fingerprint). No query.",
         body: "{ pem: string }",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/areas/{area}/sources-and-routes",
-        what: "Replace any of the area's sources list, its routes list and, in a group, its `exceptions` setting, in one commit on a branch. A part left out stays as it is; give at least one. `exceptions: null` restores the built-in answers, and `shared` takes no `exceptions`. Query: branch.",
-        body: "{ sources?: SourceDto[] (each { id, type, ...kind fields }, as GET /api/areas/{area} returns sources), routes?: { id, source, condition?, pipeline, deliver?: { when?, to: string[] }[], exceptions?: OnException }[], exceptions?: { categories?: {[k]: answer}, kinds?: {[k]: answer}, tagField?: string } | null }",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/areas/{area}/grok-patterns",
-        what: "Replace the area's named grok patterns on a branch. Query: branch.",
-        body: "{ id: string, pattern: string }[]",
-    },
-    Route {
-        method: "POST",
-        path: "/api/areas/{area}/preview/schema-import",
-        what: "A schema imported by a pipeline: pipeline of config run over the records of an uploaded file, cut where lineBreaker breaks it or a record per line, each row it writes a field. Query: branch.",
-        body: "{ config: string, pipeline: string, id: string, title?: string, text: string, lineBreaker?: string }",
     },
     Route {
         method: "POST",
@@ -92,30 +56,6 @@ const UNLISTED: &[Route] = &[
         path: "/api/preview/schema-export",
         what: "A schema written in an export format: a JSON Schema document, or an Elasticsearch index's mapping. No query.",
         body: "{ schema: { id, title?, description?, fields: { field, type, required?, description?, example?, elasticsearch? }[] }, format: \"json-schema\" | \"elasticsearch\" }",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/areas/{area}/schemas",
-        what: "Replace the area's schemas on a branch: each a table of fields, a dotted path and a type each. Query: branch.",
-        body: "{ id, title?, description?, fields: { field, type, required?, description? }[] }[]",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/areas/{area}/lookups",
-        what: "Replace the area's lookup tables on a branch; a CSV table may carry its file's new text. Query: branch.",
-        body: "({ id, type: 'csv', path, delimiter } | { id, type: 'inline', headers, rows } | { id, type: 'mmdb', path }) & { contents?: string }[]",
-    },
-    Route {
-        method: "POST",
-        path: "/api/areas/{area}/preview/pipeline",
-        what: "Run a draft bundle's pipeline over a saved sample or a held capture and show the rows; with `dictionary: true`, also the pipeline's dictionary (large). Nothing is written. Query: branch.",
-        body: "{ config: string (bundle JSON as a string), pipeline?: id, sample?: id, capture?: string (a held capture's session id, in place of sample), show_internal?: bool, dictionary?: bool, test?: id (compare the rows with this test, over its own sample: `verdict`) }",
-    },
-    Route {
-        method: "POST",
-        path: "/api/areas/{area}/preview/routes",
-        what: "Route a saved sample or a held capture through a draft bundle's routes and pipelines; nothing is written. Query: branch.",
-        body: "{ config: string (bundle JSON as a string), sample?: id, capture?: string (a held capture's session id, in place of sample), source?: string (the source the records stand for, where the sample or capture names none) }",
     },
     Route {
         method: "POST",
@@ -276,24 +216,6 @@ const UNLISTED: &[Route] = &[
         body: "{ group, source?: id (the source the records stand for), records: object[] (each shaped as in a sample's `records`) }",
     },
     // -- lookups --
-    Route {
-        method: "GET",
-        path: "/api/areas/{area}/lookups/file",
-        what: "A CSV lookup file's text and commit (path must be under lookups/). Query: branch, path, at.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/areas/{area}/lookups/mmdb",
-        what: "What an MMDB lookup file says about itself, and the record for ip when given. Query: branch, path, ip, at.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/areas/{area}/lookups/columns",
-        what: "The columns a lookup step can read from a lookup file: a CSV's header row, or the paths an MMDB file's records give a value at, and in `guessed` the type each one's values are guessed to have. Query: branch, path, type (csv | mmdb), delimiter (csv, default ','), at.",
-        body: "",
-    },
     // -- tests --
     Route {
         method: "GET",
@@ -735,23 +657,9 @@ mod tests {
         "POST /api/agent/conversations/{id}/stop",
         "GET /api/agent/models",
         "GET /api/agent/web-page",
-        "GET /api/areas/{area}",
-        "PUT /api/areas/{area}/destinations",
         "DELETE /api/areas/{area}/files/{*path}",
         "GET /api/areas/{area}/files/{*path}",
         "PUT /api/areas/{area}/files/{*path}",
-        "PUT /api/areas/{area}/grok-patterns",
-        "PUT /api/areas/{area}/lookups",
-        "GET /api/areas/{area}/lookups/columns",
-        "GET /api/areas/{area}/lookups/file",
-        "GET /api/areas/{area}/lookups/mmdb",
-        "POST /api/areas/{area}/lookups/upload",
-        "POST /api/areas/{area}/preview/pipeline",
-        "POST /api/areas/{area}/preview/routes",
-        "POST /api/areas/{area}/preview/schema-import",
-        "PUT /api/areas/{area}/schemas",
-        "PUT /api/areas/{area}/sources-and-routes",
-        "GET /api/areas/{area}/unreadable",
         "POST /api/auth/login",
         "GET /api/auth/oidc",
         "GET /api/auth/oidc/callback",
