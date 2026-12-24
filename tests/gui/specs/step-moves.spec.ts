@@ -233,6 +233,34 @@ test('a press that moves before it is held, or a drag Esc ends, moves nothing', 
   expect(await onScreen(page)).toBe(outline(START()));
 });
 
+test('a drag goes on when a link comes under the place it was pressed', async ({
+  admin: page,
+  api,
+  leader,
+}) => {
+  await arrange(page, api, leader);
+  const badge = (await page.locator('#step-b > .card-head .type-badge').boundingBox())!;
+  const from = { x: badge.x + badge.width / 2, y: badge.y + badge.height / 2 };
+  await page.mouse.move(from.x, from.y);
+  await page.mouse.down();
+  await expect(page.locator('.carried-chip').first()).toBeVisible();
+  // As a scroll does, which moves the page under a pointer that has not moved yet.
+  await page.evaluate(({ x, y }) => {
+    const link = document.createElement('a');
+    link.href = '#/admin';
+    link.textContent = 'Admin';
+    link.style.cssText = `position: fixed; left: ${x - 20}px; top: ${y - 10}px; z-index: 1000`;
+    document.body.append(link);
+  }, from);
+  await aim(
+    page,
+    () => gapPoint(page, { owner: null }, 4),
+    (at) => page.mouse.move(at.x, at.y, { steps: 8 }),
+  );
+  await page.mouse.up();
+  await expect.poll(() => onScreen(page)).toBe(dropped('b', { owner: null }, 4));
+});
+
 test('a step dragged to the edge of the steps scrolls them toward a gap out of sight', async ({
   admin: page,
   api,

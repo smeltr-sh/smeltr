@@ -241,8 +241,9 @@
       size.
     </li>
     <li>
-      <strong>Daily check.</strong> A partition qualifies if it has at least two small files, even if
-      their combined size is below the target.
+      <strong>Daily check.</strong> A partition qualifies if it has at least two small files, even
+      if their combined size is below the target. One small file is enough if it is not in the
+      table’s current <a href="#sort-order">sort order</a>.
     </li>
   </ul>
   <p>
@@ -306,15 +307,18 @@
   </p>
   <ul>
     <li>Smeltr sorts each new file.</li>
-    <li>Sorting uses more worker CPU.</li>
+    <li>
+      Check that your workers have CPU to spare before you set or change the sort order. The next
+      daily compaction sorts every small file that is not in the new order.
+    </li>
     <li>
       Keep <code>maintainTable</code> on, or have another tool compact the files. Smeltr sorts each
       file in memory, which makes the files smaller. <a href="#maintenance">Compaction</a> then merges
       them into larger sorted files.
     </li>
     <li>
-      Compaction does not sort files that are not in the table’s current sort order, such as files
-      written before you set or changed it. To sort them, rewrite them with your query engine.
+      To sort full-size files that are not in the current order, rewrite them with your query
+      engine. Compaction leaves them as they are.
     </li>
   </ul>
   <h2 id="bloom-filters">Bloom filters</h2>
@@ -328,6 +332,14 @@
     table. Name a nested column by its path, such as <code>source.ip</code>.
   </p>
   <pre><code>{@html highlight('__destination.bloomFilters = ["src_ip", "dst_ip"];')}</code></pre>
+  <p>
+    The pipeline editor can suggest columns. Open a pipeline that a route sends to this destination,
+    and choose a sample in which at least 20 records hold the field. The suggestion appears below
+    the steps when the field's values are IP addresses, or single words that differ in at least half
+    of the records, such as user names. To hide it, set
+    <code>__destination.bloomFilters</code> yourself. For no filters, set it to
+    <code>[] as array&lt;str&gt;</code>.
+  </p>
   <ul>
     <li>When Smeltr creates a table, it adds the filters that its first records name.</li>
     <li>
@@ -352,8 +364,8 @@
     </li>
     <li>
       Each filter also uses up to that much of the worker's memory in each file it has open. With
-      several filters and many partitions, a table can get more, smaller files. To avoid that, name
-      fewer columns or lower the limit.
+      several filters and many partitions, Smeltr may close files early to free memory. The files
+      are then smaller. To avoid that, name fewer columns or lower the limit.
     </li>
   </ul>
   <h2 id="distinct-value-counts">Distinct-value counts</h2>

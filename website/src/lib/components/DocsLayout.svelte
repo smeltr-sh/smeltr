@@ -17,11 +17,13 @@
     sections,
     entries = [],
     searchable = true,
+    indexed = searchable,
     children,
   }: {
     sections: { id: string; title: string }[];
     entries?: { id: string; title: string; summary: string }[];
     searchable?: boolean;
+    indexed?: boolean;
     children: Snippet;
   } = $props();
   let query = $state('');
@@ -113,8 +115,9 @@
   </aside>
   <div
     class="docs-content"
-    data-pagefind-body={searchable ? '' : undefined}
-    data-pagefind-filter={searchable ? 'kind:docs' : undefined}
+    data-markdown-body={searchable ? '' : undefined}
+    data-pagefind-body={indexed ? '' : undefined}
+    data-pagefind-filter={indexed ? 'kind:docs' : undefined}
     use:copyButtons
   >
     {@render children()}

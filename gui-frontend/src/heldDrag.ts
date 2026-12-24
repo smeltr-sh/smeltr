@@ -112,6 +112,7 @@ function pickUp(start: Point, drag: Drag) {
     removeEventListener('pointerup', up);
     removeEventListener('pointercancel', cancel);
     removeEventListener('keydown', key, true);
+    removeEventListener('dragstart', swallow, true);
     setTimeout(() => removeEventListener('click', swallow, true));
     root.removeProperty('user-select');
     root.removeProperty('-webkit-user-select');
@@ -129,6 +130,8 @@ function pickUp(start: Point, drag: Drag) {
   addEventListener('pointercancel', cancel);
   addEventListener('keydown', key, true);
   addEventListener('click', swallow, true);
+  // A link that scrolls under the pressed pointer would start a drag of its own, which cancels this one.
+  addEventListener('dragstart', swallow, true);
   // The press that picked the thing up would select the text it is dragged over.
   getSelection()?.removeAllRanges();
   const root = document.documentElement.style;

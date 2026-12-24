@@ -9,23 +9,21 @@
     { id: 'deployment', title: 'Review and deployment' },
     { id: 'preview', title: 'Samples and previews' },
   ];
-  import operations from '#lib/operator-api.json';
-  import { listed } from '#lib/openapi.ts';
-  import { afterNavigate } from '$app/navigation';
+  import { opening, slug, type Operation } from '#lib/api-reference.ts';
+  import { afterNavigate, goto } from '$app/navigation';
   import { tick } from 'svelte';
 
-  const catalog = operations.map((op) => ({ ...op, ...listed(op.method, op.path) }));
-  type Operation = (typeof catalog)[number];
+  let { data } = $props();
   const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
-  const slug = (op: Operation) =>
-    op.method.toLowerCase() + op.path.slice(4).replace(/[:*]/g, '').replaceAll('/', '-');
-  const entries = catalog.map((op) => ({
-    ...op,
-    id: slug(op),
-    search: [op.method, op.path, op.summary, op.access, op.query, op.schema, op.note]
-      .join(' ')
-      .toLowerCase(),
-  }));
+  const entries = $derived(
+    data.operations.map((op) => ({
+      ...op,
+      id: slug(op),
+      search: [op.method, op.path, op.summary, op.access, op.query, op.schema, op.note]
+        .join(' ')
+        .toLowerCase(),
+    })),
+  );
   let method = $state('');
   let query = $state('');
   let ready = $state(false);
@@ -58,7 +56,13 @@
       requestAnimationFrame(() => panel.scrollIntoView({ block: 'start' }));
     }
   }
+  function open(release: string, hash = '') {
+    return goto(`/docs/api/${release}/routes${hash}`, { replace: !data.release, reset: false });
+  }
   afterNavigate(() => {
+    // The site's search and permalinks can link to an operation the newest release does not have yet.
+    if (!data.release)
+      return open(opening(location.hash.slice(1), data.choices[0], data.newest), location.hash);
     ready = true;
     void reveal();
   });
@@ -120,6 +124,7 @@
   title="API reference"
   description="Search Smeltr operator API methods, permissions, parameters and examples."
   sections={groups}
+  indexed={!data.release}
 >
   <h1>API reference</h1>
   <p>
@@ -137,6 +142,12 @@
   </p>
   {#if ready}
     <div class="filters" data-pagefind-ignore>
+      <label
+        >Release<select value={data.release} onchange={(event) => open(event.currentTarget.value)}
+          >{#each data.choices as version (version)}<option value={version}>{version}</option
+            >{/each}</select
+        ></label
+      >
       <label
         >Search operations<input
           type="search"
@@ -171,6 +182,7 @@
         </summary>
         <div class="detail">
           <p>
+            {#if data.release}<strong>Release</strong> · {data.release} ·{/if}
             <strong>Access</strong> · {op.access} ·
             <a href={'#' + op.id} aria-label={'Permanent link to ' + op.method + ' ' + op.path}
               >Permalink</a
@@ -248,7 +260,7 @@
     font-size: 0.88rem;
     font-weight: 600;
   }
-  label:first-child {
+  label:has(input) {
     flex: 1 1 14rem;
     min-width: 0;
   }

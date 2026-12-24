@@ -16,6 +16,7 @@ function answer(over: Partial<ConnectionsResponse>): ConnectionsResponse {
     downstream: [],
     groups: ['network'],
     drawnIn: [],
+    iceberg: false,
     ...over,
   };
 }

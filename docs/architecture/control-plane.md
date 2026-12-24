@@ -154,12 +154,21 @@ table open, and only the assigned worker maintains it, on a thread of its own:
 - Once a day, it also removes the table's orphan files, and rewrites any
   partition's small files once there are two.
 
-An Iceberg table can have a sort order. Every file the destination writes to it
-is sorted, so its rows are sorted once, when they are written. When Smeltr
-cannot sort by the order, it writes the files unsorted. The rewrite of sorted
-files merges them, which keeps the order without sorting again. Files not in the
-table's sort order (such as files written before the order was set, or left
-unsorted by another writer) are compacted separately and stay unsorted.
+An Iceberg table can have a sort order. Smeltr sorts each file as it writes it,
+so its rows are sorted only once. When Smeltr cannot sort by the order, it
+writes the files unsorted. Compacting sorted files merges them, which keeps the
+order without sorting again.
+
+Small files not in the table's sort order (such as files written before the
+order was set, or left unsorted by another writer) are sorted during compaction.
+The daily run does this even if a partition has only one small file. A later run
+merges the sorted files. Full-size files are never rewritten, so they stay
+unsorted.
+
+One commit to an Iceberg table can replace small files in many partitions. The
+run commits each time its new files add up to the target file size. This keeps
+the number of commits low for a table with many partitions. If a worker stops,
+it loses only the work done since its last commit.
 
 Each run reads the table again, and changes nothing in a table this writer does
 not support. The other writers' commits go ahead as before. A table's
