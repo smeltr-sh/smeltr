@@ -803,6 +803,13 @@ mod tests {
             assert!(egress.abs_diff(maintenance) <= 1, "{egress} and {maintenance}");
         }
         assert_eq!(split(["", ""], &[2]).1, 0, "neither table is delivered to");
+        let signed = |name: &str| format!(r#", "signingName": "{name}", "region": "us-east-1""#);
+        assert_eq!(
+            split([off, &signed("s3tables")], &[0, 1, 2]),
+            all,
+            "S3 Tables maintains its tables itself"
+        );
+        assert_ne!(split([off, &signed("glue")], &[0, 1, 2]), all);
     }
 
     /// A destination's reserve is one batch, whatever its kind.
