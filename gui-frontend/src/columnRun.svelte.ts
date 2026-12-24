@@ -8,6 +8,9 @@ import type { SourceDto, SqlColumn, SqlVerdict } from './api';
 /** How many rows it reads. */
 export const RUN_ROWS = 20;
 
+/** How long a read may take, in seconds: the longest the leader allows a capture. */
+const RUN_SECS = 300;
+
 /** What a read answered. */
 export interface Ran extends ReadOn {
   verdict?: SqlVerdict;
@@ -27,7 +30,7 @@ export class ColumnRun extends WorkerRead {
 
   /** `found` gives the columns to show of those read, and takes them into the source. */
   constructor(name: string, found: (columns: SqlColumn[]) => SqlColumn[]) {
-    super(name, (status, on) => {
+    super(name, RUN_SECS, (status, on) => {
       if (!status.sql) return false;
       const columns = found(status.sql.columns);
       this.columns = columns;
