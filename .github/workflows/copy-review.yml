@@ -24,7 +24,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash' }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-helium' }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -45,7 +45,7 @@ jobs:
           repo = os.environ["REPO"]
           pr = os.environ["PR_NUMBER"]
           head_sha = os.environ["HEAD_SHA"]
-          model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+          model = os.environ["GEMINI_MODEL"].strip()
           marker = f"<!-- copy-review:{head_sha} -->"
 
           # Skip if we already commented on this exact commit.
@@ -118,7 +118,6 @@ jobs:
 
           payload = json.dumps({
               "contents": [{"parts": [{"text": prompt}]}],
-              "generationConfig": {"temperature": 0.2},
           }).encode("utf-8")
 
           url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
