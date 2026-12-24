@@ -137,13 +137,13 @@ pub(crate) struct Supervisor {
 const ASSIGNMENT_RETRY_MIN: Duration = Duration::from_secs(5);
 const ASSIGNMENT_RETRY_MAX: Duration = Duration::from_secs(300);
 
-/// What the leader last sent of a setting the runtime keeps too, whole on every answer, and whether the running
-/// runtime has it.
+/// What the leader last sent of a setting the runtime keeps too, whole on every answer, and what the running runtime
+/// was last told of it: `None` for one that has just started.
 #[derive(Default)]
-pub(crate) struct Relayed<T>(Mutex<(T, bool)>);
+pub(crate) struct Relayed<T>(Mutex<(T, Option<T>)>);
 
 impl<T: Clone + PartialEq> Relayed<T> {
-    fn held(&self) -> crate::sync::MutexGuard<'_, (T, bool)> {
+    fn held(&self) -> crate::sync::MutexGuard<'_, (T, Option<T>)> {
         self.0.lock()
     }
 
@@ -153,13 +153,13 @@ impl<T: Clone + PartialEq> Relayed<T> {
         if held.0 == *value {
             return false;
         }
-        *held = (value.clone(), false);
+        held.0 = value.clone();
         true
     }
 
     /// A runtime has started, which holds nothing yet.
     fn restarted(&self) {
-        self.held().1 = false;
+        self.held().1 = None;
     }
 
     /// Hand the running runtime what was kept, with `send`, when it does not have it. Returns whether the control pipe
@@ -173,14 +173,14 @@ impl<T: Clone + PartialEq> Relayed<T> {
         let Some(handle) = running else { return false };
         let value = {
             let held = self.held();
-            if held.1 {
+            if held.1.as_ref() == Some(&held.0) {
                 return false;
             }
             held.0.clone()
         };
-        match send(handle, value) {
+        match send(handle, value.clone()) {
             Ok(()) => {
-                self.held().1 = true;
+                self.held().1 = Some(value);
                 false
             }
             Err(e) => {
@@ -260,7 +260,7 @@ impl Assignments {
         granted: &[heartbeat::SourceKey],
         applied: u64,
         now: Instant,
-    ) -> Option<Vec<(heartbeat::Assignment, Offer)>> {
+    ) -> Option<Vec<(assigned::Granted, Offer)>> {
         let listed = |key: &heartbeat::SourceKey| self.listed.iter().any(|h| &h.key == key);
         let mut due = self.listed.len() != self.told.len()
             || self.listed.iter().any(|h| !self.told.contains_key(&h.key))
@@ -277,7 +277,11 @@ impl Assignments {
                     Some(_) => Offer::Grant,
                 };
                 due |= offer == Offer::Grant;
-                (assignment.clone(), offer)
+                let granted = assigned::Granted {
+                    assignment: assignment.clone(),
+                    ledger_file: None,
+                };
+                (granted, offer)
             })
             .collect();
         due.then_some(planned)
@@ -1704,12 +1708,7 @@ impl Supervisor {
                     supervising.incarnation = Some(s.incarnation);
                     supervising.listens = validated.listening;
                 }
-                // It has nothing assigned yet. Its first turn tells it what the leader assigns here, each ledger
-                // fetched afresh: the last runtime's reports have moved them since.
-                self.assignments.lock().restarted();
-                self.log_levels.restarted();
-                self.sender_fields.restarted();
-                self.tables.restarted();
+                self.runtime_started();
                 self.represent(s, commit);
                 // What the runtime that started names and nothing else: a version it does not quote is of no
                 // further use here, and a worker that kept everything it had ever been sent would hold a
@@ -2150,6 +2149,17 @@ impl Supervisor {
         wedged
     }
 
+    /// A runtime has started, which has been told nothing yet. Its first turn tells it what the leader assigns here,
+    /// each ledger fetched afresh: the last runtime's reports have moved them since.
+    fn runtime_started(&self) {
+        self.assignments.lock().restarted();
+        self.log_levels.restarted();
+        self.sender_fields.restarted();
+        self.tables.restarted();
+        // The last runtime is gone, so nothing will read a ledger it left.
+        let _ = std::fs::remove_dir_all(self.ledgers());
+    }
+
     /// Tell the running runtime which single-worker sources are assigned to it, when that has changed or a grant it did
     /// not make is due again ([`Assignments::plan`]). A frame that grants a source waits for a thread of its own to
     /// fetch its ledger, and is sent on the first turn after; one that grants none goes at once.
@@ -2181,21 +2191,10 @@ impl Supervisor {
                         return false;
                     };
                     if plan.iter().any(|(_, offer)| *offer == Offer::Grant) {
-                        assignments.fetching = Some(assignments.epoch);
-                        self.fetch_ledgers(assignments.epoch, plan);
+                        assignments.fetching = self.fetch_ledgers(assignments.epoch, plan);
                         return false;
                     }
-                    plan.into_iter()
-                        .map(|(assignment, offer)| {
-                            (
-                                assigned::Granted {
-                                    assignment,
-                                    ledger_file: None,
-                                },
-                                offer,
-                            )
-                        })
-                        .collect()
+                    plan
                 }
             };
             assignments.seq += 1;
@@ -2320,56 +2319,55 @@ impl Supervisor {
     /// Fetch the ledger of each source `plan` grants, on a thread of its own, and leave the frame for the deployer.
     /// A ledger that could not be fetched leaves its source kept rather than granted, and so offered again after its
     /// backoff. A frame whose epoch has moved on by the time it is ready is thrown away with its files.
-    fn fetch_ledgers(&self, epoch: u64, plan: Vec<(heartbeat::Assignment, Offer)>) {
+    ///
+    /// Returns the epoch it fetches for, or `None` when the thread did not start. The caller holds the lock on
+    /// `assignments`, so this takes none.
+    fn fetch_ledgers(&self, epoch: u64, mut plan: Vec<(assigned::Granted, Offer)>) -> Option<u64> {
         let assignments = self.assignments.clone();
         let client = self.client.lock().clone();
-        let dir = self.config.state_dir.join("ledgers");
-        let spawned =
-            std::thread::Builder::new()
-                .name("smeltr-ledger-fetch".to_string())
-                .spawn(move || {
-                    let frame: Vec<(assigned::Granted, Offer)> = plan
-                    .into_iter()
-                    .map(|(assignment, offer)| {
-                        if offer == Offer::Keep {
-                            return (assigned::Granted { assignment, ledger_file: None }, offer);
-                        }
-                        match fetch_ledger(&client, &dir, &assignment.key, epoch) {
-                            Ok(file) => (assigned::Granted { assignment, ledger_file: Some(file) }, offer),
-                            Err(e) => {
-                                tracing::warn!(
-                                    name: "ledger_not_fetched", target: "deploy",
-                                    subject = %assignment.key.source,
-                                    error = %e,
-                                    "could not fetch the ledger of a source the leader assigns to this worker, so it \
-                                     is not read until it is fetched"
-                                );
-                                // Offered all the same, so the backoff counts this try.
-                                (assigned::Granted { assignment, ledger_file: None }, offer)
-                            }
-                        }
-                    })
-                    .collect();
-                    let mut assigned = assignments.lock();
-                    if assigned.fetching == Some(epoch) {
-                        assigned.fetching = None;
+        let dir = self.ledgers();
+        let spawned = std::thread::Builder::new()
+            .name("smeltr-ledger-fetch".to_string())
+            .spawn(move || {
+                for (granted, _) in plan.iter_mut().filter(|(_, offer)| *offer == Offer::Grant) {
+                    match fetch_ledger(&client, &dir, &granted.assignment.key, epoch) {
+                        Ok(file) => granted.ledger_file = Some(file),
+                        // Offered all the same, so the backoff counts this try.
+                        Err(e) => tracing::warn!(
+                            name: "ledger_not_fetched", target: "deploy",
+                            subject = %granted.assignment.key.source,
+                            error = %e,
+                            "could not fetch the ledger of a source the leader assigns to this worker, so it is not \
+                             read until it is fetched"
+                        ),
                     }
-                    if assigned.epoch == epoch {
-                        assigned.fetched = Some((epoch, frame));
-                    } else {
-                        for (granted, _) in frame {
-                            granted.discard_ledger();
-                        }
+                }
+                let mut assigned = assignments.lock();
+                if assigned.fetching == Some(epoch) {
+                    assigned.fetching = None;
+                }
+                if assigned.epoch == epoch {
+                    assigned.fetched = Some((epoch, plan));
+                } else {
+                    for (granted, _) in plan {
+                        granted.discard_ledger();
                     }
-                });
+                }
+            });
         if let Err(e) = spawned {
             tracing::warn!(
                 name: "ledger_fetch_not_started", target: "deploy",
                 error = %e,
                 "could not start the thread that fetches ledgers, so the sources waiting on one are not read yet"
             );
-            self.assignments.lock().fetching = None;
+            return None;
         }
+        Some(epoch)
+    }
+
+    /// The folder ledgers are fetched into for the runtime to read.
+    fn ledgers(&self) -> PathBuf {
+        self.config.state_dir.join("ledgers")
     }
 
     /// Hand the leader whatever captures a runtime finished. They arrive on the runtime's pipe and leave on the
@@ -4131,8 +4129,8 @@ mod tests {
             listed: vec![assignment_of("a", "c1")],
             ..Default::default()
         };
-        let offers = |plan: Option<Vec<(heartbeat::Assignment, Offer)>>| {
-            plan.map(|p| p.into_iter().map(|(h, o)| (h.key.source, o)).collect::<Vec<_>>())
+        let offers = |plan: Option<Vec<(assigned::Granted, Offer)>>| {
+            plan.map(|p| (p.into_iter().map(|(g, o)| (g.assignment.key.source, o))).collect::<Vec<_>>())
         };
         assert_eq!(
             offers(assignments.plan(&[], 0, t0)),
@@ -4290,9 +4288,27 @@ mod tests {
             frames(2)[1],
             r#"{"kind":"log_levels","levels":{"overrides":[{"service":"kafka","level":"trace"}]}}"#
         );
-        supervisor.log_levels.restarted();
+        supervisor.runtime_started();
         assert!(!supervisor.route_log_levels(Some(&mut handle)));
         assert_eq!(frames(3).len(), 3, "a runtime that restarted is told again");
+    }
+
+    /// A setting that arrives while the one before it is being sent is sent too.
+    #[test]
+    fn a_setting_that_changes_while_it_is_sent_is_sent_again() {
+        static SETTING: Relayed<u32> = Relayed(Mutex::new((1, None)));
+        static SENT: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        fn send(_: &mut child::RuntimeHandle, value: u32) -> std::io::Result<()> {
+            SENT.lock().push(value);
+            // The leader's next answer, heard before the send returns.
+            SETTING.follow(&2);
+            Ok(())
+        }
+        let mut handle = dead_pipe_runtime(&Arc::new(child::RuntimeInbox::default()));
+        for _ in 0..3 {
+            assert!(!SETTING.route(Some(&mut handle), send, "the setting"));
+        }
+        assert_eq!(*SENT.lock(), [1, 2]);
     }
 
     #[test]
@@ -4327,7 +4343,7 @@ mod tests {
             frames(2)[1],
             r#"{"kind":"tables","tables":[{"destination":"lake","place":"s3://b/t/"}]}"#
         );
-        supervisor.tables.restarted();
+        supervisor.runtime_started();
         assert!(!supervisor.route_tables(Some(&mut handle)));
         assert_eq!(frames(3).len(), 3, "a runtime that restarted is told again");
     }
@@ -4970,9 +4986,12 @@ mod tests {
             frames[0]
         );
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        let ledgers = || std::fs::read_dir(supervisor.ledgers()).map_or(0, Iterator::count);
+        assert_eq!(ledgers(), 1, "the ledger is not where the runtime reads it from");
 
         // The same answer, heard again by a runtime that has just started.
-        supervisor.assignments.lock().restarted();
+        supervisor.runtime_started();
+        assert_eq!(ledgers(), 0, "a ledger the last runtime never read outlived it");
         supervisor.follow_assignments(vec![assignment_of("a", "c1")]);
         let frames = routed_until(&supervisor, &mut handle, &file, 2);
         assert!(
@@ -4981,6 +5000,67 @@ mod tests {
             frames[1]
         );
         assert_eq!(fetches.load(Ordering::SeqCst), 2, "the regrant fetched no ledger");
+    }
+
+    /// A worker that cannot start the thread that fetches ledgers offers the source again on a later turn. The limit
+    /// on memory that stops the thread is the whole process's, so this test needs a process of its own, as nextest
+    /// gives it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_ledger_fetch_that_cannot_start_is_tried_again() {
+        /// Less than a thread's stack, and enough for what else runs here to allocate.
+        const LEFT: u64 = 1 << 20;
+        let limit_memory = |soft: Option<u64>| {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `limit` is a valid `rlimit` for the call to fill.
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut limit) }, 0);
+            limit.rlim_cur = soft.unwrap_or(limit.rlim_max);
+            // SAFETY: `limit` is a valid `rlimit`.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) }, 0);
+        };
+        let dir = temp_dir("ledger-fetch-not-started");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("frames");
+        let mut handle = recording_runtime(&file, &Arc::new(child::RuntimeInbox::default()));
+        let supervisor = supervisor_for(dir.join("supervisor"));
+        supervisor.follow_assignments(vec![assignment_of("a", "c1")]);
+
+        // Freed at once, for the allocator to hand out again while the limit lets it take no more.
+        let set_aside = || drop(std::hint::black_box(vec![1u8; 4 << 20]));
+        let (routed, turn) = std::sync::mpsc::channel();
+        let (ready, is_ready) = std::sync::mpsc::channel();
+        let (limited, go) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            set_aside();
+            ready.send(()).unwrap();
+            go.recv().unwrap();
+            let wedged = supervisor.route_assignments(Some(&mut handle));
+            routed.send((wedged, supervisor, handle)).ok();
+        });
+        is_ready.recv().unwrap();
+        set_aside();
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let held = (status.lines().find_map(|l| l.strip_prefix("VmSize:")))
+            .and_then(|l| l.trim().strip_suffix(" kB")?.parse::<u64>().ok())
+            .expect("the memory this process has");
+        limit_memory(Some(held * 1024 + LEFT));
+        // A thread that ended leaves its stack for the next one, so those are taken first.
+        while std::thread::Builder::new().spawn(std::thread::park).is_ok() {}
+        limited.send(()).unwrap();
+        let turn = turn.recv_timeout(RUNTIME_WRITES_WITHIN);
+        limit_memory(None);
+
+        let (wedged, supervisor, mut handle) = turn.expect("the turn deadlocked");
+        assert!(!wedged);
+        assert_eq!(
+            supervisor.assignments.lock().fetching,
+            None,
+            "a fetch that never started is waited for"
+        );
+        routed_until(&supervisor, &mut handle, &file, 1);
     }
 
     /// Returns a supervisor that trusts no authority yet, with its git copy of the leader's roots at the path
