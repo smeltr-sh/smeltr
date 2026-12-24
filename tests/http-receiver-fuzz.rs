@@ -25,6 +25,7 @@ use smeltr::plan::fields::SourceMeta;
 use crate::harness::check_decoded;
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::port;
 use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls};
 
 /// One receiver's settings, as an operator could save them.
@@ -65,7 +66,7 @@ const PATHS: &[(&str, &str)] = &[
 
 fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
     let (listen, connect) = receiver::random_addresses(rng, ipv6);
-    let port = receiver::free_port(connect);
+    let port = port::free_port(connect);
     let tls = receiver::random_tls(rng);
     let tokens = receiver::random_tokens(rng, tls, |rng, i| format!("tok{i}-{:x}", rng.next_u64()));
     let framing = match rng.chance(2) {

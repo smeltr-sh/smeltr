@@ -32,7 +32,7 @@ fn kafka_metrics() -> smeltr::metrics::MetricsHandle {
     smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "test")
 }
 
-use crate::harness::receiver::{free_loopback, free_port};
+use crate::harness::port::{free_loopback, free_port};
 use crate::harness::{wait_for, wait_until};
 use crate::live;
 

@@ -17,7 +17,7 @@ use smeltr::io::settings::{
 use smeltr::io::{Source, build_source};
 
 use crate::certs::Authority;
-use crate::harness::receiver::free_loopback;
+use crate::harness::port::free_loopback;
 
 /// One thing a tap was offered, owned.
 #[derive(Clone, Debug)]

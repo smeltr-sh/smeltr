@@ -21,7 +21,7 @@ use smeltr::plan::fields::{Placement, SourceMeta};
 use smeltr::plan::output::{run_to_json, run_to_json_marked};
 
 use crate::harness;
-use crate::harness::receiver::free_loopback;
+use crate::harness::port::free_loopback;
 
 #[derive(serde::Deserialize)]
 struct Reference {
