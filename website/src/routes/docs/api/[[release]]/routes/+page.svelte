@@ -57,7 +57,7 @@
     }
   }
   function open(release: string, hash = '') {
-    return goto(`/docs/api/routes/${release}${hash}`, { replace: !data.release, reset: false });
+    return goto(`/docs/api/${release}/routes${hash}`, { replace: !data.release, reset: false });
   }
   afterNavigate(() => {
     // The site's search and permalinks can link to an operation the newest release does not have yet.

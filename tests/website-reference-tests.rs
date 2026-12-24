@@ -2604,7 +2604,7 @@ fn every_docs_link_has_its_page_and_heading() {
             links += 1;
             let folder = site.join(&found[1][1..]);
             let page = std::fs::read_to_string(folder.join("+page.svelte"))
-                .or_else(|_| std::fs::read_to_string(folder.join("[[release]]/+page.svelte")))
+                .or_else(|_| std::fs::read_to_string(folder.with_file_name("[[release]]/routes/+page.svelte")))
                 .unwrap_or_else(|e| panic!("{}: {e}", &found[0]));
             if let Some(id) = found.get(2) {
                 let heading = format!("id=\"{}\"", id.as_str());
