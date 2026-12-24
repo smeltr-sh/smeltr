@@ -223,6 +223,20 @@ pub enum AnswerDto {
 
 const ANSWER_LABELS: [&str; 4] = ["ignore", "tag", "drop", "block"];
 
+impl schemars::JsonSchema for AnswerDto {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Answer".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let to = serde_json::json!({ "type": "array", "items": { "type": "string" } });
+        schemars::json_schema!({ "anyOf": [
+            { "enum": ANSWER_LABELS },
+            { "type": "object", "properties": { "deliver": to }, "required": ["deliver"] },
+        ] })
+    }
+}
+
 impl Serialize for AnswerDto {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;

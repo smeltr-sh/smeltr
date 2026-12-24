@@ -23,7 +23,7 @@ use axum::extract::Path as AxPath;
 use axum::extract::{FromRequestParts, RawPathParams};
 use axum::extract::{Query, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 use crate::config_file::{
@@ -81,11 +81,26 @@ impl Scope {
     }
 }
 
-pub(crate) fn base_commit(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get(BASE_COMMIT_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
+/// The commit the editor read, as a save's headers give it.
+pub(crate) struct BaseCommit(pub Option<String>);
+
+impl<S: Send + Sync> FromRequestParts<S> for BaseCommit {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        let named = parts.headers.get(BASE_COMMIT_HEADER);
+        Ok(BaseCommit(named.and_then(|v| v.to_str().ok()).map(str::to_string)))
+    }
+}
+
+impl Shaped for BaseCommit {
+    fn shape(_types: &mut Types, shapes: &mut Shapes) {
+        shapes.header = Some(BASE_COMMIT_HEADER);
+        // A save that names no branch goes to `main`, and is refused.
+        if let Some(query) = &mut shapes.query {
+            query.insert("required".into(), serde_json::json!(["branch"]));
+        }
+    }
 }
 
 /// Where a request writes: the area in its path, the branch its query names and the commit its headers say the
@@ -113,10 +128,11 @@ impl<S: Send + Sync> FromRequestParts<S> for Addressed {
         let Query(q) = Query::<BranchQuery>::from_request_parts(parts, state)
             .await
             .map_err(IntoResponse::into_response)?;
+        let Ok(BaseCommit(base)) = BaseCommit::from_request_parts(parts, state).await;
         Ok(Addressed {
             area,
             branch: q.name().to_string(),
-            base: base_commit(&parts.headers),
+            base,
         })
     }
 }
@@ -124,7 +140,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Addressed {
 impl Shaped for Addressed {
     fn shape(types: &mut Types, shapes: &mut Shapes) {
         Query::<BranchQuery>::shape(types, shapes);
-        shapes.header = Some(BASE_COMMIT_HEADER);
+        BaseCommit::shape(types, shapes);
     }
 }
 

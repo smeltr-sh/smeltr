@@ -84,7 +84,21 @@ impl<T> Shaped for Path<T> {}
 
 impl<T: JsonSchema> Shaped for Query<T> {
     fn shape(types: &mut Types, shapes: &mut Shapes) {
-        shapes.query = Some(shape::<T>(&mut types.requests));
+        let mut query = shape::<T>(&mut types.requests);
+        // A handler may take its query as several types, each with its own fields.
+        if let Some(before) = shapes.query.take() {
+            let mut every = fields(&before);
+            every.extend(fields(&query));
+            query.insert("properties".into(), every.into());
+            let required = |of: &Schema| {
+                of.get("required")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            query.insert("required".into(), [required(&before), required(&query)].concat().into());
+        }
+        shapes.query = Some(query);
     }
 }
 
@@ -131,6 +145,7 @@ described!(A);
 described!(A B);
 described!(A B C);
 described!(A B C D);
+described!(A B C D E);
 
 /// One route on the list.
 pub(crate) struct Listed {
@@ -310,9 +325,14 @@ fn choices(schema: &Value) -> Option<Vec<String>> {
     if let Some(values) = schema["enum"].as_array() {
         return Some(values.iter().map(Value::to_string).collect());
     }
-    // When the code comments on a choice's values, the schema has one entry for each value.
+    // When the code comments on a choice's value, the schema has an entry for that value alone.
     let each = schema["oneOf"].as_array()?.iter();
-    each.map(|one| one.get("const").map(Value::to_string)).collect()
+    let values = each.map(|one| {
+        one.get("const")
+            .map(|value| vec![value.to_string()])
+            .or_else(|| choices(one))
+    });
+    Some(values.collect::<Option<Vec<_>>>()?.concat())
 }
 
 /// `list` as an OpenAPI 3.1 document.
@@ -466,6 +486,14 @@ mod tests {
         assert_eq!(
             paths["/api/enrollment-codes"]["post"]["x-smeltr-body"],
             "groupId?: string = \"\", kind?: \"permanent\"|\"ephemeral\", lifetimeHours?: integer, maxUses?: integer"
+        );
+        let presets = &paths["/api/areas/{area}/sources/{id}/preset"]["put"]["x-smeltr-body"];
+        let values = "\"fast\"|\"sensitive\"|\"balanced\"|\"quiet\"|\"off\"";
+        assert_eq!(presets, &format!("rows?: {values}, senders?: {values}"));
+        // The handler takes the sender and the times as two types.
+        assert_eq!(
+            paths["/api/areas/{area}/sources/{id}/senders/chart"]["get"]["x-smeltr-query"],
+            "field: string, fromMillis: integer, toMillis: integer, value: string, windowMillis?: integer"
         );
         let pipeline = &paths["/api/areas/{area}/pipelines/{id}"]["put"]["x-smeltr-body"];
         assert!(pipeline.as_str().unwrap().contains("steps?: Step[] = []"), "{pipeline}");

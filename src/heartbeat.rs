@@ -988,14 +988,18 @@ pub struct HeartbeatResponse {
 
 /// One source's sender fields as an editor changed them: those it stopped counting, and those it added, which are
 /// counted whatever type their values are.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SenderFields {
     #[serde(default)]
+    #[schemars(skip)]
     pub source: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    // Written by hand: schemars drops the default of a field that serde leaves out when it holds that default.
+    #[schemars(extend("default" = Vec::<String>::new()))]
     pub unchecked: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("default" = Vec::<String>::new()))]
     pub added: Vec<String>,
 }
 
