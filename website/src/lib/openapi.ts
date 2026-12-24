@@ -17,7 +17,7 @@ const paths = openapi.paths as unknown as Record<string, Record<string, Operatio
 
 /** Who may call an operation and its body's fields, or undefined for one not on the route list. */
 export function listed(method: string, path: string) {
-  const operation = paths[path.replace(/[:*](\w+)/g, '{$1}')]?.[method.toLowerCase()];
+  const operation = paths[path]?.[method.toLowerCase()];
   if (!operation) return undefined;
   const body = operation.requestBody?.content['application/json'].schema;
   return { access: operation['x-smeltr-access'], schema: body && fields(body) };

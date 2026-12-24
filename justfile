@@ -539,6 +539,12 @@ signatures: need-rust
 openapi: need-rust
     cargo test --test integration website_reference_tests::the_openapi_file_matches_the_route_list
 
+# The API reference's example responses, written from what a test leader answers.
+[private]
+[env("SMELTR_WRITE_API_EXAMPLES", "1")]
+api-examples: need-rust
+    cargo test --test integration gate_tests::the_references_examples_are_what_a_leader_answers
+
 # The build prerenders every route, so a broken internal link fails here.
 # `npm ci`, as `check-frontend` installs.
 

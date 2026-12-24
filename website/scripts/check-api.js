@@ -2,6 +2,7 @@
 // the unknown-path fallback and the separate worker protocol.
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import catalog from '../src/lib/operator-api.json' with { type: 'json' };
+import examples from '../src/lib/api-examples.json' with { type: 'json' };
 import openapi from '../src/lib/openapi.json' with { type: 'json' };
 import { listed } from '../src/lib/openapi.ts';
 import { current, opening, slug, unreleased } from '../src/lib/api-reference.ts';
@@ -20,9 +21,9 @@ for (const file of ['api.rs', 'api/certificates.rs', 'api/acme.rs']) {
     const route =
       match[1] ?? oidc.match(new RegExp('const ' + match[2] + '[^=]*=\\s*"([^"]+)"'))?.[1];
     if (!route) throw Error('Unknown path constant ' + match[2]);
-    // axum's {id} and {*path} are the reference's :id and *path.
-    const path = route.replace(/\{(\*?)(\w+)\}/g, (_, rest, name) => (rest || ':') + name);
-    if (!path.startsWith('/api/') || path === '/api/*rest') continue;
+    // axum's {*path} is the reference's {path}.
+    const path = route.replace('{*', '{');
+    if (!path.startsWith('/api/') || path === '/api/{rest}') continue;
     // Read only the method chain inside this route, including nested layers.
     let depth = 1,
       end = match[0].length;
@@ -40,6 +41,7 @@ for (const file of ['api.rs', 'api/certificates.rs', 'api/acme.rs']) {
 for (const op of catalog) {
   const name = op.method + ' ' + op.path;
   if (!routed.delete(name)) throw Error('Duplicate or stale API entry: ' + name);
+  if (op.result && examples[name]) throw Error('Two example responses: ' + name);
   // An operation on the leader's route list has its permission from there.
   if (!op.summary || !(listed(op.method, op.path) ?? op).access)
     throw Error('Missing description or permission: ' + name);
