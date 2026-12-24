@@ -79,10 +79,10 @@ end that takes whatever the worker gives it.
   the memory of a host with 15 GB. Not measured at more threads. The Kafka source reads the end of one topic that all
   its rows share; the topic grows to the largest input any row reads. A SQL source reads a table of 1 million rows over
   and over, so its input never runs out. Its query starts again at the first row after the last, and counts the laps in
-  a column of its own. The Delta source and the Iceberg source each have one table, which every benchmark row of that
-  source reads. When a row needs more records than its table has, Trino adds them, with its target file size set to 16
-  MB. Each line in a table starts with a hash and a space, 33 bytes that the row's MB/s does not count. The S3 SQS
-  source reads S3 and SQS at one endpoint, nginx in front of SeaweedFS and ElasticMQ.
+  a column of its own. The Delta and Iceberg sources each use a single table shared by all benchmark rows. When a row
+  needs more records than its table has, Trino adds them, with its target file size set to 16 MB. Each line in a table
+  starts with a hash and a space, 33 bytes that the row's MB/s does not count. The S3 SQS source reads S3 and SQS at
+  one endpoint, nginx in front of SeaweedFS and ElasticMQ.
 - **A receiver row** sends from the harness's host through a relay container to the worker, which delivers to a sink on
   that host. On the shaped link the relay's link is shaped, so each request and its answer cross the link once. The S2S
   receiver takes the lines from 64 forwarders that the harness simulates, each on a connection of its own. They ask for
@@ -90,15 +90,15 @@ end that takes whatever the worker gives it.
   [a forwarder's default](https://help.splunk.com/en/splunk-enterprise/forward-and-process-data/forwarding-and-receiving-data/10.2/perform-advanced-configuration/protect-against-loss-of-in-flight-data).
 - **A destination row** sends to an HTTP receiver on this host, which answers each request once the destination has its
   records, and writes to the destination's service. The Prometheus receiver gives the remote write destination its
-  metric records. The PostgreSQL destination writes to a table whose trigger discards every row, so the row does not
-  time PostgreSQL's disk. Destinations that write files close one every 5 seconds, the least they allow. The GCS
-  destination row finishes each file at 4 MiB, under the 8 MiB at which an upload becomes multipart, because its
-  emulator refuses multipart uploads ([fake-gcs-server#852](https://github.com/fsouza/fake-gcs-server/issues/852)).
-  Its row times no multipart upload, so its rate is not like for like with the S3 and Azure Blob rows, whose files go
-  up to 512 MiB.
+  metric records. The PostgreSQL destination writes to a table with a trigger that discards every row, preventing the
+  test from timing PostgreSQL's disk. Destinations that write files close one every 5 seconds, the least they allow.
+  The GCS destination row finishes each file at 4 MiB, under the 8 MiB at which an upload becomes multipart, because
+  its emulator refuses multipart uploads ([fake-gcs-server#852](https://github.com/fsouza/fake-gcs-server/issues/852)).
+  Because this test doesn't measure multipart uploads, its throughput isn't directly comparable to the S3 and Azure
+  Blob benchmarks, which use files up to 512 MiB.
 - **Cleanup.** When a row ends, whether it succeeds or fails, the harness deletes the topic, bucket, container, queue,
-  directory, table or index that the row made. The Kafka source's shared topic and the Delta and Iceberg sources'
-  shared tables are kept on purpose, so later runs do not seed them again. `just down` deletes them.
+  directory, table or index that the row made. The shared topics and tables for the Kafka, Delta, and Iceberg sources
+  are intentionally kept so later runs do not need to re-seed them. `just down` deletes them.
 - **Services.** A run pauses every live service that none of its rows uses, and unpauses them when it ends, so only the
   services its rows use share the cores the worker is not on. When the next run starts, it unpauses the services that a
   killed run left paused.
