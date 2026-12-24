@@ -4997,7 +4997,10 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   await expect(dialog.getByRole('switch', { name: 'count distinct values' })).toHaveCount(0);
   const maintain = dialog.getByRole('switch', { name: 'maintain table' });
   await expect(maintain).toBeChecked();
+  const cluster = dialog.getByRole('textbox', { name: /^sorted file cluster size/ });
+  await cluster.fill('8 GiB');
   await maintain.click();
+  await expect(cluster).toHaveCount(0);
   const about = dialog.getByRole('button', { name: 'About maintain table', exact: true });
   await about.click();
   await expect(admin.getByText(/another tool\s+maintains the table/)).toBeVisible();
@@ -5218,6 +5221,16 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
   await cluster.fill('8 GiB');
   await cluster.blur();
   await admin.setViewportSize({ width: 1920, height: 1080 });
+  // Only table maintenance merges files, so the field goes with the switch, and its value with it.
+  const maintain = dialog.getByRole('switch', { name: 'maintain table' });
+  await maintain.click();
+  await expect(cluster).toHaveCount(0);
+  await maintain.scrollIntoViewIfNeeded();
+  await admin.screenshot({ path: test.info().outputPath('iceberg-maintain-table-off.png') });
+  await maintain.click();
+  await expect(cluster).toHaveValue('');
+  await cluster.fill('8 GiB');
+  await cluster.blur();
   await cluster.scrollIntoViewIfNeeded();
   await admin.screenshot({ path: test.info().outputPath('iceberg-sorted-file-cluster-size.png') });
   const aboutCluster = dialog.getByRole('button', {

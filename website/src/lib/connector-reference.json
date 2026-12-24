@@ -7729,7 +7729,7 @@
             "type": "size",
             "absent": "the size of the worker's memory for table maintenance, up to 16 GiB",
             "examples": ["8 GiB"],
-            "what": "This has no effect on a table without a [sort order](/docs/destinations/iceberg#sort-order). Raise this so that queries that filter on the table's sort order can skip more files. Smeltr aims to merge this much sorted data at a time. It merges less when memory runs short. A value below the table's target file size counts as the target file size."
+            "what": "This has no effect on a table without a [sort order](/docs/destinations/iceberg#sort-order), or when `maintainTable` is off. Raise this so that queries that filter on a table's sort order can skip more files. Table maintenance aims to merge this much sorted data at a time. It merges less when memory runs short. A value below the table's target file size counts as the target file size."
           },
           {
             "name": "countDistinctValues",
@@ -8119,7 +8119,7 @@
             "type": "size",
             "absent": "the size of the worker's memory for table maintenance, up to 16 GiB",
             "examples": ["8 GiB"],
-            "what": "This has no effect on a Delta table, because Smeltr does not sort its files."
+            "what": "This has no effect on a table without a sort order, or when `maintainTable` is off. Raise this so that queries that filter on a table's sort order can skip more files. Table maintenance aims to merge this much sorted data at a time. It merges less when memory runs short. A value below the table's target file size counts as the target file size."
           },
           {
             "name": "accessKeyId",
