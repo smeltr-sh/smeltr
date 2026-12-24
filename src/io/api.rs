@@ -850,10 +850,17 @@ mod tests {
         )
     }
 
-    /// A poll whose deadline passes before its first step returns empty, so a deadline a busy machine can overrun
-    /// in one preemption would make a page arrive a poll late.
     fn poll<A: Api>(p: &mut Poller<A, Scripted>) -> Batches {
-        crate::fake::poll(p, 100, 1 << 20, Duration::from_millis(200)).unwrap()
+        poll_within(p, 100, 1 << 20)
+    }
+
+    /// Asks for a page if `p` has none, then polls without waiting. A poll takes no step once its deadline has passed, so
+    /// on a busy machine a poll with a short deadline could return without its page.
+    fn poll_within<A: Api>(p: &mut Poller<A, Scripted>, max_rows: usize, max_bytes: usize) -> Batches {
+        if p.current.is_none() {
+            p.step(Instant::now());
+        }
+        crate::fake::poll(p, max_rows, max_bytes, Duration::ZERO).unwrap()
     }
 
     fn commit<A: Api>(p: &mut Poller<A, Scripted>, polled: &Batches) {
@@ -1053,22 +1060,9 @@ mod tests {
     #[test]
     fn an_empty_page_ends_a_poll_that_links_onward() {
         let (mut p, asked) = onward(vec![ok("a"), ok(""), ok("never")]);
-        assert_eq!(
-            crate::fake::poll(&mut p, 100, 1 << 20, Duration::from_millis(10))
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(
-            crate::fake::poll(&mut p, 100, 1 << 20, Duration::from_millis(10))
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            crate::fake::poll(&mut p, 100, 1 << 20, Duration::from_millis(10))
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(poll(&mut p).len(), 1);
+        assert!(poll(&mut p).is_empty());
+        assert!(poll(&mut p).is_empty());
         assert_eq!(*asked.lock(), ["http://api/1", "http://api/1x"]);
     }
 
@@ -1076,7 +1070,7 @@ mod tests {
     fn a_start_fixed_before_reading_is_progress_at_once() {
         let (mut p, _) = onward(Vec::new());
         p.fetch.answers.push_back(Err(IoError::transient("down")));
-        crate::fake::poll(&mut p, 100, 1 << 20, Duration::from_millis(10)).unwrap();
+        poll(&mut p);
         assert_eq!(p.take_progress().and_then(|p| p.cursor).as_deref(), Some("T0"));
     }
 
@@ -1139,9 +1133,9 @@ mod tests {
     #[test]
     fn a_batch_keeps_to_its_limits() {
         let (mut p, _) = poller(vec![Ok(ok("aaaa\nbbbb\ncccc"))]);
-        let batch = crate::fake::poll(&mut p, 100, 6, Duration::from_millis(10)).unwrap();
+        let batch = poll_within(&mut p, 100, 6);
         assert_eq!(batch.len(), 1);
-        let batch = crate::fake::poll(&mut p, 1, 1 << 20, Duration::from_millis(10)).unwrap();
+        let batch = poll_within(&mut p, 1, 1 << 20);
         assert_eq!(batch.len(), 1);
         assert_eq!(poll(&mut p).len(), 1);
     }
@@ -1150,7 +1144,7 @@ mod tests {
     fn a_poller_holds_the_page_until_its_last_record_goes() {
         let (mut p, _) = poller(vec![Ok(ok("aaaa\nbbbb\ncccc"))]);
         assert_eq!(p.held_bytes(), Some(0));
-        crate::fake::poll(&mut p, 100, 6, Duration::from_millis(10)).unwrap();
+        poll_within(&mut p, 100, 6);
         // `Lines` ends every line it keeps.
         let page = "aaaa\nbbbb\ncccc\n".len() as u64;
         assert_eq!(
@@ -1158,7 +1152,7 @@ mod tests {
             Some(page + "bbbb".len() as u64),
             "the page, and the record it held back"
         );
-        crate::fake::poll(&mut p, 100, 1 << 20, Duration::from_millis(10)).unwrap();
+        poll(&mut p);
         assert_eq!(p.held_bytes(), Some(0));
     }
 
@@ -1166,7 +1160,8 @@ mod tests {
     fn a_blocked_poller_asks_nothing() {
         let (mut p, asked) = poller(vec![Ok(ok("a"))]);
         p.block().unwrap();
-        assert!(poll(&mut p).is_empty());
+        let polled = crate::fake::poll(&mut p, 100, 1 << 20, Duration::ZERO).unwrap();
+        assert!(polled.is_empty());
         assert!(asked.lock().is_empty());
         p.release().unwrap();
         assert_eq!(poll(&mut p).len(), 1);
