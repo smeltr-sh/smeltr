@@ -311,3 +311,5 @@ from 100%. A worker that scales moves the same number of records for each second
 any thread count. The check stops at the first count at which the peer or the harness's cores saturate, or the row is
 harness-bound, because from there the service or the harness sets the speed. Another engine's rows show their scaling
 and fail nothing. `just connector-scaling` runs connector rows at 2, 4, 8 and 16 threads, one to eight cores.
+
+Throwaway line.
