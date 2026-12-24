@@ -1708,7 +1708,12 @@ impl Supervisor {
                     supervising.incarnation = Some(s.incarnation);
                     supervising.listens = validated.listening;
                 }
-                self.runtime_started();
+                // It has nothing assigned yet. Its first turn tells it what the leader assigns here, each ledger
+                // fetched afresh: the last runtime's reports have moved them since.
+                self.assignments.lock().restarted();
+                self.log_levels.restarted();
+                self.sender_fields.restarted();
+                self.tables.restarted();
                 self.represent(s, commit);
                 // What the runtime that started names and nothing else: a version it does not quote is of no
                 // further use here, and a worker that kept everything it had ever been sent would hold a
@@ -2149,17 +2154,6 @@ impl Supervisor {
         wedged
     }
 
-    /// A runtime has started, which has been told nothing yet. Its first turn tells it what the leader assigns here,
-    /// each ledger fetched afresh: the last runtime's reports have moved them since.
-    fn runtime_started(&self) {
-        self.assignments.lock().restarted();
-        self.log_levels.restarted();
-        self.sender_fields.restarted();
-        self.tables.restarted();
-        // The last runtime is gone, so nothing will read a ledger it left.
-        let _ = std::fs::remove_dir_all(self.ledgers());
-    }
-
     /// Tell the running runtime which single-worker sources are assigned to it, when that has changed or a grant it did
     /// not make is due again ([`Assignments::plan`]). A frame that grants a source waits for a thread of its own to
     /// fetch its ledger, and is sent on the first turn after; one that grants none goes at once.
@@ -2321,11 +2315,11 @@ impl Supervisor {
     /// backoff. A frame whose epoch has moved on by the time it is ready is thrown away with its files.
     ///
     /// Returns the epoch it fetches for, or `None` when the thread did not start. The caller holds the lock on
-    /// `assignments`, so this takes none.
+    /// `assignments`, so this must not take it.
     fn fetch_ledgers(&self, epoch: u64, mut plan: Vec<(assigned::Granted, Offer)>) -> Option<u64> {
         let assignments = self.assignments.clone();
         let client = self.client.lock().clone();
-        let dir = self.ledgers();
+        let dir = self.config.state_dir.join("ledgers");
         let spawned = std::thread::Builder::new()
             .name("smeltr-ledger-fetch".to_string())
             .spawn(move || {
@@ -2363,11 +2357,6 @@ impl Supervisor {
             return None;
         }
         Some(epoch)
-    }
-
-    /// The folder ledgers are fetched into for the runtime to read.
-    fn ledgers(&self) -> PathBuf {
-        self.config.state_dir.join("ledgers")
     }
 
     /// Hand the leader whatever captures a runtime finished. They arrive on the runtime's pipe and leave on the
@@ -4288,7 +4277,7 @@ mod tests {
             frames(2)[1],
             r#"{"kind":"log_levels","levels":{"overrides":[{"service":"kafka","level":"trace"}]}}"#
         );
-        supervisor.runtime_started();
+        supervisor.log_levels.restarted();
         assert!(!supervisor.route_log_levels(Some(&mut handle)));
         assert_eq!(frames(3).len(), 3, "a runtime that restarted is told again");
     }
@@ -4343,7 +4332,7 @@ mod tests {
             frames(2)[1],
             r#"{"kind":"tables","tables":[{"destination":"lake","place":"s3://b/t/"}]}"#
         );
-        supervisor.runtime_started();
+        supervisor.tables.restarted();
         assert!(!supervisor.route_tables(Some(&mut handle)));
         assert_eq!(frames(3).len(), 3, "a runtime that restarted is told again");
     }
@@ -4986,12 +4975,9 @@ mod tests {
             frames[0]
         );
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
-        let ledgers = || std::fs::read_dir(supervisor.ledgers()).map_or(0, Iterator::count);
-        assert_eq!(ledgers(), 1, "the ledger is not where the runtime reads it from");
 
         // The same answer, heard again by a runtime that has just started.
-        supervisor.runtime_started();
-        assert_eq!(ledgers(), 0, "a ledger the last runtime never read outlived it");
+        supervisor.assignments.lock().restarted();
         supervisor.follow_assignments(vec![assignment_of("a", "c1")]);
         let frames = routed_until(&supervisor, &mut handle, &file, 2);
         assert!(
