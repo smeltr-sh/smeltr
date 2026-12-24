@@ -1717,7 +1717,8 @@ pub(crate) mod tests {
         let adds = StructArray::try_from(vec![
             ("size", known.as_struct().column(0).clone()),
             ("path", known.as_struct().column(1).clone()),
-            ("stats_parsed", Arc::new(typed) as ArrayRef),
+            ("partitionValues_parsed", Arc::new(typed.clone()) as ArrayRef),
+            ("stats_parsed", Arc::new(typed)),
         ])
         .unwrap();
         let theirs = RecordBatch::try_from_iter([("add", Arc::new(adds) as ArrayRef)]).unwrap();
