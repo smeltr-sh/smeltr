@@ -982,8 +982,8 @@ fn note_stall(metrics: &MetricsHandle, id: DestId, name: &str, why: &str, stalle
             name: "stalled", target: "destinations",
             destination = name,
             error = why,
-            "a destination is stalled: its rows are held here and re-sent until it recovers. Nothing is committed \
-             past them, and the sources feeding it stop once this destination's buffer is full."
+            "a destination is not taking records: the worker keeps trying until it does. Nothing is committed past the \
+             records that wait for it, and each source that sends to it stops reading once that source's queue is full."
         );
     }
 }
