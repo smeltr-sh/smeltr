@@ -1,6 +1,7 @@
 <script lang="ts">
   import GuideLayout from '#lib/components/GuideLayout.svelte';
   const sections = [
+    { id: 'leader', title: 'Check that the leader is up' },
     { id: 'health', title: 'Distinguish a silent worker from a missing one' },
     { id: 'logs', title: 'Page through log entries' },
     { id: 'series', title: 'Query a chart' },
@@ -17,6 +18,14 @@
       href="/docs/api#key">Set up the curl helper</a
     > before running the examples.
   </p>
+  <h2 id="leader">Check that the leader is up</h2>
+  <p>
+    Point a load balancer's health check at <code>GET /health</code> on the leader. It needs no API
+    key. It answers 200 with the leader's <code>version</code>, or 503 when the leader cannot read
+    its database, <code>leader.db</code>. On Kubernetes, use it as the
+    <a href="/docs/install-leader/kubernetes#leader">leader's readiness probe</a>.
+  </p>
+  <pre><code>{'curl -sS "$leader/health" | jq \'.version\' '}</code></pre>
   <h2 id="health">Distinguish a silent worker from a missing one</h2>
   <p>
     <code>GET /api/health</code> reports heartbeating <code>threads</code> and the silence threshold

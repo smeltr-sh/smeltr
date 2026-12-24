@@ -648,6 +648,29 @@ fn a_bearer_token_is_not_a_session() {
     assert_eq!(status, 401);
 }
 
+/// `/health` answers a caller with no session: the version while the leader can read its store, and 503 once it
+/// cannot.
+#[test]
+fn anyone_asks_whether_the_leader_is_healthy() {
+    let leader = start("health");
+    let asked = || {
+        let request = ureq::get(format!("{}/health", leader.base)).config();
+        let response = request.http_status_as_error(false).build().call().unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let status = response.status().as_u16();
+        (status, response.into_body().read_json::<serde_json::Value>().unwrap())
+    };
+    let (status, body) = asked();
+    let version = smeltr::version::RELEASE.unwrap_or(smeltr::version::VERSION);
+    assert_eq!((status, &body["version"]), (200, &version.into()), "{body}");
+
+    let db = rusqlite::Connection::open(leader.data_dir.join("leader.db")).unwrap();
+    db.execute_batch("ALTER TABLE users RENAME TO lost").unwrap();
+    let (status, body) = asked();
+    assert_eq!((status, &body["ok"]), (503, &false.into()), "{body}");
+    assert!(body.get("version").is_none(), "{body}");
+}
+
 /// The user docs answer a caller with no session.
 #[test]
 fn anyone_reads_the_docs() {

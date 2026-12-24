@@ -1,6 +1,7 @@
 //! The leader's health, its warnings and the fleet's flow, streams and workers, as the Status page reads them.
 
 use crate::core::time::{millis, now_millis};
+use crate::leader::api::gate::store_unavailable_because;
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::registry::ThreadHealth;
 use crate::leader::store::StoreError;
@@ -29,6 +30,25 @@ fn health_snapshot(state: &AppState, access: &access::Access) -> HealthResponse 
     HealthResponse {
         threads,
         silent_after_ms: heartbeat_window().as_millis() as u64,
+    }
+}
+
+/// What `GET /health` serves.
+#[derive(serde::Serialize)]
+struct Answering {
+    /// The release, such as 1.5.1, or this build's version when it is not a release.
+    version: &'static str,
+}
+
+/// `GET /health`: whether this leader is up and reads its store, for a load balancer or a Kubernetes probe. Anyone may
+/// ask.
+pub(crate) async fn answering(State(store): State<std::sync::Arc<store::Store>>) -> Response {
+    match run_store(store, |s| s.any_user_exists()).await {
+        Ok(_) => Envelope::ok(Answering {
+            version: crate::version::RELEASE.unwrap_or(crate::version::VERSION),
+        })
+        .into_response(),
+        Err(e) => store_unavailable_because("a health check could not read the store", &e),
     }
 }
 

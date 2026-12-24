@@ -486,10 +486,15 @@ pub(crate) async fn traced(req: axum::extract::Request, next: axum::middleware::
     response
 }
 
-/// Every answer under `/api/` is about this request and this moment (`docs/architecture/api.md`): a cache holding one
-/// would answer it again later, or to someone else.
+/// Whether `path` answers as the API does: the operator, worker and open routes, and the health check.
+fn is_api(path: &str) -> bool {
+    path.starts_with("/api/") || path == "/health"
+}
+
+/// Every answer of the API is about this request and this moment (`docs/architecture/api.md`): a cache that
+/// kept one would give it out again later, or to someone else.
 pub(crate) async fn uncached(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let api = req.uri().path().starts_with("/api/");
+    let api = is_api(req.uri().path());
     let mut response = next.run(req).await;
     if api {
         response
@@ -506,7 +511,7 @@ pub(crate) async fn uncached(req: axum::extract::Request, next: axum::middleware
 pub(crate) async fn shape(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let path = req.uri().path().to_string();
     let method = req.method().to_string();
-    let api = path.starts_with("/api/");
+    let api = is_api(&path);
     let enveloped = api && !path.starts_with("/api/worker/");
     let response = next.run(req).await;
     let status = response.status();

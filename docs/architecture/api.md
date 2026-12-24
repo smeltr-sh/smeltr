@@ -23,9 +23,11 @@ flowchart LR
 ## Families
 
 **Open.** `/api/worker/enroll`, `/api/worker/authority`, `/api/auth/login`,
-`/api/auth/oidc/*`, `/api/docs*` and the ACME challenge,
-`/.well-known/acme-challenge/{token}`. Each is how a caller gets a credential or
-what it needs to trust one, and each holds nothing a stranger may not see.
+`/api/auth/oidc/*` and the ACME challenge,
+`/.well-known/acme-challenge/{token}`, are how a caller gets a credential or
+what it needs to trust one. `/api/docs*` is the user docs. `/health` says
+whether the leader is up and reads its store, and its version. None answers
+with anything a stranger may not see.
 
 **Worker.** Every other route under `/api/worker/`, judged by the worker's
 Bearer token from enrollment. These messages cross builds, so they follow the

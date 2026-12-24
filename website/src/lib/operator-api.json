@@ -1804,6 +1804,17 @@
   {
     "group": "monitoring",
     "method": "GET",
+    "path": "/health",
+    "summary": "Check that the leader is up and read its version",
+    "access": "Public",
+    "result": {
+      "version": "1.5.1"
+    },
+    "note": "503 when the leader cannot read its database."
+  },
+  {
+    "group": "monitoring",
+    "method": "GET",
     "path": "/api/enrollment-codes",
     "summary": "List worker enrollment codes and usage limits",
     "access": "Administrator",
@@ -1952,7 +1963,8 @@
     "summary": "Read the running Smeltr version and release information",
     "access": "Viewer in at least one area",
     "result": {
-      "smeltrVersion": "VERSION"
+      "smeltrVersion": "2026.12.16+detached.3b47dd3c7c52",
+      "release": "1.5.0"
     }
   },
   {
