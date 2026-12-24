@@ -234,6 +234,8 @@ parquet-variant = "60"
 arrow-cast = "60"
 arrow-schema = "60"
 arrow-buffer = "60"
+# Compares rows of several columns to sort a table's files.
+arrow-row = "60"
 arrow-select = "60"
 # A table's files may hold its variants shredded, across typed columns, which this writes and reassembles.
 parquet-variant-compute = "60"

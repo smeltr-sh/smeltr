@@ -4855,21 +4855,76 @@ const CALLS_OUT: [&str; 3] = [
     "/api/settings/tls/acme",
 ];
 
-/// The leader understands every example body the API reference prints, but those for signing in, those that call
-/// another system and those that hold an uppercase placeholder.
+/// Examples whose needs the test below does not set up, with the leader's answer to each: some need a leader that
+/// serves TLS, others a source that has run long enough to have past warnings.
+const REFUSED: [(&str, u16, &str); 5] = [
+    ("/api/areas/:area/sources/:id/mark", 404, "no warning of the past year"),
+    (
+        "/api/areas/:area/sources/:id/senders/mark",
+        404,
+        "no warning of the past year",
+    ),
+    ("/api/certificates", 409, "serves plain HTTP"),
+    ("/api/settings/tls", 409, "does not serve TLS itself"),
+    ("/api/settings/tls/rotation", 409, "does not serve TLS itself"),
+];
+
+/// The leader accepts every example body the API reference prints, except those in `REFUSED`, those for signing in,
+/// those that call another system and those with an uppercase placeholder.
 #[test]
-fn a_leader_understands_the_references_examples() {
+fn a_leader_accepts_the_references_examples() {
     let leader = start("reference-examples");
     let op = operator(&leader);
+    let made = |path: &str, body: serde_json::Value| {
+        let (status, answer) = leader.post_as(&op, path, body);
+        assert!(
+            (200..300).contains(&status) && answer["ok"] != false,
+            "{path}: {answer}"
+        );
+        answer
+    };
+    let model = FakeModel::start();
+    agents_on(&leader, &op, &model);
+    let account = key_account(&leader, &op, serde_json::json!({ "displayName": "exporter" }));
+    made(
+        "/api/secrets",
+        serde_json::json!({ "name": "token", "custody": "leader-stored", "value": "one" }),
+    );
+    made("/api/secrets/token/versions", serde_json::json!({ "value": "two" }));
+    // A change of its own to deploy, since the examples close the other one.
+    made(
+        "/api/worker-groups?branch=work",
+        serde_json::json!({ "id": "west", "name": "West" }),
+    );
+    made("/api/branches/work/open", serde_json::json!({ "title": "Add West" }));
+    made("/api/branches/work/comments", serde_json::json!({ "body": "Why?" }));
+    let (_, timeline) = leader.get_as(&op.session, "/api/branches/work/timeline");
+    let events = timeline["events"].as_array().unwrap();
+    let comment = events.iter().find(|event| event["kind"] == "comment").unwrap();
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/operator-api.json");
     let mut operations: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
-    // What the other examples name is made first, and moved to another area last.
-    let made_first = ["branches", "worker-groups", "pipelines/:id", "samples/:id", "tests/:id"];
+    // What other examples name is created first. The examples that move, undo, deploy or close it run last.
+    let made_first = [
+        "branches",
+        "worker-groups",
+        "pipelines/:id",
+        "samples/:id",
+        "tests/:id",
+        "/open",
+    ];
+    let ended_last = ["/preview/moves", "/moves", "/undo", "/deploy", "/close"];
     operations.sort_by_key(|operation| {
         let path = operation["path"].as_str().unwrap();
-        let made = made_first.iter().position(|end| path.ends_with(end));
-        (path.ends_with("/moves"), made.unwrap_or(made_first.len()))
+        let place = |ends: &[&str]| ends.iter().position(|end| path.ends_with(end));
+        (place(&ended_last), place(&made_first).unwrap_or(made_first.len()))
     });
+    // A conversation takes nothing more until its turn ends, so each example gets one of its own.
+    let conversation = || {
+        let started = made("/api/agent/conversations", serde_json::json!({ "message": "Hello." }));
+        let id = started["id"].as_str().unwrap().to_string();
+        turn_ended(&leader, &op, &id);
+        id
+    };
     let placeholder = regex::Regex::new(r#""[A-Z][A-Z_]+""#).unwrap();
     let mut refused = Vec::new();
     for operation in operations {
@@ -4886,15 +4941,19 @@ fn a_leader_understands_the_references_examples() {
             Some("worker-groups") => "east",
             Some("samples") => "example",
             Some("tests") => "parse-test",
-            Some("threads") => "0123abc",
+            Some("threads") => comment["id"].as_str().unwrap(),
+            _ if path.starts_with("/api/accounts/") => &account,
+            _ if path.starts_with("/api/agent/conversations/") => &conversation(),
             _ => "parse",
         };
-        let name = if path.contains("/branches/") {
-            "rename-logs"
-        } else {
-            "archive"
+        let name = match path {
+            "/api/branches/:name/deploy" | "/api/branches/:name/threads/:id" => "work",
+            _ if path.starts_with("/api/branches/") => "rename-logs",
+            _ => "token",
         };
-        let at = path.replace(":area", "east").replace(":id", id).replace(":name", name);
+        // The pipeline is in shared by then.
+        let area = if path.ends_with("/undo") { "shared" } else { "east" };
+        let at = path.replace(":area", area).replace(":id", id).replace(":name", name);
         let query = operation["query"].as_str().unwrap_or("branch=rename-logs");
         let at = format!("{at}?{query}");
         let (status, answer) = match operation["method"].as_str().unwrap() {
@@ -4903,9 +4962,15 @@ fn a_leader_understands_the_references_examples() {
             "PATCH" => leader.patch_as(&op, &at, body.clone()),
             other => panic!("{other} {path} has a body"),
         };
-        if matches!(status, 400 | 415 | 422) {
-            refused.push(format!("{status} {path}: {}", answer["errors"][0]["message"]));
+        if !(200..300).contains(&status) || answer["ok"] == false {
+            refused.push((path.to_string(), status, answer["errors"][0]["message"].to_string()));
         }
     }
-    assert!(refused.is_empty(), "{refused:#?}");
+    refused.sort();
+    let expected = refused.len() == REFUSED.len()
+        && refused
+            .iter()
+            .zip(REFUSED)
+            .all(|((path, status, said), (at, code, why))| path == at && *status == code && said.contains(why));
+    assert!(expected, "{refused:#?}");
 }
