@@ -34,11 +34,9 @@ jobs:
           import os
           import subprocess
           import sys
-          import urllib.error
-          import urllib.request
+          from pathlib import Path
 
-          api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-          if not api_key:
+          if not os.environ["GEMINI_API_KEY"].strip():
               print("::notice::GEMINI_API_KEY secret is not configured; skipping copy review.")
               sys.exit(0)
 
@@ -118,26 +116,28 @@ jobs:
 
           payload = json.dumps({
               "contents": [{"parts": [{"text": prompt}]}],
-          }).encode("utf-8")
+          })
 
+          response = Path("response.json")
           url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-          req = urllib.request.Request(
-              url,
-              data=payload,
-              headers={
-                  "Content-Type": "application/json",
-                  "x-goog-api-key": api_key,
-              },
-              method="POST",
+          curl = subprocess.run(
+              [
+                  "curl", "--no-progress-meter", "--fail-with-body",
+                  "--max-time", "300",
+                  "--retry", "5", "--retry-delay", "30", "--retry-max-time", "300",
+                  "--variable", "%GEMINI_API_KEY",
+                  "--expand-header", "x-goog-api-key: {{GEMINI_API_KEY:trim}}",
+                  "--json", "@-",
+                  "--output", response,
+                  url,
+              ],
+              input=payload,
+              text=True,
           )
-
-          try:
-              with urllib.request.urlopen(req, timeout=90) as resp:
-                  data = json.loads(resp.read().decode("utf-8"))
-          except urllib.error.HTTPError as e:
-              body = e.read().decode("utf-8", errors="replace")[:500]
-              print(f"::error::Gemini API HTTP {e.code}: {body}")
+          if curl.returncode:
+              print(f"::error::Gemini request failed: {response.read_text() if response.exists() else 'no response'}")
               sys.exit(1)
+          data = json.loads(response.read_text())
 
           candidates = data.get("candidates") or []
           parts = (candidates[0].get("content") or {}).get("parts") or [] if candidates else []
