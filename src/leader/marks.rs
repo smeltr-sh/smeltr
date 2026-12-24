@@ -16,15 +16,18 @@
 use serde::{Deserialize, Serialize};
 
 use super::AppState;
-use super::envelope::{Envelope, Refusal};
+use super::envelope::{Empty, Envelope, Refusal};
 use super::senders::Sender;
 use super::series::YEAR_MS;
+use super::stats::undeclared;
 use super::store::{Actor, Store};
 use super::throughput::{Presets, Subject};
 use super::warnings::{self, Condition, SubjectKind};
+use super::{git, tree};
 use crate::core::time::now_millis;
 use crate::heartbeat::SenderFields;
 use crate::leader::api::marks::{Marked, Picking};
+use crate::startup_config::leader_data_dir;
 
 /// Where the marks are kept, as JSON.
 const MARKS_KEY: &str = "warnings.source_rows_marks";
@@ -268,6 +271,17 @@ impl Marking {
         }
     }
 
+    /// Refuses a source that the deployed commit does not have in its worker group: a mark on it would do nothing.
+    fn names_a_source(&self) -> Result<(), Refusal> {
+        let repo = git::repo_path(&leader_data_dir());
+        let commit = git::deployed(&repo).ok_or_else(|| Refusal::not_found("nothing is deployed yet"))?;
+        let sources = tree::known_group_at(&repo, &commit, &self.group)?.topology.sources;
+        match sources.iter().any(|source| source.name == self.source) {
+            true => Ok(()),
+            false => Err(undeclared(&self.group, "source", &self.source)),
+        }
+    }
+
     /// Makes `change` to the stored marks and writes them with who made it. Off the async runtime.
     pub(crate) async fn write(
         self,
@@ -283,6 +297,7 @@ impl Marking {
                 let why = "the stored marks on rows warnings cannot be read, so the change was not made";
                 Refusal::new(cause.status, format!("{why}: {}", cause.message()))
             })?;
+            self.names_a_source()?;
             change(&mut marks, &self, &actor, now_ms)?;
             let target = match &self.sender {
                 Some(sender) => format!("{}/{}/{}={}", self.group, self.source, sender.field, sender.value),
@@ -293,10 +308,7 @@ impl Marking {
             Ok(state.store.put_settings(&[(MARKS_KEY, text)], Some(&event))?)
         })
         .await;
-        match written {
-            Ok(()) => Envelope::done(),
-            Err(refusal) => Envelope::refused(refusal),
-        }
+        written.map(|()| Empty).into()
     }
 }
 
@@ -478,7 +490,7 @@ mod tests {
     }
 
     /// A change made while the stored marks cannot be read is refused and leaves them as they are, since a change
-    /// starts from them.
+    /// starts from them. Once they can be read, it is refused only because this leader has deployed nothing.
     #[tokio::test]
     async fn a_change_to_marks_that_cannot_be_read_is_refused_and_writes_nothing() {
         let state = crate::leader::secrets_delivery_tests::state("marks-unreadable-write");
@@ -501,8 +513,8 @@ mod tests {
         assert_eq!(state.store.setting(MARKS_KEY).unwrap().as_deref(), Some("not json"));
 
         state.store.put_settings(&[(MARKS_KEY, "{}".into())], None).unwrap();
-        assert!(put_preset(State(state.clone()), None, path(), pick()).await.succeeded());
-        assert_eq!(Marks::read(&state.store).presets_of("g", "s").rows, Preset::Quiet);
+        let refused = put_preset(State(state.clone()), None, path(), pick()).await;
+        assert!(refused.why_failed().unwrap().contains("deployed"), "{refused:?}");
     }
 
     #[test]

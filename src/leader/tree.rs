@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use crate::config_file::FileSet;
 
+use super::envelope::Refusal;
 use super::git;
 
 /// One bundle inside one commit: the repository to ask, the commit to ask about, and the directory within it.
@@ -109,6 +110,18 @@ pub(crate) fn resolve_group_at(
         &at(&subtree),
         group_id,
     )
+}
+
+/// Like [`resolve_group_at`], but refuses as not found a group that `rev` does not have.
+pub(crate) fn known_group_at(
+    repo: &Path,
+    rev: &str,
+    group_id: &str,
+) -> Result<crate::config_file::LoadedSystem, Refusal> {
+    if !groups_at(repo, rev)?.iter().any(|group| group == group_id) {
+        return Err(Refusal::not_found(format!("there is no worker group {group_id:?}")));
+    }
+    resolve_group_at(repo, rev, group_id).map_err(|e| Refusal::internal(e.to_string()))
 }
 
 /// Every group `rev` holds a subtree for. A name `group_subtree` would refuse is not a group any worker can be in,

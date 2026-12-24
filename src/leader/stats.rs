@@ -357,7 +357,7 @@ pub fn build(
     match kind {
         NodeKind::Source => {
             let Some(source) = system.topology.sources.iter().find(|s| s.name == id) else {
-                return Stats::failed(group, kind, id, Refusal::not_found(undeclared(group, "source", id)));
+                return Stats::failed(group, kind, id, undeclared(group, "source", id));
             };
             let at = [("source", id)];
             let polled = totals(ROWS_IN_METRIC);
@@ -403,18 +403,13 @@ pub fn build(
         }
         NodeKind::Pipeline => {
             let Some(index) = system.pipeline_ids.iter().position(|p| p == id) else {
-                return Stats::failed(group, kind, id, Refusal::not_found(undeclared(group, "pipeline", id)));
+                return Stats::failed(group, kind, id, undeclared(group, "pipeline", id));
             };
             answer.pipeline = Some(pipeline_stats(system, index, group, &totals, &shape));
         }
         NodeKind::Destination => {
             if !system.topology.destinations.iter().any(|d| d.name == id) {
-                return Stats::failed(
-                    group,
-                    kind,
-                    id,
-                    Refusal::not_found(undeclared(group, "destination", id)),
-                );
+                return Stats::failed(group, kind, id, undeclared(group, "destination", id));
             }
             answer.destination = Some(destination_stats(group, id, &totals, &live, &shape));
         }
@@ -438,8 +433,8 @@ pub fn build(
     answer
 }
 
-fn undeclared(group: &str, kind: &str, id: &str) -> String {
-    format!("worker group {group:?} declares no {kind} {id:?}")
+pub(super) fn undeclared(group: &str, kind: &str, id: &str) -> Refusal {
+    Refusal::not_found(format!("worker group {group:?} declares no {kind} {id:?}"))
 }
 
 /// The pipeline at `index`, its steps in the order they run.

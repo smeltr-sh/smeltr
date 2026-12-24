@@ -2926,6 +2926,34 @@ fn the_openapi_file_is_what_a_leader_answers() {
     assert_eq!(contract.called.len(), described, "called only {:?}", contract.called);
 }
 
+/// A change to how a source is judged is refused for a source or a worker group the fleet does not run, so a wrong name
+/// is not taken for a change that worked.
+#[test]
+fn a_source_or_group_that_is_not_deployed_is_refused() {
+    let leader = start("unknown-source");
+    let op = operator(&leader);
+    for (area, why) in [
+        ("default", "declares no source"),
+        ("nosuch", "there is no worker group"),
+        ("shared", "there is no worker group"),
+    ] {
+        let source = format!("/api/areas/{area}/sources/nosuch");
+        let answers = [
+            leader.put_as(&op, &format!("{source}/preset"), serde_json::json!({ "rows": "fast" })),
+            leader.put_as(&op, &format!("{source}/senders/fields"), serde_json::json!({})),
+            leader.post_as(&op, &format!("{source}/reset-history"), serde_json::json!({})),
+            leader.get_as(&op.session, &format!("/api/areas/{area}/stats?kind=source&id=nosuch")),
+        ];
+        for (status, answer) in answers {
+            assert_eq!(status, 404, "{area}: {answer}");
+            let message = answer["errors"][0]["message"].as_str().unwrap();
+            assert!(message.contains(why), "{area}: {message}");
+        }
+        let (_, past) = leader.get_as(&op.session, &format!("{source}/past"));
+        assert_eq!(past["preset"], "balanced", "nothing was kept for {area}");
+    }
+}
+
 /// A key whose last use cannot be written still works, and the failure is logged under `accounts`, with the other sign-in lines.
 #[test]
 fn a_keys_last_use_that_cannot_be_written_logs_under_accounts() {
@@ -5304,6 +5332,30 @@ fn fleet_examples() -> Vec<(String, serde_json::Value)> {
     ] {
         on.example(name, &[]);
     }
+    // A warning the source and one of its senders gave two hours ago, for the examples that mark one.
+    let warned = now_millis() - 2 * HOUR;
+    let history = rusqlite::Connection::open(on.leader.data_dir.join("registry.db")).unwrap();
+    for (fact, object) in [
+        ("sourceRowsBelow", "events"),
+        ("sender_rows_below", r#"["events","host","web01"]"#),
+    ] {
+        let subject = json!(["east", object]).to_string();
+        let row = rusqlite::params![fact, subject, warned, warned + HOUR];
+        let add = "INSERT INTO fact_history (entry, subject, started_ms, ended_ms) VALUES (?1, ?2, ?3, ?4)";
+        history.execute(add, row).unwrap();
+    }
+    let mark = [("sinceMillis", warned.into())];
+    on.example("POST /api/areas/{area}/sources/{id}/mark", &mark);
+    on.example("POST /api/areas/{area}/sources/{id}/senders/mark", &mark);
+    for name in [
+        "GET /api/areas/{area}/sources/{id}/past",
+        "GET /api/areas/{area}/sources/{id}/senders/past",
+        "PUT /api/areas/{area}/sources/{id}/preset",
+        "PUT /api/areas/{area}/sources/{id}/senders/fields",
+        "POST /api/areas/{area}/sources/{id}/reset-history",
+    ] {
+        on.example(name, &[]);
+    }
     on.answers
 }
 
@@ -5485,19 +5537,6 @@ fn the_references_examples_are_what_a_leader_answers() {
     });
     let author = smeltr::leader::store::Actor::system();
     smeltr::leader::git::commit_edits(&repo, broken, &tip, Some(&tip), &edits, "broken", &author).unwrap();
-    // A warning the source and one of its senders gave two hours ago, for the examples that mark one.
-    let warned = now_millis() - 2 * HOUR;
-    let history = rusqlite::Connection::open(leader.data_dir.join("registry.db")).unwrap();
-    for (fact, object) in [
-        ("sourceRowsBelow", "events"),
-        ("sender_rows_below", r#"["events","host","web01"]"#),
-    ] {
-        let subject = json!(["east", object]).to_string();
-        let row = rusqlite::params![fact, subject, warned, warned + HOUR];
-        let add = "INSERT INTO fact_history (entry, subject, started_ms, ended_ms) VALUES (?1, ?2, ?3, ?4)";
-        history.execute(add, row).unwrap();
-    }
-
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/operator-api.json");
     let mut operations: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
     // What other examples name is created first, and read once it is all there. The examples that move, undo, deploy or
@@ -5602,7 +5641,6 @@ fn the_references_examples_are_what_a_leader_answers() {
             _ if path.ends_with("/files/{path}") => {
                 body["text"] = r#"{"id": "broken", "name": "Broken", "steps": []}"#.into()
             }
-            _ if path.ends_with("/mark") => body["sinceMillis"] = warned.into(),
             _ => {}
         }
         body
