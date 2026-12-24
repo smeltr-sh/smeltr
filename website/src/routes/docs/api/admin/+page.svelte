@@ -26,7 +26,7 @@
     HTTP 201 returns <code>id</code>, <code>label</code>, <code>createdAt</code>,
     <code>expiresAt</code>
     and the one-time <code>key</code>. Store the key directly in a secret manager. Keep its ID
-    separately for revocation. Test the replacement against a read the job needs, switch the job,
+    separately for revocation. Test the replacement against the job’s read workload, switch the job,
     then send <code>DELETE /api/accounts/&#123;id&#125;/keys/&#123;key&#125;</code> with the old key’s
     ID. Never put the Bearer value in the URL.
   </p>

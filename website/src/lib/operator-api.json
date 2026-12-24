@@ -858,7 +858,7 @@
     "save": true,
     "query": "branch=rename-logs",
     "body": [],
-    "note": "Use config.destinations from the area read. Replace this empty example before submitting, since it would remove all destinations.",
+    "note": "Use config.destinations from the area response. Replace this empty example before submitting, since it would remove all destinations.",
     "schema": "destination[]"
   },
   {
