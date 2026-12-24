@@ -865,7 +865,7 @@ impl Maintain for DeltaMaintainer {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = subject, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
         }
         if let Err(why) = objects.waiting(|| self.compact(&mut fit, maintenance)) {
-            tracing::warn!(name: "files_not_compacted", target: "destinations", destination = subject, error = %why, "the table's small files could not all be rewritten: the worker tries again in an hour");
+            tracing::warn!(name: "files_not_compacted", target: "destinations", destination = subject, error = %why, "the table's files could not all be compacted");
         }
     }
 }
@@ -3965,6 +3965,71 @@ mod tests {
         expected.sort();
         assert_eq!(removed, expected);
         assert_eq!(table.commit(version + 2), None, "partition a's files stay");
+    }
+
+    /// The number of rows is read from statistics as text or as a checkpoint's struct.
+    #[test]
+    fn a_full_size_file_is_rewritten_daily_once_over_5_percent_of_its_rows_are_deleted() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str)]);
+        let mut committer = table.open(&record, &[]).unwrap();
+        // Every file is full-size.
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 4,
+        });
+        let values: Vec<String> = (0..40).map(|i| format!("r{i}")).collect();
+        let values: Vec<&str> = values.iter().map(String::as_str).collect();
+        let files = [(); 3].map(|()| written(&table, &committer, &values));
+        committer.commit(&files).unwrap();
+        let version = committer.snapshot.version;
+        // Another writer deletes 3 rows of the first file and 2 of the second, in deletion vector files: a version, then
+        // the vector's size, its magic number and bitmap, and a checksum.
+        let mut lines = Vec::new();
+        for (file, deleted) in files.iter().zip([3u64, 2]) {
+            let mut vector = 1681511377u32.to_le_bytes().to_vec();
+            let positions: roaring::RoaringTreemap = (0..deleted).collect();
+            positions.serialize_into(&mut vector).unwrap();
+            let mut dv_file = vec![1];
+            dv_file.extend((vector.len() as u32).to_be_bytes());
+            dv_file.extend(&vector);
+            dv_file.extend([0; 4]);
+            let dv_path = Path::from(format!("tbl/dv{deleted}.bin"));
+            (table.runtime)
+                .block_on(table.store.inner.put(&dv_path, dv_file.into()))
+                .unwrap();
+            let mut add = add(&committer, file, 0).unwrap();
+            lines.push(json!({"remove": {"path": add["path"], "dataChange": true, "deletionTimestamp": 1}}));
+            add["deletionVector"] = json!({"storageType": "p", "pathOrInlineDv": format!("s3://b/tbl/dv{deleted}.bin"),
+                                           "offset": 1, "sizeInBytes": vector.len(), "cardinality": deleted});
+            lines.push(json!({"add": add}));
+        }
+        table.put(version + 1, &lines);
+        committer.advance().unwrap();
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+
+        assert_eq!(compact(&committer, Maintenance::Hourly), Ok(0), "not due yet");
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
+
+        let actions = table.commit(version + 2).unwrap();
+        let path = &add(&committer, &files[0], 0).unwrap()["path"];
+        assert_eq!(action(&actions, "remove")["path"], *path);
+        let [added] = adds(&actions)[..] else {
+            panic!("one file in place of one")
+        };
+        let stats: Value = serde_json::from_str(added["stats"].as_str().unwrap()).unwrap();
+        assert_eq!(stats["numRecords"], json!(37));
+        assert_eq!(table.commit(version + 3), None);
+
+        let deleted = json!({"cardinality": 3});
+        let of = |key: &str, stats: Value| {
+            super::compact::worn(Maintenance::Daily, &json!({"deletionVector": deleted, key: stats}))
+        };
+        assert!(of("stats", json!("{\"numRecords\":40}")) && !of("stats", json!("{\"numRecords\":60}")));
+        assert!(of("stats_parsed", json!({"numRecords": 40})) && !of("stats_parsed", json!({"numRecords": 60})));
+        assert!(!of("stats", json!("{}")), "a file whose rows are not known");
     }
 
     #[test]

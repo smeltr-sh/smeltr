@@ -259,6 +259,10 @@
       <strong>Daily check.</strong> A partition qualifies if it has at least two small files, even if
       their combined size is below the target.
     </li>
+    <li>
+      <strong>Deleted rows.</strong> The daily check also rewrites any file, whatever its size, with more
+      than 5% of its rows deleted.
+    </li>
   </ul>
   <p>
     A partition can still contain several files after compaction. Smeltr can finish the remaining
@@ -422,6 +426,12 @@
       A table whose log names a file outside that location's bucket or container keeps its orphan
       files.
     </dd>
+    <dt><strong>the table's files could not all be compacted</strong></dt>
+    <dd>
+      The warning ends with an error. Find that error under <a href="#compaction-errors"
+        >Compaction errors</a
+      >.
+    </dd>
     <dt>
       <strong
         >the table's maintenance ran for more than an hour, so its next run and the other tables'
@@ -487,6 +497,51 @@
     </dd>
   </dl>
 
+  <h3 id="compaction-errors">Compaction errors</h3>
+  <p>If more than one entry matches the error, use the first.</p>
+  <dl>
+    <dt><strong>Not enough memory</strong></dt>
+    <dd>
+      The error contains <code>bytes this worker can hold for it</code>. Give the worker more
+      memory. Until it has enough, Smeltr leaves the files it could not compact as they are.
+    </dd>
+    <dt><strong>Unity Catalog refuses a request</strong></dt>
+    <dd>
+      The error contains <code>Unity Catalog refused</code>. Find the same error under
+      <a href="#troubleshooting">Troubleshooting</a>, and do what it says.
+    </dd>
+    <dt><strong>No permission in storage</strong></dt>
+    <dd>
+      The error contains <code>The operation lacked the necessary privileges</code> or
+      <code>The operation lacked valid authentication credentials</code>. Give the identity Smeltr
+      uses every permission for the table's location listed in
+      <a href="#permissions">Storage permissions</a>.
+    </dd>
+    <dt><strong>Storage does not answer or returns an error</strong></dt>
+    <dd>
+      The error contains <code>no answer within</code> or <code>Generic … error</code>. Check that
+      the worker can reach storage. If it can, the rest of the error gives the cause. If storage was
+      down and is back, you do not need to do anything. Smeltr tries again at its next check.
+    </dd>
+    <dt><strong>A file is missing from storage</strong></dt>
+    <dd>
+      The error contains <code>Object at location … not found</code>. Restore the file in storage.
+      The table still lists it. If you cannot restore it, remove it from the table with your query
+      engine.
+    </dd>
+    <dt><strong>Smeltr cannot read a data file</strong></dt>
+    <dd>
+      The error contains <code>could not read … as Parquet</code>
+      or <code>in a file and … in the table</code>. Rewrite the table's data files with your query
+      engine. If your query engine cannot read the file either, restore the file in storage.
+    </dd>
+    <dt><strong>Smeltr cannot read a deletion vector</strong></dt>
+    <dd>
+      The error contains <code>the deletion vector</code>. Compact the table with your query engine.
+    </dd>
+    <dt><strong>Another error</strong></dt>
+    <dd>The error gives the cause. Check that your query engine can read the table.</dd>
+  </dl>
   <h2 id="settings">Settings</h2>
   <p>
     See also the settings <a href="/docs/destinations#settings">common to all destinations</a>.

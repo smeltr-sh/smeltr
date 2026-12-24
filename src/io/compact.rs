@@ -1,9 +1,9 @@
-//! Compaction, as every table format does it: which of a table's small data files to rewrite together, and the rewrite
+//! Compaction, as every table format does it: which of a table's data files to rewrite together, and the rewrite
 //! itself. A rewrite reads the files, leaves out their deleted rows, fills in the row lineage their rows inherit,
 //! conforms their columns to the table's, and writes the rows through the destination's own Parquet writer. It reads
-//! sorted files side by side, a row group of each at a time, and merges them into one sorted file (`io::sort`). It reads
-//! any others one after another. Each format finds the files, reads their deletes and commits the files that replace
-//! them. A table source reads its data files the same way ([`Reading`]) and rewrites none.
+//! sorted files side by side, a row group of each at a time, and merges them into one sorted file (`io::sort`). It
+//! reads any others one after another. Each format finds the files, reads their deletes and commits the files that
+//! replace them. A table source reads its data files the same way ([`Reading`]) and rewrites none.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -33,45 +33,53 @@ use crate::memory_bank::{MemoryAccount, MemoryGrant};
 /// add up to more. `files` gives each one's partition, size in bytes and name. A file under three quarters of the
 /// target is small, as in Iceberg's own compaction
 /// (https://iceberg.apache.org/docs/latest/maintenance/#compact-data-files). A partition's small files are rewritten
-/// once they add up to the target or, on the daily run, once there are as many as `fewest` says for it.
+/// once they add up to the target or, on the daily run, once there are as many as `fewest` says for it. A file that is
+/// `worn` is rewritten too, of any size and even alone.
 pub(crate) fn rewrites<P: Ord, F>(
     files: impl IntoIterator<Item = (P, u64, F)>,
     target: u64,
     maintenance: Maintenance,
     fewest: impl Fn(&P) -> usize,
+    worn: impl Fn(&F) -> bool,
 ) -> Vec<Vec<F>> {
-    let mut small: BTreeMap<P, Vec<(u64, F)>> = BTreeMap::new();
+    let small = target / 4 * 3;
+    let mut candidates: BTreeMap<P, Vec<(u64, F)>> = BTreeMap::new();
     for (partition, bytes, file) in files {
-        if bytes < target / 4 * 3 {
-            small.entry(partition).or_default().push((bytes, file));
+        if bytes < small || worn(&file) {
+            candidates.entry(partition).or_default().push((bytes, file));
         }
     }
     let mut groups = Vec::new();
-    for (partition, mut files) in small {
+    for (partition, mut files) in candidates {
         let fewest = fewest(&partition);
-        let due = match maintenance {
-            Maintenance::Daily => files.len() >= fewest,
-            Maintenance::Hourly => files.iter().map(|(bytes, _)| bytes).sum::<u64>() >= target,
-        };
-        if !due {
+        if maintenance == Maintenance::Hourly && files.iter().map(|(bytes, _)| bytes).sum::<u64>() < target {
             continue;
         }
         files.sort_by_key(|(bytes, _)| *bytes);
         let mut group: Vec<F> = Vec::new();
         let mut filled = 0;
         for (bytes, file) in files {
-            if filled + bytes > target && group.len() >= fewest {
+            // A file that is not small is here because it is worn, so it makes a group alone.
+            let alone = group.len() == 1 && filled >= small;
+            if filled + bytes > target && (group.len() >= fewest || alone) {
                 groups.push(std::mem::take(&mut group));
                 filled = 0;
             }
             filled += bytes;
             group.push(file);
         }
-        if group.len() >= fewest {
+        if group.len() >= fewest || group.iter().any(&worn) {
             groups.push(group);
         }
     }
     groups
+}
+
+/// Whether the `maintenance` run rewrites a file that has lost `deleted` of its `rows`. Only the daily run does, once
+/// more than 5% are deleted, as in Delta's own compaction
+/// (https://github.com/delta-io/delta/blob/master/spark/src/main/scala/org/apache/spark/sql/delta/sources/DeltaSQLConf.scala).
+pub(crate) fn worn(maintenance: Maintenance, deleted: i64, rows: i64) -> bool {
+    maintenance == Maintenance::Daily && deleted > rows / 20
 }
 
 /// How a file's column is found among the table's, and what a column the file lacks reads as: the value `initial`
@@ -665,6 +673,54 @@ mod tests {
     }
 
     #[test]
+    fn a_worn_file_of_any_size_is_rewritten_even_alone() {
+        let worn = |file: &&str| file.starts_with("worn");
+        let files = [
+            ("a", 200, "worn large"),
+            ("a", 200, "large"),
+            ("b", 10, "worn small"),
+            // A worn file joins the small files of its partition, up to the target.
+            ("c", 80, "worn 1"),
+            ("c", 10, "small 1"),
+            ("c", 5, "small 2"),
+            ("c", 90, "worn 2"),
+            // A small file that is worn waits for the next one, as any small file does.
+            ("d", 40, "worn 3"),
+            ("d", 70, "small 3"),
+        ];
+        assert_eq!(
+            rewrites(files, 100, Maintenance::Daily, |_| 2, worn),
+            [
+                vec!["worn large"],
+                vec!["worn small"],
+                vec!["small 2", "small 1", "worn 1"],
+                vec!["worn 2"],
+                vec!["worn 3", "small 3"]
+            ]
+        );
+        // Where no file is small, each worn file is rewritten alone.
+        assert_eq!(
+            rewrites(files, 1, Maintenance::Daily, |_| 2, worn),
+            [["worn large"], ["worn small"], ["worn 1"], ["worn 2"], ["worn 3"]]
+        );
+    }
+
+    #[test]
+    fn a_file_is_worn_daily_once_more_than_5_percent_of_its_rows_are_deleted() {
+        for (deleted, rows, expected) in [
+            (5, 100, false),
+            (6, 100, true),
+            (1, 20, false),
+            (1, 19, true),
+            (0, 1, false),
+        ] {
+            let worn = |maintenance| worn(maintenance, deleted, rows);
+            assert_eq!(worn(Maintenance::Daily), expected, "{deleted} of {rows}");
+            assert!(!worn(Maintenance::Hourly), "{deleted} of {rows}");
+        }
+    }
+
+    #[test]
     fn small_files_are_rewritten_by_partition_hourly_once_they_fill_the_target_and_daily_once_there_are_two() {
         let files = [
             // Small, filling the target of 100 between them, packed smallest first.
@@ -681,24 +737,27 @@ mod tests {
             ("c", 10, "c1"),
         ];
         assert_eq!(
-            rewrites(files, 100, Maintenance::Hourly, |_| 2),
+            rewrites(files, 100, Maintenance::Hourly, |_| 2, |_| false),
             [vec!["a4", "a3", "a2", "a1"]]
         );
         assert_eq!(
-            rewrites(files, 100, Maintenance::Daily, |_| 2),
+            rewrites(files, 100, Maintenance::Daily, |_| 2, |_| false),
             [vec!["a4", "a3", "a2", "a1"], vec!["b1", "b2"]]
         );
         // A group closes before the file that would take it past the target, and a file left alone stays.
         let files = [("a", 60, "a1"), ("a", 60, "a2"), ("a", 60, "a3")];
-        assert_eq!(rewrites(files, 100, Maintenance::Hourly, |_| 2), [vec!["a1", "a2"]]);
+        assert_eq!(
+            rewrites(files, 100, Maintenance::Hourly, |_| 2, |_| false),
+            [vec!["a1", "a2"]]
+        );
         // Where one file is worth rewriting, it is due daily, and is taken from the end of a larger group too.
         let files = files.into_iter().chain([("b", 10, "b1"), ("c", 80, "c1")]);
         assert_eq!(
-            rewrites(files.clone(), 100, Maintenance::Daily, |_| 1),
+            rewrites(files.clone(), 100, Maintenance::Daily, |_| 1, |_| false),
             [vec!["a1"], vec!["a2"], vec!["a3"], vec!["b1"]]
         );
         assert_eq!(
-            rewrites(files, 100, Maintenance::Hourly, |_| 1),
+            rewrites(files, 100, Maintenance::Hourly, |_| 1, |_| false),
             [vec!["a1"], vec!["a2"], vec!["a3"]]
         );
     }
@@ -733,6 +792,39 @@ mod tests {
             size,
             deleted: RoaringTreemap::new(),
             inherited: Vec::new(),
+        }
+    }
+
+    /// The Iceberg and Delta pages quote this text under Compaction errors.
+    #[test]
+    fn a_damaged_file_gives_an_error_that_the_docs_quote() {
+        let schema = Arc::new(ArrowSchema::new(vec![longs("n")]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from_iter_values(0..1000))]).unwrap();
+        let snappy = parquet::file::properties::WriterProperties::builder()
+            .set_compression(parquet::basic::Compression::SNAPPY)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut whole = Vec::new();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(&mut whole, batch.schema(), Some(snappy)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let end = whole.len();
+        let objects = objects();
+        for damaged in [
+            // The page's header, then its compressed values.
+            4..24,
+            end / 4..end / 2,
+            // The metadata, then the magic number after it.
+            end - 100..end - 8,
+            end - 4..end,
+        ] {
+            let mut bytes = whole.clone();
+            bytes[damaged.clone()].fill(0xff);
+            let input = put_bytes(&objects, "t/damaged.parquet", bytes);
+            let read = table::for_each_batch(&objects, &input.path, input.size, |_| true, |_| Ok(()));
+            let why = read.unwrap_err();
+            let quoted = "could not read t/damaged.parquet as Parquet: ";
+            assert!(why.starts_with(quoted), "{damaged:?} of {end}: {why}");
         }
     }
 

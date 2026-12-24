@@ -153,6 +153,10 @@ table open, and only the assigned worker maintains it, on a thread of its own:
   target file size.
 - Once a day, it also removes the table's orphan files, and rewrites any
   partition's small files once there are two.
+- Once a day, it also rewrites any file, whatever its size, with more than 5% of
+  its rows deleted. Until then, each query reads the deleted rows and leaves
+  them out. In Iceberg, only deletes that name one data file count, because the
+  count comes from the table's metadata.
 
 An Iceberg table can have a sort order. A pipeline can name one: the destination
 sets it on a table it creates, and, with `evolve schema` on, on a table that
@@ -163,8 +167,8 @@ Compacting sorted files merges them, preserving the order without re-sorting.
 Small files not in the table's sort order (such as files written before the
 order was set, or left unsorted by another writer) are sorted during compaction.
 The daily run does this even if a partition has only one small file. A later run
-merges the sorted files. Full-size files are never rewritten, so they stay
-unsorted.
+merges the sorted files. A full-size file stays unsorted until it is rewritten
+for its deleted rows.
 
 One commit can replace small files in many partitions. The run commits each time
 its new files add up to the target file size. This keeps commit counts low for
