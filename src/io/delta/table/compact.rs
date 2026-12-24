@@ -72,6 +72,7 @@ impl DeltaMaintainer {
         let target = (fit.snapshot.metadata.property("delta.targetFileSize"))
             .and_then(size_bytes)
             .unwrap_or(*file_bytes) as u64;
+        let read_at = checkpoint.version;
         reads_changes(&fit.snapshot.protocol, &fit.schema)?;
         let LiveFiles { files, held } = self.live_files(fit, checkpoint)?;
         let files = (files.into_iter()).map(|(live, add)| {
@@ -82,18 +83,18 @@ impl DeltaMaintainer {
         let mut batch: Vec<Replacement> = Vec::new();
         let mut done = Vec::new();
         for group in groups {
-            // Another writer may have changed the table into one this writer does not support since the last commit.
-            fits(&fit.snapshot)?;
+            // Another writer may have changed the table since the last commit.
+            unmoved(fit, read_at)?;
             match self.rewrite(fit, group, options) {
                 Ok(replacement) => batch.push(replacement),
                 // A group that fails does not stop the others.
                 Err(why) => done.push(Err(why)),
             }
             if batch.iter().flat_map(|r| &r.file).map(|f| f.bytes).sum::<u64>() >= target {
-                done.push(self.commit(fit, std::mem::take(&mut batch)));
+                done.push(self.commit(fit, std::mem::take(&mut batch), read_at));
             }
         }
-        done.push(self.commit(fit, batch));
+        done.push(self.commit(fit, batch, read_at));
         // The live files are given back only once every group is rewritten or skipped.
         drop(held);
         done.into_iter().sum()
@@ -190,12 +191,13 @@ impl DeltaMaintainer {
         Ok(Replacement { replaced: group, file })
     }
 
-    /// Commits `batch` in one commit, leaving out each replacement whose files another writer changed first. Returns
-    /// how many of `batch` were committed.
-    fn commit(&self, fit: &mut Fit, mut batch: Vec<Replacement>) -> Result<usize, String> {
+    /// Commits `batch`, whose files were read from the checkpoint at version `read_at`, in one commit. Leaves out each
+    /// replacement whose files another writer changed first. Returns how many of `batch` were committed.
+    fn commit(&self, fit: &mut Fit, mut batch: Vec<Replacement>, read_at: i64) -> Result<usize, String> {
         let mut retry = Retry::new(Instant::now(), self.log.stall_after());
         while !batch.is_empty() {
             fit.advance(&self.log)?;
+            unmoved(fit, read_at)?;
             let changed = self.changed(fit)?;
             batch.retain(|r| r.replaced.iter().all(|(live, _)| !changed.contains(&live.path)));
             if batch.is_empty() || self.commit_together(fit, &batch)? {
@@ -242,6 +244,16 @@ impl DeltaMaintainer {
         fit.snapshot.committed(actions);
         Ok(true)
     }
+}
+
+/// Err when a run that read its files from the checkpoint at version `read_at` must stop: this writer does not support
+/// the table `fit` shows, or `fit` was read again from a later checkpoint. The commits since the later checkpoint do not
+/// show every change to the run's files, so a commit could bring back rows another writer deleted.
+fn unmoved(fit: &Fit, read_at: i64) -> Result<(), String> {
+    if fit.snapshot.checkpoint.as_ref().map(|c| c.version) != Some(read_at) {
+        return Err("another writer wrote a newer checkpoint during the run".to_string());
+    }
+    fits(&fit.snapshot)
 }
 
 /// Whether the `maintenance` run rewrites the file that the add action `add` adds, for the rows the file has lost
