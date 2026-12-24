@@ -405,7 +405,7 @@ impl Schema {
     }
 
     /// This schema, its chunks cut without their variants' own bytes, for a route on which no destination holds a
-    /// variant as Parquet's variant.
+    /// variant with its type.
     pub(crate) fn without_variant_bytes(self) -> Schema {
         Schema { variants: None, ..self }
     }
