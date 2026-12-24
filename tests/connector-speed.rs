@@ -65,9 +65,13 @@ struct Case {
 }
 
 enum Leg {
-    /// Seeds `rows` records of the corpus where the source reads them, under a name unique to this run. `None` when its
-    /// service is not configured.
-    Source(fn(run: &str, rows: u64) -> Option<Seeded>),
+    /// Seeds `rows` records of the corpus where the source reads them, under a name unique to this run, and returns
+    /// the source's declaration and the corpus record it reads first. `None` when its service is not configured.
+    Source(fn(run: &str, rows: u64) -> Option<(Value, u64)>),
+    /// Grows the table `name` to at least `rows` rows. Returns the declaration of a source that reads it, and the
+    /// number of rows it then has. The table is kept, and every run of that source reads it. `None` when its service is
+    /// not configured.
+    TableSource(fn(name: &str, rows: u64) -> Option<(Value, u64)>),
     /// Seeds a table under a name unique to this run, each row with its line in a column of its own rather than in
     /// `_raw`, and returns the declaration of a source that reads it in laps, so it never runs out.
     SqlSource(fn(run: &str, laps: &sql::Laps) -> Option<Value>),
@@ -80,15 +84,6 @@ enum Leg {
     MetricsDestination(fn(run: &str) -> Option<Value>),
     /// A receiver on this host, and how the harness sends it the corpus across the link.
     Receiver(Receiver, Sending),
-}
-
-/// What a source reads.
-struct Seeded {
-    /// The source's declaration.
-    decl: Value,
-    /// The corpus record it reads first. `None` for a table's rows, which have their line in a column of its own
-    /// rather than in `_raw`.
-    first: Option<u64>,
 }
 
 /// How the harness sends a receiver the corpus.
@@ -162,12 +157,12 @@ const CASES: &[Case] = &[
     Case {
         name: "delta source",
         services: &["trino", "polaris", "seaweedfs"],
-        leg: Leg::Source(tables::delta),
+        leg: Leg::TableSource(tables::delta),
     },
     Case {
         name: "iceberg source",
         services: &["trino", "polaris", "seaweedfs"],
-        leg: Leg::Source(tables::iceberg),
+        leg: Leg::TableSource(tables::iceberg),
     },
     Case {
         name: "http receiver",
@@ -1367,7 +1362,12 @@ fn wait_for(what: &str, want: u64, count: impl Fn() -> u64, mut each: impl FnMut
 /// Times `case` as `run` on `cores`, a finite input holding `rows` records; none when its service is not running.
 fn time_row(case: &'static Case, run: &str, rows: u64, link: Link, cores: &Cores) -> Option<Ran<Measured>> {
     match case.leg {
-        Leg::Source(seed) => seed(run, rows).map(|s| time_source(run, s.decl, s.first, rows, rows, case, cores)),
+        Leg::Source(seed) => {
+            seed(run, rows).map(|(decl, first)| time_source(run, decl, Some(first), rows, rows, case, cores))
+        }
+        Leg::TableSource(seed) => {
+            seed(tables::CORPUS, rows).map(|(decl, holds)| time_source(run, decl, None, holds, rows, case, cores))
+        }
         Leg::SqlSource(seed) => {
             seed(run, &sql::LAPS).map(|decl| time_source(run, decl, None, u64::MAX, rows, case, cores))
         }
@@ -2727,7 +2727,7 @@ mod kafka {
 
     /// Has the source read the last `rows` records of the one corpus topic, which grows to the most any row reads, so
     /// records are seeded once rather than for each row.
-    pub fn source(run: &str, rows: u64) -> Option<Seeded> {
+    pub fn source(run: &str, rows: u64) -> Option<(Value, u64)> {
         let brokers = live::kafka(&named(run))?;
         let broker = engines::Broker::attach(&brokers, containers(&["kafka", "kafka-2"]));
         let topic = engines::Corpus::Input(rows).topic(engines::APP_LOG);
@@ -2739,10 +2739,10 @@ mod kafka {
             broker.fits(run, engines::APP_LOG, rows.saturating_sub(holds), 1.0);
         }
         let first = broker.tail(&topic, run, rows, engines::APP_LOG);
-        Some(Seeded {
-            decl: json!({"id": "in", "type": "kafka", "brokers": brokers, "topics": [topic], "groupId": run}),
-            first: Some(first),
-        })
+        Some((
+            json!({"id": "in", "type": "kafka", "brokers": brokers, "topics": [topic], "groupId": run}),
+            first,
+        ))
     }
 
     /// Returns a destination that writes to a topic of its own, made with as many partitions as the source's corpus
@@ -2920,28 +2920,22 @@ mod s3 {
     }
 
     /// An `s3List` source reading a bucket that holds the corpus.
-    pub fn list_source(run: &str, rows: u64) -> Option<Seeded> {
+    pub fn list_source(run: &str, rows: u64) -> Option<(Value, u64)> {
         let at = live::seaweedfs(&named(run))?;
         live::bucket(&at, run);
         put(&at, run, rows);
         let decl = json!({"id": "in", "type": "s3List", "bucket": run, "pollIntervalSecs": 1});
-        Some(Seeded {
-            decl: with_keys(decl, &at),
-            first: Some(0),
-        })
+        Some((with_keys(decl, &at), 0))
     }
 
     /// An `s3Sqs` source reading a bucket that holds the corpus, from a queue that announces each file.
-    pub fn sqs_source(run: &str, rows: u64) -> Option<Seeded> {
+    pub fn sqs_source(run: &str, rows: u64) -> Option<(Value, u64)> {
         let at = live::seaweedfs(&named(run))?;
         live::bucket(&at, run);
         let queue = announced::queue(run);
         announced::announce(&queue, run, &put(&at, run, rows));
         let decl = json!({"id": "in", "type": "s3Sqs", "queueUrl": queue});
-        Some(Seeded {
-            decl: with_keys(decl, announced::URL),
-            first: Some(0),
-        })
+        Some((with_keys(decl, announced::URL), 0))
     }
 
     pub fn destination(run: &str) -> Option<Value> {
@@ -3024,18 +3018,18 @@ mod gcs {
         })
     }
 
-    pub fn list_source(run: &str, rows: u64) -> Option<Seeded> {
+    pub fn list_source(run: &str, rows: u64) -> Option<(Value, u64)> {
         let at = live::gcs(&named(run))?;
         bucket(&at, run);
         put(&at, run, rows);
-        Some(Seeded {
-            decl: json!({"id": "in", "type": "gcsList", "bucket": run, "endpoint": at, "serviceAccountKey": KEY,
+        Some((
+            json!({"id": "in", "type": "gcsList", "bucket": run, "endpoint": at, "serviceAccountKey": KEY,
                     "pollIntervalSecs": 1}),
-            first: Some(0),
-        })
+            0,
+        ))
     }
 
-    pub fn pubsub_source(run: &str, rows: u64) -> Option<Seeded> {
+    pub fn pubsub_source(run: &str, rows: u64) -> Option<(Value, u64)> {
         let at = live::gcs(&named(run))?;
         let pubsub = live::pubsub(&named(run))?;
         let project = format!("{pubsub}/v1/projects/smeltr");
@@ -3060,11 +3054,11 @@ mod gcs {
                 json!({"messages": [message]}).to_string(),
             );
         }
-        Some(Seeded {
-            decl: json!({"id": "in", "type": "gcsPubSub", "subscription": format!("projects/smeltr/subscriptions/{run}"),
+        Some((
+            json!({"id": "in", "type": "gcsPubSub", "subscription": format!("projects/smeltr/subscriptions/{run}"),
                     "pubsubEndpoint": pubsub, "endpoint": at, "serviceAccountKey": KEY}),
-            first: Some(0),
-        })
+            0,
+        ))
     }
 
     pub fn destination(run: &str) -> Option<Value> {
@@ -3121,18 +3115,15 @@ mod azure {
         fields
     }
 
-    pub fn list_source(run: &str, rows: u64) -> Option<Seeded> {
+    pub fn list_source(run: &str, rows: u64) -> Option<(Value, u64)> {
         let at = live::azure(&named(run))?;
         container(&at, run);
         put(&at, run, rows);
         let list = json!({"id": "in", "type": "azureBlobList", "container": run, "pollIntervalSecs": 1});
-        Some(Seeded {
-            decl: decl(&at, list),
-            first: Some(0),
-        })
+        Some((decl(&at, list), 0))
     }
 
-    pub fn queue_source(run: &str, rows: u64) -> Option<Seeded> {
+    pub fn queue_source(run: &str, rows: u64) -> Option<(Value, u64)> {
         let at = live::azure(&named(run))?;
         let queues = live::azure_queue(&named(run))?;
         let queue = format!("{queues}/{run}");
@@ -3153,10 +3144,10 @@ mod azure {
                 format!("<QueueMessage><MessageText>{text}</MessageText></QueueMessage>"),
             );
         }
-        Some(Seeded {
-            decl: decl(&at, json!({"id": "in", "type": "azureBlobQueue", "queueUrl": queue})),
-            first: Some(0),
-        })
+        Some((
+            decl(&at, json!({"id": "in", "type": "azureBlobQueue", "queueUrl": queue})),
+            0,
+        ))
     }
 
     pub fn destination(run: &str) -> Option<Value> {
@@ -3195,7 +3186,7 @@ mod sftp {
         )
     }
 
-    pub fn source(run: &str, rows: u64) -> Option<Seeded> {
+    pub fn source(run: &str, rows: u64) -> Option<(Value, u64)> {
         let mut decl = decl(run, "in", "sftp")?;
         let dir = directory(run);
         // One tar of every file through one exec, because an exec for each file seeded 1.3 files a second.
@@ -3209,7 +3200,7 @@ mod sftp {
             tar.write_all(&[0; 1024])
         });
         decl["pollIntervalSecs"] = json!(1);
-        Some(Seeded { decl, first: Some(0) })
+        Some((decl, 0))
     }
 
     /// The ustar header of the file `name` of `size` bytes, owned by the user the worker signs in as. Tar extracting as
@@ -3294,40 +3285,51 @@ fn delivered(case: &Case, rows: u64, seed: impl FnOnce(&str) -> Option<Value>) -
     Some(kept)
 }
 
-/// A source reads every record its row seeds, once: a table's by its `id`, the corpus's by its line.
+/// The S3 SQS row's source reads each record of the corpus that the row seeds, once.
 #[test]
-fn a_source_row_reads_each_record_it_seeds_once() {
+fn the_s3_sqs_row_reads_each_record_it_seeds_once() {
     let rows = FILE_ROWS + 7;
-    for name in ["s3 sqs source", "delta source", "iceberg source"] {
-        let case = CASES.iter().find(|c| c.name == name).unwrap();
-        let Leg::Source(seed) = case.leg else {
-            panic!("{name} is no source")
-        };
-        let mut reads = None;
+    let case = CASES.iter().find(|c| c.name == "s3 sqs source").unwrap();
+    let Some(kept) = delivered(case, rows, |run| Some(s3::sqs_source(run, rows)?.0)) else {
+        return;
+    };
+    let mut read: Vec<&str> = kept.iter().map(|row| row["_raw"].as_str().unwrap()).collect();
+    let mut want: Vec<String> = (0..rows).map(line).collect();
+    read.sort_unstable();
+    want.sort_unstable();
+    assert!(read == want, "the source did not read each record once");
+}
+
+/// A table gives each of its rows once after it has grown, and after Trino forgot a table whose files are still there.
+#[test]
+fn a_grown_table_gives_each_row_once() {
+    let rows = 2 * tables::LINES + 7;
+    for case in CASES {
+        let Leg::TableSource(seed) = case.leg else { continue };
         let Some(kept) = delivered(case, rows, |run| {
-            let seeded = seed(run, rows)?;
-            reads = seeded.first;
-            Some(seeded.decl)
+            seed(run, 1)?;
+            // Dropping a Delta table made at a location leaves its files.
+            let catalog = case.name.split(' ').next().unwrap();
+            let drop = format!("DROP TABLE {catalog}.{}.{}", tables::SCHEMA, underscored(run));
+            live::trino_query(&live::trino(&named(run))?, &drop).expect("the table is dropped");
+            seed(run, rows / 2)?;
+            assert_eq!(seed(run, rows)?.1, rows, "{} did not grow", case.name);
+            let (decl, holds) = seed(run, 1)?;
+            assert_eq!(holds, rows, "{} lost rows", case.name);
+            Some(decl)
         }) else {
             continue;
         };
-        // A table's line follows a hash and a space.
+        // A row's line follows a hash and a space.
         let mut read: Vec<(u64, &str)> = (kept.iter())
-            .map(|row| match reads {
-                Some(_) => (0, row["_raw"].as_str().unwrap()),
-                None => (row["id"].as_u64().unwrap(), &row["line"].as_str().unwrap()[33..]),
-            })
-            .collect();
-        let lines: Vec<String> = (0..rows)
-            .map(|i| line(reads.map_or(i % tables::LINES, |first| first + i)))
-            .collect();
-        let mut want: Vec<(u64, &str)> = (0..)
-            .zip(&lines)
-            .map(|(i, l)| (if reads.is_some() { 0 } else { i }, l.as_str()))
+            .map(|row| (row["id"].as_u64().unwrap(), &row["line"].as_str().unwrap()[33..]))
             .collect();
         read.sort_unstable();
-        want.sort_unstable();
-        assert!(read == want, "{name} did not read each record once");
+        let lines: Vec<String> = (0..tables::LINES).map(line).collect();
+        let want: Vec<(u64, &str)> = (0..rows)
+            .map(|id| (id, lines[(id % tables::LINES) as usize].as_str()))
+            .collect();
+        assert!(read == want, "{} did not give each row once", case.name);
     }
 }
 
@@ -3534,34 +3536,64 @@ mod sql {
 mod tables {
     use super::*;
 
+    /// The table every run reads.
+    pub const CORPUS: &str = "cs-corpus";
+
     /// Trino's schema of the Delta tables.
     pub const SCHEMA: &str = "connector_speed";
 
     /// The corpus lines a table repeats, kept few enough to fit in one query.
     pub const LINES: u64 = 1_000;
 
-    /// Makes `table` with the properties `with`, and fills it with `rows` rows: an `id`, an `at` that follows from it,
-    /// and a `line` that starts with a hash of it. Without the hash, the repeated lines compress so well that a file
-    /// holds millions of rows. Trino's target file size is set to 16 MB, so that every thread has files to read.
-    fn fill(run: &str, table: &str, with: &str, rows: u64) -> Option<()> {
-        let trino = live::trino(&named(run))?;
+    /// Grows the table `name` of `schema` to at least `rows` rows, and returns the number of rows it then has. Its
+    /// files are at `at`, a bucket and a path. A row is an `id`, an `at` that follows from it, and a `line` that starts
+    /// with a hash of it. Without the hash, the repeated lines compress so well that a file holds millions of rows.
+    /// `with` and the session set Trino's target file size to 16 MB, so that every thread has files to read.
+    fn grow(name: &str, schema: &str, at: &str, with: &str, rows: u64) -> Option<u64> {
+        let trino = live::trino(&named(name))?;
+        let ask =
+            |sql: &str| live::trino_query_with(&trino, "delta.target_max_file_size=16MB", sql).expect("Trino answers");
+        let name = underscored(name);
+        let table = format!("{schema}.{name}");
+        if ask(&format!("SHOW TABLES FROM {schema} LIKE '{name}'")).is_empty() {
+            // SeaweedFS keeps its files when its container is made again, and Trino and Polaris forget their tables.
+            // Trino does not create a table at a location that has files.
+            exec(
+                "seaweedfs",
+                &["weed", "shell"],
+                format!("fs.rm -rf /buckets/{at}\n").as_bytes(),
+            );
+            ask(&format!(
+                "CREATE TABLE {table} WITH (location = 's3://{at}'{with}) AS {} WITH NO DATA",
+                select(0, 0)
+            ));
+        }
+        let holds = ask(&format!("SELECT count(*) FROM {table}"))[0][0]
+            .as_u64()
+            .expect("a count");
+        if holds < rows {
+            ask(&format!("INSERT INTO {table} {}", select(holds, rows)));
+        }
+        Some(holds.max(rows))
+    }
+
+    /// The query that makes the rows with an `id` from `from` until `to`.
+    fn select(from: u64, to: u64) -> String {
         let lines: Vec<String> = (0..LINES)
             .map(|i| format!("({i}, '{}')", line(i).replace('\'', "\'\'")))
             .collect();
         // A sequence holds at most 10,000 numbers, so two of them count the repeats.
-        let sql = format!(
-            "CREATE TABLE {table} WITH ({with}) AS \
-             SELECT id, timestamp '2026-10-01 00:00:00.000 UTC' + id * interval '0.001' second AS at, \
+        format!(
+            "SELECT id, timestamp '2026-10-01 00:00:00.000 UTC' + id * interval '0.001' second AS at, \
                     to_hex(md5(to_utf8(cast(id AS varchar)))) || ' ' || line AS line \
              FROM (SELECT (a * 1000 + b) * {LINES} + i AS id, line \
-                   FROM UNNEST(sequence(0, {})) AS a(a) CROSS JOIN UNNEST(sequence(0, 999)) AS b(b) \
+                   FROM UNNEST(sequence({}, {})) AS a(a) CROSS JOIN UNNEST(sequence(0, 999)) AS b(b) \
                    CROSS JOIN (VALUES {}) AS lines(i, line)) \
-             WHERE id < {rows}",
-            rows / (1_000 * LINES),
+             WHERE id >= {from} AND id < {to}",
+            from / (1_000 * LINES),
+            to / (1_000 * LINES),
             lines.join(", ")
-        );
-        live::trino_query_with(&trino, "delta.target_max_file_size=16MB", &sql).expect("Trino fills the table");
-        Some(())
+        )
     }
 
     /// `decl` with what every table source here declares.
@@ -3573,33 +3605,28 @@ mod tables {
         decl
     }
 
-    pub fn delta(run: &str, rows: u64) -> Option<Seeded> {
-        let trino = live::trino(&named(run))?;
-        let at = live::seaweedfs(&named(run))?;
-        live::bucket(&at, run);
-        live::trino_query(&trino, &format!("CREATE SCHEMA IF NOT EXISTS delta.{SCHEMA}")).expect("a schema");
-        let location = format!("s3://{run}/table");
-        let table = format!("delta.{SCHEMA}.{}", underscored(run));
-        fill(run, &table, &format!("location = '{location}'"), rows)?;
-        let decl = source(json!({"type": "delta", "location": location}));
-        Some(Seeded {
-            decl: s3::with_keys(decl, &at),
-            first: None,
-        })
+    pub fn delta(name: &str, rows: u64) -> Option<(Value, u64)> {
+        let trino = live::trino(&named(name))?;
+        let s3 = live::seaweedfs(&named(name))?;
+        live::bucket(&s3, name);
+        let schema = format!("delta.{SCHEMA}");
+        live::trino_query(&trino, &format!("CREATE SCHEMA IF NOT EXISTS {schema}")).expect("a schema");
+        let at = format!("{name}/table");
+        let holds = grow(name, &schema, &at, "", rows)?;
+        let decl = source(json!({"type": "delta", "location": format!("s3://{at}")}));
+        Some((s3::with_keys(decl, &s3), holds))
     }
 
-    pub fn iceberg(run: &str, rows: u64) -> Option<Seeded> {
-        let polaris = live::polaris(&named(run))?;
-        let (namespace, name) = ([ICEBERG_NAMESPACE.to_string()], underscored(run));
+    pub fn iceberg(name: &str, rows: u64) -> Option<(Value, u64)> {
+        let polaris = live::polaris(&named(name))?;
+        let namespace = [ICEBERG_NAMESPACE.to_string()];
         polaris.make_namespace(&namespace);
-        let table = format!("iceberg.{ICEBERG_NAMESPACE}.{name}");
-        fill(run, &table, "target_max_file_size = '16MB'", rows)?;
-        let mut decl = source(polaris.source(live::POLARIS_ROOT.0, &namespace, &name));
+        let at = format!("{}/{ICEBERG_NAMESPACE}/{name}", live::POLARIS_BUCKET);
+        let with = ", target_max_file_size = '16MB'";
+        let holds = grow(name, &format!("iceberg.{ICEBERG_NAMESPACE}"), &at, with, rows)?;
+        let mut decl = source(polaris.source(live::POLARIS_ROOT.0, &namespace, &underscored(name)));
         decl["clientSecret"] = "SM_POLARIS_SECRET".into();
-        Some(Seeded {
-            decl: s3::with_keys(decl, &polaris.s3),
-            first: None,
-        })
+        Some((s3::with_keys(decl, &polaris.s3), holds))
     }
 }
 
