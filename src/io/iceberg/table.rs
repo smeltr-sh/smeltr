@@ -207,8 +207,7 @@ pub(super) fn opened(
     runtime: &Arc<tokio::runtime::Runtime>,
 ) -> Result<(Location, Arc<dyn ObjectStore>), IoError> {
     let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", table.name));
-    let location = Location::parse(&loaded.metadata.location).map_err(refused)?;
-    let (data, meta) = places(&location, &loaded.metadata).map_err(refused)?;
+    let (location, data, meta) = places(&loaded.metadata).map_err(refused)?;
     let (access, credentials) = storage(table, &loaded.config, &loaded.storage_credentials, &data, &meta, || {
         Ok(signed_in.another())
     })?;
@@ -378,7 +377,8 @@ fn open(
         None => return Err(refused(NOT_CREATED.into())),
     };
     fits(&loaded.metadata, config).map_err(refused)?;
-    evolve(catalog, subject, config, record, loaded)
+    written_places(&loaded.metadata).map_err(refused)?;
+    evolve(catalog, subject, config, record, loaded, None)
 }
 
 /// Err when smeltr supports no table like `table`, which `named` names: of a format version it does not know, or
@@ -655,15 +655,19 @@ pub(super) fn column_id(fields: &[NestedField], path: &[String]) -> Option<i32> 
     }
 }
 
+const NO_SPEC: &str = "the table has no default partition spec";
+
 /// Adds the record's new columns to the table, and gives its `unknown` columns the record's types, so every file is
 /// written with ids the table holds. Gives the table and
-/// its schema for the record. Err when the table holds a column as another type than the record, or keeps changing.
+/// its schema for the record. Err when the table has a column of another type than the record's, or keeps changing, or
+/// when files cannot be partitioned by `spec`. A `spec` of None means the table's default.
 fn evolve(
     catalog: &mut Catalog,
     subject: &str,
     config: &IcebergDestinationConfig,
     record: &DataType,
     mut loaded: Loaded,
+    spec: Option<&PartitionSpec>,
 ) -> Result<(Loaded, Schema), IoError> {
     let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table.name));
     let failed = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table.name));
@@ -694,6 +698,8 @@ fn evolve(
                 "the catalog accepted the record's columns, but the table it sent back does not have them".into(),
             ));
         }
+        let spec = (spec.or(table.spec())).ok_or_else(|| refused(NO_SPEC.into()))?;
+        partition_types(spec, &evolution.schema, &table.schemas).map_err(refused)?;
         // Ids of schemas the table no longer uses stay taken.
         evolution.schema.schema_id = table.schemas.iter().map(|s| s.schema_id).max().map_or(0, |id| id + 1);
         let mut requirements = vec![
@@ -907,13 +913,36 @@ fn s3_scheme(uri: &str) -> String {
     }
 }
 
-/// Returns where the table's data files go, and where its manifests and manifest lists go: under the table's
-/// `location` unless a property says otherwise.
-fn places(location: &Location, table: &TableMetadata) -> Result<(Location, Location), String> {
-    Ok((
-        within(location, table, "write.data.path", "data")?,
-        within(location, table, "write.metadata.path", "metadata")?,
-    ))
+/// Returns the table's location, the folder for its data files, and the folder for its manifests and manifest lists.
+/// Each folder is under the location unless a table property says otherwise.
+fn places(table: &TableMetadata) -> Result<(Location, Location, Location), String> {
+    let location = Location::parse(&table.location)?;
+    let data = within(&location, table, "write.data.path", "data")?;
+    let meta = within(&location, table, "write.metadata.path", "metadata")?;
+    Ok((location, data, meta))
+}
+
+/// Returns the table's `places`, to write to. Err when a folder's path is too long for a file name to fit in an object
+/// key.
+fn written_places(metadata: &TableMetadata) -> Result<(Location, Location, Location), String> {
+    let (location, data, meta) = places(metadata)?;
+    let hashed = property_on(metadata, "write.object-storage.enabled", false);
+    let hash_bytes = if hashed { "0000/0000/0000/00000000/".len() } else { 0 };
+    // Every file would be refused by the store, and its write retried until the destination stalls.
+    for (place, what, longest) in [
+        (&data, "data", hash_bytes + LONGEST_DATA_NAME),
+        (&meta, "manifest", LONGEST_META_NAME),
+    ] {
+        if place.key("").len() + 1 + longest > objects::MAX_KEY_BYTES {
+            return Err(format!(
+                "the table keeps its {what} files under {:?}, which leaves no room for a file's name in the {} \
+                 bytes of an object's key",
+                place.uri(""),
+                objects::MAX_KEY_BYTES
+            ));
+        }
+    }
+    Ok((location, data, meta))
 }
 
 /// Returns where the table keeps one kind of file: the location `property` names, else `default` under the table's
@@ -973,8 +1002,6 @@ struct Fit {
     schema: Schema,
     /// The spec files are partitioned by.
     spec: PartitionSpec,
-    /// Each spec field's value type and transform.
-    partition_types: Vec<(Primitive, Transform)>,
     /// How much of each column's statistics its files' entries carry, as the table set it when `schema` or `spec` was
     /// last taken.
     metrics: Metrics,
@@ -1008,18 +1035,11 @@ struct IcebergMaintainer {
     config: IcebergDestinationConfig,
 }
 
-/// Returns the table's default spec, and each of its fields' value type and transform, for files written with
-/// `schema`.
-fn default_spec(
-    metadata: &TableMetadata,
-    schema: &Schema,
-) -> Result<(PartitionSpec, Vec<(Primitive, Transform)>), String> {
-    let spec = metadata
-        .spec()
-        .cloned()
-        .ok_or("the table has no default partition spec")?;
-    let types = partition_types(&spec, schema, &metadata.schemas)?;
-    Ok((spec, types))
+/// Returns the table's default spec. Err when files written with `schema` cannot be partitioned by it.
+fn default_spec(metadata: &TableMetadata, schema: &Schema) -> Result<PartitionSpec, String> {
+    let spec = metadata.spec().ok_or(NO_SPEC)?;
+    partition_types(spec, schema, &metadata.schemas)?;
+    Ok(spec.clone())
 }
 
 fn property_on(metadata: &TableMetadata, key: &str, default: bool) -> bool {
@@ -1224,10 +1244,10 @@ impl IcebergCommitter {
             return Err("the table was replaced by another of its name; the destination restarts on it".into());
         }
         fits(&loaded.metadata, &self.config)?;
-        let (loaded, table) =
-            evolve(&mut self.catalog, &self.subject, config, widened, loaded).map_err(|e| e.to_string())?;
         let fit = &mut self.fit;
-        fit.partition_types = partition_types(&fit.spec, &table, &loaded.metadata.schemas)?;
+        let spec = Some(&fit.spec);
+        let (loaded, table) =
+            evolve(&mut self.catalog, &self.subject, config, widened, loaded, spec).map_err(|e| e.to_string())?;
         fit.metadata = loaded.metadata;
         fit.metadata_location = loaded.metadata_location;
         fit.metrics = Metrics::of(&fit.metadata.properties, &table, &self.config.table.name);
@@ -1355,7 +1375,7 @@ impl IcebergCommitter {
     fn reopen(&mut self) -> Result<(), String> {
         self.reload()?;
         let fit = &mut self.fit;
-        (fit.spec, fit.partition_types) = default_spec(&fit.metadata, &fit.schema)?;
+        fit.spec = default_spec(&fit.metadata, &fit.schema)?;
         fit.metrics = Metrics::of(&fit.metadata.properties, &fit.schema, &self.config.table.name);
         self.take_order();
         Ok(())
@@ -1423,27 +1443,11 @@ impl Fit {
         config: &IcebergDestinationConfig,
     ) -> Result<Fit, String> {
         fits(&metadata, config)?;
-        let (spec, partition_types) = default_spec(&metadata, &schema)?;
-        let location = Location::parse(&metadata.location)?;
-        let (data, meta) = places(&location, &metadata)?;
+        let spec = default_spec(&metadata, &schema)?;
+        let (location, data, meta) = written_places(&metadata)?;
         let hashed = property_on(&metadata, "write.object-storage.enabled", false).then(|| Hashed {
             partitioned: property_on(&metadata, "write.object-storage.partitioned-paths", true),
         });
-        let hash_bytes = hashed.as_ref().map_or(0, |_| "0000/0000/0000/00000000/".len());
-        // Every file would be refused by the store, and its write retried until the destination stalls.
-        for (place, what, longest) in [
-            (&data, "data", hash_bytes + LONGEST_DATA_NAME),
-            (&meta, "manifest", LONGEST_META_NAME),
-        ] {
-            if place.key("").len() + 1 + longest > objects::MAX_KEY_BYTES {
-                return Err(format!(
-                    "the table keeps its {what} files under {:?}, which leaves no room for a file's name in the {} \
-                     bytes of an object's key",
-                    place.uri(""),
-                    objects::MAX_KEY_BYTES
-                ));
-            }
-        }
         let metrics = Metrics::of(&metadata.properties, &schema, &config.table.name);
         let order = sort::order(&metadata, sort::default_id(&metadata), &schema, &config.table.name);
         Ok(Fit {
@@ -1456,7 +1460,6 @@ impl Fit {
             metadata_location,
             schema,
             spec,
-            partition_types,
             metrics,
             order,
         })
@@ -1814,16 +1817,16 @@ impl Fit {
 
     /// `file`'s manifest entry, its partition values read back from its partition's text.
     fn entry(&self, snapshot_id: i64, file: &DataFile) -> Result<DataFileEntry, String> {
-        if file.partition.values.len() != self.partition_types.len() {
+        let types = partition_types(&self.spec, &self.schema, &self.metadata.schemas)?;
+        if file.partition.values.len() != types.len() {
             return Err(format!(
                 "{} has {} partition values, and the spec {}",
                 file.path,
                 file.partition.values.len(),
-                self.partition_types.len()
+                types.len()
             ));
         }
-        let partition = self
-            .partition_types
+        let partition = types
             .iter()
             .zip(&file.partition.values)
             .map(|((result, transform), (_, text))| literal_of(result, transform, text))
@@ -3118,6 +3121,38 @@ mod tests {
     }
 
     #[test]
+    fn a_table_whose_files_it_cannot_write_is_refused_before_anything_is_committed() {
+        let refused = |change: fn(&mut TableMetadata), why: &str| {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let url = serve(fake.clone());
+            let config = config(&url, &["p"]);
+            let record = st(&[("p", DataType::Str), ("a", DataType::Str)]);
+            committer(&url, &config, &record, &Arc::new(InMemory::new()));
+            change(fake.lock().table.as_mut().unwrap());
+            let commits = fake.lock().commits;
+
+            // The record leaves out the partition column and has a column that the table lacks.
+            let record = st(&[("a", DataType::Str), ("b", DataType::Str)]);
+            let refused = open(&mut client(&url), "d", &config, &record).err();
+            assert_eq!(fake.lock().commits, commits, "a refused table gained a commit: {why}");
+            let e = refused.expect("the table is refused");
+            assert!(e.is_rejection() && e.message.contains(why), "{e}");
+        };
+        refused(
+            |table| {
+                table.schemas[0].fields[0].field_type = Type::Primitive(Primitive::Other("decimal(9,2)".into()));
+            },
+            "cannot be applied to a decimal(9,2) column",
+        );
+        refused(
+            |table| {
+                (table.properties).insert("write.data.path".into(), "s3://elsewhere/data".into());
+            },
+            "is in another store than its location",
+        );
+    }
+
+    #[test]
     fn an_unknown_column_the_record_writes_takes_its_type_where_the_schema_may_change() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
@@ -3258,6 +3293,40 @@ mod tests {
         // Widened again by the same key, the table already holds its column and no schema is added.
         committer.widen(&config, &route, &widened).unwrap();
         assert_eq!(fake.lock().table.as_ref().unwrap().schemas.len(), 2);
+    }
+
+    #[test]
+    fn a_new_key_takes_its_column_after_another_writer_partitions_by_what_cannot_be_written() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let config = IcebergDestinationConfig {
+            other_keys: OtherKeys::Each,
+            ..config(&url, &[])
+        };
+        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let mut committer = committer(&url, &config, &route, &Arc::new(InMemory::new()));
+        {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().unwrap();
+            let mut spec = table.partition_specs[0].clone();
+            spec.spec_id += 1;
+            spec.fields.push(PartitionField {
+                name: "a_zorder".into(),
+                transform: Transform::Other("zorder".into()),
+                source_id: 1,
+                source_ids: None,
+                field_id: 1000,
+            });
+            table.default_spec_id = spec.spec_id;
+            table.partition_specs.push(spec);
+        }
+
+        // The open files keep the spec they were started with, so the row is written and not refused as bad.
+        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        committer.widen(&config, &route, &widened).unwrap();
+        assert_eq!(fake.lock().table.as_ref().unwrap().schemas.len(), 2);
+        let why = committer.reopen().unwrap_err();
+        assert!(why.contains("the transform zorder cannot be applied"), "{why}");
     }
 
     #[test]
