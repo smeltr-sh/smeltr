@@ -45,7 +45,7 @@ impl<'v> Forms<'v> {
             Payload::Record => {
                 let (view, rows) = (self.view, self.rows);
                 (self.json.get_or_insert_with(|| Writer::new(view, rows))).write_row(row, &mut self.doc);
-                Ok(self.doc.as_slice().to_vec())
+                Ok(self.doc.to_vec())
             }
             Payload::Text { field, wrap: held } => match self.view.text(field, row) {
                 Some(text) => wrap(held, text.into_bytes()),
