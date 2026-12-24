@@ -569,8 +569,8 @@ impl DeltaCommitter {
             schema,
             identities,
             generated,
+            partitions,
         } = evolved(&log, &mut snapshot, record, other_keys, &arrow, changes)?;
-        let partitions = partition_columns(&snapshot.metadata, &schema).map_err(IoError::rejected)?;
         let defaulted = schema::defaulted(&arrow, &schema);
         let written = files(&arrow, &schema, &defaulted);
         let sequences = Arc::new(Sequences::new(generated, log.clone()));
@@ -660,7 +660,7 @@ impl DeltaCommitter {
             "another writer changed the default of a column the record does not write"
         } else if widened && !schema::only_widened(&self.schema, &now.schema) {
             "another writer changed a column the record writes"
-        } else if partition_columns(&self.snapshot.metadata, &now.schema)? != self.partitions {
+        } else if now.partitions != self.partitions {
             "another writer changed the table's partitioning"
         } else {
             if !widened {
@@ -907,6 +907,7 @@ fn seen(
         return Err(why);
     }
     let evolved = Evolved {
+        partitions: partition_columns(&snapshot.metadata, &evolution.schema)?,
         schema: current,
         identities,
         generated,
@@ -978,6 +979,7 @@ struct Evolved {
     /// The table's identity columns, and the ones of them the record's files generate.
     identities: Vec<Identity>,
     generated: Vec<Identity>,
+    partitions: Vec<PartitionColumn>,
 }
 
 /// The schema that files of `record` are written with, before the table names their columns: under `each`,
@@ -2354,6 +2356,24 @@ mod tests {
         assert!(committer.sequences.computed(&committer.schema).is_empty());
         committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
         assert!(!table.commit(1).unwrap().iter().any(|a| a.get("metaData").is_some()));
+    }
+
+    #[test]
+    fn a_table_partitioned_by_a_type_this_writer_cannot_write_is_refused_before_anything_is_committed() {
+        for t in ["decimal(10,2)", "binary"] {
+            let table = table_with(&st(&[("a", DataType::Str)]), &[], |action| {
+                if let Some(m) = action.get_mut("metaData") {
+                    let schema = json!({"type": "struct", "fields": [
+                        {"name": "a", "type": "string", "nullable": true, "metadata": {}},
+                        {"name": "p", "type": t, "nullable": true, "metadata": {}}]});
+                    m["schemaString"] = json!(schema.to_string());
+                    m["partitionColumns"] = json!(["p"]);
+                }
+            });
+            let why = table.refused(&st(&[("a", DataType::Str), ("b", DataType::Str)]), &[]);
+            assert!(why.contains("the table is partitioned by p"), "{why}");
+            assert!(table.commit(1).is_none(), "{t}: a refused table gained a commit");
+        }
     }
 
     #[test]
