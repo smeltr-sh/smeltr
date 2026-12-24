@@ -4,21 +4,22 @@
 <script lang="ts">
   import { ago } from './time';
   import { firstLineText } from './markdown';
+  import { Polled } from './poll.svelte';
   import { listConversations, refused, type ConversationSummaryDto } from './api';
 
   let { open }: { open?: string } = $props();
 
   let conversations = $state<ConversationSummaryDto[]>([]);
 
-  export async function refresh() {
-    const listed = await listConversations();
-    if (refused(listed)) return;
-    conversations = listed.conversations;
-  }
-
-  $effect(() => {
-    void refresh();
+  const listed = new Polled(listConversations, {
+    every: 0,
+    repeat: () => false,
+    apply: (got) => {
+      if (!refused(got)) conversations = got.conversations;
+    },
   });
+
+  export const refresh = () => listed.now();
 </script>
 
 <nav class="list" aria-label="Conversations">

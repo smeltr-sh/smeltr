@@ -323,7 +323,7 @@
       The table's protocol asks for more than this writer does. Write to a table whose protocol
       <a href="#before-you-start">Check table compatibility</a> lists.
     </dd>
-    <dt><strong>the table maps columns by …, which this writer does not</strong></dt>
+    <dt><strong>column mapping mode … is not supported</strong></dt>
     <dd>Write to a table that maps columns by name or by id, or not at all.</dd>
     <dt>
       <strong

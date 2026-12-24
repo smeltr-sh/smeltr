@@ -20,8 +20,9 @@ use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use serde_json::{Map, Value, json};
 
 use super::default::{self, CURRENT_DEFAULT};
-use super::log::uuid;
+use super::log::{Metadata, Protocol, uuid};
 use crate::core::column::DataType;
+use crate::io::compact;
 use crate::io::parquet::{at, columns, other_keys_columns, variant_group, written_type};
 use crate::io::table::{Kind, fills_map, left_null, mismatch, takes_leaf};
 use crate::plan::config::OtherKeys;
@@ -73,6 +74,16 @@ impl StructType {
         }
     }
 
+    /// The schema of the table `protocol` and `metadata` describe. A table that maps no columns finds its
+    /// columns by name, so its schema is given no physical names and no ids.
+    pub(crate) fn of(protocol: &Protocol, metadata: &Metadata) -> Result<StructType, String> {
+        let mut schema = StructType::parse(&metadata.schema_string)?;
+        if mapping_mode(protocol, metadata) == "none" {
+            schema.fields.iter_mut().for_each(StructField::unmap);
+        }
+        Ok(schema)
+    }
+
     /// The schema as a `metaData` action's `schemaString` carries it.
     pub(crate) fn to_json(&self) -> String {
         self.value().to_string()
@@ -109,34 +120,21 @@ impl StructField {
         self.metadata.get(COLUMN_ID).and_then(Value::as_i64)
     }
 
-    /// The column without its metadata, at any depth: a column with no physical name goes by its own.
-    pub(crate) fn unmapped(&self) -> StructField {
-        fn unmapped(ty: &Type) -> Type {
+    /// Takes away the column's physical names and ids, at any depth. It then goes by its own name.
+    pub(crate) fn unmap(&mut self) {
+        fn unmap(ty: &mut Type) {
             match ty {
-                Type::Primitive(_) => ty.clone(),
-                Type::Struct(s) => Type::Struct(StructType {
-                    fields: s.fields.iter().map(StructField::unmapped).collect(),
-                }),
-                Type::Array { element, contains_null } => Type::Array {
-                    element: Box::new(unmapped(element)),
-                    contains_null: *contains_null,
-                },
-                Type::Map {
-                    key,
-                    value,
-                    value_contains_null,
-                } => Type::Map {
-                    key: Box::new(unmapped(key)),
-                    value: Box::new(unmapped(value)),
-                    value_contains_null: *value_contains_null,
-                },
+                Type::Primitive(_) => {}
+                Type::Struct(s) => s.fields.iter_mut().for_each(StructField::unmap),
+                Type::Array { element, .. } => unmap(element),
+                Type::Map { key, value, .. } => {
+                    unmap(key);
+                    unmap(value);
+                }
             }
         }
-        StructField {
-            data_type: unmapped(&self.data_type),
-            metadata: Map::new(),
-            ..self.clone()
-        }
+        (self.metadata).retain(|key, _| ![PHYSICAL_NAME, COLUMN_ID, NESTED_IDS].contains(&key.as_str()));
+        unmap(&mut self.data_type);
     }
 }
 
@@ -243,6 +241,13 @@ fn parse_field(value: &Value) -> Result<StructField, String> {
         nullable,
         metadata,
     })
+}
+
+/// The table's `delta.columnMapping.mode`, or `none` when its protocol does not require readers to map columns
+/// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#column-mapping).
+pub(crate) fn mapping_mode<'a>(protocol: &Protocol, metadata: &'a Metadata) -> &'a str {
+    let mapped = protocol.min_reader_version == 2 || protocol.reads("columnMapping");
+    (metadata.property("delta.columnMapping.mode").filter(|_| mapped)).unwrap_or("none")
 }
 
 /// The table's column mapping: `delta.columnMapping.mode` absent or `none`, or `name` or `id` with
@@ -434,17 +439,24 @@ fn file_type(ty: &Type, nested: Option<&Map<String, Value>>, key: &str) -> Resul
             ]);
             Arrow::Map(Arc::new(Field::new("key_value", Arrow::Struct(entries), false)), false)
         }
-        Type::Primitive(p) if p == VARIANT => variant_group(),
-        Type::Primitive(p) => match (kind(p), decimal(p)) {
-            (Some(kind), _) => default::arrow(&kind),
-            (None, Some((precision, scale))) => Arrow::Decimal128(precision, scale),
-            (None, None) => {
-                return Err(format!(
-                    "the table holds a column of type {p}, which Smeltr does not read"
-                ));
-            }
-        },
+        Type::Primitive(p) => primitive_arrow(p)
+            .ok_or_else(|| format!("the table holds a column of type {p}, which Smeltr does not read"))?,
     })
+}
+
+/// The primitive the log names `p` as a data file has it. None for one this writer does not know.
+fn primitive_arrow(p: &str) -> Option<Arrow> {
+    if p == VARIANT {
+        return Some(variant_group());
+    }
+    let decimal = || decimal(p).map(|(precision, scale)| Arrow::Decimal128(precision, scale));
+    kind(p).map(|kind| default::arrow(&kind)).or_else(decimal)
+}
+
+/// Whether the primitive the log names `from` widens to the one it names `to`: as Iceberg widens it when `iceberg`,
+/// and otherwise as Delta does.
+fn primitive_widens(from: &str, to: &str, iceberg: bool) -> bool {
+    (primitive_arrow(from).zip(primitive_arrow(to))).is_some_and(|(from, to)| compact::widens(&from, &to, !iceberg))
 }
 
 /// The precision and scale of the primitive the log names `t`, when it is a decimal.
@@ -573,16 +585,7 @@ pub(crate) fn only_widened(old: &StructType, new: &StructType) -> bool {
 /// Whether type `from` is `to`, or widens to it as the protocol's type widening allows.
 fn widens(from: &Type, to: &Type) -> bool {
     match (from, to) {
-        (Type::Primitive(from), Type::Primitive(to)) => {
-            let integers = ["byte", "short", "integer", "long"];
-            let rank = |t: &str| integers.iter().position(|i| *i == t);
-            from == to
-                || rank(from).zip(rank(to)).is_some_and(|(from, to)| from < to)
-                || matches!(
-                    (from.as_str(), to.as_str()),
-                    ("float" | "byte" | "short" | "integer", "double") | ("date", "timestamp_ntz")
-                )
-        }
+        (Type::Primitive(from), Type::Primitive(to)) => from == to || primitive_widens(from, to, false),
         (Type::Struct(from), Type::Struct(to)) => only_widened(from, to),
         (
             Type::Array {
@@ -663,41 +666,48 @@ pub(crate) fn max_nested_id(schema: &StructType) -> i64 {
 pub(crate) fn not_iceberg(schema: &StructType) -> Option<String> {
     let mut fields = Vec::new();
     struct_fields(&schema.fields, &mut fields);
-    fields.into_iter().find_map(|f| {
+    let missing = fields.iter().find_map(|f| {
         let mut keys = Vec::new();
         nested_keys(&f.data_type, f.physical_name(), &mut keys);
         let ids = f.metadata.get(NESTED_IDS).and_then(Value::as_object);
-        let missing = keys
-            .iter()
-            .find(|k| !ids.is_some_and(|ids| ids.get(*k).is_some_and(Value::is_i64)));
-        if let Some(key) = missing {
-            return Some(format!(
-                "the table is IcebergCompatV2, and its column {} gives {key} no id in {NESTED_IDS}",
-                f.name
-            ));
-        }
+        let key = (keys.iter()).find(|k| !ids.is_some_and(|ids| ids.get(*k).is_some_and(Value::is_i64)))?;
+        Some(format!(
+            "the table is IcebergCompatV2, and its column {} gives {key} no id in {NESTED_IDS}",
+            f.name
+        ))
+    });
+    missing.or_else(|| other_change(schema, true))
+}
+
+/// Names the first type change recorded in `schema`, at any depth, that Iceberg does not allow when `iceberg`, or that
+/// Delta does not allow otherwise.
+fn other_change(schema: &StructType, iceberg: bool) -> Option<String> {
+    let mut fields = Vec::new();
+    struct_fields(&schema.fields, &mut fields);
+    fields.into_iter().find_map(|f| {
         let changes = f.metadata.get(TYPE_CHANGES).and_then(Value::as_array);
         let change = changes.into_iter().flatten().find(|c| {
-            let (from, to) = (c["fromType"].as_str(), c["toType"].as_str());
-            !from.zip(to).is_some_and(|(from, to)| iceberg_widens(from, to))
+            let types = c["fromType"].as_str().zip(c["toType"].as_str());
+            !types.is_some_and(|(from, to)| primitive_widens(from, to, iceberg))
         })?;
+        let (whose, format) = match iceberg {
+            true => ("the table is IcebergCompatV2, and its", "Iceberg"),
+            false => ("the table's", "Delta"),
+        };
         Some(format!(
-            "the table is IcebergCompatV2, and its column {} changed type in a way Iceberg does not allow: {change}",
+            "{whose} column {} changed type in a way {format} does not allow: {change}",
             f.name
         ))
     })
 }
 
-/// Whether Iceberg's schema evolution changes primitive `from` to `to`: an integer to a wider one, a float to a double,
-/// a decimal to one of more precision and the same scale. Iceberg holds a `byte` or `short` as an int.
-fn iceberg_widens(from: &str, to: &str) -> bool {
-    let integers = ["byte", "short", "integer", "long"];
-    let rank = |t: &str| integers.iter().position(|i| *i == t);
-    rank(from).zip(rank(to)).is_some_and(|(from, to)| from < to)
-        || (from, to) == ("float", "double")
-        || decimal(from)
-            .zip(decimal(to))
-            .is_some_and(|((p1, s1), (p2, s2))| p1 < p2 && s1 == s2)
+/// Err names the first type change in `schema` that Delta does not allow, when the table supports type widening
+/// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#reader-requirements-for-type-widening).
+pub(crate) fn reads_changes(protocol: &Protocol, schema: &StructType) -> Result<(), String> {
+    match other_change(schema, false).filter(|_| protocol.reads("typeWidening")) {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
 }
 
 /// The first column, at any depth, whose metadata asks of a writer what this one does not do: compute a generated
@@ -972,7 +982,7 @@ impl Ids {
             (Type::Primitive(p), t) if !matches!(t, DataType::Array(_) | DataType::Struct(..)) => {
                 let iceberg = matches!(self.mapping, Mapping::Name { iceberg: true, .. });
                 let to = (self.widen.as_ref()).and_then(|widen| widened(p, t, widen.timestamp_ntz));
-                match to.filter(|to| !iceberg || iceberg_widens(p, to)) {
+                match to.filter(|to| !iceberg || primitive_widens(p, to, true)) {
                     Some(to) => {
                         let mut change = json!({"fromType": p, "toType": to});
                         if !within.is_empty() {
@@ -2074,7 +2084,8 @@ mod tests {
         .unwrap();
         assert_eq!(field(&ntz.schema, "d").data_type, prim("timestamp_ntz"));
         let why = not_iceberg(&ntz.schema).unwrap();
-        assert!(why.contains("its column d changed type"), "{why}");
+        let expected = "the table is IcebergCompatV2, and its column d changed type in a way Iceberg does not allow: ";
+        assert!(why.starts_with(expected), "{why}");
         let kept = table_schema(
             &date,
             &OtherKeys::default(),
@@ -2099,7 +2110,7 @@ mod tests {
             ("long", "integer", false),
             ("date", "timestamp_ntz", false),
         ] {
-            assert_eq!(iceberg_widens(from, to), widens, "{from} to {to}");
+            assert_eq!(primitive_widens(from, to, true), widens, "{from} to {to}");
         }
     }
 
