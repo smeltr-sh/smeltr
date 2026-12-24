@@ -870,8 +870,8 @@ impl Maintain for DeltaMaintainer {
     }
 }
 
-/// The table as `snapshot` shows it, read for files of `record`, which carry `arrow`: its schema and identity columns,
-/// and how the record's columns change its schema. Err when this writer cannot write it.
+/// The table as `snapshot` shows it, read for files of `record`, which carry `arrow`: its schema, identity columns and
+/// partition columns, and how the record's columns change its schema. Err when this writer cannot write it.
 fn seen(
     snapshot: &Snapshot,
     record: &DataType,
@@ -979,6 +979,7 @@ struct Evolved {
     /// The table's identity columns, and the ones of them the record's files generate.
     identities: Vec<Identity>,
     generated: Vec<Identity>,
+    /// The table's partition columns, as its schema will have them once the record's columns are added.
     partitions: Vec<PartitionColumn>,
 }
 
