@@ -1,6 +1,4 @@
-//! The free ports tests listen on.
-//!
-//! Test-only and std-only: the crate's unit tests compile this file too.
+//! The free ports tests listen on. It names only `std` and `fuzz`, so the crate's own tests take it too.
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

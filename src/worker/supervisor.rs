@@ -2664,6 +2664,7 @@ const BLOCKED_EXIT: i32 = 75;
 mod tests {
 
     use crate::core::id::DestId;
+    use crate::port::free_loopback;
     use crate::worker::deploy::reader_depth;
     use crate::worker::deploy::stop_deployment;
     use crate::worker::report::DEPLOY_LABEL;
@@ -4587,11 +4588,7 @@ mod tests {
     #[test]
     fn a_fitted_deployment_reports_each_memory_part_by_what_it_is_and_whose() {
         let dir = repo("memory-parts");
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = free_loopback().port();
         let head = receiver_into_elasticsearch(&dir, port);
         let spec = child::StartSpec {
             state_dir: dir.clone(),
