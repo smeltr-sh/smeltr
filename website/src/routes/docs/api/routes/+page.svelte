@@ -18,7 +18,10 @@
   type Operation = (typeof catalog)[number];
   const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
   const slug = (op: Operation) =>
-    op.method.toLowerCase() + op.path.slice(4).replace(/[:*]/g, '').replaceAll('/', '-');
+    op.method.toLowerCase() +
+    (op.path.startsWith('/api/') ? op.path.slice(4) : '/leader' + op.path)
+      .replace(/[:*]/g, '')
+      .replaceAll('/', '-');
   const entries = catalog.map((op) => ({
     ...op,
     id: slug(op),

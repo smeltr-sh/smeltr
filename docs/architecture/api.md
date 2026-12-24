@@ -1,11 +1,12 @@
 # API
 
-The leader answers three families of HTTP routes, all under `/api/` but the
-ACME challenge, told apart by the credential a caller holds. Workers call under `/api/worker/` with
-the token they enrolled for. People, through the GUI and their AI agent, and
-scripts with a key call the rest of `/api/` as operators. A few routes are open,
-because they are how a caller gets a credential in the first place. The gate
-judges an operator request from its method and path alone, against one table
+The leader answers three families of HTTP routes, told apart by the credential a
+caller holds. All are under `/api/` but the ACME challenge and `/health`.
+Workers call under `/api/worker/` with the token they enrolled for. People,
+through the GUI and their AI agent, and scripts with a key call the rest of
+`/api/` as operators. A few routes are open: a caller needs some of them to get
+a credential in the first place, and the docs and `/health` reveal nothing
+secret. The gate judges an operator request from its method and path alone, against one table
 of what each route needs, before any handler reads it. Every JSON answer of an
 operator or open route has one shape, and its status says whether it
 succeeded. What the API answers never holds a secret's value.
@@ -94,8 +95,8 @@ The routes that answer bytes are the exceptions: the authority's PEM (open),
 and a lookup file, the ledger stream and the git repository (worker). A failure
 there is a status with no envelope.
 
-An answer may add fields. Every answer under `/api/` is `Cache-Control:
-no-store`, and every refusal under it is logged by the layer that shapes them,
+An answer may add fields. Every answer under `/api/` and at `/health` is
+`Cache-Control: no-store`, and every refusal there is logged by the layer that shapes them,
 whether or not the route said anything where it failed: a 4xx at debug, a 5xx at
 error, with the method, the path, the status and what was said.
 
