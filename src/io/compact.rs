@@ -29,10 +29,11 @@ use crate::io::sort::Sorter;
 use crate::io::table::{self, Batches, Maintenance};
 use crate::memory_bank::{MemoryAccount, MemoryGrant};
 
-/// The data files to rewrite together, each group into one file filled up to `target` bytes, from `files`: each one's
-/// partition, size in bytes and name. A file under three quarters of the target is small, as in Iceberg's own
-/// compaction (https://iceberg.apache.org/docs/latest/maintenance/#compact-data-files). A partition's small files are
-/// rewritten once they add up to the target or, on the daily run, once there are as many as `fewest` says for it.
+/// The data files of `files` to rewrite together. Each group is at most `target` bytes, unless its first `fewest` files
+/// add up to more. `files` gives each one's partition, size in bytes and name. A file under three quarters of the
+/// target is small, as in Iceberg's own compaction
+/// (https://iceberg.apache.org/docs/latest/maintenance/#compact-data-files). A partition's small files are rewritten
+/// once they add up to the target or, on the daily run, once there are as many as `fewest` says for it.
 pub(crate) fn rewrites<P: Ord, F>(
     files: impl IntoIterator<Item = (P, u64, F)>,
     target: u64,

@@ -300,7 +300,7 @@ impl Fit {
                 .map(|mut e| {
                     if names(&e) {
                         (e.status, e.snapshot_id) = (Status::Deleted, Some(snapshot_id));
-                        removed.push(e.clone());
+                        removed.push(e.clone().without_stats());
                     }
                     e
                 })
