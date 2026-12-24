@@ -96,8 +96,9 @@
   </p>
   <h2 id="web">Let agents read web pages</h2>
   <p>
-    List only sites you trust, because an agent could send a listed site what it has read in Smeltr.
-    Everyone's agent can read the sites you list. With no site listed, agents open no web pages.
+    List only sites you trust, because an agent could send data it has read in Smeltr to a listed
+    site. Everyone's agent can read the sites you list. If no sites are listed, agents cannot open
+    web pages.
   </p>
   <ol>
     <li>Open Admin → System → AI agents as an administrator.</li>

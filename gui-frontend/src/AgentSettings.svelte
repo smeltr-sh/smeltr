@@ -134,7 +134,7 @@
     const site = sites[i].key.trim();
     return site === '' || SITE.test(site)
       ? undefined
-      : `"${site}" is not a site name. Write it like docs.example.com.`;
+      : `"${site}" is not a valid host name. Write it like docs.example.com, without https://, a port, or a path.`;
   }
   const savable = $derived(
     form.isDirty &&
@@ -280,9 +280,9 @@
           refusal={siteRefusal}
         >
           {#snippet help()}
-            List only sites you trust, because an agent could send a listed site what it has read in
-            Smeltr. Each site includes its subdomains, so example.com also covers docs.example.com.
-            With no site listed, agents open no web pages.
+            List only sites you trust, because an agent could send data it has read in Smeltr to a
+            listed site. Each site includes its subdomains, so example.com also covers
+            docs.example.com. If no sites are listed, agents cannot open web pages.
           {/snippet}
         </KeyedRows>
       </div>

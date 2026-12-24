@@ -959,7 +959,7 @@ test('an administrator lists the sites agents may read', async ({ admin, api, le
     const save = admin.getByRole('button', { name: 'Save', exact: true });
     await sites.getByRole('button', { name: '+ site' }).click();
     await site.fill('https://docs.example.com/logs');
-    await expect(admin.getByText('is not a site name')).toBeVisible();
+    await expect(admin.getByText('is not a valid host name')).toBeVisible();
     await expect(save).toBeDisabled();
     await sites.getByRole('button', { name: 'remove' }).click();
     await expect(site).toHaveCount(0);

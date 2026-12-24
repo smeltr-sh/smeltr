@@ -329,7 +329,9 @@ async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), R
         return invalid(&why);
     }
     if let Some(site) = request.sites.iter().flatten().find(|s| !names_site(s)) {
-        return invalid(&format!("{site:?} is not a site name. Write it like docs.example.com."));
+        return invalid(&format!(
+            "{site:?} is not a valid host name. Write it like docs.example.com, without https://, a port, or a path."
+        ));
     }
 
     let _one_at_a_time = auth.settings_writes.lock().await;
