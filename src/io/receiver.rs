@@ -647,17 +647,32 @@ struct OtlpPort {
     _serving: Serving,
 }
 
-/// The receivers of a port, by the signal each takes.
+/// The receivers of a port, by the signal each takes, and `None` for one that is not open.
 #[derive(Default)]
-struct OtlpReceivers(Mutex<HashMap<Signal, Arc<Server>>>);
+struct OtlpReceivers(Mutex<HashMap<Signal, Option<Arc<Server>>>>);
 
 impl OtlpReceivers {
     fn of(&self, signal: Signal) -> Option<Arc<Server>> {
-        self.0.lock().get(&signal).cloned()
+        self.0.lock().get(&signal).cloned().flatten()
     }
 
     fn servers(&self) -> Vec<Arc<Server>> {
-        self.0.lock().values().cloned().collect()
+        self.0.lock().values().flatten().cloned().collect()
+    }
+
+    /// Answers an export of `signal`, which no open receiver takes. 503 has the exporter retry until the signal's
+    /// receiver opens. A signal without a receiver is answered 404, which gRPC calls UNIMPLEMENTED, as an OpenTelemetry
+    /// Collector answers a signal it has no pipeline for, and the exporter drops the export.
+    fn not_taken(&self, signal: Signal, wire: Wire) -> Response {
+        let signal_name = signal.name();
+        let (status, why) = if self.0.lock().contains_key(&signal) {
+            let why = format!("the receiver that takes {signal_name} is not open; send the export again");
+            (StatusCode::SERVICE_UNAVAILABLE, why)
+        } else {
+            let why = format!("no receiver on this port takes {signal_name}");
+            (StatusCode::NOT_FOUND, why)
+        };
+        otlp_refused(status, &why, wire)
     }
 }
 
@@ -675,9 +690,12 @@ impl RawTap for OtlpReceivers {
     }
 }
 
-/// The ports this process serves OTLP on, by address.
-fn otlp_ports() -> &'static Mutex<HashMap<SocketAddr, Weak<OtlpPort>>> {
-    static PORTS: OnceLock<Mutex<HashMap<SocketAddr, Weak<OtlpPort>>>> = OnceLock::new();
+/// The OTLP receivers of each address, and the port that serves them once one is open.
+type OtlpPorts = HashMap<SocketAddr, (Arc<OtlpReceivers>, Weak<OtlpPort>)>;
+
+/// The addresses this process has OTLP receivers on.
+fn otlp_ports() -> &'static Mutex<OtlpPorts> {
+    static PORTS: OnceLock<Mutex<OtlpPorts>> = OnceLock::new();
     PORTS.get_or_init(Default::default)
 }
 
@@ -693,33 +711,38 @@ impl OtlpPort {
         secrets: &HeldSecrets,
     ) -> Result<Joined, IoError> {
         let mut ports = otlp_ports().lock();
-        let port = match ports.get(&config.listen).and_then(Weak::upgrade) {
+        let (receivers, serving) = ports.entry(config.listen).or_default();
+        let port = match serving.upgrade() {
             Some(port) => port,
             None => {
-                let port = Arc::new(OtlpPort::serve(config, tls, secrets)?);
-                ports.insert(config.listen, Arc::downgrade(&port));
+                let port = Arc::new(OtlpPort::serve(config, receivers.clone(), tls, secrets)?);
+                *serving = Arc::downgrade(&port);
                 port
             }
         };
         let mut receivers = port.receivers.0.lock();
-        if receivers.contains_key(&signal) {
+        if receivers.get(&signal).is_some_and(Option::is_some) {
             return Err(IoError::transient(format!(
                 "another receiver takes {} on {} still",
                 signal.name(),
                 config.listen
             )));
         }
-        receivers.insert(signal, server.clone());
+        receivers.insert(signal, Some(server.clone()));
         drop(receivers);
         Ok(Joined { port, signal, server })
     }
 
-    fn serve(config: &ReceiverConfig, tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<OtlpPort, IoError> {
+    fn serve(
+        config: &ReceiverConfig,
+        receivers: Arc<OtlpReceivers>,
+        tls: Option<&Tls>,
+        secrets: &HeldSecrets,
+    ) -> Result<OtlpPort, IoError> {
         use axum::routing::{get, post};
 
         let listener = TcpListener::from(bound(config.listens())?);
         let tls = http_tls(tls, secrets)?;
-        let receivers = Arc::new(OtlpReceivers::default());
         let mut router = axum::Router::new().route(HEALTH_PATH, get(otlp_health));
         for signal in [Signal::Logs, Signal::Metrics, Signal::Traces] {
             router = router
@@ -764,9 +787,9 @@ impl Drop for Joined {
         let mut receivers = self.port.receivers.0.lock();
         if receivers
             .get(&self.signal)
-            .is_some_and(|s| Arc::ptr_eq(s, &self.server))
+            .is_some_and(|s| s.as_ref().is_some_and(|s| Arc::ptr_eq(s, &self.server)))
         {
-            receivers.remove(&self.signal);
+            receivers.insert(self.signal, None);
         }
     }
 }
@@ -1860,7 +1883,7 @@ async fn otlp_export(
     let encoding = otlp::Encoding::of(content_type);
     let wire = Wire::Http(encoding.unwrap_or_default());
     let Some(server) = receivers.of(signal) else {
-        return not_taken(signal, wire);
+        return receivers.not_taken(signal, wire);
     };
     // OTLP names no channel; a body in an encoding it does not have is refused unread.
     let named = match encoding {
@@ -1909,7 +1932,7 @@ async fn otlp_grpc(
         };
     }
     let Some(server) = receivers.of(signal) else {
-        return not_taken(signal, Wire::Grpc);
+        return receivers.not_taken(signal, Wire::Grpc);
     };
     take_in(
         &server,
@@ -2014,16 +2037,9 @@ fn payload(body: Vec<u8>, content_type: &str) -> Cutter {
     Cutter::Filed(Framed::of(|out| out.push(&body)), Arc::new(filed))
 }
 
-/// An export of a signal no receiver on its port takes: 404, which gRPC calls UNIMPLEMENTED, as an OpenTelemetry
-/// Collector answers a signal it has no pipeline for. The exporter drops it.
-fn not_taken(signal: Signal, wire: Wire) -> Response {
-    let why = format!("no receiver on this port takes {}", signal.name());
-    otlp_refused(StatusCode::NOT_FOUND, &why, wire)
-}
-
-/// Whether every receiver on an OTLP port takes exports, as [`health`] answers for one.
+/// Whether every open receiver on an OTLP port takes exports, as [`health`] answers for one.
 async fn otlp_health(State(receivers): State<Arc<OtlpReceivers>>) -> Response {
-    let servers: Vec<Arc<Server>> = receivers.0.lock().values().cloned().collect();
+    let servers = receivers.servers();
     match servers.iter().find(|s| !s.shared.ready()) {
         Some(busy) => busy.answer(Outcome::Busy),
         None if servers.is_empty() => otlp_refused(
@@ -3249,12 +3265,41 @@ fn serves(bound: SocketAddr, address: SocketAddr) -> bool {
 /// A socket on `listen`, non-blocking: a copy of the one the supervisor handed over, or one of its own.
 fn socket(listen: Listen) -> std::io::Result<socket2::Socket> {
     let socket = match inherited().lock().get(&listen) {
-        Some(handed) => handed.try_clone()?,
+        Some(handed) => {
+            // Starts listening again if `refuse_senders` stopped it.
+            if listen.transport == Transport::Tcp {
+                handed.listen(BACKLOG)?;
+            }
+            handed.try_clone()?
+        }
         None => bind(listen)?,
     };
     socket.set_nonblocking(true)?;
     Ok(socket)
 }
+
+/// Refuses the senders of `receiver`, which cannot open, rather than leave them waiting for an answer on the socket the
+/// supervisor holds. [`socket`] listens on it again, and fails if another process took the port meanwhile. An OTLP port
+/// that another signal's receiver serves stays open, and answers for this one ([`OtlpReceivers::not_taken`]). A UDP
+/// sender waits for no answer, so its datagrams stay queued. Only Linux is known to stop a listening socket this way.
+pub(crate) fn refuse_senders(receiver: &ReceiverConfig) {
+    let listen = receiver.listens();
+    // Held as `OtlpPort::join` holds it, so no port starts on the socket while it is stopped.
+    let mut ports = otlp_ports().lock();
+    if let Receiver::Otlp(signal) = &receiver.receiver {
+        let (receivers, port) = ports.entry(listen.address).or_default();
+        receivers.0.lock().entry(*signal).or_default();
+        if port.strong_count() > 0 {
+            return;
+        }
+    }
+    if let (Transport::Tcp, Some(handed)) = (listen.transport, inherited().lock().get(&listen)) {
+        let _ = handed.shutdown(std::net::Shutdown::Read);
+    }
+}
+
+/// How many connections the kernel queues for a receiver that has not taken them yet.
+const BACKLOG: i32 = 1024;
 
 /// Binds `listen` with `SO_REUSEADDR` on unix, so a port a stopped process held a moment ago binds again.
 /// `[::]` is every address of the host, so it is bound dual-stack, taking IPv4 senders as well; on a host without
@@ -3306,7 +3351,7 @@ fn bind_one(
     }
     socket.bind(&address.into())?;
     if transport == Transport::Tcp {
-        socket.listen(1024)?;
+        socket.listen(BACKLOG)?;
     }
     Ok(socket)
 }
@@ -4546,6 +4591,82 @@ mod tests {
         assert!(!sockets.held.contains_key(&tcp));
         sockets.keep_only(&[]);
         assert!(sockets.held.is_empty());
+    }
+
+    /// A receiver that cannot open refuses TCP senders and keeps UDP datagrams, and takes both once it opens.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_handed_socket_that_refused_senders_serves_them_again() {
+        let http = http_config(1024);
+        let syslog = ReceiverConfig {
+            receiver: Receiver::Socket(crate::io::settings::SocketReceiverConfig {
+                transport: Transport::Udp,
+                ..Default::default()
+            }),
+            ..http.clone()
+        };
+        let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let receivers = [http, syslog].map(|receiver| ReceiverConfig {
+            listen: address,
+            ..receiver
+        });
+        let [tcp, udp] = receivers.each_ref().map(ReceiverConfig::listens);
+        assert_eq!((tcp.transport, udp.transport), (Transport::Tcp, Transport::Udp));
+        for receiver in &receivers {
+            inherited()
+                .lock()
+                .insert(receiver.listens(), bind(receiver.listens()).unwrap());
+            refuse_senders(receiver);
+        }
+        assert!(std::net::TcpStream::connect(address).is_err());
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.send_to(b"kept", address).unwrap();
+
+        let _listening = socket(tcp).unwrap();
+        assert!(std::net::TcpStream::connect(address).is_ok());
+        let datagrams = std::net::UdpSocket::from(socket(udp).unwrap());
+        let mut taken = [0; 8];
+        assert_eq!(datagrams.recv(&mut taken).unwrap(), 4);
+        inherited().lock().retain(|listen, _| listen.address != address);
+    }
+
+    /// A receiver that cannot open leaves the OTLP port it shares to the others, and its own exporters retry.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_otlp_receiver_that_cannot_open_leaves_its_port_to_the_others() {
+        let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let of = |signal| ReceiverConfig {
+            receiver: Receiver::Otlp(signal),
+            listen: address,
+            ..http_config(1024)
+        };
+        let (logs, metrics) = (of(Signal::Logs), of(Signal::Metrics));
+        let open = |config: &ReceiverConfig| {
+            super::open(config, None, &HeldSecrets::default(), &MemoryBank::new(INBOX_BYTES)).unwrap()
+        };
+        let sent = |signal| {
+            ureq::post(format!("http://{address}{}", otlp::http_path(signal)))
+                .config()
+                .http_status_as_error(false)
+                .build()
+                .content_type("application/json")
+                .send("{}")
+                .unwrap()
+                .status()
+                .as_u16()
+        };
+        inherited().lock().insert(logs.listens(), bind(logs.listens()).unwrap());
+        refuse_senders(&metrics);
+        let _logs = open(&logs);
+        for _ in 0..2 {
+            assert_eq!(sent(Signal::Logs), 200);
+            assert_eq!(sent(Signal::Metrics), 503, "an exporter sends it again");
+            refuse_senders(&metrics);
+        }
+        assert_eq!(sent(Signal::Traces), 404, "no receiver takes it");
+        let _metrics = open(&metrics);
+        assert_eq!(sent(Signal::Metrics), 200);
+        inherited().lock().retain(|listen, _| listen.address != address);
     }
 
     #[cfg(unix)]

@@ -201,35 +201,42 @@ it comes from.
 A worker runs nothing until it has checked in once; its clone
 buys speed, not independence. After that first directive it runs indefinitely
 without a leader, subject only to its own stop-after-unreachable setting.
-Redeployment is wholesale: fetch, fetch the lookup files it names, load,
-check named secrets, stop the old, start the new, so every refusal comes
-before anything stops. A panic while reading a commit is one of those
-refusals. Nothing is
-checked out -- a commit is already an immutable snapshot, and a bundle is read
-out of one.
+Redeployment is wholesale: fetch, fetch the lookup files it names, read, stop
+the old, start the new. A commit that cannot be read is refused before anything
+stops. That covers an invalid setting, a reference to something the commit does
+not define, and a panic while reading. Nothing is checked out -- a commit is
+already an immutable snapshot, and a bundle is read out of one.
+
+A worker starts a commit only after the leader's answer to its heartbeat names
+that commit. The same answer brings the credentials the commit names, so a
+deployment starts with every one the leader holds.
 
 ```mermaid
 flowchart LR
-  read[read and check the commit] -->|refused or panicked| keep[old keeps running; retried on backoff]
+  read[read the commit] -->|refused or panicked| keep[old keeps running; retried on backoff]
   read --> stop[stop the old] --> start[start the new]
   start -->|ready| run[runs the new]
-  start -->|failed| again[start the last good commit once]
-  again -->|ready| held[runs the last good; waits for a new commit or a restart]
-  again -->|failed| none[runs nothing; retried on backoff]
+  start -->|crashed, or not ready in time| none[runs nothing; retried on backoff]
 ```
 
-A commit that fails only once started cannot be refused before the old
-deployment stops, so the worker starts the last commit that ran here again.
-It reports why the target did not start, and does not try the target again
-on a timer: each try would stop the deployment that works.
+Opening is the only place a source or destination of a commit that was read can
+fail. A problem with one keeps only that one from opening:
 
-A source or destination that fails to open does not prevent startup. For example,
-a receiver whose port is in use or a destination whose Kerberos server does not
-respond cannot be opened. The rest of the deployment runs, the worker tries
-again until it opens, and the leader raises an issue that says why it is not
-open. Until a destination opens, each source with records for it stops
-committing once it has a batch for that destination, and stops reading once its
-queue is full.
+- Something it needs is not there, such as a receiver's port that is in use or a
+  Kerberos server that does not respond.
+- The worker does not have a credential or certificate it names, or cannot use
+  it.
+- A pipeline or route does not compile. Each source that feeds it stays closed, and
+  none of that source's other pipelines run: they would commit records the
+  broken pipeline never took.
+- A destination cannot write the records it is sent, for example because
+  `partitionBy` names a column they do not have.
+
+The rest of the deployment runs. The worker tries again until the source or
+destination opens, and the leader raises an issue that says why it is not open.
+A credential that arrives after the deployment started restarts it. Until a
+destination opens, each source with records for it stops committing once it has
+a batch for that destination, and stops reading once its queue is full.
 
 ## A worker asked to stop ends its deployment, then says so, then exits
 
@@ -278,6 +285,13 @@ datagram sent meanwhile waits in its buffer until that buffer fills. That is
 unix only, since it hands the socket over as an
 inherited descriptor; on Windows each runtime binds its own, and a sender that
 connects while one runtime is replaced is refused and sends again.
+
+While a TCP receiver cannot open, the runtime stops the held socket from
+listening, so a sender is refused rather than left waiting for an answer. The
+runtime listens on it again once the receiver opens. Only Linux is known to
+stop a listening socket this way. An OTLP port that another signal's receiver
+serves stays open, and answers 503 for the signal whose receiver is not open,
+so that signal's exporters retry.
 
 ## The invariant: no deployment state can stop a worker from being given a new one
 

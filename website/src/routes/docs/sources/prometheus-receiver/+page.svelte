@@ -124,7 +124,8 @@ job = attributes["job"] as str;`;
     <dd>
       Check that the port is open on every worker and that the sender's address reaches them. A
       receiver with <code>trustedAuthorities</code> refuses a connection without a certificate that chains
-      to one of them.
+      to one of them. A receiver with a Source error on the Issues page takes no connections until you
+      fix the error.
     </dd>
     <dt><strong>Every request gets 401</strong></dt>
     <dd>

@@ -27,8 +27,8 @@
             "prs": [1586]
           },
           {
-            "text": "Iceberg and Delta destinations whose `partitionBy` names `rest`, the column that holds an open object's other keys: after the upgrade, the configuration raises the \"Deployed config does not load\" warning. Running workers keep what they run, and a restarted worker stops processing. A new table now holds `rest` as a map of strings, with one entry for each key. Only a column that holds one value can be a partition column. Before, `rest` was one string of JSON. Tables that exist keep their string column. Before you upgrade, take `rest` out of `partitionBy`. Update queries that read `rest` from a new table.",
-            "prs": [1592]
+            "text": "Iceberg and Delta destinations whose `partitionBy` names `rest` (the column holding an open object's other keys) will fail to open after the upgrade. A Destination unreachable issue on the Issues page gives the reason, and the sources that send to it wait. A new table now holds `rest` as a map of strings, with one entry for each key. Only a column that holds one value can be a partition column. Before, `rest` was one string of JSON. Tables that exist keep their string column. Before you upgrade, take `rest` out of `partitionBy`. Update queries that read `rest` from a new table.",
+            "prs": [1592, 1799]
           },
           {
             "text": "If you query Iceberg snapshots older than five days, review your retention settings before upgrading. Smeltr now checks every hour for old snapshots to expire. Once a snapshot expires, you can no longer query the table as it was at that snapshot. Smeltr can also delete data files that only expired snapshots used. To keep more than five days, set `history.expire.max-snapshot-age-ms` on the table to a longer time, in milliseconds. To keep every snapshot, set `gc.enabled` to `false` on the table.",
@@ -63,6 +63,10 @@
             "prs": [1714]
           },
           {
+            "text": "Scripts that read `GET /api/health`: before you upgrade, change them to read `GET /api/workers`. Each worker there lists its own `threads`, and the response has `silentAfterMs` too. After the upgrade, `GET /api/health` still answers 200, but it no longer lists worker threads.",
+            "prs": [1773]
+          },
+          {
             "text": "Scripts that read `GET /api/map/measurements`: a source's `holder` is now `assignedWorker`, and `holderHeardMillis` is now `assignedWorkerHeardMillis`. Read the new keys instead.",
             "prs": [1648]
           },
@@ -81,6 +85,18 @@
           {
             "text": "Log filters and routes that read `source` from `sign_in_refused` lines: the address that a refused sign-in came from is now in the `address` field. Update them to read `address`. Lines logged before the upgrade keep `source`, so a filter that spans the upgrade needs both.",
             "prs": [1734]
+          },
+          {
+            "text": "Alerts and log filters on `commit_refused`: before you upgrade, make them match `source_error` and `stalled` too. An error in a pipeline, a missing secret or an unusable certificate now logs one of those two, at warn. The worker still logs `commit_refused` for a configuration that does not load.",
+            "prs": [1799]
+          },
+          {
+            "text": "Alerts and log filters on `restoring`, `restore_refused` or `restart_refused`, or on the `restored` field of `deployed`: remove them. Workers no longer log these. A commit that a worker cannot read is now logged as `commit_refused`. Before, it was logged as `commit_unreadable`. Update alerts and log filters that match it. A worker now logs a certificate's new version as `arrived` in the class `secrets`. Before, the worker logged it as `renewed` in the class `certificates`. The leader still logs `renewed` when it renews a certificate. Update worker alerts and log filters that match the old type.",
+            "prs": [1799]
+          },
+          {
+            "text": "Scripts that read `doesNotLoad` or `startClashes` in the response to a deploy: read `problems` instead. Each entry includes the worker group in `group`, the reason in `why`, and the effect on its workers in `effect`.",
+            "prs": [1799]
           },
           {
             "text": "Log filters on the `source_poll_failed` or `source_poll_recovered` type: a source's failed read is now logged as `source_error`, and its end as `source_error_cleared`. Update filters and searches that match the old types. Lines logged before the upgrade keep the old types, so a filter that spans the upgrade needs both.",
@@ -153,7 +169,7 @@
         "title": "Sources and destinations",
         "items": [
           {
-            "text": "A Kafka source's or destination's certificate field now says when a certificate has an ML-DSA key. Choose another certificate before you deploy: Kafka sources and destinations cannot use one, and a deploy refuses it.",
+            "text": "A Kafka source's or destination's certificate field now says when a certificate has an ML-DSA key. Choose another certificate before you deploy: a Kafka source or destination does not open with one.",
             "prs": [1670]
           },
           {
@@ -391,6 +407,10 @@
           {
             "text": "The Map and the Routes page's worker column now say `assigned to w-1` for a source that one worker reads. Before, they said `held by w-1`.",
             "prs": [1648]
+          },
+          {
+            "text": "A load balancer's health check or a Kubernetes readiness probe can now use `GET /api/health` on the leader. It answers 200 with the leader's version, or 503 when the leader cannot read its database. It needs no API key.",
+            "prs": [1773]
           }
         ]
       }
@@ -484,6 +504,22 @@
           {
             "text": "When a destination can't be set up (for example, while its Kerberos server isn't responding), the worker now runs the rest of the deployment. The worker keeps trying to set up the destination. Until then, the sources that send to it wait, and a Destination unreachable issue on the Issues page gives the reason. Before, the worker went back to its last working deployment. It tried the new one again only after another deploy or a restart.",
             "prs": [1755]
+          },
+          {
+            "text": "An error in a pipeline's code, or in a route's condition, now stops only the sources that feed it, with all their pipelines. A Source error on the Issues page gives the reason. Everything else runs the new configuration. Before, the whole worker group kept its old configuration.",
+            "prs": [1799]
+          },
+          {
+            "text": "A missing secret or an unusable certificate now stops only the source or destination that names it. An issue on the Issues page gives the reason. Before, each worker that could not use it kept its old configuration.",
+            "prs": [1799]
+          },
+          {
+            "text": "A worker whose new configuration fails to start now tries that configuration again until it starts. Before, the worker went back to the configuration it ran before.",
+            "prs": [1799]
+          },
+          {
+            "text": "When you deploy a configuration with errors, the confirmation now names each source and destination that will not run, and each worker group that will keep its old configuration.",
+            "prs": [1799]
           },
           {
             "text": "A script that configures single sign-on with `PUT /api/settings/oidc` can now omit `groupsClaim` to keep the stored value. To go back to `groups`, send an empty `groupsClaim`. Before, omitting it reset the groups claim to `groups`.",

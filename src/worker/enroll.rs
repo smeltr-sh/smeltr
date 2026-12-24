@@ -627,7 +627,7 @@ mod tests {
         let agent = crate::heartbeat::agent_trusting(Some(&ca_pem), true, crate::heartbeat::REQUEST_BUDGET).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            if agent.get(format!("{base}/api/health")).call().is_ok() {
+            if agent.get(format!("{base}/api/workers")).call().is_ok() {
                 break;
             }
             assert!(Instant::now() < deadline, "{base} never answered");

@@ -128,7 +128,8 @@ token = 0d2a5f6c-4b1e-4c3a-9f7d-2e8b6a1c5d40`;
     <dd>
       Check that the port is open on every worker and that the forwarder's addresses reach them. A
       receiver with <code>trustedAuthorities</code> refuses a connection without a certificate that chains
-      to one of them.
+      to one of them. A receiver with a Source error on the Issues page takes no connections until you
+      fix the error.
     </dd>
     <dt><strong>The receiver closes the forwarder's connections at once</strong></dt>
     <dd>

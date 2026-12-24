@@ -125,8 +125,8 @@ fn a_client_that_sends_no_next_request_is_cut_off() {
         b"",
         b"P",
         b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
-        b"GET /api/health HTTP/1.1\r\nHost: leader\r\n",
-        b"GET /api/health HTTP/1.1\r\nHost: leader\r\n\r\n",
+        b"GET /api/workers HTTP/1.1\r\nHost: leader\r\n",
+        b"GET /api/workers HTTP/1.1\r\nHost: leader\r\n\r\n",
     ];
     for sent in sent {
         let sent_text = String::from_utf8_lossy(sent);
@@ -140,7 +140,7 @@ fn a_client_that_sends_no_next_request_is_cut_off() {
     // The listener still serves a client that finishes.
     let mut quick = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     quick
-        .write_all(b"GET /api/health HTTP/1.1\r\nHost: leader\r\nConnection: close\r\n\r\n")
+        .write_all(b"GET /api/workers HTTP/1.1\r\nHost: leader\r\nConnection: close\r\n\r\n")
         .unwrap();
     let mut answer = String::new();
     quick.read_to_string(&mut answer).unwrap();
@@ -266,7 +266,7 @@ fn wait_until_serving(base: &str, ca_pem: &[u8]) {
     let agent = smeltr::heartbeat::agent_trusting(Some(ca_pem), true, smeltr::heartbeat::REQUEST_BUDGET).unwrap();
 
     crate::harness::wait_until(&format!("{base} to answer"), std::time::Duration::from_secs(30), || {
-        agent.get(format!("{base}/api/health")).call().is_ok()
+        agent.get(format!("{base}/api/workers")).call().is_ok()
     });
 }
 
@@ -539,14 +539,14 @@ fn a_worker_holding_two_authorities_reaches_a_leader_that_runs_either() {
     both.extend_from_slice(&ca_pem);
     let agent = smeltr::heartbeat::agent_trusting(Some(&both), true, smeltr::heartbeat::REQUEST_BUDGET).unwrap();
     agent
-        .get(format!("{base}/api/health"))
+        .get(format!("{base}/api/workers"))
         .call()
         .expect("a worker holding both authorities reaches the leader signed for by one of them");
 
     let wrong =
         smeltr::heartbeat::agent_trusting(Some(&elsewhere.ca_pem), true, smeltr::heartbeat::REQUEST_BUDGET).unwrap();
     assert!(
-        wrong.get(format!("{base}/api/health")).call().is_err(),
+        wrong.get(format!("{base}/api/workers")).call().is_err(),
         "holding only the other authority must not be enough"
     );
 }
@@ -640,13 +640,8 @@ fn a_heartbeat_reports_the_commit_the_worker_is_running() {
 
     heartbeat_one_thread_with_policy(&base, &token, "w1", "t0", "pool", None, Some("c0ffee"));
 
-    let health: HealthResponse = ureq::get(format!("{base}/api/health"))
-        .call()
-        .expect("request succeeds")
-        .body_mut()
-        .read_json()
-        .expect("valid JSON response");
-    assert_eq!(health.threads[0].get("commit").and_then(|v| v.as_str()), Some("c0ffee"));
+    let threads = threads_heard(&base);
+    assert_eq!(threads[0].get("commit").and_then(|v| v.as_str()), Some("c0ffee"));
 }
 
 /// A worker running nothing reports no commit, and the leader must not fill one in from `main`: "running nothing"
@@ -658,13 +653,8 @@ fn a_worker_running_nothing_reports_no_commit() {
 
     heartbeat_one_thread(&base, &token, "w1", "t0", "pool");
 
-    let health: HealthResponse = ureq::get(format!("{base}/api/health"))
-        .call()
-        .expect("request succeeds")
-        .body_mut()
-        .read_json()
-        .expect("valid JSON response");
-    assert_eq!(health.threads[0].get("commit").and_then(|v| v.as_str()), None);
+    let threads = threads_heard(&base);
+    assert_eq!(threads[0].get("commit").and_then(|v| v.as_str()), None);
 }
 
 /// Two workers in the same group may disagree, since each is its own process with its own `smeltr.toml`.
@@ -677,15 +667,9 @@ fn two_workers_in_one_group_can_report_different_policies() {
     heartbeat_one_thread_with_policy(&base, &w1, "w1", "t0", "pool", Some(300), None);
     heartbeat_one_thread_with_policy(&base, &w2, "w2", "t0", "pool", None, None);
 
-    let health: HealthResponse = ureq::get(format!("{base}/api/health"))
-        .call()
-        .expect("request succeeds")
-        .body_mut()
-        .read_json()
-        .expect("valid JSON response");
+    let threads = threads_heard(&base);
     let for_worker = |id: &str| {
-        health
-            .threads
+        threads
             .iter()
             .find(|t| t.get("workerId").and_then(|v| v.as_str()) == Some(id))
             .and_then(|t| t.get("stopAfterUnreachableSecs"))
@@ -740,11 +724,6 @@ fn a_second_commit_moves_what_a_worker_fetches() {
         second,
         "the fetch sees the new commit"
     );
-}
-
-#[derive(serde::Deserialize)]
-struct HealthResponse {
-    threads: Vec<serde_json::Value>,
 }
 
 // -- worker authentication ---------------------------------------------
@@ -902,7 +881,7 @@ fn an_answer_is_compressed_as_the_client_takes_it() {
         let mut socket = std::net::TcpStream::connect(base.trim_start_matches("http://")).unwrap();
         write!(
             socket,
-            "GET /api/health HTTP/1.1\r\nHost: leader\r\nAccept-Encoding: {accept}\r\nConnection: close\r\n\r\n"
+            "GET /api/workers HTTP/1.1\r\nHost: leader\r\nAccept-Encoding: {accept}\r\nConnection: close\r\n\r\n"
         )
         .unwrap();
         let mut answer = Vec::new();
@@ -934,13 +913,8 @@ fn a_heartbeat_cannot_claim_another_workers_id() {
     assert_eq!(heartbeat_status(&base, &w1, "w2"), 403);
     assert_eq!(heartbeat_status(&base, &w1, "invented"), 403);
 
-    let health: HealthResponse = ureq::get(format!("{base}/api/health"))
-        .call()
-        .expect("request succeeds")
-        .body_mut()
-        .read_json()
-        .expect("valid JSON response");
-    assert_eq!(health.threads.len(), 1, "only w1's own thread is on the registry");
+    let threads = threads_heard(&base);
+    assert_eq!(threads.len(), 1, "only w1's own thread is on the registry");
 }
 
 #[test]
@@ -1022,14 +996,10 @@ fn roster(base: &str) -> Vec<smeltr::leader::api::status::WorkerOut> {
     serde_json::from_value(listed["workers"].take()).expect("the workers are listed")
 }
 
-fn health_threads(base: &str) -> Vec<serde_json::Value> {
-    let health: serde_json::Value = ureq::get(format!("{base}/api/health"))
-        .call()
-        .unwrap()
-        .body_mut()
-        .read_json()
-        .unwrap();
-    health["threads"].as_array().cloned().unwrap_or_default()
+/// The threads the leader at `base` has heard from.
+fn threads_heard(base: &str) -> Vec<serde_json::Value> {
+    let mut answer = ureq::get(format!("{base}/api/workers")).call().unwrap();
+    crate::harness::threads(&answer.body_mut().read_json().unwrap())
 }
 
 /// An ephemeral worker that says it is stopping is gone, and is forgotten on that heartbeat: off the roster, off
@@ -1051,7 +1021,7 @@ fn a_stopping_worker_is_forgotten_only_if_it_is_ephemeral() {
 
     let kept: Vec<String> = roster(&base).into_iter().map(|w| w.worker_id).collect();
     assert_eq!(kept, ["vm"]);
-    let threads = health_threads(&base);
+    let threads = threads_heard(&base);
     assert!(threads.iter().all(|t| t["workerId"] == "vm"), "{threads:?}");
     assert!(threads.iter().all(|t| t["stoppedAtMillis"].is_i64()), "{threads:?}");
     assert_eq!(
@@ -1061,7 +1031,7 @@ fn a_stopping_worker_is_forgotten_only_if_it_is_ephemeral() {
     );
 
     assert_eq!(beat_status(&base, &vm, "vm", false), 200, "the permanent worker, back");
-    assert!(health_threads(&base).iter().all(|t| t["stoppedAtMillis"].is_null()));
+    assert!(threads_heard(&base).iter().all(|t| t["stoppedAtMillis"].is_null()));
 }
 
 /// How long an ephemeral worker may be silent before it is forgotten is this leader's to keep, within bounds it

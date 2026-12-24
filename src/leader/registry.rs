@@ -72,7 +72,7 @@ impl WorkerFacts {
 }
 
 /// One thread's last report, and when it arrived. The report is the worker's own `ThreadHeartbeat`: the leader adds
-/// arrival time and nothing else, so a field added to the wire type reaches `/api/health` without a hop to teach.
+/// arrival time and nothing else, so a field added to the wire type reaches `/api/workers` without a hop to teach.
 struct ThreadState {
     report: ThreadHeartbeat,
     /// What this thread's worker process said about itself, copied onto every thread it reports -- the same way
@@ -81,7 +81,7 @@ struct ThreadState {
     last_seen: Instant,
 }
 
-/// One thread as `GET /api/health` serves it: the thread's own report, plus what is about the worker process behind
+/// One thread as `GET /api/workers` serves it: the thread's own report, plus what is about the worker process behind
 /// it rather than the thread -- which worker sent it, how long ago, what it was started with, and what it runs.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
