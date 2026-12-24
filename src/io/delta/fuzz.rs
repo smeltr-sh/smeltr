@@ -1752,7 +1752,7 @@ impl Run {
         } else {
             Maintenance::Hourly
         };
-        crate::io::table::maintain_now(maintenance);
+        crate::io::table::maintain_now(maintenance, &crate::memory_bank::ample());
         self.harvest()?;
         if self.latest() > before {
             reach("files compacted");
@@ -1820,7 +1820,7 @@ impl Run {
             .collect::<Result<_, _>>()?;
         let named_old = (named.iter()).any(|k| before.contains(k) && store.aged.lock().get(k).is_some_and(|d| *d > 7));
 
-        crate::io::table::maintain_now(Maintenance::Daily);
+        crate::io::table::maintain_now(Maintenance::Daily, &crate::memory_bank::ample());
         self.harvest()?;
 
         let after = keys()?;

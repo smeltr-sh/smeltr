@@ -1935,6 +1935,24 @@ mod tests {
         );
     }
 
+    /// A `variant` column that is not nullable takes every variant but a null.
+    #[test]
+    fn a_variant_column_that_is_not_nullable_takes_every_variant_but_a_null() {
+        let record = st(&[("doc", DataType::Variant)], false);
+        let evolve = |table: Option<&StructType>| {
+            let other_keys = OtherKeys::default();
+            let evolved = table_schema(&record, &other_keys, table, Mapping::None, None, Variants::Native);
+            evolved.unwrap().schema
+        };
+        let mut table = evolve(None);
+        table.fields[0].nullable = false;
+        let parquet = crate::io::parquet::Schema::new(&record).unwrap();
+        assert_eq!(
+            crate::io::parquet::tests::unfit_for_required_variant(physical(parquet.named(), &evolve(Some(&table)))),
+            [false, false, false, true]
+        );
+    }
+
     #[test]
     fn a_name_differing_only_in_case_is_refused() {
         let table = table_schema(

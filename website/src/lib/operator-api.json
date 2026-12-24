@@ -982,23 +982,19 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/{area}/pipelines/{id}",
-    "summary": "Read a pipeline by stable ID",
-    "note": "404 with a commit means the pipeline was absent at that revision. Optional branch selects a work branch. Use at for a specific commit."
+    "path": "/api/areas/{area}/pipelines/{id}"
   },
   {
     "group": "configuration",
     "method": "PUT",
     "path": "/api/areas/{area}/pipelines/{id}",
-    "summary": "Create or replace a pipeline on the branch",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
       "id": "parse",
       "name": "Parse",
       "steps": []
-    },
-    "note": "Send the whole pipeline. The path sets its ID. Preserve folder, steps and produces when renaming."
+    }
   },
   {
     "group": "configuration",
@@ -1449,114 +1445,76 @@
   {
     "group": "monitoring",
     "method": "GET",
-    "path": "/api/enrollment-codes",
-    "summary": "List worker enrollment codes and usage limits",
-    "access": "Administrator",
-    "note": "The original credential is shown only when minted."
+    "path": "/api/enrollment-codes"
   },
   {
     "group": "monitoring",
     "method": "POST",
     "path": "/api/enrollment-codes",
-    "summary": "Issue a permanent or ephemeral worker enrollment code",
-    "access": "Administrator",
     "body": {
       "kind": "permanent",
       "maxUses": 1,
       "lifetimeHours": 1
-    },
-    "note": "Permanent is the default. Ephemeral codes forbid usage and expiry limits. Optional groupId only pre-fills the command.",
-    "schema": "kind?: string, maxUses?: integer, lifetimeHours?: integer, groupId?: string"
+    }
   },
   {
     "group": "monitoring",
     "method": "DELETE",
-    "path": "/api/enrollment-codes/{id}",
-    "summary": "Withdraw an enrollment code",
-    "access": "Administrator",
-    "note": "Already enrolled workers keep their own credentials."
+    "path": "/api/enrollment-codes/{id}"
   },
   {
     "group": "monitoring",
     "method": "GET",
-    "path": "/api/flow",
-    "summary": "Read normal flow ranges for visible groups",
-    "access": "Viewer in at least one area"
+    "path": "/api/flow"
   },
   {
     "group": "monitoring",
     "method": "GET",
-    "path": "/api/health",
-    "summary": "Check that the leader is up and read its version",
-    "access": "Public",
-    "note": "503 when the leader cannot read its database."
+    "path": "/api/health"
   },
   {
     "group": "monitoring",
     "method": "GET",
     "path": "/api/logs",
-    "summary": "Search log messages and page through matching rows",
-    "access": "Viewer in at least one area",
-    "query": "group=east&class=pipelines&level=warn,error&limit=50",
-    "note": "Optional q, worker, group, class, type, typeExact, service, source, destination, pipeline, pipelineId, sinceMillis and untilMillis. limit defaults to 200, maximum 1000. Pass nextBefore as before or nextAfter as after."
+    "query": "group=east&class=pipelines&level=warn,error&limit=50"
   },
   {
     "group": "monitoring",
     "method": "GET",
-    "path": "/api/map",
-    "summary": "Read the topology of sources, pipelines and destinations",
-    "access": "Viewer in at least one area",
-    "note": "Optional branch selects a work branch."
+    "path": "/api/map"
   },
   {
     "group": "monitoring",
     "method": "GET",
-    "path": "/api/map/measurements",
-    "summary": "Read live measurements for nodes on the map",
-    "access": "Viewer in at least one area",
-    "note": "Use commit to associate readings with a topology. Optional branch selects a work branch."
+    "path": "/api/map/measurements"
   },
   {
     "group": "monitoring",
     "method": "GET",
     "path": "/api/metrics",
-    "summary": "Scrape visible warning metrics in Prometheus format",
-    "access": "Viewer in at least one area",
-    "format": "metrics",
-    "note": "Parse as text rather than a JSON envelope."
+    "format": "metrics"
   },
   {
     "group": "monitoring",
     "method": "GET",
     "path": "/api/series",
-    "summary": "Query a metric across a time window",
-    "access": "Viewer in at least one area",
-    "query": "metric=smeltr_rows_polled_total&windowMinutes=1440",
-    "note": "Use a metric name from the catalog. Optional filter takes comma-separated label:value pairs. by groups labels. draw, agoMinutes and utcOffsetMinutes adjust the chart."
+    "query": "metric=smeltr_rows_polled_total&windowMinutes=1440"
   },
   {
     "group": "monitoring",
     "method": "GET",
-    "path": "/api/series/metrics",
-    "summary": "Discover metrics and available label values",
-    "access": "Viewer in at least one area",
-    "note": "Use each metric’s name and labels to construct a series query."
+    "path": "/api/series/metrics"
   },
   {
     "group": "monitoring",
     "method": "GET",
     "path": "/api/streams",
-    "summary": "Inspect parser shapes and unmatched streams",
-    "access": "Viewer in at least one area",
-    "query": "windowMinutes=60",
-    "note": "Omit windowMinutes to use the maximum window."
+    "query": "windowMinutes=60"
   },
   {
     "group": "monitoring",
     "method": "GET",
     "path": "/api/system",
-    "summary": "Read the running Smeltr version and release information",
-    "access": "Viewer in at least one area",
     "result": {
       "smeltrVersion": "2026.12.16+detached.3b47dd3c7c52",
       "release": "1.5.0"
@@ -1566,67 +1524,45 @@
     "group": "monitoring",
     "method": "GET",
     "path": "/api/warnings",
-    "summary": "List visible warnings and optionally include informational entries",
-    "access": "Viewer in at least one area",
-    "query": "info=true",
-    "note": "Omit info to see warnings only."
+    "query": "info=true"
   },
   {
     "group": "monitoring",
     "method": "GET",
-    "path": "/api/workers",
-    "summary": "List workers, status and pending actions",
-    "access": "Viewer in at least one area",
-    "note": "Check accepts before requesting an action. Workers without a group may only be visible to administrators."
+    "path": "/api/workers"
   },
   {
     "group": "monitoring",
     "method": "DELETE",
-    "path": "/api/workers/{worker_id}",
-    "summary": "Forget a worker from the roster",
-    "access": "Administrator",
-    "note": "Check the worker’s current status before removal."
+    "path": "/api/workers/{worker_id}"
   },
   {
     "group": "monitoring",
     "method": "POST",
-    "path": "/api/workers/{worker_id}/restart",
-    "summary": "Request a worker restart",
-    "access": "Administrator",
-    "note": "An accepted request does not mean restart is complete. Watch subsequent heartbeats."
+    "path": "/api/workers/{worker_id}/restart"
   },
   {
     "group": "monitoring",
     "method": "POST",
-    "path": "/api/workers/{worker_id}/revoke",
-    "summary": "Revoke a worker’s enrollment credential",
-    "access": "Administrator",
-    "note": "This cuts off the worker’s access. Plan re-enrollment before revoking."
+    "path": "/api/workers/{worker_id}/revoke"
   },
   {
     "group": "monitoring",
     "method": "POST",
-    "path": "/api/workers/{worker_id}/shutdown",
-    "summary": "Request an orderly worker shutdown",
-    "access": "Administrator",
-    "note": "Verify the worker stops reporting. Check its service manager for automatic restarts."
+    "path": "/api/workers/{worker_id}/shutdown"
   },
   {
     "group": "deployment",
     "method": "GET",
-    "path": "/api/branches",
-    "summary": "List work branches and review state",
-    "note": "Excludes main. Check head, behind and touches before editing."
+    "path": "/api/branches"
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/branches",
-    "summary": "Create a work branch from main",
     "body": {
       "name": "rename-logs"
-    },
-    "note": "Use the returned head as the first save’s base. A duplicate name can cause 409."
+    }
   },
   {
     "group": "deployment",

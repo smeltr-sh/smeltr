@@ -60,7 +60,7 @@ use crate::format::json::write_json_string;
 use crate::format::json_scan::{Next, Reader};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{ConnectionLimits, Listen, Receiver, ReceiverConfig, Tls, Transport};
-use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant, TooLarge};
+use crate::memory_bank::{GrowingGrant, MemoryAccount, MemoryBank, MemoryGrant, TooLarge};
 use crate::plan::fields::Signal;
 
 /// Where a receiver answers whether it takes requests: 200 while it does, 503 while it is busy, blocked or stopping.
@@ -1038,7 +1038,7 @@ fn cut(records: Cutter, remote: &str) -> Option<(ChunkRows, usize)> {
         Cutter::Each(cuts) => Framed::of(|out| {
             for i in 0..cuts.len() {
                 out.push(cuts.record(i));
-                filed.push(cuts.filed(i).cloned().unwrap_or_default());
+                filed.push(cuts.filed(i).clone());
             }
         }),
     };
@@ -1112,7 +1112,7 @@ impl Shared {
         remote: Arc<str>,
         channel: Option<&Arc<str>>,
         waits: bool,
-        mut charge: MemoryGrant,
+        mut charge: GrowingGrant,
     ) -> Admitted {
         let records = cut(records, &remote);
         let mut inbox = self.state.lock();
@@ -1152,7 +1152,7 @@ impl Shared {
         let wake = inbox.queue(
             Request {
                 records,
-                bytes: self.finished(charge),
+                bytes: charge.finished(),
                 key: 0,
             },
             answer,
@@ -1351,18 +1351,10 @@ impl Shared {
     fn note_full(&self) {
         self.full.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-
-    /// `grant`, done growing: the inbox holds it until the reader takes its records, and its turn on the reserve is
-    /// let go for the next request.
-    fn finished(&self, grant: MemoryGrant) -> MemoryGrant {
-        let mut finished = self.account.grant();
-        finished.join(grant);
-        finished
-    }
 }
 
 /// Holds `bytes` in all, taking or giving back the difference. Returns whether it could.
-fn resize(grant: &mut MemoryGrant, bytes: usize) -> Result<bool, TooLarge> {
+fn resize(grant: &mut GrowingGrant, bytes: usize) -> Result<bool, TooLarge> {
     match bytes.checked_sub(grant.bytes()) {
         Some(more) => grant.try_grow(more),
         None => {
@@ -2414,7 +2406,7 @@ fn hold_framing(holding: &mut Holding<'_>, server: &Server, body: &Vec<u8>) -> R
 /// What a request holds while it is cut: the read budget it has taken, and what the inbox counts it as once
 /// admitted. Both are its body, or more where its protocol decodes it into more.
 struct Holding<'a> {
-    reading: MemoryGrant,
+    reading: GrowingGrant,
     shared: &'a Shared,
     taken: usize,
     bytes: usize,
@@ -2449,7 +2441,7 @@ async fn read_body(
     body: axum::body::Body,
     encoding: Option<&str>,
     server: &Server,
-) -> Result<(Vec<u8>, MemoryGrant), Outcome> {
+) -> Result<(Vec<u8>, GrowingGrant), Outcome> {
     let gzip = gzip_named(encoding, "a request body")?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(BODY_READ_SECS);
     let declared = http_body::Body::size_hint(&body)
@@ -2478,7 +2470,7 @@ async fn read_grpc(
     body: axum::body::Body,
     headers: &HeaderMap,
     server: &Server,
-) -> Result<(Vec<u8>, MemoryGrant), Outcome> {
+) -> Result<(Vec<u8>, GrowingGrant), Outcome> {
     let named = headers.get("grpc-encoding").and_then(|v| v.to_str().ok());
     let header_says_gzip = gzip_named(named, "a gRPC message")?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(BODY_READ_SECS);
@@ -2538,11 +2530,11 @@ async fn read_into(
     declared: Option<usize>,
     deadline: tokio::time::Instant,
     server: &Server,
-) -> Result<(Vec<u8>, MemoryGrant), Outcome> {
+) -> Result<(Vec<u8>, GrowingGrant), Outcome> {
     let mut taken = Taken {
         body: Vec::new(),
         server,
-        reading: server.shared.account.grant(),
+        reading: server.shared.account.growing_grant(),
     };
     // The inflater's state is charged while it inflates, and given back once the body is whole.
     if gzip {
@@ -2592,7 +2584,7 @@ async fn read_into(
 struct Taken<'a> {
     body: Vec<u8>,
     server: &'a Server,
-    reading: MemoryGrant,
+    reading: GrowingGrant,
 }
 
 impl Taken<'_> {
@@ -2632,7 +2624,7 @@ impl From<crate::io::gzip::Corrupt> for Outcome {
 
 /// Grows `reading` by `bytes`, or answers busy when the receiver's account has no room for them, and too large when it
 /// never could.
-fn budget(reading: &mut MemoryGrant, shared: &Shared, bytes: usize) -> Result<(), Outcome> {
+fn budget(reading: &mut GrowingGrant, shared: &Shared, bytes: usize) -> Result<(), Outcome> {
     match reading.try_grow(bytes) {
         Err(_) => Err(Outcome::TooLarge),
         Ok(true) => Ok(()),
@@ -2748,7 +2740,7 @@ impl Inlet {
     /// What the connection holds between requests, taken of the receiver's account.
     pub(super) fn held(&self) -> Held {
         Held {
-            grant: self.shared.account.grant(),
+            grant: self.shared.account.growing_grant(),
             shared: self.shared.clone(),
             remote: self.remote.clone(),
         }
@@ -2758,7 +2750,7 @@ impl Inlet {
 /// What one connection of a receiver that streams holds: its partial frames and events, its buffers, and room for what
 /// its next step adds. Taken of the receiver's account before the connection reads, and given back when dropped.
 pub(super) struct Held {
-    grant: MemoryGrant,
+    grant: GrowingGrant,
     shared: Arc<Shared>,
     /// The connection's sender, named when what it holds can never fit.
     remote: Arc<str>,
@@ -2823,11 +2815,11 @@ impl Held {
         }
     }
 
-    /// Holds only `bytes`, what the connection has allocated while it waits to read, and lets go of the reserve's turn
-    /// and the bank's turn it holds, so an idle connection does not keep another connection from growing.
+    /// Holds only `bytes`, what the connection has allocated while it waits to read, and lets go of the reserve's turn,
+    /// so an idle connection does not keep another connection from growing.
     pub(super) async fn waits(&mut self, bytes: usize) -> Result<(), Closed> {
         self.hold(bytes).await?;
-        self.grant.done_growing();
+        self.grant.release_turn();
         Ok(())
     }
 
@@ -2843,7 +2835,7 @@ impl Held {
     pub(super) fn alone() -> Held {
         let shared = Arc::new(Shared::default());
         Held {
-            grant: shared.account.grant(),
+            grant: shared.account.growing_grant(),
             shared,
             remote: Arc::from("alone"),
         }
@@ -2923,7 +2915,7 @@ impl Shared {
     /// Offers a datagram of `length` bytes from `peer`, or drops and counts it when the inbox has no room.
     fn admit_datagram(&self, records: Cutter, length: usize, peer: std::net::IpAddr) {
         // Nothing waits on delivery: there is no one to tell.
-        let charge = self.account.grant();
+        let charge = self.account.growing_grant();
         let remote = Arc::from(peer.to_string());
         if let Admitted::Busy | Admitted::TooLarge =
             self.admit(records, length + DATAGRAM_COST, remote, None, false, charge)
@@ -3523,7 +3515,7 @@ mod tests {
     }
 
     fn admit(shared: &Shared, (records, bytes): (Cutter, usize)) -> Admitted {
-        shared.admit(records, bytes, remote(), None, true, shared.account.grant())
+        shared.admit(records, bytes, remote(), None, true, shared.account.growing_grant())
     }
 
     /// `bytes` taken of `shared`'s account, as a connection takes them before it admits a request.
@@ -3618,7 +3610,7 @@ mod tests {
         let shared = Shared::default();
         let (records, bytes) = records(2);
         assert!(matches!(
-            shared.admit(records, bytes, remote(), None, false, shared.account.grant()),
+            shared.admit(records, bytes, remote(), None, false, shared.account.growing_grant()),
             Admitted::Now
         ));
         assert_eq!(shared.take(BATCH, 10, 1 << 20, Duration::ZERO).len(), 2);
@@ -3759,7 +3751,7 @@ mod tests {
                 remote(),
                 None,
                 true,
-                shared.account.grant()
+                shared.account.growing_grant()
             ),
             Admitted::Later(_)
         ));
@@ -3772,7 +3764,7 @@ mod tests {
         let shared = Shared::default();
         let filed = vec![("host", vec![b'h'; 1000])];
         let lines = frame_whole(Framing::Lines, INBOX_BYTES, b"a\nb\nc\n".to_vec()).unwrap();
-        let charge = shared.account.grant();
+        let charge = shared.account.growing_grant();
         assert!(matches!(
             shared.admit(Cutter::Filed(lines, Arc::new(filed)), 6, remote(), None, true, charge),
             Admitted::Later(_)
@@ -3913,15 +3905,15 @@ mod tests {
     fn a_receiver_takes_its_reserve_then_borrows_from_its_bank() {
         let bank = MemoryBank::new(16);
         let shared = Shared::new(bank.open(6));
-        let mut first = shared.account.grant();
+        let mut first = shared.account.growing_grant();
         assert!(first.try_grow(4).unwrap());
         assert_eq!(bank.borrowed(), 0, "all of it from the reserve");
-        let mut second = shared.account.grant();
+        let mut second = shared.account.growing_grant();
         assert!(second.try_grow(6).unwrap());
-        let mut third = shared.account.grant();
+        let mut third = shared.account.growing_grant();
         assert!(third.try_grow(4).unwrap());
         assert_eq!(bank.borrowed(), 10, "the reserve is held, so these borrowed");
-        let mut fourth = shared.account.grant();
+        let mut fourth = shared.account.growing_grant();
         assert!(
             !fourth.try_grow(1).unwrap(),
             "nothing more may be borrowed, and another grant holds the reserve"
@@ -3934,7 +3926,7 @@ mod tests {
         assert_eq!(bank.borrowed(), 0);
         assert_eq!(shared.account.held(), 0);
         assert!(
-            shared.account.grant().try_grow(17).is_err(),
+            shared.account.growing_grant().try_grow(17).is_err(),
             "more than its reserve and all it may borrow"
         );
     }
@@ -4465,7 +4457,7 @@ mod tests {
             _port: None,
         };
         assert_eq!(source.held_bytes(), Some(0));
-        let mut charge = shared.account.grant();
+        let mut charge = shared.account.growing_grant();
         assert!(charge.try_grow(300).unwrap());
         assert_eq!(source.held_bytes(), Some(300));
         assert!(resize(&mut charge, 100).unwrap());

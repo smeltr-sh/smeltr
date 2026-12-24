@@ -10,7 +10,6 @@
 -->
 <script lang="ts">
   import Button, { INCOMPLETE } from './Button.svelte';
-  import { untrack } from 'svelte';
   import Dialog from './Dialog.svelte';
   import Field from './Field.svelte';
 
@@ -26,10 +25,10 @@
 
   let name = $state('');
 
-  // Each time it opens, so a second edit on main starts from its own suggestion rather than from
-  // what was typed the last time; a suggestion that moves while it is open leaves the typing alone.
+  // Set each time the prompt opens, so a second edit on main starts from its own suggestion rather
+  // than from what was typed the last time.
   $effect(() => {
-    if (open) name = untrack(() => suggested);
+    if (open) name = suggested;
   });
 
   function submit() {

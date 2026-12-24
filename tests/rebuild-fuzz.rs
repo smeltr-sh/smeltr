@@ -197,9 +197,7 @@ fn check_csv(seed: u64, reached: &mut Coverage) -> Result<(), String> {
 fn a_rebuilt_csv_line_reads_back_as_the_parse_kept_it_fuzz() {
     let mut reached = Coverage::new(CSV_OPTIONS.iter().copied());
     fuzz::run(0..SEEDS, |seed| check_csv(seed, &mut reached));
-    if !fuzz::replaying() {
-        reached.assert_complete();
-    }
+    reached.assert_complete();
 }
 
 // -- Key-value ------------------------------------------------------------------------------------------------------
@@ -313,7 +311,5 @@ fn check_kv(seed: u64, reached: &mut Coverage) -> Result<(), String> {
 fn a_rebuilt_key_value_line_reads_back_as_the_parse_kept_it_fuzz() {
     let mut reached = Coverage::new(KV_OPTIONS.iter().copied());
     fuzz::run(0..SEEDS, |seed| check_kv(seed, &mut reached));
-    if !fuzz::replaying() {
-        reached.assert_complete();
-    }
+    reached.assert_complete();
 }

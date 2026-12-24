@@ -36,7 +36,7 @@ const LAST_SEEN_WINDOW_MS: i64 = 15 * 60 * 1000;
 const NEAR_CAPACITY: f64 = 0.9;
 
 /// What the fleet reports about each node now.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Measurements {
     /// The commit the branch asked about is at. The topology the page drew was compiled from some commit
@@ -83,7 +83,7 @@ impl Measurements {
 }
 
 /// One source or destination in one group.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeReading {
     group: String,
@@ -128,7 +128,7 @@ pub struct NodeReading {
 }
 
 /// The rates a source's normal holds, in rows per second.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, schemars::JsonSchema)]
 struct Expected {
     low: f64,
     high: f64,
@@ -136,7 +136,7 @@ struct Expected {
 
 /// One destination's queues, summed up the way a card draws them: by its busiest worker, never by an average that
 /// would hide one full worker among idle ones.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct QueueSummary {
     /// The fullest current worker's held bytes over its budget. Can pass 1. Absent when no current worker reports.
