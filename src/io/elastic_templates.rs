@@ -173,7 +173,7 @@ impl Ask<'_> {
     /// What Elasticsearch says of the data stream, where there is one.
     fn data_stream(&self) -> Result<Option<Value>, IoError> {
         let answer = self.get(&self.path(&format!("_data_stream/{}", self.name)))?;
-        Ok(answer.and_then(|mut a| a["data_streams"].get_mut(0).map(Value::take)))
+        Ok(answer.and_then(|mut a| a.pointer_mut("/data_streams/0").map(Value::take)))
     }
 
     /// Writes the templates and creates the data stream from them.
@@ -327,7 +327,10 @@ impl Ask<'_> {
     fn component(&self) -> Result<Value, IoError> {
         let answer = self.get(&self.path(&format!("_component_template/{}", self.template)))?;
         let mut body = answer
-            .and_then(|mut a| Some(a["component_templates"].get_mut(0)?["component_template"].take()))
+            .and_then(|mut a| {
+                a.pointer_mut("/component_templates/0/component_template")
+                    .map(Value::take)
+            })
             .unwrap_or_default();
         if let Some(said) = body.as_object_mut() {
             // Elasticsearch's answer can have fields of a template that it does not accept in a write.
