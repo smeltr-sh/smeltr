@@ -414,6 +414,8 @@ impl Actor {
     /// A request that carried no session. Only a refused sign-in is recorded this way; nothing anonymous reaches
     /// a mutation.
     pub(crate) const ANONYMOUS_ID: &'static str = "anonymous";
+    /// What follows an account's name when its agent acted.
+    pub(crate) const AGENT_SUFFIX: &'static str = " (agent)";
 
     pub fn system() -> Actor {
         Actor::new(Actor::SYSTEM_ID, "smeltr-leader")
@@ -445,7 +447,7 @@ impl Actor {
     pub fn agent_of(id: &str, display_name: &str) -> Actor {
         Actor {
             by_agent: true,
-            ..Actor::new(id, &format!("{display_name} (agent)"))
+            ..Actor::new(id, &format!("{display_name}{}", Actor::AGENT_SUFFIX))
         }
     }
 }

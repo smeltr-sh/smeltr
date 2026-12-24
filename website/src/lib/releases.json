@@ -454,7 +454,7 @@
             "prs": [1753]
           },
           {
-            "text": "The audit now shows when a person's agent did something. In `recorded` log lines, `actor` is then the person's name followed by `(agent)`. Before, it was the person's name alone. If a log filter matches `actor` by name, match `actor_id` instead to find both.",
+            "text": "The audit now shows when a person's agent did something. In `recorded` log lines, `actor` is then the person's name followed by `(agent)`. Before, the audit named only the person.",
             "prs": [1771]
           }
         ]

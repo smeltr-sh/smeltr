@@ -15,11 +15,11 @@ use super::access::{ADMINISTRATOR, AgentPermissions, Level, Role};
 use super::ledgers::Ledgers;
 use super::secrets::{self, EncryptionKey, Sealed, Secret};
 use super::store::{
-    AccountChange, AccountError, AlertTold, ApiKeyRecord, AssignedSource, AuthSource, ConversationRecord, Custody,
-    EnrollmentCodeRecord, Issued, Kept, KeyStanding, KeyState, LocalCredentialRecord, NewApiKey, NewEnrollmentCode,
-    NewKeyAccount, NewLocalUser, OidcIdentityRecord, OidcSignIn, PresentedKey, SecretFormat, SecretRecord,
-    SecurityEvent, SourceAssignment, Spend, StoreError, StoredValue, Unopenable, UsableEnrollmentCode, UserRecord,
-    WorkerCredentialRecord, WorkerKind,
+    AccountChange, AccountError, Actor, AlertTold, ApiKeyRecord, AssignedSource, AuthSource, ConversationRecord,
+    Custody, EnrollmentCodeRecord, Issued, Kept, KeyStanding, KeyState, LocalCredentialRecord, NewApiKey,
+    NewEnrollmentCode, NewKeyAccount, NewLocalUser, OidcIdentityRecord, OidcSignIn, PresentedKey, SecretFormat,
+    SecretRecord, SecurityEvent, SourceAssignment, Spend, StoreError, StoredValue, Unopenable, UsableEnrollmentCode,
+    UserRecord, WorkerCredentialRecord, WorkerKind,
 };
 use super::tls::KeyType;
 use crate::heartbeat::{AssignmentKey, AssignmentKind, LedgerEntry, SourceKey};
@@ -3049,7 +3049,7 @@ impl Said {
     fn of(conn: &Connection, event: &SecurityEvent) -> Said {
         let (mut actor, actor_id) = shown(conn, &event.actor);
         if event.by_agent {
-            actor.push_str(" (agent)");
+            actor.push_str(Actor::AGENT_SUFFIX);
         }
         Said {
             event: event.clone(),
@@ -3249,7 +3249,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::leader::sessions::Lifetimes;
-    use crate::leader::store::{Actor, StoredSettings};
+    use crate::leader::store::StoredSettings;
 
     /// Its own key file per store: the key is a file, and two tests sharing one would not be independent.
     fn temp_key() -> PathBuf {
