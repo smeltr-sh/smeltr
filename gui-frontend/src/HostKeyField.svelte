@@ -7,7 +7,7 @@
   import Field from './Field.svelte';
   import InlineError from './InlineError.svelte';
   import type { HostKey, SftpAccess } from './api';
-  import { WorkerRead } from './workerRead.svelte';
+  import { ANSWER_SECS, WorkerRead } from './workerRead.svelte';
 
   let { value }: { value: SftpAccess } = $props();
 
@@ -16,7 +16,7 @@
   let asked = $state('');
   let server = $derived(JSON.stringify([value.host, value.port]));
 
-  const read = new WorkerRead('Get key', ({ hostKey }) => {
+  const read = new WorkerRead('Get key', ANSWER_SECS, ({ hostKey }) => {
     if (hostKey && asked === server) {
       offered = hostKey;
       value.hostKey = hostKey.key;
@@ -48,7 +48,7 @@
   >
   <span class="dim">
     {#if read.running}
-      Asking a worker in {read.group}…
+      {read.progress}
     {:else if offered && asked === server && offered.key === value.hostKey}
       fingerprint <code>{offered.fingerprint}</code>
     {/if}
