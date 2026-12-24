@@ -639,12 +639,13 @@ mod tests {
     fn beats_takeovers_and_forgetting_never_deadlock() {
         const WORKERS: u64 = 8;
         const SOURCES: usize = 8;
+        const GRACE: Duration = Duration::from_millis(5);
         let leader = Arc::new((Assignments::default(), store("deadlock")));
         let started = Instant::now();
         let clock = || Clock {
             now: Instant::now(),
             up_for: 2 * FORGET_AFTER_UP,
-            grace: Duration::from_millis(5),
+            grace: GRACE,
         };
         let (finished, finishes) = std::sync::mpsc::channel();
         for w in 0..WORKERS {
@@ -661,8 +662,8 @@ mod tests {
                     let has = assigned(&beat(assignments, s, &worker, "g", runs.clone(), progress, clock()));
                     taken += has.iter().filter(|source| !had.contains(source)).count();
                     had = has;
-                    // The slower ones go silent past the grace period now and then.
-                    std::thread::sleep(Duration::from_millis(w));
+                    // Long enough for a worker with sources to pass the grace period, so its sources move.
+                    std::thread::sleep(if had.is_empty() { GRACE / 5 } else { 2 * GRACE });
                 }
                 finished.send(taken).unwrap();
             });

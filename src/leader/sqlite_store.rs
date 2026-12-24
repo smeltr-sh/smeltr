@@ -1933,14 +1933,16 @@ impl Store {
     /// Gives `key` in `group` to `worker`, and returns the cursor the source resumes from. The source's progress is
     /// kept.
     pub(crate) fn assign(&self, group: &str, key: &AssignmentKey, worker: &str) -> Result<Option<String>, StoreError> {
-        let conn = self.conn();
-        let cursor = conn.query_row(
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let cursor = tx.query_row(
             "INSERT INTO assignments (grp, kind, name, place, worker) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(grp, kind, name, place) DO UPDATE SET worker = excluded.worker
              RETURNING cursor",
             (group, key.kind.as_str(), &key.name, &key.place, worker),
             |row| row.get(0),
         )?;
+        tx.commit()?;
         Ok(cursor)
     }
 
@@ -6772,6 +6774,26 @@ mod tests {
             ..source.clone()
         };
         assert!(again.ledger_page("g", &moved, None, 1).unwrap().is_empty());
+    }
+
+    /// An assignment whose commit fails is an error, and the worker it had keeps it.
+    #[test]
+    fn an_assignment_that_is_not_committed_is_an_error() {
+        let store = store();
+        let key = AssignmentKey::from(&SourceKey {
+            source: "logs".to_string(),
+            place: "bucket/prefix".to_string(),
+        });
+        store.assign("g", &key, "w1").unwrap();
+        // SQLite checks a deferred foreign key at the commit, not at the statement, so this row fails the commit.
+        let refuse = "PRAGMA foreign_keys = ON;
+             CREATE TEMP TABLE parent (id INTEGER PRIMARY KEY);
+             CREATE TEMP TABLE child (id INTEGER REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TEMP TRIGGER refuse AFTER UPDATE ON assignments BEGIN INSERT INTO child VALUES (1); END;";
+        store.conn().execute_batch(refuse).unwrap();
+
+        store.assign("g", &key, "w2").unwrap_err();
+        assert_eq!(store.assignment("g", &key).unwrap().unwrap().worker, "w1");
     }
 
     /// Forgetting a source drops its assignment and its ledger, and nothing of the same source in another group or at
