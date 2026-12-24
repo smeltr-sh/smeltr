@@ -1,6 +1,7 @@
 # Copy review test
 
 - Utilization of the aforementioned functionality necessitates that the pipeline be in a state of having been deployed prior to the commencement thereof.
+- Prior to the initiation of a backup, it is incumbent upon the administrator to effectuate the cessation of all workers.
 
 # Language
 
