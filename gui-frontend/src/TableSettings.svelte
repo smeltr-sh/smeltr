@@ -4,8 +4,8 @@
   other keys, whether it creates a missing table, whether it adds the
   record's new fields to the table as columns, whether it maintains the
   table after each commit, and while it does, how much sorted data one merge
-  takes. The three switches are on unless the form turns them off, so the
-  config names a switch only when it is off.
+  takes. The config names a switch only when it differs from its default: on,
+  but for maintain table, whose default the destination gives.
   Mutates `value` in place.
 -->
 <script lang="ts" module>
@@ -23,7 +23,7 @@
       d.otherKeysColumn !== undefined ||
       d.autoCreate === false ||
       d.evolveSchema === false ||
-      d.maintainTable === false ||
+      d.maintainTable !== undefined ||
       d.sortedFileClusterBytes !== undefined
     );
   }
@@ -41,12 +41,18 @@
 
   let {
     value: d,
+    inS3Tables,
     children,
   }: {
     value: TableShape;
+    /** Whether an Iceberg table looks like one in S3 Tables, so maintain table is off by default.
+     * Unset for Delta. */
+    inS3Tables?: boolean;
     /** The destination's own partition by field. */
     children: Snippet;
   } = $props();
+
+  let maintained = $derived(d.maintainTable ?? !inS3Tables);
 </script>
 
 {@render children()}
@@ -77,6 +83,15 @@
   {#snippet help()}
     Turn this off if another tool maintains the table. Smeltr still writes Delta checkpoints when
     this setting is off. Smeltr assigns one worker in the group to maintain each table.
+    {#if inS3Tables !== undefined}
+      This setting is off by default for
+      <a
+        class="link"
+        href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html"
+        target="_blank"
+        rel="noreferrer">Amazon S3 Tables, which manages its own maintenance</a
+      >.
+    {/if}
     <ul>
       <li>
         Iceberg: expires old snapshots every hour, according to the table's retention settings.
@@ -90,16 +105,16 @@
   {/snippet}
   <Toggle
     bind:checked={
-      () => d.maintainTable !== false,
+      () => maintained,
       (on) => {
-        d.maintainTable = on ? undefined : false;
+        d.maintainTable = on === !inS3Tables ? undefined : on;
         if (!on) delete d.sortedFileClusterBytes;
       }
     }
     ariaLabel="maintain table"
   />
 </Field>
-{#if d.maintainTable !== false}
+{#if maintained}
   <Nested>
     <Field optional field="sortedFileClusterBytes" label="sorted file cluster size">
       {#snippet help()}

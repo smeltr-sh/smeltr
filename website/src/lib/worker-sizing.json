@@ -136,7 +136,7 @@
       "kinds": ["iceberg", "delta"],
       "least": "none",
       "most": "half of the shared memory for destinations",
-      "each": "worker with a destination that has maintain table on, unless its catalog is S3 Tables",
+      "each": "worker with a destination that has maintain table on",
       "what": "The table files that maintenance reads and rewrites. Destinations cannot use this half, even while the worker maintains no table."
     }
   ]
