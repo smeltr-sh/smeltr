@@ -1,32 +1,32 @@
 {
-  "DELETE /api/accounts/:id": {
+  "DELETE /api/accounts/{id}": {
     "errors": [],
     "ok": true
   },
-  "DELETE /api/accounts/:id/keys/:key": {
+  "DELETE /api/accounts/{id}/keys/{key}": {
     "errors": [],
     "ok": true
   },
-  "DELETE /api/agent/conversations/:id": {
+  "DELETE /api/agent/conversations/{id}": {
     "errors": [],
     "ok": true
   },
-  "DELETE /api/areas/:area/files/*path": {
+  "DELETE /api/areas/{area}/files/{path}": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true
   },
-  "DELETE /api/areas/:area/pipelines/:id": {
+  "DELETE /api/areas/{area}/pipelines/{id}": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true
   },
-  "DELETE /api/areas/:area/samples/:id": {
+  "DELETE /api/areas/{area}/samples/{id}": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true
   },
-  "DELETE /api/areas/:area/tests/:id": {
+  "DELETE /api/areas/{area}/tests/{id}": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true
@@ -36,27 +36,27 @@
     "message": "signed out",
     "ok": true
   },
-  "DELETE /api/branches/:name": {
+  "DELETE /api/branches/{name}": {
     "errors": [],
     "ok": true
   },
-  "DELETE /api/captures/:session": {
+  "DELETE /api/captures/{session}": {
     "errors": [],
     "ok": true
   },
-  "DELETE /api/enrollment-codes/:id": {
+  "DELETE /api/enrollment-codes/{id}": {
     "errors": [],
     "ok": true
   },
-  "DELETE /api/roles/:name": {
+  "DELETE /api/roles/{name}": {
     "errors": [],
     "ok": true
   },
-  "DELETE /api/secrets/:name": {
+  "DELETE /api/secrets/{name}": {
     "errors": [],
     "ok": true
   },
-  "DELETE /api/secrets/:name/versions/:version": {
+  "DELETE /api/secrets/{name}/versions/{version}": {
     "errors": [],
     "ok": true
   },
@@ -91,12 +91,12 @@
     "unserved": null,
     "workerName": null
   },
-  "DELETE /api/worker-groups/:id": {
+  "DELETE /api/worker-groups/{id}": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true
   },
-  "DELETE /api/workers/:worker_id": {
+  "DELETE /api/workers/{worker_id}": {
     "errors": [],
     "ok": true
   },
@@ -136,7 +136,7 @@
     "errors": [],
     "ok": true
   },
-  "GET /api/agent/conversations/:id": {
+  "GET /api/agent/conversations/{id}": {
     "conversation": {
       "context": {
         "used": 6,
@@ -190,7 +190,7 @@
     "text": "<p>The last field is zone.</p>",
     "url": "https://docs.example.com/logs"
   },
-  "GET /api/areas/:area": {
+  "GET /api/areas/{area}": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "config": {
       "destinations": [
@@ -281,39 +281,14 @@
     "errors": [],
     "ok": true
   },
-  "GET /api/areas/:area/:section/:id/connections": {
-    "downstream": [
-      {
-        "area": "east",
-        "id": "all",
-        "kind": "route"
-      }
-    ],
-    "drawnIn": [
-      "east"
-    ],
-    "errors": [],
-    "groups": [
-      "east"
-    ],
-    "iceberg": false,
-    "ok": true,
-    "upstream": [
-      {
-        "area": "east",
-        "id": "events",
-        "kind": "source"
-      }
-    ]
-  },
-  "GET /api/areas/:area/files/*path": {
+  "GET /api/areas/{area}/files/{path}": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true,
     "path": "pipelines/broken.json",
     "text": "{"
   },
-  "GET /api/areas/:area/lookups/columns": {
+  "GET /api/areas/{area}/lookups/columns": {
     "columns": [
       "ip"
     ],
@@ -326,13 +301,13 @@
     ],
     "ok": true
   },
-  "GET /api/areas/:area/lookups/file": {
+  "GET /api/areas/{area}/lookups/file": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true,
     "text": "ip,site\n192.0.2.1,Lyon\n"
   },
-  "GET /api/areas/:area/lookups/mmdb": {
+  "GET /api/areas/{area}/lookups/mmdb": {
     "buildEpoch": 1787873649,
     "databaseType": "Test-City",
     "errors": [],
@@ -354,7 +329,7 @@
       }
     }
   },
-  "GET /api/areas/:area/pipeline-callers": {
+  "GET /api/areas/{area}/pipeline-callers": {
     "callers": {
       "clean": [
         "parse"
@@ -363,7 +338,7 @@
     "errors": [],
     "ok": true
   },
-  "GET /api/areas/:area/pipelines": {
+  "GET /api/areas/{area}/pipelines": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true,
@@ -383,7 +358,7 @@
       }
     ]
   },
-  "GET /api/areas/:area/pipelines/:id": {
+  "GET /api/areas/{area}/pipelines/{id}": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true,
@@ -404,7 +379,7 @@
       ]
     }
   },
-  "GET /api/areas/:area/pipelines/:id/export/contents": {
+  "GET /api/areas/{area}/pipelines/{id}/export/contents": {
     "credentials": [],
     "destinations": [
       "archive"
@@ -431,9 +406,14 @@
     "sources": [
       "events"
     ],
-    "tests": []
+    "tests": [
+      {
+        "id": "parse-test",
+        "sample": "example"
+      }
+    ]
   },
-  "GET /api/areas/:area/samples": {
+  "GET /api/areas/{area}/samples": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true,
@@ -447,7 +427,7 @@
       }
     ]
   },
-  "GET /api/areas/:area/samples/:id": {
+  "GET /api/areas/{area}/samples/{id}": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true,
@@ -469,7 +449,7 @@
       ]
     }
   },
-  "GET /api/areas/:area/sources/:id/chart": {
+  "GET /api/areas/{area}/sources/{id}/chart": {
     "errors": [],
     "expected": [
       {
@@ -488,7 +468,7 @@
       ]
     ]
   },
-  "GET /api/areas/:area/sources/:id/past": {
+  "GET /api/areas/{area}/sources/{id}/past": {
     "errors": [],
     "ok": true,
     "preset": "balanced",
@@ -502,7 +482,7 @@
       }
     ]
   },
-  "GET /api/areas/:area/sources/:id/senders": {
+  "GET /api/areas/{area}/sources/{id}/senders": {
     "errors": [],
     "fields": [
       {
@@ -549,7 +529,7 @@
     "preset": "quiet",
     "watchesNew": true
   },
-  "GET /api/areas/:area/sources/:id/senders/chart": {
+  "GET /api/areas/{area}/sources/{id}/senders/chart": {
     "errors": [],
     "expected": [
       {
@@ -568,7 +548,7 @@
       ]
     ]
   },
-  "GET /api/areas/:area/sources/:id/senders/past": {
+  "GET /api/areas/{area}/sources/{id}/senders/past": {
     "errors": [],
     "ok": true,
     "preset": "quiet",
@@ -582,7 +562,7 @@
       }
     ]
   },
-  "GET /api/areas/:area/stats": {
+  "GET /api/areas/{area}/stats": {
     "bucketMillis": 10000,
     "errors": [],
     "group": "east",
@@ -604,7 +584,7 @@
     },
     "windowMillis": 3600000
   },
-  "GET /api/areas/:area/tests": {
+  "GET /api/areas/{area}/tests": {
     "errors": [],
     "ok": true,
     "tests": [
@@ -625,7 +605,7 @@
       }
     ]
   },
-  "GET /api/areas/:area/tests/:id": {
+  "GET /api/areas/{area}/tests/{id}": {
     "errors": [],
     "ok": true,
     "test": {
@@ -656,7 +636,7 @@
       }
     }
   },
-  "GET /api/areas/:area/unreadable": {
+  "GET /api/areas/{area}/unreadable": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "files": [
@@ -667,6 +647,31 @@
       }
     ],
     "ok": true
+  },
+  "GET /api/areas/{area}/{section}/{id}/connections": {
+    "downstream": [
+      {
+        "area": "east",
+        "id": "all",
+        "kind": "route"
+      }
+    ],
+    "drawnIn": [
+      "east"
+    ],
+    "errors": [],
+    "groups": [
+      "east"
+    ],
+    "iceberg": false,
+    "ok": true,
+    "upstream": [
+      {
+        "area": "east",
+        "id": "events",
+        "kind": "source"
+      }
+    ]
   },
   "GET /api/auth/oidc": {
     "errors": [],
@@ -718,7 +723,7 @@
     "errors": [],
     "ok": true
   },
-  "GET /api/branches/:name/diff": {
+  "GET /api/branches/{name}/diff": {
     "diff": "diff --git a/groups/east/pipelines/parse.json b/groups/east/pipelines/parse.json\n@@ -0,0 +1,5 @@\n+{\n+  \"id\": \"parse\",\n+  \"name\": \"Parse\",\n+  \"steps\": []\n+}\n\\ No newline at end of file\n",
     "errors": [],
     "files": [
@@ -731,7 +736,7 @@
     ],
     "ok": true
   },
-  "GET /api/branches/:name/schema-findings": {
+  "GET /api/branches/{name}/schema-findings": {
     "errors": [],
     "findings": [
       {
@@ -743,7 +748,7 @@
     ],
     "ok": true
   },
-  "GET /api/branches/:name/tests": {
+  "GET /api/branches/{name}/tests": {
     "errors": [],
     "ok": true,
     "tests": [
@@ -764,7 +769,7 @@
       }
     ]
   },
-  "GET /api/branches/:name/timeline": {
+  "GET /api/branches/{name}/timeline": {
     "errors": [],
     "events": [
       {
@@ -779,7 +784,7 @@
     ],
     "ok": true
   },
-  "GET /api/captures/:session": {
+  "GET /api/captures/mine": {
     "capture": {
       "done": true,
       "ended": [],
@@ -797,7 +802,25 @@
     "errors": [],
     "ok": true
   },
-  "GET /api/captures/:session/records": {
+  "GET /api/captures/{session}": {
+    "capture": {
+      "done": true,
+      "ended": [],
+      "maxMatches": 1,
+      "pasted": true,
+      "records": 1,
+      "revision": 1,
+      "secondsLeft": 0,
+      "session": "3b47dd3c7c5252e5",
+      "stopped": true,
+      "truncated": false,
+      "waitingOn": [],
+      "workers": []
+    },
+    "errors": [],
+    "ok": true
+  },
+  "GET /api/captures/{session}/records": {
     "columns": [
       {
         "name": "...",
@@ -817,24 +840,6 @@
         ]
       }
     ]
-  },
-  "GET /api/captures/mine": {
-    "capture": {
-      "done": true,
-      "ended": [],
-      "maxMatches": 1,
-      "pasted": true,
-      "records": 1,
-      "revision": 1,
-      "secondsLeft": 0,
-      "session": "3b47dd3c7c5252e5",
-      "stopped": true,
-      "truncated": false,
-      "waitingOn": [],
-      "workers": []
-    },
-    "errors": [],
-    "ok": true
   },
   "GET /api/certificates": {
     "certificates": [
@@ -1479,7 +1484,7 @@
       }
     ]
   },
-  "PATCH /api/accounts/:id": {
+  "PATCH /api/accounts/{id}": {
     "access": {
       "administrator": false,
       "areas": {}
@@ -1505,7 +1510,7 @@
     "updatedAt": 1767225600000,
     "username": null
   },
-  "PATCH /api/branches/:name": {
+  "PATCH /api/branches/{name}": {
     "errors": [],
     "ok": true
   },
@@ -1527,7 +1532,7 @@
     "updatedAt": 1767225600000,
     "username": null
   },
-  "POST /api/accounts/:id/keys": {
+  "POST /api/accounts/{id}/keys": {
     "createdAt": 1767225600000,
     "errors": [],
     "expiresAt": 1769817600000,
@@ -1536,14 +1541,14 @@
     "label": "Report",
     "ok": true
   },
-  "POST /api/accounts/:id/reset-password": {
+  "POST /api/accounts/{id}/reset-password": {
     "errors": [],
     "ok": true,
     "temporaryPassword": "REDACTED",
     "userId": "u_3b47dd3c7c5252e5e30cb53a",
     "username": "alex"
   },
-  "POST /api/accounts/:id/revoke-sessions": {
+  "POST /api/accounts/{id}/revoke-sessions": {
     "ended": 0,
     "errors": [],
     "ok": true
@@ -1553,19 +1558,19 @@
     "id": "c_3b47dd3c7c5252e5e30cb53a",
     "ok": true
   },
-  "POST /api/agent/conversations/:id/context": {
+  "POST /api/agent/conversations/{id}/context": {
     "errors": [],
     "ok": true
   },
-  "POST /api/agent/conversations/:id/messages": {
+  "POST /api/agent/conversations/{id}/messages": {
     "errors": [],
     "ok": true
   },
-  "POST /api/agent/conversations/:id/stop": {
+  "POST /api/agent/conversations/{id}/stop": {
     "errors": [],
     "ok": true
   },
-  "POST /api/areas/:area/imports": {
+  "POST /api/areas/{area}/imports": {
     "at": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "credentials": [],
@@ -1580,13 +1585,13 @@
     ],
     "ok": true
   },
-  "POST /api/areas/:area/lookups/upload": {
+  "POST /api/areas/{area}/lookups/upload": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true,
     "path": "lookups/3b47dd3c7c5252e5-sites.csv"
   },
-  "POST /api/areas/:area/moves": {
+  "POST /api/areas/{area}/moves": {
     "at": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
@@ -1603,7 +1608,7 @@
       }
     ]
   },
-  "POST /api/areas/:area/preview/imports": {
+  "POST /api/areas/{area}/preview/imports": {
     "at": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "credentials": [],
     "errors": [],
@@ -1617,7 +1622,7 @@
     ],
     "ok": true
   },
-  "POST /api/areas/:area/preview/moves": {
+  "POST /api/areas/{area}/preview/moves": {
     "at": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "exceptions": [],
@@ -1633,7 +1638,7 @@
       }
     ]
   },
-  "POST /api/areas/:area/preview/pipeline": {
+  "POST /api/areas/{area}/preview/pipeline": {
     "errors": [],
     "ok": true,
     "parsed_fields": {},
@@ -1651,7 +1656,7 @@
     ],
     "stage": null
   },
-  "POST /api/areas/:area/preview/routes": {
+  "POST /api/areas/{area}/preview/routes": {
     "destination_names": {
       "0": "archive"
     },
@@ -1694,7 +1699,7 @@
     ],
     "unmatched": "block"
   },
-  "POST /api/areas/:area/preview/schema-import": {
+  "POST /api/areas/{area}/preview/schema-import": {
     "errors": [],
     "ok": true,
     "schema": {
@@ -1707,25 +1712,25 @@
       "id": "events"
     }
   },
-  "POST /api/areas/:area/samples": {
+  "POST /api/areas/{area}/samples": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true,
     "records": 1
   },
-  "POST /api/areas/:area/sources/:id/mark": {
+  "POST /api/areas/{area}/sources/{id}/mark": {
     "errors": [],
     "ok": true
   },
-  "POST /api/areas/:area/sources/:id/reset-history": {
+  "POST /api/areas/{area}/sources/{id}/reset-history": {
     "errors": [],
     "ok": true
   },
-  "POST /api/areas/:area/sources/:id/senders/mark": {
+  "POST /api/areas/{area}/sources/{id}/senders/mark": {
     "errors": [],
     "ok": true
   },
-  "POST /api/areas/:area/test-runs": {
+  "POST /api/areas/{area}/test-runs": {
     "errors": [],
     "ok": true,
     "results": [
@@ -1741,7 +1746,7 @@
       }
     ]
   },
-  "POST /api/areas/:area/undo": {
+  "POST /api/areas/{area}/undo": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true
@@ -1772,36 +1777,36 @@
     "head": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "ok": true
   },
-  "POST /api/branches/:name/bring-current": {
+  "POST /api/branches/{name}/bring-current": {
     "errors": [],
     "ok": true
   },
-  "POST /api/branches/:name/close": {
+  "POST /api/branches/{name}/close": {
     "errors": [],
     "ok": true
   },
-  "POST /api/branches/:name/comments": {
+  "POST /api/branches/{name}/comments": {
     "errors": [],
     "ok": true
   },
-  "POST /api/branches/:name/deploy": {
+  "POST /api/branches/{name}/deploy": {
     "errors": [],
     "head": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "ok": true
   },
-  "POST /api/branches/:name/open": {
+  "POST /api/branches/{name}/open": {
     "errors": [],
     "ok": true
   },
-  "POST /api/branches/:name/overwrite": {
+  "POST /api/branches/{name}/overwrite": {
     "errors": [],
     "ok": true
   },
-  "POST /api/branches/:name/reviews": {
+  "POST /api/branches/{name}/reviews": {
     "errors": [],
     "ok": true
   },
-  "POST /api/branches/:name/test-runs": {
+  "POST /api/branches/{name}/test-runs": {
     "errors": [],
     "ok": true,
     "results": [
@@ -1836,7 +1841,7 @@
       }
     ]
   },
-  "POST /api/branches/:name/threads/:id": {
+  "POST /api/branches/{name}/threads/{id}": {
     "errors": [],
     "ok": true
   },
@@ -1848,7 +1853,7 @@
     "ok": true,
     "session": "3b47dd3c7c5252e5"
   },
-  "POST /api/captures/:session/stop": {
+  "POST /api/captures/paste": {
     "capture": {
       "done": true,
       "ended": [],
@@ -1866,7 +1871,7 @@
     "errors": [],
     "ok": true
   },
-  "POST /api/captures/paste": {
+  "POST /api/captures/{session}/stop": {
     "capture": {
       "done": true,
       "ended": [],
@@ -1990,7 +1995,7 @@
     "errors": [],
     "ok": true
   },
-  "POST /api/secrets/:name/references": {
+  "POST /api/secrets/{name}/references": {
     "commit": null,
     "errors": [],
     "files": [],
@@ -1999,12 +2004,12 @@
     "openedChange": false,
     "references": 0
   },
-  "POST /api/secrets/:name/verify": {
+  "POST /api/secrets/{name}/verify": {
     "errors": [],
     "matches": true,
     "ok": true
   },
-  "POST /api/secrets/:name/versions": {
+  "POST /api/secrets/{name}/versions": {
     "errors": [],
     "ok": true
   },
@@ -2164,67 +2169,67 @@
     "errors": [],
     "ok": true
   },
-  "POST /api/workers/:worker_id/restart": {
+  "POST /api/workers/{worker_id}/restart": {
     "errors": [],
     "ok": true
   },
-  "POST /api/workers/:worker_id/revoke": {
+  "POST /api/workers/{worker_id}/revoke": {
     "errors": [],
     "ok": true
   },
-  "POST /api/workers/:worker_id/shutdown": {
+  "POST /api/workers/{worker_id}/shutdown": {
     "errors": [],
     "ok": true
   },
-  "PUT /api/areas/:area/destinations": {
+  "PUT /api/areas/{area}/destinations": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true
   },
-  "PUT /api/areas/:area/files/*path": {
+  "PUT /api/areas/{area}/files/{path}": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true
   },
-  "PUT /api/areas/:area/grok-patterns": {
+  "PUT /api/areas/{area}/grok-patterns": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true
   },
-  "PUT /api/areas/:area/lookups": {
+  "PUT /api/areas/{area}/lookups": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true
   },
-  "PUT /api/areas/:area/pipelines/:id": {
+  "PUT /api/areas/{area}/pipelines/{id}": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true
   },
-  "PUT /api/areas/:area/samples/:id": {
+  "PUT /api/areas/{area}/samples/{id}": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true
   },
-  "PUT /api/areas/:area/schemas": {
+  "PUT /api/areas/{area}/schemas": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true
   },
-  "PUT /api/areas/:area/sources-and-routes": {
+  "PUT /api/areas/{area}/sources-and-routes": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true
   },
-  "PUT /api/areas/:area/sources/:id/preset": {
+  "PUT /api/areas/{area}/sources/{id}/preset": {
     "errors": [],
     "ok": true
   },
-  "PUT /api/areas/:area/sources/:id/senders/fields": {
+  "PUT /api/areas/{area}/sources/{id}/senders/fields": {
     "errors": [],
     "ok": true
   },
-  "PUT /api/areas/:area/tests/:id": {
+  "PUT /api/areas/{area}/tests/{id}": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true
@@ -2234,7 +2239,7 @@
     "message": "password changed -- sign in again",
     "ok": true
   },
-  "PUT /api/certificates/:name": {
+  "PUT /api/certificates/{name}": {
     "errors": [],
     "ok": true
   },
@@ -2251,7 +2256,7 @@
     "errors": [],
     "ok": true
   },
-  "PUT /api/roles/:name": {
+  "PUT /api/roles/{name}": {
     "areas": {
       "shared": "viewer"
     },
@@ -2526,12 +2531,12 @@
       "minSeconds": 60
     }
   },
-  "PUT /api/worker-groups/:id": {
+  "PUT /api/worker-groups/{id}": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "errors": [],
     "ok": true
   },
-  "PUT /api/worker-groups/:id/hue": {
+  "PUT /api/worker-groups/{id}/hue": {
     "errors": [],
     "ok": true
   }

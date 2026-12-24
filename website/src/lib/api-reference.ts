@@ -24,7 +24,7 @@ export const unreleased = 'Unreleased';
 
 /** An operation's id on the page. */
 export function slug(op: Operation): string {
-  return op.method.toLowerCase() + op.path.slice(4).replace(/[:*]/g, '').replaceAll('/', '-');
+  return op.method.toLowerCase() + op.path.slice(4).replace(/[{}]/g, '').replaceAll('/', '-');
 }
 
 /** What the page opens for a reader who names no release: the `newest`, unless it does not have the operation

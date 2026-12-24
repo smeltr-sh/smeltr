@@ -4835,7 +4835,7 @@ fn the_references_sample_is_one_a_leader_saves() {
             .collect();
         (sample["columns"][0].clone(), values)
     };
-    let mut sample = reference_example("PUT", "/api/areas/:area/samples/:id");
+    let mut sample = reference_example("PUT", "/api/areas/{area}/samples/{id}");
     let first = (
         sample["columns"][0].clone(),
         vec![sample["rows"][0]["values"][0].clone()],
@@ -4899,8 +4899,7 @@ impl Clock {
 }
 
 /// A leader's `answer` as the API reference shows it: a list keeps its first entry, and what changes from run to run
-/// has a fixed value. Each of `stand_ins` is an address the
-/// reference names, and what stood in for it.
+/// has a fixed value. Each of `stand_ins` is an address or a time the reference names, and what stood in for it.
 fn as_an_example(
     leader: &Leader,
     stand_ins: &[(&str, String)],
@@ -5066,10 +5065,10 @@ impl Exemplar {
         });
         let query = filled(operation["query"].as_str().unwrap_or_default().into());
         let at = path
-            .replace(":name", "rename-logs")
-            .replace(":area", "east")
-            .replace(":section", "pipelines")
-            .replace(":id", if path.contains("/sources/") { "events" } else { "parse" });
+            .replace("{name}", "rename-logs")
+            .replace("{area}", "east")
+            .replace("{section}", "pipelines")
+            .replace("{id}", if path.contains("/sources/") { "events" } else { "parse" });
         let answer = self.call(method, &format!("{at}?{query}"), body);
         let shown = as_an_example(&self.leader, &self.stand_ins, clock, &answer);
         self.answers.push((name.into(), shown));
@@ -5199,9 +5198,8 @@ fn fleet_examples() -> Vec<(String, serde_json::Value)> {
     use serde_json::json;
     // A chart has a point for each hour, so the charts are shown as of the start of an hour.
     let hour = Clock::begun(HOUR);
-    let charted = [START - 2 * DAY, START].map(|shown| (shown, hour.now - START + shown));
-    let stand_ins = charted
-        .map(|(shown, real)| (&*shown.to_string().leak(), real.to_string()))
+    let stand_ins = [("1767052800000", hour.now - 2 * DAY), ("1767225600000", hour.now)]
+        .map(|(shown, real)| (shown, real.to_string()))
         .to_vec();
     let leader = start_over("reference-fleet", &[], weeks_of_rows);
     let mut on = Exemplar::new(leader, stand_ins);
@@ -5248,6 +5246,17 @@ fn fleet_examples() -> Vec<(String, serde_json::Value)> {
             json!([{ "id": "sites", "type": "inline", "headers": ["ip"], "rows": [["192.0.2.1"]] }]),
         ),
         ("grok-patterns.json", json!([{ "id": "STATUS", "pattern": "[0-9]+" }])),
+        (
+            "samples/example.json",
+            reference_example("PUT", "/api/areas/{area}/samples/{id}"),
+        ),
+        (
+            "tests/parse-test.json",
+            json!({
+                "id": "parse-test", "name": "Parse test", "sample": "example", "pipeline": "parse", "rowsIn": 0,
+                "table": { "columns": [], "rows": [] }, "shown": [],
+            }),
+        ),
     ];
     commit_to_east(&on.leader, "work", &files);
     on.call("POST", "/api/branches/work/open", Some(json!({ "title": "Add East" })));
@@ -5271,21 +5280,21 @@ fn fleet_examples() -> Vec<(String, serde_json::Value)> {
     });
     assert_eq!(reporting_worker(&on.leader, &on.op, streams)(), 200);
     for name in [
-        "GET /api/areas/:area/sources/:id/chart",
-        "GET /api/areas/:area/sources/:id/senders/chart",
+        "GET /api/areas/{area}/sources/{id}/chart",
+        "GET /api/areas/{area}/sources/{id}/senders/chart",
     ] {
         on.example_at(hour, name, &[]);
     }
-    on.example_at(Clock::begun(BUCKET), "GET /api/areas/:area/sources/:id/senders", &[]);
+    on.example_at(Clock::begun(BUCKET), "GET /api/areas/{area}/sources/{id}/senders", &[]);
     for name in [
-        "GET /api/areas/:area/:section/:id/connections",
-        "GET /api/areas/:area/pipeline-callers",
-        "GET /api/areas/:area",
-        "GET /api/areas/:area/pipelines",
-        "GET /api/areas/:area/pipelines/:id",
-        "GET /api/areas/:area/pipelines/:id/export/contents",
-        "GET /api/areas/:area/stats",
-        "GET /api/branches/:name/schema-findings",
+        "GET /api/areas/{area}/{section}/{id}/connections",
+        "GET /api/areas/{area}/pipeline-callers",
+        "GET /api/areas/{area}",
+        "GET /api/areas/{area}/pipelines",
+        "GET /api/areas/{area}/pipelines/{id}",
+        "GET /api/areas/{area}/pipelines/{id}/export/contents",
+        "GET /api/areas/{area}/stats",
+        "GET /api/branches/{name}/schema-findings",
         "GET /api/flow",
         "GET /api/map",
         "GET /api/map/measurements",
@@ -5356,7 +5365,7 @@ fn git_examples() -> Vec<(String, serde_json::Value)> {
     let theirs = save(&held, "theirs");
     let ours = save(&repo, "ours");
     on.example(
-        "POST /api/branches/:name/overwrite",
+        "POST /api/branches/{name}/overwrite",
         &[("tip", ours.into()), ("hostTip", theirs.into())],
     );
     on.answers
@@ -5498,17 +5507,17 @@ fn the_references_examples_are_what_a_leader_answers() {
         "/auth/login",
         "/branches",
         "/worker-groups",
-        "/pipelines/:id",
+        "/pipelines/{id}",
         "/samples",
-        "/samples/:id",
-        "/tests/:id",
+        "/samples/{id}",
+        "/tests/{id}",
         "/open",
     ];
     let ended_last = [
         "/preview/moves",
         "/moves",
         "/undo",
-        "/:name/deploy",
+        "/{name}/deploy",
         "/main/diff",
         "/main/deploy",
         "/close",
@@ -5590,7 +5599,7 @@ fn the_references_examples_are_what_a_leader_answers() {
         let mut body: Value = serde_json::from_str(&body).unwrap();
         match path {
             "/api/settings/agent" => body["apiKey"] = MODEL_KEY.into(),
-            _ if path.ends_with("/files/*path") => {
+            _ if path.ends_with("/files/{path}") => {
                 body["text"] = r#"{"id": "broken", "name": "Broken", "steps": []}"#.into()
             }
             _ if path.ends_with("/mark") => body["sinceMillis"] = warned.into(),
@@ -5636,7 +5645,7 @@ fn the_references_examples_are_what_a_leader_answers() {
         }
         let id = match path.rsplit('/').nth(1) {
             _ if path.ends_with("/reset-password") => text(&alex, "userId"),
-            _ if name == "DELETE /api/accounts/:id" => left.clone(),
+            _ if name == "DELETE /api/accounts/{id}" => left.clone(),
             _ if path.starts_with("/api/accounts/") => account.clone(),
             _ if path.starts_with("/api/agent/conversations/") => conversation(),
             _ if path.starts_with("/api/enrollment-codes/") => text(&code, "id"),
@@ -5648,25 +5657,25 @@ fn the_references_examples_are_what_a_leader_answers() {
             _ => "parse".into(),
         };
         let named = match path {
-            "/api/branches/:name/deploy" | "/api/branches/:name/threads/:id" => "work",
+            "/api/branches/{name}/deploy" | "/api/branches/{name}/threads/{id}" => "work",
             _ if path.starts_with("/api/branches/") => "rename-logs",
             _ if path.starts_with("/api/roles/") => "readers",
-            "/api/certificates/:name" => "collector",
+            "/api/certificates/{name}" => "collector",
             _ => "token",
         };
         // The pipeline is in shared by then.
         let area = if path.ends_with("/undo") { "shared" } else { "east" };
         let mut at = path
-            .replace(":area", area)
-            .replace(":id", &id)
-            .replace(":name", named)
-            .replace(":section", "pipelines")
-            .replace(":version", "1")
-            .replace(":worker_id", "worker-1")
-            .replace(":key", &key)
-            .replace("*path", &format!("pipelines/broken-{}.json", method.to_lowercase()));
-        if at.contains(":session") {
-            at = at.replace(":session", &captured());
+            .replace("{area}", area)
+            .replace("{id}", &id)
+            .replace("{name}", named)
+            .replace("{section}", "pipelines")
+            .replace("{version}", "1")
+            .replace("{worker_id}", "worker-1")
+            .replace("{key}", &key)
+            .replace("{path}", &format!("pipelines/broken-{}.json", method.to_lowercase()));
+        if at.contains("{session}") {
+            at = at.replace("{session}", &captured());
         }
         let query = operation["query"].as_str().unwrap_or("branch=rename-logs");
         let mut body = (!operation["body"].is_null()).then(|| filled(path, &operation["body"]));
@@ -5674,7 +5683,7 @@ fn the_references_examples_are_what_a_leader_answers() {
             *capture = captured().into();
         }
         // The reference shows an upload's name with a fixed hash, so swap in the name this leader gave it.
-        let query = match answers.get("POST /api/areas/:area/lookups/upload") {
+        let query = match answers.get("POST /api/areas/{area}/lookups/upload") {
             Some(upload) => query.replace(
                 &text(&as_an_example(&leader, &[], Clock::now(), upload), "path"),
                 &text(upload, "path"),
@@ -5683,8 +5692,8 @@ fn the_references_examples_are_what_a_leader_answers() {
         };
         let query = query.replace("OLD_REV", &commit).replace("NEW_REV", "main");
         let query = match path {
-            "/api/areas/:area/files/*path" | "/api/areas/:area/unreadable" => format!("branch={broken}"),
-            "/api/areas/:area/lookups/mmdb" => format!("{query}&branch={broken}"),
+            "/api/areas/{area}/files/{path}" | "/api/areas/{area}/unreadable" => format!("branch={broken}"),
+            "/api/areas/{area}/lookups/mmdb" => format!("{query}&branch={broken}"),
             _ => query.replace("https%3A%2F%2Fdocs.example.com", &site),
         };
         // An example that names no branch reads main, where the others have saved nothing.

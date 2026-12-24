@@ -21,9 +21,9 @@ for (const file of ['api.rs', 'api/certificates.rs', 'api/acme.rs']) {
     const route =
       match[1] ?? oidc.match(new RegExp('const ' + match[2] + '[^=]*=\\s*"([^"]+)"'))?.[1];
     if (!route) throw Error('Unknown path constant ' + match[2]);
-    // axum's {id} and {*path} are the reference's :id and *path.
-    const path = route.replace(/\{(\*?)(\w+)\}/g, (_, rest, name) => (rest || ':') + name);
-    if (!path.startsWith('/api/') || path === '/api/*rest') continue;
+    // axum's {*path} is the reference's {path}.
+    const path = route.replace('{*', '{');
+    if (!path.startsWith('/api/') || path === '/api/{rest}') continue;
     // Read only the method chain inside this route, including nested layers.
     let depth = 1,
       end = match[0].length;

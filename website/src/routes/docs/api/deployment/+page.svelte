@@ -33,10 +33,10 @@
     ></pre>
   <h2 id="tests">Run tests</h2>
   <p>
-    An Editor can POST an empty JSON object to <code>/api/branches/:name/test-runs</code> to run all
-    tests in the change’s scope. To run specific tests, pass their string IDs in <code>ids</code>.
-    Use <code>touched</code> to focus on what the change reaches, including pipelines that depend on shared
-    configuration.
+    An Editor can POST an empty JSON object to <code>/api/branches/&#123;name&#125;/test-runs</code>
+    to run all tests in the change’s scope. To run specific tests, pass their string IDs in
+    <code>ids</code>. Use <code>touched</code> to focus on what the change reaches, including pipelines
+    that depend on shared configuration.
   </p>
   <pre><code
       >{'smeltr --json \'{"touched":true}\' "$change/test-runs" | jq \'{results,touched}\' '}</code
@@ -48,8 +48,8 @@
   </p>
   <h2 id="review">Discuss and review</h2>
   <p>
-    Read <code>GET /api/branches/:name/timeline</code> before replying. The following POST paths are
-    relative to <code>/api/branches/:name</code>.
+    Read <code>GET /api/branches/&#123;name&#125;/timeline</code> before replying. The following
+    POST paths are relative to <code>/api/branches/&#123;name&#125;</code>.
   </p>
   <ul>
     <li>
@@ -57,8 +57,8 @@
       opening comment ID for a threaded reply.
     </li>
     <li>
-      <code>/threads/:id</code> takes a Boolean <code>resolved</code>. Use the opening comment ID
-      and set it to false to reopen the thread.
+      <code>/threads/&#123;id&#125;</code> takes a Boolean <code>resolved</code>. Use the opening
+      comment ID and set it to false to reopen the thread.
     </li>
     <li>
       <code>/reviews</code> takes <code>verdict</code> of <code>approve</code> or
@@ -74,12 +74,13 @@
   <h2 id="deploy">Deploy a reviewed branch</h2>
   <p>
     If the branch is behind main, an Editor can POST an empty JSON object to <code
-      >/api/branches/:name/bring-current</code
+      >/api/branches/&#123;name&#125;/bring-current</code
     >. If the merge needs a choice, it returns conflicts without writing. Resolve them in the
     editor, then check the new diff and run tests again.
   </p>
   <p>
-    To deploy, a Deployer sends an empty JSON object to <code>POST /api/branches/:name/deploy</code
+    To deploy, a Deployer sends an empty JSON object to <code
+      >POST /api/branches/&#123;name&#125;/deploy</code
     >. This changes running configuration. Leave <code>confirm</code> false unless you have reviewed the
     specific risk reported by the leader. A group that cannot load the new configuration keeps running
     its previous one. A group that loads it with errors runs it without the sources and destinations that

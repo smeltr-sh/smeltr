@@ -43,7 +43,8 @@
   </p>
   <p>
     List your conversations with <code>GET /api/agent/conversations</code>. Read one with
-    <code>GET /api/agent/conversations/:id</code>. For example, <code>?from=0&amp;to=3</code>
+    <code>GET /api/agent/conversations/&#123;id&#125;</code>. For example,
+    <code>?from=0&amp;to=3</code>
     requests the first three turns. The end is exclusive. Supply <code>since</code> with the number
     already held for incremental reads, or search with <code>q</code> and use <code>skip</code> to page
     past newer hits.

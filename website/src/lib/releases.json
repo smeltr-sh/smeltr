@@ -19,7 +19,7 @@
             "prs": [1670]
           },
           {
-            "text": "Scripts that send `PUT /api/areas/:area/sources`, `PUT /api/areas/:area/routes` or `PUT /api/areas/:area/manifest`: these API paths are gone. Send `PUT /api/areas/:area/sources-and-routes` instead, with any of `sources`, `routes` and `exceptions`, which holds what `manifest` held. It saves them in one commit, and leaves a part you leave out as it is.",
+            "text": "Scripts that send `PUT /api/areas/{area}/sources`, `PUT /api/areas/{area}/routes` or `PUT /api/areas/{area}/manifest`: these API paths are gone. Send `PUT /api/areas/{area}/sources-and-routes` instead, with any of `sources`, `routes` and `exceptions`, which holds what `manifest` held. It saves them in one commit, and leaves a part you leave out as it is.",
             "prs": [1580]
           },
           {
@@ -59,7 +59,7 @@
             "prs": [1714]
           },
           {
-            "text": "Scripts that send `POST /api/branches/:name/close` or `POST /api/branches/:name/deploy`: before you upgrade, check what they send as the body. Send either the JSON that the route takes, with the header `Content-Type: application/json`, or no body and no `Content-Type` header. With curl, `curl -X POST` without `-d` sends no body. The leader now refuses any other body. Before, it ignored a body it could not read.",
+            "text": "Scripts that send `POST /api/branches/{name}/close` or `POST /api/branches/{name}/deploy`: before you upgrade, check what they send as the body. Send either the JSON that the route takes, with the header `Content-Type: application/json`, or no body and no `Content-Type` header. With curl, `curl -X POST` without `-d` sends no body. The leader now refuses any other body. Before, it ignored a body it could not read.",
             "prs": [1714]
           },
           {
@@ -79,7 +79,7 @@
             "prs": [1708]
           },
           {
-            "text": "Scripts that send `POST /api/accounts/:id/keys` without `expiresInDays`: the keys they create after the upgrade expire after 90 days. If a script needs keys that never expire, change it before you upgrade to send `expiresInDays` as `null`.",
+            "text": "Scripts that send `POST /api/accounts/{id}/keys` without `expiresInDays`: the keys they create after the upgrade expire after 90 days. If a script needs keys that never expire, change it before you upgrade to send `expiresInDays` as `null`.",
             "prs": [1723]
           },
           {

@@ -24,7 +24,7 @@
   {
     "group": "access",
     "method": "PATCH",
-    "path": "/api/accounts/:id",
+    "path": "/api/accounts/{id}",
     "summary": "Change an account’s name, roles or enabled state",
     "access": "Administrator",
     "body": {
@@ -36,7 +36,7 @@
   {
     "group": "access",
     "method": "DELETE",
-    "path": "/api/accounts/:id",
+    "path": "/api/accounts/{id}",
     "summary": "Delete an account",
     "access": "Administrator",
     "note": "Check ownership and active jobs before removal."
@@ -44,7 +44,7 @@
   {
     "group": "access",
     "method": "POST",
-    "path": "/api/accounts/:id/keys",
+    "path": "/api/accounts/{id}/keys",
     "summary": "Issue a Bearer key for an enabled key account",
     "access": "Administrator",
     "body": {
@@ -57,7 +57,7 @@
   {
     "group": "access",
     "method": "DELETE",
-    "path": "/api/accounts/:id/keys/:key",
+    "path": "/api/accounts/{id}/keys/{key}",
     "summary": "Revoke one API key",
     "access": "Administrator",
     "note": "Use the key ID in the path. Never put the credential in the URL."
@@ -65,7 +65,7 @@
   {
     "group": "access",
     "method": "POST",
-    "path": "/api/accounts/:id/reset-password",
+    "path": "/api/accounts/{id}/reset-password",
     "summary": "Reset a local password and issue a temporary one",
     "access": "Administrator",
     "note": "Deliver the temporary password privately."
@@ -73,7 +73,7 @@
   {
     "group": "access",
     "method": "POST",
-    "path": "/api/accounts/:id/revoke-sessions",
+    "path": "/api/accounts/{id}/revoke-sessions",
     "summary": "End the account’s browser sessions",
     "access": "Administrator",
     "note": "Use the key revocation operation for scripts."
@@ -208,7 +208,7 @@
   {
     "group": "access",
     "method": "PUT",
-    "path": "/api/roles/:name",
+    "path": "/api/roles/{name}",
     "summary": "Create or replace a named role",
     "access": "Administrator",
     "body": {
@@ -223,7 +223,7 @@
   {
     "group": "access",
     "method": "DELETE",
-    "path": "/api/roles/:name",
+    "path": "/api/roles/{name}",
     "summary": "Delete a custom role",
     "access": "Administrator",
     "note": "Check account assignments before deleting the role."
@@ -252,7 +252,7 @@
   {
     "group": "admin",
     "method": "PUT",
-    "path": "/api/certificates/:name",
+    "path": "/api/certificates/{name}",
     "summary": "Replace a named certificate and its private key",
     "access": "Administrator",
     "body": {
@@ -286,7 +286,7 @@
   {
     "group": "admin",
     "method": "DELETE",
-    "path": "/api/secrets/:name",
+    "path": "/api/secrets/{name}",
     "summary": "Remove an unused secret",
     "access": "Administrator",
     "note": "409 if references still prevent removal."
@@ -294,7 +294,7 @@
   {
     "group": "admin",
     "method": "POST",
-    "path": "/api/secrets/:name/references",
+    "path": "/api/secrets/{name}/references",
     "summary": "Point credential references at a secret version",
     "access": "Administrator",
     "body": {
@@ -307,7 +307,7 @@
   {
     "group": "admin",
     "method": "POST",
-    "path": "/api/secrets/:name/verify",
+    "path": "/api/secrets/{name}/verify",
     "summary": "Check whether a candidate matches a stored version",
     "access": "Administrator",
     "body": {
@@ -320,7 +320,7 @@
   {
     "group": "admin",
     "method": "POST",
-    "path": "/api/secrets/:name/versions",
+    "path": "/api/secrets/{name}/versions",
     "summary": "Store a new version of a leader-held secret",
     "access": "Administrator",
     "body": {
@@ -332,7 +332,7 @@
   {
     "group": "admin",
     "method": "DELETE",
-    "path": "/api/secrets/:name/versions/:version",
+    "path": "/api/secrets/{name}/versions/{version}",
     "summary": "Forget one version of a secret",
     "access": "Administrator",
     "note": "Use the numeric version. Check deployed references first."
@@ -702,7 +702,7 @@
   {
     "group": "docs",
     "method": "GET",
-    "path": "/api/agent/conversations/:id",
+    "path": "/api/agent/conversations/{id}",
     "summary": "Read turns or search your conversation",
     "access": "Signed-in account",
     "query": "from=0&to=3",
@@ -711,7 +711,7 @@
   {
     "group": "docs",
     "method": "DELETE",
-    "path": "/api/agent/conversations/:id",
+    "path": "/api/agent/conversations/{id}",
     "summary": "Delete a conversation you own",
     "access": "Signed-in account",
     "note": "Save any needed turns before deleting."
@@ -719,7 +719,7 @@
   {
     "group": "docs",
     "method": "POST",
-    "path": "/api/agent/conversations/:id/context",
+    "path": "/api/agent/conversations/{id}/context",
     "summary": "Restart conversation context with or without a summary",
     "access": "Signed-in account",
     "body": {
@@ -731,7 +731,7 @@
   {
     "group": "docs",
     "method": "POST",
-    "path": "/api/agent/conversations/:id/messages",
+    "path": "/api/agent/conversations/{id}/messages",
     "summary": "Submit another message to the agent",
     "access": "Signed-in account",
     "body": {
@@ -743,7 +743,7 @@
   {
     "group": "docs",
     "method": "POST",
-    "path": "/api/agent/conversations/:id/stop",
+    "path": "/api/agent/conversations/{id}/stop",
     "summary": "Stop the current agent turn",
     "access": "Signed-in account",
     "note": "Read the conversation again for the final state."
@@ -804,7 +804,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area",
+    "path": "/api/areas/{area}",
     "summary": "Read the area configuration and its revision",
     "access": "Viewer in this area",
     "note": "Optional branch selects a work branch. Use at for a specific commit."
@@ -812,7 +812,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/files/*path",
+    "path": "/api/areas/{area}/files/{path}",
     "summary": "Read the text of a file that failed to load",
     "access": "Viewer in this area",
     "note": "Only paths listed as unreadable can be read here. Keep directory separators. Optional branch selects a work branch."
@@ -820,7 +820,7 @@
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/files/*path",
+    "path": "/api/areas/{area}/files/{path}",
     "summary": "Repair an unreadable file on a branch",
     "access": "Editor in this area",
     "save": true,
@@ -834,7 +834,7 @@
   {
     "group": "configuration",
     "method": "DELETE",
-    "path": "/api/areas/:area/files/*path",
+    "path": "/api/areas/{area}/files/{path}",
     "summary": "Remove an unreadable file from a branch",
     "access": "Editor in this area",
     "save": true,
@@ -844,7 +844,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/:section/:id/connections",
+    "path": "/api/areas/{area}/{section}/{id}/connections",
     "summary": "Find upstream and downstream dependencies",
     "access": "Viewer in this area",
     "note": "Use the resource section and its object ID to check the impact of a change. Optional branch selects a work branch."
@@ -852,7 +852,7 @@
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/destinations",
+    "path": "/api/areas/{area}/destinations",
     "summary": "Replace the area’s destination list",
     "access": "Editor in this area",
     "save": true,
@@ -864,7 +864,7 @@
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/grok-patterns",
+    "path": "/api/areas/{area}/grok-patterns",
     "summary": "Replace the area’s Grok patterns",
     "access": "Editor in this area",
     "save": true,
@@ -881,7 +881,7 @@
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/imports",
+    "path": "/api/areas/{area}/imports",
     "summary": "Import a pipeline archive into the branch",
     "access": "Editor in this area",
     "save": true,
@@ -893,7 +893,7 @@
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/lookups",
+    "path": "/api/areas/{area}/lookups",
     "summary": "Replace the area’s lookup tables",
     "access": "Editor in this area",
     "save": true,
@@ -912,7 +912,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/lookups/columns",
+    "path": "/api/areas/{area}/lookups/columns",
     "summary": "Discover lookup columns and inferred types",
     "access": "Viewer in this area",
     "query": "path=lookups/3b47dd3c7c5252e5-sites.csv&type=csv",
@@ -921,7 +921,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/lookups/file",
+    "path": "/api/areas/{area}/lookups/file",
     "summary": "Read a UTF-8 CSV lookup and its revision",
     "access": "Viewer in this area",
     "query": "path=lookups/3b47dd3c7c5252e5-sites.csv",
@@ -930,7 +930,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/lookups/mmdb",
+    "path": "/api/areas/{area}/lookups/mmdb",
     "summary": "Inspect a MaxMind database and optionally query an IP",
     "access": "Viewer in this area",
     "query": "path=lookups/geo.mmdb&ip=10.1.5.5",
@@ -939,7 +939,7 @@
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/lookups/upload",
+    "path": "/api/areas/{area}/lookups/upload",
     "summary": "Upload a lookup file and commit it",
     "access": "Editor in this area",
     "save": true,
@@ -950,7 +950,7 @@
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/moves",
+    "path": "/api/areas/{area}/moves",
     "summary": "Move configuration objects between areas",
     "access": "Editor in both areas",
     "save": true,
@@ -966,7 +966,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/pipeline-callers",
+    "path": "/api/areas/{area}/pipeline-callers",
     "summary": "Find which objects call each pipeline",
     "access": "Viewer in this area",
     "note": "Optional branch selects a work branch."
@@ -974,7 +974,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/pipelines",
+    "path": "/api/areas/{area}/pipelines",
     "summary": "List pipelines and the revision they came from",
     "access": "Viewer in this area",
     "note": "Optional branch selects a work branch."
@@ -982,14 +982,14 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/pipelines/:id",
+    "path": "/api/areas/{area}/pipelines/{id}",
     "summary": "Read a pipeline by stable ID",
     "note": "404 with a commit means the pipeline was absent at that revision. Optional branch selects a work branch. Use at for a specific commit."
   },
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/pipelines/:id",
+    "path": "/api/areas/{area}/pipelines/{id}",
     "summary": "Create or replace a pipeline on the branch",
     "save": true,
     "query": "branch=rename-logs",
@@ -1003,7 +1003,7 @@
   {
     "group": "configuration",
     "method": "DELETE",
-    "path": "/api/areas/:area/pipelines/:id",
+    "path": "/api/areas/{area}/pipelines/{id}",
     "summary": "Delete a pipeline from the branch",
     "access": "Editor in this area",
     "save": true,
@@ -1013,7 +1013,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/pipelines/:id/export",
+    "path": "/api/areas/{area}/pipelines/{id}/export",
     "summary": "Download a pipeline and its dependencies",
     "access": "Viewer in this area",
     "query": "routes=true",
@@ -1023,7 +1023,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/pipelines/:id/export/contents",
+    "path": "/api/areas/{area}/pipelines/{id}/export/contents",
     "summary": "Inspect the contents of a proposed pipeline export",
     "access": "Viewer in this area",
     "query": "routes=true",
@@ -1032,7 +1032,7 @@
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/preview/imports",
+    "path": "/api/areas/{area}/preview/imports",
     "summary": "Compare an import archive with the target area",
     "access": "Editor in this area",
     "query": "branch=rename-logs",
@@ -1042,7 +1042,7 @@
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/preview/moves",
+    "path": "/api/areas/{area}/preview/moves",
     "summary": "Preview a move and its dependencies",
     "access": "Editor in both areas",
     "query": "branch=rename-logs",
@@ -1057,7 +1057,7 @@
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/preview/pipeline",
+    "path": "/api/areas/{area}/preview/pipeline",
     "summary": "Run a pipeline over a sample or capture",
     "access": "Viewer in this area",
     "body": {
@@ -1071,7 +1071,7 @@
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/preview/routes",
+    "path": "/api/areas/{area}/preview/routes",
     "summary": "Preview how records traverse the area’s routes",
     "access": "Viewer in this area",
     "body": {
@@ -1085,7 +1085,7 @@
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/preview/schema-import",
+    "path": "/api/areas/{area}/preview/schema-import",
     "summary": "Infer a schema from text using an importer pipeline",
     "access": "Viewer in this area",
     "body": {
@@ -1100,7 +1100,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/samples",
+    "path": "/api/areas/{area}/samples",
     "summary": "List saved samples on a branch",
     "access": "Viewer in this area",
     "note": "Read the sample ID before requesting its table. Optional branch selects a work branch."
@@ -1108,7 +1108,7 @@
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/samples",
+    "path": "/api/areas/{area}/samples",
     "summary": "Save a finished capture as a sample",
     "access": "Editor in this area",
     "save": true,
@@ -1124,7 +1124,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/samples/:id",
+    "path": "/api/areas/{area}/samples/{id}",
     "summary": "Read a saved sample and its table",
     "access": "Viewer in this area",
     "note": "Optional branch selects a work branch. Use at for a specific commit."
@@ -1132,7 +1132,7 @@
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/samples/:id",
+    "path": "/api/areas/{area}/samples/{id}",
     "summary": "Replace a sample’s metadata and records",
     "access": "Editor in this area",
     "save": true,
@@ -1158,7 +1158,7 @@
   {
     "group": "configuration",
     "method": "DELETE",
-    "path": "/api/areas/:area/samples/:id",
+    "path": "/api/areas/{area}/samples/{id}",
     "summary": "Delete a sample from the branch",
     "access": "Editor in this area",
     "save": true,
@@ -1168,7 +1168,7 @@
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/schemas",
+    "path": "/api/areas/{area}/schemas",
     "summary": "Replace the complete schema list",
     "access": "Editor in this area",
     "save": true,
@@ -1186,7 +1186,7 @@
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/sources-and-routes",
+    "path": "/api/areas/{area}/sources-and-routes",
     "summary": "Update sources, routes or exception handling together",
     "access": "Editor in this area",
     "save": true,
@@ -1200,7 +1200,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/sources/:id/chart",
+    "path": "/api/areas/{area}/sources/{id}/chart",
     "summary": "Read a source throughput chart",
     "access": "Viewer in this area",
     "query": "fromMillis=1767052800000&toMillis=1767225600000",
@@ -1209,7 +1209,7 @@
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/sources/:id/mark",
+    "path": "/api/areas/{area}/sources/{id}/mark",
     "summary": "Classify a historical warning as normal or an outage",
     "access": "Editor in this area",
     "body": {
@@ -1222,14 +1222,14 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/sources/:id/past",
+    "path": "/api/areas/{area}/sources/{id}/past",
     "summary": "List past throughput warnings and silent periods",
     "access": "Viewer in this area"
   },
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/sources/:id/preset",
+    "path": "/api/areas/{area}/sources/{id}/preset",
     "summary": "Adjust warning sensitivity for rows or senders",
     "access": "Editor in this area",
     "body": {
@@ -1242,7 +1242,7 @@
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/sources/:id/reset-history",
+    "path": "/api/areas/{area}/sources/{id}/reset-history",
     "summary": "Reset the source’s warning history",
     "access": "Editor in this area",
     "note": "This changes the monitoring baseline. Check past warnings first."
@@ -1250,14 +1250,14 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/sources/:id/senders",
+    "path": "/api/areas/{area}/sources/{id}/senders",
     "summary": "List watched sender fields and current observations",
     "access": "Viewer in this area"
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/sources/:id/senders/chart",
+    "path": "/api/areas/{area}/sources/{id}/senders/chart",
     "summary": "Read throughput for one sender over a time range",
     "access": "Viewer in this area",
     "query": "field=host&value=web01&fromMillis=1767052800000&toMillis=1767225600000",
@@ -1266,7 +1266,7 @@
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/sources/:id/senders/fields",
+    "path": "/api/areas/{area}/sources/{id}/senders/fields",
     "summary": "Change which sender fields are watched",
     "access": "Editor in this area",
     "body": {
@@ -1279,7 +1279,7 @@
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/sources/:id/senders/mark",
+    "path": "/api/areas/{area}/sources/{id}/senders/mark",
     "summary": "Classify one sender’s past warning",
     "access": "Editor in this area",
     "body": {
@@ -1294,7 +1294,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/sources/:id/senders/past",
+    "path": "/api/areas/{area}/sources/{id}/senders/past",
     "summary": "Read past warnings for a specific sender",
     "access": "Viewer in this area",
     "query": "field=host&value=web01",
@@ -1303,7 +1303,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/stats",
+    "path": "/api/areas/{area}/stats",
     "summary": "Read recent statistics for a map node",
     "access": "Viewer in this area",
     "query": "kind=pipeline&id=parse&windowMinutes=60",
@@ -1312,7 +1312,7 @@
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/test-runs",
+    "path": "/api/areas/{area}/test-runs",
     "summary": "Run tests in one area",
     "access": "Editor in this area",
     "body": {
@@ -1325,7 +1325,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/tests",
+    "path": "/api/areas/{area}/tests",
     "summary": "List tests in the area",
     "access": "Viewer in this area",
     "note": "Optional branch selects a work branch."
@@ -1333,7 +1333,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/tests/:id",
+    "path": "/api/areas/{area}/tests/{id}",
     "summary": "Read a single saved test",
     "access": "Viewer in this area",
     "note": "Optional branch selects a work branch. Use at for a specific commit."
@@ -1341,7 +1341,7 @@
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/tests/:id",
+    "path": "/api/areas/{area}/tests/{id}",
     "summary": "Lock expected output for a sample as a test",
     "access": "Editor in this area",
     "save": true,
@@ -1357,7 +1357,7 @@
   {
     "group": "configuration",
     "method": "DELETE",
-    "path": "/api/areas/:area/tests/:id",
+    "path": "/api/areas/{area}/tests/{id}",
     "summary": "Remove a saved test from a branch",
     "access": "Editor in this area",
     "save": true,
@@ -1366,7 +1366,7 @@
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/undo",
+    "path": "/api/areas/{area}/undo",
     "summary": "Undo changes to one object or file",
     "access": "Editor in this area",
     "save": true,
@@ -1381,7 +1381,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/unreadable",
+    "path": "/api/areas/{area}/unreadable",
     "summary": "List configuration files that could not be loaded",
     "access": "Viewer in this area",
     "note": "Each path starts with shared/ or groups/ID/. The file's area is shared or that ID. To read or repair the file, use that area and the rest of the path. Optional branch selects a work branch. Use at for a specific commit."
@@ -1413,7 +1413,7 @@
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/worker-groups/:id",
+    "path": "/api/worker-groups/{id}",
     "summary": "Change a worker group’s display name",
     "access": "Administrator",
     "save": true,
@@ -1427,7 +1427,7 @@
   {
     "group": "configuration",
     "method": "DELETE",
-    "path": "/api/worker-groups/:id",
+    "path": "/api/worker-groups/{id}",
     "summary": "Remove a worker group from a branch",
     "access": "Administrator",
     "save": true,
@@ -1437,7 +1437,7 @@
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/worker-groups/:id/hue",
+    "path": "/api/worker-groups/{id}/hue",
     "summary": "Change the map color for a group immediately",
     "access": "Administrator",
     "body": {
@@ -1471,7 +1471,7 @@
   {
     "group": "monitoring",
     "method": "DELETE",
-    "path": "/api/enrollment-codes/:id",
+    "path": "/api/enrollment-codes/{id}",
     "summary": "Withdraw an enrollment code",
     "access": "Administrator",
     "note": "Already enrolled workers keep their own credentials."
@@ -1582,7 +1582,7 @@
   {
     "group": "monitoring",
     "method": "DELETE",
-    "path": "/api/workers/:worker_id",
+    "path": "/api/workers/{worker_id}",
     "summary": "Forget a worker from the roster",
     "access": "Administrator",
     "note": "Check the worker’s current status before removal."
@@ -1590,7 +1590,7 @@
   {
     "group": "monitoring",
     "method": "POST",
-    "path": "/api/workers/:worker_id/restart",
+    "path": "/api/workers/{worker_id}/restart",
     "summary": "Request a worker restart",
     "access": "Administrator",
     "note": "An accepted request does not mean restart is complete. Watch subsequent heartbeats."
@@ -1598,7 +1598,7 @@
   {
     "group": "monitoring",
     "method": "POST",
-    "path": "/api/workers/:worker_id/revoke",
+    "path": "/api/workers/{worker_id}/revoke",
     "summary": "Revoke a worker’s enrollment credential",
     "access": "Administrator",
     "note": "This cuts off the worker’s access. Plan re-enrollment before revoking."
@@ -1606,7 +1606,7 @@
   {
     "group": "monitoring",
     "method": "POST",
-    "path": "/api/workers/:worker_id/shutdown",
+    "path": "/api/workers/{worker_id}/shutdown",
     "summary": "Request an orderly worker shutdown",
     "access": "Administrator",
     "note": "Verify the worker stops reporting. Check its service manager for automatic restarts."
@@ -1631,7 +1631,7 @@
   {
     "group": "deployment",
     "method": "DELETE",
-    "path": "/api/branches/:name",
+    "path": "/api/branches/{name}",
     "summary": "Delete a work branch and discard its changes",
     "access": "Editor in affected areas",
     "note": "Close the review instead if you need to preserve the commits. main is protected."
@@ -1639,7 +1639,7 @@
   {
     "group": "deployment",
     "method": "PATCH",
-    "path": "/api/branches/:name",
+    "path": "/api/branches/{name}",
     "summary": "Edit the title and description of a change",
     "access": "Editor in affected areas",
     "body": {
@@ -1652,7 +1652,7 @@
   {
     "group": "deployment",
     "method": "POST",
-    "path": "/api/branches/:name/bring-current",
+    "path": "/api/branches/{name}/bring-current",
     "summary": "Merge current main into the work branch",
     "access": "Editor in affected areas",
     "body": {},
@@ -1662,7 +1662,7 @@
   {
     "group": "deployment",
     "method": "POST",
-    "path": "/api/branches/:name/close",
+    "path": "/api/branches/{name}/close",
     "summary": "Close a review without deleting its branch",
     "access": "Editor in affected areas",
     "body": {
@@ -1674,7 +1674,7 @@
   {
     "group": "deployment",
     "method": "POST",
-    "path": "/api/branches/:name/comments",
+    "path": "/api/branches/{name}/comments",
     "summary": "Comment on a change or reply in a thread",
     "access": "Viewer in affected areas",
     "body": {
@@ -1686,7 +1686,7 @@
   {
     "group": "deployment",
     "method": "POST",
-    "path": "/api/branches/:name/deploy",
+    "path": "/api/branches/{name}/deploy",
     "summary": "Deploy the branch to the fleet",
     "access": "Deployer in affected areas",
     "body": {},
@@ -1696,7 +1696,7 @@
   {
     "group": "deployment",
     "method": "GET",
-    "path": "/api/branches/:name/diff",
+    "path": "/api/branches/{name}/diff",
     "summary": "Compare a branch with its base",
     "access": "Viewer in affected areas",
     "query": "path=groups%2Feast%2Fpipelines%2Fparse.json",
@@ -1705,7 +1705,7 @@
   {
     "group": "deployment",
     "method": "POST",
-    "path": "/api/branches/:name/open",
+    "path": "/api/branches/{name}/open",
     "summary": "Open a branch for review",
     "access": "Editor in affected areas",
     "body": {
@@ -1717,7 +1717,7 @@
   {
     "group": "deployment",
     "method": "POST",
-    "path": "/api/branches/:name/overwrite",
+    "path": "/api/branches/{name}/overwrite",
     "summary": "Overwrite a remote branch at a reviewed revision",
     "access": "Administrator",
     "body": {
@@ -1730,7 +1730,7 @@
   {
     "group": "deployment",
     "method": "POST",
-    "path": "/api/branches/:name/reviews",
+    "path": "/api/branches/{name}/reviews",
     "summary": "Approve a change or request revisions",
     "access": "Deployer in affected areas",
     "body": {
@@ -1743,14 +1743,14 @@
   {
     "group": "deployment",
     "method": "GET",
-    "path": "/api/branches/:name/schema-findings",
+    "path": "/api/branches/{name}/schema-findings",
     "summary": "Read schema findings for a change",
     "access": "Viewer in affected areas"
   },
   {
     "group": "deployment",
     "method": "POST",
-    "path": "/api/branches/:name/test-runs",
+    "path": "/api/branches/{name}/test-runs",
     "summary": "Run tests across the change’s affected areas",
     "access": "Editor in affected areas",
     "body": {
@@ -1762,14 +1762,14 @@
   {
     "group": "deployment",
     "method": "GET",
-    "path": "/api/branches/:name/tests",
+    "path": "/api/branches/{name}/tests",
     "summary": "List the tests in scope for a change",
     "access": "Viewer in affected areas"
   },
   {
     "group": "deployment",
     "method": "POST",
-    "path": "/api/branches/:name/threads/:id",
+    "path": "/api/branches/{name}/threads/{id}",
     "summary": "Resolve or reopen a comment thread",
     "access": "Viewer in affected areas",
     "body": {
@@ -1781,7 +1781,7 @@
   {
     "group": "deployment",
     "method": "GET",
-    "path": "/api/branches/:name/timeline",
+    "path": "/api/branches/{name}/timeline",
     "summary": "Read review events and discussion history",
     "access": "Viewer in affected areas"
   },
@@ -1832,7 +1832,7 @@
   {
     "group": "preview",
     "method": "GET",
-    "path": "/api/captures/:session",
+    "path": "/api/captures/{session}",
     "summary": "Check the progress of a capture",
     "access": "Viewer in the capture group",
     "note": "Read capture.records to track how many rows are available."
@@ -1840,7 +1840,7 @@
   {
     "group": "preview",
     "method": "DELETE",
-    "path": "/api/captures/:session",
+    "path": "/api/captures/{session}",
     "summary": "Discard a capture and its held records",
     "access": "Viewer in the capture group",
     "note": "Save a sample first if the rows are needed later."
@@ -1848,7 +1848,7 @@
   {
     "group": "preview",
     "method": "GET",
-    "path": "/api/captures/:session/records",
+    "path": "/api/captures/{session}/records",
     "summary": "Read captured rows in column order",
     "access": "Viewer in the capture group",
     "query": "after=0",
@@ -1857,7 +1857,7 @@
   {
     "group": "preview",
     "method": "POST",
-    "path": "/api/captures/:session/stop",
+    "path": "/api/captures/{session}/stop",
     "summary": "End a live capture but retain collected rows",
     "access": "Viewer in the capture group"
   },

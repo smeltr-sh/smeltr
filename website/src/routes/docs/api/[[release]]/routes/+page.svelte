@@ -79,7 +79,7 @@
   };
   const leader = 'https://leader.example.com';
   function examplePath(op: Operation, query = op.query) {
-    return op.path.replace(/[:*](\w+)/g, (_, key: string) => ids[key]) + (query ? '?' + query : '');
+    return op.path.replace(/\{(\w+)\}/g, (_, key: string) => ids[key]) + (query ? '?' + query : '');
   }
   function command(op: Operation, query = op.query) {
     const args = ['curl --fail-with-body -sS'];
@@ -131,7 +131,7 @@
       >Set up your leader and key</a
     >
     first. Replace sample IDs and uppercase placeholders, and URL-encode individual path segments. Keep
-    directory separators in <code>*path</code>.
+    directory separators in <code>&#123;path&#125;</code>.
   </p>
   <p>
     Save edited JSON examples as <code>request.json</code> in a private directory. In the body
@@ -187,12 +187,12 @@
               >Permalink</a
             >
           </p>
-          {#if op.path.match(/[:*]/)}
+          {#if op.path.includes('{')}
             <p>
-              <strong>Path</strong> · {#each op.path.match(/[:*]\w+/g) ?? [] as key}<code
+              <strong>Path</strong> · {#each op.path.match(/\{\w+\}/g) ?? [] as key}<code
                   >{key}</code
                 >
-                → <code>{ids[key.slice(1)]}</code>
+                → <code>{ids[key.slice(1, -1)]}</code>
               {/each}
             </p>
           {/if}

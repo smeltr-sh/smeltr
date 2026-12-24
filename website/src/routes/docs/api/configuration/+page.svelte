@@ -30,7 +30,7 @@
       >{'smeltr "https://leader.example.com/api/worker-groups" | jq \'.groups[] | [.id, .name, .deployed]\'\nsmeltr "https://leader.example.com/api/areas/shared" | jq \'{commit, pipelines: [.config.pipelines[].id]}\' '}</code
     ></pre>
   <p>
-    <code>GET /api/areas/:area</code> returns the area’s <code>config</code> and its
+    <code>GET /api/areas/&#123;area&#125;</code> returns the area’s <code>config</code> and its
     <code>commit</code>. Omit the branch to read main. To reproduce a particular version, use
     <code>?at=</code>
     with the commit ID. When investigating a rollback, take the ID from
@@ -94,10 +94,11 @@ jq -e '.pipeline | select(. != null) | .name = "Application logs"' current.json 
   </p>
   <h2 id="files">Read a file that failed to load</h2>
   <p>
-    Start with <code>GET /api/areas/:area/unreadable</code>. Each path it returns starts with
+    Start with <code>GET /api/areas/&#123;area&#125;/unreadable</code>. Each path it returns starts
+    with
     <code>shared/</code> or <code>groups/ID/</code>. The file’s area is <code>shared</code> or that
-    ID. Use that area and the rest of the path in <code>GET /api/areas/:area/files/*path</code>,
-    which returns
+    ID. Use that area and the rest of the path in
+    <code>GET /api/areas/&#123;area&#125;/files/&#123;path&#125;</code>, which returns
     <code>path</code>, <code>text</code> and the commit read. Keep the directory separators in the
     relative path. To repair it on a branch, PUT a JSON object with the corrected
     <code>text</code>
