@@ -68,10 +68,9 @@ jobs:
           ).strip()
           reviewed = set(added_lines(diff(last_reviewed_sha))) if last_reviewed_sha else set()
 
-          # Keep only diffs for files that can contain user-visible text.
+          # Keep only files that can contain user-visible text.
           prefixes = ("gui-frontend/src/", "src/", "website/", "docs/")
           skip_parts = (".test.", ".spec.", "__tests__/", "THIRD-PARTY-NOTICES")
-          chunks = []
           new_lines = []
           for file_diff in re.split(r"^(?=diff --git )", diff(os.environ["HEAD_SHA"]), flags=re.MULTILINE):
               path = file_diff.partition("\n")[0].rpartition(" b/")[2]
@@ -80,7 +79,6 @@ jobs:
               new_in_file = [line for line in added_lines(file_diff) if line not in reviewed]
               if new_in_file:
                   new_lines += [f"`{path}`:", *new_in_file]
-                  chunks.append(file_diff)
 
           if not new_lines:
               print("No new user-visible text; skipping.")
@@ -99,7 +97,7 @@ jobs:
           - Flag awkward phrasing, unnecessary jargon, wordiness, robotic/stilted wording, vague errors that don't tell the user what to do, or ambiguous labels.
           - Do NOT be pedantic. Do NOT nitpick grammar when a sentence already reads naturally.
           - Do NOT comment on code logic, architecture, internal comments, tests, line counts, or formatting.
-          - Suggest changes only to the new lines. The diff shows where they are, and also holds lines that were already reviewed.
+          - A new line can start or end in the middle of a sentence. Do NOT flag it for that.
           - Keep suggestions short and actionable: a tight before -> after bullet with the file path and at most a 1-line reason. No preamble, no essays, no "What I checked" section.
           - If there are no suggestions that genuinely improve clarity, respond with EXACTLY: NO_SUGGESTIONS
 
@@ -110,11 +108,6 @@ jobs:
           New lines:
           ```
           {"\n".join(new_lines)[:max_chars]}
-          ```
-
-          Diff:
-          ```diff
-          {"".join(chunks)[:max_chars]}
           ```"""
 
           payload = json.dumps({
