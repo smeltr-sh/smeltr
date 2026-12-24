@@ -465,6 +465,10 @@
             "prs": [1737]
           },
           {
+            "text": "Delta and Iceberg destinations now leave a table unchanged when they cannot write a partition column's type. An Iceberg destination also leaves a table unchanged when it cannot use the table's data or metadata location. Before, these destinations could add columns for new record fields before refusing the table.",
+            "prs": [1852, 1862, 1876]
+          },
+          {
             "text": "You can now choose Stop while Run waits for a slow query in a PostgreSQL or MySQL source's form. The worker then asks the database to cancel the query. The form keeps the columns the worker found, and you can change the query and run it again. If you do not choose Stop, Run waits up to 5 minutes for a row. Before, the form could keep waiting until you closed it.",
             "prs": [1750, 1770]
           },

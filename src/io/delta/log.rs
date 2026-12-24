@@ -329,7 +329,7 @@ pub struct Metadata {
     pub(crate) created_time: Option<i64>,
     #[serde(default)]
     pub(crate) configuration: BTreeMap<String, String>,
-    /// Fields this writer does not know, carried as they are.
+    /// Fields this writer does not know, carried as they are. A Parquet checkpoint is read without them.
     #[serde(flatten)]
     pub(crate) rest: Map<String, Value>,
 }
@@ -603,7 +603,7 @@ impl Since {
         let bytes = actions.iter().map(each).sum::<usize>();
         self.actions
             .extend(actions.into_iter().map(|action| SinceAction { action, ours }));
-        if self.held.bytes() + bytes > MAX_HELD_BYTES || self.held.add(bytes).is_err() {
+        if self.held.bytes() + bytes > MAX_HELD_BYTES || self.held.take_more(bytes).is_err() {
             self.let_go();
         }
     }
