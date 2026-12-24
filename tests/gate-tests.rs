@@ -4734,129 +4734,413 @@ fn the_references_sample_is_one_a_leader_saves() {
     assert_eq!(kept(sample), (host, vec!["one".into(), "two".into()]));
 }
 
-/// The API reference's example bodies the test below leaves out: they make the leader call another system.
-const CALLS_OUT: [&str; 3] = [
-    "/api/settings/alerts/test",
-    "/api/settings/git-remote",
-    "/api/settings/tls/acme",
-];
-
-/// Examples whose needs the test below does not set up, with the leader's answer to each: some need a leader that
-/// serves TLS, others a source that has run long enough to have past warnings.
-const REFUSED: [(&str, u16, &str); 5] = [
-    ("/api/areas/:area/sources/:id/mark", 404, "no warning of the past year"),
+/// The API reference's operations that a test leader cannot answer as a reader's leader would, and why. Their examples
+/// in the reference are written by hand.
+const BY_HAND: &[(&str, &str)] = &[
+    ("GET /api/areas/:area/files/*path", "needs a file that fails to load"),
+    ("GET /api/areas/:area/lookups/mmdb", "needs a MaxMind database"),
+    ("GET /api/auth/oidc/callback", "needs an identity provider"),
+    ("GET /api/docs", "a build for the tests holds no docs"),
+    ("GET /api/docs/page", "a build for the tests holds no docs"),
+    ("GET /api/logs", "a leader's warnings depend on its build"),
+    ("GET /api/system", "only a release build has a release"),
     (
-        "/api/areas/:area/sources/:id/senders/mark",
-        404,
-        "no warning of the past year",
+        "POST /api/areas/:area/sources/:id/mark",
+        "needs a warning of the past year",
     ),
-    ("/api/certificates", 409, "serves plain HTTP"),
-    ("/api/settings/tls", 409, "does not serve TLS itself"),
-    ("/api/settings/tls/rotation", 409, "does not serve TLS itself"),
+    (
+        "POST /api/areas/:area/sources/:id/senders/mark",
+        "needs a warning of the past year",
+    ),
+    ("POST /api/branches/:name/overwrite", "needs a git remote"),
+    ("POST /api/certificates", "needs a leader that serves TLS"),
+    (
+        "POST /api/settings/encryption-key/regenerate",
+        "needs a lost encryption key",
+    ),
+    ("POST /api/settings/alerts/test", "calls a mail server"),
+    ("POST /api/settings/git-remote/sync", "calls a git remote"),
+    ("POST /api/settings/tls/acme/order", "calls a certificate authority"),
+    ("POST /api/settings/tls/rotation", "needs a leader that serves TLS"),
+    (
+        "POST /api/settings/tls/rotation/cutover",
+        "needs a leader that serves TLS",
+    ),
+    ("POST /api/settings/updates/check", "calls the release list"),
+    ("DELETE /api/areas/:area/files/*path", "needs a file that fails to load"),
+    ("DELETE /api/settings/tls/rotation", "needs a leader that serves TLS"),
+    ("PUT /api/areas/:area/files/*path", "needs a file that fails to load"),
+    ("PUT /api/settings/agent", "calls a model provider"),
+    ("PUT /api/settings/git-remote", "calls a git remote"),
+    ("PUT /api/settings/oidc", "calls an identity provider"),
+    ("PUT /api/settings/tls", "needs a leader that serves TLS"),
+    ("PUT /api/settings/tls/acme", "calls a certificate authority"),
+    (
+        "PUT /api/settings/tls/rotation/deadline",
+        "needs a leader that serves TLS",
+    ),
 ];
 
-/// The leader accepts every example body the API reference prints, except those in `REFUSED`, those for signing in,
-/// those that call another system and those with an uppercase placeholder.
+/// A leader's `answer` as the API reference shows it: a list keeps its first entry, and what changes from run to run
+/// has a fixed value. `now` is when it answered, which becomes the start of 2026.
+fn as_an_example(leader: &Leader, now: i64, answer: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    const START: i64 = 1_767_225_600_000;
+    const HOUR: i64 = 3_600_000;
+    const HEX: &str = "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2";
+    // To the hour, so what expires in a day is a day on, however long the run took.
+    let moved = |millis: i64| START + (millis - now + HOUR / 2).div_euclid(HOUR) * HOUR;
+    let recent = |millis: &i64| (millis - now).abs() < 366 * 24 * HOUR;
+    match answer {
+        Value::Array(list) => (list.iter().take(1))
+            .map(|one| as_an_example(leader, now, one))
+            .collect(),
+        Value::Object(fields) => {
+            let shown = |(name, value): (&String, &Value)| {
+                let shown = match name.as_str() {
+                    "csrf" | "key" | "temporaryPassword" | "value" if value.is_string() => "REDACTED".into(),
+                    "lastSeenMillisAgo" => 1000.into(),
+                    _ => as_an_example(leader, now, value),
+                };
+                (name.clone(), shown)
+            };
+            fields.iter().map(shown).collect()
+        }
+        Value::Number(number) => match number.as_i64() {
+            Some(millis) if recent(&millis) => moved(millis).into(),
+            Some(seconds) if recent(&seconds.saturating_mul(1000)) => (moved(seconds * 1000) / 1000).into(),
+            _ => answer.clone(),
+        },
+        Value::String(text) => {
+            let home = format!(
+                "{}{}",
+                leader.data_dir.parent().unwrap().display(),
+                std::path::MAIN_SEPARATOR
+            );
+            let text = (text.replace(&leader.base, "https://leader.example.org"))
+                .replace(&home, "/var/lib/smeltr/")
+                .replace(smeltr::version::VERSION, "1.5.1");
+            let fixed = |text: &str, pattern: &str, value: &str| {
+                let pattern = regex::Regex::new(pattern).unwrap();
+                pattern.replace_all(text, value).into_owned()
+            };
+            let text = fixed(&text, r"http://127\.0\.0\.1:\d+", "https://model.example.org");
+            let text = fixed(&text, r"\d{4}-\d\d-\d\dT[\d:.]+Z", "2026-01-01T00:00:00Z");
+            let random = regex::Regex::new(r"[0-9a-f]{12,}").unwrap();
+            let text = random.replace_all(&text, |hex: &regex::Captures| HEX.repeat(2)[..hex[0].len()].to_string());
+            text.into()
+        }
+        _ => answer.clone(),
+    }
+}
+
+/// The API reference's example responses are what a leader answers to its example requests, one after another.
+/// `just api-examples` writes `website/src/lib/api-examples.json` again.
 #[test]
-fn a_leader_accepts_the_references_examples() {
+fn the_references_examples_are_what_a_leader_answers() {
+    use serde_json::{Value, json};
     let leader = start("reference-examples");
     let op = operator(&leader);
-    let made = |path: &str, body: serde_json::Value| {
-        let (status, answer) = leader.post_as(&op, path, body);
+    let headers = [
+        ("origin", leader.origin.as_str()),
+        ("cookie", &op.session.cookie),
+        ("x-smeltr-csrf", &op.session.csrf),
+    ];
+    let call = |method: &str, path: &str, body: Option<Value>| {
+        let (status, answer) = with_headers(&leader, &headers, method, path, body);
         assert!(
             (200..300).contains(&status) && answer["ok"] != false,
-            "{path}: {answer}"
+            "{method} {path}: {status} {answer}"
         );
         answer
     };
+    let made = |path: &str, body: Value| call("POST", path, Some(body));
+    let uploaded = |path: &str, answers: &str, file: &str, held: &[u8]| {
+        let start =
+            format!("{answers}--cut\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file}\"\r\n\r\n");
+        let mut request = ureq::post(format!("{}{path}", leader.base));
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        let response = request
+            .header("content-type", "multipart/form-data; boundary=cut")
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send([start.as_bytes(), held, b"\r\n--cut--\r\n"].concat())
+            .expect("the upload was answered");
+        let status = response.status().as_u16();
+        (status, response.into_body().read_json::<Value>().unwrap_or_default())
+    };
+    let text = |answer: &Value, field: &str| match &answer[field] {
+        Value::String(text) => text.clone(),
+        _ => panic!("no {field} in {answer}"),
+    };
+
     let model = FakeModel::start();
     agents_on(&leader, &op, &model);
-    let account = key_account(&leader, &op, serde_json::json!({ "displayName": "exporter" }));
+    let account = key_account(&leader, &op, json!({ "displayName": "exporter" }));
+    let alex = made(
+        "/api/accounts",
+        json!({ "authSource": "local", "displayName": "Alex", "username": "alex", "roles": [] }),
+    );
+    let changing = Operator {
+        session: leader.sign_in("alex", &text(&alex, "temporaryPassword")),
+    };
     made(
         "/api/secrets",
-        serde_json::json!({ "name": "token", "custody": "leader-stored", "value": "one" }),
+        json!({ "name": "token", "custody": "leader-stored", "value": "one" }),
     );
-    made("/api/secrets/token/versions", serde_json::json!({ "value": "two" }));
+    made("/api/secrets/token/versions", json!({ "value": "REDACTED" }));
+    // Only a disabled account can be deleted.
+    let left = key_account(&leader, &op, json!({ "displayName": "left" }));
+    call(
+        "PATCH",
+        &format!("/api/accounts/{left}"),
+        Some(json!({ "enabled": false })),
+    );
     // A change of its own to deploy, since the examples close the other one.
     made(
         "/api/worker-groups?branch=work",
-        serde_json::json!({ "id": "west", "name": "West" }),
+        json!({ "id": "west", "name": "West" }),
     );
-    made("/api/branches/work/open", serde_json::json!({ "title": "Add West" }));
-    made("/api/branches/work/comments", serde_json::json!({ "body": "Why?" }));
-    let (_, timeline) = leader.get_as(&op.session, "/api/branches/work/timeline");
-    let events = timeline["events"].as_array().unwrap();
-    let comment = events.iter().find(|event| event["kind"] == "comment").unwrap();
+    let parse = json!({ "id": "parse", "name": "Parse", "steps": [] });
+    call("PUT", "/api/areas/west/pipelines/parse?branch=work", Some(parse));
+    made("/api/branches/work/open", json!({ "title": "Add West" }));
+    made("/api/branches/work/comments", json!({ "body": "Why?" }));
+    let timeline = call("GET", "/api/branches/work/timeline", None);
+    let comment = (timeline["events"].as_array().unwrap().iter())
+        .find(|event| event["kind"] == "comment")
+        .unwrap();
+    let commit = text(&call("GET", "/api/worker-groups", None), "commit");
+    let (_, key) = key_for(&leader, &op, &account);
+    // A worker that has reported once.
+    let code = made(
+        "/api/enrollment-codes",
+        json!({ "kind": "permanent", "maxUses": 1, "lifetimeHours": 1 }),
+    );
+    let enrolled = made(
+        "/api/worker/enroll",
+        json!({ "code": code["code"]["value"], "workerId": "worker-1" }),
+    );
+    let bearer = format!("Bearer {}", text(&enrolled, "token"));
+    let beat = json!({ "workerId": "worker-1", "accepts": ["restart", "shutdown"], "threads": [
+        { "threadId": "t0", "groupId": "west", "partitionsOwned": [], "metrics": [] },
+    ] });
+    let (status, _) = with_headers(
+        &leader,
+        &[("authorization", &bearer)],
+        "POST",
+        "/api/worker/heartbeat",
+        Some(beat),
+    );
+    assert_eq!(status, 200);
+
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/operator-api.json");
-    let mut operations: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
-    // What other examples name is created first. The examples that move, undo, deploy or close it run last.
+    let mut operations: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    // What other examples name is created first, and read once it is all there. The examples that move, undo, deploy or
+    // delete it run last.
     let made_first = [
-        "branches",
-        "worker-groups",
-        "pipelines/:id",
-        "samples/:id",
-        "tests/:id",
+        "/auth/password",
+        "/auth/login",
+        "/branches",
+        "/worker-groups",
+        "/pipelines/:id",
+        "/samples",
+        "/samples/:id",
+        "/tests/:id",
         "/open",
     ];
-    let ended_last = ["/preview/moves", "/moves", "/undo", "/deploy", "/close"];
+    let ended_last = [
+        "/preview/moves",
+        "/moves",
+        "/undo",
+        "/:name/deploy",
+        "/stats",
+        "/main/diff",
+        "/main/deploy",
+        "/close",
+        "/shutdown",
+        "/revoke",
+    ];
     operations.sort_by_key(|operation| {
-        let path = operation["path"].as_str().unwrap();
+        let (method, path) = (
+            operation["method"].as_str().unwrap(),
+            operation["path"].as_str().unwrap(),
+        );
         let place = |ends: &[&str]| ends.iter().position(|end| path.ends_with(end));
-        (place(&ended_last), place(&made_first).unwrap_or(made_first.len()))
+        let read = method == "GET";
+        (
+            path == "/api/auth/session",
+            // Inner things go before what contains them.
+            (method == "DELETE").then_some(std::cmp::Reverse(path.len())),
+            place(&ended_last),
+            read,
+            place(&made_first).filter(|_| !read).unwrap_or(made_first.len()),
+        )
     });
+    for (by_hand, _) in BY_HAND {
+        let (method, path) = by_hand.split_once(' ').unwrap();
+        let named = operations
+            .iter()
+            .any(|one| one["method"] == method && one["path"] == path);
+        assert!(named, "the reference has no {by_hand}");
+    }
+    // What the examples leave for the reader to fill in.
+    let issued = crate::certs::Authority::new("Example CA").issue("collector", vec!["collector.example.org".into()]);
+    let (certificate, private_key) = (issued.certificate, issued.key);
+    made(
+        "/api/certificates",
+        json!({
+            "kind": "supplied", "name": "collector", "certificate": certificate, "privateKey": private_key,
+        }),
+    );
+    let steps = json!([
+        { "id": "name", "type": "code", "body": "field: str = _raw; type: str = \"str\";" },
+    ]);
+    let archive = json!({
+        "id": "archive", "type": "kafka", "brokers": "kafka.example.org:9092", "defaultTopic": "archive",
+    });
+    let all = json!({
+        "id": "all", "source": "events", "condition": null, "pipeline": "parse", "deliver": [{ "to": ["archive"] }],
+    });
+    let config = json!({
+        "version": 6,
+        "sources": [{ "id": "events", "type": "metrics", "bucketSeconds": 10 }],
+        "destinations": [archive],
+        "pipelines": [{ "id": "parse", "name": "Parse", "steps": steps }],
+        "routes": [all],
+    });
+    let chosen = "a long enough password";
+    let filled = |path: &str, body: &Value| -> Value {
+        let body = match path {
+            "/api/auth/login" => json!({ "username": "alex", "password": chosen }),
+            "/api/auth/password" => json!({
+                "username": "alex", "currentPassword": alex["temporaryPassword"], "newPassword": chosen,
+            }),
+            _ => body.clone(),
+        };
+        let mut body = body.to_string();
+        let stands = |text: &str| Value::from(text).to_string();
+        for (placeholder, real) in [
+            ("CERTIFICATE_PEM", stands(&certificate)),
+            ("KEY_PEM", stands(&private_key)),
+            ("CONFIG_JSON", stands(&config.to_string())),
+            ("REV", stands(&commit)),
+        ] {
+            body = body.replace(&stands(placeholder), &real);
+        }
+        serde_json::from_str(&body).unwrap()
+    };
+    // Saving a capture as a sample ends it, and pasting records ends the one before, so each example gets its own.
+    let captured = || {
+        let records = json!({ "group": "west", "records": [{ "_raw": "test" }] });
+        text(&made("/api/captures/paste", records)["capture"], "session")
+    };
+    let export = ureq::get(format!(
+        "{}/api/areas/west/pipelines/parse/export?branch=work",
+        leader.base
+    ))
+    .header("cookie", &op.session.cookie)
+    .call()
+    .unwrap()
+    .into_body()
+    .read_to_vec()
+    .unwrap();
     // A conversation takes nothing more until its turn ends, so each example gets one of its own.
     let conversation = || {
-        let started = made("/api/agent/conversations", serde_json::json!({ "message": "Hello." }));
-        let id = started["id"].as_str().unwrap().to_string();
+        let id = text(&made("/api/agent/conversations", json!({ "message": "Hello." })), "id");
         turn_ended(&leader, &op, &id);
         id
     };
-    let placeholder = regex::Regex::new(r#""[A-Z][A-Z_]+""#).unwrap();
+    let mut answers = std::collections::BTreeMap::new();
     let mut refused = Vec::new();
     for operation in operations {
-        let path = operation["path"].as_str().unwrap();
-        let body = &operation["body"];
-        if body.is_null()
-            || path.starts_with("/api/auth/")
-            || CALLS_OUT.contains(&path)
-            || placeholder.is_match(&body.to_string())
-        {
+        let (method, path) = (
+            operation["method"].as_str().unwrap(),
+            operation["path"].as_str().unwrap(),
+        );
+        let name = format!("{method} {path}");
+        if BY_HAND.iter().any(|(by_hand, _)| *by_hand == name) || !operation["format"].is_null() {
             continue;
         }
         let id = match path.rsplit('/').nth(1) {
-            Some("worker-groups") => "east",
-            Some("samples") => "example",
-            Some("tests") => "parse-test",
-            Some("threads") => comment["id"].as_str().unwrap(),
-            _ if path.starts_with("/api/accounts/") => &account,
-            _ if path.starts_with("/api/agent/conversations/") => &conversation(),
-            _ => "parse",
+            _ if path.ends_with("/reset-password") => text(&alex, "userId"),
+            _ if name == "DELETE /api/accounts/:id" => left.clone(),
+            _ if path.starts_with("/api/accounts/") => account.clone(),
+            _ if path.starts_with("/api/agent/conversations/") => conversation(),
+            _ if path.starts_with("/api/enrollment-codes/") => text(&code["code"], "id"),
+            _ if path.starts_with("/api/worker-groups/") => "east".into(),
+            _ if path.contains("/samples/") => "example".into(),
+            _ if path.contains("/tests/") => "parse-test".into(),
+            Some("threads") => comment["id"].as_str().unwrap().into(),
+            _ => "parse".into(),
         };
-        let name = match path {
+        let named = match path {
             "/api/branches/:name/deploy" | "/api/branches/:name/threads/:id" => "work",
             _ if path.starts_with("/api/branches/") => "rename-logs",
+            _ if path.starts_with("/api/roles/") => "readers",
+            "/api/certificates/:name" => "collector",
             _ => "token",
         };
-        // The pipeline is in shared by then.
-        let area = if path.ends_with("/undo") { "shared" } else { "east" };
-        let at = path.replace(":area", area).replace(":id", id).replace(":name", name);
+        let area = match path.rsplit('/').next() {
+            // The pipeline is in shared by then.
+            Some("undo") => "shared",
+            Some("stats") => "west",
+            _ => "east",
+        };
+        let mut at = path
+            .replace(":area", area)
+            .replace(":id", &id)
+            .replace(":name", named)
+            .replace(":section", "pipelines")
+            .replace(":version", "1")
+            .replace(":worker_id", "worker-1")
+            .replace(":key", &key);
+        if at.contains(":session") {
+            at = at.replace(":session", &captured());
+        }
         let query = operation["query"].as_str().unwrap_or("branch=rename-logs");
-        let at = format!("{at}?{query}");
-        let (status, answer) = match operation["method"].as_str().unwrap() {
-            "POST" => leader.post_as(&op, &at, body.clone()),
-            "PUT" => leader.put_as(&op, &at, body.clone()),
-            "PATCH" => leader.patch_as(&op, &at, body.clone()),
-            other => panic!("{other} {path} has a body"),
+        let mut body = (!operation["body"].is_null()).then(|| filled(path, &operation["body"]));
+        if let Some(capture) = body.as_mut().and_then(|body| body.get_mut("capture")) {
+            *capture = captured().into();
+        }
+        // An upload is named for what it contains.
+        let sites = answers
+            .get("POST /api/areas/:area/lookups/upload")
+            .map(|answer| text(answer, "path"));
+        let query = query.replace("lookups/sites.csv", sites.as_deref().unwrap_or_default());
+        let query = query.replace("OLD_REV", &commit).replace("NEW_REV", "main");
+        // An example that names no branch reads main, where the others have saved nothing.
+        let on = if query.contains("branch=") || !path.starts_with("/api/areas/") || area == "west" {
+            ""
+        } else {
+            "&branch=rename-logs"
+        };
+        let at = format!("{at}?{query}{on}");
+        let answers_part = "--cut\r\nContent-Disposition: form-data; name=\"answers\"\r\n\r\n{}\r\n";
+        let decided = if operation["answers"] == true { answers_part } else { "" };
+        let (status, answer) = match operation["file"].as_str() {
+            Some(file) if file.ends_with(".zip") => uploaded(&at, decided, file, &export),
+            Some(file) => uploaded(&at, decided, file, b"ip,site\n192.0.2.1,Lyon\n"),
+            None if path == "/api/auth/password" => leader.put_as(&changing, &at, body.unwrap()),
+            None => with_headers(&leader, &headers, method, &at, body),
         };
         if !(200..300).contains(&status) || answer["ok"] == false {
-            refused.push((path.to_string(), status, answer["errors"][0]["message"].to_string()));
+            refused.push(format!("{name}: {status} {}", answer["errors"][0]["message"]));
         }
+        answers.insert(name, answer);
     }
-    refused.sort();
-    let expected = refused.len() == REFUSED.len()
-        && refused
-            .iter()
-            .zip(REFUSED)
-            .all(|((path, status, said), (at, code, why))| path == at && *status == code && said.contains(why));
-    assert!(expected, "{refused:#?}");
+    assert!(refused.is_empty(), "{refused:#?}");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let now = i64::try_from(now.as_millis()).unwrap();
+    let examples = (answers.iter()).map(|(name, answer)| (name.clone(), as_an_example(&leader, now, answer)));
+    crate::website_reference_tests::matches_the_code(
+        "api-examples.json",
+        examples.collect(),
+        "SMELTR_WRITE_API_EXAMPLES",
+        "just api-examples",
+    );
 }

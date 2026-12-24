@@ -298,7 +298,7 @@ fn the_openapi_file_matches_the_route_list() {
 }
 
 /// `file` of the website holds `want`, or with `write` set in the environment, is written to.
-fn matches_the_code(file: &str, want: serde_json::Value, write: &str, recipe: &str) {
+pub(crate) fn matches_the_code(file: &str, want: serde_json::Value, write: &str, recipe: &str) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("website/src/lib")
         .join(file);
@@ -310,7 +310,12 @@ fn matches_the_code(file: &str, want: serde_json::Value, write: &str, recipe: &s
     let have = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     // Values, not bytes: a Windows checkout has CRLF line endings.
     let have: serde_json::Value = serde_json::from_str(&have).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    assert_eq!(have, want, "{} is stale; run `{recipe}`", path.display());
+    let entries = |value: &serde_json::Value| value.as_object().cloned().unwrap_or_default();
+    let (held, wanted) = (entries(&have), entries(&want));
+    let stale: std::collections::BTreeSet<_> = (held.keys().chain(wanted.keys()))
+        .filter(|name| held.get(*name) != wanted.get(*name))
+        .collect();
+    assert!(have == want, "{} is stale at {stale:?}; run `{recipe}`", path.display());
 }
 
 fn functions(r: &Reference) -> impl Iterator<Item = &Function> {

@@ -136,8 +136,8 @@
   </p>
   <p>
     Save edited JSON examples as <code>request.json</code> in a private directory. In the body
-    fields, <code>?</code> marks an optional field. Responses show selected fields. Review writes
-    before running them against a live leader. See
+    fields, <code>?</code> marks an optional field. Review writes before running them against a live
+    leader. See
     <a href="/docs/api/access">authentication and HTTP errors</a>.
   </p>
   {#if ready}
