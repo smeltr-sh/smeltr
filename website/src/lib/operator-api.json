@@ -953,7 +953,15 @@
     "query": "url=https%3A%2F%2Fdocs.example.com%2Flogs",
     "result": {
       "url": "https://docs.example.com/logs",
-      "text": "<h1>Log fields</h1>"
+      "next": 30720,
+      "text": "<h1>Log fields</h1>…"
+    },
+    "nextPart": {
+      "query": "url=https%3A%2F%2Fdocs.example.com%2Flogs&from=30720",
+      "result": {
+        "url": "https://docs.example.com/logs",
+        "text": "…<p>The last field is zone.</p>"
+      }
     },
     "note": "A long page comes in parts. If the response has a next value, send that value as the from query parameter to read the next part. 403 when the address is not allowed, such as when its site is not listed. 409 when agents are off. 502 when the page cannot be read."
   },
