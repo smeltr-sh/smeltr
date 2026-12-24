@@ -63,6 +63,10 @@
             "prs": [1714]
           },
           {
+            "text": "Scripts that set a worker group's map color: before you upgrade, check that they send `hue` as a number from 0 to 359, and an ID that is a worker group or `shared`. The leader now refuses a higher number, and an ID that is neither `shared` nor a worker group on any branch. Before, it saved both.",
+            "prs": [1858]
+          },
+          {
             "text": "Scripts that read `GET /api/health`: before you upgrade, change them to read `GET /api/workers`. Each worker there lists its own `threads`, and the response has `silentAfterMs` too. After the upgrade, `GET /api/health` still answers 200, but it no longer lists worker threads.",
             "prs": [1773]
           },
