@@ -1875,13 +1875,12 @@
     "group": "monitoring",
     "method": "GET",
     "path": "/api/health",
-    "summary": "Inspect thread heartbeats and the silence threshold",
-    "access": "Viewer in at least one area",
+    "summary": "Check that the leader is up and read its version",
+    "access": "Public",
     "result": {
-      "threads": [],
-      "silentAfterMs": 60000
+      "version": "1.5.1"
     },
-    "note": "The threshold is in milliseconds. Compare with the worker roster."
+    "note": "503 when the leader cannot read its database."
   },
   {
     "group": "monitoring",
@@ -1973,7 +1972,8 @@
     "summary": "Read the running Smeltr version and release information",
     "access": "Viewer in at least one area",
     "result": {
-      "smeltrVersion": "VERSION"
+      "smeltrVersion": "2026.12.16+detached.3b47dd3c7c52",
+      "release": "1.5.0"
     }
   },
   {

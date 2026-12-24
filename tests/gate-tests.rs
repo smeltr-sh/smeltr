@@ -268,7 +268,7 @@ fn status_of(result: Result<ureq::http::Response<ureq::Body>, ureq::Error>, what
 /// Operator routes as a caller would name them, for a signed-in person who holds no role. Read routes, so a refusal
 /// is the role check's doing rather than a missing body's.
 const OPERATOR_ROUTES: &[&str] = &[
-    "/api/health",
+    "/api/workers",
     "/api/warnings",
     "/api/metrics",
     "/api/flow",
@@ -294,14 +294,14 @@ const OPERATOR_ROUTES: &[&str] = &[
     "/api/settings/oidc",
 ];
 
-/// The property the whole slice exists for: every route the leader registers, but those [`routes::UNGATED`] names,
+/// The property the whole slice exists for: every route the leader registers, but those [`routes::SESSIONLESS`] names,
 /// refuses a caller with no session, whatever its method.
 #[test]
 fn every_operator_route_refuses_an_anonymous_caller() {
     let leader = start("anonymous");
     let registered = routes::registered();
     let open: Vec<_> = (registered.iter())
-        .filter(|(m, p)| !routes::UNGATED.contains(&(m.as_str(), p.as_str())))
+        .filter(|(m, p)| !routes::SESSIONLESS.contains(&(m.as_str(), p.as_str())))
         .filter_map(|(method, path)| {
             // A sample value for each parameter: the gate answers before any handler reads one.
             let path: String = (path.split('/'))
@@ -648,13 +648,36 @@ fn a_bearer_token_is_not_a_session() {
     assert_eq!(status, 401);
 }
 
+/// `/api/health` answers a caller with no session: the version while the leader can read its store, and 503 once it
+/// cannot.
+#[test]
+fn anyone_asks_whether_the_leader_is_healthy() {
+    let leader = start("health");
+    let asked = || {
+        let request = ureq::get(format!("{}/api/health", leader.base)).config();
+        let response = request.http_status_as_error(false).build().call().unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let status = response.status().as_u16();
+        (status, response.into_body().read_json::<serde_json::Value>().unwrap())
+    };
+    let (status, body) = asked();
+    let version = smeltr::version::RELEASE.unwrap_or(smeltr::version::VERSION);
+    assert_eq!((status, &body["version"]), (200, &version.into()), "{body}");
+
+    let db = rusqlite::Connection::open(leader.data_dir.join("leader.db")).unwrap();
+    db.execute_batch("ALTER TABLE users RENAME TO lost").unwrap();
+    let (status, body) = asked();
+    assert_eq!((status, &body["ok"]), (503, &false.into()), "{body}");
+    assert!(body.get("version").is_none(), "{body}");
+}
+
 /// The user docs answer a caller with no session.
 #[test]
 fn anyone_reads_the_docs() {
     let leader = start("open-docs");
     assert_eq!(anonymous_get(&leader.base, "/api/docs"), 200);
     assert_eq!(anonymous_get(&leader.base, "/api/docs?q=kafka"), 200);
-    // A route behind the gate would refuse this request before the handler looked for the page.
+    // Were the route not public, the gate would refuse this request before the handler looked for the page.
     assert_eq!(anonymous_get(&leader.base, "/api/docs/page?path=/docs/none"), 404);
 }
 

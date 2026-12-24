@@ -1,6 +1,7 @@
 <script lang="ts">
   import GuideLayout from '#lib/components/GuideLayout.svelte';
   const sections = [
+    { id: 'leader', title: 'Check that the leader is up' },
     { id: 'health', title: 'Distinguish a silent worker from a missing one' },
     { id: 'logs', title: 'Page through log entries' },
     { id: 'series', title: 'Query a chart' },
@@ -17,12 +18,32 @@
       href="/docs/api#key">Set up the curl helper</a
     > before running the examples.
   </p>
+  <h2 id="leader">Check that the leader is up</h2>
+  <p>
+    Point a load balancer's health check at <code>GET /api/health</code> on the leader. It needs no
+    API key. It answers 200 with the leader's <code>version</code>, or 503 when the leader cannot
+    read its database, <code>leader.db</code>. On Kubernetes, use it as the
+    <a href="/docs/install-leader/kubernetes#leader">leader's readiness probe</a>.
+  </p>
+  <pre><code>{'curl -sS "$leader/api/health" | jq \'.version\' '}</code></pre>
   <h2 id="health">Distinguish a silent worker from a missing one</h2>
   <p>
-    <code>GET /api/health</code> reports heartbeating <code>threads</code> and the silence threshold
-    <code>silentAfterMs</code>
-    in milliseconds. <code>GET /api/workers</code> includes enrolled workers that have stopped reporting.
-    Compare the two before treating an empty result as an outage.
+    <code>GET /api/workers</code> lists every enrolled worker you can view, including those that
+    have stopped reporting. Check each worker's <code>status</code>.
+  </p>
+  <ul>
+    <li>
+      <code>silent</code>: the leader has received no heartbeat from it for longer than
+      <code>silentAfterMs</code> milliseconds.
+    </li>
+    <li><code>stopped</code>: the last heartbeat from it said that it was stopping.</li>
+    <li>
+      <code>neverHeartbeated</code>: the leader has received no heartbeat from it since the leader
+      started.
+    </li>
+  </ul>
+  <p>
+    Each entry in <code>threads</code> is the last heartbeat of one of the worker's threads.
   </p>
   <pre><code
       >{'smeltr "$leader/api/workers" | jq \'.workers[] | {workerId,status,revoked,kind}\'\nsmeltr "$leader/api/warnings?info=true" | jq \'.warnings\' '}</code

@@ -349,7 +349,7 @@ async fn record(
     })
     .await;
     // Said rather than swallowed: this is what updates the live view as well as the durable one, so a worker
-    // whose report never landed reads as silent on `/api/health` while still being answered here.
+    // whose report never landed reads as silent on `/api/workers` while still being answered here.
     match recorded {
         Err(e) => tracing::warn!(
             name: "not_recorded", target: "heartbeats",
