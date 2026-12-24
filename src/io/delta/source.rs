@@ -819,6 +819,34 @@ pub(crate) mod tests {
         assert_eq!(read(&mut source, 1), [5]);
     }
 
+    /// Commits before the table's `delta.inCommitTimestampEnablementVersion` hold no time of their own.
+    #[test]
+    fn a_start_at_a_time_takes_commits_made_before_in_commit_timestamps_by_when_their_files_were_written() {
+        let mut lake = Lake::new(json!({}), &[]);
+        let before = crate::core::time::now_millis() - 1000;
+        let enabled = before + 1_000_000;
+        lake.commit(&[lake.rows("1.parquet", &[1])]);
+        lake.commit(&[
+            json!({"commitInfo": {"inCommitTimestamp": enabled}}),
+            metadata(
+                &json!([column("id", "long"), column("body", "string")]),
+                json!({"delta.enableInCommitTimestamps": "true",
+                       "delta.inCommitTimestampEnablementVersion": "2",
+                       "delta.inCommitTimestampEnablementTimestamp": enabled.to_string()}),
+                &[],
+            ),
+            lake.rows("2.parquet", &[2]),
+        ]);
+        lake.commit(&[
+            json!({"commitInfo": {"inCommitTimestamp": enabled + 1000}}),
+            lake.rows("3.parquet", &[3]),
+        ]);
+        for (millis, sent) in [(before, vec![1, 2, 3]), (enabled, vec![2, 3]), (enabled + 1, vec![3])] {
+            let mut source = lake.source(config(StartPosition::Timestamp(millis)));
+            assert_eq!(read(&mut source, sent.len()), sent, "{millis}");
+        }
+    }
+
     /// Writes a checkpoint of `lake`'s newest version, and deletes the commits before `first`.
     fn checkpoint_and_clean(lake: &Lake, first: i64) {
         let log = lake.log(config(StartPosition::Earliest)).log;

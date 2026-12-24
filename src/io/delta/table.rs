@@ -2163,12 +2163,20 @@ mod tests {
 
         let why = table_with(&record, &[], protocol("minWriterVersion", json!(8))).refused(&record, &[]);
         assert!(why.contains("needs writer version 8"), "{why}");
-        let why = table_with(&record, &[], |a| {
-            protocol("minWriterVersion", json!(7))(a);
-            protocol("writerFeatures", json!(["v2Checkpoint", "generatedColumns"]))(a);
-        })
-        .refused(&record, &[]);
-        assert!(why.contains("writer feature generatedColumns"), "{why}");
+        // The features the protocol names that this writer lacks, and so refuses whatever property enables them.
+        for feature in [
+            "generatedColumns",
+            "icebergCompatV1",
+            "variantShredding",
+            "catalogManaged",
+        ] {
+            let why = table_with(&record, &[], |a| {
+                protocol("minWriterVersion", json!(7))(a);
+                protocol("writerFeatures", json!(["v2Checkpoint", feature]))(a);
+            })
+            .refused(&record, &[]);
+            assert!(why.contains(&format!("writer feature {feature}")), "{why}");
+        }
         // A V2 table is written classic checkpoints, which the protocol always allows.
         table_with(&record, &[], |a| {
             protocol("minReaderVersion", json!(3))(a);
@@ -3457,6 +3465,63 @@ mod tests {
         read.sort();
         expected.sort();
         assert_eq!(read, expected);
+    }
+
+    /// `delta.appendOnly` lets a commit rearrange a table's rows and not change or remove them, and
+    /// `delta.enableChangeDataFeed` asks for `cdc` actions only from a commit that changes or removes rows.
+    #[test]
+    fn a_table_that_is_append_only_and_feeds_changes_has_its_rows_only_added_and_rearranged() {
+        let table = table_with(&st(&[("a", DataType::Str)]), &[], |a| {
+            if let Some(p) = a.get_mut("protocol") {
+                *p = json!({"minReaderVersion": 1, "minWriterVersion": 7,
+                            "writerFeatures": ["appendOnly", "changeDataFeed"]});
+            }
+            if let Some(m) = a.get_mut("metaData") {
+                m["configuration"] = json!({"delta.appendOnly": "true", "delta.enableChangeDataFeed": "true"});
+            }
+        });
+        let mut committer = table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
+        for value in ["x", "y"] {
+            let file = written(&table, &committer, &[value]);
+            committer.commit(&[file]).unwrap();
+        }
+        committer
+            .snapshot
+            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
+
+        for (version, data_change) in [(1, true), (2, true), (3, false)] {
+            let actions = table.commit(version).unwrap();
+            assert!(actions.iter().all(|a| a.get("cdc").is_none()), "{actions:?}");
+            let removes: Vec<&Value> = actions.iter().filter_map(|a| a.get("remove")).collect();
+            assert_eq!(removes.len(), if data_change { 0 } else { 2 }, "{actions:?}");
+            let files = adds(&actions).into_iter().chain(removes);
+            assert!(files.into_iter().all(|f| f["dataChange"] == data_change), "{actions:?}");
+        }
+    }
+
+    /// The protocol lets a writer leave a variant unshredded whatever `delta.enableVariantShredding` says. It says a
+    /// writer should follow the other three, which this one does not.
+    #[test]
+    fn a_property_of_how_files_are_written_changes_nothing_in_this_writers_files() {
+        let record = st(&[("v", DataType::Variant), ("host", DataType::Str)]);
+        let schema_of = |configuration: Value| {
+            let table = table_with(&record, &["host"], |a| {
+                if let Some(m) = a.get_mut("metaData") {
+                    m["configuration"] = configuration.clone();
+                }
+            });
+            table.open(&record, &["host"]).unwrap().written
+        };
+        let plain = schema_of(json!({}));
+        for (property, value) in [
+            ("delta.enableVariantShredding", "true"),
+            ("delta.parquet.compression.codec", "gzip"),
+            ("delta.parquet.format.version", "2.12.0"),
+            ("delta.writePartitionColumnsToParquet", "false"),
+        ] {
+            assert_eq!(schema_of(json!({property: value})), plain, "{property}");
+        }
     }
 
     #[test]
