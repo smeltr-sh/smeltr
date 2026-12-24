@@ -677,7 +677,7 @@ fn anyone_reads_the_docs() {
     let leader = start("open-docs");
     assert_eq!(anonymous_get(&leader.base, "/api/docs"), 200);
     assert_eq!(anonymous_get(&leader.base, "/api/docs?q=kafka"), 200);
-    // A route behind the gate would refuse this request before the handler looked for the page.
+    // Were the route not public, the gate would refuse this request before the handler looked for the page.
     assert_eq!(anonymous_get(&leader.base, "/api/docs/page?path=/docs/none"), 404);
 }
 

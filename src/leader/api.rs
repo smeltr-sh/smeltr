@@ -62,8 +62,8 @@ const PEOPLE_BODY_LIMIT: usize = 1 << 30;
 /// large upload over a slow link finishes.
 const BODY_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Every route the leader serves: the operator routes behind `auth`'s gate, the worker and public routes beside them,
-/// and the GUI for any path that is not an API route. `certificates` is `None` on a leader serving plain HTTP.
+/// Every route the leader serves: the operator and public routes behind `auth`'s gate, the worker routes beside them, and
+/// the GUI for any path that is not an API route. `certificates` is `None` on a leader serving plain HTTP.
 pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certificates::Tls>>) -> Router {
     let stateful = admin_router()
         .route("/api/map", get(map::get_map))
@@ -349,7 +349,7 @@ async fn unknown_api(uri: axum::http::Uri) -> axum::response::Response {
     )
 }
 
-/// Operator routes: groups, enrollment codes, revocation, health and the roster. Unauthenticated on its own;
+/// Operator routes: groups, enrollment codes, revocation and the roster. Unauthenticated on its own;
 /// [`compose`] takes this back with whatever gate the caller wrapped around it.
 fn admin_router() -> Router<AppState> {
     Router::new()

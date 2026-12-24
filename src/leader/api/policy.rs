@@ -133,7 +133,7 @@ pub fn need(method: &Method, path: &str) -> Need {
         }
 
         // What the Status, Metrics and Map pages read, the warnings as Prometheus scrapes them, the area picker, and
-        // what a source or destination form asks of the build. The heartbeats, the workers, the streams, the series,
+        // what a source or destination form asks of the build. The workers, the streams, the series,
         // the warnings and the logs are filtered by their handlers to the groups the caller views.
         (Method::GET | Method::HEAD, ["workers"])
         | (Method::GET | Method::HEAD, ["logs"])
