@@ -507,8 +507,8 @@ fn saved_configuration() -> Routes<AppState> {
                  `grok-patterns`. Leave out `branch` to read main. `upstream` and `downstream` \
                  list the connected objects, each with the area it is in. `groups` lists the \
                  worker groups that run the object. For an object in `shared`, the answer \
-                 covers every group you can view. If both lists are empty, check the ID. An ID \
-                 that does not exist also gives empty lists.",
+                 covers every group you can view. If both lists are empty, check the ID. Non-existent \
+                 IDs also return empty lists.",
                 connections::get_connections,
             ),
         )
@@ -559,7 +559,7 @@ fn saved_configuration() -> Routes<AppState> {
                 .delete(
                     "Delete a sample on a branch",
                     "Name a work branch in `branch`. Main cannot be edited directly. The sample's \
-                     tests cannot run without it. Delete them too, because they stay.",
+                     tests cannot run without it. Delete them as well, as they will otherwise remain.",
                     config::delete_sample,
                 ),
         )
