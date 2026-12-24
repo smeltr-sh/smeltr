@@ -232,6 +232,7 @@ pub(crate) enum CommitFailure {
 }
 
 /// A blocking client of one REST catalog.
+#[derive(Clone)]
 pub(crate) struct Catalog {
     uri: String,
     warehouse: Option<String>,
@@ -326,14 +327,8 @@ impl Catalog {
     /// table's own token is not.
     pub(crate) fn another(&self) -> Catalog {
         Catalog {
-            uri: self.uri.clone(),
-            warehouse: self.warehouse.clone(),
-            auth: self.auth.clone(),
-            agent: self.agent.clone(),
-            stall_after: self.stall_after,
-            client_credentials: self.client_credentials.clone(),
-            config: self.config.clone(),
             table_token: None,
+            ..self.clone()
         }
     }
 
