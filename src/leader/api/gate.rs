@@ -318,7 +318,7 @@ pub(crate) async fn require_principal(
 
     // Before any authorization an ordinary route would do: an account that has not chosen its own password has
     // no business loading the fleet, and this is what keeps the GUI from asking for it. Changing the password and
-    // signing out are auth routes, which are outside the gate.
+    // signing out are public routes, so neither gets this far.
     if session.must_change {
         return refuse(
             StatusCode::FORBIDDEN,
