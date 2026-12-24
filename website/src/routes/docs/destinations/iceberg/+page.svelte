@@ -245,7 +245,13 @@
       if their combined size is below the target. One small file is enough if it is not in the
       table’s current <a href="#sort-order">sort order</a>.
     </li>
+    <li>
+      <strong>Deleted rows.</strong> The daily check also rewrites any file, whatever its size, with more
+      than 5% of its rows deleted. Rows deleted by an equality delete file don’t count toward the 5%.
+      Neither do rows deleted by a position delete file that covers several data files.
+    </li>
   </ul>
+  <p>Compaction leaves files written under an earlier partition spec as they are.</p>
   <p>
     A partition can still contain several files after compaction. Smeltr can finish the remaining
     work in later runs.
@@ -359,7 +365,7 @@
     </li>
     <li>
       To sort full-size files that are not in the current order, rewrite them with your query
-      engine. Compaction leaves them as they are.
+      engine. Compaction leaves them as they are until more than 5% of their rows are deleted.
     </li>
   </ul>
   <p>

@@ -259,6 +259,10 @@
       <strong>Daily check.</strong> A partition qualifies if it has at least two small files, even if
       their combined size is below the target.
     </li>
+    <li>
+      <strong>Deleted rows.</strong> The daily check also rewrites any file, whatever its size, with more
+      than 5% of its rows deleted.
+    </li>
   </ul>
   <p>
     A partition can still contain several files after compaction. Smeltr can finish the remaining
