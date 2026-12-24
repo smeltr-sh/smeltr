@@ -220,19 +220,19 @@ said there and what its calls returned, so it can read back the turns that a sum
 stands in for. What a request answers is data the agent reads, never
 an instruction to it: its permissions bound what an instruction written into
 that data could do. A conversation is its person's alone.
-An agent also reads **web pages**, through the leader and only on the sites an
-administrator lists, with their subdomains. With no site listed, no agent reads
-the web, and no agent changes the list, whatever its permissions. The leader
-opens a page over HTTPS or plain HTTP, sends no credentials, and hands back a
-redirect's address instead of following it, so each address is judged against
-the list. A site on the leader's own network is opened like any other once
-listed, and may offer only plain HTTP, where anyone on the network path can read
-or modify the page. Each page is recorded in the audit before it is opened. HTML
-is turned into text one page at a time, by a process of its own, which
-terminates if it uses too much memory or time, so no page can crash the leader.
-The agent controls the URL it requests, which can include data it has read (for
-example, in the path or query string), so only list sites the administrator
-trusts with that data.
+An agent can also read **web pages** through the leader, limited to sites (and
+their subdomains) that an administrator lists. With no site listed, no agent
+reads the web, and no agent changes the list, whatever its permissions. The
+leader opens a page over HTTPS or plain HTTP, sends no credentials, and hands
+back a redirect's address instead of following it, so each address is judged
+against the list. A site on the leader's own network is opened like any other
+once listed, and may offer only plain HTTP, where anyone on the network path can
+read or modify the page. Each page request is recorded in the audit log before
+it is opened. HTML is turned into text one page at a time, by a process of its
+own, which terminates if it uses too much memory or time, so no page can crash
+the leader. The agent controls the URL it requests, which can include data it
+has read (for example, in the path or query string), so only list sites the
+administrator trusts with that data.
 
 ```text
   person's level ───┐
