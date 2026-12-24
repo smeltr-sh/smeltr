@@ -765,15 +765,7 @@ pub(crate) fn column_misfit(plan: &Plan, list: ColumnList, name: &str) -> Option
         Node::Leaf(slot) => Some(&plan.slot_layout[*slot]),
         _ => None,
     });
-    use DataType::{Bool, Bytes, DateTime, Duration, F64, I64, Str};
-    let why = match (list, found) {
-        (_, None) => "which is not a field of the pipeline's record",
-        (_, Some(Some(Str | Bytes | I64 | F64 | DateTime | Duration))) | (ColumnList::SortOrder, Some(Some(Bool))) => {
-            return None;
-        }
-        (ColumnList::BloomFilters, _) => "which is not text, a number, a time or bytes",
-        (ColumnList::SortOrder, _) => "which is not text, a number, a time, bytes or a boolean",
-    };
+    let why = list.misfit(found)?;
     Some(format!("`{}` names `{name}`, {why}", list.field()))
 }
 

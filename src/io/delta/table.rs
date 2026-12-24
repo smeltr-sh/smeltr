@@ -142,6 +142,7 @@ pub(crate) fn destination(
     let tables = Tables {
         default,
         records: records.cloned().unwrap_or_default(),
+        sort_order: Vec::new(),
         open: Box::new(open),
     };
     let files = FileConfig::new(d, config.file_interval, config.in_flight);
@@ -2750,6 +2751,7 @@ mod tests {
                 storage: crate::io::settings::S3Access::default(),
             },
             partition_by: Vec::new(),
+            sort_order: Vec::new(),
             compression: crate::io::settings::Compression::None,
             in_flight: 1,
             max_object_bytes: 1024,

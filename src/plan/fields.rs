@@ -777,6 +777,19 @@ impl ColumnList {
             ColumnList::SortOrder => "__destination.sortOrder",
         }
     }
+
+    /// Why this list cannot name the field `found`, the outer `None` where the record has no such field and the inner
+    /// one where it is an object. `None` when it can.
+    pub(crate) fn misfit(self, found: Option<Option<&DataType>>) -> Option<&'static str> {
+        use DataType::{Bool, Bytes, DateTime, Duration, F64, I64, Str};
+        match (self, found) {
+            (_, None) => Some("which is not a field of the pipeline's record"),
+            (_, Some(Some(Str | Bytes | I64 | F64 | DateTime | Duration)))
+            | (ColumnList::SortOrder, Some(Some(Bool))) => None,
+            (ColumnList::BloomFilters, _) => Some("which is not text, a number, a time or bytes"),
+            (ColumnList::SortOrder, _) => Some("which is not text, a number, a time, bytes or a boolean"),
+        }
+    }
 }
 
 /// Which of OpenTelemetry's signals an OTLP receiver takes. Each is records of its own fields.

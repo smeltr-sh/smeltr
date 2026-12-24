@@ -64,6 +64,7 @@ fn open(
             storage: None,
         },
         partition_by: partition_by.iter().map(|t| t.to_string()).collect(),
+        sort_order: Vec::new(),
         format_version,
         compression: Compression::Zstd(3),
         in_flight: 2,

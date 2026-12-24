@@ -1,6 +1,6 @@
 <!--
   The table settings that open a table destination's Advanced section: how a
-  created table is partitioned, what the destination writes of an object's
+  created table is partitioned, how a table is sorted, what the destination writes of an object's
   other keys, whether it creates a missing table, whether it adds the
   record's new fields to the table as columns, and whether it maintains the
   table after each commit. The three switches are on unless
@@ -10,12 +10,13 @@
 <script lang="ts" module>
   import type { OtherKeys, TableChanges } from './api';
 
-  type TableShape = TableChanges & OtherKeys & { partitionBy?: string[] };
+  type TableShape = TableChanges & OtherKeys & { partitionBy?: string[]; sortOrder?: string[] };
 
   /** Returns whether a table setting differs from its default, for the Advanced header's marker. */
   export function tableModified(d: TableShape): boolean {
     return (
       (d.partitionBy?.length ?? 0) > 0 ||
+      (d.sortOrder?.length ?? 0) > 0 ||
       d.otherKeys !== undefined ||
       d.otherKeysColumn !== undefined ||
       d.autoCreate === false ||
@@ -30,6 +31,7 @@
   import Field from './Field.svelte';
   import OtherKeysField from './OtherKeysField.svelte';
   import Toggle from './Toggle.svelte';
+  import TokenListInput from './TokenListInput.svelte';
 
   let {
     value: d,
@@ -42,6 +44,19 @@
 </script>
 
 {@render children()}
+<Field optional field="sortOrder" label="sort order" group>
+  {#snippet help()}
+    List the columns to sort each file by. Put first the column that most of your queries filter on.
+    A pipeline that sets <code>__destination.sortOrder</code> uses its own columns instead. A table that
+    already has a sort order keeps it.
+  {/snippet}
+  <TokenListInput
+    bind:values={
+      () => d.sortOrder ?? [], (columns) => (d.sortOrder = columns.length > 0 ? columns : undefined)
+    }
+    placeholder="host"
+  />
+</Field>
 <OtherKeysField value={d} />
 <Field optional field="autoCreate" label="auto-create">
   {#snippet help()}
@@ -56,9 +71,9 @@
 <Field optional field="evolveSchema" label="evolve schema">
   {#snippet help()}
     Adds a column to the table for each field of the record that the table lacks. For Iceberg, it
-    also adds the bloom filters that your pipelines name, and their sort order to a table that never
-    had one. When off, an existing table gets no new columns, bloom filters or sort order, and the
-    destination refuses to start while the record has a field the table lacks.
+    also adds the bloom filters that your pipelines name, and gives the sort order to a table that
+    never had one. When off, an existing table gets no new columns, bloom filters or sort order, and
+    the destination refuses to start while the record has a field the table lacks.
   {/snippet}
   <Toggle
     bind:checked={() => d.evolveSchema !== false, (on) => (d.evolveSchema = on ? undefined : false)}

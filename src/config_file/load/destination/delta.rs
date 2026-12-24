@@ -71,6 +71,9 @@ pub struct DeltaDestinationDto {
     /// The columns a created table is partitioned by, each a top-level column of the record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     partition_by: Vec<String>,
+    /// The columns to sort a table by when its rows name no sort order, the most important first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sort_order: Vec<String>,
     /// With none of its fields set, it takes the host's.
     #[serde(flatten)]
     pub(crate) access: S3AccessDto,
@@ -113,6 +116,7 @@ impl DestinationSpec for DeltaDestinationDto {
             unknown: _,
             table,
             partition_by,
+            sort_order: _,
             access,
             tls,
             compression,
@@ -172,6 +176,7 @@ impl DestinationSpec for DeltaDestinationDto {
             unknown: _,
             table,
             partition_by,
+            sort_order,
             access,
             tls: _,
             compression,
@@ -187,6 +192,7 @@ impl DestinationSpec for DeltaDestinationDto {
         DestinationKind::Delta(DeltaDestinationConfig {
             table: table.to_plan(access),
             partition_by: partition_by.clone(),
+            sort_order: sort_order.clone(),
             compression: compression.to_plan(*compression_level, Compressor::Parquet),
             in_flight: in_flight.0,
             max_object_bytes: max_object_bytes.0,

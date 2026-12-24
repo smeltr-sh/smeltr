@@ -297,6 +297,8 @@ const ROUTE_RECORDS: [DataType; 3] = [DataType::Str, DataType::I64, DataType::F6
 struct Config {
     files: FileConfig,
     others: Option<Opener>,
+    /// The sort order of a table opened for rows that name none.
+    sort_order: Vec<String>,
     layout: Layout,
     reopen: Option<Reopen>,
     max_file_bytes: usize,
@@ -319,6 +321,7 @@ impl std::ops::DerefMut for Config {
 fn config(schema: &Schema, partitioner: Arc<dyn Partitioner>) -> Config {
     Config {
         others: None,
+        sort_order: Vec::new(),
         files: FileConfig {
             commit_interval: INTERVAL,
             head_start: Duration::ZERO,
@@ -356,6 +359,7 @@ fn sharing(config: Config, answers: &[Answer], share: usize) -> Table {
     let Config {
         files,
         others,
+        sort_order,
         layout,
         reopen,
         max_file_bytes,
@@ -367,6 +371,7 @@ fn sharing(config: Config, answers: &[Answer], share: usize) -> Table {
         Some(others) => {
             let main = Mutex::new(Some(default));
             Writes::Tables(Tables {
+                sort_order,
                 default: "main".into(),
                 records: (0..).zip(ROUTE_RECORDS).map(|(r, t)| (RecordOf::Route(r), t)).collect(),
                 open: Box::new(move |name, record, listed| match name {
@@ -2003,6 +2008,39 @@ fn a_table_is_asked_once_for_each_bloom_filter_and_sort_order_its_rows_name() {
         "it was asked for both, so nothing waits"
     );
     assert_eq!(t.completed(1), vec![3]);
+}
+
+/// A table opened for rows that name no sort order is asked for the destination's, beside the bloom filters they name. One
+/// whose rows name an order is not.
+#[test]
+fn a_table_whose_rows_name_no_sort_order_is_asked_for_the_destinations() {
+    let mut c = config(&raw_schema(), Arc::new(Unpartitioned));
+    c.sort_order = vec!["host".into()];
+    let (mut t, opened) = many_of(c, &[], |_| Ok(Vec::new()));
+    let listed = |filters: &[&str], order: &[&str]| ListedColumns {
+        bloom_filters: filters.iter().map(|f| f.to_string()).collect(),
+        sort_order: order.iter().map(|c| c.to_string()).collect(),
+    };
+    let mut rows = naming(&["plain:a", "filtered:b", "sorted:c"]);
+    rows[1].listed = Some(Arc::new(listed(&["x"], &[])));
+    rows[2].listed = Some(Arc::new(listed(&[], &["time"])));
+    t.d.prepare(&rows).unwrap();
+    let asked_of = |table: &str| -> Vec<ListedColumns> {
+        (opened.listed.lock().iter())
+            .filter(|(name, _)| name == table)
+            .map(|(_, listed)| listed.clone())
+            .collect()
+    };
+    // The first is what the table is opened with, and the rest what it is asked for then.
+    let default = listed(&[], &["host"]);
+    assert_eq!(asked_of("plain"), [default.clone(), default.clone()]);
+    assert_eq!(
+        asked_of("filtered"),
+        [listed(&["x"], &["host"]), listed(&["x"], &[]), default]
+    );
+    let own = listed(&[], &["time"]);
+    assert_eq!(asked_of("sorted"), [own.clone(), own]);
+    assert!(t.deliver(1, &rows).is_empty(), "no row waits for the default order");
 }
 
 #[test]

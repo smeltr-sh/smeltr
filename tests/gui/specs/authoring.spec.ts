@@ -4989,6 +4989,11 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   const partitions = dialog.getByRole('group', { name: /^partition by/ }).getByRole('textbox');
   await partitions.fill('host');
   await partitions.press('Enter');
+  const sortOrder = dialog.getByRole('group', { name: /^sort order/ }).getByRole('textbox');
+  await sortOrder.fill('host');
+  await sortOrder.press('Enter');
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await admin.screenshot({ path: test.info().outputPath('delta-sort-order.png') });
   await expect(dialog.getByRole('switch', { name: 'auto-create' })).toBeChecked();
   const evolve = dialog.getByRole('switch', { name: 'evolve schema' });
   await expect(evolve).toBeChecked();
@@ -5017,6 +5022,7 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
       type: 'delta',
       location: 's3://lake/tables/web',
       partitionBy: ['host'],
+      sortOrder: ['host'],
       evolveSchema: false,
       maintainTable: false,
     },
@@ -5197,6 +5203,17 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
   const version = dialog.getByRole('combobox', { name: /^format version/ });
   await expect(version).toHaveValue('2');
   await version.selectOption('3');
+  const sortOrder = dialog.getByRole('group', { name: /^sort order/ }).getByRole('textbox');
+  for (const column of ['host', 'time']) {
+    await sortOrder.fill(column);
+    await sortOrder.press('Enter');
+  }
+  const aboutSortOrder = dialog.getByRole('button', { name: 'About sort order', exact: true });
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await aboutSortOrder.click();
+  await expect(admin.getByText(/Put first the column that\s+most of your/)).toBeVisible();
+  await admin.screenshot({ path: test.info().outputPath('iceberg-sort-order-help.png') });
+  await aboutSortOrder.click();
   // The counts are a switch of their own, on until the form turns it off.
   const counts = dialog.getByRole('switch', { name: 'count distinct values' });
   await expect(counts).toBeChecked();
@@ -5233,6 +5250,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
       scope: 'PRINCIPAL_ROLE:ALL',
       region: 'eu-west-1',
       formatVersion: 3,
+      sortOrder: ['host', 'time'],
       countDistinctValues: false,
     },
   ]);

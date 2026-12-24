@@ -759,6 +759,7 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
             },
         },
         partition_by: case.partition_by.clone(),
+        sort_order: Vec::new(),
         compression: case.compression,
         in_flight: 2,
         max_object_bytes: case.max_object_bytes,

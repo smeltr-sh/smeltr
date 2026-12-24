@@ -33,6 +33,7 @@ use crate::io::objects::{Objects, fetched_bytes};
 use crate::io::parquet::{OTHER_KEYS, RowGroups};
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, valid_date_days};
 use crate::plan::config::OtherKeys;
+use crate::plan::fields::ColumnList;
 
 /// Rows read or converted at a time.
 pub(crate) const ROWS_PER_BATCH: usize = 8192;
@@ -622,6 +623,22 @@ pub(crate) fn takes_leaf(t: &DataType, own: impl FnOnce(&DataType) -> bool, narr
 
 /// Why compile refuses a table destination whose routes writing its default table write different records.
 pub(crate) const MIXED_RECORDS: &str = "the routes writing here write different records, and a table has one schema";
+
+/// Why a table of `record`, the record of `pipeline`, cannot be sorted by `columns`, a destination's `sortOrder`.
+/// `None` when it can.
+pub(crate) fn sort_refusal(columns: &[String], record: &DataType, pipeline: &str) -> Option<String> {
+    columns.iter().find_map(|name| {
+        let found = name.split('.').try_fold(record, |at, key| match at {
+            DataType::Struct(fields, _) => fields.iter().find(|(field, _)| field == key).map(|(_, ty)| ty),
+            _ => None,
+        });
+        let why = ColumnList::SortOrder.misfit(found.map(Some))?;
+        Some(format!(
+            "`sort order` names `{name}`, {why}; correct it, or set `{}` in pipeline `{pipeline}`",
+            ColumnList::SortOrder.field()
+        ))
+    })
+}
 
 /// Returns whether a map column at `path` takes the record's `t`. `strings` says its values are strings; otherwise
 /// `takes` says whether a leaf fits its value type. It takes a struct whose fields' values each fit, a variant, and,

@@ -140,6 +140,7 @@ pub(crate) fn destination(
     let tables = Tables {
         default: config.table.name.clone(),
         records: records.cloned().unwrap_or_default(),
+        sort_order: config.sort_order.clone(),
         open: Box::new(open),
     };
     let files = FileConfig::new(d, config.file_interval, config.in_flight);
@@ -1228,7 +1229,7 @@ impl IcebergCommitter {
         Ok(self.file_schema(schema)?)
     }
 
-    /// Asks the table for the bloom filters and the sort order that rows list. Both only speed a reader up, so when one
+    /// Asks the table for the bloom filters and the sort order of `listed`. Both only speed a reader up, so when one
     /// cannot be added, files are written without it and a warning says so.
     fn ask(&mut self, listed: &ListedColumns) {
         if let Err(why) = self.add_filters(&listed.bloom_filters) {
@@ -1284,9 +1285,9 @@ impl IcebergCommitter {
             })
         })?;
         if set {
-            tracing::info!(name: "sort_order_set", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?columns, "an Iceberg table's new files are sorted by the columns its rows name");
+            tracing::info!(name: "sort_order_set", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?columns, "an Iceberg table was given a sort order, so its new files are sorted by these columns");
         } else if !sort::is_default(&self.fit.metadata, &order) {
-            tracing::warn!(name: "sort_order_kept", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?columns, "an Iceberg table was not given the sort order its rows name, because it already had one or evolve schema is off");
+            tracing::warn!(name: "sort_order_kept", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?columns, "an Iceberg table was not given this sort order, because it already had one or evolve schema is off");
         }
         Ok(())
     }
@@ -2486,6 +2487,7 @@ mod tests {
                 storage: None,
             },
             partition_by: partition_by.iter().map(|t| t.to_string()).collect(),
+            sort_order: Vec::new(),
             format_version: FORMAT_VERSION,
             compression: Compression::Zstd(3),
             in_flight: 2,

@@ -511,11 +511,13 @@ impl DestinationKind {
     /// Why a table destination cannot write `records`, with the setting at fault when there is one: the records of its
     /// default table are not one record, which a table's one schema needs, or a table created of one of them cannot
     /// take its `partitionBy`. A route in `sets_table` writes the table its rows name, so its record is not judged,
-    /// when this destination reads `__destination.table`. `None` when it can, and for any other destination.
+    /// when this destination reads `__destination.table`. A route not in `default_order` names its table's sort order,
+    /// so its record is not judged by `sortOrder`. `None` when it can, and for any other destination.
     pub(crate) fn table_refusal(
         &self,
         records: &Records,
         sets_table: &HashSet<RecordOf>,
+        default_order: &HashMap<RecordOf, &str>,
     ) -> Option<(Option<&'static str>, String)> {
         let partition = |record| match self {
             DestinationKind::Iceberg(c) => crate::io::iceberg::table::partition_refusal(c, record),
@@ -535,10 +537,18 @@ impl DestinationKind {
         {
             return Some((None, crate::io::table::MIXED_RECORDS.into()));
         }
-        records
-            .values()
-            .find_map(partition)
-            .map(|why| (Some("partitionBy"), why))
+        if let Some(why) = records.values().find_map(partition) {
+            return Some((Some("partitionBy"), why));
+        }
+        let sort_order = match self {
+            DestinationKind::Iceberg(c) => &c.sort_order,
+            DestinationKind::Delta(c) => &c.sort_order,
+            _ => return None,
+        };
+        (records.iter())
+            .filter_map(|(of, record)| Some((default_order.get(of)?, record)))
+            .find_map(|(pipeline, record)| crate::io::table::sort_refusal(sort_order, record, pipeline))
+            .map(|why| (Some("sortOrder"), why))
     }
 
     /// Whether this destination may hold a variant with its type, as Parquet's variant or in a JSON column, and so
@@ -712,6 +722,8 @@ pub struct IcebergDestinationConfig {
     /// The partition spec a created table takes, each a transform of a column: `day(ts)`, `bucket(16, id)`,
     /// `host`. An existing table's own spec is followed.
     pub partition_by: Vec<String>,
+    /// The columns to sort a table by when its rows name no sort order, the most important first.
+    pub sort_order: Vec<String>,
     /// The format version a created table takes. An existing table keeps its own.
     pub format_version: u8,
     pub compression: Compression,
@@ -737,7 +749,7 @@ pub struct TableChanges {
     /// Whether the destination creates the table from the route's record when the table is missing.
     pub auto_create: bool,
     /// Whether the destination adds a column for each field of the record that the table lacks, and for Iceberg the
-    /// bloom filters and the sort order its rows name.
+    /// bloom filters its rows name and its sort order.
     pub evolve_schema: bool,
     /// Whether the destination removes what the table no longer needs: an Iceberg table's old snapshots, a Delta
     /// table's old log entries, and either table's orphan files.
@@ -761,6 +773,8 @@ pub struct DeltaDestinationConfig {
     /// The columns a created table is partitioned by, each a top-level column of the record. An existing table's own
     /// are followed.
     pub partition_by: Vec<String>,
+    /// The columns to sort a table by when its rows name no sort order, the most important first.
+    pub sort_order: Vec<String>,
     pub compression: Compression,
     /// Parts of one file uploading at once.
     pub in_flight: usize,

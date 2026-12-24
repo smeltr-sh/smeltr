@@ -191,6 +191,9 @@ pub struct IcebergDestinationDto {
     /// The partition spec a created table takes: `host`, `day(ts)`, `bucket(16, id)`, `truncate(4, name)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     partition_by: Vec<String>,
+    /// The columns to sort a table by when its rows name no sort order, the most important first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sort_order: Vec<String>,
     /// The format version a created table takes, 2 or 3. Absent is 2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     format_version: Option<u8>,
@@ -239,6 +242,7 @@ impl DestinationSpec for IcebergDestinationDto {
             unknown: _,
             table,
             partition_by,
+            sort_order: _,
             format_version,
             access,
             tls,
@@ -313,6 +317,7 @@ impl DestinationSpec for IcebergDestinationDto {
             unknown: _,
             table,
             partition_by,
+            sort_order,
             format_version,
             access,
             tls: _,
@@ -330,6 +335,7 @@ impl DestinationSpec for IcebergDestinationDto {
         DestinationKind::Iceberg(IcebergDestinationConfig {
             table: table.to_plan(access),
             partition_by: partition_by.clone(),
+            sort_order: sort_order.clone(),
             format_version: format_version.unwrap_or(FORMAT_VERSION),
             compression: compression.to_plan(*compression_level, Compressor::Parquet),
             in_flight: in_flight.0,

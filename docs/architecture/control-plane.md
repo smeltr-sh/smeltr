@@ -164,8 +164,9 @@ query for a time range can skip the other files. The order decides only which
 files are merged together. A wrong write time can make a query slower, but never
 changes a row.
 
-An Iceberg table can have a sort order. A pipeline can name one: the destination
-sets it on a table it creates, and, with `evolve schema` on, on a table that
+An Iceberg table can have a sort order. A destination's `sortOrder` is the
+default for every table it writes, and a pipeline can name another. Smeltr sets
+the order on a table it creates, and, with `evolve schema` on, on a table that
 never had one. Smeltr sorts each file as it writes it, so rows are only sorted
 once. When Smeltr cannot sort by the order, it writes the files unsorted.
 Compacting sorted files merges them, preserving the order without re-sorting.

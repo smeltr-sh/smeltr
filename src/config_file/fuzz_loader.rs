@@ -20,6 +20,13 @@ pub(crate) const TABLE_CHANGES: [(&str, Pool); 3] = [
     ("maintainTable", &[("true", false), ("false", false)]),
 ];
 
+/// Orders of fields the routed record holds (`table_bundle`).
+pub(crate) const SORT_ORDERS: Pool = &[
+    (r#"["host"]"#, false),
+    (r#"["http.host", "ts", "id"]"#, false),
+    ("[]", false),
+];
+
 pub(crate) fn parse(json: &str) -> Value {
     serde_json::from_str(json).unwrap()
 }
