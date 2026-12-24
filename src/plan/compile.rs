@@ -759,7 +759,7 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
 
 /// Why `list` cannot name `name`, a field of `plan`'s final record with a dot before each field inside an object. `None`
 /// when it can.
-fn column_misfit(plan: &Plan, list: ColumnList, name: &str) -> Option<String> {
+pub(crate) fn column_misfit(plan: &Plan, list: ColumnList, name: &str) -> Option<String> {
     let path = name.split('.').fold(String::new(), |at, key| tree::child(&at, key));
     let found = plan.tree.without_internal().get(&path).map(|node| match node {
         Node::Leaf(slot) => Some(&plan.slot_layout[*slot]),
