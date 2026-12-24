@@ -2539,14 +2539,15 @@ fn stream_syslog(port: u16, from: u64, to: u64) {
 }
 
 /// Connects `FORWARDERS` forwarders to `port`. Each sends `count` of `bodies`, starting at its own and going round them,
-/// without acks, a forwarder's default. A forwarder stops early when its connection closes.
+/// without acks, a forwarder's default. Panics when one cannot connect. A forwarder stops early when its connection
+/// closes.
 fn stream_s2s(port: u16, bodies: &Arc<Vec<Vec<u8>>>, count: usize) {
     for forwarder in 0..FORWARDERS {
+        let mut to = Forwarder::connect((Ipv4Addr::LOCALHOST, port).into());
+        to.open(false, false);
+        to.info(Some(RECEIVER_TOKEN), false);
         let bodies = bodies.clone();
         std::thread::spawn(move || {
-            let mut to = Forwarder::connect((Ipv4Addr::LOCALHOST, port).into());
-            to.open(false, false);
-            to.info(Some(RECEIVER_TOKEN), false);
             let mut opening = V4::default();
             opening.timezone().channel(
                 1,
@@ -3274,7 +3275,6 @@ mod sftp {
 
 /// Deploys the source `seed` declares for a run of `case`, with no pipeline, waits until `rows` records arrive, and
 /// returns what arrived. `None` when its service is not configured.
-#[cfg(test)]
 fn delivered(case: &Case, rows: u64, seed: impl FnOnce(&str) -> Option<Value>) -> Option<Vec<Value>> {
     let run = format!("cs-test-{}-{}", case.name.replace(' ', "-"), std::process::id());
     let source = seed(&run)?;
@@ -3574,9 +3574,9 @@ mod tables {
     }
 
     pub fn delta(run: &str, rows: u64) -> Option<Seeded> {
+        let trino = live::trino(&named(run))?;
         let at = live::seaweedfs(&named(run))?;
         live::bucket(&at, run);
-        let trino = live::trino(&named(run))?;
         live::trino_query(&trino, &format!("CREATE SCHEMA IF NOT EXISTS delta.{SCHEMA}")).expect("a schema");
         let location = format!("s3://{run}/table");
         let table = format!("delta.{SCHEMA}.{}", underscored(run));
@@ -3997,8 +3997,10 @@ fn every_row_names_services_live_up_runs_and_what_they_depend_on() {
 #[test]
 #[ignore = "needs Docker"]
 fn a_relay_is_removed_with_its_harness_s_containers() {
+    // The relay keeps a connection open only while the address it forwards to accepts one.
+    let to = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
     let relay = Relay::start(
-        free_loopback().port(),
+        to.local_addr().unwrap().port(),
         Link::Bare,
         &Cores::of(engines::cores_by_cpu(), 1),
     );

@@ -80,7 +80,8 @@ end that takes whatever the worker gives it.
   its rows share; the topic grows to the largest input any row reads. A SQL source reads a table of 1 million rows over
   and over, so its input never runs out. Its query starts again at the first row after the last, and counts the laps in
   a column of its own. Trino fills the table a Delta or Iceberg source reads, with its target file size set to
-  16 MB. The S3 SQS source reads S3 and SQS at one endpoint, nginx in front of SeaweedFS and ElasticMQ.
+  16 MB. Each of its lines starts with a hash and a space, 33 bytes that the row's MB/s does not count. The S3 SQS
+  source reads S3 and SQS at one endpoint, nginx in front of SeaweedFS and ElasticMQ.
 - **A receiver row** sends from the harness's host through a relay container to the worker, which delivers to a sink on
   that host. On the shaped link the relay's link is shaped, so each request and its answer cross the link once. The S2S
   receiver takes the lines from 64 forwarders that the harness simulates, each on a connection of its own. They ask for
