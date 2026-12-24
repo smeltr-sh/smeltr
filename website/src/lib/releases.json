@@ -27,7 +27,7 @@
             "prs": [1586]
           },
           {
-            "text": "Iceberg and Delta destinations whose `partitionBy` names `rest`, the column that holds an open object's other keys: after the upgrade, the destination does not open. A Destination unreachable issue on the Issues page gives the reason, and the sources that send to it wait. A new table now holds `rest` as a map of strings, with one entry for each key. Only a column that holds one value can be a partition column. Before, `rest` was one string of JSON. Tables that exist keep their string column. Before you upgrade, take `rest` out of `partitionBy`. Update queries that read `rest` from a new table.",
+            "text": "Iceberg and Delta destinations whose `partitionBy` names `rest` (the column holding an open object's other keys) will fail to open after the upgrade. A Destination unreachable issue on the Issues page gives the reason, and the sources that send to it wait. A new table now holds `rest` as a map of strings, with one entry for each key. Only a column that holds one value can be a partition column. Before, `rest` was one string of JSON. Tables that exist keep their string column. Before you upgrade, take `rest` out of `partitionBy`. Update queries that read `rest` from a new table.",
             "prs": [1592, 1799]
           },
           {
@@ -91,7 +91,7 @@
             "prs": [1799]
           },
           {
-            "text": "Scripts that read `doesNotLoad` or `startClashes` in the answer to a deploy: read `problems` instead. Each entry has the worker group in `group`, what is wrong in `why`, and what its workers will do in `effect`.",
+            "text": "Scripts that read `doesNotLoad` or `startClashes` in the response to a deploy: read `problems` instead. Each entry includes the worker group in `group`, the reason in `why`, and the effect on its workers in `effect`.",
             "prs": [1799]
           },
           {

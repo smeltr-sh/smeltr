@@ -786,7 +786,7 @@ impl Supervisor {
             tracing::info!(
                 name: "arrived", target: "secrets",
                 secrets = %awaited.join(", "),
-                "a credential or certificate this worker's deployment names has arrived, so the deployment restarts"
+                "a credential or certificate required by this worker's deployment has arrived; restarting deployment"
             );
             self.restart_due.store(true, Ordering::Relaxed);
             self.arrived.notify_all();
