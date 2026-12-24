@@ -460,13 +460,13 @@ removed, from a link under the search box. The step's head counts the names it
 holds; the list counts the fields they remove.
 
 Where a pipeline reaches an Iceberg destination and names no bloom filters, the
-box under the steps suggests them for the text fields that people are likely
-to search for one exact value. The leader judges that from the values in
-the sample's records. A field qualifies when each value is an IP address, or
-when each is one word and at least half of them differ. A field that few
-records have does not qualify. **Add** writes the list in an eval step, where
-the author edits it. A pipeline that sets the list, even to an empty one, gets
-no suggestion.
+box under the steps suggests them for the text and whole-number fields that
+people are likely to search for one exact value. The leader judges that from
+the values in the sample's records. A field qualifies when each value is an IP
+address, or when each is one word or a whole number and at least half of them
+differ. A field that few records have does not qualify. **Add** writes the list
+in an eval step, where the author edits it. A pipeline that sets the list, even
+to an empty one, gets no suggestion.
 
 ## Lists
 
