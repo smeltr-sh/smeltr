@@ -441,6 +441,11 @@ impl DestinationKind {
         }
     }
 
+    /// Whether this destination creates the Elasticsearch data streams it writes to.
+    pub(crate) fn creates_data_streams(&self) -> bool {
+        matches!(self, DestinationKind::Elasticsearch(c) if c.creates.is_some())
+    }
+
     /// Gives a destination that creates data streams what its records map to.
     pub(crate) fn take_mappings(&mut self, mappings: Option<&std::sync::Arc<Mappings>>) {
         if let DestinationKind::Elasticsearch(ElasticDestinationConfig {

@@ -10,7 +10,7 @@ use smeltr::io::{OwnedRecord, Rejection};
 use smeltr::sync::Mutex;
 
 use crate::harness::destination::deliver;
-use crate::harness::elastic::{Catalog, Stream, creating};
+use crate::harness::elastic::{Catalog, Stream, component, creating};
 use crate::harness::http::{Answer, Answers, Seen, Service};
 
 const FIRST: RecordOf = RecordOf::Route(0);
@@ -94,7 +94,7 @@ fn a_data_stream_is_created_from_a_template_of_its_own_and_once() {
     let mut catalog = Catalog::default();
     catalog
         .components
-        .insert("ilm".into(), json!({"message": {"type": "text"}}));
+        .insert("ilm".into(), component(json!({"message": {"type": "text"}})));
     let at = run(catalog);
     let mut d = creating(
         &at.url,
@@ -133,11 +133,14 @@ fn a_data_stream_is_created_from_a_template_of_its_own_and_once() {
     assert_eq!(created, 1, "{:?}", cluster.catalog.writes);
 }
 
-/// A plain index, and a data stream of another template, get the records and nothing else.
+/// A plain index, an alias, whatever their names, and a data stream of another template, get the records and nothing
+/// else.
 #[test]
 fn what_smeltr_did_not_create_is_left_alone() {
     let mut catalog = Catalog::default();
     catalog.indexes.insert("logs".into(), json!({}));
+    catalog.indexes.insert(".audit".into(), json!({}));
+    catalog.aliases.push("Current".into());
     catalog.streams.insert(
         "audit".into(),
         Stream {
@@ -152,10 +155,12 @@ fn what_smeltr_did_not_create_is_left_alone() {
         &[],
         &[(FIRST, timed(json!({"status": {"type": "long"}})))],
     );
-    let refused = deliver(d.as_mut(), vec![record(FIRST, None), record(FIRST, Some("audit"))]).unwrap();
+    let there = ["audit", ".audit", "Current"].map(|name| record(FIRST, Some(name)));
+    let rows = [record(FIRST, None)].into_iter().chain(there).collect();
+    let refused = deliver(d.as_mut(), rows).unwrap();
     assert_eq!(reasons(&refused), []);
     let cluster = at.cluster.lock();
-    assert_eq!(cluster.took, ["logs", "audit"]);
+    assert_eq!(cluster.took, ["logs", "audit", ".audit", "Current"]);
     assert!(cluster.catalog.writes.is_empty(), "{:?}", cluster.catalog.writes);
 }
 
@@ -194,8 +199,52 @@ fn a_name_another_template_takes_gets_no_records_and_the_error_names_the_templat
     assert_eq!(cluster.took, ["logs"]);
     assert_eq!(cluster.catalog.streams.keys().collect::<Vec<_>>(), ["logs"]);
     assert!(
-        !cluster.catalog.templates.contains_key("smeltr-logs-corp"),
-        "a template that never applies is taken away, so the next try writes the priority set by then"
+        !cluster.catalog.templates.contains_key("smeltr-logs-corp")
+            && !cluster.catalog.components.contains_key("smeltr-logs-corp"),
+        "nothing is written for a name another template takes"
+    );
+}
+
+/// The template smeltr wrote before is the admin's, so one that no longer applies stays, and no data stream is created
+/// from the template that does apply.
+#[test]
+fn an_admins_change_of_a_template_stays_when_another_outranks_it() {
+    let mut catalog = Catalog::default();
+    let own = json!({"index_patterns": ["logs"], "priority": 10, "data_stream": {}, "_meta": {"mine": true}});
+    catalog.templates.insert("smeltr-logs".into(), own.clone());
+    catalog.templates.insert(
+        "corporate".into(),
+        json!({"index_patterns": ["logs*"], "priority": 100, "data_stream": {}}),
+    );
+    let at = run(catalog);
+    let mut d = creating(&at.url, "logs", &[], &[(FIRST, timed(json!({})))]);
+    let refused = deliver(d.as_mut(), vec![record(FIRST, None)]).unwrap();
+    assert!(
+        refused[0].reason.contains("corporate of priority 100")
+            && refused[0].reason.contains("index template smeltr-logs, now 10"),
+        "{refused:?}"
+    );
+    let cluster = at.cluster.lock();
+    assert_eq!(cluster.catalog.templates["smeltr-logs"], own);
+    assert!(cluster.took.is_empty() && cluster.catalog.writes.is_empty());
+}
+
+/// Elasticsearch refuses a field past the index's limit, and the records go on without it.
+#[test]
+fn records_are_sent_where_a_new_field_is_refused() {
+    let at = run(Catalog::default());
+    let mut d = creating(&at.url, "logs", &[], &[(FIRST, timed(json!({})))]);
+    deliver(d.as_mut(), vec![record(FIRST, None)]).unwrap();
+    at.cluster.lock().catalog.field_limit = Some(1);
+    let next = timed(json!({"status": {"type": "long"}}));
+    let mut d = creating(&at.url, "logs", &[], &[(FIRST, next)]);
+    assert_eq!(reasons(&deliver(d.as_mut(), vec![record(FIRST, None)]).unwrap()), []);
+    let cluster = at.cluster.lock();
+    assert_eq!(cluster.took, ["logs", "logs"]);
+    let held = component(timed(json!({})));
+    assert_eq!(
+        cluster.catalog.components["smeltr-logs"], held,
+        "a field the index lacks is not told of the next one"
     );
 }
 
@@ -213,14 +262,24 @@ fn a_component_template_that_does_not_exist_refuses_the_name() {
 
 /// A record's own index name is put in a pattern and a path, where `*` would reach every index.
 #[test]
-fn a_name_no_data_stream_can_have_is_refused_before_anything_is_asked() {
+fn a_name_no_data_stream_can_have_is_refused_and_nothing_is_written() {
     let at = run(Catalog::default());
     let mut d = creating(&at.url, "logs", &[], &[(FIRST, timed(json!({})))]);
-    let long = "x".repeat(256);
-    for name in ["*", "a,b", "-a", ".a", "Upper", "a/_mapping", long.as_str()] {
+    let long = "x".repeat(234);
+    for (name, says) in [
+        ("*", "an index"),
+        ("a,b", "an index"),
+        ("-a", "an index"),
+        ("_all", "an index"),
+        ("..", "an index"),
+        ("a/_mapping", "an index"),
+        ("Upper", "a data stream"),
+        (".ds-a", "a data stream"),
+        (long.as_str(), "a data stream"),
+    ] {
         let refused = deliver(d.as_mut(), vec![record(FIRST, Some(name))]).unwrap();
         assert!(
-            refused.len() == 1 && refused[0].reason.contains("not a name a data stream can have"),
+            refused.len() == 1 && refused[0].reason.contains(&format!("not a name {says} can have")),
             "{name}: {refused:?}"
         );
     }
@@ -229,7 +288,8 @@ fn a_name_no_data_stream_can_have_is_refused_before_anything_is_asked() {
 }
 
 /// A later deployment adds its new fields to the component template and the write index. A field that has a type
-/// keeps it, the records are still sent, and the index template, which may be the admin's by then, is not written.
+/// keeps it, the records are still sent, what the admin set in the component template stays, and the index template,
+/// which may be the admin's by then, is not written.
 #[test]
 fn a_deployment_adds_fields_and_leaves_the_index_template() {
     let at = run(Catalog::default());
@@ -243,6 +303,17 @@ fn a_deployment_adds_fields_and_leaves_the_index_template() {
     drop(d);
     at.cluster.lock().catalog.templates.get_mut("smeltr-logs").unwrap()["composed_of"] =
         json!(["smeltr-logs", "theirs"]);
+    let theirs = json!({
+        "template": {
+            "settings": {"index": {"refresh_interval": "7s"}},
+            "mappings": {"dynamic": "false", "properties": {
+                "@timestamp": {"type": "date"},
+                "status": {"type": "long"},
+            }},
+        },
+        "_meta": {"changed": "by the admin"},
+    });
+    (at.cluster.lock().catalog.components).insert("smeltr-logs".into(), theirs.clone());
     at.cluster.lock().catalog.writes.clear();
 
     let next = timed(json!({"status": {"type": "keyword"}, "host": {"properties": {"name": {"type": "keyword"}}}}));
@@ -255,7 +326,9 @@ fn a_deployment_adds_fields_and_leaves_the_index_template() {
         "host": {"properties": {"name": {"type": "keyword"}}},
     });
     assert_eq!(cluster.catalog.streams["logs"].properties, want);
-    assert_eq!(cluster.catalog.components["smeltr-logs"], want);
+    let mut kept = theirs;
+    kept["template"]["mappings"]["properties"] = want;
+    assert_eq!(cluster.catalog.components["smeltr-logs"], kept);
     assert_eq!(
         cluster.catalog.writes,
         ["PUT logs/_mapping", "PUT _component_template/smeltr-logs"]
@@ -285,7 +358,7 @@ fn pipelines_that_share_a_data_stream_each_add_their_fields() {
         let properties = cluster.catalog.streams[stream].properties.as_object().unwrap().clone();
         assert_eq!(
             cluster.catalog.components[&format!("smeltr-{stream}")],
-            json!(properties)
+            component(json!(properties))
         );
         properties
     };

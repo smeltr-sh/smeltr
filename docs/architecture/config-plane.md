@@ -143,10 +143,10 @@ flowchart TD
   R[first record for a name] --> E{name exists?}
   E -- "yes, not made by smeltr" --> S[send, change nothing]
   E -- "yes, made by smeltr" --> A[add missing fields]
-  E -- no --> C[write component template,<br/>then index template]
-  C --> W{smeltr's template applies?}
-  W -- no --> X[refuse the name's records]
-  W -- yes --> D[create data stream]
+  E -- no --> W{another template has<br/>a higher priority?}
+  W -- yes --> X[refuse the name's records]
+  W -- no --> C[write component template,<br/>then index template]
+  C --> D[create data stream]
   D --> A
   A --> S
 ```
@@ -158,17 +158,21 @@ types smeltr gives.
 
 - The worker writes the index template once. It adds later fields to smeltr's
   component template, which the next backing index takes, and to the write
-  index.
+  index. What else an admin set in the component template stays.
 - A field keeps its first type, because Elasticsearch cannot change the type of
-  an indexed field. The worker logs a warning and keeps sending.
+  an indexed field. The worker logs a warning and keeps sending. It does the
+  same when Elasticsearch refuses a new field.
 - When several pipelines write one data stream, it has the fields of all of
   them.
 - Elasticsearch applies only the matching index template with the highest
-  priority, and accepts the others without an error. So the worker asks which
-  template applies before it creates the data stream.
+  priority, and accepts one of a lower priority without an error. So the worker
+  compares the priorities before it writes anything. Elasticsearch itself
+  refuses a template of an equal priority, and the worker then refuses the
+  name's records.
 
 A data stream needs a time in `@timestamp`, so a save refuses a pipeline that
-writes there without one.
+writes there without one. It refuses a source without one too, when the
+group's answers send its unmatched or unprocessable records there.
 
 The costs: the credential needs the right to manage index templates, each name
 costs requests before its first record, and a template stays in the

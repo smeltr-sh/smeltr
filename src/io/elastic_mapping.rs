@@ -156,9 +156,7 @@ pub fn data_stream(record: &DataType, mapped: &Mapped) -> Result<Properties, Str
     let timestamp = fields.iter().find(|(key, _)| key == TIMESTAMP).map(|(_, ty)| ty);
     let holds_time = |ty: &DataType| types_for(ty).contains(&"date");
     if !timestamp.map_or(*open, holds_time) {
-        return Err(format!(
-            "a data stream needs a time in `{TIMESTAMP}`, and a pipeline that writes to this destination gives none"
-        ));
+        return Err(format!("a data stream needs a time in `{TIMESTAMP}`"));
     }
     let mut properties = nested(&properties_of(&mapping(record, mapped)));
     let is_time = |m: &Value| matches!(type_of(m), "date" | "date_nanos");

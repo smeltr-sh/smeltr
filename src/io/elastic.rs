@@ -9,7 +9,6 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
 use ureq::http::{Method, Request};
 
 use super::elastic_nodes::{CONNECT_WITHIN, Nodes, Sniffing};
@@ -50,33 +49,10 @@ pub fn bulk_item(action: BulkAction, index: &str, id: Option<&str>, document: &[
 pub struct Document {
     /// What it adds to a body, as [`bulk_item`] writes it.
     bulk: Vec<u8>,
+    /// The index it goes to, where the destination readies it first.
+    readied: Option<Box<str>>,
     /// Whose record type its record has, which says what its fields map to.
     record_of: Option<RecordOf>,
-}
-
-/// Where a document goes, and what its fields map to there.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct Target<'a> {
-    /// The index, as the JSON string the action line gives.
-    index: &'a [u8],
-    record_of: Option<RecordOf>,
-}
-
-impl Document {
-    /// Where it goes, as a request of `action`.
-    fn target(&self, action: BulkAction) -> Target<'_> {
-        let named = &self.bulk[opening(action).len()..];
-        let mut escaped = false;
-        let end = named.iter().skip(1).position(|&b| {
-            let closes = b == b'"' && !escaped;
-            escaped = b == b'\\' && !escaped;
-            closes
-        });
-        Target {
-            index: end.map_or(named, |end| &named[..end + 2]),
-            record_of: self.record_of,
-        }
-    }
 }
 
 const ID_KEY: &[u8] = br#","_id":"#;
@@ -319,7 +295,11 @@ impl Protocol for Elastic {
     const COPIES: usize = 2;
 
     fn item_heap(&self, item: &Document) -> usize {
-        crate::core::buffer::allocated(item.bulk.capacity())
+        let index = item
+            .readied
+            .as_ref()
+            .map_or(0, |index| crate::core::buffer::allocated(index.len()));
+        crate::core::buffer::allocated(item.bulk.capacity()) + index
     }
 
     fn name(&self) -> &'static str {
@@ -338,6 +318,7 @@ impl Protocol for Elastic {
         // A null id leaves Elasticsearch to generate one.
         Ok(Document {
             bulk: bulk_item(self.action, index, row.doc_id, row.payload),
+            readied: self.templates.is_some().then(|| index.into()),
             record_of: row.record_of,
         })
     }
@@ -346,7 +327,11 @@ impl Protocol for Elastic {
     fn held(&self, row: Sent<'_>) -> usize {
         let index = row.placement.unwrap_or(&self.default_index);
         let len = action_len(self.action, index, row.doc_id) + row.payload.len() + 1;
-        http::held_bytes::<Document>(len, 0, Self::COPIES)
+        let readied = match self.templates {
+            Some(_) => crate::core::buffer::allocated(index.len()),
+            None => 0,
+        };
+        http::held_bytes::<Document>(len, 0, Self::COPIES) + readied
     }
 
     fn size(&self, item: &Document, _previous: Option<&Document>) -> usize {
@@ -367,19 +352,16 @@ impl Protocol for Elastic {
         let Some(templates) = &self.templates else {
             return Ok(Vec::new());
         };
-        let mut told: HashMap<Target, Result<(), IoError>> = HashMap::new();
+        let mut told: HashMap<(&str, Option<RecordOf>), Result<(), IoError>> = HashMap::new();
         let mut refused = Vec::new();
         for (i, item) in items.iter().enumerate() {
-            let target = item.target(self.action);
-            let answer = match told.entry(target) {
+            let Some(index) = item.readied.as_deref() else { continue };
+            let answer = match told.entry((index, item.record_of)) {
                 Entry::Occupied(told) => told.into_mut(),
-                Entry::Vacant(new) => {
-                    let name: String = serde_json::from_slice(target.index).expect("a string this destination wrote");
-                    new.insert(match templates.ready(&name, item.record_of, deadline) {
-                        Err(e) if !e.is_rejection() => return Err(e),
-                        answered => answered,
-                    })
-                }
+                Entry::Vacant(new) => new.insert(match templates.ready(index, item.record_of, deadline) {
+                    Err(e) if !e.is_rejection() => return Err(e),
+                    answered => answered,
+                }),
             };
             if let Err(why) = answer {
                 refused.push((i, why.clone()));
@@ -452,7 +434,7 @@ impl Client {
         &self,
         method: Method,
         url: &str,
-        body: Option<&Value>,
+        body: Option<String>,
         budget: Duration,
     ) -> Result<Response, IoError> {
         let mut request = Request::builder().method(method).uri(url);
@@ -463,7 +445,7 @@ impl Client {
             request = request.header("Content-Type", "application/json");
         }
         let request = request
-            .body(body.map(Value::to_string).unwrap_or_default())
+            .body(body.unwrap_or_default())
             .map_err(|e| IoError::rejected(format!("{url} is no address: {e}")))?;
         let request = (self.agent.configure_request(request))
             .timeout_global(Some(budget))
@@ -555,6 +537,7 @@ fn sending<T: Transport + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::settings::{Address, DataStreams};
 
     #[test]
     fn a_bare_key_or_its_id_and_key_is_sent_as_an_api_key_and_a_named_scheme_as_it_is() {
@@ -575,8 +558,30 @@ mod tests {
     /// an index or id that needs escaping.
     #[test]
     fn a_row_holds_what_its_item_holds() {
-        for action in [BulkAction::Create, BulkAction::Index] {
-            let elastic = Elastic::new("logs").with_action(action);
+        let plain = |action| Elastic::new("logs").with_action(action);
+        let creates = DataStreams {
+            component_templates: Vec::new(),
+            template_priority: DataStreams::DEFAULT_PRIORITY,
+            mappings: Default::default(),
+        };
+        let config = ElasticDestinationConfig {
+            address: Address::new("http://127.0.0.1:9"),
+            sniff: None,
+            default_index: "logs".into(),
+            auth: None,
+            basic: None,
+            action: BulkAction::Create,
+            gzip: None,
+            id_field: None,
+            in_flight: 1,
+            max_bulk_bytes: 1024,
+            creates: None,
+        };
+        let client = Client::new(None, &http::agent_config(None, &Default::default()).unwrap());
+        let templates = Templates::new(&config, &creates, client, "logs");
+        let creating = plain(BulkAction::Create).with_templates(Some(Arc::new(templates)));
+        for elastic in [plain(BulkAction::Create), plain(BulkAction::Index), creating] {
+            let creates = elastic.templates.is_some();
             for placement in [None, Some("other-index"), Some("we\"ird\\")] {
                 for doc_id in [None, Some("id-1"), Some("a\u{1}b\tc")] {
                     let row = Sent {
@@ -586,7 +591,7 @@ mod tests {
                         record_of: None,
                     };
                     let measured = http::held_by_item(&elastic, row);
-                    assert_eq!(elastic.held(row), measured, "{action:?} {placement:?} {doc_id:?}");
+                    assert_eq!(elastic.held(row), measured, "{creates} {placement:?} {doc_id:?}");
                 }
             }
         }

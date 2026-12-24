@@ -37,8 +37,9 @@ const TRIES: usize = 4;
 /// record's own `*` would reach every index.
 const NOT_IN_A_NAME: &[char] = &['*', '?', ',', '\\', '/', '"', '<', '>', '|', ' ', '#', ':'];
 
-/// The most bytes a data stream's name may have.
-const LONGEST_NAME: usize = 255;
+/// The most bytes a data stream's name may have. Its backing index adds 22, as `.ds-<name>-2026.01.01-000001`, and
+/// Elasticsearch takes 255.
+const LONGEST_NAME: usize = 233;
 
 /// What one destination's senders know of the data streams it writes to.
 pub(crate) struct Templates {
@@ -75,6 +76,10 @@ impl Templates {
     /// Readies the data stream `name` for the records of `of`, by `deadline`. A rejection says why it cannot be
     /// created, and any other error is worth another try.
     pub(crate) fn ready(&self, name: &str, of: Option<RecordOf>, deadline: Instant) -> Result<(), IoError> {
+        // These name no index, and some would reach several.
+        if name.contains(NOT_IN_A_NAME) || name.starts_with(['-', '_', '+']) || matches!(name, "" | "." | "..") {
+            return Err(IoError::rejected(format!("{name} is not a name an index can have")));
+        }
         let key = (name.to_string(), of);
         if let Some(known) = self.known(&key) {
             return known;
@@ -110,15 +115,29 @@ impl Templates {
             },
             Err(_) => return answer,
         };
-        self.tried.lock().insert(key, tried);
+        let mut all = self.tried.lock();
+        // A name can come from a record, so the refused ones are not kept past their time.
+        all.retain(|_, tried| tried.holds());
+        all.insert(key, tried);
         answer
     }
 
     /// What came of `key`, where it was tried and is not yet to be tried again.
     fn known(&self, key: &(String, Option<RecordOf>)) -> Option<Result<(), IoError>> {
-        match self.tried.lock().get(key)? {
+        let all = self.tried.lock();
+        match all.get(key).filter(|tried| tried.holds())? {
             Tried::Ready => Some(Ok(())),
-            Tried::Refused { error, at } => (at.elapsed() < REFUSED_FOR).then(|| Err(error.clone())),
+            Tried::Refused { error, .. } => Some(Err(error.clone())),
+        }
+    }
+}
+
+impl Tried {
+    /// Whether the name is not yet to be tried again.
+    fn holds(&self) -> bool {
+        match self {
+            Tried::Ready => true,
+            Tried::Refused { at, .. } => at.elapsed() < REFUSED_FOR,
         }
     }
 }
@@ -136,17 +155,12 @@ impl Ask<'_> {
     /// Creates the data stream where nothing has its name, and adds the fields of `wanted` it lacks where smeltr
     /// created it. `own` are the fields of the records this is asked for.
     fn ready(&self, own: &Properties, wanted: &Properties) -> Result<(), IoError> {
-        if self.name.contains(NOT_IN_A_NAME)
-            || self.name.starts_with(['-', '_', '+', '.'])
-            || self.name.contains(char::is_uppercase)
-            || self.name.len() > LONGEST_NAME
-        {
-            return Err(IoError::rejected("not a name a data stream can have"));
+        match self.get(&self.path(&format!("_resolve/index/{}", self.name)))? {
+            None => self.create(wanted)?,
+            Some(found) if found["data_streams"].as_array().is_none_or(Vec::is_empty) => return Ok(()),
+            Some(_) => {}
         }
-        if self.get(&format!("{}/_mapping", self.path(self.name)))?.is_none() {
-            self.create(wanted)?;
-        }
-        // An index or an alias of the name is no data stream, and a data stream of another template is not smeltr's.
+        // A data stream of another template is not smeltr's.
         let Some(stream) = self.data_stream()?.filter(|s| s["template"] == self.template.as_str()) else {
             return Ok(());
         };
@@ -158,17 +172,21 @@ impl Ask<'_> {
 
     /// What Elasticsearch says of the data stream, where there is one.
     fn data_stream(&self) -> Result<Option<Value>, IoError> {
-        let answer = self.get(&format!("_data_stream/{}", self.path(self.name)))?;
-        Ok(answer
-            .map(|mut a| a["data_streams"][0].take())
-            .filter(|stream| !stream.is_null()))
+        let answer = self.get(&self.path(&format!("_data_stream/{}", self.name)))?;
+        Ok(answer.and_then(|mut a| a["data_streams"].get_mut(0).map(Value::take)))
     }
 
     /// Writes the templates and creates the data stream from them.
     fn create(&self, wanted: &Properties) -> Result<(), IoError> {
-        let mut fields = self.component()?;
-        add_missing(&mut fields, wanted);
-        self.put_component(&fields)?;
+        if self.name.contains(char::is_uppercase)
+            || self.name.starts_with(".ds-")
+            || self.name.starts_with(".fs-")
+            || self.name.len() > LONGEST_NAME
+        {
+            return Err(IoError::rejected("not a name a data stream can have"));
+        }
+        self.check_priority()?;
+        self.add_to_component(wanted)?;
 
         let creates = &self.templates.creates;
         let composed_of: Vec<&str> = std::iter::once(self.template.as_str())
@@ -182,27 +200,7 @@ impl Ask<'_> {
             "composed_of": composed_of,
         });
         self.put_new(&format!("{template}?create=true"), &template, Some(&body))?;
-
-        // Of the index templates that match a name, Elasticsearch applies the one of the highest priority and says
-        // nothing of the others.
-        let applied = self.call(
-            Method::POST,
-            &format!("_index_template/_simulate_index/{}", self.path(self.name)),
-            None,
-        )?;
-        let outranked = (applied.iter().flat_map(|a| a["overlapping"].as_array()).flatten())
-            .any(|other| other["name"] == self.template.as_str());
-        if outranked {
-            // Removed, so that the next try writes it with the priority the destination has then.
-            self.call(Method::DELETE, &template, None)?;
-            return Err(IoError::rejected(format!(
-                "{} applies to this name before smeltr's own template; raise the destination's `template priority`, \
-                 now {}, above that template's priority",
-                self.winner()?,
-                creates.template_priority
-            )));
-        }
-        let stream = format!("_data_stream/{}", self.path(self.name));
+        let stream = self.path(&format!("_data_stream/{}", self.name));
         self.put_new(&stream, &stream, None)?;
         tracing::info!(
             name: "data_stream_created", target: "destinations",
@@ -214,46 +212,71 @@ impl Ask<'_> {
         Ok(())
     }
 
-    /// The index template that Elasticsearch applies to the name, and its priority, for an error.
-    fn winner(&self) -> Result<String, IoError> {
-        let all = self.get("_index_template")?.unwrap_or_default();
-        let winner = (all["index_templates"].as_array().into_iter().flatten())
+    /// Refuses the name where another index template of a higher priority matches it. Elasticsearch would apply that one
+    /// and say nothing of smeltr's. Elasticsearch itself refuses to write a template of an equal priority.
+    fn check_priority(&self) -> Result<(), IoError> {
+        let answer = self.get(
+            "_index_template?filter_path=index_templates.name,index_templates.index_template.index_patterns,\
+             index_templates.index_template.priority",
+        )?;
+        let all = answer.as_ref().and_then(|a| a["index_templates"].as_array());
+        let priority = |t: &Value| t["index_template"]["priority"].as_u64().unwrap_or(0);
+        let (own, others): (Vec<&Value>, Vec<&Value>) =
+            (all.into_iter().flatten()).partition(|t| t["name"] == self.template.as_str());
+        // One written before is the admin's by now, and keeps the priority it has.
+        let written = own.first().map(|t| priority(t));
+        let ours = written.unwrap_or(self.templates.creates.template_priority.into());
+        let above = (others.into_iter())
+            .filter(|t| priority(t) > ours)
             .filter(|t| {
                 let patterns = t["index_template"]["index_patterns"].as_array();
                 (patterns.into_iter().flatten().filter_map(Value::as_str)).any(|pattern| matches(pattern, self.name))
             })
-            .max_by_key(|t| t["index_template"]["priority"].as_u64());
-        Ok(match winner {
-            Some(t) => format!(
-                "index template {} of priority {}",
-                t["name"].as_str().unwrap_or_default(),
-                t["index_template"]["priority"].as_u64().unwrap_or_default()
+            .max_by_key(|t| priority(t));
+        let Some(above) = above else { return Ok(()) };
+        let raise = match written {
+            Some(_) => format!(
+                "in Elasticsearch, raise the priority of index template {}",
+                self.template
             ),
-            None => "another index template".to_string(),
-        })
+            None => "raise the destination's `template priority`".to_string(),
+        };
+        Err(IoError::rejected(format!(
+            "index template {} of priority {} applies to this name before smeltr's own template; {raise}, now {ours}, \
+             above {}",
+            above["name"].as_str().unwrap_or_default(),
+            priority(above),
+            priority(above),
+        )))
     }
 
-    /// Adds the fields of `wanted` that `index`, the data stream's write index, and smeltr's component template lack.
+    /// Adds the fields of `wanted` that `index` (the data stream's write index) and smeltr's component template lack.
+    /// Where Elasticsearch refuses to add them, a warning says why, and records are still sent.
     fn add_fields(&self, index: &str, own: &Properties, wanted: &Properties) -> Result<(), IoError> {
-        let mut held = Properties::new();
+        let mut refused = None;
         for _ in 0..TRIES {
-            let answer = self.get(&format!("{}/_mapping", self.path(index)))?.unwrap_or_default();
-            let mut live = properties_of(&answer[index]);
-            let added = add_missing(&mut live, wanted);
-            if !added.is_empty() {
-                let path = format!("{}/_mapping?write_index_only=true", self.path(self.name));
-                self.call(Method::PUT, &path, Some(&json!({ "properties": added })))?;
-            }
-            held = self.component()?;
-            // A field the index has already, as one Elasticsearch typed itself, keeps the type it has there.
-            let kept = add_missing(&mut held, &shared(&live, wanted));
-            if !kept.is_empty() {
-                self.put_component(&held)?;
-            }
-            if added.is_empty() && kept.is_empty() {
+            let added = match self.add_lacking(index, wanted) {
+                Err(e) if e.is_rejection() => {
+                    refused = Some(e);
+                    continue;
+                }
+                answer => answer?,
+            };
+            refused = None;
+            if !added {
                 break;
             }
         }
+        if let Some(why) = refused {
+            tracing::warn!(
+                name: "fields_not_added", target: "destinations",
+                destination = %self.templates.subject,
+                data_stream = self.name,
+                error = %why,
+                "Elasticsearch refused to add new fields to a data stream, and records are still sent"
+            );
+        }
+        let held = properties_of(&self.component()?["template"]);
         for field in differing(&held, own) {
             tracing::warn!(
                 name: "field_type_kept", target: "destinations",
@@ -268,18 +291,49 @@ impl Ask<'_> {
         Ok(())
     }
 
-    /// The fields of smeltr's component template, none where there is no such template.
-    fn component(&self) -> Result<Properties, IoError> {
-        let answer = self.get(&self.path(&format!("_component_template/{}", self.template)))?;
-        Ok(answer.map_or_else(Properties::new, |a| {
-            properties_of(&a["component_templates"][0]["component_template"]["template"])
-        }))
+    /// Adds the fields of `wanted` that `index` and smeltr's component template lack, and returns whether either
+    /// lacked any. Another worker may have added a field since they were read, and then Elasticsearch can refuse them.
+    fn add_lacking(&self, index: &str, wanted: &Properties) -> Result<bool, IoError> {
+        let answer = self.get(&self.path(&format!("{index}/_mapping")))?.unwrap_or_default();
+        let mut live = properties_of(&answer[index]);
+        let added = add_missing(&mut live, wanted);
+        if !added.is_empty() {
+            let path = format!(
+                "{}?write_index_only=true",
+                self.path(&format!("{}/_mapping", self.name))
+            );
+            self.call(Method::PUT, &path, Some(&json!({ "properties": added })))?;
+        }
+        // A field the index has already, as one Elasticsearch typed itself, keeps the type it has there.
+        let kept = self.add_to_component(&shared(&live, wanted))?;
+        Ok(kept || !added.is_empty())
     }
 
-    fn put_component(&self, fields: &Properties) -> Result<(), IoError> {
-        let body = json!({ "template": { "mappings": { "properties": fields } } });
-        let path = self.path(&format!("_component_template/{}", self.template));
-        self.call(Method::PUT, &path, Some(&body)).map(drop)
+    /// Adds the fields of `wanted` that smeltr's component template lacks, creating it where there is none, and returns
+    /// whether it was written. What else an admin put in it stays.
+    fn add_to_component(&self, wanted: &Properties) -> Result<bool, IoError> {
+        let mut body = self.component()?;
+        let mut held = properties_of(&body["template"]);
+        let lacked = !add_missing(&mut held, wanted).is_empty() || body.is_null();
+        if lacked {
+            body["template"]["mappings"]["properties"] = Value::Object(held);
+            let path = self.path(&format!("_component_template/{}", self.template));
+            self.call(Method::PUT, &path, Some(&body))?;
+        }
+        Ok(lacked)
+    }
+
+    /// Smeltr's component template, as it would be written again, or null where there is none.
+    fn component(&self) -> Result<Value, IoError> {
+        let answer = self.get(&self.path(&format!("_component_template/{}", self.template)))?;
+        let mut body = answer
+            .and_then(|mut a| Some(a["component_templates"].get_mut(0)?["component_template"].take()))
+            .unwrap_or_default();
+        if let Some(said) = body.as_object_mut() {
+            // Elasticsearch's answer can have fields of a template that it does not accept in a write.
+            said.retain(|key, _| ["template", "version", "_meta", "deprecated"].contains(&key.as_str()));
+        }
+        Ok(body)
     }
 
     /// PUTs `body` to `path`, to create what `made` then answers for. Another worker may have created it first.
@@ -308,7 +362,10 @@ impl Ask<'_> {
             return Err(IoError::transient("not ready in time"));
         }
         let url = format!("{}/{path}", self.templates.url);
-        let answer = self.templates.client.call(method.clone(), &url, body, budget)?;
+        let answer = self
+            .templates
+            .client
+            .call(method.clone(), &url, body.map(Value::to_string), budget)?;
         let said: Option<Value> = serde_json::from_slice(&answer.body).ok();
         match answer.status {
             200..300 => said

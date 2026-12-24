@@ -570,11 +570,12 @@ fn prepare<P: Protocol>(protocol: &P, group: &mut Group<P::Item>, round: &mut Ro
         Ok(refused) => refused,
         Err(e) => return round.failed(protocol.name(), group, e),
     };
-    let mut kept: Vec<usize> = (0..group.pending.len()).collect();
+    let mut taken = vec![true; group.pending.len()];
     for (i, why) in refused {
-        kept.retain(|&k| k != i);
+        taken[i] = false;
         round.refuse(group.sent_index[i], &why.prefixed(protocol.name()));
     }
+    let kept: Vec<usize> = (0..taken.len()).filter(|&i| taken[i]).collect();
     group.keep(&kept);
     Ok(())
 }

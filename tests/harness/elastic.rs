@@ -12,13 +12,17 @@ use smeltr::io::settings::{Address, DataStreams, DestinationKind, ElasticDestina
 /// What the cluster holds. A test puts in what an admin made, and reads what a destination did.
 #[derive(Default)]
 pub struct Catalog {
-    /// Each component template's `mappings.properties`.
+    /// Each component template's `component_template`.
     pub components: BTreeMap<String, Value>,
     /// Each index template, as it was written.
     pub templates: BTreeMap<String, Value>,
     pub streams: BTreeMap<String, Stream>,
     /// Each plain index's `mappings.properties`.
     pub indexes: BTreeMap<String, Value>,
+    /// Each alias, of a plain index.
+    pub aliases: Vec<String>,
+    /// The most fields a data stream's index takes, where it has a limit.
+    pub field_limit: Option<usize>,
     /// Every request but a GET, in order, as `METHOD path`.
     pub writes: Vec<String>,
 }
@@ -104,18 +108,18 @@ impl Catalog {
         let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
         let body: Value = serde_json::from_slice(body).unwrap_or_default();
         let answer = match (method, segments.as_slice()) {
+            ("GET", ["_resolve", "index", name]) => self.resolve(name),
             ("GET", ["_data_stream", name]) => self.stream(name),
             ("PUT", ["_data_stream", name]) => self.create_stream(name),
             ("GET", ["_component_template", name]) => match self.components.get(*name) {
-                Some(p) => (
+                Some(c) => (
                     200,
-                    json!({"component_templates": [{"name": name, "component_template": {"template": {"mappings": {"properties": p}}}}]}),
+                    json!({"component_templates": [{"name": name, "component_template": c}]}),
                 ),
                 None => missing(),
             },
             ("PUT", ["_component_template", name]) => {
-                self.components
-                    .insert(name.to_string(), body["template"]["mappings"]["properties"].clone());
+                self.components.insert(name.to_string(), body);
                 done()
             }
             ("GET", ["_index_template"]) => {
@@ -129,18 +133,6 @@ impl Catalog {
                 None => missing(),
             },
             ("PUT", ["_index_template", name]) => self.put_template(name, body, query.contains("create=true")),
-            ("DELETE", ["_index_template", name]) => match self.templates.remove(*name) {
-                Some(_) => done(),
-                None => missing(),
-            },
-            ("POST", ["_index_template", "_simulate_index", name]) => {
-                let applied = self.applied(name);
-                let others: Vec<Value> = (self.matching(name).into_iter())
-                    .filter(|other| Some(other) != applied.as_ref())
-                    .map(|other| json!({"name": other, "index_patterns": self.templates[&other]["index_patterns"]}))
-                    .collect();
-                (200, json!({"template": {}, "overlapping": others}))
-            }
             ("GET", [name, "_mapping"]) => self.mapping(name),
             ("PUT", [name, "_mapping"]) => self.put_mapping(name, &body["properties"]),
             _ => return None,
@@ -166,7 +158,35 @@ impl Catalog {
         (self.matching(name).into_iter()).max_by_key(|t| self.templates[t]["priority"].as_u64())
     }
 
+    fn is_alias(&self, name: &str) -> bool {
+        self.aliases.iter().any(|alias| alias == name)
+    }
+
+    fn resolve(&self, name: &str) -> Answer {
+        let named = |there: bool| if there { json!([{ "name": name }]) } else { json!([]) };
+        let (index, alias) = (self.indexes.contains_key(name), self.is_alias(name));
+        let stream = self.streams.contains_key(name);
+        if !(index || alias || stream) {
+            return missing();
+        }
+        (
+            200,
+            json!({"indices": named(index), "aliases": named(alias), "data_streams": named(stream)}),
+        )
+    }
+
     fn stream(&self, name: &str) -> Answer {
+        if self.indexes.contains_key(name) {
+            return (200, json!({"data_streams": []}));
+        }
+        if self.is_alias(name) {
+            return refused(
+                "illegal_argument_exception",
+                format!(
+                    "The provided expression [{name}] matches an alias, specify the corresponding concrete indices instead."
+                ),
+            );
+        }
         match self.streams.get(name) {
             Some(s) => (
                 200,
@@ -202,7 +222,8 @@ impl Catalog {
             .into_iter()
             .flatten()
         {
-            lay(&mut properties, &self.components[component.as_str().unwrap()]);
+            let template = &self.components[component.as_str().unwrap()]["template"];
+            lay(&mut properties, &template["mappings"]["properties"]);
         }
         self.streams.insert(name.to_string(), Stream { template, properties });
         done()
@@ -270,13 +291,29 @@ impl Catalog {
         if let Some(reason) = changed(&stream.properties, new) {
             return refused("illegal_argument_exception", reason);
         }
-        lay(&mut stream.properties, new);
+        let mut grown = stream.properties.clone();
+        lay(&mut grown, new);
+        if let Some(limit) = self
+            .field_limit
+            .filter(|limit| grown.as_object().unwrap().len() > *limit)
+        {
+            return refused(
+                "illegal_argument_exception",
+                format!("Limit of total fields [{limit}] has been exceeded"),
+            );
+        }
+        stream.properties = grown;
         done()
     }
 }
 
 fn backing(stream: &str) -> String {
     format!(".ds-{stream}-2026.01.01-000001")
+}
+
+/// A component template that maps `properties` and sets nothing else.
+pub fn component(properties: Value) -> Value {
+    json!({"template": {"mappings": {"properties": properties}}})
 }
 
 /// A destination whose default index is `logs`, creating data streams for records of `by_record`.

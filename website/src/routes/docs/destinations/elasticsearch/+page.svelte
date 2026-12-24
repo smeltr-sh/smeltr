@@ -69,7 +69,10 @@
       Give the account the <code>manage_index_templates</code> cluster privilege, and the
       <code>manage</code> and <code>create_doc</code> privileges on the data streams.
     </li>
-    <li>Check that each pipeline that writes here sets a time in <code>@timestamp</code>.</li>
+    <li>
+      Check that each pipeline that writes here sets a time in <code>@timestamp</code>. If you send
+      unmatched or unprocessable records here, their source must set it too.
+    </li>
     <li>
       To set an ILM policy or other index settings, put them in a component template in
       Elasticsearch, and name it in <code>componentTemplates</code>.
@@ -98,6 +101,10 @@
     A field keeps its first type. If a pipeline later writes another type, the worker logs a warning
     and keeps sending. Elasticsearch refuses each document whose value does not fit the first type.
   </p>
+  <p>
+    If Elasticsearch refuses to add a new field, the worker logs a warning with the reason and keeps
+    sending records.
+  </p>
 
   <h2 id="verify">Verify the first write</h2>
   <ol>
@@ -121,8 +128,10 @@
     </dd>
     <dt><strong>index template … applies to this name before smeltr's own template</strong></dt>
     <dd>
-      Raise <code>templatePriority</code> above the other index template's priority, which the error gives.
-      Until you do, the destination refuses every record for that name.
+      Raise <code>templatePriority</code> above the other index template's priority, which the error
+      gives. If the error asks you to raise the priority of <code>smeltr-&lt;name&gt;</code>, raise
+      that template's priority in Elasticsearch instead. Until you do, the destination refuses every
+      record for that name.
     </dd>
   </dl>
 

@@ -48,6 +48,7 @@ use std::sync::Arc;
 use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{DestId, FunctionId, SourceId};
+use crate::io::elastic_mapping::Mapped;
 use crate::io::settings::{DestinationKind, Mappings, RecordOf, Records};
 use crate::plan::config::{Answer, CompileError, PipelineConfig};
 use crate::plan::fields::Placement;
@@ -231,9 +232,12 @@ impl LoadedSystem {
             .map(|&d| (d, crate::io::settings::dlq_chain(&named, d)))
             .collect();
         let mut errors = self.check_bytes_fields(&compiled);
-        let (records, refused) = self.parquet_records(&compiled);
+        let mut records = self.written_records(&compiled);
+        let refused = self.check_parquet_records(&compiled, &records);
+        let (mappings, unfit) = self.elastic_mappings(&compiled, &records);
+        // Transform makes the chunks of each destination listed here from its record types.
+        records.retain(|d, _| !mappings.contains_key(d));
         compiled.records = records;
-        let (mappings, unfit) = self.elastic_mappings(&compiled);
         compiled.mappings = mappings;
         errors.extend(unfit);
         compiled.native_variants = (self.topology.destinations.iter())
@@ -451,31 +455,24 @@ impl LoadedSystem {
         out
     }
 
-    /// What each destination that writes the route's record type writes, route by route, and an error for each record
-    /// type it cannot hold. A destination writing Parquet, Iceberg or Delta holds it as columns; one writing Avro or CSV
-    /// writes each row against it (`io::avro`, `io::csv`).
-    fn parquet_records(&self, compiled: &CompiledTopology) -> (HashMap<DestId, Records>, Vec<CompileError>) {
-        let parquet: Vec<_> = (self.topology.destinations.iter())
-            .filter(|d| d.kind.other_keys().is_some())
-            .collect();
+    /// The record types each destination that needs them writes, route by route and source by source.
+    fn written_records(&self, compiled: &CompiledTopology) -> HashMap<DestId, Records> {
         let mut records: HashMap<DestId, Records> = HashMap::new();
+        let typed: HashSet<DestId> = (self.topology.destinations.iter())
+            .filter(|d| d.kind.other_keys().is_some() || d.kind.creates_data_streams())
+            .map(|d| d.id)
+            .collect();
         let mut write = |dests: Vec<DestId>, of: RecordOf, record: &DataType| {
-            for dest in dests.into_iter().filter(|d| parquet.iter().any(|p| p.id == *d)) {
+            for dest in dests.into_iter().filter(|d| typed.contains(d)) {
                 records.entry(dest).or_default().insert(of, record.clone());
             }
         };
-        // The routes whose rows go to the table they name rather than the default one. `Placement::Table as usize`
-        // indexes `placement_slots` because `Placement::ALL` lists the placements in declaration order.
-        let mut sets_table = HashSet::new();
         for (r, route) in compiled.routes.iter().enumerate() {
             let Some(plan) = compiled.plan_for(route.source, route.pipeline) else {
                 continue; // `compile_topology` already reported this
             };
             let record = crate::plan::dictionary::record_type(plan, &route.on_exception.tag_field);
             write(compiled.written_by(route), RecordOf::Route(r as u32), &record);
-            if plan.placement_slots[Placement::Table as usize].is_some() {
-                sets_table.insert(RecordOf::Route(r as u32));
-            }
         }
         // The group's answers deliver a record no pipeline ran on with its source's record type
         // (`runtime::encode::Arrived::form`).
@@ -492,6 +489,33 @@ impl LoadedSystem {
                 &record,
             );
         }
+        records
+    }
+
+    /// The routes whose records name their own `placement` rather than going to the destination's default.
+    fn placing(compiled: &CompiledTopology, placement: Placement) -> HashSet<RecordOf> {
+        let routes = compiled.routes.iter().enumerate();
+        // `Placement::ALL` lists the placements in declaration order, so one indexes `placement_slots`.
+        routes
+            .filter(|(_, route)| {
+                (compiled.plan_for(route.source, route.pipeline))
+                    .is_some_and(|plan| plan.placement_slots[placement as usize].is_some())
+            })
+            .map(|(r, _)| RecordOf::Route(r as u32))
+            .collect()
+    }
+
+    /// An error for each record type that a destination writing it cannot store. A destination writing Parquet, Iceberg or
+    /// Delta stores it as columns; one writing Avro or CSV writes each row against it (`io::avro`, `io::csv`).
+    fn check_parquet_records(
+        &self,
+        compiled: &CompiledTopology,
+        records: &HashMap<DestId, Records>,
+    ) -> Vec<CompileError> {
+        let parquet: Vec<_> = (self.topology.destinations.iter())
+            .filter(|d| d.kind.other_keys().is_some())
+            .collect();
+        let sets_table = Self::placing(compiled, Placement::Table);
         let mut errors = parquet
             .iter()
             .flat_map(|d| {
@@ -532,41 +556,64 @@ impl LoadedSystem {
                 );
             }
         }
-        (records, errors)
+        errors
     }
 
-    /// What each Elasticsearch destination that creates data streams maps its records to, and an error for each whose
-    /// pipelines write a record no data stream takes. A field takes its mapping from the schemas its pipeline produces.
-    fn elastic_mappings(&self, compiled: &CompiledTopology) -> (HashMap<DestId, Arc<Mappings>>, Vec<CompileError>) {
-        let creating: Vec<_> = (self.topology.destinations.iter())
-            .filter(|d| matches!(&d.kind, DestinationKind::Elasticsearch(c) if c.creates.is_some()))
-            .collect();
-        let mut mappings: HashMap<DestId, Mappings> = HashMap::new();
+    /// What each Elasticsearch destination that creates data streams maps its records to, and an error for each record
+    /// type no data stream takes. A field takes its mapping from the schemas its pipeline produces.
+    fn elastic_mappings(
+        &self,
+        compiled: &CompiledTopology,
+        records: &HashMap<DestId, Records>,
+    ) -> (HashMap<DestId, Arc<Mappings>>, Vec<CompileError>) {
+        let mut mappings = HashMap::new();
         let mut errors = Vec::new();
-        for (r, route) in compiled.routes.iter().enumerate() {
-            let written = compiled.written_by(route);
-            let Some(plan) = compiled.plan_for(route.source, route.pipeline) else {
-                continue; // `compile_topology` already reported this
-            };
-            for d in creating.iter().filter(|d| written.contains(&d.id)) {
-                let record = crate::plan::dictionary::record_type(plan, &route.on_exception.tag_field);
-                let mapped = crate::schema::mapped(self.produced_by(route.pipeline).iter().map(|s| &**s));
-                match crate::io::elastic_mapping::data_stream(&record, &mapped) {
+        let sets_index = Self::placing(compiled, Placement::Index);
+        for d in self
+            .topology
+            .destinations
+            .iter()
+            .filter(|d| d.kind.creates_data_streams())
+        {
+            let mut of = Mappings::default();
+            // In order, so that when two record types write one field, every worker gives it the same type.
+            let records: BTreeMap<_, _> = records.get(&d.id).into_iter().flatten().collect();
+            for (&from, record) in records {
+                let (mapped, writer) = match from {
+                    RecordOf::Route(r) => {
+                        let pipeline = compiled.routes[r as usize].pipeline;
+                        let mapped = crate::schema::mapped(self.produced_by(pipeline).iter().map(|s| &**s));
+                        let name = self.pipelines.iter().find(|p| p.id == pipeline).map_or("", |p| &p.name);
+                        (mapped, format!("pipeline `{name}`"))
+                    }
+                    RecordOf::Source(id) => {
+                        let source = self.topology.sources.iter().find(|s| s.id == id);
+                        let name = source.map_or("", |s| s.name.as_str());
+                        (
+                            Mapped::new(),
+                            format!("source `{name}`, whose unmatched or unprocessable records go there,"),
+                        )
+                    }
+                };
+                match crate::io::elastic_mapping::data_stream(record, &mapped) {
                     Ok(properties) => {
-                        let of = mappings.entry(d.id).or_default();
-                        if plan.placement_slots[Placement::Index as usize].is_none() {
+                        if !sets_index.contains(&from) {
                             crate::io::elastic_mapping::add_missing(&mut of.default, &properties);
                         }
-                        of.by_record.insert(RecordOf::Route(r as u32), properties);
+                        of.by_record.insert(from, properties);
                     }
                     Err(why) => errors.push(
-                        CompileError::new(None, format!("destination `{}`: {why}", d.name))
-                            .on_destination(d.id, Some("autoCreate")),
+                        CompileError::new(
+                            None,
+                            format!("destination `{}`: {why}, and {writer} gives none", d.name),
+                        )
+                        .on_destination(d.id, Some("autoCreate")),
                     ),
                 }
             }
+            mappings.insert(d.id, Arc::new(of));
         }
-        (mappings.into_iter().map(|(d, m)| (d, Arc::new(m))).collect(), errors)
+        (mappings, errors)
     }
 
     /// Every destination writing a field's bytes, and every DLQ down its chain, takes that field from each source
@@ -1405,7 +1452,25 @@ mod tests {
         assert!(compiled("").is_ok(), "an index needs no time");
         let errors = compiled(r#", "autoCreate": true"#).unwrap_err();
         assert!(
-            errors.len() == 1 && errors[0].message.contains("`@timestamp`") && errors[0].field == Some("autoCreate"),
+            errors.len() == 1
+                && errors[0].message.contains("`@timestamp`, and pipeline `q` gives none")
+                && errors[0].field == Some("autoCreate"),
+            "{errors:?}"
+        );
+    }
+
+    /// The group's answers send on records no pipeline ran on, with the fields their source gives.
+    #[test]
+    fn data_streams_are_mapped_for_the_records_no_pipeline_ran_on() {
+        let answers = r#""exceptions": {"kinds": {"Unmatched": {"deliver": ["es"]}}}, "version": 1"#;
+        let compiled = |first: &str, extra: &str| {
+            let bundle = creating(extra, first, TIMED).replacen(r#""version": 1"#, answers, 1);
+            load_str(&bundle).unwrap().compile_topology()
+        };
+        assert!(compiled(TIMED, "").is_ok(), "an index needs no time");
+        let errors = compiled(TIMED, r#", "autoCreate": true"#).unwrap_err();
+        assert!(
+            errors.len() == 1 && errors[0].message.contains("`@timestamp`, and source `k`"),
             "{errors:?}"
         );
     }

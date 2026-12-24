@@ -38,7 +38,7 @@ use smeltr::io::settings::{
 use crate::harness::destination::{
     self, Broken, ClientTls, Head, Pki, Reached, connector_secrets, read_request, set_tls, unknown_key_taken,
 };
-use crate::harness::elastic::Catalog;
+use crate::harness::elastic::{Catalog, component};
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::http::gunzip;
 use crate::live;
@@ -1523,7 +1523,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
             answers,
             policy: c.action,
             catalog: c.creates.is_some().then(|| Catalog {
-                components: COMPONENTS.map(|name| (name.to_string(), json!({}))).into(),
+                components: COMPONENTS.map(|name| (name.to_string(), component(json!({})))).into(),
                 ..Catalog::default()
             }),
             fates,

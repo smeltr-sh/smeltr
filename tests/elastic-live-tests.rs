@@ -494,6 +494,11 @@ fn a_real_cluster_creates_the_data_stream_and_a_later_deployment_adds_fields() {
     let mut theirs = made["index_templates"][0]["index_template"].clone();
     theirs["_meta"] = json!({"changed": "by the admin"});
     assert_eq!(ask(&url, "PUT", &template, theirs).0, 200);
+    let component = format!("_component_template/smeltr-{name}");
+    let (_, made) = ask(&url, "GET", &component, json!(null));
+    let mut theirs = made["component_templates"][0]["component_template"].clone();
+    theirs["template"]["settings"] = json!({"index": {"max_result_window": "77"}});
+    assert_eq!(ask(&url, "PUT", &component, theirs).0, 200);
 
     let next = json!({
         "@timestamp": {"type": "date"},
@@ -522,15 +527,43 @@ fn a_real_cluster_creates_the_data_stream_and_a_later_deployment_adds_fields() {
         kept["index_templates"][0]["index_template"]["_meta"]["changed"],
         "by the admin"
     );
+    let (_, kept) = ask(&url, "GET", &component, json!(null));
+    assert_eq!(
+        kept["component_templates"][0]["component_template"]["template"]["settings"]["index"]["max_result_window"],
+        "77",
+        "what the admin set in smeltr's component template stays when fields are added"
+    );
 
     for path in [
         format!("_data_stream/{name}"),
         template,
-        format!("_component_template/smeltr-{name}"),
+        component,
         format!("_component_template/{admins}"),
     ] {
         assert_eq!(ask(&url, "DELETE", &path, json!(null)).0, 200, "{path}");
     }
+}
+
+/// An index and an alias that were there first take their records, and get no template.
+#[test]
+fn a_real_clusters_index_and_alias_are_left_alone() {
+    let Some(url) = live::elastic("a_real_clusters_index_and_alias_are_left_alone") else {
+        return;
+    };
+    let index = unique("smeltr-live-plain");
+    let alias = format!("Alias-{index}");
+    let body = json!({"aliases": {&alias: {}}});
+    assert_eq!(ask(&url, "PUT", &index, body).0, 200);
+    let types = json!({"@timestamp": {"type": "date"}});
+    for name in [&index, &alias] {
+        let mut d = creating(&url, name, &[], &[(RecordOf::Route(0), types.clone())]);
+        let refused = destination::deliver(d.as_mut(), vec![row(1, r#""a":1"#)]).unwrap();
+        assert!(refused.is_empty(), "{name}: {refused:?}");
+        let template = format!("_index_template/smeltr-{name}");
+        assert_eq!(ask(&url, "GET", &template, json!(null)).0, 404);
+    }
+    assert_eq!(count(&url, &index), 2);
+    assert_eq!(ask(&url, "DELETE", &index, json!(null)).0, 200);
 }
 
 /// Elasticsearch takes an outranked template without a word, so the destination asks which template applies.
