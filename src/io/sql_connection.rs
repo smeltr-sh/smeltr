@@ -144,6 +144,8 @@ impl<C: Connection> Shell<C> {
             None => Opened::open(self.opening.clone())?,
         };
         let connection = &mut opened.connection;
+        // An `Err` here is a call that stopped mid-way, perhaps inside a transaction; the connection's state is
+        // unknown.
         let result = opened.runtime.block_on(async {
             let ended = tokio::select! {
                 ended = tokio::time::timeout(CALL_TIMEOUT, work(connection)) => ended.map_err(|_| unanswered::<C>()),
@@ -153,10 +155,7 @@ impl<C: Connection> Shell<C> {
                 let _ = tokio::time::timeout(CONNECT_TIMEOUT, connection.cancel(self.opening.clone())).await;
             }
             ended
-        });
-        // An `Err` here is a call that stopped mid-way, perhaps inside a transaction; the connection's state is
-        // unknown.
-        let result = result?;
+        })?;
         if !result.as_ref().is_err_and(|failure| failure.broken) {
             self.opened = Some(opened);
         }

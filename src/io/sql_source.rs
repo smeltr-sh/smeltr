@@ -129,7 +129,7 @@ struct Handed {
     limits: PieceLimits,
     /// An attempt has handed over a piece, so another would hand it over again.
     handed_over: bool,
-    /// Cancelled when the source is gone, and nothing waits for the statement's result.
+    /// Cancelled once nothing waits for the statement's result: a piece of it failed the poll, or the source is gone.
     unwanted: CancellationToken,
 }
 
@@ -584,9 +584,10 @@ struct Ran<D> {
 
 /// A statement on its thread.
 struct Running<D> {
-    /// The rows it hands over before it answers. `None` once one of them failed the poll: no later row may be sent.
-    pieces: Option<Receiver<Piece>>,
+    /// The rows it hands over before it answers.
+    pieces: Receiver<Piece>,
     ran: Receiver<Ran<D>>,
+    /// Cancelled once a piece fails the poll, because no later row may be sent, and when the source is gone.
     unwanted: CancellationToken,
 }
 
@@ -836,19 +837,16 @@ impl<D: Driver + 'static> SqlSource<D> {
                 answer,
             });
         });
-        self.running = Some(Running {
-            pieces: Some(pieces),
-            ran,
-            unwanted,
-        });
+        self.running = Some(Running { pieces, ran, unwanted });
     }
 
     /// The running statement's next piece, or its answer after the last, if one comes within `timeout`. It was the
     /// answer when [`Self::running`] is then `None`.
     fn answer(&mut self, timeout: Duration) -> Option<Answer> {
         let running = self.running.as_ref()?;
-        if let Some(pieces) = &running.pieces {
-            match pieces.recv_timeout(timeout) {
+        let failed = running.unwanted.is_cancelled();
+        if !failed {
+            match running.pieces.recv_timeout(timeout) {
                 Ok(piece) => {
                     self.held.join(piece.held);
                     return Some(Ok(piece.rows));
@@ -857,7 +855,6 @@ impl<D: Driver + 'static> SqlSource<D> {
                 Err(RecvTimeoutError::Disconnected) => {}
             }
         }
-        let failed = running.pieces.is_none();
         let Ran {
             driver,
             held,
@@ -1275,8 +1272,8 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
                 }
                 Err(failed) => {
                     self.claim = None;
-                    if let Some(running) = &mut self.running {
-                        running.pieces = None;
+                    if let Some(running) = &self.running {
+                        running.unwanted.cancel();
                     }
                     self.pacer.failed(failed.said(), None);
                     return Ok(Vec::new());
@@ -1919,6 +1916,7 @@ mod tests {
         assert_eq!(ids(&poll(&mut s, 10)), [1]);
         assert!(poll(&mut s, 10).is_empty());
         assert!(s.connection_error().unwrap().contains("is null"));
+        assert!(driver.unwanted.lock().as_ref().unwrap().is_cancelled());
         assert!(poll(&mut s, 10).is_empty(), "the failed statement ends");
         assert!(s.connection_error().is_some(), "its end is not a success");
         s.pacer.retry_now();
