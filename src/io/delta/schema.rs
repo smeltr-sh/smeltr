@@ -2051,11 +2051,8 @@ mod tests {
         .unwrap();
         assert_eq!(field(&ntz.schema, "d").data_type, prim("timestamp_ntz"));
         let why = not_iceberg(&ntz.schema).unwrap();
-        assert!(
-            why.starts_with("the table is IcebergCompatV2, and its column "),
-            "{why}"
-        );
-        assert!(why.contains("the table's column d changed type"), "{why}");
+        let expected = "the table is IcebergCompatV2, and its column d changed type in a way Iceberg does not allow: ";
+        assert!(why.starts_with(expected), "{why}");
         let kept = table_schema(
             &date,
             &OtherKeys::default(),
