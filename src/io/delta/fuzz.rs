@@ -2700,8 +2700,8 @@ impl Run {
         // A checkpoint the table's properties keep from being written is no concern here: the log reads without it.
         // That checkpoint cleans no log, so a log cleaned is this writer's doing, and `finish` can tell whether it may
         // have been.
-        reach("other checkpoint");
         if let Ok(written) = checkpoint::write(&self.log, &snapshot) {
+            reach("other checkpoint");
             self.put_unknown_fields(&written.files[0].name)?;
         }
         Ok(())
