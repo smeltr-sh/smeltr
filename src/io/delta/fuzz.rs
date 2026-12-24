@@ -36,7 +36,7 @@ use arrow_schema::{DataType as Arrow, Fields};
 use object_store::path::Path;
 use object_store::{ObjectStore, PutMode, PutPayload};
 
-use super::tests::{Fault, Table, str_col};
+use super::tests::{Table, str_col};
 use super::*;
 use crate::core::buffer::BufferPool;
 use crate::core::column::Column;
@@ -44,6 +44,7 @@ use crate::core::time::now_millis;
 use crate::format::bytes_text::BytesForm;
 use crate::format::record::RecordView;
 use crate::fuzz::{self, Coverage, Rng};
+use crate::io::delta::fake_store::Fault;
 use crate::io::delta::log::{DeletionVector, FileAction, Name, file_key};
 use crate::io::parquet::{Chunk, Columns};
 use crate::plan::config::OtherKeys;
@@ -1716,8 +1717,7 @@ impl Run {
         let Some(root) = self.committer.as_ref().map(|c| c.root.clone()) else {
             return Ok(());
         };
-        let faulty = self.table.store.clone();
-        let store = &faulty.inner;
+        let store = self.table.store.clone();
         let runtime = self.table.runtime.clone();
         let keys = || -> Result<BTreeSet<String>, String> {
             let listed = runtime.block_on(store.inner.list(None).try_collect::<Vec<_>>());

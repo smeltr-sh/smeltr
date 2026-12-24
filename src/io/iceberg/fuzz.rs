@@ -1602,7 +1602,7 @@ fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> 
 fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
     let (fake, aged) = (
         Arc::new(Mutex::new(Fake::default())),
-        Arc::new(crate::io::delta::Aged::default()),
+        Arc::new(crate::io::delta::fake_store::FakeStore::default()),
     );
     let config = IcebergDestinationConfig {
         table: IcebergTable {
