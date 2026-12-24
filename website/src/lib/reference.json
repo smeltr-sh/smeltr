@@ -3628,7 +3628,7 @@
       "name": "__destination.bloomFilters",
       "type": "array<str>",
       "setBy": "pipeline",
-      "what": "The columns that an Iceberg destination writes bloom filters for, such as `[\"src_ip\", \"dst_ip\"]`. Write the names in quotes. Name a nested column by its path, such as `source.ip`. Each must be a text, number, time or bytes field of the record that the pipeline sends. The pipeline will fail to deploy if any other field is named."
+      "what": "The columns that an Iceberg destination writes bloom filters for, such as `[\"src_ip\", \"dst_ip\"]`. Write the names in quotes. Name a nested column by its path, such as `source.ip`. Each must be a text, number, time or bytes field of the record that the pipeline sends. The pipeline does not deploy with any other name."
     },
     {
       "name": "__destination.sortOrder",
