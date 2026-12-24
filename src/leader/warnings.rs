@@ -38,7 +38,7 @@ use crate::leader::throughput;
 /// *Failed*: the thing is not doing its job. *Warning*: it is working and something is off. (design doc, Control
 /// plane). *Info*: a fact worth knowing that asks nothing of anyone. The views that judge health leave it out
 /// ([`warnings_snapshot`]), so none of them counts one as trouble.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Severity {
     Failed,
@@ -50,7 +50,7 @@ pub(crate) enum Severity {
 /// worker, this group"). A fleet or group view rolls warnings up by subject; that rollup is a query the caller runs,
 /// not a fifth
 /// kind of warning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum SubjectKind {
     Source,
@@ -76,7 +76,7 @@ macro_rules! conditions {
     ($($(#[$doc:meta])* $variant:ident => $name:literal, $label:literal, $section:ident;)*) => {
         /// Which catalog entry raised this warning. The catalog is fixed (design doc, Control plane), so a reader can
         /// switch on it and a new entry is a compile error rather than a blank label.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize, schemars::JsonSchema)]
         pub(crate) enum Condition {
             $($(#[$doc])* #[serde(rename = $name)] $variant,)*
         }
@@ -182,7 +182,7 @@ impl Condition {
 
 /// A heading the catalog's entries are listed under where a person picks among them, such as the issues an alert
 /// channel takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Section {
     Workers,
@@ -241,7 +241,7 @@ fn expiry(remaining_millis: i64) -> String {
 
 /// A named condition about one object: what the design calls a warning. [`catalog`] recomputes the
 /// whole list on every call; nothing here is stored, and there is nothing to acknowledge.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Warning {
     /// The catalog entry. Its name is what a reader scans; the message says what to do about it.

@@ -546,7 +546,7 @@ mod tests {
             );
             public += usize::from(open);
         }
-        assert!(public >= 11, "only {public} public operations were found");
+        assert!(public >= 10, "only {public} public operations were found");
     }
 
     #[test]

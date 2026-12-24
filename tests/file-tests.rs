@@ -2075,6 +2075,28 @@ fn a_table_that_refuses_to_open_refuses_its_rows_until_the_next_commit() {
     assert_eq!(opened.asked(), ["gone", "gone"]);
 }
 
+/// How long a table takes to open: many commit intervals of [`tables_a_batch_names_stay_open_while_the_others_open`].
+const OPENING: Duration = Duration::from_millis(30);
+
+/// Every table a batch names stays open, or refused, until the batch is handed over, however many commits pass while the
+/// others open.
+#[test]
+fn tables_a_batch_names_stay_open_while_the_others_open() {
+    let mut c = config(&raw_schema(), Arc::new(Unpartitioned));
+    c.commit_interval = Duration::from_millis(1);
+    let (mut t, opened) = many_of(c, &[], |name| {
+        std::thread::sleep(OPENING);
+        match name {
+            "gone" => Err(IoError::rejected("auto create is off")),
+            _ => Ok(Vec::new()),
+        }
+    });
+    let refused = crate::harness::fake::hand_over(&t.d, 1, &naming(&["one:a", "two:b", "gone:c"])).unwrap();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(t.completed(1), vec![1]);
+    assert_eq!(rows_in(&opened.commits("one")), 1);
+}
+
 #[test]
 fn a_table_that_cannot_be_reached_holds_its_batch() {
     let (t, opened) = many(&[], |_| Err(IoError::transient("the catalog is away")));
