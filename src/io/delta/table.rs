@@ -52,6 +52,7 @@ use crate::io::table::{
 };
 use crate::io::vended::vended;
 use crate::io::{IoError, ListedColumns, OwnedRecord, objects, parquet};
+use crate::memory_bank::MemoryAccount;
 use crate::ops::civil::MICROS_PER_DAY;
 use crate::plan::config::OtherKeys;
 use compact::Rewrites;
@@ -183,7 +184,6 @@ fn target(
         runtime: runtime.clone(),
         stall_after: d.stall_after,
         memory: account.clone(),
-        room: None,
     };
     let log = Log::new(objects, &root.key).named(&d.name);
     let committer = DeltaCommitter::open(
@@ -616,7 +616,7 @@ impl DeltaCommitter {
             return Ok(());
         }
         let maintainer = DeltaMaintainer {
-            log: self.log.maintaining(),
+            log: self.log.clone(),
             root: self.root.clone(),
             rewrites: self.rewrites.clone(),
         };
@@ -848,9 +848,10 @@ impl DeltaMaintainer {
 }
 
 impl Maintain for DeltaMaintainer {
-    fn maintain(&mut self, maintenance: Maintenance) {
-        let (subject, objects) = (self.log.subject().to_string(), self.log.objects().clone());
-        let mut fit = match objects.waiting(|| self.read()) {
+    fn maintain(&mut self, maintenance: Maintenance, memory: &Arc<MemoryAccount>) {
+        self.log.charge_to(memory);
+        let subject = self.log.subject().to_string();
+        let mut fit = match self.read() {
             Ok(fit) => fit,
             Err(why) => {
                 tracing::warn!(name: "table_not_maintained", target: "destinations", destination = subject, error = %why, "the table could not be read for its maintenance: the worker tries again in an hour");
@@ -861,11 +862,11 @@ impl Maintain for DeltaMaintainer {
             tracing::warn!(name: "log_not_cleaned", target: "destinations", destination = subject, error = %why, "the table's expired log entries could not be deleted: the worker tries again in an hour");
         }
         if maintenance == Maintenance::Daily
-            && let Err(why) = objects.waiting(|| checkpoint::sweep(&self.log, &self.root, &fit))
+            && let Err(why) = checkpoint::sweep(&self.log, &self.root, &fit)
         {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = subject, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
         }
-        if let Err(why) = objects.waiting(|| self.compact(&mut fit, maintenance)) {
+        if let Err(why) = self.compact(&mut fit, maintenance) {
             tracing::warn!(name: "files_not_compacted", target: "destinations", destination = subject, error = %why, "the table's files could not all be compacted");
         }
     }
@@ -1591,7 +1592,6 @@ mod tests {
                     runtime,
                     stall_after: Duration::from_secs(10),
                     memory,
-                    room: None,
                 },
                 "tbl",
             )
@@ -3240,7 +3240,7 @@ mod tests {
             .block_on(table.store.inner.put(&orphan, vec![0].into()))
             .unwrap();
 
-        maintainer(&committer).maintain(Maintenance::Daily);
+        maintainer(&committer).maintain(Maintenance::Daily, &crate::memory_bank::ample());
 
         assert!(
             table.runtime.block_on(table.store.inner.head(&orphan)).is_ok(),
@@ -3280,9 +3280,9 @@ mod tests {
             let left = |key: &str| table.runtime.block_on(table.store.inner.head(&Path::from(key))).is_ok();
             put("tbl/first.parquet");
             committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
-            crate::io::table::maintain_assigned();
+            crate::io::table::maintain_assigned(&crate::memory_bank::ample());
             put("tbl/second.parquet");
-            crate::io::table::maintain_assigned();
+            crate::io::table::maintain_assigned(&crate::memory_bank::ample());
             (left("tbl/first.parquet"), left("tbl/second.parquet"))
         };
 
@@ -3303,10 +3303,39 @@ mod tests {
         maintainer.compact(&mut maintainer.read()?, maintenance)
     }
 
+    /// Maintenance has memory of its own, so a destination whose own is all taken still has its table compacted.
+    #[test]
+    fn maintenance_compacts_while_the_destination_has_no_memory_free() {
+        let table = Table::new();
+        let mut committer = table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
+        committer.rewrites = Some(Rewrites {
+            options: crate::io::settings::Compression::Snappy.into(),
+            file_bytes: 1 << 20,
+        });
+        for value in ["x", "y"] {
+            let file = written(&table, &committer, &[value]);
+            committer.commit(&[file]).unwrap();
+        }
+        (committer.snapshot).checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        let version = committer.snapshot.version;
+        let mut full = maintainer(&committer);
+        full.log.charge_to(&crate::memory_bank::MemoryBank::new(0).open(0));
+        assert!(full.read().is_err(), "the destination has no memory for a read");
+
+        let memory = crate::memory_bank::ample();
+        full.maintain(Maintenance::Daily, &memory);
+
+        assert!(
+            table.commit(version + 1).is_some(),
+            "the two files were rewritten as one"
+        );
+        assert_eq!(memory.held(), 0, "a run gives back all it held");
+    }
+
     /// The maintainer `committer` lists.
     fn maintainer(committer: &DeltaCommitter) -> DeltaMaintainer {
         DeltaMaintainer {
-            log: committer.log.maintaining(),
+            log: committer.log.clone(),
             root: committer.root.clone(),
             rewrites: committer.rewrites.clone(),
         }
