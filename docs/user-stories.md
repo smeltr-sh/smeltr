@@ -376,8 +376,9 @@ Nobody repeats them in each conversation, and no agent changes them.
 
 **P11 — Let agents read web pages.** An administrator lists the sites agents
 may read, such as a product's documentation or the company's wiki. A person
-gives their agent a link there, and the agent works from the page. With no
-site listed, no agent reads the web, and no agent changes the list.
+gives their agent a link there, and the agent works from the page. If no
+sites are listed, agents cannot read web pages, and no agent can change the
+list.
 
 ## Open questions
 
