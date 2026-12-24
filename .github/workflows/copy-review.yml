@@ -21,6 +21,11 @@ jobs:
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-26.04
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          filter: blob:none
       - name: Review user-visible text with Gemini
         env:
           GH_TOKEN: ${{ github.token }}
@@ -49,8 +54,13 @@ jobs:
           model = os.environ["GEMINI_MODEL"].strip()
 
           def diff(sha):
+              subprocess.run(["git", "fetch", "--quiet", "origin", sha], check=True)
               return subprocess.check_output(
-                  ["gh", "api", f"repos/{repo}/compare/{os.environ['BASE_SHA']}...{sha}", "-H", "Accept: application/vnd.github.diff"],
+                  [
+                      "git", "diff", "--unified=60", f"{os.environ['BASE_SHA']}...{sha}", "--",
+                      "gui-frontend/src", "src", "website", "docs",
+                      ":!*.test.*", ":!*.spec.*", ":!*__tests__/*", ":!*THIRD-PARTY-NOTICES*", ":!gui-frontend/src/demo/recorded*",
+                  ],
                   text=True,
                   errors="replace",
               )
@@ -68,23 +78,22 @@ jobs:
           ).strip()
           reviewed = set(added_lines(diff(last_reviewed_sha))) if last_reviewed_sha else set()
 
-          # Keep only files that can contain user-visible text.
-          prefixes = ("gui-frontend/src/", "src/", "website/", "docs/")
-          skip_parts = (".test.", ".spec.", "__tests__/", "THIRD-PARTY-NOTICES")
           new_lines = []
+          background = []
           for file_diff in re.split(r"^(?=diff --git )", diff(os.environ["HEAD_SHA"]), flags=re.MULTILINE):
-              path = file_diff.partition("\n")[0].rpartition(" b/")[2]
-              if not path.startswith(prefixes) or any(s in path for s in skip_parts):
-                  continue
-              new_in_file = [line for line in added_lines(file_diff) if line not in reviewed]
-              if new_in_file:
-                  new_lines += [f"`{path}`:", *new_in_file]
+              header, *hunks = re.split(r"^@@.*\n", file_diff, flags=re.MULTILINE)
+              path = header.partition("\n")[0].rpartition(" b/")[2]
+              for hunk in hunks:
+                  new_in_hunk = [line for line in added_lines(hunk) if line not in reviewed]
+                  if new_in_hunk:
+                      new_lines += [f"`{path}`:", *new_in_hunk]
+                      background += [f"`{path}`:", *(line[1:] for line in hunk.splitlines() if not line.startswith("-"))]
 
           if not new_lines:
               print("No new user-visible text; skipping.")
               sys.exit(0)
 
-          max_chars = 60_000
+          max_chars = 200_000
           prompt = f"""Review ONLY the user-visible text in the new lines of this pull request for clarity and human readability.
 
           What counts as user-visible text:
@@ -97,6 +106,7 @@ jobs:
           - Flag awkward phrasing, unnecessary jargon, wordiness, robotic/stilted wording, vague errors that don't tell the user what to do, or ambiguous labels.
           - Do NOT be pedantic. Do NOT nitpick grammar when a sentence already reads naturally.
           - Do NOT comment on code logic, architecture, internal comments, tests, line counts, or formatting.
+          - Use the background to learn what the new lines are about, such as why an error happens. Suggest changes only to the new lines, never to the background.
           - A new line can start or end in the middle of a sentence. Do NOT flag it for that.
           - Keep suggestions short and actionable: a tight before -> after bullet with the file path and at most a 1-line reason. No preamble, no essays, no "What I checked" section.
           - If there are no suggestions that genuinely improve clarity, respond with EXACTLY: NO_SUGGESTIONS
@@ -104,6 +114,11 @@ jobs:
           Output format when there are suggestions:
           Copy suggestions (clarity):
           - `<file>`: "<before>" → "<after>" (<short reason>)
+
+          Background:
+          ```
+          {"\n".join(background)[:max_chars]}
+          ```
 
           New lines:
           ```
