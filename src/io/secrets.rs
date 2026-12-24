@@ -1,6 +1,6 @@
 //! The credentials a bundle names, and which of them this worker holds. Each is identified by its name and version.
 
-use crate::io::settings::{SecretRef, Tls};
+use crate::io::settings::SecretRef;
 
 /// One credential a bundle names but does not carry: where its value lives, and what needs it.
 #[derive(Clone, Debug)]
@@ -33,8 +33,26 @@ impl std::fmt::Display for Owner {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamedCertificate {
     pub name: String,
-    /// What to say when it is missing, e.g. `source "in"`.
-    pub(crate) what: String,
+}
+
+/// The credentials and certificates one bundle names.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Named {
+    pub(crate) secrets: Vec<NamedSecret>,
+    pub(crate) certificates: Vec<NamedCertificate>,
+}
+
+impl Named {
+    /// Whether a connector names version `version` of the leader's secret `name`.
+    pub(crate) fn secret(&self, name: &str, version: i64) -> bool {
+        (self.secrets.iter()).any(
+            |s| matches!(&s.reference, SecretRef::LeaderStored { name: n, version: v } if n == name && *v == version),
+        )
+    }
+
+    pub(crate) fn certificate(&self, name: &str) -> bool {
+        self.certificates.iter().any(|c| c.name == name)
+    }
 }
 
 /// Returns `read` without the whitespace around it, which a pasted credential brings, or `None` when `read` is `None`
@@ -76,33 +94,20 @@ impl HeldSecrets {
         self.stored = values.into_iter().map(|(n, v, value)| ((n, v), value)).collect();
     }
 
-    /// Every credential in `wanted` and every certificate in `presented` that this worker holds, for handing to the
-    /// process that will use them. The one place a value is read back out: it crosses to a runtime on a private
-    /// pipe and nowhere else, and a runtime is given what its own bundle quotes rather than everything this worker
-    /// has ever been sent.
-    pub(crate) fn deliveries_for(
-        &self,
-        wanted: &[NamedSecret],
-        presented: &[NamedCertificate],
-    ) -> Vec<crate::heartbeat::SecretDelivery> {
-        let secrets = self
-            .stored
-            .iter()
-            .filter(|((name, version), _)| {
-                wanted.iter().any(|s| {
-                    matches!(&s.reference, SecretRef::LeaderStored { name: n, version: v } if n == name && v == version)
-                })
-            })
+    /// Every credential and certificate `named` that this worker holds, for handing to the process that will use them.
+    /// The one place a value is read back out: it crosses to a runtime on a private pipe and nowhere else, and a
+    /// runtime is given what its own bundle quotes rather than everything this worker has ever been sent.
+    pub(crate) fn deliveries_for(&self, named: &Named) -> Vec<crate::heartbeat::SecretDelivery> {
+        let secrets = (self.stored.iter())
+            .filter(|((name, version), _)| named.secret(name, *version))
             .map(|((name, version), value)| crate::heartbeat::SecretDelivery {
                 name: name.clone(),
                 version: *version,
                 value: value.clone(),
                 chain: None,
             });
-        let certificates = self
-            .certificates
-            .iter()
-            .filter(|(name, _)| presented.iter().any(|c| &c.name == *name))
+        let certificates = (self.certificates.iter())
+            .filter(|(name, _)| named.certificate(name))
             .map(|(name, held)| crate::heartbeat::SecretDelivery {
                 name: name.clone(),
                 version: held.version,
@@ -114,44 +119,47 @@ impl HeldSecrets {
 
     /// Adds what the leader has just sent, keeping everything else. The leader answers with what this worker lacks,
     /// so an empty delivery means nothing changed rather than that nothing is held. A delivery with a chain is a
-    /// certificate, kept by name at its newest version; the names whose version this replaced are answered, since
-    /// what presents them has to be built again.
-    pub fn take(&mut self, delivered: impl IntoIterator<Item = crate::heartbeat::SecretDelivery>) -> Vec<String> {
-        let mut replaced = Vec::new();
+    /// certificate, kept by name at its newest version. Answers the name and version of each it did not already
+    /// have, since what runs without it has to be built again.
+    pub fn take(
+        &mut self,
+        delivered: impl IntoIterator<Item = crate::heartbeat::SecretDelivery>,
+    ) -> Vec<(String, i64)> {
+        let mut arrived = Vec::new();
         for d in delivered {
-            let Some(chain) = d.chain else {
-                self.stored.insert((d.name, d.version), d.value);
-                continue;
+            let held = match d.chain {
+                None => self.stored.contains_key(&(d.name.clone(), d.version)),
+                Some(_) => self
+                    .certificates
+                    .get(&d.name)
+                    .is_some_and(|held| held.version >= d.version),
             };
-            let version = self.certificates.get(&d.name).map(|c| c.version);
-            if version.is_some_and(|v| v >= d.version) {
+            if held {
                 continue;
             }
-            if version.is_some() {
-                replaced.push(d.name.clone());
+            arrived.push((d.name.clone(), d.version));
+            match d.chain {
+                None => {
+                    self.stored.insert((d.name, d.version), d.value);
+                }
+                Some(chain) => {
+                    let held = HeldCertificate {
+                        version: d.version,
+                        chain,
+                        key: d.value,
+                    };
+                    self.certificates.insert(d.name, held);
+                }
             }
-            self.certificates.insert(
-                d.name,
-                HeldCertificate {
-                    version: d.version,
-                    chain,
-                    key: d.value,
-                },
-            );
         }
-        replaced
+        arrived
     }
 
-    /// Drops everything `wanted` and `presented` do not name -- what a worker does once a deployment has loaded, so
-    /// the versions it carries are the ones something runs on rather than every one it has ever been sent.
-    pub(crate) fn keep_only(&mut self, wanted: &[NamedSecret], presented: &[NamedCertificate]) {
-        self.stored.retain(|(name, version), _| {
-            wanted.iter().any(|s| {
-                matches!(&s.reference, SecretRef::LeaderStored { name: n, version: v } if n == name && v == version)
-            })
-        });
-        self.certificates
-            .retain(|name, _| presented.iter().any(|c| &c.name == name));
+    /// Drops everything `named` leaves out -- what a worker does once a deployment has loaded, so the versions it
+    /// carries are the ones something runs on rather than every one it has ever been sent.
+    pub(crate) fn keep_only(&mut self, named: &Named) {
+        self.stored.retain(|(name, version), _| named.secret(name, *version));
+        self.certificates.retain(|name, _| named.certificate(name));
     }
 
     /// Every `(name, version)` held, certificates included, which is what a worker tells the leader so it is sent
@@ -173,11 +181,6 @@ impl HeldSecrets {
         }
     }
 
-    /// The version of the certificate `name` this holder has, which is its newest.
-    pub(crate) fn certificate_version(&self, name: &str) -> Option<i64> {
-        self.certificates.get(name).map(|held| held.version)
-    }
-
     /// The chain and private key of the certificate `name`, PEM both, at the newest version this worker holds.
     pub(crate) fn certificate(&self, name: &str) -> Option<(String, String)> {
         let held = self.certificates.get(name)?;
@@ -185,34 +188,10 @@ impl HeldSecrets {
     }
 }
 
-/// Why `tls`'s certificate cannot be presented from the side its bundle presents it, once the worker holds it.
-/// `None` when there is nothing to check yet: no certificate named, or one this holder does not have at all, which
-/// is [`crate::topology::TopologyConfig::missing_secrets`]' concern.
-///
-/// A free function rather than a method, so [`crate::worker::capture`]'s cold path -- which builds one source and
-/// never has a whole [`crate::topology::TopologyConfig`] to ask -- can run the same check on the one it has.
-pub(crate) fn certificate_error(tls: &Tls, held: &HeldSecrets) -> Option<String> {
-    let (chain, _) = held.certificate(tls.certificate.as_ref()?)?;
-    crate::io::trust::refuse_unless_usable(&chain, tls.side)
-        .err()
-        .map(|why| {
-            let verb = if tls.side == crate::io::trust::Side::Server {
-                "serves"
-            } else {
-                "presents"
-            };
-            format!("{} {verb} a certificate {why}", tls.of)
-        })
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::io::settings::{SecretRef, Tls};
-
-    pub(crate) fn local(var: &str) -> SecretRef {
-        SecretRef::WorkerLocal(var.to_string())
-    }
 
     pub(crate) fn stored(name: &str, version: i64) -> SecretRef {
         SecretRef::LeaderStored {
@@ -263,29 +242,31 @@ pub(crate) mod tests {
         h
     }
 
-    /// A certificate whose Extended Key Usage leaves out the side it is presented from is refused before anything
-    /// is torn down, rather than at the handshake.
+    /// A certificate whose Extended Key Usage leaves out the side it is presented from is refused as its
+    /// connector opens, rather than at the handshake.
     #[test]
     fn a_certificate_is_held_to_the_side_its_bundle_presents_it_from() {
-        use crate::io::trust::Side;
+        use crate::io::trust::{Side, presented};
         let (chain, key) = certificate_and_key(vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth]);
         let held = holding_certificate(chain, key);
-        let error =
-            certificate_error(&presenting(Side::Client), &held).expect("a server certificate presented by a client");
+        let error = presented(&presenting(Side::Client), &held)
+            .err()
+            .expect("a server certificate presented by a client")
+            .to_string();
         assert!(
             error.contains("source \"in\"") && error.contains("client authentication"),
             "{error}"
         );
-        assert!(certificate_error(&presenting(Side::Server), &held).is_none());
+        assert!(presented(&presenting(Side::Server), &held).is_ok());
     }
 
     #[test]
     fn a_certificate_with_no_extended_key_usage_is_presented_from_either_side() {
-        use crate::io::trust::Side;
+        use crate::io::trust::{Side, presented};
         let (chain, key) = certificate_and_key(Vec::new());
         let held = holding_certificate(chain, key);
-        assert!(certificate_error(&presenting(Side::Client), &held).is_none());
-        assert!(certificate_error(&presenting(Side::Server), &held).is_none());
+        assert!(presented(&presenting(Side::Client), &held).is_ok());
+        assert!(presented(&presenting(Side::Server), &held).is_ok());
     }
 
     /// The chain travels with its key, and both reach the runtime; the newest version is the one held, and a
@@ -294,11 +275,13 @@ pub(crate) mod tests {
     fn a_certificate_is_held_at_its_newest_version_with_its_chain() {
         let mut held = holding_certificate("chain".into(), "key".into());
         assert_eq!(held.certificate("acme"), Some(("chain".to_string(), "key".to_string())));
-        let presented = [NamedCertificate {
-            name: "acme".to_string(),
-            what: "source \"in\"".to_string(),
-        }];
-        let handed = held.deliveries_for(&[], &presented);
+        let named = Named {
+            certificates: vec![NamedCertificate {
+                name: "acme".to_string(),
+            }],
+            ..Default::default()
+        };
+        let handed = held.deliveries_for(&named);
         assert_eq!(handed.len(), 1);
         assert_eq!(handed[0].chain.as_deref(), Some("chain"));
         assert_eq!(handed[0].version, 1);
@@ -309,7 +292,7 @@ pub(crate) mod tests {
             value: format!("key{version}"),
             chain: Some(format!("chain{version}")),
         };
-        assert_eq!(held.take([newer(2)]), vec!["acme".to_string()]);
+        assert_eq!(held.take([newer(2)]), vec![("acme".to_string(), 2)]);
         assert_eq!(
             held.certificate("acme"),
             Some(("chain2".to_string(), "key2".to_string()))
@@ -319,8 +302,30 @@ pub(crate) mod tests {
             "an older version does not replace the newest"
         );
         assert_eq!(held.versions(), vec![("acme".to_string(), 2)]);
-        held.keep_only(&[], &[]);
+        held.keep_only(&Named::default());
         assert_eq!(held.certificate("acme"), None);
+    }
+
+    /// A bundle runs the version it quotes and no other, so only that one is handed to the runtime and kept.
+    #[test]
+    fn a_deployment_is_handed_and_kept_what_it_names_and_nothing_else() {
+        let named = Named {
+            secrets: vec![NamedSecret {
+                reference: stored("es-auth", 8),
+                owner: Owner::Destination("prod-es".to_string()),
+                field: "auth",
+            }],
+            ..Default::default()
+        };
+        let mut h = held(&[("es-auth", 7, "old"), ("es-auth", 8, "new"), ("gone", 1, "x")]);
+        let handed: Vec<_> = h
+            .deliveries_for(&named)
+            .into_iter()
+            .map(|d| (d.name, d.version))
+            .collect();
+        assert_eq!(handed, vec![("es-auth".to_string(), 8)]);
+        h.keep_only(&named);
+        assert_eq!(h.versions(), vec![("es-auth".to_string(), 8)]);
     }
 
     /// Holding both is the ordinary state mid-rotation: the version that is running, and the one the next commit

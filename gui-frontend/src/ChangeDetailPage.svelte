@@ -391,9 +391,8 @@
       action: heldAt ? 'Approve' : 'Approve & deploy',
     });
     if (!ok) return;
-    const title = `"${loaded.change.title}"`;
     await deploying.run(async () => {
-      const res = await deployAsking(title, (confirm) => deployChange(branch, confirm));
+      const res = await deployAsking((confirm) => deployChange(branch, confirm));
       if (res?.ok) {
         // Approving merged this branch and deleted it, so nothing may stay
         // pointed at it.

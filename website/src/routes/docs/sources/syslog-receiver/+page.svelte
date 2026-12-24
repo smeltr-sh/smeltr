@@ -226,6 +226,7 @@ log { source(s_src); destination(d_smeltr); };`;
       receiver with <code>trustedAuthorities</code> or <code>senderFingerprints</code> refuses, in
       the handshake, a sender whose certificate neither chains to one of the authorities nor is
       named by its fingerprint, and one with <code>senderNames</code> a sender issued to none of them.
+      A receiver with a Source error on the Issues page takes no connections until you fix the error.
     </dd>
     <dt><strong>The sender connects and is closed at once</strong></dt>
     <dd>

@@ -997,8 +997,8 @@ fn certificate_and_key(name: &str) -> (String, String) {
     (params.self_signed(&key).unwrap().pem(), key.serialize_pem())
 }
 
-/// A connector names a certificate from the list, so a save naming one the list does not hold is refused, before a
-/// worker refuses the deploy.
+/// A connector names a certificate from the list, so a save naming one the list does not hold is refused, before the
+/// connector fails to open.
 #[test]
 fn a_connector_names_only_a_certificate_the_list_holds() {
     let leader = start("certificate-named");
@@ -2197,14 +2197,14 @@ fn approving_what_does_not_load_asks_first_and_deploys_on_confirm() {
 
     let (status, asked) = leader.post_as(&op, "/api/branches/work/deploy", serde_json::json!({}));
     assert_eq!(status, 409, "{asked}");
-    assert_eq!(asked["doesNotLoad"][0]["group"], "west", "{asked}");
+    assert_eq!(asked["problems"][0]["group"], "west", "{asked}");
     let (status, deployed) = leader.post_as(&op, "/api/branches/work/deploy", serde_json::json!({ "confirm": true }));
     assert_eq!(status, 200, "{deployed}");
     assert_eq!(deployed["ok"], serde_json::Value::Bool(true), "{deployed}");
 }
 
-/// Two groups reading one consumer group from different starts both load, so Approve answers them as a start clash
-/// and not as groups that do not load, and deploys once confirmed.
+/// Two groups reading one consumer group from different starts both load, so Approve asks about the start clash alone,
+/// and deploys once confirmed.
 #[test]
 fn approving_a_start_clash_asks_first_and_deploys_on_confirm() {
     let leader = start("approve-starts");
@@ -2232,8 +2232,12 @@ fn approving_a_start_clash_asks_first_and_deploys_on_confirm() {
 
     let (status, asked) = leader.post_as(&op, "/api/branches/work/deploy", serde_json::json!({}));
     assert_eq!(status, 409, "{asked}");
-    assert_eq!(asked["startClashes"][0]["group"], "west", "{asked}");
-    assert!(asked.get("doesNotLoad").is_none(), "each group loads: {asked}");
+    assert_eq!(asked["problems"][0]["group"], "west", "{asked}");
+    assert_eq!(
+        asked["problems"].as_array().unwrap().len(),
+        1,
+        "each group loads: {asked}"
+    );
     let (status, deployed) = leader.post_as(&op, "/api/branches/work/deploy", serde_json::json!({ "confirm": true }));
     assert_eq!(status, 200, "{deployed}");
 }
