@@ -6564,6 +6564,7 @@ test('a pipeline that reaches Iceberg is offered bloom filters, which Add writes
           { name: 'user', type: { type: 'struct', fields: [field('name')] } },
           field('method'),
           field('status', 'i64'),
+          field('account', 'i64'),
         ],
       },
     ],
@@ -6578,6 +6579,7 @@ test('a pipeline that reaches Iceberg is offered bloom filters, which Add writes
           user: { name: `user${i}` },
           method: i % 3 ? 'GET' : 'POST',
           status: 200,
+          account: 1000 + i,
         }),
       })),
     ),
@@ -6603,7 +6605,7 @@ test('a pipeline that reaches Iceberg is offered bloom filters, which Add writes
     routes: [{ id: 'web', source: 'web', pipeline: 'access', deliver: [{ to: ['lake'] }] }],
   });
   await admin.reload();
-  await expect(suggestion).toContainText('source.ip and user.name');
+  await expect(suggestion).toContainText('account, source.ip and user.name');
   await suggestion.scrollIntoViewIfNeeded();
   await admin.screenshot({ path: test.info().outputPath('bloom-filters-suggested.png') });
   await suggestion.getByRole('button', { name: 'Bloom filters' }).click();
@@ -6617,6 +6619,6 @@ test('a pipeline that reaches Iceberg is offered bloom filters, which Add writes
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
   const saved = await api.get(`/api/areas/shared/pipelines/access${ON}`);
   expect(saved.pipeline.steps.at(-1).assignments).toEqual([
-    { target: '__destination.bloomFilters', expr: '["source.ip", "user.name"]' },
+    { target: '__destination.bloomFilters', expr: '["account", "source.ip", "user.name"]' },
   ]);
 });
