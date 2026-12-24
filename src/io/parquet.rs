@@ -984,13 +984,15 @@ fn unfit_at(
                 match (s.sources[f].map(|c| parent.column(c)), to.data_type()) {
                     (Some(child), t) => {
                         let variants = variants.and_then(|v| v.as_struct().column_by_name(name));
-                        let is_null = match (&node.kind, t, variants) {
+                        // A `variant` column is checked by its typed value, because that is what gets written. Some
+                        // values, such as an empty object, have no JSON, so their value in the batch is null.
+                        let is_null = || match (&node.kind, t, variants) {
                             (Kind::Variant, Arrow::Struct(_), Some(v)) => {
                                 not_null(v.is_valid(i).then(|| v.as_binary::<i32>().value(i))).is_none()
                             }
                             _ => child.is_null(i),
                         };
-                        if !to.is_nullable() && is_null {
+                        if !to.is_nullable() && is_null() {
                             return null(&path);
                         }
                         unfit_at(child, variants, node, t, fields_of(default), i, &path)
@@ -3628,11 +3630,7 @@ pub(crate) mod tests {
     pub(crate) fn unfit_for_required_variant(written: Arc<ArrowSchema>) -> [bool; 4] {
         use crate::format::tag::{self, Tag};
         assert!(!written.field(0).is_nullable());
-        let encoded = |tag: Tag| {
-            let mut bytes = Vec::new();
-            tag::encode(&tag, &mut bytes);
-            bytes
-        };
+        let encoded = |tag: Tag| tag::encoded(&tag).get().bytes().to_vec();
         let mut null = Vec::new();
         variant::put_null(&mut null);
         let docs = [
@@ -3648,11 +3646,10 @@ pub(crate) mod tests {
         let batch = RecordBatch::try_new(schema.arrow().clone(), vec![text]).unwrap();
         let chunk = Arc::new(Chunk::new(batch, Some(bytes.unwrap()), Vec::new()));
         let table = schema.with_written(written);
-        let unfit = [0, 1, 2, 3].map(|row| {
+        [0, 1, 2, 3].map(|row| {
             let chunk = chunk.clone();
             table.unfit(&Columns { chunk, row }).is_some()
-        });
-        unfit
+        })
     }
 
     /// An empty object and a NaN have no JSON, so a string column would have null for them, but a variant column keeps
