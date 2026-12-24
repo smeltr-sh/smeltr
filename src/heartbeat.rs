@@ -991,6 +991,7 @@ pub struct HeartbeatResponse {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SenderFields {
+    /// Workers are sent it. The body of a save leaves it out, since the path names it.
     #[serde(default)]
     #[schemars(skip)]
     pub source: String,

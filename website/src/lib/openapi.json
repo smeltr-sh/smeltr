@@ -4911,7 +4911,7 @@
     },
     "/api/areas/{area}/sources/{id}/past": {
       "get": {
-        "description": "The area is the source's worker group. `warnings` covers the past year, newest first, and includes a warning that is still up. `silences` lists the longest quiet spells of the year, longest first. `learned`, on each warning and quiet spell, says whether the source's normal range is learned from its time. `judgedFromMillis` is there while the source is too new to be judged, and says when judging starts.",
+        "description": "The area is the source's worker group. `warnings` covers the past year, newest first, and includes a warning that is still up. `silences` lists the longest quiet spells of the year, longest first. `learned`, on each warning and quiet spell, says whether the source's normal range is learned from its time. `judgedFromMillis` is there while the source has less than a week of history, and says when judging starts.",
         "parameters": [
           {
             "in": "path",
@@ -8322,7 +8322,7 @@
     },
     "/api/worker-groups": {
       "get": {
-        "description": "Leave out `branch` to read main. Set `deployed=true` to list the groups that the workers run now, whatever the branch. The answer includes only the groups you can view. Send `commit` as the base commit of your next save. `sharedHue` is the map color of the shared area.",
+        "description": "Leave out `branch` to read main. Set `deployed=true` to list the groups that the workers run now, whatever the branch. The answer includes only the groups you can view. To save on a branch, list that branch first, and send its `commit` as the base commit. `sharedHue` is the map color of the shared area.",
         "parameters": [
           {
             "in": "query",

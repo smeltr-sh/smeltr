@@ -421,7 +421,6 @@ const UNLISTED: &[Route] = &[
         what: "Run the tests of every area the branch's change touches and report each result; nothing is written. No query.",
         body: "{ ids?: string[] (empty = all), touched?: boolean (narrow to what the change reaches) }",
     },
-    // -- workers and the map --
     // -- accounts and roles --
     Route {
         method: "GET",

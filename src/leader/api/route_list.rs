@@ -495,8 +495,10 @@ mod tests {
             paths["/api/areas/{area}/sources/{id}/senders/chart"]["get"]["x-smeltr-query"],
             "field: string, fromMillis: integer, toMillis: integer, value: string, windowMillis?: integer"
         );
-        let pipeline = &paths["/api/areas/{area}/pipelines/{id}"]["put"]["x-smeltr-body"];
-        assert!(pipeline.as_str().unwrap().contains("steps?: Step[] = []"), "{pipeline}");
+        let pipeline = &paths["/api/areas/{area}/pipelines/{id}"]["put"];
+        assert_eq!(pipeline["x-smeltr-query"], "branch: string");
+        let body = pipeline["x-smeltr-body"].as_str().unwrap();
+        assert!(body.contains("steps?: Step[] = []"), "{body}");
     }
 
     /// `Envelope<serde_json::Value>` compiles, and tells a reader nothing.

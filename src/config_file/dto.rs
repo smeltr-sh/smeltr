@@ -2661,6 +2661,27 @@ pub(super) fn is_logs(signal: &Signal) -> bool {
 mod tests {
     use super::*;
 
+    /// The schema of an answer is written by hand, beside how it is written and read.
+    #[test]
+    fn every_answer_fits_its_schema() {
+        let schema = serde_json::json!(schemars::schema_for!(AnswerDto));
+        let fits = |value: &serde_json::Value| jsonschema::is_valid(&schema, value);
+        let to = vec!["search".to_string()];
+        for answer in [
+            AnswerDto::Ignore,
+            AnswerDto::Tag,
+            AnswerDto::Drop,
+            AnswerDto::Block,
+            AnswerDto::Deliver { to },
+        ] {
+            let written = serde_json::to_value(&answer).unwrap();
+            assert!(fits(&written), "{written}");
+        }
+        for wrong in [serde_json::json!("deliver"), serde_json::json!({ "to": ["search"] })] {
+            assert!(!fits(&wrong), "{wrong}");
+        }
+    }
+
     /// A table destination's switches are on unless the file turns one off, and a file names one only when off.
     #[test]
     fn a_table_change_is_on_unless_turned_off_and_written_only_when_off() {

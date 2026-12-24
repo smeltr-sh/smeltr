@@ -498,8 +498,8 @@ fn fleet_configuration() -> Routes<AppState> {
                  `silences` lists the longest quiet spells of the year, longest first. \
                  `learned`, on each warning and quiet spell, says whether the source's \
                  normal range is learned from its time. `judgedFromMillis` is there \
-                 while the source is too new to be judged, and says when judging \
-                 starts.",
+                 while the source has less than a week of history, and says when \
+                 judging starts.",
                 marks::past,
             ),
         )
@@ -632,9 +632,9 @@ fn fleet_configuration() -> Routes<AppState> {
                     "List the worker groups on a branch, or the deployed ones",
                     "Leave out `branch` to read main. Set `deployed=true` to list the \
                      groups that the workers run now, whatever the branch. The answer \
-                     includes only the groups you can view. Send `commit` as the base \
-                     commit of your next save. `sharedHue` is the map color of the \
-                     shared area.",
+                     includes only the groups you can view. To save on a branch, list \
+                     that branch first, and send its `commit` as the base commit. \
+                     `sharedHue` is the map color of the shared area.",
                     worker_groups::list_worker_groups,
                 )
                 .post(
