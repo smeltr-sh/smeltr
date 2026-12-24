@@ -45,7 +45,6 @@ const LONGEST_NAME: usize = 233;
 pub(crate) struct Templates {
     client: Client,
     url: String,
-    default_index: String,
     creates: DataStreams,
     /// The destination, as its warnings name it.
     subject: String,
@@ -65,7 +64,6 @@ impl Templates {
         Templates {
             client,
             url: c.address.url.trim_end_matches('/').to_string(),
-            default_index: c.default_index.clone(),
             creates: creates.clone(),
             subject: subject.to_string(),
             tried: Mutex::default(),
@@ -96,16 +94,9 @@ impl Templates {
             deadline,
         };
         let empty = Properties::new();
-        let own = of
-            .and_then(|of| self.creates.mappings.by_record.get(&of))
-            .unwrap_or(&empty);
-        let mut wanted = own.clone();
-        if name == self.default_index {
-            wanted = self.creates.mappings.default.clone();
-            add_missing(&mut wanted, own);
-        }
+        let wanted = of.and_then(|of| self.creates.mappings.get(&of)).unwrap_or(&empty);
         let answer = ask
-            .ready(own, &wanted)
+            .ready(wanted)
             .map_err(|e| e.prefixed(&format!("data stream {name}")));
         let tried = match &answer {
             Ok(()) => Tried::Ready,
@@ -153,8 +144,8 @@ struct Ask<'a> {
 
 impl Ask<'_> {
     /// Creates the data stream where nothing has its name, and adds the fields of `wanted` it lacks where smeltr
-    /// created it. `own` are the fields of the records this is asked for.
-    fn ready(&self, own: &Properties, wanted: &Properties) -> Result<(), IoError> {
+    /// created it.
+    fn ready(&self, wanted: &Properties) -> Result<(), IoError> {
         match self.get(&self.path(&format!("_resolve/index/{}", self.name)))? {
             None => self.create(wanted)?,
             Some(found) if found["data_streams"].as_array().is_none_or(Vec::is_empty) => return Ok(()),
@@ -167,7 +158,7 @@ impl Ask<'_> {
         let index = (stream["indices"].as_array().and_then(|all| all.last()))
             .and_then(|write| write["index_name"].as_str())
             .ok_or_else(|| IoError::transient("Elasticsearch names no index of it"))?;
-        self.add_fields(index, own, wanted)
+        self.add_fields(index, wanted)
     }
 
     /// What Elasticsearch says of the data stream, where there is one.
@@ -252,7 +243,7 @@ impl Ask<'_> {
 
     /// Adds the fields of `wanted` that `index` (the data stream's write index) and smeltr's component template lack.
     /// Where Elasticsearch refuses to add them, a warning says why, and records are still sent.
-    fn add_fields(&self, index: &str, own: &Properties, wanted: &Properties) -> Result<(), IoError> {
+    fn add_fields(&self, index: &str, wanted: &Properties) -> Result<(), IoError> {
         let mut refused = None;
         for _ in 0..TRIES {
             let added = match self.add_lacking(index, wanted) {
@@ -277,7 +268,7 @@ impl Ask<'_> {
             );
         }
         let held = properties_of(&self.component()?["template"]);
-        for field in differing(&held, own) {
+        for field in differing(&held, wanted) {
             tracing::warn!(
                 name: "field_type_kept", target: "destinations",
                 destination = %self.templates.subject,

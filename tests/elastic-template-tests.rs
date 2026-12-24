@@ -336,8 +336,7 @@ fn a_deployment_adds_fields_and_leaves_the_index_template() {
     assert_eq!(cluster.took, ["logs", "logs"]);
 }
 
-/// The template of the default index has the fields of every pipeline that writes there, from the first record on. One
-/// of another name has those of the pipelines whose records went there.
+/// The first type of a field that two pipelines write stays.
 #[test]
 fn pipelines_that_share_a_data_stream_each_add_their_fields() {
     let at = run(Catalog::default());
@@ -352,27 +351,17 @@ fn pipelines_that_share_a_data_stream_each_add_their_fields() {
         ),
     ];
     let mut d = creating(&at.url, "logs", &[], &types);
-    deliver(d.as_mut(), vec![record(FIRST, None), record(SECOND, Some("shared"))]).unwrap();
-    let fields = |stream: &str| {
+    for (of, want) in [
+        (SECOND, vec!["@timestamp", "b", "both"]),
+        (FIRST, vec!["@timestamp", "a", "b", "both"]),
+    ] {
+        assert_eq!(reasons(&deliver(d.as_mut(), vec![record(of, None)]).unwrap()), []);
         let cluster = at.cluster.lock();
-        let properties = cluster.catalog.streams[stream].properties.as_object().unwrap().clone();
-        assert_eq!(
-            cluster.catalog.components[&format!("smeltr-{stream}")],
-            component(json!(properties))
-        );
-        properties
-    };
-    assert_eq!(
-        fields("logs").keys().collect::<Vec<_>>(),
-        ["@timestamp", "a", "b", "both"]
-    );
-    assert_eq!(fields("shared").keys().collect::<Vec<_>>(), ["@timestamp", "b", "both"]);
-    deliver(d.as_mut(), vec![record(FIRST, Some("shared"))]).unwrap();
-    assert_eq!(
-        fields("shared").keys().collect::<Vec<_>>(),
-        ["@timestamp", "a", "b", "both"]
-    );
-    assert_eq!(fields("shared")["both"]["type"], "keyword", "the first type stays");
+        let properties = &cluster.catalog.streams["logs"].properties;
+        assert_eq!(properties.as_object().unwrap().keys().collect::<Vec<_>>(), want);
+        assert_eq!(properties["both"]["type"], "keyword");
+        assert_eq!(cluster.catalog.components["smeltr-logs"], component(properties.clone()));
+    }
 }
 
 #[test]
