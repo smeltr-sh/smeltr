@@ -500,18 +500,14 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
-    use async_trait::async_trait;
-    use futures_util::stream::BoxStream;
     use object_store::memory::InMemory;
     use object_store::path::Path;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    };
+    use object_store::{ObjectStore, ObjectStoreExt};
     use roaring::RoaringTreemap;
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::io::delta::fake_store::FakeStore;
     use crate::io::object_source::ObjectSource;
     use crate::io::objects;
     use crate::io::table_source::tests::{POLL, at_commit, found, keep, lapsing, read, replaced, stopped};
@@ -941,67 +937,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// A store whose table is recreated between two requests: `old` answers the first `left` of them, and `new` the
-    /// rest.
-    #[derive(Debug)]
-    struct Recreated {
-        old: Arc<InMemory>,
-        new: Arc<InMemory>,
-        left: AtomicUsize,
-    }
-
-    impl Recreated {
-        fn now(&self) -> &Arc<InMemory> {
-            let one_less = |left: usize| left.checked_sub(1);
-            match self.left.try_update(Ordering::Relaxed, Ordering::Relaxed, one_less) {
-                Ok(_) => &self.old,
-                Err(_) => &self.new,
-            }
-        }
-    }
-
-    impl std::fmt::Display for Recreated {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "Recreated({}, {})", self.old, self.new)
-        }
-    }
-
-    #[async_trait]
-    impl ObjectStore for Recreated {
-        async fn put_opts(&self, to: &Path, bytes: PutPayload, o: PutOptions) -> object_store::Result<PutResult> {
-            self.now().put_opts(to, bytes, o).await
-        }
-
-        async fn put_multipart_opts(
-            &self,
-            to: &Path,
-            o: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn MultipartUpload>> {
-            self.now().put_multipart_opts(to, o).await
-        }
-
-        async fn get_opts(&self, from: &Path, o: GetOptions) -> object_store::Result<GetResult> {
-            self.now().get_opts(from, o).await
-        }
-
-        fn delete_stream(
-            &self,
-            paths: BoxStream<'static, object_store::Result<Path>>,
-        ) -> BoxStream<'static, object_store::Result<Path>> {
-            self.now().delete_stream(paths)
-        }
-
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-            self.now().list(prefix)
-        }
-
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-            self.now().list_with_delimiter(prefix).await
-        }
-
-        async fn copy_opts(&self, from: &Path, to: &Path, o: CopyOptions) -> object_store::Result<()> {
-            self.now().copy_opts(from, to, o).await
-        }
+    /// A bucket whose table is `old` for its first `requests` requests, and `new` from then on.
+    fn recreated(old: &Arc<InMemory>, new: &Arc<InMemory>, requests: usize) -> Arc<FakeStore> {
+        Arc::new(FakeStore {
+            inner: old.clone(),
+            then: Some((AtomicUsize::new(requests), new.clone())),
+            ..FakeStore::default()
+        })
     }
 
     /// Recreated before each request in turn, by a table with fewer commits, as many, or more.
@@ -1025,11 +967,7 @@ pub(crate) mod tests {
                 .into_iter()
                 .flat_map(|reads| (0..60).map(move |requests| (reads, requests)))
             {
-                let store = Arc::new(Recreated {
-                    old: old.store.clone(),
-                    new: new.store.clone(),
-                    left: AtomicUsize::new(requests),
-                });
+                let store = recreated(&old.store, &new.store, requests);
                 let log = old.log_in(store.clone(), config(StartPosition::Earliest));
                 for &read in reads {
                     let mut paths = Vec::new();
@@ -1045,15 +983,14 @@ pub(crate) mod tests {
                         );
                     }
                 }
-                answered_by_old |= store.left.load(Ordering::Relaxed) > 0;
+                answered_by_old |= store
+                    .then
+                    .as_ref()
+                    .is_some_and(|(left, _)| left.load(Ordering::Relaxed) > 0);
             }
             assert!(answered_by_old, "a table is recreated after every request");
             for requests in 0..60 {
-                let store = Arc::new(Recreated {
-                    old: old.store.clone(),
-                    new: new.store.clone(),
-                    left: AtomicUsize::new(requests),
-                });
+                let store = recreated(&old.store, &new.store, requests);
                 let found = found(old.log_in(store, config(StartPosition::Earliest)), at_commit(3));
                 let of_new = |name: &str| found.iter().any(|found| found.ends_with(name));
                 assert!(
@@ -1084,11 +1021,7 @@ pub(crate) mod tests {
                 lake.commit(&actions);
             }
             for requests in 0..60 {
-                let store = Arc::new(Recreated {
-                    old: old.clone(),
-                    new: lake.store.clone(),
-                    left: AtomicUsize::new(requests),
-                });
+                let store = recreated(&old, &lake.store, requests);
                 let log = lake.log_in(store, config(StartPosition::Earliest));
                 // A commit of more files than are taken at once is read again.
                 for version in [0, 1, 2, 2, 3, 4] {

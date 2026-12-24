@@ -4055,7 +4055,7 @@ mod tests {
             let record = st(&[("host", DataType::Str)]);
             let mut committer = committer(&url, &config(&url, &[]), &record, &Arc::new(InMemory::new()));
             // Every file the commit writes goes to a store that can say a file is old.
-            let aged = Arc::new(crate::io::delta::Aged::default());
+            let aged = Arc::new(crate::io::delta::fake_store::FakeStore::default());
             committer.fit.objects.store = aged.clone();
             committer.commit(&[file(&committer, &[], 3)]).unwrap();
             let orphan = committer.fit.data.key("orphan.parquet");
@@ -4079,7 +4079,7 @@ mod tests {
         let url = serve(fake.clone());
         let record = st(&[("host", DataType::Str)]);
         let mut committer = committer(&url, &config(&url, &[]), &record, &Arc::new(InMemory::new()));
-        let aged = Arc::new(crate::io::delta::Aged::default());
+        let aged = Arc::new(crate::io::delta::fake_store::FakeStore::default());
         committer.fit.objects.store = aged.clone();
         committer.commit(&[file(&committer, &[], 3)]).unwrap();
         let orphan = committer.fit.data.key("orphan.parquet");
