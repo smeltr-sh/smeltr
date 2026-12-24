@@ -113,7 +113,7 @@ impl Objects {
             return held.resize(bytes);
         };
         let mut room = room.lock();
-        match held.try_add_from(room.claim.as_mut(), more) {
+        match held.try_take_more_from(room.claim.as_mut(), more) {
             Ok(()) => Ok(()),
             Err(Refused::NoRoom { .. }) => {
                 room.refused += more;
@@ -124,7 +124,7 @@ impl Objects {
     }
 
     /// Takes `bytes` more for `held`, as [`Objects::resize`] does.
-    pub(crate) fn grow(&self, held: &mut MemoryGrant, bytes: usize) -> Result<(), String> {
+    pub(crate) fn take_more(&self, held: &mut MemoryGrant, bytes: usize) -> Result<(), String> {
         self.resize(held, held.bytes() + bytes)
     }
 
@@ -1715,7 +1715,7 @@ mod tests {
         };
         let mut held = objects.memory.grant();
         assert!(
-            objects.grow(&mut held, 50).is_err(),
+            objects.take_more(&mut held, 50).is_err(),
             "a destination's own read is refused at once"
         );
         drop(held);
@@ -1728,7 +1728,7 @@ mod tests {
                 maintaining.waiting(|| {
                     runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let mut held = maintaining.memory.grant();
-                    maintaining.grow(&mut held, 50)?;
+                    maintaining.take_more(&mut held, 50)?;
                     Ok(held.bytes())
                 })
             }
@@ -1758,7 +1758,7 @@ mod tests {
             threads.spawn(|| {
                 for _ in times.clone() {
                     let mut held = maintaining.memory.grant();
-                    maintaining.grow(&mut held, 10).expect("room for the run");
+                    maintaining.take_more(&mut held, 10).expect("room for the run");
                 }
             });
             for _ in times.clone() {
@@ -1783,7 +1783,7 @@ mod tests {
         .maintaining();
         let grown = |bytes: usize| {
             let mut held = objects.memory.grant();
-            objects.grow(&mut held, bytes).map(|()| held)
+            objects.take_more(&mut held, bytes).map(|()| held)
         };
         let mut delivering = Some(bank.open(0).try_take(90).unwrap().expect("the bank is empty"));
         let mut asked = Vec::new();

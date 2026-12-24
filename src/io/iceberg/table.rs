@@ -1506,7 +1506,7 @@ impl Fit {
         let mut reach = |uri: &str, held: &mut MemoryGrant| {
             let new = reachable.insert(self.location.key_of(uri)?);
             if new {
-                self.objects.grow(held, uri.len())?;
+                self.objects.take_more(held, uri.len())?;
             }
             Ok::<_, String>(new)
         };
@@ -1874,7 +1874,7 @@ impl Fit {
     fn carried(&self, parent: &Snapshot, snapshot_id: i64) -> Result<Vec<ManifestFile>, String> {
         let mut held = self.objects.memory.grant();
         let mut list = manifest::read_manifest_list(&self.get(&parent.manifest_list, &mut held)?)?;
-        self.objects.grow(&mut held, size_of_val(list.as_slice()))?;
+        self.objects.take_more(&mut held, size_of_val(list.as_slice()))?;
         // A list written before format version 2 may lack counts a version 2 list must carry: they are counted from
         // the manifest itself.
         for m in &mut list {
@@ -1929,7 +1929,7 @@ impl Fit {
             let read = manifest::read_manifest(&self.get(&list[i].manifest_path, &mut held)?, &list[i])?;
             // The entries' own size. The manifest's bytes, still counted after they are let go, stand in for the
             // strings the entries copied from them.
-            self.objects.grow(&mut held, size_of_val(read.as_slice()))?;
+            self.objects.take_more(&mut held, size_of_val(read.as_slice()))?;
             entries.extend(read);
         }
         self.put_manifest(spec, snapshot_id, &manifest::merge(entries, snapshot_id))

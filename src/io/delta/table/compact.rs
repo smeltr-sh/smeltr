@@ -101,7 +101,7 @@ impl DeltaMaintainer {
             if !changed.contains(&live.path) {
                 // The add's JSON text stands in for the size of its parsed copy, which is not measured.
                 let bytes = add.to_string().len() + size_of::<Live>();
-                self.log.objects().grow(&mut held, bytes)?;
+                self.log.objects().take_more(&mut held, bytes)?;
                 files.push((live, add));
             }
             Ok(())

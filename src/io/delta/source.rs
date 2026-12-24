@@ -195,7 +195,7 @@ impl DeltaLog {
         let (mut last, mut last_held, mut at) = (HashMap::new(), self.log.grant(), 0);
         each_since(&self.log, snapshot, |action, _| {
             if last.insert(action.key.clone(), at).is_none() {
-                (self.log.objects()).grow(&mut last_held, action.key.len() + size_of::<(String, usize)>())?;
+                (self.log.objects()).take_more(&mut last_held, action.key.len() + size_of::<(String, usize)>())?;
             }
             at += 1;
             Ok(())
@@ -246,7 +246,8 @@ impl DeltaLog {
                 Action::Protocol(p) => protocol = Some(p),
                 Action::Metadata(m) => metadata = Some(*m),
                 Action::File(f) if f.data_change => {
-                    (self.log.objects()).grow(&mut files_held, line.len() + f.key.len() + size_of::<FileAction>())?;
+                    (self.log.objects())
+                        .take_more(&mut files_held, line.len() + f.key.len() + size_of::<FileAction>())?;
                     match f.add {
                         true => adds.push(f),
                         false => drop(removed.insert(f.path().to_string())),
