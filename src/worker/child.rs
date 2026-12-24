@@ -10,7 +10,7 @@
 //!
 //! ```text
 //!   supervisor                              runtime child
-//!       |--- Start: commit, group, secrets ----->|   loads, compiles, opens connectors
+//!       |--- Start: commit, group, secrets ----->|   loads, compiles
 //!       |<-- Ready ------------------------------|   only now is it running
 //!       |<-- Report: threads, logs, progress ----|   on its own interval, while it runs
 //!       |--- Capture: an invitation ------------>|

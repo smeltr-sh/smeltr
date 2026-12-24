@@ -325,9 +325,9 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
     </dd>
     <dt><strong>503</strong>, with <code>Retry-After</code></dt>
     <dd>
-      The receiver is not open, full, <a href="/docs/delivery#hold">blocked</a> or stopping, or the sender
-      took more than 30 seconds to send the whole body. It refuses a new export at once, and a stopping
-      receiver answers every export it holds. An exporter may send it again.
+      The receiver is full, <a href="/docs/delivery#hold">blocked</a>, stopping or not open, or the
+      sender took more than 30 seconds to send the whole body. It refuses a new export at once, and
+      a stopping receiver answers every export it has. An exporter may send it again.
     </dd>
     <dt><strong>401</strong></dt>
     <dd>

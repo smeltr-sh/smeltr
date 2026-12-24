@@ -2658,9 +2658,8 @@ fn expires(pem: &[u8]) -> Option<i64> {
     }
 }
 
-/// How long a runtime has to load, compile, open its connectors and say so. Kafka alone gives a client thirty
-/// seconds to set itself up, and a bundle may name several, so this is generous: what it bounds is a startup that
-/// will never finish, not one that is merely slow.
+/// How long a runtime has to load, compile and report that it is ready. This is generous: what it bounds is a startup
+/// that will never finish, not one that is merely slow.
 const STARTUP_BUDGET: Duration = Duration::from_secs(180);
 
 /// How often a worker its leader no longer knows tries its enrollment code again.
