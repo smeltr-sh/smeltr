@@ -514,8 +514,8 @@
     <dd>
       The error contains <code>The operation lacked the necessary privileges</code> or
       <code>The operation lacked valid authentication credentials</code>. Give the identity Smeltr
-      uses every permission that <a href="#permissions">Storage permissions</a> lists, under the table's
-      location.
+      uses every permission for the table's location listed in
+      <a href="#permissions">Storage permissions</a>.
     </dd>
     <dt><strong>Storage does not answer or returns an error</strong></dt>
     <dd>
