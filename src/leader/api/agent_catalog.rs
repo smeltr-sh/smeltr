@@ -485,12 +485,6 @@ const UNLISTED: &[Route] = &[
     },
     Route {
         method: "GET",
-        path: "/api/health",
-        what: "Each worker thread's last heartbeat, as `threads`, in the groups the caller views, and `silentAfterMs`, how long a worker may go without a heartbeat before it is silent. No query.",
-        body: "",
-    },
-    Route {
-        method: "GET",
         path: "/api/system",
         what: "Version, release, a newer published release and the last look for one, and the Kafka SASL mechanisms \
                this build offers. No query.",
@@ -643,6 +637,12 @@ const UNLISTED: &[Route] = &[
     },
     Route {
         method: "GET",
+        path: "/api/agent/web-page",
+        what: "A web page. HTML comes without scripts, styles, or any attribute but `href`. Only pages on the sites this prompt lists can be read; you cannot search the web. Long pages come in parts: to read on, send `next` as `from`. Query: url (http:// or https://), from.",
+        body: "",
+    },
+    Route {
+        method: "GET",
         path: "/api/agent/conversations/{id}",
         what: "Read back this conversation, the only one you can read, with `this` as its id, by a range of turns or a search: `items`, each with the `turn` it is of, and `turns`, how many there are. Query, at least one of: from (the first turn, counted from 0), to (stop before this turn; without it, only the `from` turn is read, or with no `from` every turn through the last), q (instead of whole turns, a snippet of each item whose text holds every word of q, within the turns from and to name: the newest 20 hits, and `found`, how many items match), skip (with q, pass over that many of the newest hits to read older ones).",
         body: "",
@@ -783,7 +783,7 @@ const UNLISTED: &[Route] = &[
     Route {
         method: "PUT",
         path: "/api/settings/agent",
-        what: "Set AI agent provider settings; turning on probes the endpoint. Only a person sets the instructions agents follow. No query.",
+        what: "Set AI agent provider settings; turning on probes the endpoint. Only a person sets the instructions agents follow and the sites they may read. No query.",
         body: "{ enabled: boolean, provider: 'anthropic'|'openai'|'openai-compatible', endpoint: string, model: string, apiKey?: string (absent keeps, '' removes) }",
     },
     Route {
@@ -1012,8 +1012,8 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
     ("PUT", "/api/me/agent-instructions"),
 ];
 
-// The routes the sources register, and the ungated list, which `tests/gate-tests.rs` also holds the gate to, here to
-// check the catalog against.
+// The routes the sources register, and the list of those that need no session, here to check the catalog against.
+// `tests/gate-tests.rs` holds the gate to that list too.
 #[cfg(test)]
 #[path = "../../../tests/harness/routes.rs"]
 mod routes;
@@ -1041,7 +1041,7 @@ mod tests {
             CATALOG.iter().any(|r| r.method == method && r.path == path)
                 || LEFT_OUT
                     .iter()
-                    .chain(routes::UNGATED)
+                    .chain(routes::SESSIONLESS)
                     .any(|(m, p)| *m == method && *p == path)
         };
         let unknown: Vec<_> = registered.iter().filter(|(m, p)| !known(m, p)).collect();

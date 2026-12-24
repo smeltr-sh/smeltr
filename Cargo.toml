@@ -187,6 +187,8 @@ foldhash = { version = "0.2", default-features = false, features = ["std"] }
 # Prometheus orders exemplars of one time and value by their labels' xxhash64.
 twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
+# Trims a web page the AI agent reads.
+lol_html = "3"
 # What every outbound client trusts (`io::trust`): Mozilla's roots as whole certificates, which ureq and
 # librdkafka take where `webpki-roots` gives only trust anchors, and the host's own store.
 webpki-root-certs = "1"

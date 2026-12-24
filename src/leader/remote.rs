@@ -1458,11 +1458,7 @@ mod tests {
                     content: Some(body.to_vec()),
                 })
                 .collect();
-            let author = Actor {
-                recorded: Default::default(),
-                id: "u-ada".to_string(),
-                display_name: "Ada".to_string(),
-            };
+            let author = Actor::account("u-ada", "Ada");
             let git::Committed::At(commit) =
                 git::commit_edits(&self.repo, git::MAIN_BRANCH, &head, Some(&head), &edits, title, &author).unwrap()
             else {

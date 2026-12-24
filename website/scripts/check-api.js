@@ -23,7 +23,7 @@ for (const file of ['api.rs', 'api/certificates.rs', 'api/acme.rs']) {
     if (!route) throw Error('Unknown path constant ' + match[2]);
     // axum's {id} and {*path} are the reference's :id and *path.
     const path = route.replace(/\{(\*?)(\w+)\}/g, (_, rest, name) => (rest || ':') + name);
-    if (!/^\/(api\/|health$)/.test(path) || path === '/api/*rest') continue;
+    if (!path.startsWith('/api/') || path === '/api/*rest') continue;
     // Read only the method chain inside this route, including nested layers.
     let depth = 1,
       end = match[0].length;

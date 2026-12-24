@@ -24,7 +24,7 @@ ignore = [
 # deliberate decision, not a default.
 # MPL-2.0 is copyleft per *file*: modifying one obliges us to publish that
 # file, and §3.3 lets the larger work ship under its own terms. We link
-# `uluru` unmodified, so it reaches nothing we write.
+# each such crate unmodified, so it reaches nothing we write.
 # OpenSSL is the OpenSSL/SSLeay pair, which arrives with the validated AWS-LC
 # module and not with the ordinary one. Both halves are permissive and ask for
 # a reproduced notice; SSLeay's clause 3 asks that an acknowledgment

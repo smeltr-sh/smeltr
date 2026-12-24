@@ -7,8 +7,8 @@
 use super::io::kafka::Offsets;
 use super::io::parquet::Columns;
 use super::io::{
-    BatchCompletion, BatchId, CommitMap, Destination, IoError, OwnedRecord, Rejection, Source, SourceRecord,
-    TopicPartition, Undelivered, Unsent,
+    BatchCompletion, BatchId, CommitMap, Destination, IoError, ListedColumns, OwnedRecord, Rejection, Source,
+    SourceRecord, TopicPartition, Undelivered, Unsent,
 };
 use super::plan::config::Payload;
 use super::sync::Mutex;
@@ -248,7 +248,7 @@ pub struct SentRecord {
     pub payload: Payload,
     pub placement: Option<String>,
     pub doc_id: Option<String>,
-    pub bloom_filters: Option<Arc<[String]>>,
+    pub listed: Option<Arc<ListedColumns>>,
     pub kept: Vec<(Payload, Arc<[u8]>)>,
     pub columns: Option<Columns>,
 }
@@ -584,7 +584,7 @@ impl Destination for FakeDestination {
                     payload: row.payload.clone(),
                     placement: row.placement.clone(),
                     doc_id: row.doc_id.clone(),
-                    bloom_filters: row.bloom_filters.clone(),
+                    listed: row.listed.clone(),
                     kept: row.kept.clone(),
                     columns: row.columns.clone(),
                 });

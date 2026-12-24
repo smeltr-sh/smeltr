@@ -77,9 +77,13 @@
   import Field from './Field.svelte';
   import UrlField from './UrlField.svelte';
   import UnitInput from './UnitInput.svelte';
+  import KeyedRows, { shadowed } from './KeyedRows.svelte';
   import InstructionsField, { tooLong } from './InstructionsField.svelte';
   import LeaderSecretField from './LeaderSecretField.svelte';
   import Toggle from './Toggle.svelte';
+
+  /** A host name: dot-separated labels, with no scheme, port or path. */
+  const SITE = /^[a-z\d]([a-z\d-]{0,61}[a-z\d])?(\.[a-z\d]([a-z\d-]{0,61}[a-z\d])?)*$/i;
 
   const form = new Baseline<AgentSettingsDto>(show, () => JSON.stringify(sent()));
   const settings = $derived(form.value);
@@ -94,6 +98,7 @@
   let keepDays = $state(90);
   let contextTokens = $state(200000);
   let instructions = $state('');
+  let sites = $state<{ key: string }[]>([]);
 
   function show(next: AgentSettingsDto) {
     enabled = next.enabled;
@@ -106,6 +111,7 @@
     keepDays = next.keepDays;
     contextTokens = next.contextTokens;
     instructions = next.instructions;
+    sites = next.sites.map((key) => ({ key }));
   }
 
   $effect(() => {
@@ -123,12 +129,20 @@
     enabled ? missingForAgents({ endpoint, model, keyHeld: apiKey !== '' || keyKept }) : [],
   );
   let endpointError = $state('');
+  /** Why the leader would refuse row `i` of the sites, or nothing. */
+  function siteRefusal(i: number): string | undefined {
+    const site = sites[i].key.trim();
+    return site === '' || SITE.test(site)
+      ? undefined
+      : `"${site}" is not a valid host name. Write it like docs.example.com, without https://, a port, or a path.`;
+  }
   const savable = $derived(
     form.isDirty &&
       !busy.on &&
       endpointError === '' &&
       missing.length === 0 &&
-      !tooLong(instructions),
+      !tooLong(instructions) &&
+      sites.every((_, i) => siteRefusal(i) === undefined),
   );
 
   /** The form as a save sends it: an empty key keeps the stored one. */
@@ -141,6 +155,10 @@
     keepDays,
     contextTokens,
     instructions: instructions.trim(),
+    sites: sites
+      .filter((_, i) => !shadowed(sites, i))
+      .map((s) => s.key.trim())
+      .filter((s) => s !== ''),
   });
 
   async function save(event: SubmitEvent) {
@@ -242,6 +260,31 @@
             Every person’s agent follows them.
           {/snippet}
         </InstructionsField>
+      </div>
+    </div>
+
+    <div class="setting">
+      <div>
+        <h3>Web pages</h3>
+      </div>
+      <div class="fields">
+        <KeyedRows
+          rows={sites}
+          field="sites"
+          label="Sites agents may read"
+          keyLabel="site"
+          keyPlaceholder="docs.example.com"
+          add="+ site"
+          blank={() => ({ key: '' })}
+          noun="site"
+          refusal={siteRefusal}
+        >
+          {#snippet help()}
+            List only sites you trust, because an agent could send data it has read in Smeltr to a
+            listed site. Each site includes its subdomains, so example.com also covers
+            docs.example.com. If no sites are listed, agents cannot open web pages.
+          {/snippet}
+        </KeyedRows>
       </div>
     </div>
 

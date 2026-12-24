@@ -105,6 +105,12 @@ impl Connection for Conn {
     async fn open(opts: Opts) -> Result<Conn, Failure> {
         connect(opts).await
     }
+
+    async fn cancel(&self, opts: Opts) {
+        if let Ok(mut other) = Conn::new(opts).await {
+            let _ = other.query_drop(format!("KILL QUERY {}", self.id())).await;
+        }
+    }
 }
 
 /// The TLS a connection under `Encrypted::Require` uses. mysql_async builds its own rustls configuration, from
@@ -137,9 +143,9 @@ async fn connect(opts: Opts) -> Result<Conn, Failure> {
     let version: Option<String> = conn.query_first("SELECT VERSION()").await.map_err(failed)?;
     let mariadb = version.is_some_and(|v| v.contains("MariaDB"));
     // smeltr reads a DATETIME as UTC, and the wait for late commits compares such a column with NOW() in the
-    // session's zone; UTC makes the two agree, and reads a TIMESTAMP in UTC too. A call that times out here drops the
-    // connection, and the server stops its statement only on a timeout of its own, a little earlier. A shorter one
-    // the database already sets stays. MySQL counts its timeout in milliseconds, MariaDB in seconds; 0 is none.
+    // session's zone; UTC makes the two agree, and reads a TIMESTAMP in UTC too. The server stops a statement on a
+    // timeout of its own, `STATEMENT_MARGIN` before the call here would time out. A shorter one the database already
+    // sets stays. MySQL counts its timeout in milliseconds, MariaDB in seconds; 0 is none.
     let limit = CALL_TIMEOUT - STATEMENT_MARGIN;
     let (variable, limit) = if mariadb {
         ("max_statement_time", limit.as_secs_f64())
@@ -189,7 +195,7 @@ impl Driver for MySqlDriver {
     fn run(&mut self, statement: &Statement, values: &[Value], held: &DriverGrant) -> Result<Rows, String> {
         let sql = statement.sql.clone();
         let values = values.to_vec();
-        self.shell.call(move |conn| {
+        self.shell.call_until(&held.unwanted(), move |conn| {
             let (sql, values, held) = (sql.clone(), values.clone(), held.share());
             Box::pin(read_only(conn, async move |conn: &mut Conn| {
                 // A prepared statement is exactly one statement: a second one smuggled into the query is refused

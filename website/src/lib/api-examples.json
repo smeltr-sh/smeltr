@@ -642,21 +642,7 @@
   "GET /api/health": {
     "errors": [],
     "ok": true,
-    "silentAfterMs": 4500,
-    "threads": [
-      {
-        "authorityExpiresMillis": null,
-        "commit": null,
-        "groupId": "east",
-        "kind": null,
-        "lastSeenMillisAgo": 1000,
-        "metrics": [],
-        "partitionsOwned": [],
-        "stopAfterUnreachableSecs": null,
-        "threadId": "t0",
-        "workerId": "worker-1"
-      }
-    ]
+    "version": "1.5.1"
   },
   "GET /api/main/diff": {
     "diff": "diff --git a/groups/east/system.json b/groups/east/system.json\n@@ -0,0 +1,4 @@\n+{\n+  \"version\": 6,\n+  \"name\": \"East\"\n+}\n\\ No newline at end of file\ndiff --git a/groups/east/pipelines/parse.json b/groups/east/pipelines/parse.json\n@@ -0,0 +1,5 @@\n+{\n+  \"id\": \"parse\",\n+  \"name\": \"Parse\",\n+  \"steps\": []\n+}\n\\ No newline at end of file\n",
@@ -708,7 +694,7 @@
       {
         "condition": "groupNotDeployed",
         "group": "east",
-        "message": "worker is heartbeating for group \"east\", but the deployed configuration lacks it; deploy a change adding groups/east/system.json or move the worker to an existing group",
+        "message": "worker is heartbeating for group \"east\", but the deployed configuration does not include it; deploy a change adding groups/east/system.json or move the worker to an existing group",
         "severity": "warning",
         "sinceMillis": 1767225600000,
         "subjectId": "worker-1",
@@ -814,7 +800,8 @@
       "instructions": "",
       "keepDays": 90,
       "model": "claude-opus-5-5",
-      "provider": "anthropic"
+      "provider": "anthropic",
+      "sites": []
     }
   },
   "GET /api/settings/alerts": {
@@ -987,7 +974,7 @@
       {
         "condition": "groupNotDeployed",
         "group": "east",
-        "message": "worker is heartbeating for group \"east\", but the deployed configuration lacks it; deploy a change adding groups/east/system.json or move the worker to an existing group",
+        "message": "worker is heartbeating for group \"east\", but the deployed configuration does not include it; deploy a change adding groups/east/system.json or move the worker to an existing group",
         "severity": "warning",
         "sinceMillis": 1767225600000,
         "subjectId": "worker-1",
@@ -1039,11 +1026,6 @@
         "workerId": "worker-1"
       }
     ]
-  },
-  "GET /health": {
-    "errors": [],
-    "ok": true,
-    "version": "1.5.1"
   },
   "PATCH /api/accounts/:id": {
     "access": {

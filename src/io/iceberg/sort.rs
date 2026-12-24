@@ -5,9 +5,10 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, BinaryArray, Int64Array};
 use arrow_schema::SortOptions;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::metadata::{Literal, Primitive, Schema, TableMetadata, Transform, Type};
+use super::table::column_id;
 use super::transform::{apply, result_type, source_path};
 use crate::io::sort::{KeyTransform, SortKey, SortOrder};
 use crate::io::table::{Kind, read};
@@ -29,6 +30,36 @@ pub(crate) fn order(metadata: &TableMetadata, id: i32, schema: &Schema, table: &
         Arc::default()
     });
     SortOrder { id, keys }
+}
+
+/// Every sort order in the table's metadata.
+fn declared(metadata: &TableMetadata) -> impl Iterator<Item = &Value> {
+    let orders = metadata.other.get("sort-orders").and_then(Value::as_array);
+    orders.into_iter().flatten()
+}
+
+/// The sort order a table is first given: by each of `columns` of `schema`, the first before the rest, ascending with
+/// its nulls first.
+pub(crate) fn ascending(columns: &[String], schema: &Schema) -> Result<Value, String> {
+    let fields = (columns.iter())
+        .map(|column| {
+            let path: Vec<String> = column.split('.').map(str::to_string).collect();
+            let id = column_id(&schema.fields, &path).ok_or_else(|| format!("the table has no column {column}"))?;
+            Ok(json!({"source-id": id, "transform": "identity", "direction": "asc", "null-order": "nulls-first"}))
+        })
+        .collect::<Result<Vec<Value>, String>>()?;
+    Ok(json!({"order-id": 1, "fields": fields}))
+}
+
+/// Whether the table has a sort order, or had one that was since removed.
+pub(crate) fn was_given(metadata: &TableMetadata) -> bool {
+    declared(metadata).any(|order| order["order-id"] != UNSORTED)
+}
+
+/// Whether the table's files are to be sorted as `order` says, whatever its id there.
+pub(crate) fn is_default(metadata: &TableMetadata, order: &Value) -> bool {
+    let id = default_id(metadata);
+    declared(metadata).any(|held| held["order-id"] == id && held["fields"] == order["fields"])
 }
 
 #[derive(Deserialize)]
@@ -65,8 +96,7 @@ fn keys(metadata: &TableMetadata, id: i32, schema: &Schema) -> Result<Arc<[SortK
     if id == UNSORTED {
         return Ok(Arc::default());
     }
-    let orders = metadata.other.get("sort-orders").and_then(Value::as_array);
-    let declared = (orders.into_iter().flatten())
+    let declared = declared(metadata)
         .find(|order| order["order-id"] == id)
         .ok_or_else(|| format!("the table has no sort order {id}"))?;
     let declared = Declared::deserialize(declared).map_err(|e| format!("sort order {id}: {e}"))?;
@@ -147,7 +177,6 @@ impl KeyTransform for Transformed {
 pub(crate) mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::{Date32Array, RecordBatch, StringArray, TimestampMicrosecondArray};
-    use serde_json::json;
 
     use super::*;
     use crate::io::sort::Sorter;

@@ -27,6 +27,7 @@ pub mod table_source;
 pub mod registry;
 pub mod remote_write;
 pub mod routes;
+pub mod s2s;
 pub mod sender;
 pub mod tick;
 pub mod wait;
@@ -50,6 +51,14 @@ use smeltr::plan::output::run_to_json;
 
 // What `src/fake.rs` reaches the library through.
 use smeltr::{io, plan, sync};
+
+/// The threads in `workers`, an answer of the leader's `/api/workers`. Each has sent a heartbeat.
+pub fn threads(workers: &serde_json::Value) -> Vec<serde_json::Value> {
+    let workers = workers["workers"].as_array();
+    (workers.into_iter().flatten())
+        .flat_map(|worker| worker["threads"].as_array().cloned().unwrap_or_default())
+        .collect()
+}
 
 /// A name no earlier run used, fit for a bucket, a queue or a directory: lowercase letters, digits and `-`.
 pub fn unique(prefix: &str) -> String {

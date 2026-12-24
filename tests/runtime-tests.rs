@@ -10,7 +10,9 @@ use smeltr::core::error::ExceptionKind;
 use smeltr::core::id::{DestId, FunctionId, SourceId};
 use smeltr::format::encoding::Encoding;
 use smeltr::io::settings::SourceMetas;
-use smeltr::io::{BatchId, Destination, IoError, PartitionLag, Rejection, Source, SourceRecord, TopicPartition};
+use smeltr::io::{
+    BatchId, Destination, IoError, ListedColumns, PartitionLag, Rejection, Source, SourceRecord, TopicPartition,
+};
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::plan::compile::compile;
 use smeltr::plan::config::{Answer, OnException, Payload, PipelineConfig, Step, Wrap};
@@ -1030,14 +1032,15 @@ fn pipeline_set_placement_and_id_reach_the_destination_unserialized() {
     );
 }
 
-/// Each row carries the bloom filters its own branch names, and rows naming the same ones share one list.
+/// Each row carries the bloom filters and the sort order its own branch names, and rows naming the same share one copy.
 #[test]
-fn pipeline_set_bloom_filters_reach_the_destination_with_each_row() {
+fn the_columns_a_pipeline_lists_reach_the_destination_with_each_row() {
     let body = r#"
         a = _raw; b = _raw;
-        if (_raw == "both") { __destination.bloomFilters = ["a", "b"]; }
-        else if (_raw == "one") { __destination.bloomFilters = ["b"]; }"#;
-    let texts = ["both", "none", "one", "both"];
+        if (_raw == "both") { __destination.bloomFilters = ["a", "b"]; __destination.sortOrder = ["b", "a"]; }
+        else if (_raw == "one") { __destination.sortOrder = ["b"]; }
+        else if (_raw == "mixed") { __destination.bloomFilters = ["a", "b"]; __destination.sortOrder = ["b"]; }"#;
+    let texts = ["both", "none", "one", "mixed", "both"];
     let src = FakeSource::new((0..).zip(texts).map(|(offset, text)| record(text, offset, 0)));
     let mut w = worker(plain_route(), vec![pipeline(0, vec![code(0, body)])], &src);
     let dest = FakeDestination::new();
@@ -1046,17 +1049,23 @@ fn pipeline_set_bloom_filters_reach_the_destination_with_each_row() {
     tick(&mut w).unwrap();
 
     let sent = dest.sent();
-    let named: Vec<Option<Vec<String>>> = sent
-        .iter()
-        .map(|r| r.bloom_filters.as_ref().map(|l| l.to_vec()))
-        .collect();
-    let list = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
-    assert_eq!(named, [list(&["a", "b"]), None, list(&["b"]), list(&["a", "b"])]);
+    let listed: Vec<Option<ListedColumns>> = sent.iter().map(|r| r.listed.as_deref().cloned()).collect();
+    let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let both = Some(ListedColumns {
+        bloom_filters: list(&["a", "b"]),
+        sort_order: list(&["b", "a"]),
+    });
+    let one = Some(ListedColumns {
+        bloom_filters: Vec::new(),
+        sort_order: list(&["b"]),
+    });
+    let mixed = Some(ListedColumns {
+        bloom_filters: list(&["a", "b"]),
+        sort_order: list(&["b"]),
+    });
+    assert_eq!(listed, [both.clone(), None, one, mixed, both]);
     assert!(
-        std::sync::Arc::ptr_eq(
-            sent[0].bloom_filters.as_ref().unwrap(),
-            sent[3].bloom_filters.as_ref().unwrap()
-        ),
+        std::sync::Arc::ptr_eq(sent[0].listed.as_ref().unwrap(), sent[4].listed.as_ref().unwrap()),
         "one copy for both rows"
     );
     assert!(
@@ -3363,6 +3372,47 @@ fn a_new_egress_reports_its_rows_delivered_at_zero() {
         .expect("rows_delivered reported");
     assert!(delivered.key.labels.contains(&("destination", "3".to_string())));
     assert!(matches!(delivered.value, MetricValue::Counter(0)));
+}
+
+/// Rows for a destination that has not opened wait: nothing is committed past them, a destination beside it on the same
+/// route gets its copy once, and they are delivered once the destination opens.
+#[test]
+fn rows_for_a_destination_that_has_not_opened_wait_until_it_does() {
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (late, beside) = (FakeDestination::new(), FakeDestination::new());
+    let src = FakeSource::new([record("{}", 7, 0)]);
+    let stage = Egress::start_or_open(
+        DestId::new(0),
+        "d",
+        Err(Box::new({
+            let (ready, late) = (ready.clone(), late.clone());
+            move || match ready.load(std::sync::atomic::Ordering::Relaxed) {
+                true => Ok(Box::new(late.clone())),
+                false => Err(IoError::transient("no ticket")),
+            }
+        })),
+        Duration::from_secs(5),
+        16_000_000,
+        crate::harness::account(16_000_000),
+        MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+    );
+    let both = vec![route_with_deliver(deliver_to(&[DestId::new(0), DestId::new(1)]))];
+    let mut w = worker(both, vec![pipeline(0, vec![])], &src);
+    w.add_destination(Target::of(DestId::new(0), stage).answering(Answer::Drop));
+    w.add_destination(target(DestId::new(1), beside.clone()));
+
+    turn(&mut w).unwrap();
+    std::thread::sleep(SETTLED);
+    let _ = turn(&mut w);
+    assert!(src.committed().is_empty(), "undelivered");
+
+    ready.store(true, std::sync::atomic::Ordering::Relaxed);
+    wait_until("the source to commit", Duration::from_secs(5), || {
+        let _ = turn(&mut w);
+        !src.committed().is_empty()
+    });
+    assert_eq!((late.sent().len(), beside.sent().len()), (1, 1), "each took it once");
+    assert_eq!(src.committed().last(), Some(&[(tp(0), 7i64)].into_iter().collect()));
 }
 
 /// Through the egress stage: a failed delivery is re-sent by egress and only then committed.

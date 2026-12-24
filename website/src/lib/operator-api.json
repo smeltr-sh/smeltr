@@ -184,7 +184,7 @@
     "path": "/api/me/agent-instructions",
     "summary": "Read the instructions your agent follows",
     "access": "Signed-in account",
-    "note": "administratorInstructions are written by an administrator for every agent."
+    "note": "Administrator instructions are set by an administrator for every agent."
   },
   {
     "group": "access",
@@ -362,8 +362,8 @@
         "enabled": true
       }
     },
-    "note": "Send apiKey the first time you turn agents on, and when you change the provider or endpoint. Otherwise omit it to keep the stored key. Omit keepDays, contextTokens or instructions to keep the stored value. The instructions field, at most 16 KiB, is what every person's agent follows. An agent cannot send that field. When agents are on and the endpoint reports the model's context size, the leader saves that size in place of contextTokens.",
-    "schema": "enabled: boolean, provider: string, endpoint: string, model: string, apiKey?: string, keepDays?: integer, contextTokens?: integer, instructions?: string"
+    "note": "Send apiKey the first time you turn agents on, and when you change the provider or endpoint. Otherwise omit it to keep the stored key. Omit keepDays, contextTokens, instructions or sites to keep the stored value. The instructions field, at most 16 KiB, is what every person's agent follows. The sites field lists the sites whose pages agents may read, such as docs.example.com. An agent cannot send either field. When agents are on and the endpoint reports the model's context size, the leader saves that size in place of contextTokens.",
+    "schema": "enabled: boolean, provider: string, endpoint: string, model: string, apiKey?: string, keepDays?: integer, contextTokens?: integer, instructions?: string, sites?: string[]"
   },
   {
     "group": "admin",
@@ -779,6 +779,27 @@
     "summary": "List models and the provider’s default",
     "access": "Signed-in account",
     "note": "409 when disabled or unconfigured. 502 on an upstream failure."
+  },
+  {
+    "group": "docs",
+    "method": "GET",
+    "path": "/api/agent/web-page",
+    "summary": "Read a web page on a site that agents may read",
+    "access": "Signed-in account",
+    "query": "url=https%3A%2F%2Fdocs.example.com%2Flogs",
+    "result": {
+      "url": "https://docs.example.com/logs",
+      "next": 30720,
+      "text": "<h1>Log fields</h1>…"
+    },
+    "nextPart": {
+      "query": "url=https%3A%2F%2Fdocs.example.com%2Flogs&from=30720",
+      "result": {
+        "url": "https://docs.example.com/logs",
+        "text": "…<p>The last field is zone.</p>"
+      }
+    },
+    "note": "A long page comes in parts. If the response has a next value, send that value as the from query parameter to read the next part. 403 when the address is not allowed, such as when its site is not listed. 409 when agents are off. 502 when the page cannot be read."
   },
   {
     "group": "docs",
@@ -1468,14 +1489,6 @@
   {
     "group": "monitoring",
     "method": "GET",
-    "path": "/health",
-    "summary": "Check that the leader is up and read its version",
-    "access": "Public",
-    "note": "503 when the leader cannot read its database."
-  },
-  {
-    "group": "monitoring",
-    "method": "GET",
     "path": "/api/enrollment-codes",
     "summary": "List worker enrollment codes and usage limits",
     "access": "Administrator",
@@ -1514,9 +1527,9 @@
     "group": "monitoring",
     "method": "GET",
     "path": "/api/health",
-    "summary": "Inspect thread heartbeats and the silence threshold",
-    "access": "Viewer in at least one area",
-    "note": "The threshold is in milliseconds. Compare with the worker roster."
+    "summary": "Check that the leader is up and read its version",
+    "access": "Public",
+    "note": "503 when the leader cannot read its database."
   },
   {
     "group": "monitoring",

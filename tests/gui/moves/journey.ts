@@ -1468,7 +1468,7 @@ const rollBack: Move = {
     await expect
       .poll(
         async () => {
-          const rows: Row[] = (await api.get('/api/health')).threads;
+          const rows = await threads<Row>(api);
           return heartbeating(world).every((w) =>
             rows.some(
               (t) =>
@@ -2914,6 +2914,12 @@ async function switchScope(page: Page, from: string, to: string) {
   await expect(page.getByRole('button', { name: chip(to), exact: true })).toBeVisible();
 }
 
+/** The threads the leader has heard from, as `/api/workers` lists them. */
+async function threads<Thread>(api: Awaited<ReturnType<Journey['truth']>>): Promise<Thread[]> {
+  const { workers } = await api.get('/api/workers');
+  return workers.flatMap((worker: { threads: Thread[] }) => worker.threads);
+}
+
 /** Waits until a worker of `default` runs the deployed commit: a capture asks the workers running the route, and a
  * deploy reaches them in time. One may never take it: the workers share a host, so only one holds a receiver's port,
  * and the others keep what they ran. */
@@ -2923,8 +2929,8 @@ async function deployReached(j: Journey) {
     .poll(
       async () => {
         const { deployed } = await api.get('/api/main/history?limit=1');
-        return (await api.get('/api/health')).threads.some(
-          (t: { workerId: string; groupId: string; commit: string }) =>
+        return (await threads<{ workerId: string; groupId: string; commit: string }>(api)).some(
+          (t) =>
             t.groupId === 'default' &&
             heartbeating(j.world).includes(t.workerId) &&
             t.commit === deployed,
@@ -3502,7 +3508,7 @@ const roleGroups: Move = {
 
 const turnOnAgents: Move = {
   name: 'turn-on-agents',
-  leadsTo: ['set-agent-permissions', 'set-agent-instructions', 'ask-agent'],
+  leadsTo: ['set-agent-permissions', 'set-agent-instructions', 'set-agent-sites', 'ask-agent'],
   weight: (w) => (w.password && !w.agentsOn ? 1 : 0),
   run: async (j) => {
     const { page, leader, model, world } = j;
@@ -3525,6 +3531,7 @@ const turnOnAgents: Move = {
       keepDays: 90,
       contextTokens: MODEL_CONTEXT,
       instructions: '',
+      sites: [],
     });
     expect((await truth.get('/api/auth/session')).agents).toBe(true);
     return 'turn AI agents on';
@@ -3587,6 +3594,30 @@ const setAgentInstructions: Move = {
       instructions: text,
     });
     return `tell my agent: ${text}`;
+  },
+};
+
+const setAgentSites: Move = {
+  name: 'set-agent-sites',
+  weight: (w) => (w.password && w.agentsOn ? 1 : 0),
+  run: async (j) => {
+    const { page, leader, rng } = j;
+    await goto(page, leader, '#/admin/system/agents');
+    const sites = page.getByRole('group', { name: /^Sites agents may read\b/ });
+    const remove = sites.getByRole('button', { name: 'remove' });
+    const settings = async () => (await (await j.truth()).get('/api/settings/agent')).settings;
+    // An earlier such move may have listed a site.
+    const { sites: before } = await settings();
+    await expect(remove).toHaveCount(before.length);
+    for (let i = 0; i < before.length; i++) await remove.first().click();
+    const name = `site-${rng.below(1_000_000)}.example.com`;
+    await sites.getByRole('button', { name: '+ site' }).click();
+    await sites.getByRole('textbox', { name: 'site' }).fill(name);
+    const save = page.getByRole('button', { name: 'Save', exact: true });
+    await save.click();
+    await expect(save).toBeDisabled();
+    expect((await settings()).sites).toEqual([name]);
+    return `let agents read ${name}`;
   },
 };
 
@@ -4211,6 +4242,7 @@ export const MOVES: readonly Move[] = [
   turnOnAgents,
   setAgentPermissions,
   setAgentInstructions,
+  setAgentSites,
   askAgent,
   askAgentInPanel,
   restartConversation,

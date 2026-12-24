@@ -249,8 +249,14 @@ pub fn trino(test_name: &str) -> Option<String> {
 /// The rows Trino at `url` answers `sql` with, each a JSON array of its columns. Err with Trino's message when the
 /// query fails.
 pub fn trino_query(url: &str, sql: &str) -> Result<Vec<Vec<serde_json::Value>>, String> {
+    trino_query_with(url, "", sql)
+}
+
+/// [`trino_query`] with the session properties `session`, as `name=value` pairs a comma apart.
+pub fn trino_query_with(url: &str, session: &str, sql: &str) -> Result<Vec<Vec<serde_json::Value>>, String> {
     let mut answer: serde_json::Value = ureq::post(format!("{url}/v1/statement"))
         .header("X-Trino-User", "smeltr-live")
+        .header("X-Trino-Session", session)
         .send(sql)
         .map_err(|e| e.to_string())?
         .body_mut()

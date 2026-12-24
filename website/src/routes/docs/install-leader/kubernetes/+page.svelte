@@ -66,8 +66,8 @@
     filesystem. Smeltr writes only to its volumes, so nothing else needs to be writable.
   </p>
   <p>
-    The readiness probe on <code>/health</code> takes the leader out of the Service while it cannot read
-    its database. Browsers and workers cannot reach the leader through the Service until it recovers.
+    The readiness probe on <code>/api/health</code> takes the leader out of the Service while it cannot
+    read its database. Browsers and workers cannot reach the leader through the Service until it recovers.
   </p>
   <p>
     The leader makes its data directory and the secrets encryption key's directory private to
@@ -152,7 +152,7 @@ spec:
               containerPort: 4000
           readinessProbe:
             httpGet:
-              path: /health
+              path: /api/health
               port: http
           volumeMounts:
             - name: config
