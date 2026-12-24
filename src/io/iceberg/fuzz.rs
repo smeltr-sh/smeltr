@@ -2762,7 +2762,9 @@ fn laid_out_as_asked(bytes: &[u8], properties: &BTreeMap<String, String>) -> Res
 }
 
 /// Err when the table's manifests were merged though its properties turn merging off. A merged manifest carries the
-/// files of the manifests it replaced as existing.
+/// files of the manifests it replaced as existing, and none as deleted. A compaction that replaces some of a
+/// manifest's files rewrites that manifest whether or not merging is on. It lists the replaced files as deleted and the
+/// rest as existing.
 fn merged_as_asked(
     table: &TableMetadata,
     objects: &[(String, Vec<u8>)],
@@ -2776,7 +2778,7 @@ fn merged_as_asked(
         .ok_or(format!("{} is not in the bucket", snapshot.manifest_list))?;
     let merged = manifest::read_manifest_list(&bytes.1)?
         .iter()
-        .any(|m| m.existing_files_count.is_some_and(|n| n > 0));
+        .any(|m| m.existing_files_count.is_some_and(|n| n > 0) && m.deleted_files_count == Some(0));
     let off = table
         .properties
         .get("commit.manifest-merge.enabled")
@@ -2939,6 +2941,25 @@ fn counted_as_written(
     Ok(())
 }
 
+/// Whether the table's column at the dotted path `leaf` is of type `variant`.
+fn holds_variant(schema: &Schema, leaf: &str) -> bool {
+    let path: Vec<&str> = leaf.split('.').collect();
+    field_at(&schema.fields, &path)
+        .is_some_and(|f| matches!(&f.field_type, Type::Primitive(Primitive::Other(t)) if t == "variant"))
+}
+
+/// What `v` reads back as from a `variant` column when `native`, else from a column of its JSON text. A value with no
+/// text, such as an empty object, reads as null from a column of JSON text.
+fn variant_as_read(v: variant::Encoded, native: bool) -> Val {
+    let mut doc = Vec::new();
+    match native {
+        true if matches!(variant::read(v), Value::Null) => Val::Null,
+        true => Val::Str(spec_text(v)),
+        false if json::write_variant(v, &mut doc) => Val::Str(json::as_string(&doc).into_owned()),
+        false => Val::Null,
+    }
+}
+
 fn check_table(
     fake: &Arc<Mutex<Fake>>,
     store: &Arc<InMemory>,
@@ -3056,25 +3077,12 @@ fn check_table(
             for (leaf, _) in leaves {
                 let mut want = sent.get(leaf).cloned().unwrap_or(Val::Null);
                 if let Val::Variant(b) = &want {
-                    let path: Vec<&str> = leaf.split('.').collect();
-                    let held = field_at(&schema.fields, &path).map(|f| &f.field_type);
-                    want = match held {
-                        Some(Type::Primitive(Primitive::Other(t))) if t == "variant" => {
-                            reached.push("variant written as variant".into());
-                            match variant::read(variant::Encoded::check(b)) {
-                                Value::Null => Val::Null,
-                                _ => Val::Str(spec_text(variant::Encoded::check(b))),
-                            }
-                        }
-                        _ => {
-                            reached.push("variant written as text".into());
-                            let mut doc = Vec::new();
-                            match json::write_variant(variant::Encoded::check(b), &mut doc) {
-                                true => Val::Str(json::as_string(&doc).into_owned()),
-                                false => Val::Null,
-                            }
-                        }
-                    };
+                    let native = holds_variant(schema, leaf);
+                    reached.push(format!(
+                        "variant written as {}",
+                        if native { "variant" } else { "text" }
+                    ));
+                    want = variant_as_read(variant::Encoded::check(b), native);
                 }
                 if row.get(leaf) != Some(&want) {
                     return Err(format!("row {id}'s {leaf} reads {:?}, not {want:?}", row.get(leaf)));
@@ -3862,6 +3870,12 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut plans: Vec<Vec<Batch>> = Vec::new();
     let mut batch_id = 0;
     let wide = rng.chance(3) || rolls;
+    let schema = (fake.lock().table.as_ref()).and_then(|t| t.schema().cloned());
+    let schema = schema.ok_or("the table has no schema")?;
+    let reads_null = |leaf: &str, v: &Val| match v {
+        Val::Variant(b) => variant_as_read(variant::Encoded::check(b), holds_variant(&schema, leaf)) == Val::Null,
+        v => *v == Val::Null,
+    };
     for _ in 0..writers {
         let count = 1 + rng.below(4);
         if count > 1 {
@@ -3909,8 +3923,12 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                             None => {}
                         }
                     }
-                    // As the table reads it: a variant that holds null is a null map.
-                    if required.iter().any(|leaf| read.get(leaf) == Some(&Val::Null)) {
+                    // As the table reads it: a variant whose value is null is a null map, and one with no text is null
+                    // in a column of JSON text.
+                    if required
+                        .iter()
+                        .any(|leaf| read.get(leaf).is_some_and(|v| reads_null(leaf, v)))
+                    {
                         reached.push("row null in a required column".into());
                         refused.push(i);
                         return Some(row);
