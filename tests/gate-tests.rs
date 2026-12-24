@@ -2932,23 +2932,31 @@ fn the_openapi_file_is_what_a_leader_answers() {
 fn a_source_or_group_that_is_not_deployed_is_refused() {
     let leader = start("unknown-source");
     let op = operator(&leader);
-    for (area, why) in [
+    let mark = serde_json::json!({ "sinceMillis": 0, "was": "outage" });
+    let sender_mark = serde_json::json!({ "field": "host", "value": "web01", "sinceMillis": 0, "was": "outage" });
+    for (area, no_stats) in [
         ("default", "declares no source"),
         ("nosuch", "there is no worker group"),
         ("shared", "there is no worker group"),
     ] {
+        let not_deployed = format!("source \"nosuch\" is not deployed in worker group \"{area}\"; deploy it first");
         let source = format!("/api/areas/{area}/sources/nosuch");
         let answers = [
             leader.put_as(&op, &format!("{source}/preset"), serde_json::json!({ "rows": "fast" })),
             leader.put_as(&op, &format!("{source}/senders/fields"), serde_json::json!({})),
             leader.post_as(&op, &format!("{source}/reset-history"), serde_json::json!({})),
-            leader.get_as(&op.session, &format!("/api/areas/{area}/stats?kind=source&id=nosuch")),
+            leader.post_as(&op, &format!("{source}/mark"), mark.clone()),
+            leader.post_as(&op, &format!("{source}/senders/mark"), sender_mark.clone()),
         ];
         for (status, answer) in answers {
             assert_eq!(status, 404, "{area}: {answer}");
-            let message = answer["errors"][0]["message"].as_str().unwrap();
-            assert!(message.contains(why), "{area}: {message}");
+            assert_eq!(answer["errors"][0]["message"], not_deployed);
         }
+        let stats = format!("/api/areas/{area}/stats?kind=source&id=nosuch");
+        let (status, answer) = leader.get_as(&op.session, &stats);
+        assert_eq!(status, 404, "{area}: {answer}");
+        let message = answer["errors"][0]["message"].as_str().unwrap();
+        assert!(message.contains(no_stats), "{area}: {message}");
         let (_, past) = leader.get_as(&op.session, &format!("{source}/past"));
         assert_eq!(past["preset"], "balanced", "nothing was kept for {area}");
     }
@@ -5356,6 +5364,10 @@ fn fleet_examples() -> Vec<(String, serde_json::Value)> {
     ] {
         on.example(name, &[]);
     }
+    let source = "/api/areas/east/sources/events";
+    on.call("PUT", &format!("{source}/preset"), Some(json!({ "rows": "fast" })));
+    let (_, past) = on.leader.get_as(&on.op.session, &format!("{source}/past"));
+    assert_eq!(past["preset"], "fast", "a preset picked for a deployed source is kept");
     on.answers
 }
 

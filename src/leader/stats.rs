@@ -433,7 +433,7 @@ pub fn build(
     answer
 }
 
-pub(super) fn undeclared(group: &str, kind: &str, id: &str) -> Refusal {
+fn undeclared(group: &str, kind: &str, id: &str) -> Refusal {
     Refusal::not_found(format!("worker group {group:?} declares no {kind} {id:?}"))
 }
 

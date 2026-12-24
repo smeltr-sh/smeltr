@@ -112,16 +112,17 @@ pub(crate) fn resolve_group_at(
     )
 }
 
-/// Like [`resolve_group_at`], but refuses as not found a group that `rev` does not have.
+/// Like [`resolve_group_at`], but nothing for a group that `rev` does not have.
 pub(crate) fn known_group_at(
     repo: &Path,
     rev: &str,
     group_id: &str,
-) -> Result<crate::config_file::LoadedSystem, Refusal> {
+) -> Result<Option<crate::config_file::LoadedSystem>, Refusal> {
     if !groups_at(repo, rev)?.iter().any(|group| group == group_id) {
-        return Err(Refusal::not_found(format!("there is no worker group {group_id:?}")));
+        return Ok(None);
     }
-    resolve_group_at(repo, rev, group_id).map_err(|e| Refusal::internal(e.to_string()))
+    let system = resolve_group_at(repo, rev, group_id).map_err(|e| Refusal::internal(e.to_string()))?;
+    Ok(Some(system))
 }
 
 /// Every group `rev` holds a subtree for. A name `group_subtree` would refuse is not a group any worker can be in,

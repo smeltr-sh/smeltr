@@ -19,7 +19,6 @@ use super::AppState;
 use super::envelope::{Empty, Envelope, Refusal};
 use super::senders::Sender;
 use super::series::YEAR_MS;
-use super::stats::undeclared;
 use super::store::{Actor, Store};
 use super::throughput::{Presets, Subject};
 use super::warnings::{self, Condition, SubjectKind};
@@ -271,15 +270,17 @@ impl Marking {
         }
     }
 
-    /// Refuses a source that the deployed commit does not have in its worker group: a mark on it would do nothing.
-    fn names_a_source(&self) -> Result<(), Refusal> {
+    /// Refuses a source that is not deployed in its worker group, so that a wrong name is not taken for a change that
+    /// worked.
+    fn check_deployed(&self) -> Result<(), Refusal> {
+        let Marking { group, source, .. } = self;
         let repo = git::repo_path(&leader_data_dir());
-        let commit = git::deployed(&repo).ok_or_else(|| Refusal::not_found("nothing is deployed yet"))?;
-        let sources = tree::known_group_at(&repo, &commit, &self.group)?.topology.sources;
-        match sources.iter().any(|source| source.name == self.source) {
-            true => Ok(()),
-            false => Err(undeclared(&self.group, "source", &self.source)),
+        let running = git::deployed(&repo).map_or(Ok(None), |commit| tree::known_group_at(&repo, &commit, group))?;
+        if running.is_some_and(|system| system.topology.sources.iter().any(|s| s.name == *source)) {
+            return Ok(());
         }
+        let why = format!("source {source:?} is not deployed in worker group {group:?}; deploy it first");
+        Err(Refusal::not_found(why))
     }
 
     /// Makes `change` to the stored marks and writes them with who made it. Off the async runtime.
@@ -297,7 +298,7 @@ impl Marking {
                 let why = "the stored marks on rows warnings cannot be read, so the change was not made";
                 Refusal::new(cause.status, format!("{why}: {}", cause.message()))
             })?;
-            self.names_a_source()?;
+            self.check_deployed()?;
             change(&mut marks, &self, &actor, now_ms)?;
             let target = match &self.sender {
                 Some(sender) => format!("{}/{}/{}={}", self.group, self.source, sender.field, sender.value),
