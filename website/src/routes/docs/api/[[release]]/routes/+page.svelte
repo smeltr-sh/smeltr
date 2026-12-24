@@ -226,6 +226,18 @@
               <p><strong>Example success response</strong></p>
               <pre><code>{JSON.stringify({ ok: true, errors: [], ...op.result }, null, 2)}</code
                 ></pre>
+              {#if op.nextPart}
+                <p><strong>Example request for the next part</strong></p>
+                <pre><code>{command({ ...op, query: op.nextPart.query })}</code></pre>
+                <p><strong>Example success response for the next part</strong></p>
+                <pre><code
+                    >{JSON.stringify(
+                      { ok: true, errors: [], ...op.nextPart.result },
+                      null,
+                      2,
+                    )}</code
+                  ></pre>
+              {/if}
             {/if}
           {/if}
           <p>

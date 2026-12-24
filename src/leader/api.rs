@@ -250,6 +250,7 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
                 get(agents::get_settings).put(agents::put_settings),
             )
             .route("/api/agent/models", get(chat::models))
+            .route("/api/agent/web-page", get(agents::web_page))
             .route("/api/agent/conversations", get(chat::list).post(chat::start))
             .route("/api/agent/conversations/{id}", get(chat::read).delete(chat::delete))
             .route("/api/agent/conversations/{id}/messages", post(chat::add_message))

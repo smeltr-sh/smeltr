@@ -490,7 +490,7 @@ async fn client(host: &Turned, turns: &[Turn]) -> Result<(Box<dyn model::Model>,
         cache_key: Some(host.conversation.clone()),
         person: Some(crate::leader::auth::hash_secret(&host.account)),
     };
-    let system = agent::system_prompt(&CATALOG, &instructions);
+    let system = agent::system_prompt(&CATALOG, &settings.sites, &instructions);
     Ok((model::model(endpoint)?, system, asking))
 }
 

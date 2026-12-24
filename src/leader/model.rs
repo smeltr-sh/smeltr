@@ -112,6 +112,8 @@ pub struct Settings {
     pub context: u64,
     /// What the administrator tells every person's agent to do.
     pub instructions: String,
+    /// The sites whose pages agents may read, each by its host name, its subdomains with it. Empty: no agent reads any.
+    pub sites: Vec<String>,
 }
 
 impl Default for Settings {
@@ -125,6 +127,7 @@ impl Default for Settings {
             keep_days: DEFAULT_KEEP_DAYS,
             context: DEFAULT_CONTEXT,
             instructions: String::new(),
+            sites: Vec::new(),
         }
     }
 }

@@ -5930,6 +5930,8 @@ export interface AgentSettingsDto {
   contextTokens: number;
   /** What the administrator tells every person's agent to do. */
   instructions: string;
+  /** The sites whose pages agents may read, by host name. */
+  sites: string[];
 }
 
 export type AgentSettingsResult = {
@@ -5953,6 +5955,7 @@ export function putAgentSettings(req: {
   keepDays?: number;
   contextTokens?: number;
   instructions?: string;
+  sites?: string[];
 }): Promise<AgentSettingsResult | AccountRefusal> {
   return accountCall('/api/settings/agent', json('PUT', req));
 }

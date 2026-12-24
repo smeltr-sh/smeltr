@@ -1,5 +1,6 @@
-//! The clients the leader opens to services it alone talks to: the OpenID provider and the model endpoint. Each
-//! verifies the far end through AWS-LC against the public roots, and reads what comes back to a bound.
+//! The clients the leader opens to what it alone talks to, such as the OpenID provider, the model endpoint and the web
+//! pages an agent reads. Each verifies an HTTPS far end through AWS-LC against the public roots and the host's own store,
+//! and limits how much it reads of each answer.
 
 use std::time::Duration;
 
@@ -16,7 +17,17 @@ pub(crate) fn client(
     timeout: Duration,
     redirect: reqwest::redirect::Policy,
 ) -> Result<reqwest::Client, String> {
-    let scheme = check_url(url, false)?;
+    let https_only = check_url(url, false)? == "https";
+    client_over(https_only, what, timeout, redirect)
+}
+
+/// [`client`], for an address the caller has already checked. It may be plain HTTP unless `https_only`.
+pub(crate) fn client_over(
+    https_only: bool,
+    what: &str,
+    timeout: Duration,
+    redirect: reqwest::redirect::Policy,
+) -> Result<reqwest::Client, String> {
     let roots = crate::io::trust::store(None).map_err(|e| e.to_string())?;
     let tls = rustls::ClientConfig::builder_with_provider(crate::crypto::in_use())
         .with_safe_default_protocol_versions()
@@ -25,7 +36,7 @@ pub(crate) fn client(
         .with_no_client_auth();
     reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
-        .https_only(scheme == "https")
+        .https_only(https_only)
         .timeout(timeout)
         .connect_timeout(CONNECT_TIMEOUT)
         .redirect(redirect)
