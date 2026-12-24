@@ -2,8 +2,8 @@
 //! by side. `just check-all` runs every one and holds a merge to main, so a choice here that misses a test costs a
 //! round trip, never what reaches main.
 //!
-//! - Documents are read only by `tools/citations`, which runs on every change: a cited name resolves against the
-//!   whole tree, so a change to any file can leave a citation naming something that is gone.
+//! - Documents and GitHub workflows are read only by `tools/citations`, which runs on every change: a cited name
+//!   resolves against the whole tree, so a change to any file can leave a citation naming something that is gone.
 //! - A `src/` file picks its module's unit tests, the integration modules that name its module or share a word of
 //!   its name (`src/io/kafka.rs` picks `kafka_tests`), and the tests whose source names its path. One under
 //!   `src/bin/` picks the binaries' tests and the tests that launch the binary; one of `leader::api` picks the tests
@@ -294,7 +294,11 @@ impl Tree {
             self.add(plan, owners);
             return true;
         }
-        if path.starts_with("docs/") || path.ends_with(".md") || path == "LICENSE" {
+        if path.starts_with("docs/")
+            || path.starts_with(".github/workflows/")
+            || path.ends_with(".md")
+            || path == "LICENSE"
+        {
             why(plan, "the citation checks");
             return true;
         }
@@ -621,8 +625,8 @@ mod tests {
     }
 
     #[test]
-    fn documents_alone_run_the_citation_checks() {
-        let p = plan(&["docs/a.md", "README.md", "LICENSE"]);
+    fn documents_and_workflows_alone_run_the_citation_checks() {
+        let p = plan(&["docs/a.md", "README.md", "LICENSE", ".github/workflows/check.yml"]);
         assert!(!p.all && !p.clippy && p.tests.is_empty());
         assert_eq!(
             p.jobs(),
