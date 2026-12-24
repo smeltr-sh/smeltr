@@ -155,9 +155,9 @@ table open, and only the assigned worker maintains it, on a thread of its own:
   partition's small files once there are two.
 
 An Iceberg table can have a sort order. Smeltr sorts each file as it writes it,
-so its rows are sorted only once. When Smeltr cannot sort by the order, it
-writes the files unsorted. Compacting sorted files merges them, which keeps the
-order without sorting again.
+so rows are only sorted once. When Smeltr cannot sort by the order, it writes
+the files unsorted. Compacting sorted files merges them, preserving the order
+without re-sorting.
 
 Small files not in the table's sort order (such as files written before the
 order was set, or left unsorted by another writer) are sorted during compaction.
@@ -166,9 +166,9 @@ merges the sorted files. Full-size files are never rewritten, so they stay
 unsorted.
 
 One commit can replace small files in many partitions. The run commits each time
-its new files add up to the target file size. This keeps the number of commits
-low for a table with many partitions. If a worker stops, it loses only the work
-done since its last commit.
+its new files add up to the target file size. This keeps commit counts low for
+tables with many partitions, and if a worker stops, it loses only the work done
+since its last commit.
 
 Each run reads the table again, and changes nothing in a table this writer does
 not support. The other writers' commits go ahead as before. A table's
