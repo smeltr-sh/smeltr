@@ -1059,9 +1059,15 @@ mod tests {
         assert_eq!(
             split([off, &signed("s3tables")], &[0, 1, 2]),
             all,
-            "S3 Tables maintains its tables itself"
+            "maintain table is off by default for S3 Tables"
         );
-        assert_ne!(split([off, &signed("glue")], &[0, 1, 2]), all);
+        let glue = signed("glue");
+        let glue_s3_tables = format!(r#"{glue}, "warehouse": "123456789012:s3tablescatalog/lake""#);
+        assert_eq!(split([off, &glue_s3_tables], &[0, 1, 2]), all);
+        let turned_on = format!(r#"{}, "maintainTable": true"#, signed("s3tables"));
+        for changes in [glue, turned_on] {
+            assert_ne!(split([off, &changes], &[0, 1, 2]), all, "{changes}");
+        }
     }
 
     /// A destination's reserve is one batch, whatever its kind.

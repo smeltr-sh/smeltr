@@ -39,7 +39,7 @@
             "prs": [1627, 1633]
           },
           {
-            "text": "If Smeltr maintains your Iceberg tables, grant the destination read access to their data files before upgrading, or turn off maintain table. Skip this step for Amazon S3 Tables, which manages its own maintenance. With maintain table on, the destination now compacts small files, which reads the data files. Without read access, compaction fails and the destination logs a warning.",
+            "text": "If Smeltr maintains your Iceberg tables, grant the destination read access to their data files before upgrading, or turn off maintain table. Skip this step for an Amazon S3 Tables destination that leaves maintain table off, which is the default. With maintain table on, the destination now compacts small files, which reads the data files. Without read access, compaction fails and the destination logs a warning.",
             "prs": [1640]
           },
           {
@@ -261,7 +261,7 @@
             "prs": [1625]
           },
           {
-            "text": "An Iceberg destination with maintain table on now removes a table's orphan files once a day. Those are the files under its data and metadata locations that are older than 3 days and that the table no longer uses. These include old metadata files the table no longer lists. Files that only expired snapshots used are now deleted this way, not when the snapshots expire. The destination never maintains a table in S3 Tables.",
+            "text": "An Iceberg destination with maintain table on now removes a table's orphan files once a day. Those are the files under its data and metadata locations that are older than 3 days and that the table no longer uses. These include old metadata files the table no longer lists. Files that only expired snapshots used are now deleted this way, not when the snapshots expire. Maintain table is off by default for Amazon S3 Tables, which manages its own maintenance.",
             "prs": [1627]
           },
           {
@@ -273,7 +273,7 @@
             "prs": [1640, 1693, 1798]
           },
           {
-            "text": "If your destinations fall behind after the upgrade, give more memory to each worker that has an Iceberg or Delta destination with maintain table on. These workers now give table maintenance, such as compacting small files, half of the memory that destinations shared. An Iceberg destination whose catalog is S3 Tables needs no such memory, but one that reaches S3 Tables through AWS Glue does. On every other worker, destinations still share all of the memory.",
+            "text": "If your destinations fall behind after the upgrade, give more memory to each worker that has an Iceberg or Delta destination with maintain table on. These workers now give table maintenance, such as compacting small files, half of the memory that destinations shared. On every other worker, destinations still share all of the memory.",
             "prs": [1868]
           },
           {
@@ -474,7 +474,7 @@
           },
           {
             "text": "Delta and Iceberg destinations now leave a table unchanged when they cannot write a partition column's type. An Iceberg destination also leaves a table unchanged when it cannot use the table's data or metadata location. Before, these destinations could add columns for new record fields before refusing the table.",
-            "prs": [1852, 1862]
+            "prs": [1852, 1862, 1876]
           },
           {
             "text": "You can now choose Stop while Run waits for a slow query in a PostgreSQL or MySQL source's form. The worker then asks the database to cancel the query. The form keeps the columns the worker found, and you can change the query and run it again. If you do not choose Stop, Run waits up to 5 minutes for a row. Before, the form could keep waiting until you closed it.",
