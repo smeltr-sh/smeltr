@@ -5218,7 +5218,11 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
   const warehouse = dialog.getByRole('textbox', { name: /^warehouse/ });
   await warehouse.fill('123456789012:s3tablescatalog/lake');
   await expect(maintain).not.toBeChecked();
+  const aboutMaintain = dialog.getByRole('button', { name: 'About maintain table', exact: true });
+  await aboutMaintain.click();
+  await expect(admin.getByRole('link', { name: /^Amazon S3 Tables/ })).toBeVisible();
   await admin.screenshot({ path: test.info().outputPath('iceberg-s3-tables.png') });
+  await aboutMaintain.click();
   await maintain.click();
   await expect(maintain).toBeChecked();
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
