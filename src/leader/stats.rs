@@ -434,7 +434,7 @@ pub fn build(
 }
 
 fn undeclared(group: &str, kind: &str, id: &str) -> Refusal {
-    Refusal::not_found(format!("worker group {group:?} declares no {kind} {id:?}"))
+    Refusal::not_found(format!("worker group {group} declares no {kind} {id}"))
 }
 
 /// The pipeline at `index`, its steps in the order they run.

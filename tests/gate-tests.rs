@@ -2939,7 +2939,7 @@ fn a_source_or_group_that_is_not_deployed_is_refused() {
         ("nosuch", "there is no worker group"),
         ("shared", "there is no worker group"),
     ] {
-        let not_deployed = format!("source \"nosuch\" is not deployed in worker group \"{area}\"; deploy it first");
+        let not_deployed = format!("source nosuch is not deployed in worker group {area}; deploy it first");
         let source = format!("/api/areas/{area}/sources/nosuch");
         let answers = [
             leader.put_as(&op, &format!("{source}/preset"), serde_json::json!({ "rows": "fast" })),

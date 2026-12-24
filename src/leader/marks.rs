@@ -279,7 +279,7 @@ impl Marking {
         if running.is_some_and(|system| system.topology.sources.iter().any(|s| s.name == *source)) {
             return Ok(());
         }
-        let why = format!("source {source:?} is not deployed in worker group {group:?}; deploy it first");
+        let why = format!("source {source} is not deployed in worker group {group}; deploy it first");
         Err(Refusal::not_found(why))
     }
 

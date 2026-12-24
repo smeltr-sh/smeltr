@@ -59,7 +59,7 @@
             "prs": [1714]
           },
           {
-            "text": "Editors, and scripts that change a source's warning settings: deploy a source before you pick its warning preset, choose its sender fields or reset its history. The leader now refuses these changes with 404 if the source is not deployed. Before, it saved them, even for a source that did not exist.",
+            "text": "Editors and scripts that change a source's warning settings: deploy the source before picking its warning preset, choosing its sender fields, or resetting its history. The leader now refuses these changes with 404 if the source is not deployed. Before, it saved them, even for a source that did not exist.",
             "prs": [1849]
           },
           {
