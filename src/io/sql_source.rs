@@ -1149,7 +1149,7 @@ impl<D: Driver + 'static> SqlSource<D> {
         let chunk = chunk(&self.config.fields, columns);
         let chunk = Arc::new(chunk.with_constant("__source.database", Meta::Str(self.config.place.as_bytes())));
         let reached = Reached { cursor, added, removed };
-        self.reads.open_whole(batch, self.config.place.clone(), reached);
+        self.reads.open_whole(batch, reached);
         (0..rows.len() as u32)
             .map(|row| SourceRecord {
                 chunk: chunk.clone(),

@@ -551,10 +551,9 @@ impl<A: Api, F: Fetch> Poller<A, F> {
         if page.cursor.is_some() {
             self.cursor.clone_from(&page.cursor);
         }
-        let url = Arc::from(url.as_str());
-        self.reads.open(Arc::clone(&url), page.cursor);
+        self.reads.open(page.cursor);
         self.current = Some(Current {
-            url,
+            url: Arc::from(url.as_str()),
             records: page.records,
             _held: held,
             held_back: None,

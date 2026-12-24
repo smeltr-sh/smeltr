@@ -81,7 +81,8 @@ impl Reader {
     /// Its deployment is stopping: the source takes nothing more from outside. Answers whether it still holds what it
     /// took and must hand over (`Source::stop_taking`); transform threads fill from it until it holds nothing.
     pub(crate) fn stop_taking(&mut self) -> bool {
-        let holds = self.source.stop_taking();
+        // A batch that the queue to transform refused is still to be handed over.
+        let holds = self.source.stop_taking() || self.pending.is_some();
         if let Some(gate) = self.gate.as_ref().filter(|_| !holds) {
             gate.close();
         }
