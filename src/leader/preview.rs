@@ -183,7 +183,7 @@ pub struct Preview {
     /// The fields the rows show to be worth a bloom filter (`bloom_filter_fields`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bloom_filters: Vec<String>,
-    /// The fields with a value in the rows that is too long to search in Elasticsearch (`long_text_fields`).
+    /// The fields with a value in the rows that is too long to search in Elasticsearch (`find_long_text`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub long_text: Vec<String>,
     /// The answer to `PreviewRequest::after_dot`. Absent where the dot follows no value: it is in a string, a comment
@@ -1004,7 +1004,12 @@ pub fn run_preview(
     let (found, fixes, missing) = schema_warnings(produces, &plan, &sampled, first);
     warnings.extend(found.iter().map(warn));
     let bloom_filters = bloom_filter_fields(&plan, rows.iter().filter_map(|(r, _)| r.json.as_ref()));
-    let long_text = long_text_fields(&plan, &mapped, rows.iter().filter_map(|(r, _)| r.json.as_ref()));
+    let compiled = Dictionary::of(&record, &mapped);
+    let mut long_text = BTreeSet::new();
+    for row in rows.iter().filter_map(|(r, _)| r.json.as_ref()) {
+        let mapping = &compiled.elasticsearch["mappings"];
+        find_long_text(row, mapping, &mut Vec::new(), &mapped, &mut long_text);
+    }
     let unfiltered = filter.as_ref().map(|_| rows.len() as u32);
     let rows = rows
         .into_iter()
@@ -1016,7 +1021,7 @@ pub fn run_preview(
         after_dot: None,
         capture_filter: None,
         dictionary: req.dictionary.then(|| DictionaryOut {
-            compiled: Dictionary::of(&record, &mapped),
+            compiled,
             sampled: Some(Dictionary::of(&sampled, &mapped)),
         }),
         rows,
@@ -1028,7 +1033,7 @@ pub fn run_preview(
         fixes,
         missing,
         bloom_filters,
-        long_text,
+        long_text: long_text.into_iter().collect(),
         as_sample,
         verdict,
     })
@@ -1199,33 +1204,43 @@ fn bloom_filter_fields<'a>(plan: &Plan, rows: impl Iterator<Item = &'a serde_jso
         .collect()
 }
 
-/// The text fields of `plan`'s record with a value in `rows` that is longer than Elasticsearch indexes under the
-/// mapping smeltr gives text. A field that `mapped` names is left out, because its author chose its mapping.
-fn long_text_fields<'a>(
-    plan: &Plan,
+/// Adds to `found` the name of each field in `value` whose text is longer than its Elasticsearch mapping indexes.
+/// `mapping` is that mapping, and `keys` is where `value` is in the record. A field that `mapped` names is left out,
+/// because its author chose its mapping.
+fn find_long_text(
+    value: &serde_json::Value,
+    mapping: &serde_json::Value,
+    keys: &mut Vec<String>,
     mapped: &crate::io::elastic_mapping::Mapped,
-    rows: impl Iterator<Item = &'a serde_json::Value> + Clone,
-) -> Vec<String> {
-    let long = |value: &serde_json::Value| {
-        value
-            .as_str()
-            .is_some_and(|text| text.chars().count() as u64 > crate::io::elastic_mapping::IGNORE_ABOVE)
-    };
-    (plan.tree.without_internal().leaves().into_iter())
-        .filter(|(_, slot)| match &plan.slot_layout[*slot] {
-            DataType::Array(element) => **element == DataType::Str,
-            ty => *ty == DataType::Str,
-        })
-        .map(|(name, _)| name)
-        .filter(|name| {
-            let keys: Vec<String> = plan::tree::segments(name).map(|key| key.into_owned()).collect();
-            !mapped.contains_key(&keys)
-                && rows.clone().any(|row| {
-                    let held = keys.iter().try_fold(row, |at, key| at.get(key));
-                    held.is_some_and(|value| long(value) || value.as_array().is_some_and(|all| all.iter().any(long)))
-                })
-        })
-        .collect()
+    found: &mut BTreeSet<String>,
+) {
+    use serde_json::Value;
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                find_long_text(item, mapping, keys, mapped, found);
+            }
+        }
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if let Some(mapping) = mapping["properties"].get(key) {
+                    keys.push(key.clone());
+                    find_long_text(value, mapping, keys, mapped, found);
+                    keys.pop();
+                }
+            }
+        }
+        Value::String(text) => {
+            // Elasticsearch counts the length in UTF-16 units, not characters.
+            let long = |limit| text.encode_utf16().count() as u64 > limit;
+            if mapping["ignore_above"].as_u64().is_some_and(long) && !mapped.contains_key(keys) {
+                let mut name = String::new();
+                keys.iter().for_each(|key| plan::tree::push_key(&mut name, key));
+                found.insert(name);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Clear every `reuse` that would hand away a binding of a name, so `touched` can read each binding after the run.
@@ -1803,11 +1818,14 @@ mod tests {
             )
             .replace(
                 r#""body":"x = 1;""#,
-                r#""body":"let long = \"é\".repeat(1025); event.original = long; tags = [\"a\", long]; chosen = long; fits = \"é\".repeat(1024);""#,
+                r#""body":"let long = \"é\".repeat(1025); event.original = long; tags = [\"a\", long]; emoji = \"😀\".repeat(513); chosen = long; fits = \"é\".repeat(1024); events = [{message: \"a\"}, {message: long}];""#,
             );
         let row = serde_json::from_value(serde_json::json!({"_raw": "x"})).unwrap();
         let table = crate::heartbeat::CaptureBatch::pasted(vec![row]);
-        assert_eq!(previewed_over(config, &table).long_text, ["event.original", "tags"]);
+        assert_eq!(
+            previewed_over(config, &table).long_text,
+            ["emoji", "event.original", "events.message", "tags"]
+        );
     }
 
     #[test]

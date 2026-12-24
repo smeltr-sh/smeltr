@@ -765,7 +765,7 @@
   let longText = $derived(
     (!readOnly && connections?.dataStreams && result?.ok ? (result.long_text ?? []) : []).map(
       (field) =>
-        `Choose an Elasticsearch type, such as \`wildcard\` or \`text\`, for \`${field}\` in a schema that this pipeline produces. Without one, a search on the field does not find values longer than 1,024 characters, and the sample has some.`,
+        `Choose an Elasticsearch type for \`${field}\` in a schema that this pipeline produces. With Smeltr's default type, \`keyword\`, a search does not find values longer than 1,024 characters, and the sample has such values. Choose \`wildcard\` or \`text\` to find them, or \`keyword\` to keep the default and remove this warning. A component template on the destination can also set the type, but Smeltr cannot see it, so this warning stays.`,
     ),
   );
   let running = $state(false);
