@@ -1428,7 +1428,7 @@ impl Writer {
     }
 
     /// Starts the next commit interval. A table that took no rows since the last commit is closed, and one that could
-    /// not be opened is opened again when a row names it.
+    /// not be opened is opened again when a row names it. While `prepare` opens a batch's tables, neither happens.
     fn next_interval(&mut self) {
         self.next_commit = Instant::now() + self.shared.config.commit_interval;
         let Some(_no_prepare) = self.shared.targets.preparing.try_lock() else {
