@@ -40,7 +40,7 @@ const ROUNDS_OUT: &str = "You have used every round of requests this turn allows
 #[derive(Clone, Copy, Debug)]
 pub struct Route {
     pub method: &'static str,
-    /// Segments starting with `:` stand for any one segment.
+    /// A segment in braces stands for any one segment, and a last `{*path}` for one or more.
     pub path: &'static str,
     pub what: &'static str,
     /// The body's shape, or empty for none.
@@ -169,6 +169,10 @@ pub fn system_prompt(catalog: &[Route], sites: &[String], instructions: &Instruc
            the user docs where the person uploads it in the GUI, tell them where, and carry on once they have uploaded \
            it.\n\
          - `{area}` is `shared` or a worker group's id.\n\
+         - To show the person a chart, link `#/status/metrics` with the query of `GET /api/series`, on a line of its \
+           own: the reply then draws that chart above the link. Repeat `metric=` to draw several metrics on one chart. \
+           Add `top=N` for how many series to draw on their own, `marks=1` for deploys and issues, and `weekBefore=1` \
+           for the same window a week before.\n\
          - `at` reads at a commit instead of a branch's tip.\n\
          - Once the conversation is long, you read a summary in place of its older turns; read those turns back \
            with `GET /api/agent/conversations/this`.\n\

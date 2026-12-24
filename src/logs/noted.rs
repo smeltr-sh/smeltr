@@ -10,7 +10,7 @@
 use std::fmt;
 
 /// A failure message that was logged when it was recorded. Serializes as the string it holds.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(transparent)]
 pub struct Noted(String);
 

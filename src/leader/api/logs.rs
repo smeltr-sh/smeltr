@@ -8,7 +8,7 @@ use axum::extract::{Query, State};
 
 /// `GET /api/logs`'s query. Every filter is optional and absent means "any", so the bare path asks for the newest
 /// of everything.
-#[derive(serde::Deserialize, Default)]
+#[derive(serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct LogsQuery {
     /// Comma-separated: `?level=warn,error`. Levels do not nest here, so an operator wanting both names both.
@@ -53,7 +53,7 @@ const LOGS_PAGE_MAX: usize = 1000;
 
 /// One row of [`LogsResponse`]. `fields` is the delivered list of name/value pairs, passed through as JSON rather
 /// than reshaped: what a call site said is what a reader indexes.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LogRow {
     id: i64,
@@ -73,7 +73,7 @@ pub(crate) struct LogRow {
 ///
 /// A leader writes its own under [`LEADER_LOGS`], whether or not a worker runs in the same process (design doc,
 /// Observability).
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LogsResponse {
     pub(crate) rows: Vec<LogRow>,
