@@ -590,7 +590,7 @@
     "body": {
       "enabled": true,
       "directory": "https://ca.example.org/directory",
-      "names": ["leader.example.org"],
+      "names": ["leader.example.com"],
       "challenge": "http-01"
     },
     "note": "Challenges include http-01, tls-alpn-01 and dns-01. Configure DNS credentials only for DNS validation.",

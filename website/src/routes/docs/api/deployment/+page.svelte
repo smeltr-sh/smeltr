@@ -29,7 +29,7 @@
     with <code>from</code> and <code>to</code> commit IDs and an optional <code>path</code>.
   </p>
   <pre><code
-      >{'change="$leader/api/branches/rename-logs"\nsmeltr "$change/diff" | jq -r \'.diff\'\nsmeltr "$change/tests"'}</code
+      >{'change="https://leader.example.com/api/branches/rename-logs"\nsmeltr "$change/diff" | jq -r \'.diff\'\nsmeltr "$change/tests"'}</code
     ></pre>
   <h2 id="tests">Run tests</h2>
   <p>
@@ -85,7 +85,7 @@
     its previous revision.
   </p>
   <h2 id="history">Check what is running</h2>
-  <pre><code>smeltr "$leader/api/main/history?limit=5"</code></pre>
+  <pre><code>smeltr "https://leader.example.com/api/main/history?limit=5"</code></pre>
   <p>
     <code>GET /api/main/history</code> requires Viewer access in at least one area. The optional
     integer <code>limit</code> defaults to 50 and is bounded to 1–500. The <code>commits</code>

@@ -27,7 +27,7 @@
     set to false. The shared area is always named <code>shared</code> and sits outside that list.
   </p>
   <pre><code
-      >{'smeltr "$leader/api/worker-groups" | jq \'.groups[] | [.id, .name, .deployed]\'\nsmeltr "$leader/api/areas/shared" | jq \'{commit, pipelines: [.config.pipelines[].id]}\' '}</code
+      >{'smeltr "https://leader.example.com/api/worker-groups" | jq \'.groups[] | [.id, .name, .deployed]\'\nsmeltr "https://leader.example.com/api/areas/shared" | jq \'{commit, pipelines: [.config.pipelines[].id]}\' '}</code
     ></pre>
   <p>
     <code>GET /api/areas/:area</code> returns the area’s <code>config</code> and its
@@ -42,7 +42,8 @@
     group instead, substitute its ID for <code>shared</code>. Start by listing pipelines on main and
     choose an existing ID.
   </p>
-  <pre><code>smeltr "$leader/api/areas/shared/pipelines" | jq '.pipelines[] | [.id, .name]'</code
+  <pre><code
+      >smeltr "https://leader.example.com/api/areas/shared/pipelines" | jq '.pipelines[] | [.id, .name]'</code
     ></pre>
   <p>
     <code>POST /api/branches</code> takes a unique string <code>name</code> and returns the new
@@ -50,9 +51,9 @@
     first request creates a real branch.
   </p>
   <pre><code
-      >{`smeltr --json '{"name":"rename-logs"}' "$leader/api/branches"
+      >{`smeltr --json '{"name":"rename-logs"}' "https://leader.example.com/api/branches"
 id=REPLACE_WITH_PIPELINE_ID
-url="$leader/api/areas/shared/pipelines/$id?branch=rename-logs"
+url="https://leader.example.com/api/areas/shared/pipelines/$id?branch=rename-logs"
 smeltr "$url" > current.json
 base=$(jq -er '.commit' current.json)
 jq -e '.pipeline | select(. != null) | .name = "Application logs"' current.json > pipeline.json`}</code
@@ -79,7 +80,7 @@ jq -e '.pipeline | select(. != null) | .name = "Application logs"' current.json 
   </p>
   <pre><code
       >{`smeltr --json '{"title":"Rename the application logs pipeline"}' \\
-  "$leader/api/branches/rename-logs/open"`}</code
+  "https://leader.example.com/api/branches/rename-logs/open"`}</code
     ></pre>
 
   <h2 id="concurrency">Recover a rejected save</h2>

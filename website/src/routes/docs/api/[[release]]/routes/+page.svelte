@@ -77,6 +77,7 @@
     key: 'KEY_ID',
     version: '2',
   };
+  const leader = 'https://leader.example.com';
   function examplePath(op: Operation) {
     return (
       op.path.replace(/[:*](\w+)/g, (_, key: string) => ids[key]) + (op.query ? '?' + op.query : '')
@@ -86,10 +87,10 @@
     const args = ['curl --fail-with-body -sS'];
     if (op.method !== 'GET') args.push('-X ' + op.method);
     if (op.path.startsWith('/api/auth/')) {
-      if (op.path.endsWith('/login')) args.push('-c cookies.txt', '-H "Origin: $leader"');
+      if (op.path.endsWith('/login')) args.push('-c cookies.txt', `-H "Origin: ${leader}"`);
       else if (!op.path.includes('/oidc')) {
         args.push('-b cookies.txt');
-        if (op.method !== 'GET') args.push('-H "Origin: $leader"', '-H "x-smeltr-csrf: $csrf"');
+        if (op.method !== 'GET') args.push(`-H "Origin: ${leader}"`, '-H "x-smeltr-csrf: $csrf"');
       }
     } else if (op.access !== 'Public') args.push('-H "Authorization: Bearer $SMELTR_KEY"');
     if (op.save) args.push('-H "x-smeltr-base-commit: $base"');
@@ -97,7 +98,7 @@
     if (op.answers) args.push("-F 'answers={}'");
     if (op.body !== undefined) args.push('--json @request.json');
     if (op.format === 'zip') args.push('-o export.zip');
-    args.push('"$leader' + examplePath(op) + '"');
+    args.push('"' + leader + examplePath(op) + '"');
     return args.join(' \\\n  ');
   }
   function related(op: Operation) {

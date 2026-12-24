@@ -23,7 +23,7 @@
     matching every query word. You don't need to sign in or use an API key.
   </p>
   <pre><code
-      >{'leader=https://leader.example.org\ncurl -sS -G "$leader/api/docs" --data-urlencode "q=worker group" | jq \'.hits\'\ncurl -sS "$leader/api/docs" | jq \'.pages[] | {path,title}\' '}</code
+      >{'curl -sS -G "https://leader.example.com/api/docs" --data-urlencode "q=worker group" | jq \'.hits\'\ncurl -sS "https://leader.example.com/api/docs" | jq \'.pages[] | {path,title}\' '}</code
     ></pre>
   <h2 id="read">Read by path and heading ID</h2>
   <p>
@@ -33,7 +33,7 @@
     from that list as <code>section</code> to read the corresponding text.
   </p>
   <pre><code
-      >{'path=REPLACE_WITH_PAGE_PATH\ncurl -sS -G "$leader/api/docs/page" --data-urlencode "path=$path" | jq \'.headings\'\nsection=REPLACE_WITH_HEADING_ID\ncurl -sS -G "$leader/api/docs/page" --data-urlencode "path=$path" --data-urlencode "section=$section" | jq -r \'.text\' '}</code
+      >{'path=REPLACE_WITH_PAGE_PATH\ncurl -sS -G "https://leader.example.com/api/docs/page" --data-urlencode "path=$path" | jq \'.headings\'\nsection=REPLACE_WITH_HEADING_ID\ncurl -sS -G "https://leader.example.com/api/docs/page" --data-urlencode "path=$path" --data-urlencode "section=$section" | jq -r \'.text\' '}</code
     ></pre>
   <h2 id="agent">Inspect an agent conversation</h2>
   <p>

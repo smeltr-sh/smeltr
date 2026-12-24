@@ -898,7 +898,7 @@
       "enabled": false,
       "groupsClaim": "groups",
       "issuer": "",
-      "redirectUri": "https://leader.example.org/api/auth/oidc/callback"
+      "redirectUri": "https://leader.example.com/api/auth/oidc/callback"
     }
   },
   "GET /api/settings/sessions": {

@@ -4817,7 +4817,7 @@ fn as_an_example(leader: &Leader, now: i64, answer: &serde_json::Value) -> serde
                 leader.data_dir.parent().unwrap().display(),
                 std::path::MAIN_SEPARATOR
             );
-            let text = (text.replace(&leader.base, "https://leader.example.org"))
+            let text = (text.replace(&leader.base, "https://leader.example.com"))
                 .replace(&home, "/var/lib/smeltr/")
                 .replace(smeltr::version::VERSION, "1.5.1");
             let fixed = |text: &str, pattern: &str, value: &str| {

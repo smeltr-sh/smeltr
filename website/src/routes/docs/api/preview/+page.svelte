@@ -30,7 +30,7 @@
     Pasting replaces it, even if it is still running or belongs to another group.
   </p>
   <pre><code
-      >{'group=payments\npipeline=parse-logs\narea="$leader/api/areas/$group"\npayload=$(jq -n --arg group "$group" \'{group:$group,records:[{message:"test",status:200}]}\')\nsession=$(smeltr --json "$payload" "$leader/api/captures/paste" | jq -er \'.capture.session\')'}</code
+      >{'group=payments\npipeline=parse-logs\narea="https://leader.example.com/api/areas/$group"\npayload=$(jq -n --arg group "$group" \'{group:$group,records:[{message:"test",status:200}]}\')\nsession=$(smeltr --json "$payload" "https://leader.example.com/api/captures/paste" | jq -er \'.capture.session\')'}</code
     ></pre>
   <p>
     <code>GET /api/captures/:session</code> reports <code>capture.done</code> and the count in
