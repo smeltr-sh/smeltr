@@ -28,7 +28,7 @@ pub enum Need {
     /// `level` in at least one area.
     Somewhere(Level),
     /// Any account at all: what a person sets about themselves.
-    Anyone,
+    Account,
     /// Nothing: the gate lets every caller through. A sign-in route then judges the caller itself.
     Public,
     Administrator,
@@ -39,7 +39,7 @@ impl Need {
         match self {
             Need::Area { area, level } => access.allows(area, *level),
             Need::Somewhere(level) => access.somewhere(*level),
-            Need::Anyone | Need::Public => true,
+            Need::Account | Need::Public => true,
             Need::Administrator => access.is_administrator(),
         }
     }
@@ -49,7 +49,7 @@ impl Need {
         match self {
             Need::Area { area, level } => format!("this needs {} in {area}", level.as_str()),
             Need::Somewhere(level) => format!("this needs {} in at least one area", level.as_str()),
-            Need::Anyone | Need::Public => String::new(),
+            Need::Account | Need::Public => String::new(),
             Need::Administrator => "this needs an administrator".to_string(),
         }
     }
@@ -149,15 +149,15 @@ pub fn need(method: &Method, path: &str) -> Need {
         | (Method::GET | Method::HEAD, ["system"]) => Need::Somewhere(Level::Viewer),
 
         // What a person lets their own agent use, and what they tell it to do.
-        (Method::GET | Method::HEAD | Method::PUT, ["me", "agent-permissions" | "agent-instructions"]) => Need::Anyone,
+        (Method::GET | Method::HEAD | Method::PUT, ["me", "agent-permissions" | "agent-instructions"]) => Need::Account,
         // The models a person picks from for their agent.
-        (Method::GET | Method::HEAD, ["agent", "models"]) => Need::Anyone,
+        (Method::GET | Method::HEAD, ["agent", "models"]) => Need::Account,
         // A page on a site the administrator lists for agents to read.
-        (Method::GET | Method::HEAD, ["agent", "web-page"]) => Need::Anyone,
+        (Method::GET | Method::HEAD, ["agent", "web-page"]) => Need::Account,
         // A person's conversations with their agent, which their handlers keep to the person.
         (Method::GET | Method::HEAD | Method::POST, ["agent", "conversations"])
         | (Method::GET | Method::HEAD | Method::DELETE, ["agent", "conversations", _])
-        | (Method::POST, ["agent", "conversations", _, "messages" | "stop" | "context"]) => Need::Anyone,
+        | (Method::POST, ["agent", "conversations", _, "messages" | "stop" | "context"]) => Need::Account,
 
         // The user docs, the health check, and how a caller signs in.
         (Method::GET | Method::HEAD, ["docs"] | ["docs", "page"] | ["health"])
@@ -505,14 +505,14 @@ mod tests {
 
     #[test]
     fn the_models_are_anyone_s_to_read() {
-        assert_eq!(get("/api/agent/models"), Need::Anyone);
-        assert_eq!(get("/api/agent/web-page"), Need::Anyone);
+        assert_eq!(get("/api/agent/models"), Need::Account);
+        assert_eq!(get("/api/agent/web-page"), Need::Account);
     }
 
     #[test]
     fn a_person_s_conversations_are_anyone_s_to_have() {
-        assert_eq!(get("/api/agent/conversations"), Need::Anyone);
-        assert_eq!(get("/api/agent/conversations/c_1"), Need::Anyone);
+        assert_eq!(get("/api/agent/conversations"), Need::Account);
+        assert_eq!(get("/api/agent/conversations/c_1"), Need::Account);
         for (method, path) in [
             (Method::POST, "/api/agent/conversations"),
             (Method::DELETE, "/api/agent/conversations/c_1"),
@@ -520,7 +520,7 @@ mod tests {
             (Method::POST, "/api/agent/conversations/c_1/stop"),
             (Method::POST, "/api/agent/conversations/c_1/context"),
         ] {
-            assert_eq!(need(&method, path), Need::Anyone, "{method} {path}");
+            assert_eq!(need(&method, path), Need::Account, "{method} {path}");
         }
     }
 
