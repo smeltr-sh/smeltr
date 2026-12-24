@@ -310,7 +310,7 @@ pub(crate) fn table_schema(
     other_keys: &OtherKeys,
     current: Option<&StructType>,
     mapping: Mapping,
-    widen: Option<Widening>,
+    widen: Option<TypeWidening>,
     variants: Variants,
 ) -> Result<Evolution, String> {
     let DataType::Struct(..) = record else {
@@ -805,7 +805,7 @@ fn widened(p: &str, t: &DataType, timestamp_ntz: bool) -> Option<&'static str> {
 }
 
 /// How a table lets its columns widen.
-pub(crate) struct Widening {
+pub(crate) struct TypeWidening {
     /// The table's partition columns, which are not widened.
     pub(crate) partition_columns: Vec<String>,
     /// Whether the table has the feature `timestampNtz`, without which it may have no column of that type.
@@ -819,7 +819,7 @@ struct Ids {
     /// The paths of the record's columns of other keys (`parquet::other_keys_columns`).
     other_keys_columns: Vec<String>,
     /// None when the table does not let its columns widen.
-    widen: Option<Widening>,
+    widen: Option<TypeWidening>,
     /// How a new column of a variant is written.
     variants: Variants,
     /// The paths of the columns added to or widened in an existing table.
@@ -986,7 +986,6 @@ impl Ids {
                     None => self.kept(table, record, path),
                 }
             }
-            (Type::Primitive(_), _) => self.kept(table, record, path),
             (Type::Map { key, value, .. }, t) if self.fills(key, value, t, path) => Ok(table.clone()),
             (Type::Struct(s), DataType::Struct(fields, _)) => Ok(Type::Struct(StructType {
                 fields: self.evolve_fields(&s.fields, &columns(fields), path)?,
@@ -1095,8 +1094,8 @@ mod tests {
     }
 
     /// The widening of a table that has the feature `timestampNtz`.
-    fn widening(partition_columns: &[&str]) -> Widening {
-        Widening {
+    fn widening(partition_columns: &[&str]) -> TypeWidening {
+        TypeWidening {
             partition_columns: partition_columns.iter().map(|c| c.to_string()).collect(),
             timestamp_ntz: true,
         }

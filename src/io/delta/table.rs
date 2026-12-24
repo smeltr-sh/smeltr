@@ -1370,12 +1370,13 @@ fn variants(snapshot: &Snapshot) -> Variants {
 }
 
 /// How the table lets a writer widen its columns, or None when it does not.
-fn widens(snapshot: &Snapshot) -> Option<schema::Widening> {
-    let has = |feature: &str| (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == feature);
+fn widens(snapshot: &Snapshot) -> Option<schema::TypeWidening> {
+    let has = |features: &Option<Vec<String>>, feature: &str| features.iter().flatten().any(|f| f == feature);
+    let (readers, writers) = (&snapshot.protocol.reader_features, &snapshot.protocol.writer_features);
     let enabled = snapshot.metadata.flag("delta.enableTypeWidening") == Some(true);
-    (has("typeWidening") && enabled).then(|| schema::Widening {
+    (has(writers, "typeWidening") && enabled).then(|| schema::TypeWidening {
         partition_columns: snapshot.metadata.partition_columns.clone(),
-        timestamp_ntz: has("timestampNtz"),
+        timestamp_ntz: has(readers, "timestampNtz") && has(writers, "timestampNtz"),
     })
 }
 
@@ -2158,11 +2159,11 @@ mod tests {
     #[test]
     fn a_date_column_is_widened_to_a_time_only_where_the_table_has_the_feature_for_it() {
         let record = st(&[("t", DataType::DateTime)]);
-        let written = |features: &[&str]| {
+        let written = |readers: &[&str], writers: &[&str]| {
             let table = table_with(&record, &[], |a| {
                 if let Some(p) = a.get_mut("protocol") {
                     *p = json!({"minReaderVersion": 3, "minWriterVersion": 7,
-                                "readerFeatures": features, "writerFeatures": features});
+                                "readerFeatures": readers, "writerFeatures": writers});
                 }
                 if let Some(m) = a.get_mut("metaData") {
                     let schema = json!({"type": "struct", "fields": [
@@ -2179,8 +2180,14 @@ mod tests {
         };
 
         let time = Arrow::Timestamp(arrow_schema::TimeUnit::Microsecond, None);
-        assert_eq!(written(&["typeWidening", "timestampNtz"]), (time, true));
-        assert_eq!(written(&["typeWidening"]), (Arrow::Date32, false));
+        let (with, without) = (["typeWidening", "timestampNtz"], ["typeWidening"]);
+        assert_eq!(written(&with, &with), (time, true));
+        assert_eq!(written(&without, &without), (Arrow::Date32, false));
+        assert_eq!(
+            written(&without, &with),
+            (Arrow::Date32, false),
+            "a feature listed for writers alone"
+        );
     }
 
     /// A row-tracking table whose rows are given up to id 9, and that sets `configuration`.

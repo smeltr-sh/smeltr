@@ -163,6 +163,7 @@ const COVERED: &[&str] = &[
     "type widening enabled",
     "type widening disabled",
     "widened",
+    "date widened to a time",
     "type changes kept",
     "other widen",
     "partition on a key",
@@ -2983,6 +2984,9 @@ impl Run {
                         ));
                     }
                     reach("widened");
+                    if from == "date" {
+                        reach("date widened to a time");
+                    }
                 }
             }
             for action in &actions {
