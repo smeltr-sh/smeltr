@@ -313,6 +313,13 @@ pub struct Protocol {
     pub(crate) writer_features: Option<Vec<String>>,
 }
 
+impl Protocol {
+    /// Whether the table's readers must support `feature`.
+    pub(crate) fn reads(&self, feature: &str) -> bool {
+        self.reader_features.iter().flatten().any(|f| f == feature)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Metadata {
