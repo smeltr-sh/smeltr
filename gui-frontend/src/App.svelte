@@ -232,6 +232,7 @@
   onBranchNeeded(
     (suggested) =>
       new Promise<string | null>((resolve) => {
+        branchAsk?.resolve(null);
         branchAsk = { suggested, resolve };
       }),
   );
