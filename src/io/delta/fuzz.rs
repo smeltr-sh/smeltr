@@ -28,8 +28,8 @@ use ::parquet::arrow::ArrowWriter;
 use ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, ListArray, RecordBatch, StringArray,
-    StructArray, TimestampMicrosecondArray, new_null_array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int64Array, ListArray,
+    RecordBatch, StringArray, StructArray, TimestampMicrosecondArray, TimestampMillisecondArray, new_null_array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType as Arrow, Fields};
@@ -2701,8 +2701,51 @@ impl Run {
         // That checkpoint cleans no log, so a log cleaned is this writer's doing, and `finish` can tell whether it may
         // have been.
         reach("other checkpoint");
-        let _ = checkpoint::write(&self.log, &snapshot);
+        if let Ok(written) = checkpoint::write(&self.log, &snapshot) {
+            self.put_unknown_fields(&written.files[0].name)?;
+        }
         Ok(())
+    }
+
+    /// Adds to the actions of the checkpoint `name` some fields that this writer does not read, of types it does not
+    /// write: the typed copies of an add's stats and partition values, and a field the protocol does not name.
+    fn put_unknown_fields(&self, name: &str) -> Result<(), String> {
+        let (bytes, _held) = self.log.get(name)?.ok_or_else(|| format!("{name} is gone"))?;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .and_then(|b| b.build())
+            .map_err(|e| format!("{name}: {e}"))?;
+        let mut writer: Option<ArrowWriter<Vec<u8>>> = None;
+        for batch in reader {
+            let batch = batch.map_err(|e| format!("{name}: {e}"))?;
+            let rows = batch.num_rows();
+            let typed: Vec<(&str, ArrayRef)> = vec![
+                ("at", Arc::new(TimestampMillisecondArray::from(vec![1; rows]))),
+                ("day", Arc::new(Date32Array::from(vec![1; rows]))),
+                ("price", Arc::new(Decimal128Array::from(vec![1; rows]))),
+                ("ratio", Arc::new(Float64Array::from(vec![1.5; rows]))),
+            ];
+            let typed: ArrayRef = Arc::new(StructArray::try_from(typed).unwrap());
+            let schema = batch.schema();
+            let columns = schema.fields().iter().zip(batch.columns()).map(|(action, column)| {
+                let (fields, mut values, nulls) = column.as_struct().clone().into_parts();
+                let mut fields = fields.to_vec();
+                let unknown: &[&str] = match action.name().as_str() {
+                    "add" => &["stats_parsed", "partitionValues_parsed", "unknown"],
+                    _ => &["unknown"],
+                };
+                for name in unknown {
+                    fields.push(Arc::new(Field::new(*name, typed.data_type().clone(), true)));
+                    values.push(typed.clone());
+                }
+                let wider: ArrayRef = Arc::new(StructArray::new(fields.into(), values, nulls));
+                (action.name().clone(), wider, true)
+            });
+            let wider = RecordBatch::try_from_iter_with_nullable(columns).unwrap();
+            let writer = writer.get_or_insert_with(|| ArrowWriter::try_new(Vec::new(), wider.schema(), None).unwrap());
+            writer.write(&wider).unwrap();
+        }
+        let bytes = writer.expect("a checkpoint has a row").into_inner().unwrap();
+        self.log.put(name, bytes).map(drop)
     }
 
     /// Reads what the log holds now: each new commit is kept, each kept one must be unchanged, and each new
@@ -2779,9 +2822,13 @@ impl Run {
                     continue;
                 };
                 for row in (0..batch.num_rows()).filter(|&row| actions.is_valid(row)) {
-                    let action = checkpoint::to_json(actions, row)?;
-                    let path = action["path"].as_str().ok_or("a file action has no path")?;
-                    let dv: Option<DeletionVector> = serde_json::from_value(action["deletionVector"].clone()).ok();
+                    let field = |name: &str| {
+                        let column = actions.as_struct().column_by_name(name).expect("an action's field");
+                        checkpoint::to_json(column, row)
+                    };
+                    let path = field("path")?;
+                    let path = path.as_str().ok_or("a file action has no path")?;
+                    let dv: Option<DeletionVector> = serde_json::from_value(field("deletionVector")?).ok();
                     replay.files.insert(file_key(path, dv.as_ref()), add);
                 }
             }
