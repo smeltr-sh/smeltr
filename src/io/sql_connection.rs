@@ -149,7 +149,7 @@ impl<C: Connection> Shell<C> {
         let result = opened.runtime.block_on(async {
             let ended = tokio::select! {
                 ended = tokio::time::timeout(CALL_TIMEOUT, work(connection)) => ended.map_err(|_| unanswered::<C>()),
-                () = unwanted.cancelled() => Err(format!("{}: nothing waits for the result", C::NAME)),
+                () = unwanted.cancelled() => Err(format!("{}: cancelled, no longer waiting for the result", C::NAME)),
             };
             if ended.is_err() {
                 let _ = tokio::time::timeout(CONNECT_TIMEOUT, connection.cancel(self.opening.clone())).await;
@@ -207,7 +207,10 @@ mod tests {
         let unwanted = CancellationToken::new();
         unwanted.cancel();
         let ended = shell.call_until::<()>(&unwanted, |_| Box::pin(std::future::pending()));
-        assert_eq!(ended, Err("Counted: nothing waits for the result".to_string()));
+        assert_eq!(
+            ended,
+            Err("Counted: cancelled, no longer waiting for the result".to_string())
+        );
         assert_eq!(counts.cancelled.load(Ordering::SeqCst), 1);
 
         assert_eq!(shell.call(|_| Box::pin(async { Ok(2) })), Ok(2));

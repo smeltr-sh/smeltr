@@ -107,7 +107,7 @@ fn read_as_driver(held: &DriverGrant, rows: Rows, end: Result<(), String>) -> Re
     runtime.block_on(async {
         tokio::select! {
             read = read => read,
-            () = unwanted.cancelled() => Err("nothing waits for the result".to_string()),
+            () = unwanted.cancelled() => Err("cancelled, no longer waiting for the result".to_string()),
         }
     })
 }
