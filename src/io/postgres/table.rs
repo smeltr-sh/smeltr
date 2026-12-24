@@ -26,9 +26,9 @@ use tokio_postgres::{Client, Transaction};
 use tokio_util::bytes::Bytes;
 
 use super::{At, BoxError, encode, failed, message, readable, suggested, text_like};
-use crate::core::column::{DataType, Scalar};
-use crate::format::json;
-use crate::io::parquet::{self, Columns, OTHER_KEYS};
+use crate::core::column::DataType;
+use crate::format::tag::json_text;
+use crate::io::parquet::{self, Columns};
 use crate::io::pipelined::{Delivered, Pool, Sender};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DestinationConfig, PostgresDestinationConfig, Records};
@@ -73,8 +73,6 @@ struct Shape {
     copy: String,
     /// Each column the COPY writes: its place in the row's columns, its name, the record's type and the table's.
     columns: Vec<(usize, String, DataType, Type)>,
-    /// Whether an open struct's other keys join its JSON.
-    other_keys: bool,
 }
 
 /// The table as last read, or why the record cannot be written to it: `None` until read, and again once a send finds
@@ -222,7 +220,6 @@ fn shape(quoted: &str, record: &DataType, other_keys: &OtherKeys, columns: &[Col
         schema: schema.with_written(Arc::new(ArrowSchema::new(Fields::from(written)))),
         copy: format!("COPY {quoted} ({}) FROM STDIN (FORMAT binary)", names.join(", ")),
         columns: copied,
-        other_keys: *other_keys != OtherKeys::Drop,
     })
 }
 
@@ -551,22 +548,19 @@ async fn copy(
 
 /// The row at `columns`, each of its cells in its column's binary form.
 fn row(shape: &Shape, columns: &Columns) -> Result<Vec<Raw>, String> {
-    let batch = columns.chunk.batch();
-    let at = columns.row as usize;
     (shape.columns.iter())
-        .map(|(i, name, t, ty)| cell(batch.column(*i), at, t, ty, name, shape.other_keys).map(Raw))
+        .map(|written| cell(shape, columns, written).map(Raw))
         .collect()
 }
 
-/// Row `at` of `column`, of the record's type `t`, in the binary form of the table's `ty`: `None` for null.
+/// The cell of the row at `columns` for one of `shape`'s columns, in its column's binary form: `None` for null.
 fn cell(
-    column: &ArrayRef,
-    at: usize,
-    t: &DataType,
-    ty: &Type,
-    name: &str,
-    other_keys: bool,
+    shape: &Shape,
+    columns: &Columns,
+    (i, name, t, ty): &(usize, String, DataType, Type),
 ) -> Result<Option<Vec<u8>>, String> {
+    let column = columns.chunk.batch().column(*i);
+    let at = columns.row as usize;
     if column.is_null(at) {
         return Ok(None);
     }
@@ -584,9 +578,9 @@ fn cell(
         false => Vec::new(),
     };
     match t {
-        // The other keys, and a variant, are JSON text already.
-        DataType::Str | DataType::Variant => out.extend_from_slice(column.as_string::<i32>().value(at).as_bytes()),
-        t => write_json(column, at, t, other_keys, &mut out),
+        // The other keys are JSON text already.
+        DataType::Str => out.extend_from_slice(column.as_string::<i32>().value(at).as_bytes()),
+        _ => out.extend_from_slice(json_text(shape.schema.variant(columns, *i).get()).as_bytes()),
     }
     Ok(Some(out))
 }
@@ -597,90 +591,20 @@ fn value(column: &ArrayRef, at: usize, t: &DataType) -> Value {
     if column.is_null(at) {
         return Value::Null;
     }
-    match (t, leaf(column, at, t)) {
-        (DataType::Array(element), _) => {
+    match t {
+        DataType::Bool => Value::Bool(column.as_boolean().value(at)),
+        DataType::I64 => Value::Int(column.as_primitive::<Int64Type>().value(at)),
+        DataType::Duration => Value::Duration(column.as_primitive::<Int64Type>().value(at)),
+        DataType::F64 => Value::Float(column.as_primitive::<Float64Type>().value(at)),
+        DataType::DateTime => Value::Time(column.as_primitive::<TimestampMicrosecondType>().value(at)),
+        DataType::Str => Value::Str(column.as_string::<i32>().value(at).to_string()),
+        DataType::Bytes => Value::Bytes(column.as_binary::<i32>().value(at).to_vec()),
+        DataType::Array(element) => {
             let items = column.as_list::<i32>().value(at);
             Value::Array((0..items.len()).map(|i| value(&items, i, element)).collect())
         }
-        (_, Some(Scalar::Bool(b))) => Value::Bool(b),
-        (_, Some(Scalar::I64(i))) => Value::Int(i),
-        (_, Some(Scalar::F64(f))) => Value::Float(f),
-        (_, Some(Scalar::DateTime(t))) => Value::Time(t),
-        (_, Some(Scalar::Duration(d))) => Value::Duration(d),
-        (_, Some(Scalar::Str(s))) => Value::Str(s),
-        (_, Some(Scalar::Bytes(b))) => Value::Bytes(b),
-        (_, Some(Scalar::Variant(_)) | None) => unreachable!("only a JSON column takes a {t}"),
-    }
-}
-
-/// Row `at` of `column` as a scalar of the record's leaf type `t`; `None` for a struct, an array or a variant.
-fn leaf(column: &ArrayRef, at: usize, t: &DataType) -> Option<Scalar> {
-    Some(match t {
-        DataType::Bool => Scalar::Bool(column.as_boolean().value(at)),
-        DataType::I64 => Scalar::I64(column.as_primitive::<Int64Type>().value(at)),
-        DataType::Duration => Scalar::Duration(column.as_primitive::<Int64Type>().value(at)),
-        DataType::F64 => Scalar::F64(column.as_primitive::<Float64Type>().value(at)),
-        DataType::DateTime => Scalar::DateTime(column.as_primitive::<TimestampMicrosecondType>().value(at)),
-        DataType::Str => Scalar::Str(column.as_string::<i32>().value(at).to_string()),
-        DataType::Bytes => Scalar::Bytes(column.as_binary::<i32>().value(at).to_vec()),
-        _ => return None,
-    })
-}
-
-/// Row `at` of `column`, of the record's type `t`, as JSON: a null is `null`, and so are NaN and the infinities, which
-/// JSON cannot hold. A struct leaves out its null fields, and its other keys join its members when `other_keys` is
-/// true.
-fn write_json(column: &ArrayRef, at: usize, t: &DataType, other_keys: bool, out: &mut Vec<u8>) {
-    if column.is_null(at) {
-        out.extend_from_slice(b"null");
-        return;
-    }
-    match t {
-        DataType::Variant => out.extend_from_slice(column.as_string::<i32>().value(at).as_bytes()),
-        DataType::Array(element) => {
-            let items = column.as_list::<i32>().value(at);
-            out.push(b'[');
-            for i in 0..items.len() {
-                if i > 0 {
-                    out.push(b',');
-                }
-                write_json(&items, i, element, other_keys, out);
-            }
-            out.push(b']');
-        }
-        DataType::Struct(fields, open) => {
-            let members = column.as_struct();
-            out.push(b'{');
-            let mut first = true;
-            for (name, t) in fields {
-                let Some(member) = members.column_by_name(name).filter(|m| m.is_valid(at)) else {
-                    continue;
-                };
-                if !std::mem::take(&mut first) {
-                    out.push(b',');
-                }
-                json::write_json_string(name.as_bytes(), out);
-                out.push(b':');
-                write_json(member, at, t, other_keys, out);
-            }
-            // The unclaimed keys, a JSON object's text, join the struct's own members.
-            let rest = (members.column_by_name(OTHER_KEYS))
-                .filter(|r| *open && other_keys && r.is_valid(at))
-                .map(|r| r.as_string::<i32>().value(at))
-                .filter(|r| r.len() > 2);
-            if let Some(rest) = rest {
-                if !first {
-                    out.push(b',');
-                }
-                out.extend_from_slice(&rest.as_bytes()[1..rest.len() - 1]);
-            }
-            out.push(b'}');
-        }
-        t => {
-            let leaf = leaf(column, at, t).expect("a leaf");
-            if !json::write_scalar(&leaf, out) {
-                out.extend_from_slice(b"null");
-            }
+        DataType::Null | DataType::Struct(..) | DataType::Variant => {
+            unreachable!("only a JSON column takes a {t}")
         }
     }
 }
@@ -845,49 +769,5 @@ mod tests {
             column(OtherKeys::COLUMN, Type::INT8, false),
         ];
         assert!(shape("t", &record, &other_keys, &columns).is_err());
-    }
-
-    /// A struct is written as JSON, leaving out its null fields, with its other keys among its members unless they
-    /// are dropped, and a float JSON cannot hold as null.
-    #[test]
-    fn a_struct_is_its_json_with_its_other_keys() {
-        use arrow_array::{Float64Array, ListArray, StringArray, StructArray};
-        let t = DataType::Struct(
-            vec![
-                ("a".into(), DataType::F64),
-                ("b".into(), DataType::Array(Box::new(DataType::Str))),
-            ],
-            true,
-        );
-        let b = ListArray::from_iter_primitive::<arrow_array::types::Int32Type, _, _>([Some([Some(1)]), None]);
-        let strings = Arc::new(StringArray::from(vec!["x"])) as ArrayRef;
-        let b = ListArray::new(
-            Arc::new(Field::new_list_field(Arrow::Utf8, true)),
-            b.offsets().clone(),
-            strings,
-            b.nulls().cloned(),
-        );
-        let column: ArrayRef = Arc::new(StructArray::from(vec![
-            (
-                Arc::new(Field::new("a", Arrow::Float64, true)),
-                Arc::new(Float64Array::from(vec![1.5, f64::NAN])) as ArrayRef,
-            ),
-            (
-                Arc::new(Field::new("b", b.data_type().clone(), true)),
-                Arc::new(b) as ArrayRef,
-            ),
-            (
-                Arc::new(Field::new(OTHER_KEYS, Arrow::Utf8, true)),
-                Arc::new(StringArray::from(vec![Some(r#"{"z":2}"#), Some("{}")])) as ArrayRef,
-            ),
-        ]));
-        let json = |at, other_keys| {
-            let mut out = Vec::new();
-            write_json(&column, at, &t, other_keys, &mut out);
-            String::from_utf8(out).unwrap()
-        };
-        assert_eq!(json(0, true), r#"{"a":1.5,"b":["x"],"z":2}"#);
-        assert_eq!(json(0, false), r#"{"a":1.5,"b":["x"]}"#);
-        assert_eq!(json(1, true), r#"{"a":null}"#);
     }
 }

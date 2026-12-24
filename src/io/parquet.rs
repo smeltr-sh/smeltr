@@ -11,7 +11,8 @@
 //! - `bytes` is `Binary`, the bytes as they are.
 //! - A variant is `Utf8` holding the value as a string (`json::as_string`): a string as itself, with no quotes, any
 //!   other value as its JSON. A chunk keeps each variant's own bytes beside its string too, for a table that holds a
-//!   variant as Parquet's variant (`parquet_variant`).
+//!   variant with its type: as Parquet's variant (`parquet_variant`), or in a PostgreSQL JSON column
+//!   (`Schema::variant`).
 //! - An open struct has one more `Utf8` child, `__other_keys`: a JSON object of the keys its fields do not name,
 //!   null when there are none. A destination writes it as its other keys setting says (`OtherKeys`, `written_type`):
 //!   under the name the setting gives, or not at all.
@@ -206,7 +207,7 @@ impl Struct {
 pub struct Chunk {
     batch: RecordBatch,
     /// The record's variants as their own bytes, beside the strings `batch` holds for them, for a table that holds
-    /// them as a variant.
+    /// a variant with its type.
     variants: Option<RecordBatch>,
     /// `batch` and `variants`, each as one struct column, so a walk of one row starts at the root (`Schema::unfit`).
     root: (ArrayRef, Option<ArrayRef>),
@@ -404,7 +405,7 @@ impl Schema {
     }
 
     /// This schema, its chunks cut without their variants' own bytes, for a route on which no destination holds a
-    /// variant as Parquet's variant.
+    /// variant with its type.
     pub(crate) fn without_variant_bytes(self) -> Schema {
         Schema { variants: None, ..self }
     }
@@ -449,6 +450,22 @@ impl Schema {
             columns.row as usize,
             &String::new,
         )
+    }
+
+    /// Returns the value that the row `columns` holds in column `column` of its batch, as a variant.
+    pub(crate) fn variant(&self, columns: &Columns, column: usize) -> variant::EncodedBuf {
+        let Kind::Struct(own) = &self.own.kind else {
+            unreachable!("Schema::new takes only a struct")
+        };
+        let ((name, node), _) = (own.fields.iter().zip(&own.sources))
+            .find(|(_, source)| **source == Some(column))
+            .expect("a column the destination writes");
+        let Columns { chunk, row } = columns;
+        let array = chunk.batch.column(column);
+        let variants = chunk.variants.as_ref().and_then(|v| v.column_by_name(name));
+        let mut out = Vec::new();
+        put_arrow(node, array, variants, *row as usize, &mut out);
+        variant::EncodedBuf::check(out)
     }
 
     /// Whether `columns` were cut to this schema, so they can be written by a writer opened on it.
