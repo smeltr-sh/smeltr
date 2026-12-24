@@ -39,7 +39,7 @@
             "prs": [1627, 1633]
           },
           {
-            "text": "If Smeltr maintains your Iceberg tables, grant the destination read access to their data files before upgrading, or turn off maintain table. Skip this step for Amazon S3 Tables, which manages its own maintenance. With maintain table on, the destination now compacts small files, which reads the data files. Without read access, compaction fails and the destination logs a warning.",
+            "text": "If Smeltr maintains your Iceberg tables, grant the destination read access to their data files before upgrading, or turn off maintain table. Skip this step for an Amazon S3 Tables destination that leaves maintain table off, which is the default. With maintain table on, the destination now compacts small files, which reads the data files. Without read access, compaction fails and the destination logs a warning.",
             "prs": [1640]
           },
           {
@@ -257,15 +257,15 @@
             "prs": [1618]
           },
           {
-            "text": "Iceberg and Delta destinations now have a maintain table switch under Advanced. It's on by default. Smeltr assigns one worker in the group to maintain each table. Turn it off if another tool maintains the table. Smeltr then stops expiring Iceberg snapshots and deleting old Delta log entries. It also stops compacting small files and removing orphan files in either kind of table.",
-            "prs": [1621, 1640]
+            "text": "Iceberg and Delta destinations now have a maintain table switch under Advanced. It's on by default, except for Amazon S3 Tables, which manages its own maintenance. Smeltr assigns one worker in the group to maintain each table. Turn it off if another tool maintains the table. Smeltr then stops expiring Iceberg snapshots and deleting old Delta log entries. It also stops compacting small files and removing orphan files in either kind of table.",
+            "prs": [1621, 1640, 1868]
           },
           {
             "text": "An Iceberg destination now expires all the snapshots that are due together, in one commit. A table it creates now sets `write.metadata.delete-after-commit.enabled` to `true`. With maintain table on, it logs once when a table it opens does not set it.",
             "prs": [1625]
           },
           {
-            "text": "An Iceberg destination with maintain table on now removes a table's orphan files once a day. Those are the files under its data and metadata locations that are older than 3 days and that the table no longer uses. These include old metadata files the table no longer lists. Files that only expired snapshots used are now deleted this way, not when the snapshots expire. The destination never maintains a table in S3 Tables.",
+            "text": "An Iceberg destination with maintain table on now removes a table's orphan files once a day. Those are the files under its data and metadata locations that are older than 3 days and that the table no longer uses. These include old metadata files the table no longer lists. Files that only expired snapshots used are now deleted this way, not when the snapshots expire.",
             "prs": [1627]
           },
           {
@@ -275,6 +275,10 @@
           {
             "text": "Iceberg and Delta destinations with maintain table on now compact small files. Compaction combines small files in the same partition into fewer, larger files. A file is small when it is under three quarters of the table's target file size. Every hour, the destination checks for partitions whose small files total at least the target. Once a day, it also checks for partitions with at least two small files. The daily check also rewrites any file with more than 5% of its rows deleted, whatever its size. In Iceberg, rows deleted by equality delete files, or by position delete files that cover several data files, don't count. The new files leave out deleted rows. When Iceberg row lineage or Delta row tracking is enabled, each row keeps its row ID. The destination logs a warning when a table's maintenance takes more than an hour. Before, small files stayed until another engine compacted them.",
             "prs": [1640, 1693, 1798]
+          },
+          {
+            "text": "If your destinations fall behind after the upgrade, give more memory to each worker that has an Iceberg or Delta destination with maintain table on. These workers now allocate half of the shared memory to table maintenance, such as compacting small files. On every other worker, destinations still share all of the memory.",
+            "prs": [1868]
           },
           {
             "text": "An Iceberg destination now counts distinct values in up to 100 of the table's top-level columns, in table order. It skips structs, lists, maps, variants, geometries and geographies. Every commit adds its rows to the counts in the table's statistics, where a query engine can read them to plan queries. If a table already holds rows, recompute its statistics once with your query engine. In Trino, run `ANALYZE`. Smeltr logs a warning when a table needs this. To stop counting, turn off count distinct values.",

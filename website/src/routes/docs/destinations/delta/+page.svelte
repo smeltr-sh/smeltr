@@ -495,8 +495,9 @@
   <dl>
     <dt><strong>Not enough memory</strong></dt>
     <dd>
-      The error contains <code>bytes this worker can hold for it</code>. Give the worker more
-      memory. Until it has enough, Smeltr leaves the files it could not compact as they are.
+      The error contains <code>bytes this worker can hold for it</code> or
+      <code>this worker has no memory free</code>. Give the worker more memory. Until it has enough,
+      Smeltr leaves the files it could not compact as they are.
     </dd>
     <dt><strong>Unity Catalog refuses a request</strong></dt>
     <dd>

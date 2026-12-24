@@ -445,7 +445,6 @@ impl<K: Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>> Rewrite
         // The row group in progress and its codecs, and in the upload the one before it and a part that is not full yet.
         let row_group = writer.row_group_room().min(most_of_row_group(memory));
         let file_holds = 2 * row_group + writer.most_codec_bytes() + PART_BYTES;
-        // The memory a refused try asked for counts as in use (`Objects::waiting`), so the next try merges fewer files.
         let room = memory.largest().saturating_sub(memory.held() + file_holds);
         let mut file = self.new_file(writer)?;
         let write = |batch| file.write(batch).map(|_| ());
@@ -532,7 +531,7 @@ impl<K: Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>> Rewrite
     fn append(&self, mut write: impl FnMut(RecordBatch) -> Result<(), String>) -> Result<(), String> {
         for at in 0..self.inputs.len() {
             let mut read = self.objects.memory.grant();
-            let hold = |bytes| self.objects.resize(&mut read, bytes);
+            let hold = |bytes| read.resize(bytes);
             self.reading(at, table::ROWS_PER_BATCH)
                 .rows(self.objects, hold, &mut write)?;
         }
@@ -555,7 +554,7 @@ impl<K: Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>> Rewrite
         let mut inputs = Vec::new();
         for reading in &readings {
             let mut read = self.objects.memory.grant();
-            let live = reading.open(self.objects, &mut |bytes| self.objects.resize(&mut read, bytes))?;
+            let live = reading.open(self.objects, &mut |bytes| read.resize(bytes))?;
             let (decoded, most) = (live.batches.decoded_bytes(), live.batches.most_bytes());
             if inputs.len() >= 2 && most > room {
                 break;
@@ -566,7 +565,7 @@ impl<K: Fn(usize, &RecordBatch) -> Result<Option<BooleanArray>, String>> Rewrite
         let merged = inputs.len();
         let next = |at: usize| {
             let (live, read, decoded) = &mut inputs[at];
-            live.next(&mut |bytes| self.objects.resize(read, bytes + *decoded))
+            live.next(&mut |bytes| read.resize(bytes + *decoded))
         };
         Ok((merged, sorter.merge(merged, next, write)?))
     }
@@ -599,7 +598,7 @@ impl NewFile<'_> {
         // Rows stay in memory until their sorted copy is written.
         let copy = if self.writer.is_sorted() { in_progress } else { 0 };
         let holds = in_progress + copy + self.writer.codec_bytes() + self.upload.pending();
-        self.objects.resize(&mut self.held, holds)?;
+        self.held.resize(holds)?;
         Ok(full)
     }
 
@@ -789,7 +788,6 @@ mod tests {
             runtime: crate::io::objects::runtime().unwrap(),
             stall_after: std::time::Duration::from_secs(10),
             memory: crate::memory_bank::ample(),
-            room: None,
         }
     }
 
