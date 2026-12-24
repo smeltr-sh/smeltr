@@ -8070,7 +8070,7 @@
             "type": "list of strings",
             "absent": "none",
             "examples": [["host", "time"]],
-            "what": "This setting has no effect yet, because Smeltr does not sort Delta tables. The columns to sort each file by. Name a nested column by its path, such as `source.ip`. Each must be a text, number, time, bytes or true/false field of the records."
+            "what": "Leave this empty for now. Smeltr does not sort Delta tables yet, but it already checks these columns. If you deploy a column that is not a text, number, time, bytes or true/false field of the records, the destination stops until you deploy a fix. Name a nested column by its path, such as `source.ip`."
           },
           {
             "name": "otherKeys",
