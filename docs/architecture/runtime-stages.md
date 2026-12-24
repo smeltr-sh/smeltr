@@ -234,6 +234,14 @@ maintenance never waits on a slow destination, and a delivery never waits on
 maintenance. The cost is that the queues cannot use this memory while the worker
 maintains no table. A worker that is assigned no table never uses it.
 
+A worker divides what is left after the reserves by weight. The weights follow
+from the sources and destinations it runs. An admin can multiply the weight of
+the sources, the destinations or table maintenance, in a worker's startup
+settings. The memory still adds up to what the worker may use, so a part that
+gets more leaves less for the others. Workers of one worker group can be given
+different weights, so the size of a table's merges can change when another worker
+is assigned the table.
+
 A file destination is not paced: it commits
 its files before what it holds fills its share. When its codecs' state and
 bloom filters need more than its account charges for open files, they hold

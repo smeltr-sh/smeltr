@@ -2043,6 +2043,15 @@ fn every_startup_example_is_read() {
         }),
         ("worker.runtime.thread_limit", || c::worker_thread_limit().to_string()),
         ("worker.runtime.memory", || format!("{:?}", c::worker_memory_bytes())),
+        ("worker.runtime.sources_weight", || {
+            format!("{:?}", c::worker_memory_weights().sources)
+        }),
+        ("worker.runtime.destinations_weight", || {
+            format!("{:?}", c::worker_memory_weights().destinations)
+        }),
+        ("worker.runtime.maintenance_weight", || {
+            format!("{:?}", c::worker_memory_weights().maintenance)
+        }),
         ("worker.runtime.exit_after_blocked_secs", || {
             format!("{:?}", c::worker_exit_after_blocked_secs())
         }),
@@ -2172,6 +2181,7 @@ fn the_startup_settings_match_the_engine() {
     use smeltr::startup_config as c;
     let some = |v: String| Some(v);
     let path = |p: std::path::PathBuf| Some(p.display().to_string());
+    let once = |weight: smeltr::worker::Weight| (Ok(weight) == "1".parse()).then(|| "1".to_string());
     let cores = std::thread::available_parallelism().unwrap().get();
     let engine: std::collections::BTreeMap<&str, Option<String>> = [
         ("leader.http.port", some(c::gui_port().to_string())),
@@ -2213,6 +2223,18 @@ fn the_startup_settings_match_the_engine() {
                 .map(|n| n.to_string()),
         ),
         ("worker.runtime.memory", c::worker_memory_bytes().map(|n| n.to_string())),
+        (
+            "worker.runtime.sources_weight",
+            once(c::worker_memory_weights().sources),
+        ),
+        (
+            "worker.runtime.destinations_weight",
+            once(c::worker_memory_weights().destinations),
+        ),
+        (
+            "worker.runtime.maintenance_weight",
+            once(c::worker_memory_weights().maintenance),
+        ),
         (
             "worker.runtime.exit_after_blocked_secs",
             c::worker_exit_after_blocked_secs().map(|n| n.to_string()),

@@ -207,6 +207,27 @@
       "what": "The maximum memory the worker may use. The worker sizes its buffers to fit this amount."
     },
     {
+      "key": "worker.runtime.sources_weight",
+      "env": "SMELTR_WORKER_SOURCES_WEIGHT",
+      "default": "`1`",
+      "examples": ["0.5", "2"],
+      "what": "Raise this to give sources more of the worker's memory. Lower it to give them less. Use a number from 0.01 to 100. [Change how memory is shared](/docs/enroll-worker/sizing#share-memory) shows what a weight does."
+    },
+    {
+      "key": "worker.runtime.destinations_weight",
+      "env": "SMELTR_WORKER_DESTINATIONS_WEIGHT",
+      "default": "`1`",
+      "examples": ["0.5", "2"],
+      "what": "Raise this to give destinations more of the worker's memory. Lower it to give them less. Use a number from 0.01 to 100. [Change how memory is shared](/docs/enroll-worker/sizing#share-memory) shows what a weight does."
+    },
+    {
+      "key": "worker.runtime.maintenance_weight",
+      "env": "SMELTR_WORKER_MAINTENANCE_WEIGHT",
+      "default": "`1`",
+      "examples": ["0.5", "2"],
+      "what": "Raise this to give table maintenance more of the worker's memory. Lower it to give table maintenance less. It has no effect on a worker that sets no memory aside for table maintenance. Use a number from 0.01 to 100. [Change how memory is shared](/docs/enroll-worker/sizing#share-memory) shows what a weight does."
+    },
+    {
       "key": "worker.runtime.exit_after_blocked_secs",
       "env": "SMELTR_WORKER_EXIT_AFTER_BLOCKED_SECS",
       "default": "`600`",

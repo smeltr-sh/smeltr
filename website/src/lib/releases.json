@@ -277,6 +277,10 @@
             "prs": [1868]
           },
           {
+            "text": "You can now change how a worker shares its memory between sources, destinations and table maintenance. Set worker.runtime.sources_weight, worker.runtime.destinations_weight or worker.runtime.maintenance_weight in the worker's startup settings. Raise a weight to give that part more memory, and the others less. If you set no weights, nothing changes.",
+            "prs": [0]
+          },
+          {
             "text": "An Iceberg destination now counts distinct values in up to 100 of the table's top-level columns, in table order. It skips structs, lists, maps, variants, geometries and geographies. Every commit adds its rows to the counts in the table's statistics, where a query engine can read them to plan queries. If a table already holds rows, recompute its statistics once with your query engine. In Trino, run `ANALYZE`. Smeltr logs a warning when a table needs this. To stop counting, turn off count distinct values.",
             "prs": [1693]
           },

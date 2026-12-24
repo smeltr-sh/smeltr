@@ -135,9 +135,9 @@
       "part": "Table maintenance",
       "kinds": ["iceberg", "delta"],
       "least": "none",
-      "most": "half of the shared memory for destinations",
+      "most": "as much as the shared memory for destinations, unless you [change how memory is shared](#share-memory)",
       "each": "worker with a destination that has maintain table on, unless its catalog is S3 Tables",
-      "what": "The table files that maintenance reads and rewrites. Destinations cannot use this half, even while the worker maintains no table."
+      "what": "The table files that maintenance reads and rewrites. Destinations cannot use this memory, even while the worker maintains no table."
     }
   ]
 }
