@@ -231,8 +231,8 @@ meets the `Unprocessable` answer.
 When a destination maintains its table, the worker takes a third bank out of
 what the egress queues would share. Only table maintenance uses it. So
 maintenance never waits on a slow destination, and a delivery never waits on
-maintenance. The cost is that the queues cannot use this memory while no
-maintenance runs.
+maintenance. The cost is that the queues cannot use this memory while the worker
+maintains no table. A worker that is assigned no table never uses it.
 
 A file destination is not paced: it commits
 its files before what it holds fills its share. When its codecs' state and

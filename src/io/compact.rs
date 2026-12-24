@@ -655,13 +655,13 @@ impl Rewrite<'_> {
             let mut held = memory.grant();
             let hold = &mut |bytes| held.resize(bytes);
             let live = self.reading(&input, &kept, MERGED_ROWS).open(self.objects, hold)?;
-            let most = live.batches.most_bytes();
+            let more = live.batches.most_bytes().saturating_sub(held.bytes());
             if opened.len() >= 2
-                && (live_bytes >= cluster_bytes || needed + most > memory.largest().saturating_sub(memory.held()))
+                && (live_bytes >= cluster_bytes || needed + more > memory.largest().saturating_sub(memory.held()))
             {
                 break;
             }
-            needed += most;
+            needed += more;
             let input = Opened {
                 input,
                 kept,
@@ -676,7 +676,8 @@ impl Rewrite<'_> {
         if needed <= memory.largest().saturating_sub(memory.held()) {
             planned.take_more(needed)?;
             for input in &mut opened {
-                input.held.join(planned.split(input.live.batches.most_bytes()));
+                let more = input.live.batches.most_bytes().saturating_sub(input.held.bytes());
+                input.held.join(planned.split(more));
             }
         }
         Ok((opened, planned))

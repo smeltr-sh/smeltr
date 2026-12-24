@@ -427,16 +427,18 @@ impl<'a> Batches<'a> {
         self.most_of_group(|_, column| column.uncompressed_size().min(DECODED_COLUMN_BYTES))
     }
 
-    /// An estimate of the most memory the read uses at once: a row group's columns as fetched, what is decoded of them
-    /// ([`Batches::decoded_bytes`]), and a batch.
+    /// An estimate of the most memory the read uses at once: the file's metadata, a row group's columns as fetched, what
+    /// is decoded of them ([`Batches::decoded_bytes`]), and a batch.
     pub(crate) fn most_bytes(&self) -> usize {
-        self.most_of_group(|rows, column| {
-            let uncompressed = column.uncompressed_size();
-            // Nulls and repeated values take little space in the file, but their full size in a batch.
-            let in_arrow = uncompressed.max(8 * rows + column.unencoded_byte_array_data_bytes().unwrap_or(0));
-            let batch = in_arrow * rows.min(self.rows_per_batch as i64) / rows.max(1);
-            column.compressed_size() + uncompressed.min(DECODED_COLUMN_BYTES) + batch
-        })
+        let metadata = self.metadata.metadata().memory_size();
+        metadata
+            + self.most_of_group(|rows, column| {
+                let uncompressed = column.uncompressed_size();
+                // Nulls and repeated values take little space in the file, but their full size in a batch.
+                let in_arrow = uncompressed.max(8 * rows + column.unencoded_byte_array_data_bytes().unwrap_or(0));
+                let batch = in_arrow * rows.min(self.rows_per_batch as i64) / rows.max(1);
+                column.compressed_size() + uncompressed.min(DECODED_COLUMN_BYTES) + batch
+            })
     }
 
     /// The largest sum, over all row groups, of `bytes` for each column read. `bytes` is given the group's row count and

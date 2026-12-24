@@ -527,7 +527,7 @@ pub(super) fn warn_of_smaller_sorted_file_clusters(d: &DestinationConfig, mainte
         return false;
     };
     let set = config.changes.sorted_file_cluster_bytes;
-    let Some(target) = set.filter(|&target| config.changes.maintain_table && target > maintenance) else {
+    let Some(target) = set.filter(|&target| d.kind.maintains_table() && target > maintenance) else {
         return false;
     };
     let (target, room) = (mib(target as u64), mib(maintenance as u64));
@@ -611,6 +611,8 @@ mod tests {
         assert!(warned(set, 4095 * MIB));
         let unmaintained = r#", "sortedFileClusterBytes": "4 GiB", "maintainTable": false"#;
         assert!(!warned(unmaintained, MIB), "the destination merges nothing");
+        let s3_tables = r#", "sortedFileClusterBytes": "4 GiB", "signingName": "s3tables", "region": "us-east-1""#;
+        assert!(!warned(s3_tables, 0), "S3 Tables maintains its tables itself");
     }
 
     #[test]
@@ -841,6 +843,13 @@ mod tests {
             assert!(egress.abs_diff(maintenance) <= 1, "{egress} and {maintenance}");
         }
         assert_eq!(split(["", ""], &[2]).1, 0, "neither table is delivered to");
+        let signed = |name: &str| format!(r#", "signingName": "{name}", "region": "us-east-1""#);
+        assert_eq!(
+            split([off, &signed("s3tables")], &[0, 1, 2]),
+            all,
+            "S3 Tables maintains its tables itself"
+        );
+        assert_ne!(split([off, &signed("glue")], &[0, 1, 2]), all);
     }
 
     /// A destination's reserve is one batch, whatever its kind.

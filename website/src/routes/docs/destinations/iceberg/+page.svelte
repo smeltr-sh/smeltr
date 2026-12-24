@@ -561,9 +561,10 @@
   <dl>
     <dt><strong>Not enough memory</strong></dt>
     <dd>
-      The error contains <code>bytes this worker can hold for it</code>. Give the worker more
-      memory. Merging sorted files needs memory for part of at least two of them at once. Until the
-      worker has that much, Smeltr leaves those files as they are.
+      The error contains <code>bytes this worker can hold for it</code> or
+      <code>this worker has no memory free</code>. Give the worker more memory. Merging sorted files
+      needs memory for part of at least two of them at once. Until the worker has that much, Smeltr
+      leaves those files as they are.
     </dd>
     <dt><strong>No permission in storage</strong></dt>
     <dd>
