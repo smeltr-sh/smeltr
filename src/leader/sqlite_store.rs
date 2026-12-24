@@ -3047,9 +3047,13 @@ struct Said {
 
 impl Said {
     fn of(conn: &Connection, event: &SecurityEvent) -> Said {
+        let (mut actor, actor_id) = shown(conn, &event.actor);
+        if event.by_agent {
+            actor.push_str(" (agent)");
+        }
         Said {
             event: event.clone(),
-            actor: shown(conn, &event.actor),
+            actor: (actor, actor_id),
             subject: match &event.target_id {
                 Some(id) => (event.target.clone(), Some(id.clone())),
                 None => shown(conn, &event.target),
@@ -3245,7 +3249,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::leader::sessions::Lifetimes;
-    use crate::leader::store::StoredSettings;
+    use crate::leader::store::{Actor, StoredSettings};
 
     /// Its own key file per store: the key is a file, and two tests sharing one would not be independent.
     fn temp_key() -> PathBuf {
@@ -3812,6 +3816,7 @@ mod tests {
                 id: format!("e-{id}"),
                 at: NOW,
                 actor: "system".to_string(),
+                by_agent: false,
                 action: "enrollment-code-withdrawn".to_string(),
                 target: id.to_string(),
                 target_id: None,
@@ -3882,6 +3887,7 @@ mod tests {
             id: "e1".to_string(),
             at: NOW,
             actor: "u_1".to_string(),
+            by_agent: false,
             action: "enrollment-code-withdrawn".to_string(),
             target: "j1".to_string(),
             target_id: None,
@@ -5213,6 +5219,7 @@ mod tests {
                     id: format!("e-{actor}"),
                     at: 1,
                     actor: actor.into(),
+                    by_agent: false,
                     action: "login".into(),
                     target: target.into(),
                     target_id: None,
@@ -5232,6 +5239,27 @@ mod tests {
         assert_eq!(named(fields[0], "subject_id").as_deref(), Some("u_admin"));
         assert_eq!(named(fields[1], "actor").as_deref(), Some("system"), "a reserved actor");
         assert_eq!(named(fields[1], "actor_id"), None, "which has no other name");
+    }
+
+    /// What an agent does is recorded as done by its person's agent, under the name the account has at that time.
+    #[test]
+    fn an_agents_audited_action_says_it_was_the_agents() {
+        let s = store();
+        s.bootstrap_administrator(new_user("u_admin", "admin")).unwrap();
+        change(&s, "u_admin", AccountChange::DisplayName("Dana".into())).unwrap();
+        let actor = |event_by: Actor| {
+            let event = crate::leader::accounts::event_for(&event_by, "role-put", "", "ok");
+            let said = crate::logs::said(|| s.record_security_event(&event));
+            let (.., fields) = said
+                .into_iter()
+                .find(|(_, _, kind, _)| kind == "recorded")
+                .expect("logged");
+            let named = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+            (named("actor").unwrap(), named("actor_id"))
+        };
+        let id = Some("u_admin".to_string());
+        assert_eq!(actor(Actor::account("u_admin", "D")), ("Dana".to_string(), id.clone()));
+        assert_eq!(actor(Actor::agent_of("u_admin", "D")), ("Dana (agent)".to_string(), id));
     }
 
     /// An API key and an enrollment code have no name, so a line about one says what it is for, with its id in a field of
@@ -5340,6 +5368,7 @@ mod tests {
                     id: format!("e-{outcome}"),
                     at: 1,
                     actor: "system".into(),
+                    by_agent: false,
                     action: "authority-rotation".into(),
                     target: "leader".into(),
                     target_id: None,

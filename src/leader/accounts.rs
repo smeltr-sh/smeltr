@@ -419,6 +419,7 @@ pub fn event_for(actor: &Actor, action: &str, target: &str, outcome: &str) -> Se
         id: auth::generate_secret().split_at(24).0.to_string(),
         at: now_millis(),
         actor: actor.id.clone(),
+        by_agent: actor.by_agent,
         action: action.to_string(),
         target: target.to_string(),
         target_id: None,

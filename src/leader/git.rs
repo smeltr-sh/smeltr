@@ -3176,18 +3176,7 @@ pub fn log_where(
 ///
 /// A signature this leader did not write has no account id, and the name is then whatever the commit says.
 fn actor_of(name: String, email: String) -> Actor {
-    match account_of(&email) {
-        Some(id) => Actor {
-            recorded: Default::default(),
-            id,
-            display_name: name,
-        },
-        None => Actor {
-            recorded: Default::default(),
-            id: String::new(),
-            display_name: name,
-        },
-    }
+    Actor::account(&account_of(&email).unwrap_or_default(), &name)
 }
 
 /// The account an author address names, if it names one.
@@ -5983,11 +5972,7 @@ mod tests {
     fn a_comment_leaves_the_change_as_it_was() {
         let data = data_with_branch("comment-fold", "work");
         let repo = repo_path(&data);
-        let author = Actor {
-            recorded: Default::default(),
-            id: "u-ann".into(),
-            display_name: "Ann".into(),
-        };
+        let author = Actor::account("u-ann", "Ann");
         open_change(&repo, "work", "Keep the vendor discount field", "why", &author).unwrap();
         let before = read_change(&repo, "work").unwrap().unwrap();
 
@@ -6034,19 +6019,11 @@ mod tests {
     }
 
     fn ann() -> Actor {
-        Actor {
-            recorded: Default::default(),
-            id: "u-ann".into(),
-            display_name: "Ann".into(),
-        }
+        Actor::account("u-ann", "Ann")
     }
 
     fn bob() -> Actor {
-        Actor {
-            recorded: Default::default(),
-            id: "u-bob".into(),
-            display_name: "Bob".into(),
-        }
+        Actor::account("u-bob", "Bob")
     }
 
     fn verdicts(repo: &Path, branch: &str) -> Vec<EventKind> {
@@ -6155,16 +6132,8 @@ mod tests {
     fn a_timeline_is_every_marker_and_save_in_order() {
         let data = data_with_branch("timeline", "work");
         let repo = repo_path(&data);
-        let ann = Actor {
-            recorded: Default::default(),
-            id: "u-ann".into(),
-            display_name: "Ann".into(),
-        };
-        let bob = Actor {
-            recorded: Default::default(),
-            id: "u-bob".into(),
-            display_name: "Bob".into(),
-        };
+        let ann = Actor::account("u-ann", "Ann");
+        let bob = Actor::account("u-bob", "Bob");
         // A save and a marker in the same second go save first; the gaps keep each where it was written.
         let tick = || std::thread::sleep(std::time::Duration::from_millis(1100));
         tick();
@@ -6830,11 +6799,7 @@ mod tests {
         open_change(&repo, "two", "Second change", "", &Actor::system()).unwrap();
         let second = deploy_change(&data, "two", &Actor::system()).unwrap();
 
-        let dana = Actor {
-            recorded: Default::default(),
-            id: "u-dana".to_string(),
-            display_name: "Dana".to_string(),
-        };
+        let dana = Actor::account("u-dana", "Dana");
         let said = crate::logs::said(|| assert_eq!(deploy_commit(&data, &first, &dana).unwrap(), first));
         let (.., fields) = said.iter().find(|(_, _, kind, _)| kind == "moved").expect("logged");
         for (field, value) in [("author", "Dana"), ("author_id", "u-dana")] {
