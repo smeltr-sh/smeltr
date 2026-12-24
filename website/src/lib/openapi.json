@@ -22871,6 +22871,7 @@
           "content": {
             "application/json": {
               "schema": {
+                "additionalProperties": false,
                 "properties": {
                   "rows": {
                     "anyOf": [
