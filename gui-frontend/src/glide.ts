@@ -37,7 +37,7 @@ export function glideTo(
   params?: { still?: boolean },
 ): AnimationConfig {
   const config = flip(node, fromTo, { duration: params?.still ? 0 : glide() });
-  clickableOnceLanded(node as HTMLElement);
+  if (!params?.still) clickableOnceLanded(node as HTMLElement);
   return config;
 }
 

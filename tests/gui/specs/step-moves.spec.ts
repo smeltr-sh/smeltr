@@ -437,11 +437,19 @@ async function holdGlides(page: Page) {
 /** How often, all along the glides held, `glider` lies over the middle of `under`, and how often it would take a click
  * there. */
 async function clicksOver(under: Locator, glider: Locator) {
+  // By its transform, since the animation that takes its clicks away starts a frame before its glide does.
   await expect
     .poll(() =>
-      glider.evaluate((el) => el.getAnimations().filter((a) => a.playState === 'paused').length),
+      glider.evaluate((el) =>
+        el
+          .getAnimations()
+          .some(
+            (a) =>
+              a.playState === 'paused' && (a.effect as KeyframeEffect).getKeyframes()[0].transform,
+          ),
+      ),
     )
-    .toBeGreaterThan(0);
+    .toBe(true);
   return under.evaluate(
     (el, glider) => {
       const glides = document.getAnimations().filter((a) => a.playState === 'paused');
@@ -506,4 +514,36 @@ test('a dropped step takes no click meant for a step it glides over', async ({
   await land(page);
   await page.locator('#step-b > .card-head .expander').click();
   await expect(page.locator('#step-b textarea')).toBeVisible();
+});
+
+test('a step that stays put in an If takes clicks while another glides into the If', async ({
+  admin: page,
+  api,
+  leader,
+}) => {
+  // Tall enough to show every step, so that the move does not scroll the page and shift them all.
+  await page.setViewportSize({ width: 1920, height: 1800 });
+  await arrange(page, api, leader);
+  const moveUp = async (id: string) => {
+    await page.locator(`#step-${id} > .card-head`).getByRole('button', { name: 'Move up' }).focus();
+    await page.keyboard.press('Enter');
+  };
+  // The first change to the pipeline shifts every step down the page, so it is made before the one looked at.
+  await moveUp('b');
+  await expect.poll(() => onScreen(page)).toBe('b a i[t1 t2|e1 j[|]] d');
+  await settled(page);
+  await still(page);
+  await holdGlides(page);
+  await moveUp('d');
+  await expect.poll(() => onScreen(page)).toBe('b a i[t1 t2|e1 j[|] d]');
+  const { covered, taken } = await clicksOver(
+    page.locator('#step-t1 > .card-head'),
+    page.locator('#step-d'),
+  );
+  expect([covered, taken], 'the step glides clear of it').toEqual([0, 0]);
+  const hit = await page.locator('#step-t1 > .card-head').evaluate((head) => {
+    const { left, top, width, height } = head.getBoundingClientRect();
+    return head.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+  });
+  expect(hit).toBe(true);
 });
