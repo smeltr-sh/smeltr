@@ -509,8 +509,8 @@ flowchart LR
   dismissed.
 - A page that shows a refusal itself, on a field, a step, or the panel for
   a branch that moved, claims it, so the bar does not say it twice.
-- An async error that no call reported, a bug among them, goes to the bar
-  too, even if no page catches it.
+- An async error that no call reported, such as a bug, appears in the error
+  bar too, even if no page catches it.
 - The popup is rare on purpose, so dismissing one never becomes a habit.
 - A dialog hides the page's bar, so it shows its own, holding what was
   reported while it was open.

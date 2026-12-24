@@ -253,7 +253,7 @@
             "prs": [1618]
           },
           {
-            "text": "Iceberg and Delta destinations now have a maintain table switch under Advanced. It's on by default. Smeltr assigns one worker in the group to maintain each table. Turn it off if another tool maintains the table. Smeltr then stops expiring Iceberg snapshots and deleting old Delta log entries. It also stops compacting small files and removing orphan files in either kind of table.",
+            "text": "Iceberg and Delta destinations now have a maintain table switch under Advanced. It's on by default, except for Amazon S3 Tables, which manages its own maintenance. Smeltr assigns one worker in the group to maintain each table. Turn it off if another tool maintains the table. Smeltr then stops expiring Iceberg snapshots and deleting old Delta log entries. It also stops compacting small files and removing orphan files in either kind of table.",
             "prs": [1621, 1640]
           },
           {
@@ -261,7 +261,7 @@
             "prs": [1625]
           },
           {
-            "text": "An Iceberg destination with maintain table on now removes a table's orphan files once a day. Those are the files under its data and metadata locations that are older than 3 days and that the table no longer uses. These include old metadata files the table no longer lists. Files that only expired snapshots used are now deleted this way, not when the snapshots expire. Maintain table is off by default for Amazon S3 Tables, which manages its own maintenance.",
+            "text": "An Iceberg destination with maintain table on now removes a table's orphan files once a day. Those are the files under its data and metadata locations that are older than 3 days and that the table no longer uses. These include old metadata files the table no longer lists. Files that only expired snapshots used are now deleted this way, not when the snapshots expire.",
             "prs": [1627]
           },
           {
