@@ -2,7 +2,7 @@ use super::super::shared::*;
 use super::SourceSpec;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MetricsSourceDto {
     pub bucket_seconds: u64,

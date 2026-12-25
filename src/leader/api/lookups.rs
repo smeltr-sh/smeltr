@@ -4,14 +4,33 @@ use axum::extract::Multipart;
 
 use crate::config_file;
 use crate::leader::api;
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{Envelope, Refusal};
-use crate::leader::{blocking, blocking_answer};
+use crate::leader::{AppState, blocking, blocking_answer};
+
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new().route(
+        "/api/areas/{area}/lookups/upload",
+        Methods::new()
+            .post(
+                "Upload a lookup file to a branch",
+                "Name a work branch in `branch`. Main cannot be edited directly. Send the file \
+                 as `file`. It can be up to 2 GiB. A file whose name ends in `.mmdb` is a \
+                 MaxMind database. Any other file is read as CSV. Set `delimiter` if the CSV \
+                 does not use commas. Uploading does not create a table. To use the file, set a \
+                 table's `path` to the `path` in the answer, and send the tables to `PUT \
+                 /api/areas/{area}/lookups`.",
+                upload_lookup,
+            )
+            .up_to(crate::lookup::store::MAX_FILE_BYTES as usize),
+    )
+}
 
 // -- lookup file upload ------------------------------------------------
 //
 // A CSV or MMDB file lands in a directory on this host, where a lookup step can name it.
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Upload {
     /// The path a lookup table should name, relative to the bundle it is declared in.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -21,13 +40,13 @@ pub(crate) struct Upload {
     commit: Option<String>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct UploadQuery {
     /// A CSV's delimiter, one ASCII character. Absent means a comma.
     delimiter: Option<String>,
 }
 
-pub(crate) async fn upload_lookup(
+async fn upload_lookup(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::extract::Extension(actor): axum::extract::Extension<crate::leader::store::Actor>,
     at: api::config::Addressed,

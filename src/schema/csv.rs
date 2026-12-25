@@ -12,7 +12,7 @@ use crate::config_file::{Requirement, SchemaFieldDto};
 use crate::format::csv_scan;
 
 /// Which column holds what, each by its index from 0.
-#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Columns {
     pub(crate) field: Option<usize>,
@@ -41,7 +41,7 @@ impl Columns {
 
 /// What a file holds before its columns are chosen: its header, its rows to show, the columns its header names, and
 /// each value of the type column.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Preview {
     header: Vec<String>,
     /// The first rows, and after them the first row of each type value they do not hold, so every value shows in one.
@@ -54,7 +54,7 @@ pub(crate) struct Preview {
 }
 
 /// One value of a CSV's type column.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TypeValue {
     pub(crate) value: String,

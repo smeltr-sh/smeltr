@@ -23,7 +23,7 @@ import { openSettings, pill, pillDests, routeFrom, showExceptions } from '../mov
 import { REPO } from '../demo';
 import { onScreen } from '../onscreen';
 import { freePort } from '../ports';
-import type { Download, Page } from '@playwright/test';
+import type { Download, Page, Request } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -402,6 +402,88 @@ test('A1: a viewer captures a deployed source from the map and downloads it', as
   await viewer.getByRole('button', { name: 'Run' }).click();
   await expect(viewer.locator('.tile', { hasText: 'unrouted' })).toContainText('3');
 });
+
+// A1, an author follows a link from a new pipeline to a saved one, and goes back before the saved one has loaded.
+test('A1: a pipeline that answers late leaves the new one gone back to as it was', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await api.put(`/api/areas/shared/pipelines/tidy${ON}`, { id: 'tidy', name: 'tidy', steps: [] });
+  await goto(admin, leader, '#/build/pipelines/new');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await name.fill('mine');
+
+  let answer = () => {};
+  let read = () => {};
+  const held = new Promise<void>((done) => (read = done));
+  const back = new Promise<void>((done) => (answer = done));
+  const tidy = /\/pipelines\/tidy(\?|$)/;
+  await admin.route(tidy, async (route) => {
+    const response = await route.fetch();
+    read();
+    await back;
+    await route.fulfill({ response });
+  });
+  await goto(admin, leader, '#/build/pipelines/tidy');
+  await held;
+  await admin.goBack();
+  await expect(name).toHaveValue('mine');
+  const late = admin.waitForEvent('requestfinished', (r) => tidy.test(r.url()));
+  answer();
+  await late;
+  await settled(admin);
+  await expect(name).toHaveValue('mine');
+
+  // Saving "mine" adds a pipeline and does not overwrite "tidy".
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect
+    .poll(async () =>
+      (await api.get(`/api/areas/shared/pipelines${ON}`)).pipelines
+        .map((p: { name: string }) => p.name)
+        .sort(),
+    )
+    .toEqual(['mine', 'tidy']);
+});
+
+// A1, an author saves a new pipeline and opens another before the save answers: they stay on the one they opened.
+for (const json of [false, true])
+  test(`A1: a save that answers late${json ? ' from Raw JSON' : ''} leaves the pipeline opened since on screen`, async ({
+    admin,
+    api,
+    leader,
+  }) => {
+    await api.put(`/api/areas/shared/pipelines/tidy${ON}`, { id: 'tidy', name: 'tidy', steps: [] });
+    await goto(admin, leader, '#/build/pipelines/new');
+    const name = admin.getByRole('textbox', { name: 'pipeline name' });
+    await name.fill('mine');
+    if (json) await admin.getByRole('button', { name: 'Raw JSON' }).click();
+
+    let answer = () => {};
+    let saved = () => {};
+    const held = new Promise<void>((done) => (saved = done));
+    const opened = new Promise<void>((done) => (answer = done));
+    const save = (r: Request) =>
+      r.method() === 'PUT' && new URL(r.url()).pathname.includes('/pipelines/');
+    await admin.route('**/pipelines/*', async (route) => {
+      if (!save(route.request())) return route.fallback();
+      const response = await route.fetch();
+      saved();
+      await opened;
+      await route.fulfill({ response });
+    });
+    await admin.getByRole('button', { name: 'Save', exact: true }).click();
+    await held;
+    await goto(admin, leader, '#/build/pipelines/tidy');
+    await expect(name).toHaveValue('tidy');
+    await name.fill('edited since');
+    const late = admin.waitForEvent('requestfinished', save);
+    answer();
+    await late;
+    await settled(admin);
+    await expect(admin).toHaveURL(/#\/build\/pipelines\/tidy$/);
+    await expect(name).toHaveValue('edited since');
+  });
 
 // A1, a viewer: they capture a source feeding a pipeline from its editor's sample menu and run the pipeline over it,
 // unsaved; the menu offers it again after a reload.

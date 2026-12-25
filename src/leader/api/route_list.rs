@@ -9,8 +9,8 @@
 //! ```
 //!
 //! A route's types are read from its handler's signature, so a route's described types cannot differ from its handler's.
-//! `api::listed_routes` gathers the list. Routes not on it are registered in `api::router` and described in
-//! `api::agent_catalog`.
+//! Each module of `api` registers its handlers' routes in its `routes`, and `api::listed_routes` gathers them. Routes not
+//! on the list are registered in `api::router` and described in `api::agent_catalog`.
 
 use axum::extract::{DefaultBodyLimit, Extension, Multipart, Path, Query, State};
 use axum::handler::Handler;
@@ -68,8 +68,8 @@ fn shape<T: JsonSchema>(types: &mut SchemaGenerator) -> Schema {
 /// What a route takes and answers.
 #[derive(Default)]
 pub(crate) struct Shapes {
-    pub query: Option<Schema>,
-    pub body: Option<Schema>,
+    pub query: Option<Value>,
+    pub body: Option<Value>,
     /// The parts of a request that is an upload rather than JSON.
     pub upload: Option<Schema>,
     pub answer: Option<Schema>,
@@ -91,19 +91,10 @@ impl<T> Shaped for Path<T> {}
 
 impl<T: JsonSchema> Shaped for Query<T> {
     fn shape(types: &mut Types, shapes: &mut Shapes) {
-        let mut query = shape::<T>(&mut types.requests);
+        let mut query = shape::<T>(&mut types.requests).to_value();
         // A handler may take its query as several types, each with its own fields.
         if let Some(before) = shapes.query.take() {
-            let mut every = fields(&before);
-            every.extend(fields(&query));
-            query.insert("properties".into(), every.into());
-            let required = |of: &Schema| {
-                of.get("required")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-            };
-            query.insert("required".into(), [required(&before), required(&query)].concat().into());
+            query = merged(&before, &query);
         }
         shapes.query = Some(query);
     }
@@ -111,7 +102,7 @@ impl<T: JsonSchema> Shaped for Query<T> {
 
 impl<T: JsonSchema> Shaped for Json<T> {
     fn shape(types: &mut Types, shapes: &mut Shapes) {
-        shapes.body = Some(shape::<T>(&mut types.requests));
+        shapes.body = Some(shape::<T>(&mut types.requests).to_value());
     }
 }
 
@@ -144,9 +135,9 @@ pub(crate) trait Described<Args> {
 
 macro_rules! described {
     ($($arg:ident)*) => {
-        impl<F, Answering, Answer: Shaped, $($arg: Shaped),*> Described<($($arg,)*)> for F
+        impl<Handling, Answering, Answer: Shaped, $($arg: Shaped),*> Described<($($arg,)*)> for Handling
         where
-            F: Fn($($arg),*) -> Answering,
+            Handling: Fn($($arg),*) -> Answering,
             Answering: Future<Output = Answer>,
         {
             fn shapes(types: &mut Types) -> Shapes {
@@ -163,6 +154,7 @@ described!(A B);
 described!(A B C);
 described!(A B C D);
 described!(A B C D E);
+described!(A B C D E F);
 
 /// One route on the list.
 pub(crate) struct Listed {
@@ -277,6 +269,12 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         self.list.extend(listed.map(|operation| Listed { path, operation }));
         self
     }
+
+    pub(crate) fn merge(mut self, other: Self) -> Self {
+        self.router = self.router.merge(other.router);
+        self.list.extend(other.list);
+        self
+    }
 }
 
 /// `list` as the AI agent's catalog has a route, without the public ones, which are not the agent's to call, and the
@@ -293,12 +291,13 @@ pub(crate) fn for_agent(list: &[Listed]) -> Vec<agent::Route> {
             continue;
         }
         let query = match &shapes.query {
-            Some(query) => format!("Query: {}.", in_short(query, &types.requests)),
+            Some(query) => format!(
+                "Query: {}.",
+                fields_in_short(query, "", types.requests.definitions()).join(", ")
+            ),
             None => "No query.".to_string(),
         };
-        let body = shapes
-            .body
-            .map(|body| format!("{{ {} }}", in_short(&body, &types.requests)));
+        let body = shapes.body.map(|body| as_json(&body, types.requests.definitions()));
         let said = format!("{}. {}", operation.summary, operation.note);
         described.push(agent::Route {
             method: operation.method.as_str().to_string().leak(),
@@ -310,34 +309,64 @@ pub(crate) fn for_agent(list: &[Listed]) -> Vec<agent::Route> {
     described
 }
 
-/// The fields of the request type `object` in one line, as the API reference and the AI agent show them. A `?` marks
-/// a field that may be left out, and `=` gives its default.
-fn in_short(object: &Schema, types: &SchemaGenerator) -> String {
-    if let Some(forms) = object.get("anyOf").and_then(Value::as_array) {
-        let form = |form: &Value| in_short(form.try_into().expect("a schema's forms are schemas"), types);
-        return forms.iter().map(form).collect::<Vec<_>>().join(" or ");
+/// A request's body, or a type that one contains, as the API reference and the AI agent show it: a JSON object with each
+/// field's type as its value. A type that takes one of several forms is written as each of them.
+fn as_json(schema: &Value, types: &Map<String, Value>) -> String {
+    if schema["items"].is_object() {
+        return type_in_short(schema, types);
     }
+    let Some(forms) = forms(schema) else {
+        return format!("{{\n  {}\n}}", fields_in_short(schema, "\"", types).join(",\n  "));
+    };
+    let form = |form: &Value| {
+        // Each kind of source or destination has its settings in a type of its own.
+        let settings = named(form, types).unwrap_or(&Value::Null);
+        as_json(&merged(&merged(schema, form), settings), types)
+    };
+    forms.iter().map(form).collect::<Vec<_>>().join("\nor\n")
+}
+
+/// Each field of `object` with its type, its name in `quote`s. A `?` marks a field that may be left out, and `=` gives
+/// its default.
+fn fields_in_short(object: &Value, quote: &str, types: &Map<String, Value>) -> Vec<String> {
     let field = |(name, schema): (String, Value)| {
         let optional = if requires(object, &name) { "" } else { "?" };
         // A null default says only that the field may be left out.
         let default = schema.get("default").filter(|default| !default.is_null());
         let default = default.map(|default| format!(" = {default}")).unwrap_or_default();
-        format!("{name}{optional}: {}{default}", type_in_short(&schema, types))
+        format!(
+            "{quote}{name}{quote}{optional}: {}{default}",
+            type_in_short(&schema, types)
+        )
     };
-    fields(object).into_iter().map(field).collect::<Vec<_>>().join(", ")
+    let mut fields: Vec<_> = fields(object).into_iter().collect();
+    // The `type` that tells one form from another comes first.
+    fields.sort_by_key(|(_, schema)| schema.get("const").is_none());
+    fields.into_iter().map(field).collect()
 }
 
-/// A type's values where it is a choice of a few, or else its name.
-fn type_in_short(schema: &Value, types: &SchemaGenerator) -> String {
+/// A type's name where it is an object, or else its values.
+fn type_in_short(schema: &Value, types: &Map<String, Value>) -> String {
     if let Some(choices) = choices(schema) {
         return choices.join("|");
     }
-    if let Some(name) = schema["$ref"].as_str().and_then(|path| path.rsplit('/').next()) {
-        let choices = types.definitions().get(name).and_then(choices);
-        return choices.map_or(name.trim_end_matches("Dto").to_string(), |choices| choices.join("|"));
+    if let Some(definition) = named(schema, types) {
+        return match is_object(definition) {
+            true => shown_name(name_of(schema).unwrap_or_default()).to_string(),
+            false => type_in_short(definition, types),
+        };
     }
     if let Some(item) = schema.get("items") {
         return type_in_short(item, types) + "[]";
+    }
+    if schema["properties"].is_object() {
+        return format!("{{ {} }}", fields_in_short(schema, "\"", types).join(", "));
+    }
+    if schema["additionalProperties"].is_object() {
+        return format!(
+            "{{ [name]: {} }}",
+            type_in_short(&schema["additionalProperties"], types)
+        );
     }
     // A type that may be null is written as a list of types, or as one of several schemas.
     let several: Vec<String> = match (&schema["type"], schema["anyOf"].as_array()) {
@@ -350,19 +379,55 @@ fn type_in_short(schema: &Value, types: &SchemaGenerator) -> String {
     named.join("|")
 }
 
+/// The types that a request's fields name, each as the API reference shows it. The settings of one kind of source or
+/// destination are part of that kind.
+fn named_types(types: &Map<String, Value>) -> Map<String, Value> {
+    let forms = types.values().filter_map(forms).flatten();
+    let kinds = forms.filter(|form| form["properties"].is_object());
+    let settings: Vec<_> = kinds.filter_map(name_of).collect();
+    let shown = types
+        .iter()
+        .filter(|(name, schema)| is_object(schema) && !settings.contains(&name.as_str()));
+    shown
+        .map(|(name, schema)| (shown_name(name).to_string(), as_json(schema, types).into()))
+        .collect()
+}
+
+/// The name of the type that `schema` refers to.
+fn name_of(schema: &Value) -> Option<&str> {
+    schema["$ref"].as_str()?.rsplit('/').next()
+}
+
+fn named<'a>(schema: &Value, types: &'a Map<String, Value>) -> Option<&'a Value> {
+    types.get(name_of(schema)?)
+}
+
+/// A type's name as readers see it: without `Dto`, the code's mark for a type that is stored or sent.
+fn shown_name(name: &str) -> &str {
+    name.trim_end_matches("Dto")
+}
+
+/// The forms of a type that takes one of several.
+fn forms(schema: &Value) -> Option<&Vec<Value>> {
+    schema.get("oneOf").or(schema.get("anyOf"))?.as_array()
+}
+
+/// Whether every form of a type is an object with fields.
+fn is_object(schema: &Value) -> bool {
+    schema["properties"].is_object() || forms(schema).is_some_and(|forms| forms.iter().all(is_object))
+}
+
 /// The values of a type that is a choice of a few.
 fn choices(schema: &Value) -> Option<Vec<String>> {
     if let Some(values) = schema["enum"].as_array() {
         return Some(values.iter().map(Value::to_string).collect());
     }
+    if let Some(value) = schema.get("const") {
+        return Some(vec![value.to_string()]);
+    }
     // When the code comments on a choice's value, the schema has an entry for that value alone.
     let each = schema["oneOf"].as_array()?.iter();
-    let values = each.map(|one| {
-        one.get("const")
-            .map(|value| vec![value.to_string()])
-            .or_else(|| choices(one))
-    });
-    Some(values.collect::<Option<Vec<_>>>()?.concat())
+    Some(each.map(choices).collect::<Option<Vec<_>>>()?.concat())
 }
 
 /// `list` as an OpenAPI 3.1 document.
@@ -406,8 +471,8 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
             "summary": operation.summary,
             "description": operation.note,
             "x-smeltr-access": access(&operation.method, path),
-            "x-smeltr-query": shapes.query.as_ref().map(|query| in_short(query, &types.requests)),
-            "x-smeltr-body": shapes.body.as_ref().map(|body| in_short(body, &types.requests)),
+            "x-smeltr-query": shapes.query.as_ref().map(|query| fields_in_short(query, "", types.requests.definitions()).join(", ")),
+            "x-smeltr-body": shapes.body.as_ref().map(|body| as_json(body, types.requests.definitions())),
             "security": security,
             "parameters": parameters,
             "responses": {
@@ -416,13 +481,16 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
             },
         });
         let json = shapes.body.map(|body| ("application/json", body));
-        if let Some((content_type, body)) = json.or(shapes.upload.map(|parts| ("multipart/form-data", parts))) {
+        if let Some((content_type, body)) =
+            json.or(shapes.upload.map(|parts| ("multipart/form-data", parts.to_value())))
+        {
             described["requestBody"] = json!({ "required": true, "content": { content_type: { "schema": body } } });
         }
         let methods = paths.entry(named_path).or_insert_with(|| json!({}));
         methods[operation.method.as_str().to_lowercase()] = described;
     }
     let mut schemas = types.requests.take_definitions(true);
+    let named_types = named_types(&schemas);
     let answers = types.answers.take_definitions(true);
     schemas.extend(
         answers
@@ -433,6 +501,7 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
         "openapi": "3.1.0",
         "info": { "title": "Smeltr operator API", "version": "unreleased" },
         "paths": paths,
+        "x-smeltr-types": named_types,
         "components": {
             "schemas": schemas,
             "securitySchemes": {
@@ -448,20 +517,28 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
 }
 
 /// An object's fields and their schemas.
-fn fields(object: &Schema) -> Map<String, Value> {
-    let fields = object.get("properties").and_then(Value::as_object);
-    fields.cloned().unwrap_or_default()
+fn fields(object: &Value) -> Map<String, Value> {
+    object["properties"].as_object().cloned().unwrap_or_default()
+}
+
+/// The object with the fields of both.
+fn merged(one: &Value, other: &Value) -> Value {
+    let mut every = fields(one);
+    every.extend(fields(other));
+    let required = |of: &Value| of["required"].as_array().cloned().unwrap_or_default();
+    let required = [required(one), required(other)].concat();
+    json!({ "type": "object", "properties": every, "required": required })
 }
 
 /// Whether `object` must have the field `name`.
-fn requires(object: &Schema, name: &str) -> bool {
-    let required = object.get("required").and_then(Value::as_array);
+fn requires(object: &Value, name: &str) -> bool {
+    let required = object["required"].as_array();
     required.is_some_and(|required| required.iter().any(|field| field == name))
 }
 
 /// `answer` in the envelope every JSON route answers. A refusal need not hold the route's own fields.
 fn enveloped(answer: &Schema, error: &Schema, ok: bool) -> Value {
-    let mut fields = fields(answer);
+    let mut fields = fields(answer.as_value());
     fields.insert("ok".into(), json!({ "const": ok }));
     fields.insert("errors".into(), json!({ "type": "array", "items": error }));
     let own = answer.get("required").filter(|_| ok).and_then(Value::as_array);
@@ -515,11 +592,14 @@ mod tests {
         }
         assert_eq!(
             paths["/api/enrollment-codes"]["post"]["x-smeltr-body"],
-            "groupId?: string = \"\", kind?: \"permanent\"|\"ephemeral\", lifetimeHours?: integer, maxUses?: integer"
+            "{\n  \"groupId\"?: string = \"\",\n  \"kind\"?: \"permanent\"|\"ephemeral\",\n  \"lifetimeHours\"?: integer,\n  \"maxUses\"?: integer\n}"
         );
         let presets = &paths["/api/areas/{area}/sources/{id}/preset"]["put"]["x-smeltr-body"];
         let values = "\"fast\"|\"sensitive\"|\"balanced\"|\"quiet\"|\"off\"";
-        assert_eq!(presets, &format!("rows?: {values}, senders?: {values}"));
+        assert_eq!(
+            presets,
+            &format!("{{\n  \"rows\"?: {values},\n  \"senders\"?: {values}\n}}")
+        );
         // The handler takes the sender and the times as two types.
         assert_eq!(
             paths["/api/areas/{area}/sources/{id}/senders/chart"]["get"]["x-smeltr-query"],
@@ -528,13 +608,49 @@ mod tests {
         let pipeline = &paths["/api/areas/{area}/pipelines/{id}"]["put"];
         assert_eq!(pipeline["x-smeltr-query"], "branch: string");
         let body = pipeline["x-smeltr-body"].as_str().unwrap();
-        assert!(body.contains("steps?: Step[] = []"), "{body}");
+        assert!(body.contains("\"steps\"?: Step[] = []"), "{body}");
+        assert_eq!(
+            paths["/api/areas/{area}/lookups"]["put"]["x-smeltr-body"],
+            "LookupTableEdit[]"
+        );
         // An undo takes one of two forms.
         let undo = paths["/api/areas/{area}/undo"]["post"]["x-smeltr-body"]
             .as_str()
             .unwrap();
-        assert!(undo.starts_with("id: string, section: \"sources\"|"), "{undo}");
-        assert!(undo.ends_with("|\"pipelines\" or path: string"), "{undo}");
+        assert!(
+            undo.starts_with("{\n  \"id\": string,\n  \"section\": \"sources\"|"),
+            "{undo}"
+        );
+        assert!(
+            undo.ends_with("|\"pipelines\"\n}\nor\n{\n  \"path\": string\n}"),
+            "{undo}"
+        );
+    }
+
+    #[test]
+    fn every_type_a_request_names_is_shown() {
+        let document = openapi(&listed_routes());
+        let types = document["x-smeltr-types"].as_object().unwrap();
+        let operations = document["paths"].as_object().unwrap().values();
+        let bodies = operations.flat_map(|path| path.as_object().unwrap().values());
+        let shown = bodies.filter_map(|operation| operation["x-smeltr-body"].as_str());
+        for text in shown.chain(types.values().filter_map(Value::as_str)) {
+            // Between two quotes is a field's name or a value.
+            for unquoted in text.split('"').step_by(2) {
+                let words = unquoted.split(|c: char| !c.is_alphanumeric());
+                for name in words.filter(|word| word.starts_with(char::is_uppercase)) {
+                    assert!(types.contains_key(name), "{name} is named in {text}");
+                }
+            }
+        }
+        // A kind of source holds the fields every source has, and its own settings.
+        let source = types["Source"].as_str().unwrap();
+        assert!(
+            source.starts_with("{\n  \"type\": \"kafka\",\n  \"brokers\": string,"),
+            "{source}"
+        );
+        assert!(source.contains("\"start\"?: StartPosition,"), "{source}");
+        assert!(!types.contains_key("KafkaSource"));
     }
 
     #[test]
