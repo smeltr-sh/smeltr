@@ -62,7 +62,7 @@ use crate::ops::civil::MICROS_PER_DAY;
 use crate::plan::config::OtherKeys;
 
 /// The writer features of a table this writer can write. A table needing any other is refused.
-const WRITER_FEATURES: [&str; 19] = [
+const WRITER_FEATURES: [&str; 20] = [
     "appendOnly",
     "invariants",
     "checkConstraints",
@@ -88,8 +88,10 @@ const WRITER_FEATURES: [&str; 19] = [
     // Its tables map their columns and give arrays' elements ids of their own, which our files carry; the rest of what
     // it asks, our files already are.
     "icebergCompatV2",
-    // Its variant columns are written unshredded, in Parquet's variant encoding (`io::parquet_variant`).
+    // Its variant columns are written in Parquet's variant encoding (`io::parquet_variant`).
     "variantType",
+    // Its variant columns are written shredded while `delta.enableVariantShredding` is true, and whole otherwise.
+    "variantShredding",
     // Each column the record does not write takes its default, where it is a literal; any other refuses the table.
     "allowColumnDefaults",
 ];
@@ -359,6 +361,8 @@ struct DeltaCommitter {
     /// The table's schema as last read.
     schema: StructType,
     partitions: Vec<PartitionColumn>,
+    /// Whether the files' variants are shredded.
+    shreds: bool,
     /// The sort order files are written in, and the table property it was read from (`sort::declared`).
     order: SortOrder,
     declared: Option<String>,
@@ -470,6 +474,7 @@ impl DeltaCommitter {
             .with_defaults(self.defaults())
             .with_computed(self.sequences.computed(&self.schema))
             .with_partition_columns(self.partition_columns())
+            .with_shredding(shredding(&self.snapshot, &self.log, &self.config.compression.into()))
             .with_row_groups(ROW_GROUPS))
     }
 
@@ -566,6 +571,7 @@ impl DeltaCommitter {
             root,
             order: sort::order(&snapshot, &schema, config.table.name()),
             declared: sort::declared(&snapshot).map(str::to_string),
+            shreds: shreds(&snapshot),
             identities,
             sequences,
             table_id: snapshot.metadata.id.clone(),
@@ -685,6 +691,8 @@ impl DeltaCommitter {
             "another writer changed a column the record writes"
         } else if now.partitions != self.partitions {
             "another writer changed the table's partitioning"
+        } else if shreds(&self.snapshot) != self.shreds {
+            "another writer changed whether the table's variants are shredded"
         } else {
             if !widened {
                 self.schema = now.schema;
@@ -846,8 +854,13 @@ impl Fit {
 
     /// Reads the commits since the last read. Err when the table no longer fits, and the run then changes nothing more.
     fn advance(&mut self, log: &Log) -> Result<(), String> {
+        let shredded = shreds(&self.snapshot);
         if self.snapshot.advance(log)? > 0 {
             fits(&self.snapshot)?;
+            // The run may have written shredded files, which the table no longer accepts.
+            if shredded && !shreds(&self.snapshot) {
+                return Err("another writer turned off the shredding of the table's variants".to_string());
+            }
             self.schema = StructType::of(&self.snapshot.protocol, &self.snapshot.metadata)?;
         }
         Ok(())
@@ -1422,17 +1435,28 @@ fn wall_clock(micros: i64, digits: u32, separator: char) -> String {
     )
 }
 
-/// How the table holds a new column of a variant: natively where it has the `variantType` feature.
+/// How the table stores a new variant column: natively where the table has the `variantType` feature, but as text while
+/// the table is IcebergCompatV2, which allows no variant column.
 fn variants(snapshot: &Snapshot) -> Variants {
-    match (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == "variantType") {
+    match snapshot.protocol.writes("variantType") && !iceberg_compat_v2(&snapshot.metadata) {
         true => Variants::Native,
         false => Variants::Json,
     }
 }
 
+/// Whether the table asks for its variants shredded. The protocol forbids shredding them in any other table.
+fn shreds(snapshot: &Snapshot) -> bool {
+    snapshot.protocol.writes("variantShredding") && snapshot.metadata.flag("delta.enableVariantShredding") == Some(true)
+}
+
+/// How files written with `props` to the table in `log` shred their variants, if `snapshot` asks for shredding.
+fn shredding(snapshot: &Snapshot, log: &Log, props: &WriterProperties) -> Option<parquet::Shredding> {
+    shreds(snapshot).then(|| parquet::Shredding::within(parquet::SHRED_BY_ROWS, props, &log.objects().memory))
+}
+
 /// How the table lets a writer widen its columns, or None when it does not.
 fn widens(snapshot: &Snapshot) -> Option<schema::TypeWidening> {
-    let has = |feature: &str| (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == feature);
+    let has = |feature: &str| snapshot.protocol.writes(feature);
     let enabled = snapshot.metadata.flag("delta.enableTypeWidening") == Some(true);
     (has("typeWidening") && enabled).then(|| schema::TypeWidening {
         partition_columns: snapshot.metadata.partition_columns.clone(),
@@ -1442,8 +1466,7 @@ fn widens(snapshot: &Snapshot) -> Option<schema::TypeWidening> {
 
 /// The highest row id a row-tracking table has given, -1 when none; None when the table tracks no rows or suspends it.
 fn high_water_mark(snapshot: &Snapshot) -> Result<Option<i64>, String> {
-    let tracked = (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == "rowTracking");
-    if !tracked || snapshot.metadata.flag("delta.rowTrackingSuspended") == Some(true) {
+    if !snapshot.protocol.writes("rowTracking") || snapshot.metadata.flag("delta.rowTrackingSuspended") == Some(true) {
         return Ok(None);
     }
     #[derive(serde::Deserialize)]
@@ -2133,12 +2156,7 @@ mod tests {
         let why = table_with(&record, &[], protocol("minWriterVersion", json!(8))).refused(&record, &[]);
         assert!(why.contains("needs writer version 8"), "{why}");
         // Features the protocol names that this writer lacks, and so refuses whatever property enables them.
-        for feature in [
-            "generatedColumns",
-            "icebergCompatV1",
-            "variantShredding",
-            "catalogManaged",
-        ] {
+        for feature in ["generatedColumns", "icebergCompatV1", "catalogManaged"] {
             let why = table_with(&record, &[], |a| {
                 protocol("minWriterVersion", json!(7))(a);
                 protocol("writerFeatures", json!(["v2Checkpoint", feature]))(a);
@@ -3137,8 +3155,10 @@ mod tests {
             let schema = schema.to_json();
             table_with(&record, &[], move |a| {
                 if let Some(p) = a.get_mut("protocol") {
-                    *p = json!({"minReaderVersion": 3, "minWriterVersion": 7, "readerFeatures": ["columnMapping"],
-                                "writerFeatures": ["columnMapping", "icebergCompatV2", "deletionVectors"]});
+                    *p = json!({"minReaderVersion": 3, "minWriterVersion": 7,
+                                "readerFeatures": ["columnMapping", "variantType"],
+                                "writerFeatures": ["columnMapping", "icebergCompatV2", "deletionVectors",
+                                                   "variantType"]});
                 }
                 if let Some(m) = a.get_mut("metaData") {
                     m["schemaString"] = json!(schema);
@@ -3162,6 +3182,17 @@ mod tests {
         let actions = written.commit(1).unwrap();
         let metadata = action(&actions, "metaData");
         assert_eq!(metadata["configuration"]["delta.columnMapping.maxColumnId"], "5");
+
+        let grown = st(&[
+            ("host", DataType::Str),
+            ("xs", DataType::Array(Box::new(DataType::I64))),
+            ("doc", DataType::Variant),
+        ]);
+        let committer = table(&mapped, v2.clone()).open(&grown, &[]).unwrap();
+        assert_eq!(
+            committer.schema.fields[2].data_type,
+            Type::Primitive("string".to_string())
+        );
 
         let mut unmapped = v2.clone();
         unmapped["delta.columnMapping.mode"] = json!("none");
@@ -3846,8 +3877,7 @@ mod tests {
         }
     }
 
-    /// The protocol lets a writer leave a variant unshredded whatever `delta.enableVariantShredding` says. It says a
-    /// writer should follow the other three, which this one does not.
+    /// The protocol says a writer should follow these three properties. Smeltr does not follow them.
     #[test]
     fn a_property_of_how_files_are_written_changes_nothing_in_this_writers_files() {
         use ::parquet::basic::Compression;
@@ -3866,12 +3896,8 @@ mod tests {
             table.open(&record, &["host"]).unwrap().written
         };
         let plain = schema_of(json!({}));
-        for (property, value) in [
-            ("delta.enableVariantShredding", "true"),
-            ("delta.writePartitionColumnsToParquet", "false"),
-        ] {
-            assert_eq!(schema_of(json!({property: value})), plain, "{property}");
-        }
+        let asked = schema_of(json!({"delta.writePartitionColumnsToParquet": "false"}));
+        assert_eq!(asked, plain);
 
         let record = st(&[("a", DataType::Str)]);
         let properties = json!({"delta.parquet.compression.codec": "gzip", "delta.parquet.format.version": "2.12.0"});
@@ -3902,6 +3928,164 @@ mod tests {
             let data = pages.find(|page| !matches!(page, Ok(Page::DictionaryPage { .. })));
             assert!(matches!(data, Some(Ok(Page::DataPage { .. }))), "{path}");
         }
+    }
+
+    /// A table for `record`, whose second column is a variant, that asks for its variants shredded when `asks`.
+    fn variant_table(record: &DataType, asks: bool) -> Table {
+        let features = json!(["variantType", "variantShredding"]);
+        table_with(record, &[], |action| {
+            if let Some(protocol) = action.get_mut("protocol") {
+                *protocol = json!({"minReaderVersion": 3, "minWriterVersion": 7,
+                                   "readerFeatures": features, "writerFeatures": features});
+            }
+            if let Some(metadata) = action.get_mut("metaData") {
+                let mut schema = StructType::parse(metadata["schemaString"].as_str().unwrap()).unwrap();
+                schema.fields[1].data_type = Type::Primitive(schema::VARIANT.to_string());
+                metadata["schemaString"] = json!(schema.to_json());
+                metadata["configuration"] = json!({"delta.enableVariantShredding": asks.to_string()});
+            }
+        })
+    }
+
+    #[test]
+    fn a_run_stops_only_when_another_writer_turns_off_the_tables_shredding() {
+        let record = st(&[("id", DataType::I64), ("doc", DataType::Variant)]);
+        for asked in [true, false] {
+            let table = variant_table(&record, asked);
+            let maintainer = maintainer(&table.open(&record, &[]).unwrap());
+            let mut fit = maintainer.read().unwrap();
+            let mut metadata = serde_json::to_value(&fit.snapshot.metadata).unwrap();
+            metadata["configuration"]["delta.enableVariantShredding"] = json!((!asked).to_string());
+            table.put(fit.snapshot.version + 1, &[json!({"metaData": metadata})]);
+
+            let advanced = fit.advance(&maintainer.log);
+
+            assert_eq!(advanced.is_err(), asked, "{advanced:?}");
+        }
+    }
+
+    /// Another writer turns the table's shredding on and off between this writer's files. A file is shredded only while
+    /// the table asks for it, and one written before a change is refused until the table is reopened. Compaction
+    /// shreds as the table then asks, and every row holds the variant it was given.
+    #[test]
+    fn variant_shredding_fuzz_files_are_shredded_only_while_the_table_asks() {
+        use std::collections::BTreeMap;
+
+        use crate::io::parquet_variant::{tests::docs, whole};
+
+        let mut coverage = crate::fuzz::Coverage::new([
+            "file shredded",
+            "file whole",
+            "file refused after shredding was turned on",
+            "file refused after shredding was turned off",
+            "compacted shredded",
+            "compacted whole",
+        ]);
+        let record = st(&[("id", DataType::I64), ("doc", DataType::Variant)]);
+        let values = |ids: &ArrayRef, docs: &ArrayRef| -> Vec<(i64, crate::io::values::Value)> {
+            let doc = Field::new("doc", docs.data_type().clone(), true);
+            let docs = crate::io::arrow_values::values(&doc, docs).unwrap();
+            let ids = arrow_array::cast::AsArray::as_primitive::<arrow_array::types::Int64Type>(ids);
+            ids.values().iter().copied().zip(docs).collect()
+        };
+        crate::fuzz::run(1..101, |seed| {
+            let mut rng = crate::fuzz::Rng::seeded(seed);
+            let mut asks = rng.chance(2);
+            let table = variant_table(&record, asks);
+            let mut committer = table.open(&record, &[]).unwrap();
+            let mut given = BTreeMap::new();
+            let mut write = |committer: &DeltaCommitter, rng: &mut crate::fuzz::Rng| {
+                let texts: Vec<String> = (0..1 + rng.below(5))
+                    .map(|n| match rng.below(4) {
+                        // Another type than the other rows', or a key they lack.
+                        0 => json!({"every": "text", "some": [n, null]}),
+                        _ => json!({"every": n, "in": {"a": "x"}}),
+                    })
+                    .map(|doc| doc.to_string())
+                    .collect();
+                let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+                let first = 100 * given.len() as i64;
+                let ids: ArrayRef = Arc::new(Int64Array::from_iter_values((0..texts.len() as i64).map(|n| first + n)));
+                let docs = whole(&docs(&texts)).unwrap();
+                given.extend(values(&ids, &docs));
+                let schema = committer.file_schema().unwrap();
+                let mut writer = parquet::FileWriter::open(&schema, &committer.config.compression.into());
+                writer.write_batch(RecordBatch::try_new(committer.written.clone(), vec![ids, docs]).unwrap());
+                let (bytes, footer) = writer.finish();
+                let written = DataFile {
+                    size_bytes: bytes.len() as u64,
+                    record_count: texts.len() as u64,
+                    ..file(committer, &[], &[], Some(Arc::new(footer.metadata)))
+                };
+                let path = Path::from(written.path.as_str());
+                (table.runtime)
+                    .block_on(table.store.inner.put(&path, bytes.into()))
+                    .unwrap();
+                written
+            };
+            let shredded = |add: &Value| {
+                let rows = rows_of(&table, add);
+                let docs = rows.column_by_name("doc").unwrap();
+                arrow_array::cast::AsArray::as_struct(docs)
+                    .column_by_name("typed_value")
+                    .is_some()
+            };
+            for _ in 0..2 + rng.below(3) {
+                let file = write(&committer, &mut rng);
+                if rng.chance(3) {
+                    asks = !asks;
+                    let mut metadata = serde_json::to_value(&committer.snapshot.metadata).unwrap();
+                    metadata["configuration"]["delta.enableVariantShredding"] = json!(asks.to_string());
+                    table.put(committer.snapshot.version + 1, &[json!({"metaData": metadata})]);
+                    match committer.commit(std::slice::from_ref(&file)) {
+                        Err(CommitError::Unfit(why)) if why.contains("shredded") => {}
+                        other => return Err(format!("a file from before the change was answered {other:?}")),
+                    }
+                    let turned = if asks { "on" } else { "off" };
+                    coverage.reach(format!("file refused after shredding was turned {turned}"));
+                    committer.reopen()?;
+                    continue;
+                }
+                committer.commit(&[file]).map_err(|e| format!("{e:?}"))?;
+                let actions = table.commit(committer.snapshot.version).unwrap();
+                if shredded(adds(&actions)[0]) != asks {
+                    return Err(format!("the table asks {asks}, and its file is shredded {}", !asks));
+                }
+                coverage.reach(if asks { "file shredded" } else { "file whole" });
+            }
+            let (replaced, added) = compacted(&table, &mut committer);
+            for add in &added {
+                if shredded(add) != asks {
+                    return Err(format!(
+                        "the table asks {asks}, and its compacted file is shredded {}",
+                        !asks
+                    ));
+                }
+                coverage.reach(if asks { "compacted shredded" } else { "compacted whole" });
+            }
+            assert_eq!(replaced, added.len());
+
+            let mut live: BTreeMap<String, Value> = BTreeMap::new();
+            for action in (0..).map_while(|version| table.commit(version)).flatten() {
+                if let Some(add) = action.get("add") {
+                    live.insert(add["path"].to_string(), add.clone());
+                }
+                if let Some(remove) = action.get("remove") {
+                    live.remove(&remove["path"].to_string());
+                }
+            }
+            for add in live.values() {
+                let rows = rows_of(&table, add);
+                let docs = whole(rows.column_by_name("doc").unwrap()).unwrap();
+                for (id, doc) in values(rows.column_by_name("id").unwrap(), &docs) {
+                    if given.get(&id) != Some(&doc) {
+                        return Err(format!("row {id} holds {doc:?}, not {:?}", given.get(&id)));
+                    }
+                }
+            }
+            Ok(())
+        });
+        coverage.assert_complete();
     }
 
     #[test]
