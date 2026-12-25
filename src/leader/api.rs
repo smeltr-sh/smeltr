@@ -641,9 +641,9 @@ fn fleet_configuration() -> Routes<AppState> {
                     "Create a worker group on a branch",
                     "Name a work branch in `branch`. Main cannot be edited directly. \
                      Deploy the branch to start using the group. `hue` is the group's \
-                     map color, in degrees. Leave it out to get one of 12 default \
-                     colors, one that no other group has, while any are left. An ID \
-                     that is already taken is refused with 409.",
+                     map color, from 0 to 359 degrees. Leave it out to get one of 12 \
+                     default colors, one that no other group has, while any are left. \
+                     An ID that is already taken is refused with 409.",
                     worker_groups::create_worker_group,
                 ),
         )
@@ -669,9 +669,9 @@ fn fleet_configuration() -> Routes<AppState> {
             "/api/worker-groups/{id}/hue",
             Methods::new().put(
                 "Change a worker group's map color",
-                "The change applies at once, without a branch or a deploy. `hue` is in \
-                 degrees. Use `shared` as the ID to change the color of the shared \
-                 area.",
+                "The change applies at once, without a branch or a deploy. `hue` is \
+                 from 0 to 359 degrees. Use `shared` as the ID to change the color of \
+                 the shared area.",
                 worker_groups::set_group_hue,
             ),
         )

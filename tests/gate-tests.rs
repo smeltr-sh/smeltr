@@ -3028,6 +3028,46 @@ fn deleting_a_missing_role_is_recorded_as_refused() {
     );
 }
 
+/// A map color is kept for a worker group on any branch and for `shared`. An id that is neither is refused, and so is a
+/// number that is not on the color wheel, so a script is not told that a mistake worked.
+#[test]
+fn a_map_color_needs_a_worker_group_and_a_number_on_the_wheel() {
+    let leader = start("wrong-hue");
+    let op = operator(&leader);
+    let set = |id: &str, hue: i64| {
+        let path = format!("/api/worker-groups/{id}/hue");
+        leader.put_as(&op, &path, serde_json::json!({ "hue": hue }))
+    };
+    let create = |id: &str, hue: i64| {
+        let group = serde_json::json!({ "id": id, "name": id, "hue": hue });
+        leader.post_as(&op, "/api/worker-groups?branch=work", group)
+    };
+    let (status, answer) = create("east", 359);
+    assert_eq!(status, 200, "{answer}");
+    for id in ["default", "east", "shared"] {
+        let (status, answer) = set(id, 0);
+        assert_eq!(status, 200, "{id}: {answer}");
+    }
+    let (status, answer) = set("esat", 0);
+    assert_eq!(status, 404, "{answer}");
+    assert_eq!(
+        answer["errors"][0]["message"],
+        "there is no worker group esat on any branch"
+    );
+    for hue in [-1, 360, 70_000] {
+        for (status, answer) in [set("east", hue), create("west", hue)] {
+            assert_eq!(status, 422, "{answer}");
+            assert_eq!(
+                answer["errors"][0]["message"],
+                format!("hue is {hue}; send a number from 0 to 359")
+            );
+        }
+    }
+    let (_, listed) = leader.get_as(&op.session, "/api/worker-groups?branch=work");
+    let east = listed["groups"].as_array().unwrap().iter().find(|g| g["id"] == "east");
+    assert_eq!(east.unwrap()["hue"], 0);
+}
+
 /// A key holds what its account's roles give, and nothing it does not.
 #[test]
 fn a_key_calls_the_api_with_what_its_accounts_roles_give() {

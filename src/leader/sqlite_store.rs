@@ -1891,9 +1891,8 @@ impl Store {
         Ok(rows.into_iter().collect())
     }
 
-    /// Chooses `group_id`'s color, in degrees, replacing whatever was there. Never refused: color rides on no
-    /// group's existence, so setting one for an id that is `"shared"`, or one that never becomes a real group, is
-    /// equally fine.
+    /// Saves `hue`, in degrees, as `group_id`'s color, replacing whatever was there. It checks neither one: the API does
+    /// that.
     pub fn set_group_hue(&self, group_id: &str, hue: u16, event: Option<&SecurityEvent>) -> Result<(), StoreError> {
         let mut conn = self.conn();
         let mut tx = Audited(conn.transaction()?, Vec::new());
