@@ -3811,7 +3811,7 @@ mod tests {
             let file = written(&table, &committer, &[value]);
             committer.commit(&[file]).unwrap();
         }
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
         let mut maintainer = maintainer(&committer);
         // Over by the first try's end. The store in memory answers at once, so no request runs out of time.
         let objects = objects::Objects {
