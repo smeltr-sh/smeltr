@@ -1393,7 +1393,8 @@ mod tests {
               "version": 1,
               "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
               "schemas": [{{ "id": "net", "title": "Net", "fields": [
-                {{ "field": "client", "type": "str", "elasticsearch": {{ "type": "ip" }} }}] }}],
+                {{ "field": "client", "type": "str", "elasticsearch": {{ "type": "ip" }} }},
+                {{ "field": "host.ip", "type": "str", "elasticsearch": {{ "type": "ip" }} }}] }}],
               "destinations": [{{ "id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i"{extra} }}],
               "pipelines": [
                 {{ "id": "p", "name": "p", "produces": ["net"], "steps": [{{ "id": "s", "type": "code", "body": {first:?} }}] }},
@@ -1409,7 +1410,7 @@ mod tests {
 
     #[test]
     fn a_destination_that_creates_data_streams_maps_each_pipelines_records() {
-        let first = format!("{TIMED} $.client = \"10.0.0.1\";");
+        let first = format!(r#"{TIMED} $.client = "10.0.0.1"; $["host.ip"] = "10.0.0.2";"#);
         let second = format!("{TIMED} $.took = 1;");
         let compiled = load_str(&creating(r#", "autoCreate": true"#, &first, &second))
             .unwrap()
@@ -1418,6 +1419,11 @@ mod tests {
         let mappings = compiled.mappings.values().next().expect("the one destination's");
         let [of_first, of_second] = [0, 1].map(|route| &mappings[&RecordOf::Route(route)]);
         assert_eq!(of_first["client"]["type"], "ip", "the type its schema gives");
+        let host = &of_first["host"]["properties"];
+        assert_eq!(
+            host["ip"]["type"], "ip",
+            "also where the record has `host.ip` as one key"
+        );
         assert!(of_second.contains_key("took") && !of_first.contains_key("took"));
 
         let off = load_str(&creating("", &first, &second))
@@ -1438,7 +1444,9 @@ mod tests {
         let errors = compiled(r#", "autoCreate": true"#).unwrap_err();
         assert!(
             errors.len() == 1
-                && errors[0].message.contains("`@timestamp`, and pipeline `q` gives none")
+                && errors[0]
+                    .message
+                    .contains("`@timestamp` field, and pipeline `q` gives none")
                 && errors[0].field == Some("autoCreate"),
             "{errors:?}"
         );
@@ -1455,7 +1463,7 @@ mod tests {
         assert!(compiled(TIMED, "").is_ok(), "an index needs no time");
         let errors = compiled(TIMED, r#", "autoCreate": true"#).unwrap_err();
         assert!(
-            errors.len() == 1 && errors[0].message.contains("`@timestamp`, and source `k`"),
+            errors.len() == 1 && errors[0].message.contains("`@timestamp` field, and source `k`"),
             "{errors:?}"
         );
     }

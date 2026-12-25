@@ -267,19 +267,19 @@ fn a_name_no_data_stream_can_have_is_refused_and_nothing_is_written() {
     let mut d = creating(&at.url, "logs", &[], &[(FIRST, timed(json!({})))]);
     let long = "x".repeat(234);
     for (name, says) in [
-        ("*", "an index"),
-        ("a,b", "an index"),
-        ("-a", "an index"),
-        ("_all", "an index"),
-        ("..", "an index"),
-        ("a/_mapping", "an index"),
-        ("Upper", "a data stream"),
-        (".ds-a", "a data stream"),
-        (long.as_str(), "a data stream"),
+        ("*", "index name"),
+        ("a,b", "index name"),
+        ("-a", "index name"),
+        ("_all", "index name"),
+        ("..", "index name"),
+        ("a/_mapping", "index name"),
+        ("Upper", "name for a data stream"),
+        (".ds-a", "name for a data stream"),
+        (long.as_str(), "name for a data stream"),
     ] {
         let refused = deliver(d.as_mut(), vec![record(FIRST, Some(name))]).unwrap();
         assert!(
-            refused.len() == 1 && refused[0].reason.contains(&format!("not a name {says} can have")),
+            refused.len() == 1 && refused[0].reason.contains(&format!("not a valid {says}")),
             "{name}: {refused:?}"
         );
     }

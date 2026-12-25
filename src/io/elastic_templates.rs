@@ -76,7 +76,7 @@ impl Templates {
     pub(crate) fn ready(&self, name: &str, of: Option<RecordOf>, deadline: Instant) -> Result<(), IoError> {
         // These name no index, and some would reach several.
         if name.contains(NOT_IN_A_NAME) || name.starts_with(['-', '_', '+']) || matches!(name, "" | "." | "..") {
-            return Err(IoError::rejected(format!("{name} is not a name an index can have")));
+            return Err(IoError::rejected(format!("{name} is not a valid index name")));
         }
         let key = (name.to_string(), of);
         if let Some(known) = self.known(&key) {
@@ -174,7 +174,7 @@ impl Ask<'_> {
             || self.name.starts_with(".fs-")
             || self.name.len() > LONGEST_NAME
         {
-            return Err(IoError::rejected("not a name a data stream can have"));
+            return Err(IoError::rejected("not a valid name for a data stream"));
         }
         self.check_priority()?;
         self.add_to_component(wanted)?;
