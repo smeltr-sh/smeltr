@@ -10,7 +10,7 @@
 //!   D->>S: add the record's new columns, before any file
 //!   W->>S: data files, under the table's root
 //!   W->>S: _delta_log/N+1.json, only where none is: this writer's transaction and the files' adds
-//!   S-->>W: written, taken: read the commits since and commit again, lost: look for it before the next commit
+//!   S-->>W: written. If taken or lost, read the commits since, and commit again unless this commit is among them
 //! ```
 //!
 //! Each commit carries this writer's transaction, its application a random id per destination start and its version
@@ -449,7 +449,7 @@ impl Committer for DeltaCommitter {
                 match written.and(read) {
                     Ok(()) => Err(CommitError::Conflict),
                     Err(why) => Err(CommitError::Unknown(format!(
-                        "the commit's answer was lost, and the log is read before committing again: {why}"
+                        "the commit may be in the table, so Smeltr reads the log before it commits again: {why}"
                     ))),
                 }
             }

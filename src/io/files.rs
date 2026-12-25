@@ -216,8 +216,9 @@ pub enum CommitError {
     Conflict,
     /// Anything else that may pass.
     Transient(String),
-    /// The commit may have landed: its answer was lost. Retried as `Transient`; the committer looks for it in the table
-    /// before committing again. A destination that gives up after one keeps its files, which the table may name.
+    /// The commit may have landed: its answer was lost, or the store refused it and the log could not be read to look
+    /// for it. Retried as `Transient`; the committer looks for it in the table before committing again. A destination
+    /// that gives up after one keeps its files, which the table may name.
     Unknown(String),
     /// Another writer changed the table so these files do not fit it. Never retried: the file writer sends the rows
     /// again, in the layout [`FileConfig::reopen`] returns, and deletes the files, unless an earlier try of the commit
