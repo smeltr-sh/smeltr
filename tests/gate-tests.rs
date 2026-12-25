@@ -2680,6 +2680,89 @@ fn session_timeouts_are_configured_rather_than_compiled_in() {
     assert_eq!(reread["absoluteSeconds"], 28800, "{reread}");
 }
 
+/// A service that takes a connection and never answers it.
+struct SilentService {
+    listener: std::net::TcpListener,
+    base: String,
+}
+
+impl SilentService {
+    fn start() -> SilentService {
+        let listener = std::net::TcpListener::bind((ORIGIN_HOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        SilentService { listener, base }
+    }
+
+    /// Waits until the leader asks this service, and returns the connection it asks over.
+    fn asked(&self) -> std::net::TcpStream {
+        crate::harness::wait_for("the leader to ask the service", ASKED_WITHIN, || {
+            self.listener.accept().ok()
+        })
+        .unwrap()
+        .0
+    }
+}
+
+/// How long a test waits for the leader to ask a [`SilentService`]: less than the leader waits for its answer, so a
+/// save that waits for another save fails the test.
+const ASKED_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a save is watched to show that it waits for the one before it.
+const STILL_WAITS: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A save that waits for an outside service holds up only the settings it saves.
+#[test]
+fn a_service_that_never_answers_holds_up_only_its_own_settings() {
+    let leader = start("settings-silent-service");
+    let op = operator(&leader);
+    let (model, provider) = (SilentService::start(), SilentService::start());
+    let agent = |enabled: bool| {
+        serde_json::json!({
+            "enabled": enabled, "provider": "openai-compatible", "endpoint": model.base, "model": "m", "apiKey": "k",
+        })
+    };
+    let oidc = |enabled: bool| {
+        serde_json::json!({
+            "enabled": enabled, "issuer": provider.base, "clientId": CLIENT_ID, "clientSecret": CLIENT_SECRET,
+        })
+    };
+    let (leader, op) = (&leader, &op);
+    std::thread::scope(|scope| {
+        let save = |path: &'static str, body| scope.spawn(move || leader.put_as(op, path, body).1);
+        let agent_on = save("/api/settings/agent", agent(true));
+        let model_asked = model.asked();
+        let oidc_on = save("/api/settings/oidc", oidc(true));
+        let provider_asked = provider.asked();
+
+        let (status, saved) = leader.put_as(
+            op,
+            "/api/settings/sessions",
+            serde_json::json!({ "idleSeconds": 900, "absoluteSeconds": 28800 }),
+        );
+        assert_eq!(status, 200, "{saved}");
+        assert!(
+            !agent_on.is_finished(),
+            "the session save waited for the agent settings"
+        );
+        assert!(!oidc_on.is_finished(), "the session save waited for the OIDC settings");
+
+        // Another save of the same settings waits its turn.
+        let agent_off = save("/api/settings/agent", agent(false));
+        let oidc_off = save("/api/settings/oidc", oidc(false));
+        std::thread::sleep(STILL_WAITS);
+        assert!(!agent_off.is_finished(), "two saves of the agent settings ran at once");
+        assert!(!oidc_off.is_finished(), "two saves of the OIDC settings ran at once");
+
+        drop((model_asked, provider_asked));
+        for (on, off) in [(agent_on, agent_off), (oidc_on, oidc_off)] {
+            let (on, off) = (on.join().unwrap(), off.join().unwrap());
+            assert_eq!(on["ok"], false, "{on}");
+            assert_eq!(off["ok"], true, "{off}");
+        }
+    });
+}
+
 /// A pair that constrains itself is refused where it is written, and nothing is stored.
 #[test]
 fn an_idle_timeout_past_the_absolute_one_is_refused() {
