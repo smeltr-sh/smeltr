@@ -220,9 +220,8 @@
    * this component is reused across a route change rather than remounted, so
    * the pipeline it is holding for moves under it. */
   let FILE = $derived(`pipelines/${id}`);
-  /** The commit the loaded pipeline was read at, and what a save carries. Null
-   * for a pipeline that does not exist yet: there is nothing to be stale
-   * against, which is how a first write already behaves. */
+  /** The commit that the saved pipeline was read or written at. Null for a
+   * pipeline that does not exist yet. */
   let readAtCommit: string | null = $state(null);
   /** Set when an edit held from an earlier visit was made against a different
    * pipeline than the one just read. */
@@ -373,9 +372,7 @@
       newId = mintPipelineId();
       connections = null;
       result = lastGoodResult = null;
-      pipelineName = newPipelineName();
-      steps = [];
-      produces = [];
+      show({ pipelineName: newPipelineName(), steps: [] });
       loading = false;
       loadFailed = false;
       // Literals, not a read-back of `pipelineName`/`steps`: reading them
