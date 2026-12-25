@@ -102,7 +102,11 @@ beforeEach(async () => {
           sort_columns: sortColumns,
         };
       } else if (path === '/api/areas/shared') {
-        answer = { ok: true, config: { pipelines: [], lookupTables: [] }, errors: [] };
+        answer = {
+          ok: true,
+          config: { pipelines: [], lookupTables: [], sources: [], destinations: [] },
+          errors: [],
+        };
       } else if (path === '/api/areas/shared/tests') {
         answer = { ok: true, tests: [], errors: [] };
       } else if (path === '/api/worker-groups') {
@@ -255,6 +259,54 @@ describe('an answer that comes after a newer one', () => {
     await tick();
     named('Download input').click();
     expect(downloadRecords.mock.lastCall![1]).toEqual([{ _raw: 's2' }]);
+  });
+
+  it('proposes no steps from a sample put away before its records came', async () => {
+    const { promise: held, resolve: answer } = Promise.withResolvers<void>();
+    let proposals = 0;
+    let pasted = false;
+    gate = (path, body) => {
+      if (path === '/api/preview/onboard') proposals += 1;
+      const read = body === '' && /\/samples\/(?!s\d$)/.test(path);
+      pasted ||= read;
+      return read ? held : undefined;
+    };
+    vi.useFakeTimers();
+    editor = mount(PipelineEditor, {
+      target,
+      props: { id: 'new', pipelineId: 'a', for: { source: 'in' } },
+    });
+    await lastRan(null);
+    // A pipeline being made opens on a capture.
+    named('Cancel').click();
+    await tick();
+    button('Choose a sample').click();
+    await tick();
+    named('Add sample').click();
+    await tick();
+    named('Paste').click();
+    await tick();
+    const [name, records] = [
+      target.querySelector<HTMLInputElement>('input[placeholder^="orders-west"]')!,
+      target.querySelector('textarea')!,
+    ];
+    name.value = 'pasted';
+    name.dispatchEvent(new Event('input', { bubbles: true }));
+    records.value = 'a record';
+    records.dispatchEvent(new Event('input', { bubbles: true }));
+    await tick();
+    named('Save sample').click();
+    await vi.waitFor(() => expect(pasted).toBe(true));
+
+    button('Choose a sample').click();
+    await tick();
+    [...target.querySelectorAll<HTMLElement>('[role="option"]')]
+      .find((o) => o.textContent!.includes('s2'))!
+      .click();
+    await lastRan('s2');
+    answer();
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+    expect(proposals).toBe(0);
   });
 });
 
