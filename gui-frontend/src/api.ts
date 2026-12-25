@@ -829,7 +829,7 @@ export interface TableChanges {
   autoCreate?: boolean;
   evolveSchema?: boolean;
   maintainTable?: boolean;
-  /** How much sorted data one merge takes. Absent, the worker sizes it to its memory. */
+  /** How much sorted data one merge takes. If absent, the worker sizes it based on available memory. */
   sortedFileClusterBytes?: ByteCount;
 }
 
