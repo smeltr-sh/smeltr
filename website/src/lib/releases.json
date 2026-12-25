@@ -237,10 +237,6 @@
             "prs": [1752, 1769]
           },
           {
-            "text": "The pipeline editor now warns you when a step names a `bool` or `bytes` column in `__destination.sortOrder` for a Delta table, because sorting by one does not help a query engine skip files.",
-            "prs": [1920]
-          },
-          {
             "text": "An Iceberg destination now follows six more of the table's properties: `write.parquet.page-size-bytes`, `write.parquet.page-row-limit`, `write.parquet.page-version`, `write.parquet.dict-size-bytes`, `write.parquet.dict-encoding-enabled.column.<name>` and `write.parquet.stats-enabled.column.<name>`. Before, it ignored them. A table that does not set `write.parquet.dict-size-bytes` now gets dictionaries of up to 2 MiB. Before, they were up to 1 MiB.",
             "prs": [1697]
           },
