@@ -1601,11 +1601,20 @@
               }
             ]
           },
+          "autoCreate": {
+            "type": "boolean"
+          },
           "certificate": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "componentTemplates": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "compression": {
             "$ref": "#/components/schemas/AnswerCompressionDto"
@@ -1649,6 +1658,14 @@
           },
           "stallAfterSecs": {
             "$ref": "#/components/schemas/AnswerStallAfter"
+          },
+          "templatePriority": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "trustPublic": {
             "type": [
@@ -11528,11 +11545,20 @@
               }
             ]
           },
+          "autoCreate": {
+            "type": "boolean"
+          },
           "certificate": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "componentTemplates": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "compression": {
             "$ref": "#/components/schemas/CompressionDto"
@@ -11576,6 +11602,14 @@
           },
           "stallAfterSecs": {
             "$ref": "#/components/schemas/StallAfter"
+          },
+          "templatePriority": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "trustPublic": {
             "type": [
