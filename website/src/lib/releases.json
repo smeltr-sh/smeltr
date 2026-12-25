@@ -59,6 +59,10 @@
             "prs": [1714]
           },
           {
+            "text": "Scripts that save to a new worker group: before you upgrade, make them create the group first, with `POST /api/worker-groups`. The leader now refuses with 404 to save to, or read, a worker group that the branch does not have. Before, a save created the group, and a read answered with an empty configuration.",
+            "prs": [0]
+          },
+          {
             "text": "Editors and scripts that change a source's warning settings: deploy the source before picking its warning preset, choosing its sender fields, or resetting its history. The leader now refuses these changes with 404 if the source is not deployed. Before, it saved them, even for a source that did not exist.",
             "prs": [1849]
           },

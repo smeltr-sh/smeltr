@@ -44,8 +44,9 @@ pub(crate) fn routes() -> Routes<AppState> {
                 .post(
                     "Create a worker group on a branch",
                     "Name a work branch in `branch`. Main cannot be edited directly. \
-                     Deploy the branch to start using the group. `hue` is the group's \
-                     map color, from 0 to 359 degrees. Leave it out to get one of 12 \
+                     Deploy the branch to start using the group. Create the group \
+                     before you save anything in its area. `hue` is the group's map \
+                     color, from 0 to 359 degrees. Leave it out to get one of 12 \
                      default colors, one that no other group has, while any are left. \
                      An ID that is already taken is refused with 409.",
                     create_worker_group,
