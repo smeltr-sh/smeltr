@@ -26,8 +26,6 @@ let long: string[];
 let suggested: string[];
 /** The steps each saved pipeline opens with. */
 let saved: object[];
-/** The route, as App hands it to the one editor it keeps across a change of pipeline. */
-const route = $state<{ id: string; sample?: string }>({ id: 'a' });
 
 // happy-dom has no popovers, which the sample menu opens in.
 HTMLElement.prototype.showPopover ??= function () {};
@@ -136,6 +134,12 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+/** Opens pipeline `id` in an editor of its own, as App does, by a link that names `sample`. */
+async function openOn(id: string, sample?: string) {
+  if (editor) await unmount(editor);
+  editor = mount(PipelineEditor, { target, props: { id, pipelineId: id, sample } });
+}
+
 /** The sample the editor's last preview ran over, once it ran. */
 async function lastRan(sample: string | null) {
   await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
@@ -143,37 +147,26 @@ async function lastRan(sample: string | null) {
 }
 
 describe('the sample a pipeline opens on', () => {
-  it('follows the pipeline when the editor is kept across a change of route', async () => {
+  it('is the one its link names, else the one it last ran over, else none', async () => {
     vi.useFakeTimers();
-    Object.assign(route, { id: 'a', sample: 's1' });
-    editor = mount(PipelineEditor, {
-      target,
-      props: {
-        get id() {
-          return route.id;
-        },
-        get sample() {
-          return route.sample;
-        },
-      },
-    });
+    await openOn('a', 's1');
     await lastRan('s1');
 
     // The link's sample, not the one the previous pipeline chose.
-    Object.assign(route, { id: 'c', sample: 's3' });
+    await openOn('c', 's3');
     await lastRan('s3');
-    Object.assign(route, { id: 'b', sample: 's2' });
+    await openOn('b', 's2');
     await lastRan('s2');
 
     // No sample in the link: the one this pipeline last ran over.
-    Object.assign(route, { id: 'c', sample: undefined });
+    await openOn('c');
     await lastRan('s3');
-    Object.assign(route, { id: 'b', sample: 'gone' });
+    await openOn('b', 'gone');
     await lastRan('s2');
 
     // Neither: none, so no preview runs over the previous pipeline's sample.
     ranOver = [];
-    Object.assign(route, { id: 'd', sample: undefined });
+    await openOn('d');
     await vi.waitFor(() => expect(target.querySelector('#pipeline-name')).not.toBeNull());
     await vi.advanceTimersByTimeAsync(600);
     expect(ranOver.filter((s) => s !== null)).toEqual([]);
@@ -181,18 +174,7 @@ describe('the sample a pipeline opens on', () => {
 
   it('keeps its output when the sample already shown is picked again', async () => {
     vi.useFakeTimers();
-    Object.assign(route, { id: 'a', sample: 's1' });
-    editor = mount(PipelineEditor, {
-      target,
-      props: {
-        get id() {
-          return route.id;
-        },
-        get sample() {
-          return route.sample;
-        },
-      },
-    });
+    await openOn('a', 's1');
     await lastRan('s1');
     const chip = () => target.querySelector<HTMLButtonElement>('[aria-label^="Choose a sample"]')!;
     await vi.waitFor(() => expect(chip().textContent).toContain('0 records'));
@@ -215,18 +197,7 @@ describe('the bloom filters suggested for the fields people search', () => {
 
   async function open() {
     vi.useFakeTimers();
-    Object.assign(route, { id: 'a', sample: 's1' });
-    editor = mount(PipelineEditor, {
-      target,
-      props: {
-        get id() {
-          return route.id;
-        },
-        get sample() {
-          return route.sample;
-        },
-      },
-    });
+    await openOn('a', 's1');
     await lastRan('s1');
     await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
   }
@@ -271,7 +242,7 @@ describe('the bloom filters suggested for the fields people search', () => {
     await open();
     await vi.waitFor(() => expect(suggestion()).toBeDefined());
     ranOver = [];
-    Object.assign(route, { id: 'new', sample: 's1' });
+    await openOn('new', 's1');
     await lastRan('s1');
     await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
     expect(suggestion()).toBeUndefined();
@@ -296,8 +267,7 @@ describe('the warning for text too long to search in Elasticsearch', () => {
 
   async function open() {
     vi.useFakeTimers();
-    Object.assign(route, { id: 'a', sample: 's1' });
-    editor = mount(PipelineEditor, { target, props: { id: 'a', sample: 's1' } });
+    await openOn('a', 's1');
     await lastRan('s1');
     await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
   }

@@ -4,6 +4,7 @@ import { mount, tick, unmount } from 'svelte';
 import PipelineEditor from './PipelineEditor.svelte';
 import { setBranch, setScope, SHARED_SCOPE, type ApiError, type PipelineDto } from './api';
 import { dropAll, hold, listHeld } from './edits';
+import { mintPipelineId } from './ids';
 import { load, signedOut } from './session';
 import { bareError, errors } from './errors.svelte';
 
@@ -98,7 +99,10 @@ afterEach(async () => {
 async function open(id: string, showJson = false) {
   if (editor) await unmount(editor);
   target.replaceChildren();
-  editor = mount(PipelineEditor, { target, props: { id, showJson } });
+  editor = mount(PipelineEditor, {
+    target,
+    props: { id, pipelineId: id === 'new' ? mintPipelineId() : id, showJson },
+  });
   await vi.waitFor(() =>
     expect(target.querySelector(showJson ? '.json-editor' : '#pipeline-name')).not.toBeNull(),
   );
@@ -216,7 +220,10 @@ describe('pipeline identity in the mounted editor', () => {
 
 describe('a pipeline the scope does not hold', () => {
   it('holds no unsaved work for it', async () => {
-    editor = mount(PipelineEditor, { target, props: { id: 'gone', showJson: false } });
+    editor = mount(PipelineEditor, {
+      target,
+      props: { id: 'gone', pipelineId: 'gone', showJson: false },
+    });
     await vi.waitFor(() => expect(target.textContent).not.toContain('Loading…'));
     await tick();
     expect(listHeld()).toEqual([]);
