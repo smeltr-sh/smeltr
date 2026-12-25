@@ -717,6 +717,8 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
                             // Not a failure to report, but nothing is delivered until it ends.
                             queue.stall.lock().get_or_insert_with(Stall::begin);
                         }
+                        // The destination answered for the other rows, so it is up.
+                        any_delivered |= undelivered.rows.len() < owed.delivery_unit.rows.len();
                         let rest = remainder(
                             queue,
                             metrics,
