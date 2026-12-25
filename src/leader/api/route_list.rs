@@ -106,6 +106,13 @@ impl<T: JsonSchema> Shaped for Json<T> {
     }
 }
 
+/// A body that may be left out is described like any other body, because an empty object does the same as no body.
+impl<T: JsonSchema> Shaped for Option<Json<T>> {
+    fn shape(types: &mut Types, shapes: &mut Shapes) {
+        Json::<T>::shape(types, shapes);
+    }
+}
+
 impl Shaped for Multipart {
     fn shape(_types: &mut Types, shapes: &mut Shapes) {
         shapes.upload = Some(json_schema!({
@@ -217,6 +224,14 @@ impl<S: Clone + Send + Sync + 'static> Methods<S> {
         T: 'static,
     {
         self.on(Method::PUT, summary, note, handler)
+    }
+
+    pub(crate) fn patch<H, T, A>(self, summary: &'static str, note: &'static str, handler: H) -> Self
+    where
+        H: Handler<T, S> + Described<A>,
+        T: 'static,
+    {
+        self.on(Method::PATCH, summary, note, handler)
     }
 
     pub(crate) fn delete<H, T, A>(self, summary: &'static str, note: &'static str, handler: H) -> Self
@@ -568,6 +583,7 @@ fn access(method: &Method, path: &str) -> String {
     match need(method, path) {
         Need::Area { level, .. } => format!("{} in this area", named(level)),
         Need::Somewhere(level) => format!("{} in at least one area", named(level)),
+        Need::Change(level) => format!("{} in every area the change touches", named(level)),
         Need::Account => "Signed-in account".to_string(),
         Need::Public => "Public".to_string(),
         Need::Administrator => "Administrator".to_string(),

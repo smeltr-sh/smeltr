@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 use super::bundle::{GROUPS_DIR, LOOKUP_TABLES_FILE, PIPELINES_DIR, SCHEMAS_DIR, SECTION_FILES, SHARED_DIR};
 
 /// One side of a merge: `main`, or the branch being brought current with it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Side {
     Main,

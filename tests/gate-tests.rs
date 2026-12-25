@@ -5277,6 +5277,14 @@ fn as_an_example(
                     // The lookup file's own date, the same on every run.
                     "buildEpoch" => value.clone(),
                     "id" if value.is_number() => 1.into(),
+                    // The example shows only the first comment of a change's timeline, because a script reads the timeline
+                    // to get a comment's ID.
+                    "events" => {
+                        let events = value.as_array().unwrap();
+                        let comment = events.iter().find(|event| event["kind"] == "comment");
+                        let shown: Value = comment.or(events.first()).cloned().into_iter().collect();
+                        as_an_example(leader, stand_ins, clock, &shown)
+                    }
                     _ => as_an_example(leader, stand_ins, clock, value),
                 };
                 (name.clone(), shown)
@@ -5841,6 +5849,9 @@ fn the_references_examples_are_what_a_leader_answers() {
     assert_eq!(heartbeat(), 200);
     let code = call("GET", "/api/enrollment-codes", None)["codes"][0].clone();
 
+    // A branch with nothing that main could conflict with, for main to be merged into.
+    made("/api/branches", json!({ "name": "behind" }));
+
     // Files on a branch of their own: some that do not load, and a MaxMind database.
     let broken = "unfinished";
     made("/api/branches", json!({ "name": broken }));
@@ -5882,6 +5893,8 @@ fn the_references_examples_are_what_a_leader_answers() {
         "/moves",
         "/undo",
         "/{name}/deploy",
+        // Main has moved by here, so there is something to merge.
+        "/bring-current",
         "/main/diff",
         "/main/deploy",
         "/close",
@@ -6004,6 +6017,7 @@ fn the_references_examples_are_what_a_leader_answers() {
         };
         let named = match path {
             "/api/branches/{name}/deploy" | "/api/branches/{name}/threads/{id}" => "work",
+            "/api/branches/{name}/bring-current" => "behind",
             _ if path.starts_with("/api/branches/") => "rename-logs",
             _ if path.starts_with("/api/roles/") => "readers",
             "/api/certificates/{name}" => "collector",

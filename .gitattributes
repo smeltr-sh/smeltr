@@ -1,1 +1,2 @@
 tests/fixtures/releases/** -text
+website/src/lib/openapi.json linguist-generated

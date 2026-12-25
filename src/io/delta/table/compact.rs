@@ -7,6 +7,9 @@
 //! of their own. A new file is tagged only when its rows came out in order, so a wrong tag on an input costs the new
 //! file its tag, and loses no row.
 //!
+//! A file that names another clustering provider is left as it is, whatever its size and however many of its rows are
+//! deleted: its own engine clusters it again.
+//!
 //! Groups are committed together, their new files in place of the files they replace, as data the table already had
 //! (`dataChange` false). Before each commit, the run reads the commits made since it last read the log. It leaves a
 //! group as it is when another writer has removed one of the group's files or given it a deletion vector. The file
@@ -20,7 +23,10 @@ use arrow_array::{Array, ArrayRef, RecordBatch, StringArray};
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
 use serde_json::{Value, json};
 
-use super::{Added, DeltaMaintainer, Fit, add_action, add_lines, fits, high_water_mark, shredding, size_bytes};
+use super::{
+    Added, DeltaMaintainer, Fit, add_action, add_lines, clustering_columns, fits, high_water_mark, shredding,
+    size_bytes,
+};
 use crate::core::time::now_millis;
 use crate::io::compact::{self, By, Cluster, Inherited, Rewrite, Rewritten, RowOrder};
 use crate::io::delta::checkpoint;
@@ -120,7 +126,8 @@ impl DeltaMaintainer {
         rewritten
     }
 
-    /// The live files of the table's newest checkpoint, at version `read_at`, that no commit since has changed.
+    /// The live files of the table's newest checkpoint, at version `read_at`, that no commit since has changed
+    /// and no other engine has clustered.
     pub(super) fn live_files(&self, fit: &Fit, read_at: i64) -> Result<LiveFiles, String> {
         let mut changed = Changed {
             paths: HashSet::new(),
@@ -131,7 +138,7 @@ impl DeltaMaintainer {
         let mut files = Vec::new();
         let mut held = self.log.grant();
         checkpoint::for_each_live(&self.log, &fit.snapshot, |live, add| {
-            if !changed.paths.contains(&live.path) {
+            if !changed.paths.contains(&live.path) && !sort::is_anothers(&add) {
                 // The add's JSON text stands in for the size of its parsed copy, which is not measured.
                 let bytes = add.to_string().len() + size_of::<Live>();
                 held.take_more(bytes)?;
@@ -179,13 +186,18 @@ impl DeltaMaintainer {
             Ok((input, |_: &RecordBatch| Ok(None)))
         };
         let inputs = group.iter().map(|cluster| cluster.iter().map(&mut input).collect());
+        let in_order = group.iter().flatten().all(|(_, add)| sort::is_sorted(add, order));
+        // Files merged from sorted files are in order from one to the next, so they are clustered. Any other file names no
+        // provider, so that another engine can still cluster it.
+        let clustering = json!(clustering_columns(&fit.snapshot)?).to_string();
+        let clustered = in_order && group.len() > 1 && sort::text(order) == clustering;
         let rewrite = Rewrite {
             objects: &objects,
             beside: &checkpoint::object(&self.root, &group[0][0].0.path)?,
             schema: &schema,
             by: &by,
             order,
-            in_order: group.iter().flatten().all(|(_, add)| sort::is_sorted(add, order)),
+            in_order,
             target,
             cluster_bytes,
             subject: self.log.subject(),
@@ -210,7 +222,11 @@ impl DeltaMaintainer {
                 sketches: Vec::new(),
                 sort_order: written.sorted.then(|| order.clone()),
             };
-            add_action(&self.root, &fit.snapshot, &fit.schema, &file, now_millis(), false)
+            let mut added = add_action(&self.root, &fit.snapshot, &fit.schema, &file, now_millis(), false)?;
+            if written.sorted && clustered {
+                added.action["clusteringProvider"] = json!(sort::CLUSTERING_PROVIDER);
+            }
+            Ok(added)
         })
     }
 

@@ -73,7 +73,7 @@ const WRITER_FEATURES: [&str; 20] = [
     "deletionVectors",
     "vacuumProtocolCheck",
     "timestampNtz",
-    // Our files are appended unclustered: they name no clustering provider, and carry stats for the clustering columns.
+    // Our files are sorted by the clustering columns, and carry stats for them.
     "clustering",
     // Each file's rows take fresh ids above the table's high-water mark. An append moves no row, so every id is stable.
     "rowTracking",
@@ -101,6 +101,9 @@ mod compact;
 pub(crate) use compact::{in_file, partition_values};
 
 const ROW_TRACKING: &str = "delta.rowTracking";
+
+/// The domain that holds a clustered table's clustering columns.
+const CLUSTERING: &str = "delta.clustering";
 
 /// A string bound in a file's statistics is cut to this many characters, as Delta's own writer cuts it.
 const STRING_PREFIX: usize = 32;
@@ -363,9 +366,9 @@ struct DeltaCommitter {
     partitions: Vec<PartitionColumn>,
     /// Whether the files' variants are shredded.
     shreds: bool,
-    /// The sort order files are written in, and the table property it was read from (`sort::declared`).
+    /// The sort order files are written in, and the columns it was made from (`sort::columns`).
     order: SortOrder,
-    declared: Option<String>,
+    sorted_by: Result<Vec<Vec<String>>, String>,
     /// The paths of the last commit's files, and its transaction's version. Every try to commit them carries this
     /// version, so a commit whose answer was lost is found in the log by it.
     tried: Vec<String>,
@@ -574,7 +577,7 @@ impl DeltaCommitter {
             log,
             root,
             order: sort::order(&snapshot, &schema, config.table.name()),
-            declared: sort::declared(&snapshot).map(str::to_string),
+            sorted_by: sort::columns(&snapshot),
             shreds: shreds(&snapshot),
             identities,
             sequences,
@@ -609,15 +612,15 @@ impl DeltaCommitter {
         let asked = self.add_sort_order(columns);
         log_asked(self.log.subject(), self.config.table.name(), columns, asked);
         // An order that has not changed is not read again, so a warning that it cannot be applied comes once.
-        let declared = sort::declared(&self.snapshot);
-        if declared != self.declared.as_deref() {
-            self.declared = declared.map(str::to_string);
+        let sorted_by = sort::columns(&self.snapshot);
+        if sorted_by != self.sorted_by {
+            self.sorted_by = sorted_by;
             self.order = sort::order(&self.snapshot, &self.schema, self.config.table.name());
         }
     }
 
     /// Sorts the table by `columns`, when `evolve schema` lets the destination change the table and it has no sort order.
-    /// Any other table stays as it is, and so does a clustered one.
+    /// Any other table stays as it is, and so does a clustered one, which is sorted by its clustering columns.
     fn add_sort_order(&mut self, columns: &[String]) -> Result<Asked, String> {
         if columns.is_empty() {
             return Ok(Asked::Had);
@@ -628,9 +631,10 @@ impl DeltaCommitter {
         let evolves = self.config.changes.evolve_schema;
         let changed = change(&self.log, &mut self.snapshot, "the sort order", |table| {
             fits(table).map_err(IoError::rejected)?;
-            let given = table.metadata.property(sort::SORT_ORDER).is_some() || is_clustered(table);
+            let columns = sort::columns(table);
+            let given = table.metadata.property(sort::SORT_ORDER).is_some() || columns != Ok(Vec::new());
             if given || !evolves {
-                return Ok(Next::Done(sort::columns(table).as_ref() == Ok(&paths)));
+                return Ok(Next::Done(columns.as_ref() == Ok(&paths)));
             }
             let mut metadata = table.metadata.clone();
             (metadata.configuration).insert(sort::SORT_ORDER.into(), json!(paths).to_string());
@@ -784,8 +788,8 @@ fn add_action(
         "dataChange": data_change,
     });
     if let Some(metadata) = file.metadata.as_deref() {
-        let mut ordered = clustering_columns(snapshot)?;
-        ordered.extend(sort::columns(snapshot).unwrap_or_default());
+        // A sort order that cannot be read asks for no statistics. Clustering columns that cannot be read are an error.
+        let ordered = sort::columns(snapshot).or_else(|_| clustering_columns(snapshot))?;
         let stats = stats(metadata, schema, &snapshot.metadata, &ordered, file.record_count);
         action["stats"] = json!(stats.to_string());
     }
@@ -1136,8 +1140,9 @@ fn files(arrow: &ArrowSchema, schema: &StructType, defaulted: &[Defaulted]) -> A
     Arc::new(ArrowSchema::new_with_metadata(fields, physical.metadata().clone()))
 }
 
-/// Commit 0 of a table of `record`, its other keys, partition columns and sort order as `config` says: a plain table,
-/// which every Delta reader opens. Its files name their columns as the record does.
+/// Commit 0 of a table of `record`, its other keys, partition columns and sort order as `config` says, which every Delta
+/// reader opens. With a sort order and no partition columns, it is a table clustered by the order's columns. Its files
+/// name their columns as the record does.
 fn create(record: &DataType, config: &DeltaDestinationConfig) -> Result<String, String> {
     let (other_keys, partition_by) = (&config.other_keys, &config.partition_by);
     let evolution = schema::table_schema(record, other_keys, None, Mapping::None, None, Variants::Json)?;
@@ -1149,17 +1154,25 @@ fn create(record: &DataType, config: &DeltaDestinationConfig) -> Result<String, 
         return Err(why);
     }
     parquet::Schema::route(record)?.with_other_keys(other_keys)?;
-    let protocol = Protocol {
-        min_reader_version: 1,
-        min_writer_version: 2,
-        reader_features: None,
-        writer_features: None,
-    };
     let now = now_millis();
     // The rows that name the order may have a column that `record` lacks. The table is then created unsorted.
-    let order = (config.listed.sort_order.as_ref())
-        .and_then(|columns| sort::paths(columns, &evolution.schema).ok())
-        .map(|paths| (sort::SORT_ORDER.to_string(), json!(paths).to_string()));
+    let order = (config.listed.sort_order.as_ref()).and_then(|columns| sort::paths(columns, &evolution.schema).ok());
+    // A table cannot be both partitioned and clustered.
+    let (clustering, sorted) = match partition_by.is_empty() {
+        true => (order, None),
+        false => (None, order),
+    };
+    let protocol = Protocol {
+        min_reader_version: 1,
+        min_writer_version: if clustering.is_some() { 7 } else { 2 },
+        reader_features: None,
+        // Writer version 7 has only the features it names, so it names the ones version 2 has too.
+        writer_features: (clustering.as_ref()).map(|_| {
+            ["appendOnly", "invariants", "domainMetadata", "clustering"]
+                .map(String::from)
+                .to_vec()
+        }),
+    };
     let metadata = Metadata {
         id: uuid(),
         name: None,
@@ -1171,18 +1184,28 @@ fn create(record: &DataType, config: &DeltaDestinationConfig) -> Result<String, 
         schema_string: evolution.schema.to_json(),
         partition_columns: partition_by.to_vec(),
         created_time: Some(now),
-        configuration: order.into_iter().collect(),
+        configuration: (sorted.iter())
+            .map(|paths| (sort::SORT_ORDER.to_string(), json!(paths).to_string()))
+            .collect(),
         rest: Map::new(),
     };
-    Ok([
+    let mut lines = vec![
         line(
             "commitInfo",
             &json!({"timestamp": now, "operation": "CREATE TABLE", "engineInfo": "smeltr"}),
         ),
         line("protocol", &protocol),
         line("metaData", &metadata),
-    ]
-    .join("\n"))
+    ];
+    lines.extend(clustering.map(|paths| {
+        let domain = DomainMetadata {
+            domain: CLUSTERING.into(),
+            configuration: json!({"clusteringColumns": paths}).to_string(),
+            removed: false,
+        };
+        line("domainMetadata", &domain)
+    }));
+    Ok(lines.join("\n"))
 }
 
 /// Err names what keeps this writer from writing the table: a protocol or a feature it does not support, or
@@ -1481,20 +1504,15 @@ fn high_water_mark(snapshot: &Snapshot) -> Result<Option<i64>, String> {
     Ok(Some(domain.map_or(-1, |r| r.row_id_high_water_mark)))
 }
 
-/// Whether the table is clustered. One whose clustering columns cannot be read counts as clustered.
-pub(super) fn is_clustered(snapshot: &Snapshot) -> bool {
-    clustering_columns(snapshot).map_or(true, |columns| !columns.is_empty())
-}
-
 /// The physical paths of the columns the table is clustered by, from its `delta.clustering` domain; none when it is
 /// not clustered.
-fn clustering_columns(snapshot: &Snapshot) -> Result<Vec<Vec<String>>, String> {
+pub(super) fn clustering_columns(snapshot: &Snapshot) -> Result<Vec<Vec<String>>, String> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Clustering {
         clustering_columns: Vec<Vec<String>>,
     }
-    let domain = snapshot.domain::<Clustering>("delta.clustering")?;
+    let domain = snapshot.domain::<Clustering>(CLUSTERING)?;
     Ok(domain.map_or_else(Vec::new, |c| c.clustering_columns))
 }
 
@@ -3755,6 +3773,25 @@ mod tests {
         assert_eq!(memory.held(), 0, "a run gives back all it held");
     }
 
+    /// The deletion vector that deletes the rows at `deleted`, in a file of its own: a version, then the vector's size, its
+    /// magic number and bitmap, and a checksum.
+    fn deletion_vector(table: &Table, deleted: &[u64]) -> Value {
+        let mut vector = 1681511377u32.to_le_bytes().to_vec();
+        (deleted.iter().copied().collect::<roaring::RoaringTreemap>())
+            .serialize_into(&mut vector)
+            .unwrap();
+        let mut file = vec![1];
+        file.extend((vector.len() as u32).to_be_bytes());
+        file.extend(&vector);
+        file.extend([0; 4]);
+        let path = Path::from("tbl/dv.bin");
+        (table.runtime)
+            .block_on(table.store.inner.put(&path, file.into()))
+            .unwrap();
+        json!({"storageType": "p", "pathOrInlineDv": "s3://b/tbl/dv.bin", "offset": 1,
+               "sizeInBytes": vector.len(), "cardinality": deleted.len()})
+    }
+
     /// The maintainer `committer` lists.
     fn maintainer(committer: &DeltaCommitter) -> DeltaMaintainer {
         DeltaMaintainer {
@@ -3821,30 +3858,13 @@ mod tests {
         for file in [&first, &second, &third] {
             committer.commit(std::slice::from_ref(file)).unwrap();
         }
-        // Another writer deletes rows 3, 4, 7, 11, 18 and 29 of the second file, in a deletion vector file: a version,
-        // then the vector's size, its magic number and bitmap, and a checksum.
+        // Another writer deletes rows 3, 4, 7, 11, 18 and 29 of the second file.
         let deleted = [3, 4, 7, 11, 18, 29];
-        let mut vector = 1681511377u32.to_le_bytes().to_vec();
-        deleted
-            .iter()
-            .map(|&i| i as u64)
-            .collect::<roaring::RoaringTreemap>()
-            .serialize_into(&mut vector)
-            .unwrap();
-        let mut dv_file = vec![1];
-        dv_file.extend((vector.len() as u32).to_be_bytes());
-        dv_file.extend(&vector);
-        dv_file.extend([0; 4]);
-        let dv_path = Path::from("tbl/dv.bin");
-        table
-            .runtime
-            .block_on(table.store.inner.put(&dv_path, dv_file.into()))
-            .unwrap();
         let version = committer.snapshot.version;
         let mut add = add(&committer, &second, 0).unwrap();
         let mut remove = json!({"path": add["path"], "dataChange": true, "deletionTimestamp": 1});
         remove["size"] = add["size"].clone();
-        add["deletionVector"] = json!({"storageType": "p", "pathOrInlineDv": "s3://b/tbl/dv.bin", "offset": 1, "sizeInBytes": vector.len(), "cardinality": 6});
+        add["deletionVector"] = deletion_vector(&table, &deleted);
         table.put(version + 1, &[json!({"remove": remove}), json!({"add": add})]);
         committer.advance().unwrap();
         checkpoint::write(&committer.log, &committer.snapshot).unwrap();
@@ -4974,7 +4994,11 @@ mod tests {
     /// given an order only where it may change and has none, and keeps any other.
     #[test]
     fn a_table_without_a_sort_order_takes_the_first_its_rows_name() {
-        let record = st(&[("a", DataType::Str), ("source", st(&[("ip", DataType::Str)]))]);
+        let record = st(&[
+            ("a", DataType::Str),
+            ("p", DataType::Str),
+            ("source", st(&[("ip", DataType::Str)])),
+        ]);
         for evolve_schema in [true, false] {
             let may_change = |config: DeltaDestinationConfig| DeltaDestinationConfig {
                 changes: TableChanges {
@@ -4984,7 +5008,7 @@ mod tests {
                 ..config
             };
             let table = Table::new();
-            let config = may_change(sorted_config(&[], &["source.ip", "a"]));
+            let config = may_change(sorted_config(&["p"], &["source.ip", "a"]));
             let mut created = table.open_as(&record, &config).unwrap();
             let property = json!({"smeltr.sortOrder": r#"[["source","ip"],["a"]]"#});
             let metadata = |version| action(&table.commit(version).unwrap(), "metaData").clone();
@@ -5029,15 +5053,62 @@ mod tests {
         assert!(committer.order.applied().is_none());
     }
 
+    /// Whatever the columns' types and however many there are. Another writer reads the features version 7 names, so the
+    /// table names those a plain table has.
+    #[test]
+    fn a_table_created_with_a_sort_order_and_no_partition_columns_is_clustered() {
+        let record = st(&[
+            ("a", DataType::Str),
+            ("ok", DataType::Bool),
+            ("raw", DataType::Bytes),
+            ("n", DataType::I64),
+            ("source", st(&[("ip", DataType::Str)])),
+        ]);
+        let columns = ["ok", "source.ip", "raw", "n", "a"];
+        let created = |partition_by| {
+            let table = Table::new();
+            let committer = table.open_as(&record, &sorted_config(partition_by, &columns)).unwrap();
+            (table.commit(0).unwrap(), committer)
+        };
+        let paths = r#"[["ok"],["source","ip"],["raw"],["n"],["a"]]"#;
+
+        let (actions, mut committer) = created(&[]);
+        assert_eq!(
+            *action(&actions, "protocol"),
+            json!({"minReaderVersion": 1, "minWriterVersion": 7,
+                   "writerFeatures": ["appendOnly", "invariants", "domainMetadata", "clustering"]})
+        );
+        assert_eq!(
+            *action(&actions, "domainMetadata"),
+            json!({"domain": "delta.clustering", "configuration": format!(r#"{{"clusteringColumns":{paths}}}"#),
+                   "removed": false})
+        );
+        assert_eq!(action(&actions, "metaData")["configuration"], json!({}));
+        assert_eq!(committer.order.keys.len(), 5);
+        assert!(asked(&mut committer, &columns).is_empty(), "it has that order");
+
+        let (actions, _) = created(&["n"]);
+        assert_eq!(
+            *action(&actions, "protocol"),
+            json!({"minReaderVersion": 1, "minWriterVersion": 2})
+        );
+        assert!(actions.iter().all(|a| a.get("domainMetadata").is_none()));
+        assert_eq!(
+            action(&actions, "metaData")["configuration"],
+            json!({"smeltr.sortOrder": paths})
+        );
+    }
+
     /// The way to change a table's order: another writer removes the property, and the rows then name another order.
     #[test]
     fn a_table_whose_sort_order_was_removed_takes_the_next_its_rows_name() {
         let table = Table::new();
         let record = st(&[("a", DataType::Str), ("b", DataType::Str)]);
-        let mut committer = table.open_as(&record, &sorted_config(&[], &["a"])).unwrap();
+        let mut committer = table.open(&record, &[]).unwrap();
+        assert_eq!(asked(&mut committer, &["a"]), ["sort_order_set"]);
         let mut metadata = committer.snapshot.metadata.clone();
         metadata.configuration.remove("smeltr.sortOrder");
-        table.put(1, &[json!({"metaData": metadata})]);
+        table.put(2, &[json!({"metaData": metadata})]);
         assert_eq!(asked(&mut committer, &["b"]), ["sort_order_set"]);
         assert_eq!(configuration(&committer), json!({"smeltr.sortOrder": r#"[["b"]]"#}));
         assert_eq!(committer.order.keys[0].names, ["b"]);
@@ -5096,34 +5167,156 @@ mod tests {
         }
     }
 
+    /// A clustered table of the text columns `a` and `b`, with `configuration`, and the actions that cluster it by
+    /// `columns`.
+    fn clustered_table(configuration: &Value, columns: &str) -> (Table, DataType) {
+        let record = st(&[("a", DataType::Str), ("b", DataType::Str)]);
+        let table = table_with(&record, &[], |a| {
+            if let Some(p) = a.get_mut("protocol") {
+                *p = json!({"minReaderVersion": 1, "minWriterVersion": 7,
+                            "writerFeatures": ["domainMetadata", "clustering"]});
+            }
+            if let Some(m) = a.get_mut("metaData") {
+                m["configuration"] = configuration.clone();
+            }
+        });
+        table.put(1, &[clustered_by(columns)]);
+        (table, record)
+    }
+
+    /// The action that clusters a table by `columns`, a JSON list of physical paths.
+    fn clustered_by(columns: &str) -> Value {
+        let configuration = format!(r#"{{"clusteringColumns":{columns}}}"#);
+        json!({"domainMetadata": {"domain": "delta.clustering", "configuration": configuration, "removed": false}})
+    }
+
+    /// Neither the property nor the order the rows name replaces the clustering columns, and the table is not changed.
     #[test]
-    fn a_clustered_table_is_given_no_sort_order_and_is_not_sorted_by_one_it_has() {
-        let record = st(&[("a", DataType::Str)]);
+    fn a_clustered_table_is_sorted_by_its_clustering_columns() {
         for configuration in [json!({}), json!({"smeltr.sortOrder": r#"[["a"]]"#})] {
-            let table = table_with(&record, &[], |a| {
-                if let Some(p) = a.get_mut("protocol") {
-                    *p = json!({"minReaderVersion": 1, "minWriterVersion": 7,
-                                "writerFeatures": ["domainMetadata", "clustering"]});
-                }
-                if let Some(m) = a.get_mut("metaData") {
-                    m["configuration"] = configuration.clone();
-                }
-            });
-            let clustering = r#"{"clusteringColumns":[["a"]]}"#;
-            table.put(
-                1,
-                &[
-                    json!({"domainMetadata": {"domain": "delta.clustering", "configuration": clustering,
-                                                     "removed": false}}),
-                ],
-            );
+            let (table, record) = clustered_table(&configuration, r#"[["b"]]"#);
             let mut committer = table.open(&record, &[]).unwrap();
-
             assert_eq!(asked(&mut committer, &["a"]), ["sort_order_kept"]);
-
+            assert!(asked(&mut committer, &["b"]).is_empty(), "it has that order");
             assert!(table.commit(2).is_none());
-            assert!(committer.order.applied().is_none());
+
+            let committer = Arc::new(Mutex::new(committer));
+            let files = [[["1", "z"], ["2", "x"]], [["3", "y"], ["4", "w"]]]
+                .map(|rows| destination_file(&table, &committer, None, &rows));
+            let mut held = committer.lock();
+            held.commit(&files).unwrap();
+            let actions = table.commit(2).unwrap();
+            let (replaced, merged) = compacted(&table, &mut held);
+            assert_eq!((replaced, merged.len()), (1, 1));
+
+            let written = adds(&actions).into_iter().chain(&merged);
+            let expected = [
+                (Value::Null, &["x", "z"][..]),
+                (Value::Null, &["w", "y"]),
+                (json!("smeltr"), &["w", "x", "y", "z"]),
+            ];
+            for (add, (provider, b)) in written.zip(expected) {
+                assert_eq!(add["clusteringProvider"], provider);
+                assert_eq!(add["tags"], json!({"smeltr.sortOrder": r#"[["b"]]"#}));
+                assert_eq!(texts_of(&table, add, "b"), b);
+                let stats: Value = serde_json::from_str(add["stats"].as_str().unwrap()).unwrap();
+                assert_eq!(stats["minValues"]["b"], b[0]);
+                assert_eq!(stats["maxValues"]["b"], b[b.len() - 1]);
+            }
         }
+    }
+
+    /// One sorted file is rewritten because another writer deleted one of its rows.
+    #[test]
+    fn a_file_compaction_rewrites_alone_names_no_clustering_provider() {
+        let (table, record) = clustered_table(&json!({}), r#"[["a"]]"#);
+        let shared = Arc::new(Mutex::new(table.open(&record, &[]).unwrap()));
+        let file = destination_file(&table, &shared, None, &[["1", "x"], ["2", "x"], ["3", "x"]]);
+        let mut committer = shared.lock();
+        committer.commit(&[file]).unwrap();
+        let mut add = adds(&table.commit(2).unwrap())[0].clone();
+        let remove = json!({"path": add["path"], "dataChange": true, "deletionTimestamp": 1});
+        add["deletionVector"] = deletion_vector(&table, &[1]);
+        table.put(3, &[json!({"remove": remove}), json!({"add": add})]);
+        committer.advance().unwrap();
+
+        let (replaced, added) = compacted(&table, &mut committer);
+
+        assert_eq!((replaced, added.len()), (1, 1));
+        assert_eq!(texts_of(&table, &added[0], "a"), ["1", "3"]);
+        assert_eq!(added[0]["tags"], json!({"smeltr.sortOrder": r#"[["a"]]"#}));
+        assert_eq!(added[0]["clusteringProvider"], Value::Null);
+    }
+
+    /// Two of the four small files name another engine as their clustering provider, one of them with a row deleted.
+    #[test]
+    fn compaction_leaves_the_files_another_engine_clustered() {
+        let (table, record) = clustered_table(&json!({}), r#"[["a"]]"#);
+        let mut committer = table.open(&record, &[]).unwrap();
+        let shared = Arc::new(Mutex::new(table.open(&record, &[]).unwrap()));
+        let files = ["1", "2", "3", "4"].map(|a| destination_file(&table, &shared, None, &[[a, "x"], [a, "y"]]));
+        shared.lock().commit(&files).unwrap();
+        let actions = table.commit(2).unwrap();
+        let mut lines = Vec::new();
+        for add in &adds(&actions)[..2] {
+            let mut add = (*add).clone();
+            add["clusteringProvider"] = json!("liquid");
+            add["tags"] = json!({"ZCUBE_ID": "cube"});
+            lines.push(json!({"add": add}));
+        }
+        lines[1]["add"]["deletionVector"] = json!({"storageType": "u", "pathOrInlineDv": "ab^-aqEH.-t@S}K{vb[*k^",
+                                                   "offset": 4, "sizeInBytes": 40, "cardinality": 1});
+        lines.push(json!({"remove": {"path": adds(&actions)[1]["path"], "dataChange": true, "deletionTimestamp": 1}}));
+        table.put(3, &lines);
+        committer.advance().unwrap();
+
+        let (replaced, added) = compacted(&table, &mut committer);
+
+        assert_eq!((replaced, added.len()), (1, 1));
+        assert_eq!(texts_of(&table, &added[0], "a"), ["3", "3", "4", "4"]);
+    }
+
+    /// Another engine changes the clustering columns, then removes them. The files after each change follow it, and small
+    /// files in the order before are sorted again.
+    #[test]
+    fn files_follow_a_change_of_the_clustering_columns() {
+        let (table, record) = clustered_table(&json!({}), r#"[["a"]]"#);
+        let committer = Arc::new(Mutex::new(table.open(&record, &[]).unwrap()));
+        let write = || {
+            let file = destination_file(&table, &committer, None, &[["1", "y"], ["2", "x"]]);
+            let mut held = committer.lock();
+            held.commit(&[file]).unwrap();
+            assert!(asked(&mut held, &[]).is_empty());
+            adds(&table.commit(held.snapshot.version).unwrap())[0]["tags"].clone()
+        };
+        let change = |columns| table.put(committer.lock().snapshot.version + 1, &[clustered_by(columns)]);
+        assert_eq!(write(), json!({"smeltr.sortOrder": r#"[["a"]]"#}));
+        change(r#"[["b"]]"#);
+        assert_eq!(
+            write(),
+            json!({"smeltr.sortOrder": r#"[["a"]]"#}),
+            "written before the change was read"
+        );
+        assert_eq!(write(), json!({"smeltr.sortOrder": r#"[["b"]]"#}));
+
+        let (_, sorted) = compacted(&table, &mut committer.lock());
+        committer.lock().advance().unwrap();
+        assert_eq!(
+            sorted.len(),
+            1,
+            "the two files by a are sorted into one, and the file by b stays"
+        );
+        assert_eq!(sorted[0]["tags"], json!({"smeltr.sortOrder": r#"[["b"]]"#}));
+        assert_eq!(
+            sorted[0]["clusteringProvider"],
+            Value::Null,
+            "sorted by itself, not merged"
+        );
+        assert_eq!(texts_of(&table, &sorted[0], "b"), ["x", "x", "y", "y"]);
+
+        change("[]");
+        write();
+        assert_eq!(write(), Value::Null, "a table clustered by no column is not sorted");
     }
 
     #[test]
@@ -5189,7 +5382,8 @@ mod tests {
     fn a_sort_order_another_writer_sets_is_written_by_after_the_next_commit() {
         let table = Table::new();
         let record = st(&[("a", DataType::Str), ("b", DataType::Str)]);
-        let committer = table.open_as(&record, &sorted_config(&[], &["a"])).unwrap();
+        let mut committer = table.open(&record, &[]).unwrap();
+        assert_eq!(asked(&mut committer, &["a"]), ["sort_order_set"]);
         let committer = Arc::new(Mutex::new(committer));
         let file = || destination_file(&table, &committer, None, &[["2", "x"], ["1", "y"]]);
         // Commits `files` as the file writer does, and returns what it logs.

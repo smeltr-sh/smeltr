@@ -11,7 +11,6 @@ use axum::extract::Extension;
 use axum::extract::Path as AxPath;
 use axum::extract::Query;
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 
 use crate::config_file;
 use crate::leader::access::{Access, Level};
@@ -24,22 +23,213 @@ use crate::startup_config::leader_data_dir;
 use crate::leader::envelope::{Envelope, Refusal};
 
 pub(crate) fn routes() -> Routes<AppState> {
-    Routes::new().route(
-        "/api/branches",
-        Methods::new()
-            .get(
-                "List work branches and their review state",
-                "The answer leaves out main and any branch you cannot view. Check `head`, `behind` and \
-                 `touches` before you edit a branch.",
-                list_branches,
-            )
-            .post(
-                "Create a work branch from main",
-                "Send the returned `head` as the base commit of your first save. A name that is already \
-                 taken is refused with 409.",
-                create_branch,
+    Routes::new()
+        .route(
+            "/api/branches",
+            Methods::new()
+                .get(
+                    "List work branches and their review state",
+                    "The answer leaves out main and any branch you cannot view. Check `head`, `behind` and \
+                     `touches` before you edit a branch.",
+                    list_branches,
+                )
+                .post(
+                    "Create a work branch from main",
+                    "Send the returned `head` as the base commit of your first save. A name that is already \
+                     taken is refused with 409.",
+                    create_branch,
+                ),
+        )
+        .route(
+            "/api/branches/{name}",
+            Methods::new()
+                .patch(
+                    "Change the title and description of a change",
+                    "The change must be open for review. The request replaces both fields. If you \
+                     leave out `description`, the change has no description. When the change \
+                     deploys, its commit on main has this title and description.",
+                    retitle_change,
+                )
+                .delete(
+                    "Delete a branch and discard its changes",
+                    "You cannot undo this. To end the review and keep the changes, send \
+                     `POST /api/branches/{name}/close` instead. If the leader follows a Git remote, \
+                     the branch is deleted there too, unless the remote's branch has commits that \
+                     the leader did not push. Main cannot be deleted.",
+                    delete_branch,
+                ),
+        )
+        .route(
+            "/api/branches/{name}/diff",
+            Methods::new().get(
+                "Read what a branch changes",
+                "The branch is compared with the commit it left main at, so what has landed on \
+                 main since then is not shown. Set `path` to read one file. In `files`, a \
+                 `status` of `A` means added, `M` means modified and `D` means deleted.",
+                branch_diff,
             ),
-    )
+        )
+        .route(
+            "/api/branches/{name}/schema-findings",
+            Methods::new().get(
+                "List the schema problems that a branch adds",
+                "Problems that main already had when the branch left it are not listed. `step` \
+                 is the ID of the step where the problem is. If `breaks` is false, the pipeline \
+                 only lacks fields that the schema recommends, and `recommended` lists them. If \
+                 a worker group's configuration does not load, none of its problems are listed.",
+                schema_findings,
+            ),
+        )
+        .route(
+            "/api/branches/{name}/bring-current",
+            Methods::new().post(
+                "Merge main into a branch",
+                "A branch that is behind main cannot deploy. It is behind if `behind` in \
+                 `GET /api/branches` is more than 0. Send `{}` first. `head` is the branch's \
+                 new commit, and is left out if the branch was not behind. If `warning` is \
+                 present, fix what it says before you deploy.\n\n\
+                 If main and the branch changed the same thing in different ways, the answer is \
+                 409 with `conflicts`, and nothing is saved. Send the request again with \
+                 `choices`. Copy the commit IDs `main` and `work` from the top level of \
+                 `conflicts`. In `picks`, add one entry for each item in `conflicts.conflicts`, \
+                 with its `path`, and its `id` if it has one. Set `side` to `main` to keep \
+                 main's version, or to `work` to keep the branch's.",
+                bring_current,
+            ),
+        )
+        .route(
+            "/api/branches/{name}/open",
+            Methods::new().post(
+                "Open a branch for review",
+                "A branch must be open for review before it can deploy. Opening it does not \
+                 deploy it. When the change deploys, its commit on main has this title and \
+                 description. If the branch has no saves, or is already open, the request is \
+                 refused with 409. A closed change can be opened again.",
+                open_change,
+            ),
+        )
+        .route(
+            "/api/branches/{name}/close",
+            Methods::new().post(
+                "Close a change without deploying it",
+                "The branch keeps its changes. To open the change again, send \
+                 `POST /api/branches/{name}/open`. If the change is not open, the request is \
+                 refused with 409.",
+                close_change,
+            ),
+        )
+        .route(
+            "/api/branches/{name}/timeline",
+            Methods::new().get(
+                "Read a change's comments, reviews and saves",
+                "The oldest event is first. `kind` is `opened`, `renamed`, `closed`, \
+                 `reopened`, `saved`, `comment`, `resolved`, `unresolved`, `approved` or \
+                 `changes-requested`. To reply to a comment or resolve its thread, use the `id` \
+                 of the comment that started the thread. In a reply, `replyTo` is that ID. If \
+                 `outdated` is true, the file that the thread is about has changed since the \
+                 thread started. If the branch was never opened for review, the request is \
+                 refused with 409.",
+                change_timeline,
+            ),
+        )
+        .route(
+            "/api/branches/{name}/comments",
+            Methods::new().post(
+                "Comment on a change",
+                "The branch must have been opened for review. A closed change can still take \
+                 comments. To comment on one part of the change, set `anchor`. In an anchor of \
+                 the kind `object`, `section` is `sources`, `destinations`, `routes`, \
+                 `lookupTables`, `grokPatterns`, `schemas` or `pipelines`, and `step` is the ID \
+                 of a pipeline's step. In one of the kind `line`, `path` is a file from \
+                 `GET /api/branches/{name}/diff`, and `line` is counted from 1. To reply, leave \
+                 out `anchor` and set `replyTo` to the ID of the comment that started the \
+                 thread. Read the ID of the new comment from \
+                 `GET /api/branches/{name}/timeline`.",
+                comment_on_change,
+            ),
+        )
+        .route(
+            "/api/branches/{name}/threads/{id}",
+            Methods::new().post(
+                "Resolve or reopen a comment thread",
+                "`{id}` is the ID of the comment that started the thread. Read it from \
+                 `GET /api/branches/{name}/timeline`. Send `resolved` as true to resolve the \
+                 thread, or as false to reopen it. If the thread is already in that state, the \
+                 request is refused with 409.",
+                resolve_thread,
+            ),
+        )
+        .route(
+            "/api/branches/{name}/reviews",
+            Methods::new().post(
+                "Approve a change or request changes",
+                "This does not deploy the change. A change can deploy without an approval, and \
+                 even after someone requests changes. The change must be open for review. If \
+                 you set `verdict` to `request-changes`, say in `body` what to change.",
+                review_change,
+            ),
+        )
+        .route(
+            "/api/branches/{name}/deploy",
+            Methods::new().post(
+                "Deploy a change",
+                "This changes what the workers run. The branch must be open for review and must \
+                 not be behind main. Its changes become one commit on main, `head`, and the \
+                 branch is deleted.\n\n\
+                 If the new configuration has problems, the answer is 409 with `problems`, and \
+                 nothing is deployed. In `problems`, `why` says what is wrong in a worker \
+                 group, and `effect` says what its workers will do if you deploy. To deploy \
+                 anyway, send `confirm` as true.\n\n\
+                 After a rollback, the change goes onto main, but the workers do not run it \
+                 until you deploy main's newest commit with `POST /api/main/deploy`. If the \
+                 leader follows a Git remote and `approvePushes` in `GET /api/branches` is \
+                 false, the request is refused. Merge the change on the remote instead.",
+                deploy_change,
+            ),
+        )
+        .route(
+            "/api/main/history",
+            Methods::new().get(
+                "Read main's history and which commit is deployed",
+                "The newest commit is first. `deployed` is the commit that the workers run. \
+                 `held` is present only if `deployed` is not main's newest commit. `held.head` \
+                 is then the newest commit, and `held.behind` is how many commits the workers \
+                 do not run yet. `limit` is 50 by default and 500 at most. Commits that change \
+                 an area you cannot view are left out.",
+                history,
+            ),
+        )
+        .route(
+            "/api/main/diff",
+            Methods::new().get(
+                "Compare two commits",
+                "Send commit IDs in `from` and `to`. They can be on main or on a branch. You \
+                 need Viewer in every area that differs between the two commits. To see what a \
+                 rollback changes, send `deployed` from `GET /api/main/history` as `from` and \
+                 the commit to return to as `to`. Set `path` to get the `diff` of one file. \
+                 `files` still lists every file that differs. In `files`, a `status` of `A` \
+                 means added, `M` means modified and `D` means deleted.",
+                commit_diff,
+            ),
+        )
+        .route(
+            "/api/main/deploy",
+            Methods::new().post(
+                "Roll back to an older commit, or end a rollback",
+                "This changes what the workers in every worker group run. You need Deployer in \
+                 every area that differs between the deployed commit and this one. Send a \
+                 commit ID from `GET /api/main/history` in `commit`. An older commit is a \
+                 rollback. The workers stay on it, even when a change deploys, until you deploy \
+                 main's newest commit. To end a rollback, send the `held.head` that \
+                 `GET /api/main/history` answers. If the commit is already deployed, the \
+                 request is refused with 409.\n\n\
+                 If the configuration at that commit has problems, the answer is 409 with \
+                 `problems`, and nothing is deployed. In `problems`, `why` says what is wrong \
+                 in a worker group, and `effect` says what its workers will do if you deploy. \
+                 To deploy anyway, send `confirm` as true.",
+                deploy_commit,
+            ),
+        )
 }
 
 /// The repository, created if nobody has opened the GUI yet. `main` needs a commit before a branch can be measured
@@ -57,11 +247,6 @@ fn repo_at(data_dir: &Path) -> Result<PathBuf, Refusal> {
 
 fn forbidden(why: &str) -> Refusal {
     Refusal::forbidden(why)
-}
-
-/// What a mutation answers with: what it did, or why it stopped.
-fn answered(result: Result<Envelope<BranchMutation>, Refusal>) -> Response {
-    result.into_response()
 }
 
 /// Every scope this branch's change reaches: the id of every group whose own subtree (`groups/<id>/`) it
@@ -331,21 +516,23 @@ async fn list_branches(
 
 // -- GET /api/branches/{name}/diff -----------------------------------------
 
-#[derive(serde::Deserialize, Default)]
+#[derive(serde::Deserialize, Default, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PathQuery {
     /// One file to narrow to. Absent means the whole change.
     path: Option<String>,
 }
 
 /// Two commits and, optionally, one file of what lies between them.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RangeQuery {
     from: String,
     to: String,
     path: Option<String>,
 }
 
-pub async fn branch_diff(
+async fn branch_diff(
     Extension(access): Extension<Access>,
     AxPath(name): AxPath<String>,
     Query(q): Query<PathQuery>,
@@ -367,7 +554,7 @@ pub async fn branch_diff(
 // -- GET /api/branches/{name}/schema-findings ------------------------------
 
 /// One schema finding (`LoadedSystem::schema_findings`) in a group the branch's change reaches.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SchemaFindingOut {
     group: String,
@@ -382,7 +569,7 @@ pub struct SchemaFindingOut {
     recommended: Option<crate::schema::Recommended>,
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SchemaFindings {
     findings: Vec<SchemaFindingOut>,
@@ -391,7 +578,7 @@ pub struct SchemaFindings {
 /// What the branch breaks of a schema, in every group its change reaches (`scopes_touched`): the findings at its tip
 /// that were not already there where it left main, since what main already broke is not this change's doing. A group
 /// that does not load at the tip has no findings: review says it does not load.
-pub async fn schema_findings(
+async fn schema_findings(
     Extension(access): Extension<Access>,
     AxPath(name): AxPath<String>,
 ) -> Envelope<SchemaFindings> {
@@ -512,26 +699,25 @@ async fn create_branch(
 /// while it exists, and deleting one is the deliberate end of that (W10). `main` is refused.
 ///
 /// The commits it carried go with it, so its security event is what still says who ended it.
-pub async fn delete_branch(
+async fn delete_branch(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     Extension(access): Extension<Access>,
     Extension(actor): Extension<Actor>,
     AxPath(name): AxPath<String>,
-) -> Response {
+) -> Result<Envelope<BranchMutation>, Refusal> {
     let event = accounts::event_for(&actor, "branch-delete", &name, "ok");
     let delete = blocking(move || {
         refused_to_change(&access, &leader_data_dir(), &name, Level::Editor)?;
         git::delete_branch(&leader_data_dir(), &name, None)?;
         Ok(BranchMutation::done(None))
     });
-    let done = accounts::audited(state.store.clone(), delete, move |_| Some(event)).await;
-    answered(done)
+    accounts::audited(state.store.clone(), delete, move |_| Some(event)).await
 }
 
 // -- POST /api/branches/{name}/open, POST /api/branches/{name}/close, PATCH /api/branches/{name} ------------
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpenChangeRequest {
     /// What the change is called. It becomes the commit message the deploy carries onto `main`.
     title: String,
@@ -539,15 +725,16 @@ pub struct OpenChangeRequest {
     description: String,
 }
 
-#[derive(serde::Deserialize, Default)]
+#[derive(serde::Deserialize, Default, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CloseChangeRequest {
     /// Offered and never required (W6).
     #[serde(default)]
     reason: String,
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RetitleChangeRequest {
     /// What the change is called from here on. It becomes the commit message the deploy carries onto `main`.
     title: String,
@@ -557,72 +744,66 @@ pub struct RetitleChangeRequest {
 
 /// Open a branch for review against `main`. A branch that changes nothing is refused: the review would have nothing
 /// to show, and the deploy nothing to carry.
-pub async fn open_change(
+async fn open_change(
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
     Json(req): Json<OpenChangeRequest>,
-) -> Response {
-    answered(
-        blocking(move || {
-            refused_to_change(&access, &leader_data_dir(), &branch, Level::Editor)?;
-            // No write lock: a marker is a commit on `refs/smeltr/changes/<branch>`, which nothing checks out and no
-            // other write touches, and it lands by compare-and-swap on that ref.
-            let repo = repo()?;
-            if let (0, _) = git::ahead_behind(&repo, &branch)? {
-                return Err(Refusal::conflict(format!(
-                    "{branch:?} changes nothing yet -- save something on it first"
-                )));
-            }
-            git::open_change(&repo, &branch, &req.title, &req.description, &actor)?;
-            Ok(BranchMutation::done(None))
-        })
-        .await,
-    )
+) -> Result<Envelope<BranchMutation>, Refusal> {
+    blocking(move || {
+        refused_to_change(&access, &leader_data_dir(), &branch, Level::Editor)?;
+        // No write lock: a marker is a commit on `refs/smeltr/changes/<branch>`, which nothing checks out and no
+        // other write touches, and it lands by compare-and-swap on that ref.
+        let repo = repo()?;
+        if let (0, _) = git::ahead_behind(&repo, &branch)? {
+            return Err(Refusal::conflict(format!(
+                "{branch:?} has no changes yet; save some work first"
+            )));
+        }
+        git::open_change(&repo, &branch, &req.title, &req.description, &actor)?;
+        Ok(BranchMutation::done(None))
+    })
+    .await
 }
 
 /// Close a change without deploying it. The branch stays, so nothing is lost and it can be opened again.
-pub async fn close_change(
+async fn close_change(
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
     body: Option<Json<CloseChangeRequest>>,
-) -> Response {
+) -> Result<Envelope<BranchMutation>, Refusal> {
     let reason = body.map(|Json(b)| b.reason).unwrap_or_default();
-    answered(
-        blocking(move || {
-            refused_to_change(&access, &leader_data_dir(), &branch, Level::Editor)?;
-            // No write lock, for the reason `open_change` gives.
-            git::close_change(&repo()?, &branch, &reason, &actor)?;
-            Ok(BranchMutation::done(None))
-        })
-        .await,
-    )
+    blocking(move || {
+        refused_to_change(&access, &leader_data_dir(), &branch, Level::Editor)?;
+        // No write lock, for the reason `open_change` gives.
+        git::close_change(&repo()?, &branch, &reason, &actor)?;
+        Ok(BranchMutation::done(None))
+    })
+    .await
 }
 
 /// Rename a change: a new title and description, in place of the ones it was opened with. Only a change still
 /// open for review takes a rename -- the same guard `open_change` and `close_change` share.
-pub async fn retitle_change(
+async fn retitle_change(
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
     Json(req): Json<RetitleChangeRequest>,
-) -> Response {
-    answered(
-        blocking(move || {
-            refused_to_change(&access, &leader_data_dir(), &branch, Level::Editor)?;
-            // No write lock, for the reason `open_change` gives.
-            git::retitle_change(&repo()?, &branch, &req.title, &req.description, &actor)?;
-            Ok(BranchMutation::done(None))
-        })
-        .await,
-    )
+) -> Result<Envelope<BranchMutation>, Refusal> {
+    blocking(move || {
+        refused_to_change(&access, &leader_data_dir(), &branch, Level::Editor)?;
+        // No write lock, for the reason `open_change` gives.
+        git::retitle_change(&repo()?, &branch, &req.title, &req.description, &actor)?;
+        Ok(BranchMutation::done(None))
+    })
+    .await
 }
 
 // -- GET /api/branches/{name}/timeline, POST /api/branches/{name}/comments ----------------
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CommentRequest {
     body: String,
     anchor: Option<AnchorJson>,
@@ -631,8 +812,9 @@ pub struct CommentRequest {
 }
 
 /// Where a comment is anchored, as the editor sends and is sent it.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "Anchor")]
 pub enum AnchorJson {
     Object {
         area: String,
@@ -687,7 +869,7 @@ impl From<git::Anchor> for AnchorJson {
 }
 
 /// One thing that happened to a change. `kind` says which of the optional fields it carries.
-#[derive(serde::Serialize, Default)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineEventOut {
     /// `opened`, `renamed`, `reopened`, `closed`, `comment`, `approved`, `changes-requested`, `resolved`,
@@ -788,16 +970,13 @@ impl From<git::TimelineEvent> for TimelineEventOut {
     }
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub struct Timeline {
     events: Vec<TimelineEventOut>,
 }
 
 /// What happened to a change, oldest first: its opening, renames, comments, saves and closes.
-pub async fn change_timeline(
-    Extension(access): Extension<Access>,
-    AxPath(branch): AxPath<String>,
-) -> Envelope<Timeline> {
+async fn change_timeline(Extension(access): Extension<Access>, AxPath(branch): AxPath<String>) -> Envelope<Timeline> {
     let answered = blocking(move || {
         seen(&access, &leader_data_dir(), &branch)?;
         let events = git::change_timeline(&repo()?, &branch)?;
@@ -810,7 +989,7 @@ pub async fn change_timeline(
 }
 
 /// Comment on a change, open or closed.
-pub async fn comment_on_change(
+async fn comment_on_change(
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
@@ -829,13 +1008,14 @@ pub async fn comment_on_change(
 
 // -- POST /api/branches/{name}/threads/{id} --------------------------------
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ThreadRequest {
     resolved: bool,
 }
 
 /// Resolve the thread the comment `{id}` started, or open it again.
-pub async fn resolve_thread(
+async fn resolve_thread(
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<Access>,
     AxPath((branch, root)): AxPath<(String, String)>,
@@ -853,14 +1033,15 @@ pub async fn resolve_thread(
 
 // -- POST /api/branches/{name}/reviews -----------------------------------
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 enum VerdictIn {
     Approve,
     RequestChanges,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReviewRequest {
     verdict: VerdictIn,
     #[serde(default)]
@@ -868,25 +1049,23 @@ pub struct ReviewRequest {
 }
 
 /// Approve an open change or ask for changes to it. Either is recorded and shown; neither holds a deploy.
-pub async fn review_change(
+async fn review_change(
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
     Json(req): Json<ReviewRequest>,
-) -> Response {
-    answered(
-        blocking(move || {
-            refused_to_change(&access, &leader_data_dir(), &branch, Level::Deployer)?;
-            // No write lock, for the reason `open_change` gives.
-            let verdict = match req.verdict {
-                VerdictIn::Approve => git::Verdict::Approved,
-                VerdictIn::RequestChanges => git::Verdict::ChangesRequested,
-            };
-            git::review_change(&repo()?, &branch, verdict, &req.body, &actor)?;
-            Ok(BranchMutation::done(None))
-        })
-        .await,
-    )
+) -> Result<Envelope<BranchMutation>, Refusal> {
+    blocking(move || {
+        refused_to_change(&access, &leader_data_dir(), &branch, Level::Deployer)?;
+        // No write lock, for the reason `open_change` gives.
+        let verdict = match req.verdict {
+            VerdictIn::Approve => git::Verdict::Approved,
+            VerdictIn::RequestChanges => git::Verdict::ChangesRequested,
+        };
+        git::review_change(&repo()?, &branch, verdict, &req.body, &actor)?;
+        Ok(BranchMutation::done(None))
+    })
+    .await
 }
 
 // -- POST /api/branches/{name}/deploy, .../bring-current ------------------
@@ -901,37 +1080,35 @@ pub async fn review_change(
 ///
 /// With a remote set, the remote owns `main`: Approve pushes the change there first when the remote's settings allow
 /// it, and is refused otherwise, the change being merged on the host.
-pub async fn deploy_change(
+async fn deploy_change(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
     body: Option<Json<DeployChangeRequest>>,
-) -> Response {
+) -> Result<Envelope<BranchMutation>, Refusal> {
     let confirm = body.is_some_and(|Json(b)| b.confirm);
     // Held until the deploy is done, so a remote saved meanwhile waits for it rather than following over it.
     let syncing = state.remote.clone();
     let _turn = syncing.turn.lock().await;
-    answered(
-        blocking(move || {
-            let data_dir = leader_data_dir();
-            // Here rather than before the turn, so what is judged is the change as it stands when it deploys.
-            let tip = judged_tip(&access, &data_dir, &branch)?;
-            if !confirm && let Some(refused) = deploy_question(&tip, git::problems_at(&repo_at(&data_dir)?, &tip)?) {
-                return Ok(refused);
+    blocking(move || {
+        let data_dir = leader_data_dir();
+        // Here rather than before the turn, so what is judged is the change as it stands when it deploys.
+        let tip = judged_tip(&access, &data_dir, &branch)?;
+        if !confirm && let Some(refused) = deploy_question(&tip, git::problems_at(&repo_at(&data_dir)?, &tip)?) {
+            return Ok(refused);
+        }
+        let deployed = match crate::leader::remote::configured(state.store.as_ref())? {
+            None => git::deploy_change_at(&data_dir, &branch, &tip, &actor)?,
+            Some(remote) => {
+                let deployed = crate::leader::remote::approve_at(&data_dir, &remote, &branch, &tip, &actor)?;
+                state.remote.heard(&deployed);
+                deployed
             }
-            let deployed = match crate::leader::remote::configured(state.store.as_ref())? {
-                None => git::deploy_change_at(&data_dir, &branch, &tip, &actor)?,
-                Some(remote) => {
-                    let deployed = crate::leader::remote::approve_at(&data_dir, &remote, &branch, &tip, &actor)?;
-                    state.remote.heard(&deployed);
-                    deployed
-                }
-            };
-            Ok(BranchMutation::done(Some(deployed)))
-        })
-        .await,
-    )
+        };
+        Ok(BranchMutation::done(Some(deployed)))
+    })
+    .await
 }
 
 /// The tip `branch` is at, once `access` is judged to hold deployer in all of the change it carries there: what a
@@ -951,7 +1128,7 @@ fn judged_tip(access: &Access, data_dir: &Path, branch: &str) -> Result<String, 
 
 /// What the GUI sends to bring a change current: nothing the first time, and its choices once it has shown the
 /// conflicts.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BringCurrentRequest {
     #[serde(default)]
@@ -960,24 +1137,22 @@ pub struct BringCurrentRequest {
 
 /// Bring a change current with `main` so it is reviewed against what approving it would deploy onto. A branch already current is
 /// answered without a commit. A merge that needs a side chosen answers with the conflicts and writes nothing.
-pub async fn bring_current(
+async fn bring_current(
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
     Json(request): Json<BringCurrentRequest>,
-) -> Response {
-    answered(
-        blocking(move || {
-            refused_to_change(&access, &leader_data_dir(), &branch, Level::Editor)?;
-            Ok(brought_current(
-                &leader_data_dir(),
-                &branch,
-                &actor,
-                request.choices.as_ref(),
-            ))
-        })
-        .await,
-    )
+) -> Result<Envelope<BranchMutation>, Refusal> {
+    blocking(move || {
+        refused_to_change(&access, &leader_data_dir(), &branch, Level::Editor)?;
+        Ok(brought_current(
+            &leader_data_dir(),
+            &branch,
+            &actor,
+            request.choices.as_ref(),
+        ))
+    })
+    .await
 }
 
 fn brought_current(
@@ -1002,13 +1177,14 @@ fn brought_current(
 
 // -- GET /api/main/history, POST /api/main/deploy -------------------------
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct HistoryQuery {
     /// How many commits to answer with, of those the caller sees. Fifty unless asked otherwise.
     limit: Option<u32>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitOut {
     commit: String,
@@ -1031,7 +1207,7 @@ pub struct CommitOut {
     deployer_id: Option<String>,
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub struct History {
     /// What the fleet is running.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1043,7 +1219,7 @@ pub struct History {
 }
 
 /// A hold, as History shows it beside the commit the fleet is held at.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HeldOut {
     /// `main`'s head, which the fleet does not run.
@@ -1060,7 +1236,7 @@ pub struct HeldOut {
 }
 
 /// `main`'s history, newest first, with the commit the fleet runs and the hold it is under, if any.
-pub async fn history(Extension(access): Extension<Access>, Query(q): Query<HistoryQuery>) -> Envelope<History> {
+async fn history(Extension(access): Extension<Access>, Query(q): Query<HistoryQuery>) -> Envelope<History> {
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let answered = blocking(move || {
         let repo = repo()?;
@@ -1103,14 +1279,16 @@ fn seen_history(repo: &Path, access: &Access, limit: u32) -> Result<Vec<git::Com
     })
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DeployChangeRequest {
     /// Approve it even if there is something wrong with deploying it (`git::problems_at`).
     #[serde(default)]
     confirm: bool,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DeployCommitRequest {
     commit: String,
     /// Deploy it even if there is something wrong with deploying it (`git::problems_at`).
@@ -1120,30 +1298,28 @@ pub struct DeployCommitRequest {
 
 /// Deploy a commit already in `main`'s history. Rolling back is this and nothing else: a deploy that moves
 /// backward, reviewed by whoever holds deploy like any other (W7). Deploying `main`'s head releases a hold.
-pub async fn deploy_commit(
+async fn deploy_commit(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<Access>,
     Json(req): Json<DeployCommitRequest>,
-) -> Response {
+) -> Result<Envelope<BranchMutation>, Refusal> {
     // After an Approve in flight, which moves the fleet once the host has taken it and must find it where it was.
     let _turn = state.remote.turn.lock().await;
-    answered(
-        blocking(move || {
-            let data_dir = leader_data_dir();
-            if let Some(why) = lacking_for_fleet(&access, &data_dir, &req.commit)? {
-                return Err(forbidden(&why));
-            }
-            if !req.confirm
-                && let Some(refused) = deploy_question(&req.commit, git::deploying_problems(&data_dir, &req.commit)?)
-            {
-                return Ok(refused);
-            }
-            let deployed = git::deploy_commit(&data_dir, &req.commit, &actor)?;
-            Ok(BranchMutation::done(Some(deployed)))
-        })
-        .await,
-    )
+    blocking(move || {
+        let data_dir = leader_data_dir();
+        if let Some(why) = lacking_for_fleet(&access, &data_dir, &req.commit)? {
+            return Err(forbidden(&why));
+        }
+        if !req.confirm
+            && let Some(refused) = deploy_question(&req.commit, git::deploying_problems(&data_dir, &req.commit)?)
+        {
+            return Ok(refused);
+        }
+        let deployed = git::deploy_commit(&data_dir, &req.commit, &actor)?;
+        Ok(BranchMutation::done(Some(deployed)))
+    })
+    .await
 }
 
 /// What `access` lacks to deploy `commit` of `main`'s history, as a refusal's sentence. Every group moves to
@@ -1192,7 +1368,7 @@ fn deploy_question(commit: &str, problems: Vec<git::DeployProblem>) -> Option<En
 
 /// What landed between two commits. A save refused because the branch moved names both of them, and this is what
 /// the writer holding the only copy of their change reads before deciding which of the two to keep.
-pub async fn commit_diff(Extension(access): Extension<Access>, Query(q): Query<RangeQuery>) -> Envelope<Diff> {
+async fn commit_diff(Extension(access): Extension<Access>, Query(q): Query<RangeQuery>) -> Envelope<Diff> {
     let answered = blocking(move || {
         let repo = repo()?;
         let files = git::changed_between(&repo, &q.from, &q.to)?;
@@ -1209,10 +1385,11 @@ pub async fn commit_diff(Extension(access): Extension<Access>, Query(q): Query<R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::response::IntoResponse;
 
     /// The status a stopped mutation answers with.
     fn status_of<T>(stopped: Result<T, Refusal>) -> StatusCode {
-        answered(stopped.map(|_| BranchMutation::done(None))).status()
+        stopped.map(|_| BranchMutation::done(None)).into_response().status()
     }
 
     // -- scopes_touched -------------------------------------------------

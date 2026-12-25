@@ -51,6 +51,10 @@
             "prs": [1737, 1762, 1922]
           },
           {
+            "text": "If a Delta table uses liquid clustering, check before you upgrade that your workers have CPU to spare. Check that you have storage to spare too, because compaction can rewrite these tables' rows more than once. The replaced files stay in storage until orphan removal or a `VACUUM` deletes them. Smeltr now sorts each file it writes to these tables in memory, by the table's clustering columns. This uses more CPU and produces smaller files. Keep maintain table on, or check that another tool compacts them. Before, the files were unsorted.",
+            "prs": [1916]
+          },
+          {
             "text": "If an Iceberg table sets `write.parquet.shred-variants` to `true`, check before upgrading that every tool that reads the table supports shredded variants. If one does not, set the property to `false`. Also check whether any tool reads the table with iceberg-rust 0.11, which cannot open a table with the values that the destination now records for shredded keys (apache/iceberg-rust issue 3705). If one does, set the property to `false`, or set `write.metadata.metrics.column.<name>` to `counts` for each variant column. After the upgrade, the destination shreds variant columns in new data files. A tool that does not support shredded variants may fail to read those columns.",
             "prs": [1706, 1968]
           },
@@ -313,8 +317,8 @@
             "prs": [1633]
           },
           {
-            "text": "Iceberg and Delta destinations with maintain table on now compact small files. Compaction combines small files in the same partition into fewer, larger files. A file is small when it is under three quarters of the table's target file size. Every hour, the destination checks for partitions whose small files total at least the target. Once a day, it also checks for partitions with at least two small files. The daily check also rewrites any file with more than 5% of its rows deleted, whatever its size. In Iceberg, rows deleted by equality delete files, or by position delete files that cover several data files, don't count. The new files leave out deleted rows. When Iceberg row lineage or Delta row tracking is enabled, each row keeps its row ID. The destination logs a warning when a table's maintenance takes more than an hour. Before, small files stayed until another engine compacted them.",
-            "prs": [1640, 1693, 1798]
+            "text": "Iceberg and Delta destinations with maintain table on now compact small files. Compaction combines small files in the same partition into fewer, larger files. A file is small when it is under three quarters of the table's target file size. Every hour, the destination checks for partitions whose small files total at least the target. Once a day, it also checks for partitions with at least two small files. The daily check also rewrites any file with more than 5% of its rows deleted, whatever its size. In Iceberg, rows deleted by equality delete files, or by position delete files that cover several data files, don't count. In Delta, compaction leaves files that another tool clustered. Run that tool's own compaction for them. The new files leave out deleted rows. When Iceberg row lineage or Delta row tracking is enabled, each row keeps its row ID. The destination logs a warning when a table's maintenance takes more than an hour. Before, small files stayed until another engine compacted them.",
+            "prs": [1640, 1693, 1798, 1916]
           },
           {
             "text": "If your destinations fall behind after the upgrade, give more memory to each worker that has an Iceberg or Delta destination with maintain table on. Or lower `worker.runtime.maintenance_weight` on those workers. These workers now allocate part of the shared memory to table maintenance, such as compacting small files.",
@@ -337,8 +341,8 @@
             "prs": [1749, 1881]
           },
           {
-            "text": "A Delta destination can now sort each file it writes. Set `__destination.sortOrder` in the pipeline that writes the table to the columns that most of your queries filter on, the most important first. To set a default for every table that a Delta destination writes, set the sort order in the destination's Advanced section. Smeltr sets the order on each table it creates. An existing table gets the order only if evolve schema is on and the table has none. Compaction merges sorted files into larger sorted files, and sorts small files that are not in the table's sort order. Smeltr does not sort a table that uses liquid clustering.",
-            "prs": [1901, 1881]
+            "text": "A Delta destination can now sort each file it writes. Set `__destination.sortOrder` in the pipeline that writes the table to the columns that most of your queries filter on, the most important first. To set a default for every table that a Delta destination writes, set the sort order in the destination's Advanced section. Smeltr sets the order on each table it creates. An existing table gets the order only if evolve schema is on and the table has none. Compaction merges sorted files into larger sorted files, and sorts small files that are not in the table's sort order. Before you name a sort order for a Delta table that Smeltr will create without partition columns, check that every other tool that writes to the table supports Delta's `clustering` and `domainMetadata` writer features. Smeltr creates a clustered table. The sort order's columns are its clustering columns.",
+            "prs": [1901, 1881, 1916]
           },
           {
             "text": "Compaction now keeps a sorted table's rows in order across files, for Iceberg and Delta. The files that one merge writes are a sorted file cluster. Their rows are in order from one file to the next, which can let a query engine skip whole files. As more data arrives, compaction merges clusters again until each reaches 75% of the destination's sorted file cluster size, which is 100 GiB by default. To let a query engine skip more files, raise that size. If a worker has too little memory for this, it logs a warning.",
@@ -644,6 +648,10 @@
           {
             "text": "A worker whose new configuration fails to start now tries that configuration again until it starts. Before, the worker went back to the configuration it ran before.",
             "prs": [1799]
+          },
+          {
+            "text": "If you chose a certificate other than the leader's own, and the leader started without the encryption key, Admin → System → Leader certificate now shows what to do after you regenerate the key. It says which certificate the leader cannot serve, and tells you to choose another. Before, the page said that the key was missing until you restarted the leader.",
+            "prs": [1971]
           },
           {
             "text": "When you deploy a configuration with errors, the confirmation now names each source and destination that will not run, and each worker group that will keep its old configuration.",

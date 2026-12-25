@@ -1192,7 +1192,7 @@ export class DemoLeader {
     const q = JSON.stringify(name);
     if (!branch) return refused(404, [bareError(`there is no branch ${q}`)]);
     if (branch.commits === 0) {
-      return refused(409, [bareError(`${q} changes nothing yet -- save something on it first`)]);
+      return refused(409, [bareError(`${q} has no changes yet; save some work first`)]);
     }
     const title = (req.title ?? '').trim();
     const description = (req.description ?? '').trim();
