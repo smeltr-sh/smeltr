@@ -732,6 +732,14 @@
     <dd>
       The error contains <code>the deletion vector</code>. Compact the table with your query engine.
     </dd>
+    <dt><strong>Other commits land first</strong></dt>
+    <dd>
+      The error contains <code>other writer commits interrupted the write</code>. If you see it now
+      and then, you do not need to do anything. Smeltr tries again at its next check, and no rows
+      are lost. If you keep seeing it, raise <code>fileIntervalSecs</code> on every Smeltr destination
+      that writes to the table, or make the table's other writers commit less often. New rows then take
+      longer to appear in the table.
+    </dd>
     <dt><strong>Another error</strong></dt>
     <dd>The error gives the cause. Check that your query engine can read the table.</dd>
   </dl>
