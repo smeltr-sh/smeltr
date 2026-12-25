@@ -43,7 +43,7 @@
     00000000000000000000.json                 the table, created
     00000000000000000001.json                 a commit: a version of the table
     …
-    00000000000000000010.checkpoint.parquet   the table's whole state at version 10
+    00000000000000000100.checkpoint.parquet   the table's whole state at version 100
     _last_checkpoint
   host=web-1/
     5f0c…e1.parquet
@@ -199,17 +199,23 @@
     old log entries and orphan files, and stops compacting small files.
   </p>
   <p>
-    Smeltr writes a checkpoint every 10 commits by default. Set
+    Smeltr writes a checkpoint every 100 commits by default. Set
     <code>delta.checkpointInterval</code> on the table to change this interval. Smeltr writes
     checkpoints even when <code>maintainTable</code> is off.
+  </p>
+  <p>
+    To have Smeltr write V2 checkpoints, set <code>delta.checkpointPolicy</code> to <code>v2</code>
+    on the table. The table must also have the <code>v2Checkpoint</code> feature. Smeltr writes classic
+    checkpoints for every other table.
   </p>
   <p>
     Smeltr assigns one worker in the group to maintain each table. The assigned worker runs
     maintenance in the background while it has the table open:
   </p>
   <ul>
+    <li>Every minute, it writes a checkpoint if one is due.</li>
     <li>Every hour, it checks for old log entries to delete and small files to compact.</li>
-    <li>Once a day, it also checks for orphan files to delete.</li>
+    <li>Once a day, it also checks for orphan files and unused sidecar files to delete.</li>
   </ul>
   <h3>Old log entries</h3>
   <p>
@@ -217,6 +223,14 @@
     default retention period is 30 days. The assigned worker keeps the checkpoint needed to read the
     retained history. Set <code>delta.enableExpiredLogCleanup</code> to <code>false</code> to keep every
     log entry.
+  </p>
+  <h3>Unused sidecar files</h3>
+  <p>
+    V2 checkpoints keep their lists of data files in sidecar files, in <code
+      >_delta_log/_sidecars/</code
+    >. Once a day, the assigned worker deletes sidecar files that no checkpoint uses. It keeps every
+    sidecar file for at least a day. Set <code>delta.enableExpiredLogCleanup</code> to
+    <code>false</code> to keep them all, along with old log entries.
   </p>
   <h3>Orphan files</h3>
   <p>
@@ -231,9 +245,9 @@
     </li>
   </ul>
   <p>
-    Orphan files include files removed from the table and files left behind by failed writes. The
-    assigned worker never deletes a file whose name, or the name of a folder it is in, starts with
-    <code>_</code> or <code>.</code>, such as the files in <code>_delta_log/</code>.
+    Orphan files include files removed from the table and files left behind by failed writes. A file
+    is not an orphan file if its name, or the name of a folder it is in, starts with <code>_</code>
+    or <code>.</code>, such as the files in <code>_delta_log/</code>.
   </p>
   <h3>Compaction</h3>
   <p>

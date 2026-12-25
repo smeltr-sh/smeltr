@@ -144,21 +144,35 @@ rollback, starts afresh, and one that keeps what it reads reads it all again. A
 Delta or Iceberg table deleted and created again at the same place is a new
 table, and its source starts afresh.
 
-A table a destination maintains is assigned the same way, by the destination
-and the table's location. Every worker writing it lists it while it has the
-table open, and only the assigned worker maintains it. Maintenance has its own
-thread and its own [memory bank](runtime-stages.md#queues-are-the-memory-budget):
+Every Delta table, and every table a destination maintains, is assigned the same
+way, by the destination and the table's location. Every worker writing it lists
+it while it has the table open, and only the assigned worker maintains it.
+Maintenance has its own thread and its own
+[memory bank](runtime-stages.md#queues-are-the-memory-budget):
 
+- Every minute, it writes a Delta table's checkpoint if one is due.
+  `delta.checkpointInterval` sets the number of commits between checkpoints. It
+  does this even when the destination does not maintain the table.
 - Every hour, it expires an Iceberg table's snapshots or cleans a Delta table's
   log, and rewrites a partition's small files once they add up to the table's
   target file size. With them it merges the partition's sorted file clusters that
   are not full.
 - Once a day, it also removes the table's orphan files, and rewrites any
   partition's small files once there are two.
+- Once a day, it also removes a Delta table's sidecars that no checkpoint
+  references, unless the table sets `delta.enableExpiredLogCleanup` to `false`.
 - Once a day, it also rewrites any file, whatever its size, with more than 5% of
   its rows deleted. Until then, each query reads the deleted rows and leaves
   them out. In Iceberg, only deletes that name one data file count, because the
   count comes from the table's metadata.
+
+An Iceberg table or branch can set how old its snapshots may get. When neither
+does, a default age applies, and a default snapshot count shortens it on a
+branch with many commits. Every commit reads the table's metadata, which lists
+every snapshot. With frequent commits, five days of snapshots can make it too
+large for the catalog or for smeltr, and commits then fail. An age or a minimum
+count that the table or branch sets is always followed, so its metadata can
+still grow that large.
 
 A partition's small files are merged in the order they were written. When rows
 arrive in time order, each new file has rows from a short stretch of time, and a
