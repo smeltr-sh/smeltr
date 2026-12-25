@@ -858,14 +858,14 @@ impl Maintain for DeltaMaintainer {
         let mut fit = match read {
             Ok(fit) => fit,
             Err(why) => {
-                tracing::warn!(name: "table_not_maintained", target: "destinations", destination = subject, error = %why, "the table could not be read for its maintenance: the worker tries again at its next run");
+                tracing::warn!(name: "table_not_maintained", target: "destinations", destination = subject, error = %why, "failed to read table for maintenance; will retry on the next run");
                 return;
             }
         };
         if checkpoint::due(&fit.snapshot)
             && let Err(why) = self.checkpoint(&mut fit)
         {
-            tracing::warn!(name: "checkpoint_failed", target: "destinations", destination = subject, error = %why, version = fit.snapshot.version, "a Delta table could not be checkpointed, so its log is read whole until a checkpoint is written: the worker tries again at its next run");
+            tracing::warn!(name: "checkpoint_failed", target: "destinations", destination = subject, error = %why, version = fit.snapshot.version, "failed to checkpoint Delta table; reading full log until a checkpoint is written, will retry on the next run");
         }
         if let Err(why) = compact_commits(&self.log, &mut fit.snapshot) {
             tracing::warn!(name: "commits_not_compacted", target: "destinations", destination = subject, error = %why, "a Delta table's commits could not be compacted, so they are read one by one until its next checkpoint: the worker tries again at its next run");
