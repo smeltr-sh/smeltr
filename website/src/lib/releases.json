@@ -293,8 +293,8 @@
             "prs": [1693]
           },
           {
-            "text": "An Iceberg destination now sorts each file it writes by the table's sort order. This can let a query engine read less when it filters on the first column of the order. Compaction merges sorted files into larger sorted files. It also sorts small files that are not in the table's current sort order. It leaves full-size files as they are until more than 5% of their rows are deleted. To set the order in Trino, use the `sorted_by` table property. Before, the destination ignored the sort order.",
-            "prs": [1737, 1762, 1798]
+            "text": "An Iceberg destination now sorts each file it writes by the table's sort order. This can let a query engine read less when it filters on the first column of the order. Compaction merges sorted files into larger sorted files. When one merge writes several files, their rows are in order from one file to the next, which can let a query engine skip whole files. To let a query engine skip more files, raise the destination's `sorted file cluster size`. Compaction also sorts small files that are not in the table's current sort order. It leaves full-size files as they are until more than 5% of their rows are deleted. To set the order in Trino, use the `sorted_by` table property. Before, the destination ignored the sort order.",
+            "prs": [1737, 1762, 1798, 1869]
           },
           {
             "text": "A pipeline can now set the sort order of the Iceberg tables it writes. Set `__destination.sortOrder` to the columns that most of your queries filter on, the most important first, such as `[\"host\", \"time\"]`. Smeltr sets the order on each table it creates. An existing table gets the order only if evolve schema is on and the table never had one. Before, you had to set the order with another tool.",

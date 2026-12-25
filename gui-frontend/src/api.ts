@@ -836,6 +836,8 @@ export interface TableChanges {
   autoCreate?: boolean;
   evolveSchema?: boolean;
   maintainTable?: boolean;
+  /** How much sorted data one merge takes. If absent, the worker sizes it based on available memory. */
+  sortedFileClusterBytes?: ByteCount;
 }
 
 /** What a destination that writes the route's record type writes of an object's other keys, the keys an open

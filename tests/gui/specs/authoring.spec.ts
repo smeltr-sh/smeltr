@@ -4987,7 +4987,10 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   await expect(dialog.getByRole('switch', { name: 'count distinct values' })).toHaveCount(0);
   const maintain = dialog.getByRole('switch', { name: 'maintain table' });
   await expect(maintain).toBeChecked();
+  const cluster = dialog.getByRole('textbox', { name: /^sorted file cluster size/ });
+  await cluster.fill('8 GiB');
   await maintain.click();
+  await expect(cluster).toHaveCount(0);
   const about = dialog.getByRole('button', { name: 'About maintain table', exact: true });
   await about.click();
   await expect(admin.getByText(/another tool\s+maintains the table/)).toBeVisible();
@@ -5201,13 +5204,42 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
     path: test.info().outputPath('iceberg-count-distinct-values-help.png'),
   });
   await aboutCounts.click();
+  const cluster = dialog.getByRole('textbox', { name: /^sorted file cluster size/ });
+  await expect(cluster).toHaveValue('');
+  await cluster.fill('256 MiB');
+  await expect(dialog.getByText('At least 512 MiB.')).toBeVisible();
+  await cluster.fill('8 GiB');
+  await cluster.blur();
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  // Only table maintenance merges files, so the field goes with the switch, and its value with it.
+  const maintain = dialog.getByRole('switch', { name: 'maintain table' });
+  await maintain.click();
+  await expect(cluster).toHaveCount(0);
+  await maintain.scrollIntoViewIfNeeded();
+  await admin.screenshot({ path: test.info().outputPath('iceberg-maintain-table-off.png') });
+  await maintain.click();
+  await expect(cluster).toHaveValue('');
+  await cluster.fill('8 GiB');
+  await cluster.blur();
+  await cluster.scrollIntoViewIfNeeded();
+  await admin.screenshot({ path: test.info().outputPath('iceberg-sorted-file-cluster-size.png') });
+  const aboutCluster = dialog.getByRole('button', {
+    name: 'About sorted file cluster size',
+    exact: true,
+  });
+  await aboutCluster.click();
+  await expect(admin.getByText(/smaller than this setting when memory runs short/)).toBeVisible();
+  await admin.screenshot({
+    path: test.info().outputPath('iceberg-sorted-file-cluster-size-help.png'),
+  });
+  await aboutCluster.click();
   await dialog.screenshot({ path: test.info().outputPath('iceberg-form.png') });
   // Maintain table turns off once the form looks like S3 Tables, and the admin can turn it back on.
-  const maintain = dialog.getByRole('switch', { name: 'maintain table' });
   await expect(maintain).toBeChecked();
   const warehouse = dialog.getByRole('textbox', { name: /^warehouse/ });
   await warehouse.fill('123456789012:s3tablescatalog/lake');
   await expect(maintain).not.toBeChecked();
+  await expect(cluster).toHaveCount(0);
   const aboutMaintain = dialog.getByRole('button', { name: 'About maintain table', exact: true });
   await aboutMaintain.click();
   await expect(admin.getByRole('link', { name: /^Amazon S3 Tables/ })).toBeVisible();
@@ -5238,6 +5270,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
       formatVersion: 3,
       maintainTable: true,
       countDistinctValues: false,
+      sortedFileClusterBytes: '8 GiB',
     },
   ]);
 });
