@@ -695,13 +695,15 @@ fn struct_fields<'a>(fields: &'a [StructField], out: &mut Vec<&'a StructField>) 
     }
 }
 
-/// The largest id `delta.columnMapping.nested.ids` gives in `schema`; 0 when it gives none.
-pub(crate) fn max_nested_id(schema: &StructType) -> i64 {
+/// The largest id `schema` gives a column, or an array's element or a map's key or value; 0 when it gives none.
+pub(crate) fn max_id(schema: &StructType) -> i64 {
     let mut fields = Vec::new();
     struct_fields(&schema.fields, &mut fields);
-    (fields.iter())
+    let nested = (fields.iter())
         .filter_map(|f| f.metadata.get(NESTED_IDS).and_then(Value::as_object))
-        .flat_map(|ids| ids.values().filter_map(Value::as_i64))
+        .flat_map(|ids| ids.values().filter_map(Value::as_i64));
+    (fields.iter().filter_map(|f| f.column_id()))
+        .chain(nested)
         .max()
         .unwrap_or(0)
 }
@@ -2046,7 +2048,7 @@ mod tests {
             rest.metadata[NESTED_IDS],
             json!({format!("{}.key", rest.physical_name()): 11, format!("{}.value", rest.physical_name()): 12})
         );
-        assert_eq!(max_nested_id(&e.schema), 13);
+        assert_eq!(max_id(&e.schema), 13);
         assert_eq!(not_iceberg(&e.schema), None);
 
         let arrow = physical(crate::io::parquet::Schema::new(&record()).unwrap().named(), &e.schema);
