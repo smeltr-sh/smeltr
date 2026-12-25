@@ -2461,8 +2461,9 @@ export interface PreviewResult {
   verdict?: Verdict;
   /** What compiles but is likely a mistake, each placed at its step as an error is. */
   warnings?: ApiError[];
-  /** What is likely a mistake where the pipeline reaches a Delta destination, placed as `warnings` are. */
-  delta_warnings?: ApiError[];
+  /** Each column that a step names in `__destination.sortOrder`: the step's id, the column, and its type where a Delta
+   * table's files have no lowest or highest value for it. */
+  sort_columns?: [string, string, string | null][];
   /** How many of `warnings` are where the rows break the schemas the pipeline produces. */
   schema_findings?: number;
   /** The fields the schemas the pipeline produces require or recommend and its rows lack. */
@@ -5176,6 +5177,8 @@ export type ConnectionsResponse = {
   iceberg: boolean;
   /** Whether any destination in `downstream` is a Delta one. */
   delta: boolean;
+  /** The destinations in `downstream` that partition the tables they create by a column's own value, by column. */
+  partitionedBy: Record<string, string[]>;
   /** Whether any destination in `downstream` creates Elasticsearch data streams. */
   dataStreams: boolean;
 };
@@ -6030,10 +6033,6 @@ export interface CertificatesDto {
   names: string[];
   /** The name the worker inside this leader reaches it by, where one runs. A supplied certificate covers it. */
   workerName: string | null;
-  /** Set when a certificate reached the leader's disk and its socket refused it.
-   * Everything above is then what the disk holds rather than what a client is
-   * shown, and only a restart closes the gap. */
-  restartRequired: boolean;
   /** Set while the entry above is not what clients are shown: a start could not serve it, so this leader serves
    * its own until a certificate is served again. Says why, and what to do. */
   unserved: string | null;

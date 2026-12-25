@@ -119,4 +119,18 @@ describe('an Iceberg destination', () => {
     expect(aws).toContain('signing service');
     expect(aws).toContain('Set the storage region under Advanced');
   });
+
+  it('warns of the first sort column that partitions its tables without a transform', () => {
+    const shown = (d: Partial<IcebergDestination>) =>
+      render(IcebergFields, {
+        props: { value: { ...iceberg(), ...d } as IcebergDestination },
+      }).body.replace(/<!--.*?-->/g, '');
+    const partitionBy = ['day(time)', 'host', 'http.method'];
+    const warned = (column: string) => new RegExp(`Sort by <code[^>]*>${column}</code> only if`);
+    const both = shown({ partitionBy, sortOrder: ['time', 'http.method', 'host'] });
+    expect(both).toMatch(warned('http.method'));
+    expect(both).not.toMatch(warned('host'));
+    expect(shown({ partitionBy, sortOrder: ['time', 'user'] })).not.toContain('Sort by');
+    expect(shown({ sortOrder: ['host'] })).not.toContain('Sort by');
+  });
 });

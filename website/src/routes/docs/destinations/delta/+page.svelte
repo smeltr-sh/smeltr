@@ -374,6 +374,10 @@
       cannot use those values to skip files.
     </li>
     <li>
+      Do not sort a table by one of its partition columns. Every row in a partition has the same
+      value for that column, so sorting by it does not help a query engine skip files.
+    </li>
+    <li>
       Before you name a sort order for a table that Smeltr will create without
       <code>partitionBy</code>, check every other tool that writes to the table. Each must support
       Delta's <code>clustering</code> and <code>domainMetadata</code> writer features. Smeltr
