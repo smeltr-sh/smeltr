@@ -11,7 +11,6 @@
 //!   W->>S: data files, under the table's root
 //!   W->>S: _delta_log/N+1.json, only where none is: this writer's transaction and the files' adds
 //!   S-->>W: written, taken: read the commits since and commit again, lost: look for it before the next commit
-//!   W->>S: past each delta.checkpointInterval, after its commit: a checkpoint, on the newest in the log
 //! ```
 //!
 //! Each commit carries this writer's transaction, its application a random id per destination start and its version
@@ -370,8 +369,7 @@ struct DeltaCommitter {
     /// Why the files this destination writes do not fit the table as last read: every commit is refused as `Unfit`
     /// until the table is reopened.
     unfit: Option<String>,
-    /// The table as this worker may maintain it (`TableChanges::maintain_table`), listed for this worker's maintenance.
-    /// None when this worker does not maintain the table.
+    /// The table, listed for this worker's maintenance. None before it is listed.
     maintained: Option<Listed>,
     /// How the table's small files are rewritten, once the destination says how it writes files.
     rewrites: Option<Rewrites>,
@@ -442,15 +440,6 @@ impl Committer for DeltaCommitter {
                     self.sequences.reserved(raised);
                 }
                 self.lost.clear();
-                // After the commit is made, so the time a checkpoint takes counts against no retry of the commit. A
-                // checkpoint is maintenance: the log reads without it, so a checkpoint that fails fails no commit. It stays
-                // due, so each commit after tries again until one lands.
-                if checkpoint::due(&self.snapshot)
-                    && let Err(why) = self.checkpoint()
-                {
-                    tracing::warn!(name: "checkpoint_failed", target: "destinations", destination = self.log.subject(), error = %why, version = self.snapshot.version,
-                        "a Delta table could not be checkpointed, so its log is read whole until a checkpoint lands")
-                }
                 Ok(())
             }
             Ok(false) => Err(CommitError::Conflict),
@@ -572,6 +561,8 @@ impl DeltaCommitter {
             generated,
             partitions,
         } = evolved(&log, &mut snapshot, record, other_keys, &arrow, changes)?;
+        // Only the maintenance of the table reads them, from a snapshot of its own.
+        snapshot.since.let_go();
         let defaulted = schema::defaulted(&arrow, &schema);
         let written = files(&arrow, &schema, &defaulted);
         let sequences = Arc::new(Sequences::new(generated, log.clone()));
@@ -610,15 +601,14 @@ impl DeltaCommitter {
         self.list()
     }
 
-    /// Lists the table for this worker to maintain, when the destination maintains it.
+    /// Lists the table for this worker to maintain.
     fn list(&mut self) -> Result<(), String> {
-        if !self.changes.maintain_table {
-            return Ok(());
-        }
         let maintainer = DeltaMaintainer {
             log: self.log.clone(),
             root: self.root.clone(),
             rewrites: self.rewrites.clone(),
+            maintain_table: self.changes.maintain_table,
+            kept: None,
         };
         let key = TableKey {
             destination: self.log.subject().to_string(),
@@ -709,17 +699,6 @@ impl DeltaCommitter {
         Ok(self.file_schema()?)
     }
 
-    /// Checkpoints the table at this version, on the newest checkpoint before it, unless another writer has one at it
-    /// or after, or one since the version that was due.
-    fn checkpoint(&mut self) -> Result<(), String> {
-        if !self.snapshot.rebase(&self.log)? || !checkpoint::due(&self.snapshot) {
-            return Ok(());
-        }
-        let written = checkpoint::write(&self.log, &self.snapshot)?;
-        self.snapshot.checkpointed(written);
-        Ok(())
-    }
-
     /// Whether a lost commit is in the log as last read.
     fn landed(&mut self) -> bool {
         let ours = self.snapshot.our_version();
@@ -803,12 +782,16 @@ fn add_lines<'a>(
     Ok(lines)
 }
 
-/// The table as this worker maintains it (`TableChanges::maintain_table`). It keeps nothing the destination's writes
-/// read: each run reads the table as it is then.
+/// The table as this worker maintains it. It shares nothing with the destination's writes: it reads the table itself.
 struct DeltaMaintainer {
     log: Log,
     root: Location,
     rewrites: Option<Rewrites>,
+    /// Whether it does more than write checkpoints (`TableChanges::maintain_table`).
+    maintain_table: bool,
+    /// The table as the last run left it, without its file actions, so a run that finds no checkpoint due reads only
+    /// the commits since.
+    kept: Option<Fit>,
 }
 
 /// The table as a run of maintenance read it, which this writer supports (`fits`). Each step that deletes or rewrites
@@ -845,29 +828,63 @@ impl DeltaMaintainer {
     fn read(&self) -> Result<Fit, String> {
         Fit::of(Snapshot::load(&self.log, &uuid())?.ok_or("the table is gone")?)
     }
+
+    /// Writes the checkpoint of the table's newest version, unless `fit`, read again, shows that another writer wrote
+    /// the one that was due.
+    fn checkpoint(&self, fit: &mut Fit) -> Result<(), String> {
+        *fit = self.read()?;
+        if checkpoint::due(&fit.snapshot) {
+            fit.snapshot.checkpoint = Some(checkpoint::write(&self.log, &fit.snapshot)?);
+            // They are in the checkpoint now.
+            fit.snapshot.since.let_go();
+        }
+        Ok(())
+    }
 }
 
 impl Maintain for DeltaMaintainer {
     fn maintain(&mut self, maintenance: Maintenance, memory: &Arc<MemoryAccount>) {
         self.log.charge_to(memory);
         let subject = self.log.subject().to_string();
-        let mut fit = match self.read() {
+        let kept = self.kept.take().filter(|_| maintenance == Maintenance::EveryMinute);
+        let read = match kept {
+            Some(mut fit) => fit.advance(&self.log).map(|()| fit),
+            None => self.read(),
+        };
+        let mut fit = match read {
             Ok(fit) => fit,
             Err(why) => {
-                tracing::warn!(name: "table_not_maintained", target: "destinations", destination = subject, error = %why, "the table could not be read for its maintenance: the worker tries again in an hour");
+                tracing::warn!(name: "table_not_maintained", target: "destinations", destination = subject, error = %why, "the table could not be read for its maintenance: the worker tries again at its next run");
                 return;
             }
         };
-        if let Err(why) = checkpoint::clean(&self.log, &fit, now_millis()) {
+        if checkpoint::due(&fit.snapshot)
+            && let Err(why) = self.checkpoint(&mut fit)
+        {
+            tracing::warn!(name: "checkpoint_failed", target: "destinations", destination = subject, error = %why, version = fit.snapshot.version, "a Delta table could not be checkpointed, so its log is read whole until a checkpoint lands: the worker tries again at its next run");
+        }
+        if self.maintain_table && maintenance != Maintenance::EveryMinute {
+            self.clean_and_compact(&mut fit, maintenance);
+        }
+        fit.snapshot.since.let_go();
+        self.kept = Some(fit);
+    }
+}
+
+impl DeltaMaintainer {
+    /// Does all that `maintenance` does besides writing a checkpoint. It logs what it leaves undone.
+    fn clean_and_compact(&self, fit: &mut Fit, maintenance: Maintenance) {
+        let subject = self.log.subject();
+        if let Err(why) = checkpoint::clean(&self.log, fit, now_millis()) {
             tracing::warn!(name: "log_not_cleaned", target: "destinations", destination = subject, error = %why, "the table's expired log entries could not be deleted: the worker tries again in an hour");
         }
         if maintenance == Maintenance::Daily
             && let Err(why) =
-                checkpoint::sweep(&self.log, &self.root, &fit).and(checkpoint::sweep_sidecars(&self.log, &fit))
+                checkpoint::sweep(&self.log, &self.root, fit).and(checkpoint::sweep_sidecars(&self.log, fit))
         {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = subject, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
         }
-        if let Err(why) = self.compact(&mut fit, maintenance) {
+        if let Err(why) = self.compact(fit, maintenance) {
             tracing::warn!(name: "files_not_compacted", target: "destinations", destination = subject, error = %why, "the table's files could not all be compacted");
         }
     }
@@ -2105,7 +2122,7 @@ mod tests {
         for value in ["x", "y"] {
             committer.commit(&[written(&table, &committer, &[value])]).unwrap();
         }
-        (committer.snapshot).checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
         let why = compact(&committer, Maintenance::Daily).unwrap_err();
         assert!(
             why.contains("column a changed type in a way Delta does not allow"),
@@ -3163,46 +3180,77 @@ mod tests {
         assert_eq!(adds(&table.commit(5).unwrap()).len(), 1);
     }
 
-    #[test]
-    fn a_commit_that_lands_on_a_due_version_is_followed_by_its_checkpoint() {
+    /// A table with a checkpoint due every other commit, open to write records of one text `a`, and the versions of its
+    /// checkpoints.
+    fn checkpointed_every_other() -> (Table, DeltaCommitter, impl Fn(&Table) -> Vec<i64>) {
         let table = Table::new();
         let record = st(&[("a", DataType::Str)]);
-        let first = table.open(&record, &[]).unwrap();
-        let mut meta = first.snapshot.metadata.clone();
+        let mut meta = table.open(&record, &[]).unwrap().snapshot.metadata.clone();
         meta.configuration.insert("delta.checkpointInterval".into(), "2".into());
         table.put(1, &[json!({"metaData": meta})]);
-        let mut committer = table.open(&record, &[]).unwrap();
+        let committer = table.open(&record, &[]).unwrap();
         let checkpoints = |table: &Table| {
-            (table.names().into_iter())
-                .filter(|n| n.contains(".checkpoint."))
-                .collect::<Vec<_>>()
+            (table.names().iter())
+                .filter_map(|name| name.strip_suffix(".checkpoint.parquet")?.parse().ok())
+                .collect()
         };
-
-        committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
-        assert!(table.commit(2).is_some());
-        let written = checkpoints(&table);
-        assert_eq!(written, ["00000000000000000002.checkpoint.parquet"]);
-        assert!(table.names().contains(&"_last_checkpoint".to_string()));
+        (table, committer, checkpoints)
     }
 
     #[test]
-    fn a_due_version_another_commit_took_is_checkpointed_by_this_writers_next() {
-        let table = Table::new();
-        let record = st(&[("a", DataType::Str)]);
-        let first = table.open(&record, &[]).unwrap();
-        let mut meta = first.snapshot.metadata.clone();
-        meta.configuration.insert("delta.checkpointInterval".into(), "2".into());
-        table.put(1, &[json!({"metaData": meta})]);
-        // Version 2 writes no file, as a reservation of identity values does.
-        table.put(2, &[json!({"metaData": meta})]);
-        let mut committer = table.open(&record, &[]).unwrap();
+    fn the_assigned_worker_writes_a_due_checkpoint_within_a_minute_and_no_commit_does() {
+        let (table, mut committer, checkpoints) = checkpointed_every_other();
+        let memory = crate::memory_bank::ample();
+        let mut maintainer = maintainer(&committer);
+        // The table is assigned for its checkpoints even when the destination does not maintain it.
+        maintainer.maintain_table = false;
+        let commit = |committer: &mut DeltaCommitter| {
+            committer.commit(&[file(committer, &[], &[], None)]).unwrap();
+            assert!(
+                committer.snapshot.since.actions.is_empty(),
+                "a commit's actions are held"
+            );
+        };
 
+        commit(&mut committer);
+        commit(&mut committer);
+        assert_eq!(checkpoints(&table), [0; 0]);
+        maintainer.maintain(Maintenance::EveryMinute, &memory);
+        assert_eq!(
+            checkpoints(&table),
+            [3],
+            "a due version is passed, and the newest is checkpointed"
+        );
+        maintainer.maintain(Maintenance::EveryMinute, &memory);
+        assert_eq!(checkpoints(&table), [3], "none is due");
+
+        commit(&mut committer);
+        maintainer.maintain(Maintenance::EveryMinute, &memory);
+        assert_eq!(checkpoints(&table), [3, 4]);
+
+        commit(&mut committer);
+        commit(&mut committer);
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        commit(&mut committer);
+        maintainer.maintain(Maintenance::EveryMinute, &memory);
+        assert_eq!(checkpoints(&table), [3, 4, 6], "another writer wrote the one due");
+    }
+
+    #[test]
+    fn a_checkpoint_that_fails_is_tried_again_a_minute_later() {
+        let (table, mut committer, checkpoints) = checkpointed_every_other();
+        let memory = crate::memory_bank::ample();
+        let mut maintainer = maintainer(&committer);
         committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
-        assert!(table.commit(3).is_some());
-        let written: Vec<String> = (table.names().into_iter())
-            .filter(|n| n.contains(".checkpoint."))
-            .collect();
-        assert_eq!(written, ["00000000000000000003.checkpoint.parquet"]);
+        let refuse = &table.store.refuse_overwrites;
+
+        refuse.store(true, std::sync::atomic::Ordering::Relaxed);
+        maintainer.maintain(Maintenance::EveryMinute, &memory);
+        assert_eq!(checkpoints(&table), [0; 0]);
+
+        refuse.store(false, std::sync::atomic::Ordering::Relaxed);
+        maintainer.maintain(Maintenance::EveryMinute, &memory);
+        assert_eq!(checkpoints(&table), [2]);
     }
 
     #[test]
@@ -3261,11 +3309,17 @@ mod tests {
                     .unwrap();
             };
             let left = |key: &str| table.runtime.block_on(table.store.inner.head(&Path::from(key))).is_ok();
+            // Every table here has one location, whose daily run is due once. A table that keeps its orphan files is run
+            // whether or not one is due.
+            let maintain = || match maintain_table {
+                true => crate::io::table::maintain_assigned(&crate::memory_bank::ample()),
+                false => crate::io::table::maintain_now(Maintenance::Daily, &crate::memory_bank::ample()),
+            };
             put("tbl/first.parquet");
             committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
-            crate::io::table::maintain_assigned(&crate::memory_bank::ample());
+            maintain();
             put("tbl/second.parquet");
-            crate::io::table::maintain_assigned(&crate::memory_bank::ample());
+            maintain();
             (left("tbl/first.parquet"), left("tbl/second.parquet"))
         };
 
@@ -3328,7 +3382,7 @@ mod tests {
             let file = written(&table, &committer, &[value]);
             committer.commit(&[file]).unwrap();
         }
-        (committer.snapshot).checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
         let version = committer.snapshot.version;
         let mut full = maintainer(&committer);
         full.log.charge_to(&crate::memory_bank::MemoryBank::new(0).open(0));
@@ -3350,6 +3404,8 @@ mod tests {
             log: committer.log.clone(),
             root: committer.root.clone(),
             rewrites: committer.rewrites.clone(),
+            maintain_table: true,
+            kept: None,
         }
     }
 
@@ -3439,9 +3495,7 @@ mod tests {
         add["deletionVector"] = json!({"storageType": "p", "pathOrInlineDv": "s3://b/tbl/dv.bin", "offset": 1, "sizeInBytes": vector.len(), "cardinality": 6});
         table.put(version + 1, &[json!({"remove": remove}), json!({"add": add})]);
         committer.advance().unwrap();
-        committer
-            .snapshot
-            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
 
         assert_eq!(
             compact(&committer, Maintenance::Hourly),
@@ -3499,9 +3553,7 @@ mod tests {
             let file = written(&table, &committer, &[value]);
             committer.commit(&[file]).unwrap();
         }
-        committer
-            .snapshot
-            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
 
         for (version, data_change) in [(1, true), (2, true), (3, false)] {
@@ -3551,7 +3603,6 @@ mod tests {
         }
         let checkpoint = checkpoint::write(&committer.log, &committer.snapshot).unwrap();
         let checkpointed = format!("_delta_log/{}", checkpoint.files[0].name);
-        committer.snapshot.checkpointed(checkpoint);
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
         let actions = table.commit(3).unwrap();
         let compacted = adds(&actions)[0]["path"].as_str().unwrap();
@@ -3610,9 +3661,7 @@ mod tests {
             );
             committer.advance().unwrap();
         }
-        committer
-            .snapshot
-            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
 
         let version = committer.snapshot.version;
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
@@ -3630,9 +3679,7 @@ mod tests {
             let file = written(&table, &committer, values);
             committer.commit(std::slice::from_ref(&file)).unwrap();
         }
-        committer
-            .snapshot
-            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
 
         let maintainer = maintainer(&committer);
         let fit = maintainer.read().unwrap();
@@ -3680,9 +3727,7 @@ mod tests {
             table.put(committer.snapshot.version + 1, &[json!({ "add": add })]);
             committer.advance().unwrap();
         }
-        committer
-            .snapshot
-            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
 
         let version = committer.snapshot.version;
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
@@ -3724,9 +3769,7 @@ mod tests {
             let files = [written_batch(&table, &committer, Some("a"), &row)];
             committer.commit(&files).unwrap();
         }
-        committer
-            .snapshot
-            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
 
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
         let actions = table.commit(3).unwrap();
@@ -3790,9 +3833,7 @@ mod tests {
         table.put(committer.snapshot.version + 2, &[json!({ "add": add })]);
         committer.advance().unwrap();
         assert_eq!(committer.unfit, None);
-        committer
-            .snapshot
-            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
 
         let version = committer.snapshot.version;
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
@@ -3858,9 +3899,7 @@ mod tests {
             table.put(committer.snapshot.version + 1, &[json!({ "add": add })]);
             committer.advance().unwrap();
         }
-        committer
-            .snapshot
-            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
 
         let version = committer.snapshot.version;
         let failed = compact(&committer, Maintenance::Daily).unwrap_err();
@@ -3888,9 +3927,7 @@ mod tests {
             table.put(committer.snapshot.version + 1, &[json!({ "add": add })]);
             committer.advance().unwrap();
         }
-        committer
-            .snapshot
-            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
 
         let version = committer.snapshot.version;
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
@@ -3939,9 +3976,7 @@ mod tests {
         for file in &files {
             committer.commit(std::slice::from_ref(file)).unwrap();
         }
-        committer
-            .snapshot
-            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
         let version = committer.snapshot.version;
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
         let actions = table.commit(version + 1).unwrap();
@@ -4029,7 +4064,7 @@ mod tests {
                     .commit(&[written_batch(&table, &committer, None, &batch)])
                     .unwrap();
             }
-            (committer.snapshot).checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+            checkpoint::write(&committer.log, &committer.snapshot).unwrap();
             let version = committer.snapshot.version;
             let compacted = compact(&committer, Maintenance::Daily);
             if !ids {
@@ -4082,9 +4117,7 @@ mod tests {
         for file in &files {
             committer.commit(std::slice::from_ref(file)).unwrap();
         }
-        committer
-            .snapshot
-            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
         // Gone from the store, as when another tool deleted it.
         let gone = Path::from(files[0].path.as_str());
         table.runtime.block_on(table.store.inner.delete(&gone)).unwrap();
@@ -4148,9 +4181,7 @@ mod tests {
         }
         table.put(version + 1, &lines);
         committer.advance().unwrap();
-        committer
-            .snapshot
-            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
 
         assert_eq!(compact(&committer, Maintenance::Hourly), Ok(0), "not due yet");
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
@@ -4195,9 +4226,7 @@ mod tests {
             options: crate::io::settings::Compression::Snappy.into(),
             file_bytes: files[0].size_bytes as usize * 8 / 5,
         });
-        committer
-            .snapshot
-            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
         let version = committer.snapshot.version;
 
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(2));
@@ -4232,9 +4261,7 @@ mod tests {
             options: crate::io::settings::Compression::Snappy.into(),
             file_bytes: 2 * size as usize,
         });
-        committer
-            .snapshot
-            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
         let version = committer.snapshot.version;
 
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(5));
@@ -4262,9 +4289,7 @@ mod tests {
             options: crate::io::settings::Compression::Snappy.into(),
             file_bytes: 2 * files[0].size_bytes as usize,
         });
-        committer
-            .snapshot
-            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
         let version = committer.snapshot.version;
 
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(2));
@@ -4291,9 +4316,7 @@ mod tests {
         let files = [("a", "x"), ("a", "y"), ("b", "x"), ("b", "y"), ("c", "x"), ("c", "y")]
             .map(|(p, v)| written_in(&table, &committer, Some(p), &[v]));
         committer.commit(&files).unwrap();
-        committer
-            .snapshot
-            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
         let version = committer.snapshot.version;
         let maintainer = maintainer(&committer);
         let mut fit = maintainer.read().unwrap();
@@ -4327,9 +4350,7 @@ mod tests {
         for file in &files {
             committer.commit(std::slice::from_ref(file)).unwrap();
         }
-        committer
-            .snapshot
-            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
         // Another writer removes the first file after the checkpoint.
         let version = committer.snapshot.version;
         let add = add(&committer, &files[0], 0).unwrap();
@@ -4356,9 +4377,7 @@ mod tests {
         for file in &files {
             committer.commit(std::slice::from_ref(file)).unwrap();
         }
-        committer
-            .snapshot
-            .checkpointed(checkpoint::write(&committer.log, &committer.snapshot).unwrap());
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
         let maintainer = maintainer(&committer);
         let mut fit = maintainer.read().unwrap();
 
@@ -4376,27 +4395,6 @@ mod tests {
         assert_eq!(table.commit(deleted + 1), None);
         // The next run starts from the later checkpoint, which has one file left.
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(0));
-    }
-
-    #[test]
-    fn a_checkpoint_that_fails_fails_no_commit() {
-        let table = Table::new();
-        let record = st(&[("a", DataType::Str)]);
-        let first = table.open(&record, &[]).unwrap();
-        let mut meta = first.snapshot.metadata.clone();
-        meta.configuration.insert("delta.checkpointInterval".into(), "2".into());
-        table.put(1, &[json!({"metaData": meta})]);
-        let mut committer = table.open(&record, &[]).unwrap();
-        (table.store.refuse_overwrites).store(true, std::sync::atomic::Ordering::Relaxed);
-
-        committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
-        assert!(
-            table.commit(2).is_some(),
-            "the commit lands before its checkpoint is tried"
-        );
-        assert!(!table.names().iter().any(|n| n.contains(".checkpoint.")));
-        committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
-        assert!(table.commit(3).is_some(), "the next commit lands too");
     }
 
     #[test]
@@ -4435,7 +4433,7 @@ mod tests {
         assert_eq!(first_action(3), json!(ahead + 2));
 
         // Read from a checkpoint at its last version, the table still knows that commit's timestamp.
-        committer.checkpoint().unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
         let mut again = table.open(&wider, &[]).unwrap();
         assert_eq!(again.snapshot.version, 3);
         again.commit(&[file(&again, &[], &[], None)]).unwrap();

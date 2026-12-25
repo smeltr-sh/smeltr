@@ -1,8 +1,8 @@
 //! Checkpoints: the table's state at one version, in a Parquet file, with the file actions of a V2 checkpoint in
 //! sidecars.
 //!
-//! Once a multiple of `delta.checkpointInterval` has passed since the newest checkpoint, whichever writer commits next
-//! checkpoints its version, from the newest checkpoint in the log before it:
+//! Once the table has reached a version that is a multiple of `delta.checkpointInterval` since its newest checkpoint,
+//! the table's assigned worker checkpoints the newest version, from the newest checkpoint in the log before it:
 //!
 //! ```mermaid
 //! flowchart LR
@@ -77,15 +77,14 @@ const ROW_GROUP_BYTES: usize = 32 * 1024 * 1024;
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// Whether `snapshot` is one to checkpoint: a multiple of the table's interval has passed since its newest
-/// checkpoint. Every commit counts, so a due version taken by another writer, or by a commit that writes no file, is
-/// checkpointed by this writer's next.
+/// Whether `snapshot` is due for a checkpoint: the table has reached a version that is a multiple of its interval since
+/// its newest checkpoint. The interval is 100 commits when the table sets none. Every writer's commit counts.
 pub(crate) fn due(snapshot: &Snapshot) -> bool {
     let interval = (snapshot.metadata)
         .property("delta.checkpointInterval")
         .and_then(|v| v.trim().parse::<i64>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(10);
+        .unwrap_or(100);
     let since = snapshot.checkpoint.as_ref().map_or(0, |c| c.version);
     snapshot.version / interval > since / interval
 }
@@ -106,8 +105,8 @@ pub(super) fn write_split(log: &Log, snapshot: &Snapshot, group_bytes: usize) ->
         Err(_) => i64::MIN,
     };
     let (mut touched, mut held, mut at) = (HashMap::new(), log.grant(), 0);
-    each_since(log, snapshot, |f, ours| {
-        if !ours && touched.insert(f.key.clone(), at).is_none() {
+    each_since(log, snapshot, |f| {
+        if touched.insert(f.key.clone(), at).is_none() {
             held.take_more(f.key.len() + size_of::<(String, usize)>())?;
         }
         at += 1;
@@ -305,7 +304,7 @@ pub(crate) fn sweep(log: &Log, root: &Location, fit: &Fit) -> Result<usize, Stri
         }
         Ok(())
     })?;
-    each_since(log, snapshot, |action, _| {
+    each_since(log, snapshot, |action| {
         let names: Names =
             serde_json::from_str(action.json.get()).map_err(|e| format!("a file action in the log: {e}"))?;
         reach(names)
@@ -861,7 +860,7 @@ fn write_since(
     mut write: impl FnMut(&RecordBatch) -> Result<(), String>,
 ) -> Result<(), String> {
     let (mut rows, mut at) = (Rows::default(), 0);
-    each_since(log, snapshot, |f, _| {
+    each_since(log, snapshot, |f| {
         if keep.keeps(&f.key, f.deleted, Some(at)) {
             rows.push_file(f);
             if rows.len() == table::ROWS_PER_BATCH {
@@ -1294,10 +1293,10 @@ pub(crate) mod tests {
             due(&snapshot)
         };
         assert!(!due_at(&[], None, 0));
-        assert!(!due_at(&[], None, 9));
-        assert!(due_at(&[], None, 10));
-        assert!(!due_at(&[], Some(10), 19));
-        assert!(due_at(&[], Some(10), 20));
+        assert!(!due_at(&[], None, 99));
+        assert!(due_at(&[], None, 100));
+        assert!(!due_at(&[], Some(100), 199));
+        assert!(due_at(&[], Some(100), 200));
         let three = [("delta.checkpointInterval", "3")];
         assert!(!due_at(&three, None, 2));
         assert!(due_at(&three, None, 3));
@@ -1306,7 +1305,7 @@ pub(crate) mod tests {
         assert!(due_at(&three, None, 4));
         assert!(due_at(&[("delta.checkpointInterval", "1")], None, 1));
         let nonsense = [("delta.checkpointInterval", "0")];
-        assert!(due_at(&nonsense, None, 10));
+        assert!(due_at(&nonsense, None, 100));
         assert!(!due_at(&nonsense, None, 3));
     }
 
@@ -1457,7 +1456,7 @@ pub(crate) mod tests {
         let log = on(&store, crate::memory_bank::MemoryBank::new(room).open(room));
         let mut read = 0;
 
-        each_since(&log, &spilled, |_, _| {
+        each_since(&log, &spilled, |_| {
             read += 1;
             Ok(())
         })
@@ -2030,7 +2029,8 @@ pub(crate) mod tests {
                     "{case}"
                 );
 
-                snapshot.checkpointed(checkpoint);
+                snapshot.checkpoint = Some(checkpoint);
+                snapshot.since.let_go();
                 let mut live = Vec::new();
                 for_each_live(&log, &snapshot, |file, add| {
                     live.push((file.path, held(&add["stats"])));
@@ -2056,8 +2056,12 @@ pub(crate) mod tests {
         undated["add"]["partitionValues"]["col-day"] = json!("someday");
         let stats = typed_statistics();
         let config = [("delta.checkpoint.writeStatsAsStruct", "true")];
-        let [cut_short, half_a_character] = [r#"{"numRecords":3"#, r#"{"numRecords":3,"note":"\ud800"}"#].map(|text| {
-            let mut no_json = add_with("no json", None);
+        let [cut_short, half_a_character] = [
+            ("cut short", r#"{"numRecords":3"#),
+            ("half a character", r#"{"numRecords":3,"note":"\ud800"}"#),
+        ]
+        .map(|(path, text)| {
+            let mut no_json = add_with(path, None);
             no_json["add"]["stats"] = json!(text);
             no_json
         });
@@ -2136,7 +2140,7 @@ pub(crate) mod tests {
             let adds: ArrayRef = Arc::new(StructArray::try_from(adds).unwrap());
             let theirs = RecordBatch::try_from_iter([("add", adds)]).unwrap();
             let mut snapshot = load(&log);
-            snapshot.checkpointed(Checkpoint {
+            snapshot.checkpoint = Some(Checkpoint {
                 version: 0,
                 files: vec![put_batch(&log, "theirs.parquet", &theirs)],
                 sidecars: Vec::new(),
@@ -2206,24 +2210,6 @@ pub(crate) mod tests {
 
         let last: Value = serde_json::from_slice(&log.get("_last_checkpoint").unwrap().unwrap().0).unwrap();
         assert_eq!(last["version"], 2);
-    }
-
-    #[test]
-    fn a_snapshot_rebases_on_another_writers_newer_checkpoint_and_not_past_its_own_version() {
-        let (_, log) = table();
-        create(&log, &[], &["a0"]);
-        let mut mine = load(&log);
-        ours(&log, 1, &["a1"]);
-        let theirs = write(&log, &load(&log)).unwrap();
-        ours(&log, 2, &["a2"]);
-        mine.advance(&log).unwrap();
-
-        assert!(mine.rebase(&log).unwrap());
-        assert_eq!(mine.checkpoint.as_ref().unwrap().files[0].name, theirs.files[0].name);
-        assert_eq!((mine.version, mine.since.actions.len()), (2, 1));
-        let mut same = load(&log);
-        write(&log, &mine).unwrap();
-        assert!(!same.rebase(&log).unwrap());
     }
 
     #[test]

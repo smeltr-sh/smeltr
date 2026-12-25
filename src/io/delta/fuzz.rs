@@ -1744,14 +1744,10 @@ fn run(seed: u64) -> Result<(), String> {
 }
 
 impl Run {
-    /// Runs maintenance on the table once, as the assigned worker does every hour and every day.
+    /// Runs maintenance on the table once, as the assigned worker does every day, every hour and every minute.
     fn maintain(&mut self) -> Result<(), String> {
         let before = self.latest();
-        let maintenance = if self.rng.chance(2) {
-            Maintenance::Daily
-        } else {
-            Maintenance::Hourly
-        };
+        let maintenance = *(self.rng).pick(&[Maintenance::Daily, Maintenance::Hourly, Maintenance::EveryMinute]);
         crate::io::table::maintain_now(maintenance, &crate::memory_bank::ample());
         self.harvest()?;
         if self.latest() > before {
