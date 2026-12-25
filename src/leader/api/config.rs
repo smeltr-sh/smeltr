@@ -1268,7 +1268,7 @@ impl Writing {
         let replaced = |path: &str| path != "system.json" && edits.iter().any(|edit| edit.path == path);
         match old.unreadable.iter().find(|(path, _)| replaced(path)) {
             Some((path, why)) => Err(Refusal::invalid(format!(
-                "Repair or delete {}/{path} first. This save would replace it, and it cannot be read: {why}",
+                "Repair or delete {}/{path} first; saving would overwrite the unreadable file: {why}.",
                 self.prefix
             ))),
             None => Ok(edits),
@@ -3666,7 +3666,9 @@ mod tests {
             assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {refused:?}");
             let said = &refused.errors[0].message;
             assert!(
-                said.starts_with(&format!("Repair or delete groups/west/{path} first.")),
+                said.starts_with(&format!(
+                    "Repair or delete groups/west/{path} first; saving would overwrite the unreadable file: "
+                )),
                 "{said}"
             );
             let reading = Reading::open_in(&data, "work", "west").unwrap();
@@ -4210,7 +4212,9 @@ mod tests {
         refused_and_unwritten(&data, &before, &response);
         let said = &response.errors[0].message;
         assert!(
-            said.starts_with("Repair or delete groups/west/sources.json first."),
+            said.starts_with(
+                "Repair or delete groups/west/sources.json first; saving would overwrite the unreadable file: "
+            ),
             "{said}"
         );
         std::fs::remove_dir_all(&data).ok();
