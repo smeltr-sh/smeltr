@@ -164,10 +164,9 @@
   /** Holding the step's head picks it up, to drag it elsewhere. */
   const handle = moves.holds(() => (readOnly ? null : step));
   let stepErrors = $derived(errorsByStep.get(step) ?? []);
-  /** The plain messages every field's `errors` prop takes -- the substring
-   * heuristic's fallback, kept for every error `assignmentIndex` cannot
-   * place any more precisely than "somewhere in this step". */
-  let stepErrorMessages = $derived(stepErrors.map((e) => e.message));
+  /** Every compile error of this step, each message once. The step lists them, and a field marks the first one that
+   * quotes a name in the field. */
+  let stepErrorMessages = $derived([...new Set(stepErrors.map((e) => e.message))]);
   /** The step's first error the compiler places in its setting `field`, with where in the text it is. */
   const placedIn = (field: string) => stepErrors.find((e) => e.field === field && e.span);
   let stepWarningMessages = $derived([
@@ -184,9 +183,6 @@
     if (!(from instanceof HTMLInputElement || from instanceof HTMLTextAreaElement)) return;
     unfinished?.left(row, from.closest('.target-field') ? 'target' : 'expr');
   }
-  /** Every compile error of this step, written once in its list. The boxes
-   * only mark where. */
-  let listedErrors = $derived([...new Set(stepErrorMessages)]);
   function removeAssignment(i: number) {
     for (const e of stepErrors) {
       const row = rowOf(e);
@@ -199,9 +195,6 @@
   // A broken step stays bright: its error is what to read.
   let stepCounts = $derived(counts.get(step));
   let notRun = $derived(ran !== null && !ran.has(step) && stepErrors.length === 0);
-  function togglePause() {
-    onPause(isPausedAt ? null : step);
-  }
 
   // Open/closed is a per-step preference, remembered across reloads by the
   // step's own id; a step never seen before opens closed, except one just
@@ -211,18 +204,20 @@
   // card is always open, so it reads no preference.
   // svelte-ignore state_referenced_locally
   let expanded = $state(step.type !== 'if' ? loadExpanded(step.id) : true);
+  /** The compile errors the step had when it was last closed by hand. */
+  let closedOn: string[] = [];
   let patternDefinitionsOpen = $state(false);
 
   function setExpanded(value: boolean) {
     expanded = value;
+    if (!value) closedOn = stepErrorMessages;
     saveExpanded(step.id, value);
   }
 
-  // A step with a compile error is shown expanded, so the error is visible.
-  // This does not overwrite the remembered preference -- it is a temporary
-  // override for as long as the error stands.
+  // A step opens on a compile error that it did not have when it was last
+  // closed by hand. This does not overwrite the remembered preference.
   $effect(() => {
-    if (stepErrors.length > 0) expanded = true;
+    if (stepErrorMessages.some((m) => !closedOn.includes(m))) expanded = true;
   });
 
   $effect(() => {
@@ -474,9 +469,9 @@
 {/snippet}
 
 {#snippet stepErrorList()}
-  {#if listedErrors.length > 0 || stepWarningMessages.length > 0}
-    <div class="step-errors callout {listedErrors.length > 0 ? 'error' : 'warn'}">
-      {#each listedErrors as message}
+  {#if stepErrorMessages.length > 0 || stepWarningMessages.length > 0}
+    <div class="step-errors callout {stepErrorMessages.length > 0 ? 'error' : 'warn'}">
+      {#each stepErrorMessages as message}
         {@render stepMessage(message, false)}
       {/each}
       {#each stepWarningMessages as message}
@@ -612,7 +607,7 @@
       type="button"
       class="icon"
       class:active={isPausedAt}
-      onclick={togglePause}
+      onclick={() => onPause(isPausedAt ? null : step)}
       aria-label={isPausedAt ? 'Show the whole pipeline' : 'Pause the records after this step'}
       title={isPausedAt ? 'Show the whole pipeline' : 'Pause the records after this step'}
       >{isPausedAt ? '●︎' : '◎︎'}</button
