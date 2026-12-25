@@ -24,8 +24,8 @@ use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
 use serde_json::{Value, json};
 
 use super::{
-    Added, DeltaMaintainer, Fit, add_action, add_lines, clustering_columns, fits, high_water_mark, shredding,
-    size_bytes,
+    Added, DeltaMaintainer, Fit, add_action, add_lines, clustering_columns, fits, high_water_mark,
+    leaves_out_partitions, options, shredding, size_bytes,
 };
 use crate::core::time::now_millis;
 use crate::io::compact::{self, By, Cluster, Inherited, Rewrite, Rewritten, RowOrder};
@@ -167,6 +167,11 @@ impl DeltaMaintainer {
         for name in [&row_id, &row_version].into_iter().flatten() {
             fields.push(Field::new(name, Arrow::Int64, true));
         }
+        let is_kept = |field: &Field| !values.contains_key(field.name());
+        // A Parquet file with no column has no rows.
+        if leaves_out_partitions(&fit.snapshot) && fields.iter().any(is_kept) {
+            fields.retain(is_kept);
+        }
         let schema = Arc::new(ArrowSchema::new(fields));
         let at = |name: &Option<String>| name.as_ref().and_then(|n| schema.index_of(n).ok());
         let (id_at, version_at) = (at(&row_id), at(&row_version));
@@ -202,7 +207,7 @@ impl DeltaMaintainer {
             cluster_bytes,
             subject: self.log.subject(),
         };
-        let options = self.config.compression.into();
+        let options = options(metadata, self.config.compression, None).build();
         let shredding = shredding(&fit.snapshot, &self.log, &options);
         let writer = || FileWriter::of_table(schema.clone(), &options, &[], shredding, ROW_GROUPS);
         rewrite.write(inputs, writer, |written| {

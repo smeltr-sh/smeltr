@@ -59,6 +59,18 @@
             "prs": [1706, 1968]
           },
           {
+            "text": "If you have a Delta destination, check before you upgrade that every tool that reads its table can read checkpoints compressed with zstd. If one cannot, set `delta.parquet.compression.codec` to `snappy` on the table. New data files then use snappy too. New checkpoints now have the same codec as the table's new data files, which is zstd by default. Before, every checkpoint used snappy.",
+            "prs": []
+          },
+          {
+            "text": "If a Delta table sets `delta.parquet.format.version`, check the value before you upgrade. If it is neither `1.0.0` nor a version 2, such as `2.12.0`, correct or remove it. The destination now refuses a table with any other value. If it is a version 2, check that every tool that reads the table supports version 2 data pages, because new files now use them. Before, the destination ignored the property.",
+            "prs": []
+          },
+          {
+            "text": "If a Delta table sets `delta.parquet.compression.codec` or `delta.writePartitionColumnsToParquet`, check before you upgrade that every tool that reads the table can read files written that way. The destination now follows both properties. Before, it ignored them.",
+            "prs": []
+          },
+          {
             "text": "Upgrade the leader and its workers together if you run S3 listing, GCS listing, Azure Blob listing, SFTP, HTTP API, Okta System Log, PostgreSQL or MySQL sources. A source of these types is not read while it is assigned to a worker whose release differs from the leader's. It is read again once that worker and the leader both run 1.5.1.",
             "prs": [1648]
           },
@@ -279,6 +291,10 @@
           {
             "text": "Before you turn on shredding for an Iceberg table, check whether any tool reads the table with iceberg-rust 0.11. That version cannot open a table that has the bounds for shredded keys described below (apache/iceberg-rust issue 3705). If a tool does, set `write.metadata.metrics.column.<name>` to `counts` for each shredded column, which leaves the values out. Iceberg and Delta destinations now record the lowest and the highest value of each shredded key of a variant column. A key gets them in a file only if its values there are all integers, all floats, all times or all strings. A query engine that supports these values can skip files when a query filters on one key.",
             "prs": [1968]
+          },
+          {
+            "text": "A Delta destination now follows three table properties that set how new data files are written. `delta.parquet.compression.codec` sets the codec, and wins over the destination's `compression`. `delta.parquet.format.version` sets the version of the Parquet data pages. Both also apply to checkpoints. Set `delta.writePartitionColumnsToParquet` to `false` to leave the partition columns out of data files. Before, the destination ignored all three.",
+            "prs": []
           },
           {
             "text": "An Iceberg destination now follows the table's `write.parquet.row-group-size-track-uncompressed` property. To limit the size of each row group before compression, set it to `true`. The destination then ends a row group when its rows reach `write.parquet.row-group-size-bytes` before compression. Otherwise, it counts them after compression. Before, the destination ignored `write.parquet.row-group-size-track-uncompressed`.",

@@ -903,7 +903,7 @@ pub(crate) mod tests {
     fn checkpoint_and_clean(lake: &Lake, first: i64) {
         let log = lake.log(config(StartPosition::Earliest)).log;
         let snapshot = Snapshot::load(&log, "").unwrap().unwrap();
-        checkpoint::write(&log, &snapshot).unwrap();
+        checkpoint::write(&log, &snapshot, crate::io::settings::Compression::Snappy).unwrap();
         for version in 0..first {
             lake.delete(&format!("_delta_log/{}", commit_name(version)));
         }

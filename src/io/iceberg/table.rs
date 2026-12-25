@@ -458,10 +458,7 @@ impl WriteSettings {
         let property = |key: &str| properties.get(key).map(String::as_str);
         let positive = |key: &str| property(key).and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0);
         let path = |column: &str| ColumnPath::new(column.split('.').map(str::to_string).collect());
-        let codec = match property(CODEC).map(str::to_ascii_lowercase).as_deref() {
-            None => config.compression,
-            Some(name) => codec(name, config.compression).unwrap_or(config.compression),
-        };
+        let codec = parquet::codec(property(CODEC), config.compression).unwrap_or(config.compression);
         let max_bytes = positive("write.parquet.bloom-filter-max-bytes").unwrap_or(BLOOM_FILTER_MAX_BYTES);
         let row_group_bytes = positive("write.parquet.row-group-size-bytes").unwrap_or(ROW_GROUPS.bytes);
         let level = property(LEVEL).and_then(|v| v.parse().ok());
@@ -534,14 +531,6 @@ fn codec_name(codec: Compression) -> &'static str {
         Compression::None => "uncompressed",
         codec => codec.as_property(),
     }
-}
-
-/// The codec Iceberg names `name`, where this writer has it: at the destination's level when it is the destination's
-/// codec, else at its default.
-fn codec(name: &str, destination: Compression) -> Option<Compression> {
-    std::iter::once(destination)
-        .chain(Compression::ALL)
-        .find(|c| codec_name(*c) == name || c.as_property() == name)
 }
 
 /// Returns the properties that ask for a bloom filter on each of `columns`.
@@ -1120,9 +1109,9 @@ impl IcebergCommitter {
         if let Some(format) = format.filter(|f| !f.eq_ignore_ascii_case("parquet")) {
             tracing::warn!(name: "format_not_written", target: "destinations", destination = %d.name, table = %config.table.name, format, "the table's write.format.default asks for a file format Smeltr does not write, so Smeltr writes Parquet files");
         }
-        let named = fit.metadata.properties.get(CODEC).map(|name| name.to_ascii_lowercase());
-        if let Some(name) = named.filter(|name| codec(name, config.compression).is_none()) {
-            tracing::warn!(name: "write", target: "destinations", table = config.table.name, codec = name, "the table asks for a codec this writer has not, and its files take the destination's");
+        let named = fit.metadata.properties.get(CODEC).map(String::as_str);
+        if parquet::codec(named, config.compression).is_none() {
+            tracing::warn!(name: "write", target: "destinations", table = config.table.name, codec = named, "the table asks for a codec Smeltr does not write, so Smeltr uses the destination's");
         }
         let mut committer = IcebergCommitter {
             catalog,
