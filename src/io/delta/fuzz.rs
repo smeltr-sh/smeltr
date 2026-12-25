@@ -50,7 +50,9 @@ use crate::format::bytes_text::BytesForm;
 use crate::format::record::RecordView;
 use crate::fuzz::{self, Coverage, Rng};
 use crate::io::delta::fake_store::Fault;
-use crate::io::delta::log::{DeletionVector, FileAction, Name, each_sidecar, file_key};
+use crate::io::delta::log::{
+    DeletionVector, FileAction, Name, compacted_name, each_sidecar, each_since, file_key, reconciled,
+};
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::sort::{SortKey, SortOrder, Sorter};
 use crate::plan::config::OtherKeys;
@@ -64,6 +66,7 @@ const COVERED: &[&str] = &[
     "read back by delta_kernel",
     "rows read back by delta_kernel",
     "deletion vector read back by delta_kernel",
+    "compacted commit read back by delta_kernel",
     "another writer's table refused by delta_kernel",
     "far partition year refused by delta_kernel",
     "type null",
@@ -259,6 +262,10 @@ const COVERED: &[&str] = &[
     "sidecar in two checkpoints",
     "named sidecar kept",
     "log cleaned",
+    "commits compacted",
+    "other compacted commit",
+    "compacted commit checked",
+    "table read from a compacted commit",
     "files compacted",
     "other deletion vector",
     "compacted after a deletion vector",
@@ -1716,6 +1723,8 @@ struct Replay {
     metadata: Option<Value>,
     /// Each application's last transaction.
     txns: BTreeMap<String, i64>,
+    /// Each domain the table has.
+    domains: BTreeMap<String, String>,
     /// Each file's key, whether its last action adds it, and the row count of the statistics it is added with.
     files: BTreeMap<String, (bool, Option<i64>)>,
 }
@@ -1727,6 +1736,12 @@ impl Replay {
             Action::Metadata(m) => self.metadata = Some(serde_json::to_value(m).unwrap()),
             Action::Txn(t) => {
                 self.txns.insert(t.app_id, t.version);
+            }
+            Action::Domain(d) if d.removed => {
+                self.domains.remove(&d.domain);
+            }
+            Action::Domain(d) => {
+                self.domains.insert(d.domain, d.configuration);
             }
             Action::File(f) => {
                 let action: Value = serde_json::from_str(f.json.get()).unwrap();
@@ -1796,6 +1811,8 @@ struct Run {
     history: BTreeMap<i64, Vec<u8>>,
     /// The checkpoints already held to the commits.
     checked: BTreeSet<String>,
+    /// The first and the last version of each compacted commit already held to the commits.
+    compacted: BTreeSet<(i64, i64)>,
     /// The sidecars those name.
     sidecars: BTreeSet<String>,
     /// Files whose commit failed, to be committed again.
@@ -1875,6 +1892,7 @@ fn run(seed: u64) -> Result<(), String> {
         committer: None,
         history: BTreeMap::new(),
         checked: BTreeSet::new(),
+        compacted: BTreeSet::new(),
         sidecars: BTreeSet::new(),
         pending: None,
         acked: BTreeSet::new(),
@@ -1899,11 +1917,18 @@ fn run(seed: u64) -> Result<(), String> {
     if must_refuse {
         return Err("the writer opened a table it must refuse".into());
     }
+    // Drawn apart too.
+    let mut compacting = Rng::seeded(seed.rotate_left(37));
     for _ in 0..STEPS {
         match run.rng.below(20) {
             0..=8 => run.commit()?,
             9 | 10 => run.land(),
-            11..=15 => run.other_commit()?,
+            11..=15 => {
+                run.other_commit()?;
+                if compacting.chance(4) {
+                    run.other_compacted_commit(&mut compacting)?;
+                }
+            }
             16 => run.other_checkpoint()?,
             17 => run.maintain()?,
             _ => {
@@ -1923,12 +1948,15 @@ fn run(seed: u64) -> Result<(), String> {
 impl Run {
     /// Runs maintenance on the table once, as the assigned worker does every day, every hour and every minute.
     fn maintain(&mut self) -> Result<(), String> {
-        let (before, checked) = (self.latest(), self.checked.len());
+        let (before, checked, compacted) = (self.latest(), self.checked.len(), self.compacted.len());
         let maintenance = *(self.rng).pick(&[Maintenance::Daily, Maintenance::Hourly, Maintenance::EveryMinute]);
         crate::io::table::maintain_now(maintenance, &crate::memory_bank::ample());
         self.harvest()?;
         if self.latest() > before {
             reach("files compacted");
+        }
+        if self.compacted.len() > compacted {
+            reach("commits compacted");
         }
         if self.checked.len() > checked {
             reach("checkpoint by maintenance");
@@ -2316,8 +2344,13 @@ impl Run {
     /// Writes commit `version` of `actions` where none is, as another writer. False when one is.
     fn put(&self, version: i64, actions: &[Value]) -> bool {
         let body = actions.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
-        let path = Path::from(format!("tbl/_delta_log/{}", commit_name(version)));
-        let put = (self.table.store.inner).put_opts(&path, PutPayload::from(body.into_bytes()), PutMode::Create.into());
+        self.create(&commit_name(version), body.into_bytes())
+    }
+
+    /// Writes the log's file `name` where none is, as another writer. False when one is.
+    fn create(&self, name: &str, bytes: Vec<u8>) -> bool {
+        let path = Path::from(format!("tbl/_delta_log/{name}"));
+        let put = (self.table.store.inner).put_opts(&path, PutPayload::from(bytes), PutMode::Create.into());
         match self.table.runtime.block_on(put) {
             Ok(_) => true,
             Err(object_store::Error::AlreadyExists { .. }) => false,
@@ -3089,6 +3122,24 @@ impl Run {
         Ok(())
     }
 
+    /// Another writer's compacted commit of some of the commits in the log.
+    fn other_compacted_commit(&mut self, rng: &mut Rng) -> Result<(), String> {
+        let latest = self.latest();
+        let commits: Vec<i64> = (self.history.keys().copied())
+            .filter(|&v| v < latest && matches!(self.log.get(&commit_name(v)), Ok(Some(_))))
+            .collect();
+        if commits.is_empty() {
+            return Ok(());
+        }
+        let first = *rng.pick(&commits);
+        // `below(n)` is less than n, so the last version is at most the newest.
+        let last = first + 1 + rng.below((latest - first) as usize) as i64;
+        if self.create(&compacted_name(first, last), reconciled(&self.log, first, last)?.0) {
+            reach("other compacted commit");
+        }
+        self.harvest()
+    }
+
     /// Another writer's checkpoint of the table as it reads it now.
     fn other_checkpoint(&mut self) -> Result<(), String> {
         let snapshot = self.load()?;
@@ -3169,6 +3220,25 @@ impl Run {
                         }
                         self.history.insert(version, bytes.to_vec());
                     }
+                }
+            }
+        }
+        for entry in &entries {
+            if let Name::Compacted(first, last) = Name::of(&entry.name)
+                && self.compacted.insert((first, last))
+            {
+                reach("compacted commit checked");
+                let mut read = self.replay(first - 1)?;
+                self.log.lines(&entry.name, |line| {
+                    read.apply(Action::parse(line)?);
+                    Ok(())
+                })?;
+                let replayed = self.replay(last)?;
+                if read != replayed {
+                    return Err(format!(
+                        "{} gives {read:?}, and the commits to {last} replay to {replayed:?}",
+                        entry.name
+                    ));
                 }
             }
         }
@@ -3642,7 +3712,7 @@ impl Run {
             (false, false) => reach("table maintenance off"),
             (false, true) => {}
         }
-        let snapshot = self.load()?;
+        let mut snapshot = self.load()?;
         if snapshot.version != latest {
             return Err(format!(
                 "the log loads at {}, not its newest {latest}",
@@ -3659,10 +3729,41 @@ impl Run {
             protocol: Some(serde_json::to_value(&snapshot.protocol).unwrap()),
             metadata: Some(serde_json::to_value(&snapshot.metadata).unwrap()),
             txns: snapshot.txns.iter().map(|(app, t)| (app.clone(), t.version)).collect(),
+            domains: (snapshot.domains.iter())
+                .map(|(name, d)| (name.clone(), d.configuration.clone()))
+                .collect(),
             files: replayed.files.clone(),
         };
         if loaded != replayed {
             return Err(format!("the log loads as {loaded:?}, and replays to {replayed:?}"));
+        }
+        if !snapshot.since.compacted.is_empty() {
+            reach("table read from a compacted commit");
+        }
+        let live: BTreeSet<&String> = (replayed.files.iter())
+            .filter(|(_, (add, _))| *add)
+            .map(|(key, _)| key)
+            .collect();
+        // Once with the file actions held, and once with them read from the log again.
+        for _ in 0..2 {
+            // Each file's last action since the checkpoint, and then the checkpoint's files that none of them is of.
+            let mut last = BTreeMap::new();
+            each_since(&self.log, &snapshot, |action| {
+                last.insert(action.key.clone(), action.add);
+                Ok(())
+            })?;
+            checkpoint::for_each_live(&self.log, &snapshot, |file, _| {
+                last.entry(file_key(&file.path, file.deletion_vector.as_ref()))
+                    .or_insert(true);
+                Ok(())
+            })?;
+            let read: BTreeSet<&String> = last.iter().filter(|(_, add)| **add).map(|(key, _)| key).collect();
+            if read != live {
+                return Err(format!(
+                    "the table reads the files {read:?}, and its commits replay to {live:?}"
+                ));
+            }
+            snapshot.since.let_go();
         }
 
         let mut added: BTreeMap<String, usize> = BTreeMap::new();
@@ -3799,8 +3900,9 @@ impl Run {
 }
 
 impl Run {
-    /// Delta's own reader reads the table as the commits leave it, through its newest checkpoint and from the commits
-    /// alone. It may refuse the table only for a reason that `refused_by_delta` knows.
+    /// Delta's own reader reads the table as the commits leave it, through its newest checkpoint and the compacted
+    /// commits after it, and from the commits alone. It may refuse the table only for a reason
+    /// that `refused_by_delta` knows.
     fn read_back(&self, snapshot: &Snapshot, replayed: &Replay) -> Result<(), String> {
         let through_checkpoint = self.table.store.objects();
         let from_commits = self.without_checkpoints(&through_checkpoint);
@@ -3853,6 +3955,9 @@ impl Run {
             if replayed.files.iter().any(|(key, (add, _))| *add && key.contains('\0')) {
                 reach("deletion vector read back by delta_kernel");
             }
+        }
+        if !snapshot.since.compacted.is_empty() {
+            reach("compacted commit read back by delta_kernel");
         }
         Ok(())
     }
