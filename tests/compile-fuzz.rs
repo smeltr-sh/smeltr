@@ -342,6 +342,8 @@ struct Parse {
     into: Option<String>,
     /// Whether `into` is an object the program bound, rather than a key the record may hold.
     into_bound: bool,
+    /// Whether `into` is a closed object, which holds none of `declared` for a declaration to convert.
+    into_closed: bool,
     /// Each field it writes, with whether this parse is its first write, which declares it.
     declared: Vec<(usize, bool)>,
     /// A CSV parse's last column, or a key-value parse's last pair, `sk`, which it skips: the text holds it at the top
@@ -1193,8 +1195,16 @@ impl Gen {
                 S::Switch(on, cases, default)
             }
             3 => {
+                self.scopes.push(Vec::new());
+                let mut body = Vec::new();
+                if self.rng.chance(8) {
+                    let counter = self.fixed(T::I64, None);
+                    self.bindings[counter].name = format!("c{counter}");
+                    body.push(S::While(counter, ENDLESS, Vec::new()));
+                }
                 let n = 1 + self.rng.below(3);
-                let body = self.block(depth + 1, n);
+                body.extend(self.stmts(depth + 1, n));
+                self.scopes.pop();
                 let (catch, finally) = match self.rng.below(3) {
                     0 => (true, false),
                     1 => (false, true),
@@ -1726,18 +1736,34 @@ impl Gen {
 
     /// A parse of a text field, with the eval step that writes the text first at the top level. Under a guard the
     /// parse reads a text field already bound, and is of a kind that declares every key it writes. At the top level it
-    /// may write into an object, its fields new: one of its own, `o`, which holds fields already, or `zz`, a key some
-    /// records hold as text.
+    /// may write into an object, its fields new: one of its own, `o`, which holds fields already, `zz`, a key some
+    /// records hold as text, or a closed object a step before it declares.
     fn parse_steps(&mut self, top: bool) -> Option<Vec<(Form, Vec<S>)>> {
         let kinds: Vec<Parser> = Parser::ALL.into_iter().filter(|k| top || !k.dynamic()).collect();
         let kind = *self.rng.pick(&kinds);
-        let into = (top && self.rng.chance(3)).then(|| match self.rng.below(3) {
-            0 => "o".to_string(),
-            1 => "zz".to_string(),
-            _ => format!("p{}", self.bindings.len()),
-        });
+        let mut out = Vec::new();
+        let into = match top && self.rng.chance(3) {
+            true => Some(match self.rng.below(4) {
+                0 => "o".to_string(),
+                1 => "zz".to_string(),
+                2 => {
+                    let ty = self.struct_ty();
+                    let value = self.expr(&ty, 1);
+                    let name = format!("p{}", self.bindings.len());
+                    let id = self.field(name.clone(), ty);
+                    out.push((Form::Code, vec![S::Typed(id, value)]));
+                    name
+                }
+                _ => format!("p{}", self.bindings.len()),
+            }),
+            false => None,
+        };
         // As `plan::lower` sees it: an object a step has bound needs no conversion first.
         let into_bound = into.as_deref().is_some_and(|i| self.bound(i));
+        let object = (self.bindings[self.released..].iter()).rfind(|b| !b.local && Some(&b.name) == into.as_ref());
+        let into_closed = object.is_some_and(|b| matches!(b.ty, DataType::Struct(_, false)));
+        // The parse gives the object fields its type here does not name, so nothing after reads it whole.
+        self.fields.retain(|&f| Some(&self.bindings[f].name) != into.as_ref());
         let mut declared = Vec::new();
         for _ in 0..1 + self.rng.below(3) {
             let ty = self
@@ -1768,7 +1794,6 @@ impl Gen {
                 covers: format!("datetime{} {how}", SHAPES[shape]),
             }
         });
-        let mut out = Vec::new();
         let skip = matches!(kind, Parser::Csv | Parser::Kv) && self.rng.chance(2);
         let input = match top {
             true => {
@@ -1788,6 +1813,7 @@ impl Gen {
             input,
             into,
             into_bound,
+            into_closed,
             declared,
             skip,
             rebuild: matches!(kind, Parser::Csv | Parser::Kv) && self.rng.chance(2),
@@ -2089,7 +2115,15 @@ impl Writer<'_> {
                 if let Some(into) = p.into.as_ref().filter(|_| !p.into_bound) {
                     out.push_str(&format!("{into}: {{...}} = {into}; "));
                 }
-                if !p.kind.dynamic() {
+                if p.into_closed {
+                    for &(id, _) in &p.declared {
+                        out.push_str(&format!(
+                            "{}: {} = null; ",
+                            self.name(id),
+                            self.p.bindings[id].ty.spell()
+                        ));
+                    }
+                } else if !p.kind.dynamic() {
                     self.declare(p.declared.iter().copied(), out);
                 }
                 // What a parse reads in a format is declared before it, so that the parse writes it typed. The
@@ -2139,7 +2173,7 @@ impl Writer<'_> {
                     )),
                     _ => {}
                 }
-                if p.kind.dynamic() {
+                if p.kind.dynamic() && !p.into_closed {
                     self.declare(p.declared.iter().copied(), out);
                 }
             }
@@ -2498,6 +2532,7 @@ const CONSTRUCTS: &[&str] = &[
     "arrow",
     "call",
     "try",
+    "try an endless loop",
     "catch",
     "finally",
     "throw",
@@ -2522,6 +2557,7 @@ const CONSTRUCTS: &[&str] = &[
     "parse into",
     "parse into an object",
     "parse into a record key",
+    "parse into a closed object",
     "parse skip",
     "parse rebuild",
 ];
@@ -2545,6 +2581,9 @@ fn covers(p: &Program) -> BTreeSet<String> {
             if let Node::S(S::Parse(p)) = n {
                 if let Some(t) = &p.timed {
                     out.insert(t.covers.clone());
+                }
+                if p.into_closed {
+                    out.insert("parse into a closed object".into());
                 }
                 if p.skip {
                     out.insert("parse skip".into());
@@ -2591,7 +2630,10 @@ fn covers(p: &Program) -> BTreeSet<String> {
                 }
                 Node::S(S::Arrow(..)) => "arrow".into(),
                 Node::S(S::Return(_)) => "return".into(),
-                Node::S(S::Try(_, catch, finally)) => {
+                Node::S(S::Try(body, catch, finally)) => {
+                    if catch.is_some() && matches!(body.first(), Some(S::While(_, ENDLESS, _))) {
+                        out.insert("try an endless loop".into());
+                    }
                     if catch.is_some() {
                         out.insert("catch".into());
                     }
