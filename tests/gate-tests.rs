@@ -4432,6 +4432,34 @@ fn a_source() -> serde_json::Value {
     serde_json::json!({ "sources": [{ "id": "storefront", "type": "logs" }] })
 }
 
+/// A save and a move to a misspelled worker group are refused, and neither creates it.
+#[test]
+fn a_worker_group_the_branch_does_not_have_is_refused() {
+    let leader = start("missing-group");
+    let op = operator(&leader);
+    let (status, body) = leader.put_as(&op, "/api/areas/shared/sources-and-routes?branch=work", a_source());
+    assert_eq!(status, 200, "{body}");
+    let to_wset = serde_json::json!({ "part": "source", "id": "storefront", "to": "wset" });
+    for (what, (status, body)) in [
+        (
+            "save",
+            leader.put_as(&op, "/api/areas/wset/sources-and-routes?branch=work", a_source()),
+        ),
+        (
+            "move",
+            leader.post_as(&op, "/api/areas/shared/moves?branch=work", to_wset),
+        ),
+    ] {
+        assert_eq!(status, 404, "{what}: {body}");
+        assert_eq!(
+            body["errors"][0]["message"], "this branch has no worker group \"wset\"",
+            "{what}"
+        );
+    }
+    let (_, listed) = leader.get_as(&op.session, "/api/worker-groups?branch=work");
+    assert!(!listed.to_string().contains("wset"), "{listed}");
+}
+
 /// A viewer reads their group and nothing else, and changes nothing in it.
 #[test]
 fn a_viewer_reads_their_group_and_saves_nothing() {
