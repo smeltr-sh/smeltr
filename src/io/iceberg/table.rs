@@ -576,9 +576,7 @@ fn create(
     let fresh = table_schema(record, &config.other_keys, None, 0, config.format_version).map_err(refused)?;
     let spec = spec_of(&config.partition_by, &fresh.schema).map_err(refused)?;
     // The rows that name the order may have a column that `record` lacks. The table is then created unsorted.
-    let order = (config.listed.sort_order.as_ref())
-        .filter(|columns| !columns.is_empty())
-        .and_then(|columns| sort::ascending(columns, &fresh.schema).ok());
+    let order = (config.listed.sort_order.as_ref()).and_then(|columns| sort::ascending(columns, &fresh.schema).ok());
     let mut properties = filters_on(&config.listed.bloom_filters);
     properties.extend([
         ("format-version".to_string(), config.format_version.to_string()),

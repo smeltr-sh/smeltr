@@ -1143,10 +1143,8 @@ fn create(record: &DataType, config: &DeltaDestinationConfig) -> Result<String, 
     };
     let now = now_millis();
     // The rows that name the order may have a column that `record` lacks. The table is then created unsorted.
-    let columns = config.listed.sort_order.as_deref().unwrap_or_default();
-    let order = sort::paths(columns, &evolution.schema)
-        .ok()
-        .filter(|_| !columns.is_empty())
+    let order = (config.listed.sort_order.as_ref())
+        .and_then(|columns| sort::paths(columns, &evolution.schema).ok())
         .map(|paths| (sort::SORT_ORDER.to_string(), json!(paths).to_string()));
     let metadata = Metadata {
         id: uuid(),
