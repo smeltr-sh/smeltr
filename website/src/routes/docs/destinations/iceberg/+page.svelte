@@ -378,6 +378,13 @@
       one file to the next, which can let a query engine skip whole files.
     </li>
     <li>
+      Do not sort a table by a column that partitions it without a transform, such as
+      <code>host</code>. Every row in a partition has the same value for that column, so sorting by
+      it does not help a query engine skip files. You can sort by a column that partitions the table
+      with a transform, such as <code>day(time)</code>, because its values can differ within a
+      partition.
+    </li>
+    <li>
       To sort full-size files that are not in the current order, rewrite them with your query
       engine. Compaction leaves them as they are until more than 5% of their rows are deleted.
     </li>

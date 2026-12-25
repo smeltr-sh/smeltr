@@ -20824,6 +20824,22 @@
                       "minimum": 0,
                       "type": "integer"
                     },
+                    "sort_columns": {
+                      "items": {
+                        "maxItems": 2,
+                        "minItems": 2,
+                        "prefixItems": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "string"
+                          }
+                        ],
+                        "type": "array"
+                      },
+                      "type": "array"
+                    },
                     "stage": {
                       "type": [
                         "string",
@@ -20984,6 +21000,22 @@
                       "format": "uint32",
                       "minimum": 0,
                       "type": "integer"
+                    },
+                    "sort_columns": {
+                      "items": {
+                        "maxItems": 2,
+                        "minItems": 2,
+                        "prefixItems": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "string"
+                          }
+                        ],
+                        "type": "array"
+                      },
+                      "type": "array"
                     },
                     "stage": {
                       "type": [
@@ -25198,6 +25230,16 @@
                     "ok": {
                       "const": true
                     },
+                    "partitionedBy": {
+                      "additionalProperties": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": true
+                      },
+                      "type": "object"
+                    },
                     "upstream": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerConnected"
@@ -25214,6 +25256,7 @@
                     "drawnIn",
                     "iceberg",
                     "delta",
+                    "partitionedBy",
                     "dataStreams"
                   ],
                   "type": "object"
@@ -25262,6 +25305,16 @@
                     },
                     "ok": {
                       "const": false
+                    },
+                    "partitionedBy": {
+                      "additionalProperties": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": true
+                      },
+                      "type": "object"
                     },
                     "upstream": {
                       "items": {

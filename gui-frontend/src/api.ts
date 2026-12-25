@@ -2459,6 +2459,8 @@ export interface PreviewResult {
   warnings?: ApiError[];
   /** What is likely a mistake where the pipeline reaches a Delta destination, placed as `warnings` are. */
   delta_warnings?: ApiError[];
+  /** Each column that a step names in `__destination.sortOrder`, after the step's id. */
+  sort_columns?: [string, string][];
   /** How many of `warnings` are where the rows break the schemas the pipeline produces. */
   schema_findings?: number;
   /** The fields the schemas the pipeline produces require or recommend and its rows lack. */
@@ -5172,6 +5174,8 @@ export type ConnectionsResponse = {
   iceberg: boolean;
   /** Whether any destination in `downstream` is a Delta one. */
   delta: boolean;
+  /** The destinations in `downstream` that partition the tables they create by a column's own value, by column. */
+  partitionedBy: Record<string, string[]>;
   /** Whether any destination in `downstream` creates Elasticsearch data streams. */
   dataStreams: boolean;
 };

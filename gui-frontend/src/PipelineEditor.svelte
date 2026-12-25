@@ -893,10 +893,26 @@
       ? errorsByStep(steps, result.errors)
       : new Map(),
   );
+  /**
+   * A warning at each step that sorts by a column that partitions a table the pipeline reaches. It
+   * does not ask to remove the column, because the pipeline may also write to other tables.
+   */
+  let partitionWarnings = $derived(
+    ((result?.ok && result.sort_columns) || []).flatMap(([step, column]) => {
+      const names = connections?.partitionedBy[column]?.map((id) => `\`${id}\``);
+      if (!names) return [];
+      const message = `Sort by \`${column}\` only if this pipeline also writes to a table that is not partitioned by it. The tables that Smeltr creates for ${listed(names, 'and')} are partitioned by \`${column}\`. Every row in a partition has the same value for it, so sorting by it does not help a query engine skip files.`;
+      return [{ step, function: null, assignmentIndex: null, message }];
+    }),
+  );
   /** The preview's warnings, those about Delta tables only where the pipeline reaches one. */
   let warnings = $derived(
     result?.ok
-      ? [...(result.warnings ?? []), ...(connections?.delta ? (result.delta_warnings ?? []) : [])]
+      ? [
+          ...(result.warnings ?? []),
+          ...(connections?.delta ? (result.delta_warnings ?? []) : []),
+          ...partitionWarnings,
+        ]
       : [],
   );
   let warningsByStep = $derived(errorsByStep(steps, warnings));

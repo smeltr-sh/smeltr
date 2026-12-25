@@ -7071,6 +7071,69 @@ test('a step that sorts a Delta table by a bool or bytes column is warned of', a
   await admin.screenshot({ path: test.info().outputPath('delta-sort-warning.png') });
 });
 
+// Every row in a partition has the same value for a column that partitions the table by its own value, so the step that
+// sorts by one says so. The values of a column under a transform can differ within a partition, so that one is not named.
+test('a step that sorts by a column that partitions a table it reaches is warned of', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await api.put(`/api/areas/shared/pipelines/access${ON}`, {
+    id: 'access',
+    name: 'access',
+    steps: [
+      { type: 'code', id: 'fields', body: 'host = "web-1"; user = "ana"; bytes_sent = 5;' },
+      {
+        type: 'code',
+        id: 'sort',
+        body: '__destination.sortOrder = ["host", "user", "bytes_sent"];',
+      },
+    ],
+  });
+  await api.put(`/api/areas/shared/samples/access${ON}`, {
+    id: 'access',
+    name: 'access',
+    ...pasted([{ _raw: 'GET /' }]),
+  });
+  await api.put(`/api/areas/shared/destinations${ON}`, [
+    {
+      id: 'lake',
+      type: 'delta',
+      location: 's3://lake/access',
+      region: 'us-east-1',
+      partitionBy: ['host'],
+    },
+    {
+      id: 'tables',
+      type: 'iceberg',
+      catalog: 'http://127.0.0.1:9',
+      namespace: 'logs',
+      table: 'access',
+      partitionBy: ['host', 'bucket(16, user)'],
+    },
+  ]);
+  const warning = admin.getByText('Sort by host only if');
+  await goto(admin, leader, '#/build/pipelines/access/for/access');
+  await expect(admin.getByText('web-1').first()).toBeVisible();
+  await expect(warning, 'no route sends it to a table').toHaveCount(0);
+
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [
+      { id: 'web', type: 'kafka', brokers: '127.0.0.1:9', topics: ['access'], groupId: 'g' },
+    ],
+    routes: [
+      { id: 'web', source: 'web', pipeline: 'access', deliver: [{ to: ['lake', 'tables'] }] },
+    ],
+  });
+  await admin.reload();
+  await expect(warning).toBeVisible();
+  await expect(warning).toContainText('for lake and tables are partitioned by host');
+  await expect(admin.getByText('Sort by user only if')).toHaveCount(0);
+  await warning.scrollIntoViewIfNeeded();
+  await admin.screenshot({ path: test.info().outputPath('partition-sort-warning.png') });
+});
+
 // The fields whose sampled values people search for one exact value are offered as bloom filters, where the pipeline
 // reaches a destination that writes them.
 test('a pipeline that reaches Iceberg is offered bloom filters, which Add writes', async ({

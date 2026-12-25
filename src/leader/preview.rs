@@ -175,6 +175,10 @@ pub struct Preview {
     /// apply.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delta_warnings: Vec<ApiError>,
+    /// Each column that a step names in `__destination.sortOrder`, after the step's id. The caller warns of those that
+    /// partition a table the pipeline reaches (`ObjectConnections::partitioned_by`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sort_columns: Vec<(String, String)>,
     /// How many of `warnings` are where the rows break the schemas the pipeline produces.
     #[serde(skip_serializing_if = "is_zero")]
     pub schema_findings: u32,
@@ -869,6 +873,7 @@ pub fn run_preview(
             }),
             warnings,
             delta_warnings,
+            sort_columns: sort_columns(&plan),
             schema_findings: found.len() as u32,
             fixes,
             missing,
@@ -1037,6 +1042,7 @@ pub fn run_preview(
         parsed_fields: parsed_fields(&plan),
         warnings,
         delta_warnings,
+        sort_columns: sort_columns(&plan),
         schema_findings: found.len() as u32,
         fixes,
         missing,
@@ -1191,6 +1197,14 @@ fn sorted_without_bounds(plan: &Plan) -> Vec<CompileError> {
                 CompileError::new(Some(*step), message)
             })
         })
+        .collect()
+}
+
+/// Each column that a step of `plan` names in `__destination.sortOrder`, after the step's id.
+fn sort_columns(plan: &Plan) -> Vec<(String, String)> {
+    (plan.listed_columns.iter())
+        .filter(|(_, list, _)| *list == ColumnList::SortOrder)
+        .filter_map(|(step, _, name)| Some((plan.step_ids.get(*step)?.clone(), name.clone())))
         .collect()
 }
 
@@ -1851,6 +1865,25 @@ mod tests {
                 ]
             );
             assert!(preview.warnings.is_empty(), "{:?}", preview.warnings);
+        }
+    }
+
+    /// The columns come back whether or not there are records, and bloom filter columns are left out.
+    #[test]
+    fn each_sort_column_comes_back_with_its_step() {
+        let config = serde_json::json!({"version": 1, "pipelines": [{"id": "p", "name": "P", "steps": [
+            {"id": "write", "type": "code", "body": r#"http = { host: "a" }; n = 1; user = "u";"#},
+            {"id": "sort", "type": "code",
+             "body": r#"__destination.sortOrder = ["n", "http.host"]; __destination.bloomFilters = ["user"];"#},
+        ]}]});
+        let record = serde_json::from_value(serde_json::json!({"_raw": "x"})).unwrap();
+        for rows in [vec![], vec![record]] {
+            let preview = previewed_over(config.to_string(), &crate::heartbeat::CaptureBatch::pasted(rows));
+            assert_eq!(preview.stage, None);
+            assert_eq!(
+                serde_json::json!(preview.sort_columns),
+                serde_json::json!([["sort", "http.host"], ["sort", "n"]])
+            );
         }
     }
 

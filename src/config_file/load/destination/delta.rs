@@ -71,7 +71,7 @@ pub struct DeltaDestinationDto {
     table: DeltaTableDto,
     /// The columns a created table is partitioned by, each a top-level column of the record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    partition_by: Vec<String>,
+    pub(crate) partition_by: Vec<String>,
     /// With none of its fields set, it takes the host's.
     #[serde(flatten)]
     pub(crate) access: S3AccessDto,
@@ -101,7 +101,7 @@ pub struct DeltaDestinationDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     other_keys_column: Option<String>,
     #[serde(flatten)]
-    changes: TableChangesDto,
+    pub(crate) changes: TableChangesDto,
     /// Whether the destination maintains the table. Absent is on.
     #[serde(default = "dto::on", skip_serializing_if = "dto::is_on")]
     maintain_table: bool,
