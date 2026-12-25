@@ -574,12 +574,6 @@
       </div>
     </div>
   {:else if certificates.authority && certificates.served}
-    {#if certificates.restartRequired}
-      <InlineError>
-        A certificate reached this leader's disk and its socket refused it, so what is shown below
-        is not what clients are being served. Restart the leader to serve it.
-      </InlineError>
-    {/if}
     {#if certificates.unserved}
       <InlineError>
         {certificates.unserved}

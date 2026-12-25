@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 
 use super::dto::{ObjectBytes, StallAfter};
 use super::fuzz_loader::{
-    self, Fuzzed, Pool, ROLES_ANYWHERE, TABLE_CHANGES, Verdict, garbage_value, parse, random_text, random_value, sets,
-    table_bundle,
+    self, Fuzzed, Pool, ROLES_ANYWHERE, SORT_ORDERS, TABLE_CHANGES, Verdict, garbage_value, parse, random_text,
+    random_value, sets, table_bundle,
 };
 use crate::fuzz::{Coverage, Rng};
 use crate::io::objects::Location;
@@ -405,6 +405,7 @@ fn known(rng: &mut Rng) -> Case {
     ]
     .into_iter()
     .chain(TABLE_CHANGES)
+    .chain([("sortOrder", SORT_ORDERS)])
     {
         if rng.chance(2) {
             let (v, bad) = draw(rng, clean, pool);
@@ -541,6 +542,7 @@ fn garbage(rng: &mut Rng) -> Case {
     ]
     .into_iter()
     .chain(TABLE_CHANGES)
+    .chain([("sortOrder", SORT_ORDERS)])
     .collect();
     garbage_table(rng, density, fields, &own);
     if rng.chance(2) {
@@ -598,6 +600,9 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
         return Err(format!("built {:?}, not a Delta destination", dest.kind));
     };
     table_built(&case.dest, &c.table)?;
+    if Value::from(c.sort_order.clone()) != case.dest.get("sortOrder").cloned().unwrap_or(Value::Array(Vec::new())) {
+        return Err(format!("built sortOrder {:?}", c.sort_order));
+    }
     let in_range = (1..=MAX_SENDERS).contains(&c.in_flight)
         && (ObjectBytes::MIN..=ObjectBytes::MAX).contains(&c.max_object_bytes)
         && (StallAfter::MIN..=StallAfter::MAX).contains(&dest.stall_after.as_secs())
@@ -621,7 +626,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
 }
 
 /// Every option of a Delta destination, by its name in the file.
-const OPTIONS: [&str; 27] = [
+const OPTIONS: [&str; 28] = [
     "location",
     "unityCatalog",
     "unityCatalog.workspace",
@@ -629,6 +634,7 @@ const OPTIONS: [&str; 27] = [
     "unityCatalog.clientId",
     "unityCatalog.clientSecret",
     "partitionBy",
+    "sortOrder",
     "region",
     "endpoint",
     "authEndpoint",
@@ -704,6 +710,7 @@ fn known_delta_configs_get_the_verdict_their_check_gives() {
             !matches!(
                 **o,
                 "unityCatalog"
+                    | "sortOrder"
                     | "compression"
                     | "autoCreate"
                     | "evolveSchema"

@@ -222,11 +222,9 @@ fn start_leader_tls() -> (String, Vec<u8>) {
 
     let more = [names, vec!["leader.test".to_string()]].concat();
     let materials = smeltr::leader::tls::ensure(&tls_dir, more, validity, &[]).expect("a certificate, reissued");
-    // What `main` says once it has built the socket from these files: it has what is on disk.
-    smeltr::leader::tls::socket_took(&tls_dir, smeltr::leader::tls::disk_generation(&tls_dir));
     assert_eq!(materials.ca_pem, ca_pem, "the authority is kept across starts");
-    let (_, cert_pem, key_pem) = smeltr::leader::tls::to_serve(&tls_dir).unwrap();
-    assert_ne!(cert_pem, issued_first, "the served certificate is a new one");
+    let socket = smeltr::leader::tls::socket(&tls_dir).unwrap();
+    assert_ne!(materials.served, issued_first, "the served certificate is a new one");
 
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -238,9 +236,7 @@ fn start_leader_tls() -> (String, Vec<u8>) {
             )
             .unwrap();
             let state = app_state(store, data_dir);
-            let tls = axum_server::tls_rustls::RustlsConfig::from_pem(cert_pem, key_pem)
-                .await
-                .unwrap();
+            let tls = axum_server::tls_rustls::RustlsConfig::from_config(socket.server_config().unwrap());
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let addr = listener.local_addr().unwrap();

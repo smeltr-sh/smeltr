@@ -893,12 +893,23 @@
       ? errorsByStep(steps, result.errors)
       : new Map(),
   );
-  /** The preview's warnings, those about Delta tables only where the pipeline reaches one. */
-  let warnings = $derived(
-    result?.ok
-      ? [...(result.warnings ?? []), ...(connections?.delta ? (result.delta_warnings ?? []) : [])]
-      : [],
+  /**
+   * The warnings for each step that names a sort column. The tables the pipeline reaches decide them.
+   * The partition column warning does not ask to remove the column, because the pipeline may also
+   * write to other tables. A column with a Delta warning gets that one alone.
+   */
+  let sortWarnings = $derived(
+    ((result?.ok && result.sort_columns) || []).flatMap(([step, column, unbounded]) => {
+      const names = connections?.partitionedBy[column]?.map((id) => `\`${id}\``);
+      const message =
+        connections?.delta && unbounded
+          ? `Remove \`${column}\` from \`__destination.sortOrder\`. Sorting by it does not help a query engine skip files, because Smeltr records no lowest or highest value for a \`${unbounded}\` column in a Delta table.`
+          : names &&
+            `Sort by \`${column}\` only if this pipeline also writes to a table that is not partitioned by it. The tables that Smeltr creates for ${listed(names, 'and')} are partitioned by \`${column}\`. Every row in a partition has the same value for it, so sorting by it does not help a query engine skip files.`;
+      return message ? [{ step, function: null, assignmentIndex: null, message }] : [];
+    }),
   );
+  let warnings = $derived(result?.ok ? [...(result.warnings ?? []), ...sortWarnings] : []);
   let warningsByStep = $derived(errorsByStep(steps, warnings));
   // A refused save's errors stay on the steps until the next save, over the preview's.
   let stepListErrors = $derived(saveErrors.length > 0 ? saveErrorsByStep : compileErrorsByStep);

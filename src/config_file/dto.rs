@@ -1752,7 +1752,7 @@ pub(crate) enum OtherKeysDto {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TableChangesDto {
     #[serde(default = "on", skip_serializing_if = "is_on")]
-    auto_create: bool,
+    pub(crate) auto_create: bool,
     #[serde(default = "on", skip_serializing_if = "is_on")]
     evolve_schema: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

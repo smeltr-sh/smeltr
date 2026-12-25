@@ -106,6 +106,45 @@ pub(crate) fn routes() -> Routes<AppState> {
                 import_schema,
             ),
         )
+        .route(
+            "/api/preview/onboard",
+            Methods::new().post(
+                "Suggest the first steps of a pipeline",
+                "Send captured records in `records`, with each record's text in `_raw`. \
+                 Only the first 200 records are used. Add the steps in `steps` to the \
+                 start of a new pipeline. `format` is the format that the steps parse, \
+                 and `read` is how many of the `of` records the steps could read. If no \
+                 format fits, `steps` and `format` are left out. If `structured` is \
+                 true, the records have fields but no text, so they need no parsing. If \
+                 every record has the same `sourcetype` or `index` in `__source`, \
+                 `condition` is a route condition that takes only records with that \
+                 value. If you captured more than 200 records, or send only some of \
+                 them, send the `__source` of every captured record in `filed`, so that \
+                 `condition` is checked against all of them.",
+                onboard_propose,
+            ),
+        )
+        .route(
+            "/api/preview/line-breaker",
+            Methods::new().post(
+                "Check a line breaker, without saving",
+                "Send the regular expression in `pattern`. Its first capture group must \
+                 match what separates two records, as in `([\\r\\n]+)`. If a save would \
+                 refuse the line breaker, the answer is 422 and says why.",
+                line_breaker,
+            ),
+        )
+        .route(
+            "/api/preview/format",
+            Methods::new().post(
+                "Format pipeline code",
+                "Send the code in `code`. Set `kind` to `expr` for a single expression, \
+                 such as a step's filter, or to `block` for the statements of a Code \
+                 step. The answer has the formatted code in `code`. If the code has a \
+                 syntax error, `code` is null.",
+                format,
+            ),
+        )
 }
 
 async fn route_preview(
@@ -262,7 +301,8 @@ fn sample_to_run(
 }
 
 /// The records of a captured sample, for `/api/preview/onboard`.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct OnboardRequest {
     records: Vec<crate::io::RecordObject>,
     /// Every captured record's `__source`, in order, when the caller sends fewer records than it captured: the
@@ -273,17 +313,17 @@ pub struct OnboardRequest {
 
 /// What a captured sample reads as, and the first steps and route condition a pipeline for it would start from
 /// (`leader::onboard`). The records are the caller's own, so nothing here reads a branch.
-pub(crate) async fn onboard_propose(Json(req): Json<OnboardRequest>) -> Envelope<crate::leader::onboard::Proposal> {
+async fn onboard_propose(Json(req): Json<OnboardRequest>) -> Envelope<crate::leader::onboard::Proposal> {
     Envelope::ok(crate::leader::onboard::propose(&req.records, req.filed.as_deref()))
 }
 
 /// Pipeline code laid out in the style, asked when the editor leaves a code field.
-pub(crate) async fn format(Json(req): Json<FormatRequest>) -> Envelope<Formatted> {
+async fn format(Json(req): Json<FormatRequest>) -> Envelope<Formatted> {
     format_code(req)
 }
 
 /// Whether a save would take a line breaker, asked as it is typed: the save's own check, with no bundle around it.
-pub(crate) async fn line_breaker(Json(req): Json<LineBreakerRequest>) -> Envelope {
+async fn line_breaker(Json(req): Json<LineBreakerRequest>) -> Envelope {
     line_breaker_verdict(req)
 }
 

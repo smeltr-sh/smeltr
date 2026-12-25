@@ -39,6 +39,24 @@
   errors={(partitionError !== undefined ? 1 : 0) + (regionRefusal(d) ? 1 : 0)}
 >
   <TableSettings value={d} inS3Tables={inS3Tables(d)}>
+    <Field field="formatVersion" label="format version">
+      {#snippet help()}
+        Choose <code>3</code> only if every tool that reads the table supports Iceberg format
+        version 3. Tables this destination creates take this version. Existing tables keep their
+        own. In a version 3 table, a new column for a variant has Iceberg's <code>variant</code> type.
+        In a version 2 table, it holds JSON text.
+      {/snippet}
+      <select
+        value={d.formatVersion ?? 2}
+        onchange={(e) => {
+          if (e.currentTarget.value === '3') d.formatVersion = 3;
+          else delete d.formatVersion;
+        }}
+      >
+        <option value={2}>2</option>
+        <option value={3}>3</option>
+      </select>
+    </Field>
     <Field optional field="partitionBy" label="partition by" group error={partitionError ?? null}>
       {#snippet help()}
         How a table it creates is partitioned: a column, or <code>year</code>, <code>month</code>,
@@ -57,24 +75,6 @@
         comma={false}
         placeholder="day(ts)"
       />
-    </Field>
-    <Field field="formatVersion" label="format version">
-      {#snippet help()}
-        Choose <code>3</code> only if every tool that reads the table supports Iceberg format
-        version 3. Tables this destination creates take this version. Existing tables keep their
-        own. In a version 3 table, a new column for a variant has Iceberg's <code>variant</code> type.
-        In a version 2 table, it holds JSON text.
-      {/snippet}
-      <select
-        value={d.formatVersion ?? 2}
-        onchange={(e) => {
-          if (e.currentTarget.value === '3') d.formatVersion = 3;
-          else delete d.formatVersion;
-        }}
-      >
-        <option value={2}>2</option>
-        <option value={3}>3</option>
-      </select>
     </Field>
   </TableSettings>
   <Field optional field="countDistinctValues" label="count distinct values">

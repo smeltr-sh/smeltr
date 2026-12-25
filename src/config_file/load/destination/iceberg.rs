@@ -199,7 +199,10 @@ pub struct IcebergDestinationDto {
     table: IcebergTableDto,
     /// The partition spec a created table takes: `host`, `day(ts)`, `bucket(16, id)`, `truncate(4, name)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    partition_by: Vec<String>,
+    pub(crate) partition_by: Vec<String>,
+    /// The columns to sort a table by when its rows name no sort order, the most important first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sort_order: Vec<String>,
     /// The format version a created table takes, 2 or 3. Absent is 2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     format_version: Option<u8>,
@@ -232,7 +235,7 @@ pub struct IcebergDestinationDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     other_keys_column: Option<String>,
     #[serde(flatten)]
-    changes: TableChangesDto,
+    pub(crate) changes: TableChangesDto,
     /// Whether the destination maintains the table. Absent is on, or off for a table in S3 Tables.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     maintain_table: Option<bool>,
@@ -251,6 +254,7 @@ impl DestinationSpec for IcebergDestinationDto {
             unknown: _,
             table,
             partition_by,
+            sort_order: _,
             format_version,
             access,
             tls,
@@ -326,6 +330,7 @@ impl DestinationSpec for IcebergDestinationDto {
             unknown: _,
             table,
             partition_by,
+            sort_order,
             format_version,
             access,
             tls: _,
@@ -344,6 +349,7 @@ impl DestinationSpec for IcebergDestinationDto {
         DestinationKind::Iceberg(IcebergDestinationConfig {
             table: table.to_plan(access),
             partition_by: partition_by.clone(),
+            sort_order: sort_order.clone(),
             format_version: format_version.unwrap_or(FORMAT_VERSION),
             compression: compression.to_plan(*compression_level, Compressor::Parquet),
             in_flight: in_flight.0,
