@@ -1,6 +1,7 @@
 <script lang="ts">
   import GuideLayout from '#lib/components/GuideLayout.svelte';
   import Prose from '#lib/components/Prose.svelte';
+  import RequestType from '#lib/components/RequestType.svelte';
   const sections = [
     { id: 'access', title: 'Accounts and sign-in' },
     { id: 'admin', title: 'Administration' },
@@ -216,12 +217,15 @@
             </p>{/if}
           {#if op.note}<p><Prose text={op.note} /></p>{/if}
           {#if op.body !== undefined}
-            <p><strong>Body fields</strong> · <code>{op.schema}</code></p>
-            <p><strong>JSON request body</strong></p>
+            <p><strong>Request body</strong></p>
+            <RequestType text={op.schema ?? ''} types={data.types} release={data.release} />
+            <p><strong>Example request body</strong></p>
             <pre><code>{JSON.stringify(op.body, null, 2)}</code></pre>
           {:else if op.file}<p>
               Use multipart form data with a <code>file</code> part{#if op.answers}&nbsp;and an
-                <code>answers</code> part{/if}.
+                <a href={`/docs/api/${data.release ? data.release + '/' : ''}types#Answers`}
+                  ><code>answers</code></a
+                > part{/if}.
             </p>
           {:else}<p>No request body.</p>{/if}
           {#if op.format === 'redirect'}
@@ -394,7 +398,7 @@
   .detail {
     padding: 0.1rem 1rem 1rem;
   }
-  .detail pre {
+  .detail :global(pre) {
     background: var(--bg);
     max-width: 100%;
     overflow: auto;
