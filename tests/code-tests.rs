@@ -347,10 +347,14 @@ fn a_write_that_cannot_blend_with_the_writes_before_it_is_refused() {
         "let l = []; if (length(_raw) > 2) { l = [1]; if (length(_raw) > 3) { l = \"s\"; } }",
         "if (length(_raw) > 2) { let l = []; l = [1]; l = \"s\"; }",
         "let c = 0; while (c < 2) { c = c + 1; let l = []; l = [1]; l = \"s\"; }",
+        "function g(x) { if (x > 2) { return 1; } let l = []; l = [1]; l = \"s\"; return 2; } n = g(length(_raw));",
     ] {
         let e = err(vec![code(0, body)]);
         assert!(e.contains("`\"s\"` is str, not"), "{body}: {e}");
     }
+    let body = "let l = []; l = [1]; l = \"s\";";
+    let e = err(vec![guarded(1, "length(_raw) > 2", code(0, body))]);
+    assert!(e.contains("`\"s\"` is str, not"), "in an If step: {e}");
     let plan = ok(vec![code(
         0,
         "let l = []; l = [1]; l = [1.5]; m = l; let x = null; x = 1; x = 2.5; n = x;",
