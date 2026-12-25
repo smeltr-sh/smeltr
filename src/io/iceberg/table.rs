@@ -1321,11 +1321,13 @@ impl IcebergCommitter {
         let (fit, subject, config) = (&self.fit, &self.subject, &self.config);
         // Side by side, because neither needs the other, and each round trip gives another writer time to commit.
         let (snapshot, statistics) = std::thread::scope(|scope| {
-            let snapshot = scope.spawn(|| fit.append(added));
+            let snapshot = (std::thread::Builder::new().spawn_scoped(scope, || fit.append(added)))
+                .map_err(|e| format!("a thread could not be started: {e}"))?;
             let statistics = fit.statistics(subject, config, added.snapshot_id, files);
-            (snapshot.join().expect("a snapshot is written or refused"), statistics)
-        });
-        let snapshot = snapshot.map_err(CommitError::Transient)?;
+            let snapshot = snapshot.join().expect("a snapshot is written or refused")?;
+            Ok((snapshot, statistics))
+        })
+        .map_err(CommitError::Transient)?;
         match (self.fit).commit_snapshot(&mut self.catalog, &self.subject, &self.config, snapshot, statistics) {
             Ok(()) => Ok(()),
             Err(CommitFailure::Conflict) => Err(CommitError::Conflict),
@@ -1550,10 +1552,10 @@ impl Fit {
         Ok(reachable)
     }
 
-    /// `snapshot`'s statistics (`Fit::write_statistics`), for every snapshot the destination commits: its entry is then
-    /// on the current snapshot, which no expiry removes. `None` in three cases: `countDistinctValues` is off; the table
-    /// lists no statistics file and `files` carry no sketch; or the file could not be written. The snapshot then commits
-    /// without statistics, and readers go by the table's newest entry.
+    /// The statistics of snapshot `snapshot_id` (`Fit::write_statistics`), for every snapshot the destination commits:
+    /// its entry is then on the current snapshot, which no expiry removes. `None` in three cases: `countDistinctValues`
+    /// is off; the table lists no statistics file and `files` carry no sketch; or the file could not be written. The
+    /// snapshot then commits without statistics, and readers go by the table's newest entry.
     fn statistics(
         &self,
         subject: &str,
@@ -1585,9 +1587,9 @@ impl Fit {
         Some(statistics)
     }
 
-    /// Writes the statistics file of `snapshot`, which adds `files` (`statistics::next`). `None` when there is nothing
-    /// to count: the files carry no sketch and the table lists no statistics file. Err when the file cannot be written,
-    /// or when the files carry no sketch and no listed file can be read.
+    /// Writes the statistics file of snapshot `snapshot_id`, which adds `files` (`statistics::next`). `None` when there
+    /// is nothing to count: the files carry no sketch and the table lists no statistics file. Err when the file cannot
+    /// be written, or when the files carry no sketch and no listed file can be read.
     fn write_statistics(&self, snapshot_id: i64, files: &[DataFile]) -> Result<Option<Statistics>, String> {
         let mut grant = self.objects.memory.grant();
         let next = statistics::next(
