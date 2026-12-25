@@ -933,8 +933,8 @@ fn seen(
     if evolution.mapping != mapping && snapshot.metadata.property("delta.columnMapping.maxColumnId").is_none() {
         // An id above the schema's may still be in the files of a column another writer dropped.
         return Err(
-            "the table maps columns and has no delta.columnMapping.maxColumnId, so the record's new columns can take \
-             no id"
+            "the table uses column mapping but lacks `delta.columnMapping.maxColumnId`, so new record columns cannot be \
+             assigned IDs"
                 .to_string(),
         );
     }
@@ -2979,7 +2979,7 @@ mod tests {
         assert_eq!(ids, [Some("1"), Some("2")]);
         let grown = st(&[("host", DataType::Str), ("n", DataType::I64), ("msg", DataType::Str)]);
         let why = table.refused(&grown, &["host"]);
-        assert!(why.contains("has no delta.columnMapping.maxColumnId"), "{why}");
+        assert!(why.contains("lacks `delta.columnMapping.maxColumnId`"), "{why}");
     }
 
     #[test]

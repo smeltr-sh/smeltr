@@ -388,8 +388,8 @@
     <dd>Write to a table that maps columns by name or by id, or not at all.</dd>
     <dt>
       <strong
-        >the table maps columns and has no <code>delta.columnMapping.maxColumnId</code>, so the
-        record's new columns can take no id</strong
+        >the table uses column mapping but lacks <code>delta.columnMapping.maxColumnId</code>, so
+        new record columns cannot be assigned IDs</strong
       >
     </dt>
     <dd>
