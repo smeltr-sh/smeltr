@@ -108,7 +108,7 @@ impl DeltaMaintainer {
     /// The path of each file that a commit since the table's newest checkpoint added or removed.
     fn changed(&self, fit: &Fit) -> Result<HashSet<String>, String> {
         let mut changed = HashSet::new();
-        each_since(&self.log, &fit.snapshot, |action, _| {
+        each_since(&self.log, &fit.snapshot, |action| {
             changed.insert(action.path().to_string());
             Ok(())
         })?;
@@ -320,6 +320,8 @@ pub(crate) fn partition_values(values: &[Option<&str>], to: &Arrow, lenient: boo
         return parse(to);
     };
     // Arrow reads a time zone it is given by name only with `chrono-tz`: the UTC time is read, then named.
+    // The tests have that feature, through `delta_kernel`, and smeltr does not, so the tests would still pass if this
+    // were removed.
     let utc = parse(&Arrow::Timestamp(*unit, None))?
         .into_data()
         .into_builder()
