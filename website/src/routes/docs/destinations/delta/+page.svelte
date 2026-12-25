@@ -330,16 +330,23 @@
   </ul>
   <p>
     Smeltr never changes a sort order that a table already has. To change it, keep
-    <code>evolveSchema</code> on and follow these steps:
+    <code>evolveSchema</code> on and follow these steps in order. A pipeline that still names the old
+    columns can set the old order again.
   </p>
   <ol>
+    <li>
+      Remove <code>__destination.sortOrder</code> from every pipeline that writes the table, and deploy
+      them.
+    </li>
     <li>
       In your query engine, remove the table's <code>smeltr.sortOrder</code> property. In Spark, use
       <a href="https://spark.apache.org/docs/latest/sql-ref-syntax-ddl-alter-table.html"
         ><code>ALTER TABLE … UNSET TBLPROPERTIES ('smeltr.sortOrder')</code></a
       >.
     </li>
-    <li>Deploy the pipeline with the new columns in <code>__destination.sortOrder</code>.</li>
+    <li>
+      Set <code>__destination.sortOrder</code> to the new columns in those pipelines, and deploy them.
+    </li>
   </ol>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
