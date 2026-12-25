@@ -109,6 +109,10 @@
           {
             "text": "Log filters on the `source_poll_failed` or `source_poll_recovered` type: a source's failed read is now logged as `source_error`, and its end as `source_error_cleared`. Update filters and searches that match the old types. Lines logged before the upgrade keep the old types, so a filter that spans the upgrade needs both.",
             "prs": [1728]
+          },
+          {
+            "text": "Iceberg destinations: before you upgrade, find the tables that set `write.parquet.compression-codec` to `brotli`. Smeltr now writes Brotli files to them. If a tool that reads one of these tables does not support Brotli, set the property to another codec, such as `zstd`. Before, Smeltr used the destination's codec and logged a warning.",
+            "prs": [1910]
           }
         ]
       },
@@ -323,6 +327,10 @@
           {
             "text": "SFTP source and destination forms can now get the server's host key for you. Choose Get key. Before you save, check that the fingerprint it shows is one the server's administrator gave you. When a server offers a key other than the one configured, the error now gives that key's fingerprint. Before, you had to copy the key from the server yourself, and the error did not give a fingerprint.",
             "prs": [1746]
+          },
+          {
+            "text": "An Iceberg destination can now compress its data files with Brotli. To use it, set `write.parquet.compression-codec` to `brotli` on the table. To compress harder, set `write.parquet.compression-level` to a number up to 11. The default level is 1. A Delta destination can now also read a checkpoint compressed with Brotli.",
+            "prs": [1910]
           }
         ]
       },
