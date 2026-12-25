@@ -167,6 +167,10 @@ const COVERED: &[&str] = &[
     "writeStatsAsJson",
     "writeStatsAsStruct",
     "checkpointPolicy",
+    "compression codec",
+    "page version",
+    "page version refused",
+    "writePartitionColumnsToParquet",
     "logRetentionDuration",
     "enableExpiredLogCleanup",
     "dataSkippingNumIndexedCols",
@@ -2282,6 +2286,37 @@ impl Run {
             metadata["configuration"]["delta.enableVariantShredding"] = json!("true");
             reach("enableVariantShredding");
         }
+        // Drawn from a copy, as the policy is.
+        let mut written = Rng::seeded(self.apart.0.rotate_left(37));
+        if written.chance(2) {
+            let codecs = [
+                "uncompressed",
+                "SNAPPY",
+                "gzip",
+                "lz4",
+                "lz4_raw",
+                "zstd",
+                "brotli",
+                "odd",
+            ];
+            metadata["configuration"]["delta.parquet.compression.codec"] = json!(written.pick(&codecs));
+            reach("compression codec");
+        }
+        if written.chance(3) {
+            let valid = !written.chance(8);
+            let version = if valid {
+                *written.pick(&["1.0.0", "2.12.0"])
+            } else {
+                "1.2.0"
+            };
+            metadata["configuration"]["delta.parquet.format.version"] = json!(version);
+            reach(if valid { "page version" } else { "page version refused" });
+            refused |= !valid;
+        }
+        if written.chance(2) {
+            metadata["configuration"]["delta.writePartitionColumnsToParquet"] = json!(written.chance(3).to_string());
+            reach("writePartitionColumnsToParquet");
+        }
         // Every file is then full-size, and compacted only for its deleted rows.
         if features.contains(&json!("deletionVectors")) && self.apart.chance(4) {
             metadata["configuration"]["delta.targetFileSize"] = json!("1");
@@ -3167,7 +3202,7 @@ impl Run {
         // That checkpoint cleans no log, so a log cleaned is this writer's doing, and `finish` can tell whether it may
         // have been.
         // Its sidecars are full at once, so its next checkpoint can keep them.
-        if let Ok(written) = checkpoint::write_split(&self.log, &snapshot, 1) {
+        if let Ok(written) = checkpoint::write_split(&self.log, &snapshot, self.config.compression, 1) {
             reach("other checkpoint");
             self.put_unknown_fields(&written.files[0].name)?;
         }
