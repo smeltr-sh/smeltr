@@ -567,33 +567,35 @@ test('A1: two pipelines added one after the other are both saved', async ({
 
 // A1, an author adds a pipeline and is writing the next one when the first one's save answers: they stay on the one
 // they are writing, and each is saved as its own.
-test('A1: a save that answers late leaves the next new pipeline as it is', async ({
-  admin,
-  api,
-  leader,
-}) => {
-  const name = admin.getByRole('textbox', { name: 'pipeline name' });
-  const save = admin.getByRole('button', { name: 'Save', exact: true });
-  await goto(admin, leader, '#/build/pipelines/new');
-  await name.fill('first');
-  const { asked, answer } = await holdAnswers(admin, savesPipeline);
-  await save.click();
-  await asked;
-  await goto(admin, leader, '#/build/pipelines');
-  await goto(admin, leader, '#/build/pipelines/new');
-  await name.fill('second');
-  await answer();
-  await expect(admin).toHaveURL(/#\/build\/pipelines\/new$/);
-  await expect(name).toHaveValue('second');
-  await save.click();
-  await expect
-    .poll(async () =>
-      (await api.get(`/api/areas/shared/pipelines${ON}`)).pipelines
-        .map((p: { name: string }) => p.name)
-        .sort(),
-    )
-    .toEqual(['first', 'second']);
-});
+for (const json of [false, true])
+  test(`A1: a save that answers late${json ? ' from Raw JSON' : ''} leaves the next new pipeline as it is`, async ({
+    admin,
+    api,
+    leader,
+  }) => {
+    const name = admin.getByRole('textbox', { name: 'pipeline name' });
+    const save = admin.getByRole('button', { name: 'Save', exact: true });
+    await goto(admin, leader, '#/build/pipelines/new');
+    await name.fill('first');
+    if (json) await admin.getByRole('button', { name: 'Raw JSON' }).click();
+    const { asked, answer } = await holdAnswers(admin, savesPipeline);
+    await save.click();
+    await asked;
+    await goto(admin, leader, '#/build/pipelines');
+    await goto(admin, leader, '#/build/pipelines/new');
+    await name.fill('second');
+    await answer();
+    await expect(admin).toHaveURL(/#\/build\/pipelines\/new$/);
+    await expect(name).toHaveValue('second');
+    await save.click();
+    await expect
+      .poll(async () =>
+        (await api.get(`/api/areas/shared/pipelines${ON}`)).pipelines
+          .map((p: { name: string }) => p.name)
+          .sort(),
+      )
+      .toEqual(['first', 'second']);
+  });
 
 // A1, an author presses Save straight from a code field and opens another pipeline before the field's layout comes
 // back: the save still goes to the pipeline it was pressed in.

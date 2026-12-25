@@ -256,8 +256,7 @@ describe('the warning for text too long to search in Elasticsearch', () => {
 
   async function open() {
     vi.useFakeTimers();
-    Object.assign(route, { id: 'a', sample: 's1' });
-    editor = mount(PipelineEditor, { target, props: { id: 'a', sample: 's1' } });
+    await openOn('a', 's1');
     await lastRan('s1');
     await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
   }
