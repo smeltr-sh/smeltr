@@ -269,6 +269,8 @@ pub struct CompiledTopology {
     pub dlq_of: HashMap<DestId, Vec<DestId>>,
     /// What each Parquet destination writes, route by route. Filled with `dlq_of`, since a DLQ takes the same rows.
     pub records: HashMap<DestId, Records>,
+    /// What each Elasticsearch destination that creates data streams maps its records to. Filled with `dlq_of`.
+    pub(crate) mappings: HashMap<DestId, std::sync::Arc<crate::io::settings::Mappings>>,
     /// Each destination that may hold a variant with its type (`DestinationKind::holds_native_variants`).
     /// Filled with `dlq_of`.
     pub(crate) native_variants: HashSet<DestId>,
@@ -526,6 +528,7 @@ pub fn compile_topology_with(
             on_exception,
             dlq_of: HashMap::new(),
             records: HashMap::new(),
+            mappings: HashMap::new(),
             native_variants: HashSet::new(),
             payloads: HashMap::new(),
             id_fields: Vec::new(),
@@ -877,6 +880,7 @@ mod tests {
                 (DestId::new(8), vec![DestId::new(3)]),
             ]),
             records: HashMap::new(),
+            mappings: HashMap::new(),
             native_variants: Default::default(),
             payloads: HashMap::new(),
             id_fields: Vec::new(),

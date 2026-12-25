@@ -17,10 +17,12 @@
 //! missing one fails rather than skips -- see `tests/live/mod.rs`.
 
 use crate::harness::destination;
+use crate::harness::elastic::creating;
 use crate::live;
 
 use std::time::Duration;
 
+use serde_json::json;
 use smeltr::io::elastic::{self, Elastic};
 use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, HttpTransport};
 use smeltr::io::{Destination, IoError, OutgoingRecord, OwnedRecord, Rejection};
@@ -29,7 +31,7 @@ use smeltr::io::{Destination, IoError, OutgoingRecord, OwnedRecord, Rejection};
 fn deliver(d: &mut dyn Destination, rows: &[OutgoingRecord<'_>]) -> Result<Vec<Rejection>, IoError> {
     destination::deliver(d, rows.iter().map(OwnedRecord::from).collect())
 }
-use smeltr::io::settings::BulkAction;
+use smeltr::io::settings::{BulkAction, RecordOf};
 
 fn unique(prefix: &str) -> String {
     format!(
@@ -284,10 +286,10 @@ fn an_integer_or_a_string_mapped_as_a_date_reads_as_its_mapping_says() {
         date(Some("yyyy-MM-dd HH:mm:ss")),
     );
     let mapped: Mapped = [
-        (vec!["millis".to_string()], &millis),
-        (vec!["seconds".to_string()], &seconds),
-        (vec!["seconds_as_millis".to_string()], &millis),
-        (vec!["text".to_string()], &text),
+        ("millis", &millis),
+        ("seconds", &seconds),
+        ("seconds_as_millis", &millis),
+        ("text", &text),
     ]
     .into_iter()
     .collect();
@@ -406,4 +408,197 @@ fn sniffing_spreads_requests_across_a_real_clusters_nodes() {
     assert_eq!(at_second, 0);
 
     assert_eq!(count(&url, &index), 10, "every document landed");
+}
+
+/// The answer to `method` of `path`, whatever its status.
+fn ask(url: &str, method: &str, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let at = format!("{url}/{path}");
+    let mut answer = match method {
+        "GET" => agent.get(at).call(),
+        "DELETE" => agent.delete(at).call(),
+        "POST" => agent.post(at).send_json(body),
+        "PUT" => agent.put(at).send_json(body),
+        _ => unreachable!("{method}"),
+    }
+    .expect("the cluster answers");
+    (answer.status().as_u16(), answer.body_mut().read_json().expect("JSON"))
+}
+
+/// A row a pipeline made on `day`, for the default index.
+fn row(day: u32, fields: &str) -> OwnedRecord {
+    OwnedRecord {
+        value: format!(r#"{{"@timestamp":"2026-01-{day:02}T00:00:00Z",{fields}}}"#).into_bytes(),
+        record_of: Some(RecordOf::Route(0)),
+        ..OwnedRecord::default()
+    }
+}
+
+/// The mapping of each backing index of `stream`, in order.
+fn backing(url: &str, stream: &str) -> Vec<serde_json::Value> {
+    let (_, streams) = ask(url, "GET", &format!("_data_stream/{stream}"), json!(null));
+    let (_, mappings) = ask(url, "GET", &format!("{stream}/_mapping"), json!(null));
+    (streams["data_streams"][0]["indices"]
+        .as_array()
+        .expect("a data stream")
+        .iter())
+    .map(|index| mappings[index["index_name"].as_str().unwrap()]["mappings"]["properties"].clone())
+    .collect()
+}
+
+/// A destination creates its data stream with what an admin's component template sets, and a later deployment's fields
+/// reach the index being written and, past a rollover, the next. The admin's change of the index template stays.
+#[test]
+fn a_real_cluster_creates_the_data_stream_and_a_later_deployment_adds_fields() {
+    let Some(url) = live::elastic("a_real_cluster_creates_the_data_stream_and_a_later_deployment_adds_fields") else {
+        return;
+    };
+    let (name, admins) = (unique("smeltr-live-stream"), unique("smeltr-live-admins"));
+    let settings = json!({"template": {
+        "settings": {"index.refresh_interval": "7s"},
+        "mappings": {"properties": {"note": {"type": "text"}}},
+    }});
+    assert_eq!(
+        ask(&url, "PUT", &format!("_component_template/{admins}"), settings).0,
+        200
+    );
+
+    let first = json!({
+        "@timestamp": {"type": "date"},
+        "note": {"type": "keyword"},
+        "status": {"type": "long"},
+    });
+    let mut d = creating(&url, &name, &[&admins], &[(RecordOf::Route(0), first)]);
+    let refused = destination::deliver(d.as_mut(), vec![row(1, r#""note":"a","status":200"#)]).unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(count(&url, &name), 1);
+    let (_, set) = ask(
+        &url,
+        "GET",
+        &format!("{name}/_settings/index.refresh_interval"),
+        json!(null),
+    );
+    assert!(set.to_string().contains("7s"), "{set}");
+    let types = |properties: &serde_json::Value| {
+        ["note", "status", "host"].map(|field| properties[field]["type"].as_str().map(str::to_string))
+    };
+    let text = |s: &str| Some(s.to_string());
+    assert_eq!(
+        types(&backing(&url, &name)[0]),
+        [text("text"), text("long"), None],
+        "the admin's type wins"
+    );
+
+    let template = format!("_index_template/smeltr-{name}");
+    let (_, made) = ask(&url, "GET", &template, json!(null));
+    let mut theirs = made["index_templates"][0]["index_template"].clone();
+    theirs["_meta"] = json!({"changed": "by the admin"});
+    assert_eq!(ask(&url, "PUT", &template, theirs).0, 200);
+    let component = format!("_component_template/smeltr-{name}");
+    let (_, made) = ask(&url, "GET", &component, json!(null));
+    let mut theirs = made["component_templates"][0]["component_template"].clone();
+    theirs["template"]["settings"] = json!({"index": {"max_result_window": "77"}});
+    assert_eq!(ask(&url, "PUT", &component, theirs).0, 200);
+
+    let next = json!({
+        "@timestamp": {"type": "date"},
+        "status": {"type": "keyword"},
+        "host": {"type": "keyword"},
+    });
+    let mut d = creating(&url, &name, &[&admins], &[(RecordOf::Route(0), next)]);
+    let rows = vec![
+        row(2, r#""host":"a","status":"404""#),
+        row(3, r#""status":"not found""#),
+    ];
+    let refused = destination::deliver(d.as_mut(), rows).unwrap();
+    assert_eq!(
+        refused.iter().map(|r| r.doc).collect::<Vec<_>>(),
+        [1],
+        "only what the held type cannot take: {refused:?}"
+    );
+    assert_eq!(ask(&url, "POST", &format!("{name}/_rollover"), json!({})).0, 200);
+    let mappings = backing(&url, &name);
+    assert_eq!(mappings.len(), 2);
+    for properties in &mappings {
+        assert_eq!(types(properties), [text("text"), text("long"), text("keyword")]);
+    }
+    let (_, kept) = ask(&url, "GET", &template, json!(null));
+    assert_eq!(
+        kept["index_templates"][0]["index_template"]["_meta"]["changed"],
+        "by the admin"
+    );
+    let (_, kept) = ask(&url, "GET", &component, json!(null));
+    assert_eq!(
+        kept["component_templates"][0]["component_template"]["template"]["settings"]["index"]["max_result_window"],
+        "77",
+        "what the admin set in smeltr's component template stays when fields are added"
+    );
+
+    for path in [
+        format!("_data_stream/{name}"),
+        template,
+        component,
+        format!("_component_template/{admins}"),
+    ] {
+        assert_eq!(ask(&url, "DELETE", &path, json!(null)).0, 200, "{path}");
+    }
+}
+
+/// An index and an alias that were there first take their records, and get no template.
+#[test]
+fn a_real_clusters_index_and_alias_are_left_alone() {
+    let Some(url) = live::elastic("a_real_clusters_index_and_alias_are_left_alone") else {
+        return;
+    };
+    let index = unique("smeltr-live-plain");
+    let alias = format!("Alias-{index}");
+    let body = json!({"aliases": {&alias: {}}});
+    assert_eq!(ask(&url, "PUT", &index, body).0, 200);
+    let types = json!({"@timestamp": {"type": "date"}});
+    for name in [&index, &alias] {
+        let mut d = creating(&url, name, &[], &[(RecordOf::Route(0), types.clone())]);
+        let refused = destination::deliver(d.as_mut(), vec![row(1, r#""a":1"#)]).unwrap();
+        assert!(refused.is_empty(), "{name}: {refused:?}");
+        let template = format!("_index_template/smeltr-{name}");
+        assert_eq!(ask(&url, "GET", &template, json!(null)).0, 404);
+    }
+    assert_eq!(count(&url, &index), 2);
+    assert_eq!(ask(&url, "DELETE", &index, json!(null)).0, 200);
+}
+
+/// Elasticsearch takes an outranked template without a word, so the destination asks which template applies.
+#[test]
+fn a_name_a_real_clusters_other_template_takes_is_refused_by_that_templates_name() {
+    let Some(url) = live::elastic("a_name_a_real_clusters_other_template_takes_is_refused_by_that_templates_name")
+    else {
+        return;
+    };
+    let name = unique("smeltr-live-taken");
+    for (priority, says) in [(5000, "priority 5000"), (1000, "different priority")] {
+        let theirs = json!({"index_patterns": [format!("{name}*")], "priority": priority, "data_stream": {}});
+        assert_eq!(ask(&url, "PUT", &format!("_index_template/{name}"), theirs).0, 200);
+        let mut d = creating(
+            &url,
+            &name,
+            &[],
+            &[(RecordOf::Route(0), json!({"@timestamp": {"type": "date"}}))],
+        );
+        let refused = destination::deliver(d.as_mut(), vec![row(1, r#""a":1"#)]).unwrap();
+        assert!(
+            refused.len() == 1 && refused[0].reason.contains(&name) && refused[0].reason.contains(says),
+            "{refused:?}"
+        );
+        assert_eq!(ask(&url, "GET", &format!("_data_stream/{name}"), json!(null)).0, 404);
+        assert_eq!(
+            ask(&url, "GET", &format!("_index_template/smeltr-{name}"), json!(null)).0,
+            404
+        );
+    }
+    ask(&url, "DELETE", &format!("_index_template/{name}"), json!(null));
+    ask(
+        &url,
+        "DELETE",
+        &format!("_component_template/smeltr-{name}"),
+        json!(null),
+    );
 }

@@ -2787,6 +2787,7 @@ mod tests {
             },
             dlq_of: std::collections::HashMap::from([(DestId::new(1), vec![DestId::new(2)])]),
             records: std::collections::HashMap::new(),
+            mappings: Default::default(),
             native_variants: Default::default(),
             payloads: std::collections::HashMap::new(),
             id_fields: Vec::new(),

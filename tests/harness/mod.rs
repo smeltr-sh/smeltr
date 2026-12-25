@@ -18,6 +18,7 @@ pub mod iceberg_read_back;
 
 pub mod destination;
 pub mod docker;
+pub mod elastic;
 pub mod http;
 pub mod leader_tls;
 pub mod receiver;
