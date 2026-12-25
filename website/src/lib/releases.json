@@ -261,6 +261,10 @@
             "prs": [1706]
           },
           {
+            "text": "A Delta destination can now write to a table that has the `variantShredding` feature. Before you set `delta.enableVariantShredding` to `true` on the table, check that every tool that reads the table supports shredded variants. A tool that does not support them may fail to read the column. When the property is `true`, each new data file has typed columns for common keys of a variant column. A tool that supports shredded variants can read one key without reading the whole variant. The destination chooses the keys from the first 100 rows of each file. Compaction follows the same property. Unless it is `true`, compaction writes every variant whole, including those another engine shredded. Before, the destination refused the table.",
+            "prs": [1961]
+          },
+          {
             "text": "An Iceberg destination now follows the table's `write.parquet.row-group-size-track-uncompressed` property. To limit the size of each row group before compression, set it to `true`. The destination then ends a row group when its rows reach `write.parquet.row-group-size-bytes` before compression. Otherwise, it counts them after compression. Before, the destination ignored `write.parquet.row-group-size-track-uncompressed`.",
             "prs": [1717]
           },

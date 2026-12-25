@@ -94,7 +94,7 @@
           <code>timestampNtz</code>, <code>clustering</code>, <code>rowTracking</code>,
           <code>typeWidening</code>, <code>identityColumns</code>,
           <code>inCommitTimestamp</code>, <code>materializePartitionColumns</code>,
-          <code>icebergCompatV2</code>, <code>variantType</code> and
+          <code>icebergCompatV2</code>, <code>variantType</code>, <code>variantShredding</code> and
           <code>allowColumnDefaults</code>;
         </li>
         <li>its files are Parquet;</li>
