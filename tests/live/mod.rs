@@ -19,7 +19,8 @@ pub fn maintain_in(namespace: &str, maintenance: smeltr::io::table::Maintenance)
     let mut tables = smeltr::io::table::listed();
     tables.retain(|table| table.place.contains(namespace));
     smeltr::io::table::assign(tables);
-    smeltr::io::table::maintain_now(maintenance);
+    let memory = smeltr::memory_bank::MemoryBank::new(1 << 30).open(0);
+    smeltr::io::table::maintain_now(maintenance, &memory);
 }
 
 /// The address of a live Kafka broker, or `None` to skip this test.

@@ -5,7 +5,7 @@
 //! add. The bug this is written against is a route merged after the layer that was supposed to gate it, which is
 //! invisible to anything but the whole thing.
 
-use crate::harness::receiver::free_loopback;
+use crate::harness::port::free_loopback;
 use crate::harness::routes;
 use smeltr::sync::Mutex;
 use std::io::BufRead;
@@ -2447,6 +2447,25 @@ fn a_refused_sign_in_records_a_bounded_subject() {
     assert!(refused.iter().all(|line| line["address"] == "127.0.0.1"), "{refused:?}");
 }
 
+/// A script that misspells a field of a preset request hears of it, and nothing it sent is kept.
+#[test]
+fn a_misspelled_preset_field_is_refused() {
+    let leader = start("misspelled-preset");
+    let op = operator(&leader);
+    let path = "/api/areas/default/sources/events/preset";
+    for (body, wrong) in [
+        (serde_json::json!({ "row": "fast" }), "row"),
+        (serde_json::json!({ "rows": "fast", "sender": "quiet" }), "sender"),
+    ] {
+        let (status, answer) = leader.put_as(&op, path, body);
+        assert_eq!(status, 422, "{answer}");
+        let message = answer["errors"][0]["message"].as_str().unwrap();
+        assert!(message.contains(&format!("unknown field `{wrong}`")), "{message}");
+    }
+    let kept = leader.get_as(&op.session, "/api/areas/default/sources/events/past").1;
+    assert_eq!(kept["preset"], "balanced", "{kept}");
+}
+
 /// An origin carrying a path or a query can never equal what a browser sends, so accepting it would leave every
 /// login refused with nothing saying why.
 #[test]
@@ -2961,6 +2980,42 @@ fn the_openapi_file_is_what_a_leader_answers() {
     }
 }
 
+/// A change to how a source is judged is refused for a source or a worker group the fleet does not run, so a wrong name
+/// is not taken for a change that worked.
+#[test]
+fn a_source_or_group_that_is_not_deployed_is_refused() {
+    let leader = start("unknown-source");
+    let op = operator(&leader);
+    let mark = serde_json::json!({ "sinceMillis": 0, "was": "outage" });
+    let sender_mark = serde_json::json!({ "field": "host", "value": "web01", "sinceMillis": 0, "was": "outage" });
+    for (area, no_stats) in [
+        ("default", "declares no source"),
+        ("nosuch", "there is no worker group"),
+        ("shared", "there is no worker group"),
+    ] {
+        let not_deployed = format!("source nosuch is not deployed in worker group {area}; deploy it first");
+        let source = format!("/api/areas/{area}/sources/nosuch");
+        let answers = [
+            leader.put_as(&op, &format!("{source}/preset"), serde_json::json!({ "rows": "fast" })),
+            leader.put_as(&op, &format!("{source}/senders/fields"), serde_json::json!({})),
+            leader.post_as(&op, &format!("{source}/reset-history"), serde_json::json!({})),
+            leader.post_as(&op, &format!("{source}/mark"), mark.clone()),
+            leader.post_as(&op, &format!("{source}/senders/mark"), sender_mark.clone()),
+        ];
+        for (status, answer) in answers {
+            assert_eq!(status, 404, "{area}: {answer}");
+            assert_eq!(answer["errors"][0]["message"], not_deployed);
+        }
+        let stats = format!("/api/areas/{area}/stats?kind=source&id=nosuch");
+        let (status, answer) = leader.get_as(&op.session, &stats);
+        assert_eq!(status, 404, "{area}: {answer}");
+        let message = answer["errors"][0]["message"].as_str().unwrap();
+        assert!(message.contains(no_stats), "{area}: {message}");
+        let (_, past) = leader.get_as(&op.session, &format!("{source}/past"));
+        assert_eq!(past["preset"], "balanced", "nothing was kept for {area}");
+    }
+}
+
 /// A key whose last use cannot be written still works, and the failure is logged under `accounts`, with the other sign-in lines.
 #[test]
 fn a_keys_last_use_that_cannot_be_written_logs_under_accounts() {
@@ -2990,6 +3045,46 @@ fn deleting_a_missing_role_is_recorded_as_refused() {
         (delete["subject"].as_str(), delete["outcome"].as_str()),
         ("nobody", "refused")
     );
+}
+
+/// A map color is kept for a worker group on any branch and for `shared`. An id that is neither is refused, and so is a
+/// number that is not on the color wheel, so a script is not told that a mistake worked.
+#[test]
+fn a_map_color_needs_a_worker_group_and_a_number_on_the_wheel() {
+    let leader = start("wrong-hue");
+    let op = operator(&leader);
+    let set = |id: &str, hue: i64| {
+        let path = format!("/api/worker-groups/{id}/hue");
+        leader.put_as(&op, &path, serde_json::json!({ "hue": hue }))
+    };
+    let create = |id: &str, hue: i64| {
+        let group = serde_json::json!({ "id": id, "name": id, "hue": hue });
+        leader.post_as(&op, "/api/worker-groups?branch=work", group)
+    };
+    let (status, answer) = create("east", 359);
+    assert_eq!(status, 200, "{answer}");
+    for id in ["default", "east", "shared"] {
+        let (status, answer) = set(id, 0);
+        assert_eq!(status, 200, "{id}: {answer}");
+    }
+    let (status, answer) = set("esat", 0);
+    assert_eq!(status, 404, "{answer}");
+    assert_eq!(
+        answer["errors"][0]["message"],
+        "there is no worker group esat on any branch"
+    );
+    for hue in [-1, 360, 70_000] {
+        for (status, answer) in [set("east", hue), create("west", hue)] {
+            assert_eq!(status, 422, "{answer}");
+            assert_eq!(
+                answer["errors"][0]["message"],
+                format!("hue is {hue}; send a number from 0 to 359")
+            );
+        }
+    }
+    let (_, listed) = leader.get_as(&op.session, "/api/worker-groups?branch=work");
+    let east = listed["groups"].as_array().unwrap().iter().find(|g| g["id"] == "east");
+    assert_eq!(east.unwrap()["hue"], 0);
 }
 
 /// A key holds what its account's roles give, and nothing it does not.
@@ -5171,9 +5266,10 @@ fn tls_examples() -> Vec<(String, serde_json::Value)> {
     on.call("POST", "/api/settings/tls/rotation", Some(again));
     let begun = incoming(&on);
     on.example("POST /api/settings/tls/rotation/cutover", &[("incoming", begun)]);
-    // An authority signs for a public name, so this one is ordered as the example names it.
-    let public = json!(["leader.example.com"]);
-    on.example("PUT /api/settings/tls/acme", &[("names", public)]);
+    // A certificate authority signs for a public name, so the order has `leader.example.com`, as the example does. It
+    // also has 127.0.0.1, where this test reaches the leader. An order without 127.0.0.1 fails at once.
+    let names = json!(["leader.example.com", ORIGIN_HOST]);
+    on.example("PUT /api/settings/tls/acme", &[("names", names)]);
     on.example("POST /api/settings/tls/acme/order", &[]);
     on.answers
 }
@@ -5339,6 +5435,34 @@ fn fleet_examples() -> Vec<(String, serde_json::Value)> {
     ] {
         on.example(name, &[]);
     }
+    // A warning the source and one of its senders gave two hours ago, for the examples that mark one.
+    let warned = now_millis() - 2 * HOUR;
+    let history = rusqlite::Connection::open(on.leader.data_dir.join("registry.db")).unwrap();
+    for (fact, object) in [
+        ("sourceRowsBelow", "events"),
+        ("sender_rows_below", r#"["events","host","web01"]"#),
+    ] {
+        let subject = json!(["east", object]).to_string();
+        let row = rusqlite::params![fact, subject, warned, warned + HOUR];
+        let add = "INSERT INTO fact_history (entry, subject, started_ms, ended_ms) VALUES (?1, ?2, ?3, ?4)";
+        history.execute(add, row).unwrap();
+    }
+    let mark = [("sinceMillis", warned.into())];
+    on.example("POST /api/areas/{area}/sources/{id}/mark", &mark);
+    on.example("POST /api/areas/{area}/sources/{id}/senders/mark", &mark);
+    for name in [
+        "GET /api/areas/{area}/sources/{id}/past",
+        "GET /api/areas/{area}/sources/{id}/senders/past",
+        "PUT /api/areas/{area}/sources/{id}/preset",
+        "PUT /api/areas/{area}/sources/{id}/senders/fields",
+        "POST /api/areas/{area}/sources/{id}/reset-history",
+    ] {
+        on.example(name, &[]);
+    }
+    let source = "/api/areas/east/sources/events";
+    on.call("PUT", &format!("{source}/preset"), Some(json!({ "rows": "fast" })));
+    let (_, past) = on.leader.get_as(&on.op.session, &format!("{source}/past"));
+    assert_eq!(past["preset"], "fast", "a preset picked for a deployed source is kept");
     on.answers
 }
 
@@ -5520,19 +5644,6 @@ fn the_references_examples_are_what_a_leader_answers() {
     });
     let author = smeltr::leader::store::Actor::system();
     smeltr::leader::git::commit_edits(&repo, broken, &tip, Some(&tip), &edits, "broken", &author).unwrap();
-    // A warning the source and one of its senders gave two hours ago, for the examples that mark one.
-    let warned = now_millis() - 2 * HOUR;
-    let history = rusqlite::Connection::open(leader.data_dir.join("registry.db")).unwrap();
-    for (fact, object) in [
-        ("sourceRowsBelow", "events"),
-        ("sender_rows_below", r#"["events","host","web01"]"#),
-    ] {
-        let subject = json!(["east", object]).to_string();
-        let row = rusqlite::params![fact, subject, warned, warned + HOUR];
-        let add = "INSERT INTO fact_history (entry, subject, started_ms, ended_ms) VALUES (?1, ?2, ?3, ?4)";
-        history.execute(add, row).unwrap();
-    }
-
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/operator-api.json");
     let mut operations: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
     // What other examples name is created first, and read once it is all there. The examples that move, undo, deploy or
@@ -5620,7 +5731,6 @@ fn the_references_examples_are_what_a_leader_answers() {
             _ if path.ends_with("/files/{path}") => {
                 body["text"] = r#"{"id": "broken", "name": "Broken", "steps": []}"#.into()
             }
-            _ if path.ends_with("/mark") => body["sinceMillis"] = warned.into(),
             _ => {}
         }
         body

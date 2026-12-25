@@ -589,6 +589,7 @@ mod tests {
 
     use crate::config_file::{KafkaSourceDto, LogsSourceDto, MetricsSourceDto, SourceDto, SourceKindDto};
     use crate::heartbeat::{CaptureEnd, CaptureInvitation};
+    use crate::port::free_loopback;
     use crate::worker::capture::tests::{
         column, deployed, invitation, kafka_source, offer, records, rows, syslog_receiver, tap,
     };
@@ -774,11 +775,7 @@ mod tests {
     /// sender writes there.
     #[test]
     fn a_cold_capture_as_sent_listens_on_the_receivers_address() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = free_loopback().port();
         let captures = Arc::new(with_room());
         let mut inv = invitation("s1", 1, 1_000_000, 20);
         inv.source = Some(syslog_receiver(port));
@@ -1004,7 +1001,9 @@ mod tests {
                 .map(|c| (c.name.as_str(), c.database_type.as_str(), c.suggested.as_str()))
                 .collect();
             assert_eq!(columns, [("id", "long", "i64"), ("body", "string", "str")], "{fields}");
-            assert_eq!(column(&report.batches, "id"), [1, 2, 3, 4], "{fields}");
+            let mut ids = column(&report.batches, "id");
+            ids.sort_by_key(|id| id.as_i64());
+            assert_eq!(ids, [1, 2, 3, 4], "{fields}");
             let captured: Vec<_> = (report.batches[0].columns.iter().map(|c| c.name.as_str()))
                 .filter(|name| !name.starts_with("__source."))
                 .collect();

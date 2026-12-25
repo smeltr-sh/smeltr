@@ -1035,7 +1035,8 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
     let taken = sent.iter().flatten().filter(|s| s.topic.is_some()).count();
     if config.stall_after <= Duration::from_secs(5) && taken > 0 && rng.chance(4) {
         // Every broker gone: the batches cannot be delivered. A queue too small for them stops taking rows once the
-        // stall runs out; otherwise none is acknowledged, however long it waits, and egress sees the stall.
+        // stall runs out; otherwise none with a row to send is acknowledged, however long it waits, and egress sees the
+        // stall. A batch refused whole has nothing to send, so it completes at once.
         for id in 1..=brokers {
             mock.broker_down(id).map_err(|e| e.to_string())?;
         }
@@ -1053,7 +1054,8 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
                     let done = d
                         .poll_completions()
                         .map_err(|e| format!("with every broker down: {e:?}\n{json}"))?;
-                    if let Some(c) = done.iter().find(|c| c.undelivered.is_none()) {
+                    let sends = |batch: u64| sent[batch as usize].iter().any(|s| s.topic.is_some());
+                    if let Some(c) = done.iter().find(|c| c.undelivered.is_none() && sends(c.batch)) {
                         return Err(format!(
                             "with every broker down, batch {} acknowledged\n{json}",
                             c.batch

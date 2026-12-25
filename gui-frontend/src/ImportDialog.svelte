@@ -24,7 +24,6 @@
     type ImportPart,
   } from './api';
   import { diffObjects, formatDiffValue } from './diff';
-  import { reported } from './errors.svelte';
 
   let {
     open,
@@ -79,9 +78,7 @@
     into = '';
     file = null;
     reset();
-    listWorkerGroups()
-      .then((res) => (groups = res.ok ? res.groups : []))
-      .catch(reported);
+    listWorkerGroups().then((res) => (groups = res.ok ? res.groups : []));
   });
 
   function reset() {

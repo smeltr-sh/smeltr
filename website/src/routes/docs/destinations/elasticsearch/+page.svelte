@@ -8,6 +8,7 @@
   const sections = [
     { id: 'before-you-start', title: 'Prepare the index and API key' },
     { id: 'example', title: 'Configure the destination' },
+    { id: 'auto-create', title: 'Create data streams from your pipelines' },
     { id: 'verify', title: 'Verify the first write' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'settings', title: 'Settings' },
@@ -32,7 +33,8 @@
   <h2 id="before-you-start">Prepare the index and API key</h2>
   <ul>
     <li>
-      Prepare the target index or data stream and its mappings, or let the account create them.
+      Prepare the target index or data stream and its mappings, or have the destination
+      <a href="#auto-create">create data streams</a>.
     </li>
     <li>
       Give an account permission to write there, and put its API key in a
@@ -55,6 +57,59 @@
   <p>Set <code>ELASTIC_AUTH</code> on each worker to the API key used by this example.</p>
   <pre><code>{@html highlight(json(examples.elasticDestination))}</code></pre>
 
+  <h2 id="auto-create">Create data streams from your pipelines</h2>
+  <p>
+    Turn on <code>autoCreate</code> to have the destination create data streams. The first time a record
+    goes to a name that does not exist, the destination creates a data stream with that name. Smeltr never
+    deletes a data stream or the templates it was created from.
+  </p>
+  <p>Before you turn it on:</p>
+  <ul>
+    <li>
+      Give the account the <code>manage_index_templates</code> cluster privilege, and the
+      <code>manage</code> and <code>create_doc</code> privileges on the data streams. If the
+      destination also writes to an existing index, give the account
+      <code>view_index_metadata</code>
+      and
+      <code>create_doc</code> on that index.
+    </li>
+    <li>
+      Check that each pipeline that writes here sets a time in <code>@timestamp</code>. If you send
+      unmatched or unprocessable records here, their source must set it too.
+    </li>
+    <li>
+      To set an ILM policy or other index settings, put them in a component template in
+      Elasticsearch, and name it in <code>componentTemplates</code>.
+    </li>
+    <li>
+      To choose a field's Elasticsearch type, set it in a <a href="/docs/schemas">schema</a> your pipeline
+      produces.
+    </li>
+  </ul>
+  <p>For each data stream, the destination creates:</p>
+  <ul>
+    <li>
+      A component template, <code>smeltr-&lt;name&gt;</code>, which has the type of each field.
+    </li>
+    <li>
+      An index template, <code>smeltr-&lt;name&gt;</code>, which lists that component template first
+      and yours after it. Where two set the same thing, the later one wins.
+    </li>
+  </ul>
+  <p>
+    The destination writes the index template once, so you can change it in Elasticsearch
+    afterwards. When a pipeline gains a field, the destination adds the field to its component
+    template and to the data stream. It changes no index or data stream that it did not create.
+  </p>
+  <p>
+    A field keeps its first type. If a pipeline later writes another type, the worker logs a warning
+    and keeps sending. Elasticsearch refuses each document whose value does not fit the first type.
+  </p>
+  <p>
+    If Elasticsearch refuses to add a new field, the worker logs a warning with the reason and keeps
+    sending records.
+  </p>
+
   <h2 id="verify">Verify the first write</h2>
   <ol>
     <li>Send a record with a unique value in a searchable field. Wait for the index to refresh.</li>
@@ -74,6 +129,13 @@
     <dd>
       Read the per-record error. Check mappings, field types, document ids and the refused-record
       answer before retrying.
+    </dd>
+    <dt><strong>index template … applies to this name before smeltr's own template</strong></dt>
+    <dd>
+      Raise <code>templatePriority</code> above the other index template's priority, which the error
+      gives. If the error asks you to raise the priority of <code>smeltr-&lt;name&gt;</code>, raise
+      that template's priority in Elasticsearch instead. Until you do, the destination refuses every
+      record for that name.
     </dd>
   </dl>
 

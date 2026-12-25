@@ -468,6 +468,11 @@ differ. A field that few records have does not qualify. **Add** writes the list
 in an eval step, where the author edits it. A pipeline that sets the list, even
 to an empty one, gets no suggestion.
 
+Where a pipeline reaches an Elasticsearch destination with auto-create on, the
+box warns about each text field that has a value in the sample too long to
+search with smeltr's default type. A field with an Elasticsearch type in a
+schema that the pipeline produces gets no warning.
+
 ## Lists
 
 A page of configured objects is one list of them, built for hundreds: a
@@ -509,8 +514,8 @@ flowchart LR
   dismissed.
 - A page that shows a refusal itself, on a field, a step, or the panel for
   a branch that moved, claims it, so the bar does not say it twice.
-- What a page catches that no call reported, a bug among them, goes to the
-  bar too.
+- An async error that no call reported, such as a bug, appears in the error
+  bar too, even if no page catches it.
 - The popup is rare on purpose, so dismissing one never becomes a habit.
 - A dialog hides the page's bar, so it shows its own, holding what was
   reported while it was open.

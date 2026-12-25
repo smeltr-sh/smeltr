@@ -28,8 +28,8 @@ use ::parquet::arrow::ArrowWriter;
 use ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, ListArray, RecordBatch, StringArray,
-    StructArray, TimestampMicrosecondArray, new_null_array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int64Array, ListArray,
+    RecordBatch, StringArray, StructArray, TimestampMicrosecondArray, TimestampMillisecondArray, new_null_array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType as Arrow, Fields};
@@ -146,6 +146,7 @@ const COVERED: &[&str] = &[
     "mapping name without maxColumnId",
     "mapping without maxColumnId written",
     "mapping unsupported",
+    "mapping ignored",
     "check constraint",
     "checkpointInterval",
     "writeStatsAsJson",
@@ -163,6 +164,7 @@ const COVERED: &[&str] = &[
     "type widening enabled",
     "type widening disabled",
     "widened",
+    "date widened to a time",
     "type changes kept",
     "other widen",
     "partition on a key",
@@ -249,6 +251,7 @@ const COVERED: &[&str] = &[
     "old file the table names kept",
     "orphans kept, the table not maintained here",
     "table maintenance off",
+    "sorted file cluster size",
     "table not assigned",
 ];
 
@@ -507,13 +510,14 @@ fn protocol(rng: &mut Rng) -> (Value, bool) {
 }
 
 /// Random table properties, and whether the writer must refuse them. An `iceberg` table is IcebergCompatV2, and
-/// mostly maps its columns as one must.
+/// mostly maps its columns as one must. A mode is ignored where the table's `protocol` maps no columns.
 fn configuration(
     rng: &mut Rng,
     metadata: &mut Value,
     record: &DataType,
     other_keys: &OtherKeys,
     iceberg: bool,
+    maps: bool,
 ) -> bool {
     let mut refused = false;
     let set = |metadata: &mut Value, key: &str, value: &str| {
@@ -567,15 +571,15 @@ fn configuration(
         }
         3 => {
             set(metadata, "delta.columnMapping.mode", rng.pick(&["ID", "Name", "other"]));
-            reach("mapping unsupported");
-            refused = true;
+            reach(if maps { "mapping unsupported" } else { "mapping ignored" });
+            refused = maps;
         }
         _ => {}
     }
     if iceberg {
         set(metadata, "delta.enableIcebergCompatV2", "true");
         reach("iceberg enabled");
-        if !matches!(draw, 1..=3) {
+        if !maps || !matches!(draw, 1..=3) {
             reach("iceberg unmapped");
             refused = true;
         }
@@ -593,13 +597,11 @@ fn configuration(
         );
     }
     if rng.chance(4) {
-        let value = *rng.pick(&["true", "TRUE", "false"]);
-        refused |= value == "false";
+        let value = rng.pick(&["true", "TRUE", "false"]);
         set(metadata, "delta.checkpoint.writeStatsAsJson", value);
     }
     if rng.chance(4) {
-        let value = *rng.pick(&["false", "False", "true"]);
-        refused |= value == "true";
+        let value = rng.pick(&["false", "False", "true"]);
         set(metadata, "delta.checkpoint.writeStatsAsStruct", value);
     }
     if rng.chance(2) {
@@ -660,7 +662,10 @@ fn narrow(rng: &mut Rng, apart: &mut Rng, metadata: &mut Value, record: &DataTyp
             continue;
         }
         if let DataType::Struct(..) | DataType::Variant = t {
-            if !partitions.contains(&column["name"]) && rng.chance(3) {
+            // A struct with an identity below the top level stays one, so the writer must still refuse the table.
+            let identity = (column["type"]["fields"].as_array().into_iter().flatten())
+                .any(|f| f["metadata"].get("delta.identity.step").is_some());
+            if !partitions.contains(&column["name"]) && rng.chance(3) && !identity {
                 column["type"] = json!({"type": "map", "keyType": "string", "valueType": "string",
                     "valueContainsNull": true});
                 reach(format!(
@@ -771,6 +776,22 @@ fn type_changes(field: &Value) -> Vec<Value> {
         .as_array()
         .cloned()
         .unwrap_or_default()
+}
+
+/// Moves each field out of `ty`, a type in a schema's JSON, into `out` by its path, at any depth of structs and of
+/// arrays' elements. A struct's own type is then the same whatever its fields.
+fn fields_by_path(ty: &mut Value, path: &str, out: &mut BTreeMap<String, Value>) {
+    if ty["type"] == "array" {
+        fields_by_path(&mut ty["elementType"], &format!("{path}[]"), out);
+    }
+    let Some(Value::Array(fields)) = ty.get_mut("fields").map(Value::take) else {
+        return;
+    };
+    for mut field in fields {
+        let path = crate::io::parquet::at(path, field["name"].as_str().expect("a field has a name"));
+        fields_by_path(&mut field["type"], &path, out);
+        out.insert(path, field);
+    }
 }
 
 /// The domain that holds a row-tracking table's highest row id, `high`.
@@ -1534,8 +1555,8 @@ struct Replay {
     metadata: Option<Value>,
     /// Each application's last transaction.
     txns: BTreeMap<String, i64>,
-    /// Each file's key, and whether its last action adds it.
-    files: BTreeMap<String, bool>,
+    /// Each file's key, whether its last action adds it, and the row count of the statistics it is added with.
+    files: BTreeMap<String, (bool, Option<i64>)>,
 }
 
 impl Replay {
@@ -1547,11 +1568,28 @@ impl Replay {
                 self.txns.insert(t.app_id, t.version);
             }
             Action::File(f) => {
-                self.files.insert(f.key, f.add);
+                let action: Value = serde_json::from_str(f.json.get()).unwrap();
+                self.files
+                    .insert(f.key, (f.add, records(&action["stats"]).filter(|_| f.add)));
             }
             _ => {}
         }
     }
+}
+
+/// Whether the checkpoints of a table in the state `replay` hold statistics as JSON, and typed.
+fn statistics_as(replay: &Replay) -> (bool, bool) {
+    let metadata = replay.metadata.as_ref().expect("a table has metadata");
+    let set = |key: &str| metadata["configuration"][key].as_str().map(str::to_lowercase);
+    (
+        set("delta.checkpoint.writeStatsAsJson").as_deref() != Some("false"),
+        set("delta.checkpoint.writeStatsAsStruct").as_deref() == Some("true"),
+    )
+}
+
+/// The row count in `stats`, an add's statistics as JSON's text.
+fn records(stats: &Value) -> Option<i64> {
+    serde_json::from_str::<Value>(stats.as_str()?).ok()?["numRecords"].as_i64()
 }
 
 /// What one of this writer's files must be added as.
@@ -1603,8 +1641,8 @@ struct Run {
     other_identity: BTreeMap<String, Vec<(String, Vec<i64>)>>,
     /// The table's column the record does not write that has a default.
     default: Option<Defaulting>,
-    /// Whether another writer changed that default since the writer last opened.
-    default_changed: bool,
+    /// That column's default as it was when the writer last opened.
+    opened_default: Option<ArrayRef>,
     /// Whether the leader gives this worker the table, so this worker maintains it.
     assigned: bool,
 }
@@ -1622,7 +1660,12 @@ fn run(seed: u64) -> Result<(), String> {
         auto_create: !apart.chance(5),
         evolve_schema: !apart.chance(5),
         maintain_table: !apart.chance(5),
+        // By the seed, not a draw, so the seeds' other draws stay as they were.
+        sorted_file_cluster_bytes: seed.is_multiple_of(2).then_some(1 << 20),
     };
+    if changes.sorted_file_cluster_bytes.is_some() {
+        reach("sorted file cluster size");
+    }
     if !changes.auto_create {
         reach("auto-create off");
     }
@@ -1653,7 +1696,7 @@ fn run(seed: u64) -> Result<(), String> {
         clustering: Vec::new(),
         other_identity: BTreeMap::new(),
         default: None,
-        default_changed: false,
+        opened_default: None,
         // Drawn from a seed of its own, so it varies independently of the other options.
         assigned: !Rng::seeded(seed.rotate_left(29)).chance(5),
     };
@@ -1696,7 +1739,7 @@ impl Run {
         } else {
             Maintenance::Hourly
         };
-        crate::io::table::maintain_now(maintenance);
+        crate::io::table::maintain_now(maintenance, &crate::memory_bank::ample());
         self.harvest()?;
         if self.latest() > before {
             reach("files compacted");
@@ -1764,7 +1807,7 @@ impl Run {
             .collect::<Result<_, _>>()?;
         let named_old = (named.iter()).any(|k| before.contains(k) && store.aged.lock().get(k).is_some_and(|d| *d > 7));
 
-        crate::io::table::maintain_now(Maintenance::Daily);
+        crate::io::table::maintain_now(Maintenance::Daily, &crate::memory_bank::ample());
         self.harvest()?;
 
         let after = keys()?;
@@ -1863,6 +1906,7 @@ impl Run {
         let mut actions: Vec<Value> = body.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         let mut refused = false;
         let mut iceberg = false;
+        let mut maps = false;
         for action in &mut actions {
             if let Some(p) = action.get_mut("protocol") {
                 let (mut random, refuses) = protocol(rng);
@@ -1873,11 +1917,24 @@ impl Run {
                     }
                     iceberg = features.contains(&json!("icebergCompatV2")) && !rng.chance(4);
                 }
+                // Most tables map columns by a protocol that lets them. Drawn from a copy, so the seeds reach what they
+                // reached before the move existed.
+                if !Rng::seeded(self.apart.0).chance(4) {
+                    if let Some(features) = random.get_mut("readerFeatures").and_then(Value::as_array_mut) {
+                        if !features.contains(&json!("columnMapping")) {
+                            features.push(json!("columnMapping"));
+                        }
+                    } else if random["minReaderVersion"] == 1 {
+                        random["minReaderVersion"] = json!(2);
+                    }
+                }
+                let read: Protocol = serde_json::from_value(random.clone()).unwrap();
+                maps = read.min_reader_version == 2 || read.reads("columnMapping");
                 *p = random;
                 refused |= refuses;
             }
             if let Some(m) = action.get_mut("metaData") {
-                refused |= configuration(rng, m, &earlier, &self.other_keys, iceberg);
+                refused |= configuration(rng, m, &earlier, &self.other_keys, iceberg, maps);
             }
         }
         // A table of writer features knows type widening and identity columns more often than the protocol draw alone
@@ -2052,7 +2109,7 @@ impl Run {
         self.pending = None;
         let before = self.latest();
         let no_max = self.load().is_ok_and(|s| {
-            matches!(s.metadata.property("delta.columnMapping.mode"), Some("name" | "id"))
+            matches!(schema::mapping_mode(&s.protocol, &s.metadata), "name" | "id")
                 && s.metadata.property("delta.columnMapping.maxColumnId").is_none()
         });
         let missing = self.load().is_err();
@@ -2112,7 +2169,7 @@ impl Run {
                 if let Some(default) = &self.default {
                     default.written(&committer)?;
                 }
-                self.default_changed = false;
+                self.opened_default = self.default_value();
                 self.committer = Some(committer);
                 Ok(true)
             }
@@ -2155,6 +2212,11 @@ impl Run {
         }
     }
 
+    /// The value of the default of the column the record does not write.
+    fn default_value(&self) -> Option<ArrayRef> {
+        self.default.as_ref().map(|default| default.value.clone())
+    }
+
     /// Commits the files that failed, or new ones, a fault armed now and then.
     fn commit(&mut self) -> Result<(), String> {
         if self.committer.is_none() {
@@ -2177,7 +2239,7 @@ impl Run {
         *self.table.store.taken.lock() = None;
         self.harvest()?;
         // Files that leave out the default another writer gave a column no longer fit the table.
-        if committed.is_ok() && self.default_changed && self.latest() > before {
+        if committed.is_ok() && self.default_value() != self.opened_default && self.latest() > before {
             return Err("a commit landed after another writer changed a column's default".into());
         }
         reach(match &committed {
@@ -2213,6 +2275,10 @@ impl Run {
     /// refused; any other must be taken.
     fn files(&mut self) -> Result<Vec<DataFile>, String> {
         let committer = self.committer.as_ref().expect("a writer is open");
+        // The file writer would refuse every row, because a file would have no column.
+        if committer.written.fields().is_empty() {
+            return Ok(Vec::new());
+        }
         let rows = 1 + self.rng.below(3);
         let columns = top_level(&self.record, &self.other_keys);
         let mut pool = BufferPool::new();
@@ -2290,6 +2356,13 @@ impl Run {
                 Ok(p) => p,
                 Err(why) if why.contains("a key may hold") => {
                     reach("partition key too long");
+                    continue;
+                }
+                // This happens with a column that is not nullable and whose default is an empty string.
+                Err(why)
+                    if why.contains("Delta reads an empty partition value as null")
+                        && committer.partitions.iter().any(|p| !p.nullable) =>
+                {
                     continue;
                 }
                 // A value of the record's wider type that the table's narrower column cannot hold.
@@ -2455,7 +2528,7 @@ impl Run {
     fn other_commit(&mut self) -> Result<(), String> {
         let snapshot = self.load()?;
         let mut metadata = snapshot.metadata.clone();
-        let mut schema = StructType::parse(&metadata.schema_string)?;
+        let mut schema = StructType::of(&snapshot.protocol, &metadata)?;
         let rng = &mut self.rng;
         let mut lines = vec![other_info(&snapshot)];
         // A column another writer may widen: one not partitioning a table that knows type widening.
@@ -2513,10 +2586,7 @@ impl Run {
             _ if defaulted.is_some() && rng.chance(8) => {
                 reach("other default change");
                 let field = &mut schema.fields[defaulted.expect("checked above")];
-                let was = self.default.as_ref().expect("checked above");
-                let changed = Defaulting::of(rng, &was.delta);
-                // A literal of the same value, `7` for `7S`, changes no row.
-                self.default_changed |= changed.value.to_data() != was.value.to_data();
+                let changed = Defaulting::of(rng, &self.default.as_ref().expect("checked above").delta);
                 field.metadata.insert("CURRENT_DEFAULT".into(), json!(changed.sql));
                 // A column another writer leaves null where the record writes no value can no longer be not nullable.
                 field.nullable = true;
@@ -2530,7 +2600,13 @@ impl Run {
             _ if identity.is_some() && rng.chance(10) => {
                 reach("other identity change");
                 let field = &mut schema.fields[identity.expect("checked above")];
-                field.metadata.insert("delta.identity.step".into(), json!(3));
+                // Keep the step's sign: with the other sign, the column would repeat values it already gave.
+                let step = field.metadata["delta.identity.step"]
+                    .as_i64()
+                    .expect("a step is a long");
+                field
+                    .metadata
+                    .insert("delta.identity.step".into(), json!(3 * step.signum()));
                 metadata.schema_string = schema.to_json();
                 lines.push(json!({"metaData": metadata}));
             }
@@ -2610,7 +2686,7 @@ impl Run {
                     nullable: true,
                     metadata: Map::new(),
                 };
-                if let Ok(Mapping::Name { max_column_id, .. }) = mapping(&metadata) {
+                if let Ok(Mapping::Name { max_column_id, .. }) = mapping(&snapshot.protocol, &metadata) {
                     // A table without maxColumnId has its highest id in its schema, as this other writer drops none.
                     let id = max_column_id.max(ids(&schema).into_iter().max().unwrap_or(0)) + 1;
                     field.metadata.insert("delta.columnMapping.id".into(), json!(id));
@@ -2700,9 +2776,55 @@ impl Run {
         // A checkpoint the table's properties keep from being written is no concern here: the log reads without it.
         // That checkpoint cleans no log, so a log cleaned is this writer's doing, and `finish` can tell whether it may
         // have been.
-        reach("other checkpoint");
-        let _ = checkpoint::write(&self.log, &snapshot);
+        if let Ok(written) = checkpoint::write(&self.log, &snapshot) {
+            reach("other checkpoint");
+            self.put_unknown_fields(&written.files[0].name)?;
+        }
         Ok(())
+    }
+
+    /// Adds to the actions of the checkpoint `name` a field the protocol does not name. Adds typed statistics and
+    /// partition values too, of types this writer does not write, where the checkpoint has none.
+    fn put_unknown_fields(&self, name: &str) -> Result<(), String> {
+        let (bytes, _held) = self.log.get(name)?.ok_or_else(|| format!("{name} is gone"))?;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .and_then(|b| b.build())
+            .map_err(|e| format!("{name}: {e}"))?;
+        let mut writer: Option<ArrowWriter<Vec<u8>>> = None;
+        for batch in reader {
+            let batch = batch.map_err(|e| format!("{name}: {e}"))?;
+            let rows = batch.num_rows();
+            let typed: Vec<(&str, ArrayRef)> = vec![
+                ("at", Arc::new(TimestampMillisecondArray::from(vec![1; rows]))),
+                ("day", Arc::new(Date32Array::from(vec![1; rows]))),
+                ("price", Arc::new(Decimal128Array::from(vec![1; rows]))),
+                ("ratio", Arc::new(Float64Array::from(vec![1.5; rows]))),
+            ];
+            let typed: ArrayRef = Arc::new(StructArray::try_from(typed).unwrap());
+            let schema = batch.schema();
+            let columns = schema.fields().iter().zip(batch.columns()).map(|(action, column)| {
+                let (fields, mut values, nulls) = column.as_struct().clone().into_parts();
+                let mut fields = fields.to_vec();
+                let unknown: &[&str] = match action.name().as_str() {
+                    "add" => &["stats_parsed", "partitionValues_parsed", "unknown"],
+                    _ => &["unknown"],
+                };
+                for name in unknown
+                    .iter()
+                    .filter(|name| column.as_struct().column_by_name(name).is_none())
+                {
+                    fields.push(Arc::new(Field::new(*name, typed.data_type().clone(), true)));
+                    values.push(typed.clone());
+                }
+                let wider: ArrayRef = Arc::new(StructArray::new(fields.into(), values, nulls));
+                (action.name().clone(), wider, true)
+            });
+            let wider = RecordBatch::try_from_iter_with_nullable(columns).unwrap();
+            let writer = writer.get_or_insert_with(|| ArrowWriter::try_new(Vec::new(), wider.schema(), None).unwrap());
+            writer.write(&wider).unwrap();
+        }
+        let bytes = writer.expect("a checkpoint has a row").into_inner().unwrap();
+        self.log.put(name, bytes).map(drop)
     }
 
     /// Reads what the log holds now: each new commit is kept, each kept one must be unchanged, and each new
@@ -2736,7 +2858,10 @@ impl Run {
             {
                 reach("checkpoint checked");
                 let read = self.read_checkpoint(&entry.name, entry.size)?;
-                let replayed = self.replay(version)?;
+                let mut replayed = self.replay(version)?;
+                if statistics_as(&replayed) == (false, false) {
+                    replayed.files.values_mut().for_each(|(_, records)| *records = None);
+                }
                 if read != replayed {
                     return Err(format!(
                         "checkpoint {version} holds {read:?}, and the commits to it replay to {replayed:?}"
@@ -2778,11 +2903,23 @@ impl Run {
                 let Some(actions) = batch.column_by_name(column) else {
                     continue;
                 };
-                for row in (0..batch.num_rows()).filter(|&row| actions.is_valid(row)) {
-                    let action = checkpoint::to_json(actions, row)?;
+                let unknown = actions.as_struct().column_by_name("unknown").is_some();
+                let holds = |name: &str| actions.as_struct().column_by_name(name).is_some();
+                let form = (holds("stats"), holds("stats_parsed"));
+                if add && !unknown && form != statistics_as(&replay) {
+                    return Err(format!("{name} holds statistics as JSON and typed: {form:?}"));
+                }
+                for action in checkpoint::to_json(actions)?.iter().filter(|action| !action.is_null()) {
                     let path = action["path"].as_str().ok_or("a file action has no path")?;
                     let dv: Option<DeletionVector> = serde_json::from_value(action["deletionVector"].clone()).ok();
-                    replay.files.insert(file_key(path, dv.as_ref()), add);
+                    let typed = action["stats_parsed"]["numRecords"].as_i64();
+                    let records = match (records(&action["stats"]), typed) {
+                        (Some(json), Some(typed)) if json != typed => {
+                            return Err(format!("{name} adds {path} with {json} rows and with {typed}"));
+                        }
+                        (json, typed) => json.or(typed).filter(|_| add),
+                    };
+                    replay.files.insert(file_key(path, dv.as_ref()), (add, records));
                 }
             }
         }
@@ -2882,20 +3019,26 @@ impl Run {
                 .collect();
             let ours = actions.iter().any(|a| a["commitInfo"]["engineInfo"] == "smeltr");
             let changed = actions.iter().find_map(|a| a.get("metaData"));
-            if let (true, Some(changed), Some(before)) = (ours, changed, metadata["schemaString"].as_str()) {
+            if let (true, Some(changed), true) = (ours, changed, metadata.is_object()) {
+                // Without the physical names and ids that a table which maps no columns ignores, and a commit drops.
+                let before = StructType::of(
+                    &serde_json::from_value(protocol.clone()).unwrap(),
+                    &serde_json::from_value(metadata.clone()).unwrap(),
+                )?
+                .to_json();
                 let fields = |schema: &str| {
-                    let schema: Value = serde_json::from_str(schema).unwrap();
-                    schema["fields"].as_array().cloned().unwrap_or_default()
+                    let mut fields = BTreeMap::new();
+                    fields_by_path(&mut serde_json::from_str(schema).unwrap(), "", &mut fields);
+                    fields
                 };
                 let widens = (protocol["writerFeatures"].as_array())
                     .is_some_and(|f| f.contains(&json!("typeWidening")))
                     && metadata["configuration"]["delta.enableTypeWidening"] == "true";
                 let after = fields(changed["schemaString"].as_str().unwrap());
-                for old in fields(before) {
-                    let Some(new) = after.iter().find(|f| f["name"] == old["name"]) else {
-                        continue;
+                for (name, old) in fields(&before) {
+                    let Some(new) = after.get(&name) else {
+                        return Err(format!("commit {version} drops {name}"));
                     };
-                    let name = &old["name"];
                     let (was, kept) = (type_changes(&old), type_changes(new));
                     if !kept.starts_with(&was) {
                         return Err(format!("commit {version} loses {name}'s type changes {was:?}"));
@@ -2916,9 +3059,13 @@ impl Run {
                             _ => return Err(format!("commit {version} changes {name} from {from} to {to}")),
                         },
                     };
-                    let partition = (metadata["partitionColumns"].as_array()).is_some_and(|p| p.contains(name));
+                    let partition = (metadata["partitionColumns"].as_array()).is_some_and(|p| p.contains(&json!(name)));
                     let iceberg = metadata["configuration"]["delta.enableIcebergCompatV2"] == "true";
-                    if !widens || partition || !widens_to(from, to) || (iceberg && from == "date") {
+                    let lists = |features: &str| {
+                        (protocol[features].as_array()).is_some_and(|f| f.contains(&json!("timestampNtz")))
+                    };
+                    let unlisted = to == "timestamp_ntz" && !(lists("readerFeatures") && lists("writerFeatures"));
+                    if !widens || partition || !widens_to(from, to) || (iceberg && from == "date") || unlisted {
                         return Err(format!("commit {version} changes {name} from {from} to {to}"));
                     }
                     let mut change = json!({"fromType": from, "toType": to});
@@ -2932,6 +3079,9 @@ impl Run {
                         ));
                     }
                     reach("widened");
+                    if from == "date" {
+                        reach("date widened to a time");
+                    }
                 }
             }
             for action in &actions {
@@ -3180,7 +3330,7 @@ impl Run {
         }
         self.check_compacted_rows()?;
         for key in &self.acked {
-            let live = replayed.files.get(key) == Some(&true) || compacted.contains(key);
+            let live = matches!(replayed.files.get(key), Some((true, _))) || compacted.contains(key);
             if added.get(key) != Some(&1) || !live {
                 return Err(format!("{key} was acknowledged and is not in the table once"));
             }

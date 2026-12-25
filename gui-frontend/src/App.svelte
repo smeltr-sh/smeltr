@@ -24,6 +24,7 @@
   import CrossIcon from './CrossIcon.svelte';
   import { store, stored } from './stored';
   import ErrorBar from './ErrorBar.svelte';
+  import { uncaught } from './errors.svelte';
   import WhyDisabled from './WhyDisabled.svelte';
   import { heldAreas, isAdministrator, levelIn, settleScope } from './access';
   import { pages, preload } from './pages.svelte';
@@ -232,6 +233,7 @@
   onBranchNeeded(
     (suggested) =>
       new Promise<string | null>((resolve) => {
+        if (branchAsk) return resolve(null);
         branchAsk = { suggested, resolve };
       }),
   );
@@ -382,7 +384,7 @@
   });
 </script>
 
-<svelte:window onkeydown={leaveOnEscape} />
+<svelte:window onkeydown={leaveOnEscape} onunhandledrejection={uncaught} />
 <WhyDisabled />
 
 {#if shellShown}

@@ -22,6 +22,7 @@ import { drag } from '../moves/docs';
 import { openSettings, pill, pillDests, routeFrom, showExceptions } from '../moves/routes';
 import { REPO } from '../demo';
 import { onScreen } from '../onscreen';
+import { freePort } from '../ports';
 import type { Download, Page } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1363,17 +1364,6 @@ test('A1: a receiver is captured as sent, warned of, and downloaded', async ({
   expect(lines[0].__source.remote).toBe('127.0.0.1');
   expect(lines[0].__source.transport).toBe('tcp');
 });
-
-/** A TCP port nothing listens on. */
-async function freePort(): Promise<number> {
-  const net = await import('node:net');
-  return new Promise((resolve) => {
-    const server = net.createServer().listen(0, '127.0.0.1', () => {
-      const { port } = server.address() as { port: number };
-      server.close(() => resolve(port));
-    });
-  });
-}
 
 /** Write `text` to `port` on one connection, and close it. */
 async function send(port: number, text: string): Promise<void> {
@@ -4997,7 +4987,10 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   await expect(dialog.getByRole('switch', { name: 'count distinct values' })).toHaveCount(0);
   const maintain = dialog.getByRole('switch', { name: 'maintain table' });
   await expect(maintain).toBeChecked();
+  const cluster = dialog.getByRole('textbox', { name: /^sorted file cluster size/ });
+  await cluster.fill('8 GiB');
   await maintain.click();
+  await expect(cluster).toHaveCount(0);
   const about = dialog.getByRole('button', { name: 'About maintain table', exact: true });
   await about.click();
   await expect(admin.getByText(/another tool\s+maintains the table/)).toBeVisible();
@@ -5211,7 +5204,49 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
     path: test.info().outputPath('iceberg-count-distinct-values-help.png'),
   });
   await aboutCounts.click();
+  const cluster = dialog.getByRole('textbox', { name: /^sorted file cluster size/ });
+  await expect(cluster).toHaveValue('');
+  await cluster.fill('256 MiB');
+  await expect(dialog.getByText('At least 512 MiB.')).toBeVisible();
+  await cluster.fill('8 GiB');
+  await cluster.blur();
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  // Only table maintenance merges files, so the field goes with the switch, and its value with it.
+  const maintain = dialog.getByRole('switch', { name: 'maintain table' });
+  await maintain.click();
+  await expect(cluster).toHaveCount(0);
+  await maintain.scrollIntoViewIfNeeded();
+  await admin.screenshot({ path: test.info().outputPath('iceberg-maintain-table-off.png') });
+  await maintain.click();
+  await expect(cluster).toHaveValue('');
+  await cluster.fill('8 GiB');
+  await cluster.blur();
+  await cluster.scrollIntoViewIfNeeded();
+  await admin.screenshot({ path: test.info().outputPath('iceberg-sorted-file-cluster-size.png') });
+  const aboutCluster = dialog.getByRole('button', {
+    name: 'About sorted file cluster size',
+    exact: true,
+  });
+  await aboutCluster.click();
+  await expect(admin.getByText(/smaller than this setting when memory runs short/)).toBeVisible();
+  await admin.screenshot({
+    path: test.info().outputPath('iceberg-sorted-file-cluster-size-help.png'),
+  });
+  await aboutCluster.click();
   await dialog.screenshot({ path: test.info().outputPath('iceberg-form.png') });
+  // Maintain table turns off once the form looks like S3 Tables, and the admin can turn it back on.
+  await expect(maintain).toBeChecked();
+  const warehouse = dialog.getByRole('textbox', { name: /^warehouse/ });
+  await warehouse.fill('123456789012:s3tablescatalog/lake');
+  await expect(maintain).not.toBeChecked();
+  await expect(cluster).toHaveCount(0);
+  const aboutMaintain = dialog.getByRole('button', { name: 'About maintain table', exact: true });
+  await aboutMaintain.click();
+  await expect(admin.getByRole('link', { name: /^Amazon S3 Tables/ })).toBeVisible();
+  await admin.screenshot({ path: test.info().outputPath('iceberg-s3-tables.png') });
+  await aboutMaintain.click();
+  await maintain.click();
+  await expect(maintain).toBeChecked();
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
@@ -5224,7 +5259,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
       id: 'lake-ice',
       type: 'iceberg',
       catalog: 'https://polaris.example.com/api/catalog',
-      warehouse: 'analytics',
+      warehouse: '123456789012:s3tablescatalog/lake',
       namespace: 'web',
       table: 'access_log',
       clientId: 'smeltr',
@@ -5233,7 +5268,9 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
       scope: 'PRINCIPAL_ROLE:ALL',
       region: 'eu-west-1',
       formatVersion: 3,
+      maintainTable: true,
       countDistinctValues: false,
+      sortedFileClusterBytes: '8 GiB',
     },
   ]);
 });
@@ -5796,6 +5833,68 @@ test('A10: an Elasticsearch destination sends from each zone to its own address,
       defaultIndex: 'logs',
       sniff: true,
       zoneAttribute: 'rack',
+    },
+  ]);
+});
+
+test('an Elasticsearch destination that creates data streams names their templates', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^id/ }).fill('logs');
+  await dialog.getByRole('textbox', { name: /^url/ }).fill('https://es.internal:9200');
+  await dialog.getByRole('textbox', { name: /^default index/ }).fill('logs-app-prod');
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+
+  const creates = dialog.getByRole('switch', { name: 'auto-create' });
+  const components = dialog
+    .getByRole('group', { name: /^component templates/ })
+    .getByRole('textbox');
+  const priority = dialog.getByRole('spinbutton', { name: /^template priority/ });
+  await expect(creates).not.toBeChecked();
+  await expect(components).toHaveCount(0);
+  await expect(priority).toHaveCount(0);
+  await creates.click();
+  await components.fill('logs-ilm');
+  await components.press('Enter');
+  await components.fill('logs-settings');
+  await components.press('Enter');
+  await priority.fill('2000');
+  await priority.blur();
+  await dialog.screenshot({ path: test.info().outputPath('elasticsearch-auto-create.png') });
+
+  // Data streams take no `index`, so choosing it takes the settings away, and they come back empty.
+  const action = dialog.getByRole('combobox', { name: /^bulk action/ });
+  await action.selectOption('index');
+  await expect(creates).toHaveCount(0);
+  await expect(priority).toHaveCount(0);
+  await action.selectOption('create');
+  await expect(creates).not.toBeChecked();
+  await creates.click();
+  await components.fill('logs-ilm');
+  await components.press('Enter');
+  await priority.fill('2000');
+  await priority.blur();
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.destinations).toEqual([
+    {
+      id: 'logs',
+      type: 'elasticsearch',
+      url: 'https://es.internal:9200',
+      defaultIndex: 'logs-app-prod',
+      autoCreate: true,
+      componentTemplates: ['logs-ilm'],
+      templatePriority: 2000,
     },
   ]);
 });
@@ -6540,6 +6639,54 @@ test("a pipeline's columns drag, and keep their width", async ({ admin, api, lea
   const end = await admin.locator('.columns > .right-col').boundingBox();
   expect(end!.x + end!.width).toBeLessThanOrEqual(window * 0.4);
   expect(end!.width).toBeGreaterThanOrEqual(200);
+});
+
+// The editor warns about text too long for Elasticsearch to index once a route sends the pipeline to a destination that
+// creates data streams.
+test('a pipeline whose data stream would not find long text is told which field to map', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const pipeline = {
+    id: 'app',
+    name: 'app',
+    steps: [
+      {
+        type: 'eval',
+        id: 'e',
+        assignments: [{ target: '["@timestamp"]', expr: 'now()' }],
+      },
+    ],
+  };
+  await api.put(`/api/areas/shared/pipelines/app${ON}`, pipeline);
+  await api.put(`/api/areas/shared/samples/app${ON}`, {
+    id: 'app',
+    name: 'app',
+    ...pasted([{ _raw: 'stack trace '.repeat(100) }]),
+  });
+  const warning = admin.getByText('Choose an Elasticsearch type');
+  await goto(admin, leader, '#/build/pipelines/app/for/app');
+  await expect(admin.getByText('stack trace').first()).toBeVisible();
+  await expect(warning, 'no route sends it to Elasticsearch').toHaveCount(0);
+
+  await api.put(`/api/areas/shared/destinations${ON}`, [
+    {
+      id: 'es',
+      type: 'elasticsearch',
+      url: 'https://es.internal:9200',
+      defaultIndex: 'logs-app-prod',
+      autoCreate: true,
+    },
+  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'k', type: 'kafka', brokers: '127.0.0.1:9', topics: ['a'], groupId: 'g' }],
+    routes: [{ id: 'k', source: 'k', pipeline: 'app', deliver: [{ to: ['es'] }] }],
+  });
+  await admin.reload();
+  await expect(warning).toContainText('_raw');
+  await warning.scrollIntoViewIfNeeded();
+  await admin.screenshot({ path: test.info().outputPath('long-text-warning.png') });
 });
 
 // The fields whose sampled values people search for one exact value are offered as bloom filters, where the pipeline

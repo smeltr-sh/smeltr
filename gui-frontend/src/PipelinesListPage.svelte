@@ -100,12 +100,8 @@
 
   /** Saves `pipeline` under `folder` at once: the list has no Save of its own. */
   async function refile(pipeline: PipelineDto, folder: string) {
-    try {
-      if ((await putPipeline(pipeline.id, { ...pipeline, folder: folder || undefined })).ok)
-        await load();
-    } catch (e) {
-      reported(e);
-    }
+    if ((await putPipeline(pipeline.id, { ...pipeline, folder: folder || undefined })).ok)
+      await load();
   }
 
   async function remove(id: string, name: string) {
@@ -122,8 +118,6 @@
       if (res.ok) {
         await load();
       }
-    } catch (e) {
-      reported(e);
     } finally {
       deletingId = '';
     }

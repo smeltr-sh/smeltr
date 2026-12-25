@@ -115,13 +115,6 @@
         </li>
         <li>it has a column a data file can hold, one that is not <code>void</code> alone;</li>
         <li>
-          its checkpoints keep file statistics as JSON: <code
-            >delta.checkpoint.writeStatsAsJson</code
-          >
-          is not <code>false</code> and <code>delta.checkpoint.writeStatsAsStruct</code> is not
-          <code>true</code>;
-        </li>
-        <li>
           it is partitioned by columns of type <code>boolean</code>, <code>byte</code>,
           <code>short</code>, <code>integer</code>, <code>long</code>, <code>double</code>,
           <code>date</code>, <code>timestamp</code> or <code>string</code>.
@@ -323,7 +316,7 @@
       The table's protocol asks for more than this writer does. Write to a table whose protocol
       <a href="#before-you-start">Check table compatibility</a> lists.
     </dd>
-    <dt><strong>the table maps columns by …, which this writer does not</strong></dt>
+    <dt><strong>column mapping mode … is not supported</strong></dt>
     <dd>Write to a table that maps columns by name or by id, or not at all.</dd>
     <dt>
       <strong
@@ -502,8 +495,9 @@
   <dl>
     <dt><strong>Not enough memory</strong></dt>
     <dd>
-      The error contains <code>bytes this worker can hold for it</code>. Give the worker more
-      memory. Until it has enough, Smeltr leaves the files it could not compact as they are.
+      The error contains <code>bytes this worker can hold for it</code> or
+      <code>this worker has no memory free</code>. Give the worker more memory. Until it has enough,
+      Smeltr leaves the files it could not compact as they are.
     </dd>
     <dt><strong>Unity Catalog refuses a request</strong></dt>
     <dd>
