@@ -245,8 +245,8 @@ impl DeltaMaintainer {
 }
 
 /// Err when a run that read its files from the checkpoint at version `read_at` must stop: this writer does not support
-/// the table `fit` shows, or `fit` was read again from a later checkpoint. The commits since the later checkpoint do not
-/// show every change to the run's files, so a commit could bring back rows another writer deleted.
+/// the table `fit` shows, or `fit` was read again from a later checkpoint. The commits since the later checkpoint do
+/// not show every change to the run's files, so a commit could bring back rows another writer deleted.
 fn unmoved(fit: &Fit, read_at: i64) -> Result<(), String> {
     if fit.snapshot.checkpoint.as_ref().map(|c| c.version) != Some(read_at) {
         return Err("another writer wrote a newer checkpoint during the run".to_string());
@@ -312,6 +312,7 @@ pub(crate) fn in_file(
 /// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#partition-value-serialization). A zoned timestamp's value
 /// that names no zone is read as UTC, because the log does not say which zone its writer used. delta-kernel-rs reads it
 /// the same way
+///
 /// (https://github.com/delta-io/delta-kernel-rs/blob/e3581cf0079cd1353fb68c5b2fb53f974ead40fb/kernel/src/expressions/scalars.rs#L1015).
 /// A value that does not parse as the type of `to` is null when `lenient`, and Err otherwise.
 pub(crate) fn partition_values(values: &[Option<&str>], to: &Arrow, lenient: bool) -> Result<ArrayRef, String> {

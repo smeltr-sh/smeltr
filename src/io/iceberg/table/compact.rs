@@ -43,7 +43,8 @@ enum Committed {
 }
 
 impl IcebergMaintainer {
-    /// Rewrites the table's files that are due for `maintenance` (`compact::run`). Gives how many groups were rewritten.
+    /// Rewrites the table's files that are due for `maintenance` (`compact::run`). Gives how many groups were
+    /// rewritten.
     pub(super) fn compact(&mut self, fit: &mut Fit, maintenance: Maintenance) -> Result<usize, String> {
         let Some(read) = fit.metadata.current_snapshot().cloned() else {
             return Ok(0);
@@ -85,8 +86,8 @@ impl IcebergMaintainer {
         rewritten
     }
 
-    /// Rewrites the first clusters of `group`, read in `read`, as many as one rewrite takes ([`Rewritten::inputs`]), without
-    /// the rows that `deletes` delete.
+    /// Rewrites the first clusters of `group`, read in `read`, as many as one rewrite takes ([`Rewritten::inputs`]),
+    /// without the rows that `deletes` delete.
     fn rewrite(
         &self,
         fit: &Fit,

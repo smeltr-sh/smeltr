@@ -30,6 +30,7 @@ use crate::io::parquet_variant;
 use crate::io::sort::{SortOrder, Sorter};
 use crate::io::table::{self, Batches, Maintenance};
 use crate::memory_bank::{MemoryAccount, MemoryGrant};
+use crate::worker::memory::mib;
 
 /// The order a rewrite gives the rows of a group's files.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,8 +52,8 @@ impl RowOrder {
         }
     }
 
-    /// The order a rewrite gives the rows of files of a table whose sort order is `order`, when the files are, or are not,
-    /// `in_order`.
+    /// The order a rewrite gives the rows of files of a table whose sort order is `order`, when the files are, or are
+    /// not, `in_order`.
     pub(crate) fn of(order: &SortOrder, in_order: bool) -> RowOrder {
         match order.applied() {
             None => RowOrder::AsWritten,
@@ -174,10 +175,11 @@ fn clusters<W: Ord + Copy, F>(files: Vec<(u64, W, F)>, path: impl Fn(&F) -> &str
 /// Takes from a partition's `clusters` those to merge, and none when no merge is due. A merge is due once it has two
 /// clusters and, on the hourly run, `target` bytes.
 ///
-/// The merge takes every cluster smaller than three quarters of `target`, in the order they were written. Then it takes those that are
-/// not full, the smallest first, up to the last that is no larger than all before it together. So the merge at least
-/// doubles each of those, and a row is rewritten few times before its cluster is full. It stops once those that are not
-/// small add up to `cluster_bytes`, which bounds what one run rewrites when a partition has many of them.
+/// The merge takes every cluster smaller than three quarters of `target`, in the order they were written. Then it takes
+/// those that are not full, the smallest first, up to the last that is no larger than all before it together. So the
+/// merge at least doubles each of those, and a row is rewritten few times before its cluster is full. It stops once
+/// those that are not small add up to `cluster_bytes`, which bounds what one run rewrites when a partition has many of
+/// them.
 fn to_merge<W: Ord + Copy, F>(
     clusters: &mut Vec<(u64, W, Cluster<F>)>,
     target: u64,
@@ -211,10 +213,10 @@ pub(crate) struct Replacement<F, A> {
 }
 
 /// Rewrites `groups` (`rewrites`), and commits the groups rewritten each time their new files add up to `target`
-/// bytes, so a table of many partitions takes few commits. `rewrite` takes as many of a group's first clusters as it can,
-/// and rewrites them. `commit` commits replacements and gives how many of them it committed. Both are given `table`.
-/// Gives how many replacements were committed. When a group fails, tries every other group, then gives the first
-/// failure as Err.
+/// bytes, so a table of many partitions takes few commits. `rewrite` takes as many of a group's first clusters as it
+/// can, and rewrites them. `commit` commits replacements and gives how many of them it committed. Both are given
+/// `table`. Gives how many replacements were committed. Warns once of the most memory that a merge ran short of. When a
+/// group fails, tries every other group, then gives the first failure as Err.
 pub(crate) fn run<T, F, A>(
     table: &mut T,
     groups: Vec<Vec<Cluster<F>>>,
@@ -226,6 +228,7 @@ pub(crate) fn run<T, F, A>(
     let mut batch = Vec::new();
     let mut bytes = 0;
     let mut done = Vec::new();
+    let mut short = None;
     for mut group in groups {
         while !group.is_empty() {
             match rewrite(table, &group) {
@@ -233,6 +236,7 @@ pub(crate) fn run<T, F, A>(
                     let left = group.split_off(written.inputs);
                     let replaced = std::mem::replace(&mut group, left);
                     bytes += written.bytes;
+                    short = short.max(written.short);
                     batch.push(Replacement {
                         replaced: replaced.into_iter().flatten().collect(),
                         files: written.files,
@@ -255,11 +259,19 @@ pub(crate) fn run<T, F, A>(
         }
     }
     done.push(commit(table, batch));
+    if let Some(ShortMemory { needs, has }) = short {
+        let (needs, has) = (mib(needs as u64), mib(has as u64));
+        tracing::warn!(
+            name: "maintenance_memory_short", target: "destinations",
+            "Give this worker more memory for table maintenance. Merging {ROOMY_MERGE} of this table's sorted file clusters at once can take {needs}, and table maintenance on this worker has {has}. Until then, compaction rewrites the table's rows more often."
+        );
+    }
     done.into_iter().sum()
 }
 
 /// Whether the `maintenance` run rewrites a file that has lost `deleted` of its `rows`. Only the daily run does, once
 /// more than 5% are deleted, as in Delta's own compaction
+///
 /// (https://github.com/delta-io/delta/blob/master/spark/src/main/scala/org/apache/spark/sql/delta/sources/DeltaSQLConf.scala).
 pub(crate) fn worn(maintenance: Maintenance, deleted: i64, rows: i64) -> bool {
     maintenance == Maintenance::Daily && deleted > rows / 20
@@ -311,8 +323,8 @@ impl By {
         conform(array, to, self, &|a, to| self.widen(a, to))
     }
 
-    /// Returns `array`, a column of a file written before the table widened its type, as the table's type `to`. Err when
-    /// the table's format does not allow that widening (`widens`), or a value does not fit `to`.
+    /// Returns `array`, a column of a file written before the table widened its type, as the table's type `to`. Err
+    /// when the table's format does not allow that widening (`widens`), or a value does not fit `to`.
     fn widen(&self, array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
         let from = array.data_type();
         if !widens(from, to, !matches!(self, By::FieldId { .. })) {
@@ -357,8 +369,8 @@ pub(crate) fn cast(array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
 }
 
 /// Returns `array` as a column of type `to`. Fields are matched `by`. A struct field `array` lacks takes what `by`
-/// gives it, and one `to` lacks is dropped. Any other difference of type is `differ`'s to settle, and Err is `differ`'s.
-/// Err too when a struct field of `array` has no key to be matched by.
+/// gives it, and one `to` lacks is dropped. Any other difference of type is `differ`'s to settle, and Err is
+/// `differ`'s. Err too when a struct field of `array` has no key to be matched by.
 pub(crate) fn conform(
     array: &ArrayRef,
     to: &Arrow,
@@ -587,8 +599,20 @@ pub(crate) struct Rewritten<A> {
     pub(crate) files: Vec<A>,
     /// The files' size together.
     pub(crate) bytes: u64,
-    /// How many of its clusters, from the first, it took: all of them, or, in a merge, as many as [`Rewrite::open`] takes.
+    /// How many of its clusters, from the first, it took: all of them, or, in a merge, as many as [`Rewrite::open`]
+    /// takes.
     pub(crate) inputs: usize,
+    /// The memory it ran short of, if it is a merge that did ([`Merge::short`]).
+    pub(crate) short: Option<ShortMemory>,
+}
+
+/// Too little memory for a merge to read `ROOMY_MERGE` clusters like its own at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ShortMemory {
+    /// An estimate of the bytes such a merge would hold.
+    needs: usize,
+    /// The most bytes this one could hold.
+    has: usize,
 }
 
 /// A file a rewrite wrote: its key, size, rows and Parquet metadata.
@@ -604,6 +628,10 @@ pub(crate) struct RewrittenFile {
 /// The rows a merge reads of each input at a time. The fewer the rows, the less memory an input takes, and the more
 /// often the merge looks at every input for the next rows.
 const MERGED_ROWS: usize = 1024;
+
+/// How many clusters a merge has memory for when a table's rows are rewritten few times. With room for fewer, a row is
+/// rewritten more often before its cluster is full.
+const ROOMY_MERGE: usize = 10;
 
 /// The sorted file cluster size when the destination sets none.
 const DEFAULT_CLUSTER_BYTES: u64 = 100 << 30;
@@ -673,6 +701,15 @@ impl<K> Opened<'_, K> {
     }
 }
 
+/// The inputs that a merge takes, opened.
+struct Merge<'a, K> {
+    opened: Vec<Opened<'a, K>>,
+    /// The memory held for the file it writes.
+    file_held: MemoryGrant,
+    /// The memory it ran short of, when that left out inputs and it had room for fewer than `ROOMY_MERGE`.
+    short: Option<ShortMemory>,
+}
+
 impl Rewrite<'_> {
     /// Writes the rows of `inputs` to new files, each through a writer from `writer`. `inputs` gives each cluster as
     /// the rewrite comes to it, each of its files with which of its rows to keep ([`Reading::kept`]), and `added` gives
@@ -683,7 +720,7 @@ impl Rewrite<'_> {
     /// conformed, or a file cannot be written.
     pub(crate) fn write<A, K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>>(
         &self,
-        mut inputs: impl Iterator<Item = Result<Cluster<(Input, K)>, String>>,
+        mut inputs: impl ExactSizeIterator<Item = Result<Cluster<(Input, K)>, String>>,
         writer: impl Fn() -> FileWriter,
         added: impl Fn(RewrittenFile) -> Result<A, String>,
     ) -> Result<Rewritten<A>, String> {
@@ -698,9 +735,17 @@ impl Rewrite<'_> {
             Some(sorter) => writer().sorted_by(sorter.clone()),
             None => writer(),
         };
-        let (mut opened, mut file_held) = match merger {
+        let Merge {
+            mut opened,
+            mut file_held,
+            short,
+        } = match merger {
             Some(_) => self.open(inputs.by_ref(), &writer())?,
-            None => (Vec::new(), self.objects.memory.grant()),
+            None => Merge {
+                opened: Vec::new(),
+                file_held: self.objects.memory.grant(),
+                short: None,
+            },
         };
         // An even split of the merged inputs' bytes, so that no file is small.
         let merged = opened.iter().map(Opened::live_bytes).sum::<u64>();
@@ -775,20 +820,25 @@ impl Rewrite<'_> {
             bytes: files.iter().map(|file| file.size).sum(),
             files: (files.into_iter().map(|file| added(RewrittenFile { sorted, ..file }))).collect::<Result<_, _>>()?,
             inputs,
+            short,
         })
     }
 
     /// Opens as many of the first `inputs` as one merge takes, with a part of one file of each in memory at once.
-    /// Returns them with the memory held for the file that `writer` writes. A merge takes at least two inputs. It takes more until they
-    /// add up to the size of a sorted file cluster, while they and the file still fit in the most memory the account
-    /// could ever hold. It asks for that memory in one request. Err when that memory is not free now.
+    /// Returns them with the memory held for the file that `writer` writes. A merge takes at least two inputs. It takes
+    /// more until they add up to the size of a sorted file cluster, while they and the file still fit in the most
+    /// memory the account could ever hold. When they do not all fit, it leaves out the last ones that are larger than
+    /// all before them together, as [`to_merge`] does. It asks for that memory in one request. Err when that memory is
+    /// not free now.
     fn open<K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>>(
         &self,
-        mut inputs: impl Iterator<Item = Result<Cluster<(Input, K)>, String>>,
+        mut inputs: impl ExactSizeIterator<Item = Result<Cluster<(Input, K)>, String>>,
         writer: &FileWriter,
-    ) -> Result<(Vec<Opened<'_, K>>, MemoryGrant), String> {
+    ) -> Result<Merge<'_, K>, String> {
         let memory = &self.objects.memory;
-        // The row group in progress and its codecs, and in the upload the one before it and a part that is not full yet.
+        let (given, held) = (inputs.len(), memory.held());
+        // The row group in progress and its codecs, and in the upload the one before it and a part that is not full
+        // yet.
         let row_group = writer.row_group_room().min(most_of_row_group(memory));
         let file_holds = 2 * row_group + writer.most_codec_bytes() + PART_BYTES;
         let room = || memory.largest().saturating_sub(memory.held());
@@ -820,8 +870,23 @@ impl Rewrite<'_> {
             live_bytes += input.live_bytes();
             opened.push(input);
         }
+        let too_many = needed > room();
+        let most_of_one = opened.iter().map(|input| input.held.bytes() + input.unheld()).max();
         while opened.len() > 2 && needed > room() {
             needed -= opened.pop().map_or(0, |input| input.unheld());
+        }
+        let short = (too_many && opened.len() < given.min(ROOMY_MERGE)).then(|| ShortMemory {
+            needs: held + file_holds + ROOMY_MERGE * most_of_one.unwrap_or(0),
+            has: memory.largest(),
+        });
+        // Without the inputs left out, the merge may no longer double its largest one.
+        while let [before @ .., last] = &opened[..]
+            && too_many
+            && before.len() >= 2
+            && last.live_bytes() > before.iter().map(Opened::live_bytes).sum()
+        {
+            needed -= last.unheld();
+            opened.pop();
         }
         let mut planned = memory.grant();
         // Two files are merged even where the most they could use can never fit. Then each takes what it uses.
@@ -831,7 +896,11 @@ impl Rewrite<'_> {
                 input.held.join(planned.split(input.unheld()));
             }
         }
-        Ok((opened, planned))
+        Ok(Merge {
+            opened,
+            file_held: planned,
+            short,
+        })
     }
 
     /// Starts a new file named `name`, written through `writer`.
@@ -883,8 +952,8 @@ struct NewFile<'a> {
 }
 
 impl NewFile<'_> {
-    /// Writes `batch`. Returns whether it filled the row group in progress. That row group then ends here, except when the
-    /// writer sorts its rows: then the caller must end the whole file. `held` grows to what the file holds.
+    /// Writes `batch`. Returns whether it filled the row group in progress. That row group then ends here, except when
+    /// the writer sorts its rows: then the caller must end the whole file. `held` grows to what the file holds.
     fn write(&mut self, batch: RecordBatch, held: &mut MemoryGrant) -> Result<bool, String> {
         let most = most_of_row_group(&self.objects.memory);
         self.writer.write_batch(batch);
@@ -1164,13 +1233,13 @@ mod tests {
         let small = vec![cluster(1, 1), cluster(2, 1)];
         assert_eq!(
             merges(&files, 1000, Maintenance::Hourly),
-            [small.clone()],
+            std::slice::from_ref(&small),
             "120 is less than 200"
         );
-        // A second cluster of 200: all before it hold 320.
+        // A second cluster of 200: all before it add up to 320.
         files.extend([(100, 4, 0), (100, 4, 1)]);
         let grown = [small.clone(), vec![cluster(3, 2), cluster(4, 2)]].concat();
-        assert_eq!(merges(&files, 1000, Maintenance::Hourly), [grown.clone()]);
+        assert_eq!(merges(&files, 1000, Maintenance::Hourly), std::slice::from_ref(&grown));
         // The daily run rewrites a worn file of a full cluster alone.
         assert_eq!(
             merges(&files, 1000, Maintenance::Daily),
@@ -1192,7 +1261,7 @@ mod tests {
         let small: Vec<_> = (0..50).map(|cluster| (50, cluster, 0)).collect();
         let [group] = <[_; 1]>::try_from(merges(&small, 1000, Maintenance::Hourly)).unwrap();
         assert_eq!(group.len(), 50);
-        // Small files that hold twice the size of a cluster do not keep the others from growing.
+        // Small files that add up to twice the size of a cluster do not keep the others from growing.
         let clusters = (50..53).flat_map(|cluster| (0..5).map(move |at| (100, cluster, at)));
         let files: Vec<_> = (0..40).map(|cluster| (50, cluster, 0)).chain(clusters).collect();
         let [group] = <[_; 1]>::try_from(merges(&files, 1000, Maintenance::Hourly)).unwrap();
@@ -1248,6 +1317,7 @@ mod tests {
                     files: vec![()],
                     bytes: 40,
                     inputs: group.len().min(most),
+                    short: None,
                 }),
             },
             |commits, batch| {
@@ -1310,7 +1380,7 @@ mod tests {
     type Kept = fn(&RecordBatch) -> Result<Option<BooleanArray>, String>;
 
     /// `inputs`, as a rewrite that keeps every live row takes them.
-    fn all(inputs: &[Input]) -> impl Iterator<Item = Result<Cluster<(Input, Kept)>, String>> {
+    fn all(inputs: &[Input]) -> impl ExactSizeIterator<Item = Result<Cluster<(Input, Kept)>, String>> {
         (inputs.iter()).map(|input| Ok(vec![(copy(input), (|_| Ok(None)) as Kept)]))
     }
 
@@ -2407,6 +2477,104 @@ mod tests {
         let (written, _) = merged(&bounded, vec![wrong, alone()]);
         assert_eq!(written.files.iter().map(|file| file.rows).sum::<u64>(), 401_000);
         assert!(written.files.iter().all(|file| !file.sorted));
+    }
+
+    #[test]
+    fn a_run_warns_once_of_the_most_memory_a_merge_ran_short_of() {
+        let warned = |needs: &[Option<usize>]| -> Vec<String> {
+            let ran = || {
+                let mut needs = needs.iter().copied();
+                let groups = needs.clone().map(|_| vec![vec!["a"], vec!["b"]]).collect();
+                let rewrite = |needs: &mut dyn Iterator<Item = Option<usize>>, group: &[Cluster<&str>]| {
+                    let needs = needs.next().unwrap().map(|mib| mib << 20);
+                    Ok(Rewritten {
+                        files: vec![()],
+                        bytes: 40,
+                        inputs: group.len(),
+                        short: needs.map(|needs| ShortMemory { needs, has: 5 << 20 }),
+                    })
+                };
+                let table = &mut (&mut needs as &mut dyn Iterator<Item = Option<usize>>);
+                run(
+                    table,
+                    groups,
+                    100,
+                    |_| false,
+                    |needs, group| rewrite(needs, group),
+                    |_, batch| Ok(batch.len()),
+                )
+                .unwrap();
+            };
+            (crate::logs::said(ran).into_iter())
+                .filter(|(.., name, _)| name == "maintenance_memory_short")
+                .map(|(.., fields)| format!("{fields:?}"))
+                .collect()
+        };
+        assert!(warned(&[None, None]).is_empty());
+        let warnings = warned(&[Some(8), Some(20), None, Some(9)]);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("20 MiB") && warnings[0].contains("5 MiB"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_merge_short_of_memory_takes_only_clusters_it_doubles_and_says_what_it_needs() {
+        let ample = objects();
+        let kept = |input: &Input| (copy(input), (|_| Ok(None)) as Kept);
+        // Three clusters of one file, one of five and one of seven. Five is more than the three before it, and
+        // seven is less than the eight before it.
+        let files = sorted_numbers(&ample, 15, 10_000);
+        let clusters: Vec<&[Input]> = vec![&files[..1], &files[1..2], &files[2..3], &files[3..8], &files[8..]];
+        let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
+        let order = crate::io::sort::tests::ascending(1, &["v"]);
+        let codec = crate::io::settings::Compression::Snappy.into();
+        let row_groups = RowGroups {
+            bytes: 1 << 20,
+            uncompressed: false,
+        };
+        let writer = || FileWriter::of_table(schema.clone(), &codec, &[], None, row_groups);
+        // How many inputs a merge took with `bytes` of memory, and what it ran short of.
+        let taken = |bytes: usize| {
+            let objects = Objects {
+                memory: crate::memory_bank::MemoryBank::new(bytes).open(0),
+                ..ample.clone()
+            };
+            let rewrite = Rewrite {
+                objects: &objects,
+                beside: &files[0].path,
+                schema: &schema,
+                by: &By::Name {
+                    initial: HashMap::new(),
+                },
+                order: &order,
+                in_order: true,
+                target: 1 << 20,
+                cluster_bytes: u64::MAX,
+                subject: "lake",
+            };
+            let inputs = (clusters.iter()).map(|cluster| Ok(cluster.iter().map(kept).collect()));
+            let merge = rewrite.open(inputs, &writer()).unwrap();
+            (merge.opened.len(), merge.short)
+        };
+        let mut seen = Vec::new();
+        for bytes in (4 << 20..32 << 20).step_by(16 << 10) {
+            let (count, short) = taken(bytes);
+            assert_eq!(short.is_some(), count < clusters.len(), "{count} with {bytes}");
+            if let Some(short) = short {
+                assert!(short.needs > short.has && short.has == bytes, "{short:?}");
+                assert_eq!(taken(short.needs), (clusters.len(), None));
+            }
+            if seen.last() != Some(&count) {
+                seen.push(count);
+            }
+        }
+        assert_eq!(
+            seen,
+            [2, 3, 5],
+            "four would rewrite the cluster of five for three files"
+        );
     }
 
     #[test]

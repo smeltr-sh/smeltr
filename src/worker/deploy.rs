@@ -548,7 +548,6 @@ pub(crate) fn deploy(
     for (d, account) in accounts {
         // Every thread the destination and its egress start runs inside this, so each line they log names it.
         let _about = tracing::trace_span!(target: "destinations", "a destination", destination = %d.name).entered();
-        memory::warn_of_smaller_sorted_file_clusters(d, fit.maintenance);
         let handle = MetricsHandle::new(registry.clone(), format!("egress-{}", d.id));
         // A paced Kafka producer is sized at build for the most its queue may hold, since librdkafka fixes its
         // queue's bound then; the egress queue holds it to the target from the first send.
