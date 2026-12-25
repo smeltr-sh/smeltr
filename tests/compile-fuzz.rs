@@ -6,8 +6,9 @@
 //! 2. Each record comes out of a batch of all of them as it comes out alone.
 //! 3. The program rewritten to mean the same thing with a different layout -- its locals renamed, each write taken
 //!    through a `let`, a dead `let` before each statement, each step split where no local crosses, each call written
-//!    as a method, each step written as the code it lowers to -- gives the same records. A name resolved to the wrong
-//!    slot breaks this, where no assertion on the resolution path can see it.
+//!    as a method, each step written as the code it lowers to, each open object declared with its type -- gives the
+//!    same records. A name resolved to the wrong slot breaks this, where no assertion on the resolution path can see
+//!    it.
 //! 4. The program broken in one place -- a write of another type, an operator on an operand it does not take, a
 //!    condition that is not `bool`, a local declared twice in its block -- is refused.
 //!
@@ -22,7 +23,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 
 use serde_json::Value;
-use smeltr::core::buffer::BufferPool;
+use smeltr::core::buffer::{BufferPool, MemoryBudget, OverBudget};
 use smeltr::core::column::DataType;
 use smeltr::core::ctx::Ctx;
 use smeltr::core::error::{ErrorSink, ExceptionKind};
@@ -1584,6 +1585,10 @@ impl Gen {
 
     fn program(mut self) -> Program {
         let (mut steps, mut forms) = (Vec::new(), Vec::new());
+        if self.rng.chance(4) {
+            forms.push(Form::Code);
+            steps.push(self.keyed_step());
+        }
         for _ in 0..1 + self.rng.below(4) {
             for (form, step) in self.step() {
                 forms.push(form);
@@ -1595,6 +1600,75 @@ impl Gen {
             steps,
             forms,
         }
+    }
+
+    /// A step that adds keys to two objects, copies them and reads them into a field, in loops and `if`s in any order.
+    fn keyed_step(&mut self) -> Vec<S> {
+        let z = || E::Obj(vec![(Some("z".into()), E::Lit("0".into()))]);
+        let read = self.field(format!("f{}", self.bindings.len()), DataType::Str);
+        self.scopes.push(Vec::new());
+        let objects = [(); 2].map(|()| {
+            let ty = DataType::Struct(vec![("z".into(), DataType::I64)], true);
+            let id = self.fixed(ty, None);
+            self.bindings[id].name = format!("o{id}");
+            id
+        });
+        let mut out = vec![S::Assign(read, E::Lit("\"\"".into()))];
+        out.extend(objects.map(|o| S::Let(o, z())));
+        out.extend(self.keyed(0, &mut Vec::new(), read, objects));
+        out.extend(objects.map(|o| Self::keyed_read(read, E::Var(o))));
+        self.scopes.pop();
+        out
+    }
+
+    /// `read = read + (value as str)`.
+    fn keyed_read(read: usize, value: E) -> S {
+        let text = E::As(Box::new(value), DataType::Str);
+        S::Assign(read, E::Bin(BinOp::Add, Box::new(E::Var(read)), Box::new(text)))
+    }
+
+    /// Statements of `keyed_step`, in the loops that bind `keys`.
+    fn keyed(&mut self, depth: usize, keys: &mut Vec<usize>, read: usize, objects: [usize; 2]) -> Vec<S> {
+        let key = |k: &str| E::Lit(format!("\"{k}\""));
+        let mut out = Vec::new();
+        for _ in 0..1 + self.rng.below(4) {
+            let o = *self.rng.pick(&objects);
+            let from = E::Var(*self.rng.pick(&objects));
+            out.push(match self.rng.below(9) {
+                0..=2 if !keys.is_empty() => {
+                    let at = Place::At(E::Var(*self.rng.pick(keys)));
+                    S::Put(o, at, self.literal(&DataType::I64, 0))
+                }
+                3 => Self::keyed_read(read, E::Call(Callee::Prelude("keys"), vec![from])),
+                4 => Self::keyed_read(read, E::Obj(vec![(None, from)])),
+                5 => S::Assign(o, from),
+                6 => S::Assign(
+                    o,
+                    E::Obj(vec![(None, from), (Some("z".into()), self.literal(&DataType::I64, 0))]),
+                ),
+                7 if depth > 0 && depth < 4 => {
+                    let k = E::Var(*self.rng.pick(keys));
+                    let is_a = E::Bin(BinOp::Eq, Box::new(k), Box::new(key("a")));
+                    let (then, else_) = (
+                        self.keyed(depth + 1, keys, read, objects),
+                        self.keyed(depth + 1, keys, read, objects),
+                    );
+                    S::If(is_a, then, else_)
+                }
+                _ if depth < 4 => {
+                    self.scopes.push(Vec::new());
+                    let k = self.fixed(DataType::Str, None);
+                    self.bindings[k].name = format!("k{k}");
+                    keys.push(k);
+                    let body = self.keyed(depth + 1, keys, read, objects);
+                    keys.pop();
+                    self.scopes.pop();
+                    S::For(k, E::Arr(vec![key("a"), key("b"), key("c")]), body)
+                }
+                _ => Self::keyed_read(read, from),
+            });
+        }
+        out
     }
 
     /// A step, or the steps a parse needs: its text first.
@@ -1897,6 +1971,8 @@ struct Style {
     compound: bool,
     /// Each step as the code it means.
     as_code: bool,
+    /// Each local that holds an open object declared so. Undeclared, the compiler tracks which keys it holds.
+    declare_open: bool,
 }
 
 struct Writer<'p> {
@@ -1994,7 +2070,13 @@ impl Writer<'_> {
                 out.push_str(&format!("let tmp{t}: {ty} = {e}; {name} = tmp{t}; "));
             }
             S::Assign(id, e) => out.push_str(&format!("{} = {}; ", self.name(*id), self.expr(e))),
-            S::Let(id, e) => out.push_str(&format!("let {} = {}; ", self.name(*id), self.expr(e))),
+            S::Let(id, e) => {
+                let ty = match &self.p.bindings[*id].ty {
+                    ty @ DataType::Struct(_, true) if self.style.declare_open => format!(": {}", ty.spell()),
+                    _ => String::new(),
+                };
+                out.push_str(&format!("let {}{ty} = {}; ", self.name(*id), self.expr(e)));
+            }
             S::If(c, then, else_) => {
                 out.push_str(&format!("if ({}) {{ ", self.expr(c)));
                 then.iter().for_each(|s| self.stmt(s, out));
@@ -2538,6 +2620,7 @@ const CONSTRUCTS: &[&str] = &[
     "throw",
     "key write",
     "index write",
+    "key write in a loop",
     "update",
     "compound",
     "increment",
@@ -2644,7 +2727,10 @@ fn covers(p: &Program) -> BTreeSet<String> {
                 }
                 Node::S(S::Throw(_)) => "throw".into(),
                 Node::S(S::Put(_, Place::Key(_), _)) => "key write".into(),
-                Node::S(S::Put(_, Place::At(_), _)) => "index write".into(),
+                Node::S(S::Put(id, Place::At(_), _)) => match p.bindings[*id].ty {
+                    DataType::Struct(..) => "key write in a loop".into(),
+                    _ => "index write".into(),
+                },
                 Node::S(S::Update(_, place, op, e)) => {
                     out.insert("compound".into());
                     if place.is_some() {
@@ -2980,7 +3066,8 @@ fn show(steps: &[Step]) -> String {
 /// The records a run of `plan` over `docs` gives, and whether a `while` in it stopped at its budget uncaught: a
 /// `catch` takes the errors it catches, and the records show none.
 fn records(plan: &Plan, docs: &[&str]) -> (Vec<Value>, bool) {
-    let mut pool = BufferPool::new();
+    // A loop that doubles a text would ask for all the machine's memory.
+    let mut pool = BufferPool::with_budget(MemoryBudget::new(1 << 30));
     let mut errors = ErrorSink::new();
     let mut batch = raw_batch(plan, docs, &mut pool);
     let out = {
@@ -3101,6 +3188,7 @@ fn check(seed: u64) -> Result<Option<BTreeSet<String>>, String> {
         ("calls written as methods", one(|s| s.methods = true)),
         ("assigning operators", one(|s| s.compound = true)),
         ("steps written as code", one(|s| s.as_code = true)),
+        ("open objects declared", one(|s| s.declare_open = true)),
         (
             "all of them",
             Style {
@@ -3111,6 +3199,7 @@ fn check(seed: u64) -> Result<Option<BTreeSet<String>>, String> {
                 methods: true,
                 compound: true,
                 as_code: true,
+                declare_open: true,
             },
         ),
     ];
@@ -3124,6 +3213,9 @@ fn check(seed: u64) -> Result<Option<BTreeSet<String>>, String> {
     for (what, mut style) in rewrites {
         style.rename_locals &= !reads_message;
         let rewritten = write(style);
+        if format!("{rewritten:?}") == format!("{source:?}") {
+            continue;
+        }
         let plan = compile(&with_table(rewritten.clone()), &SourceMeta::KAFKA).map_err(|e| {
             let e: Vec<String> = e.iter().map(|x| x.to_string()).collect();
             format!(
@@ -3195,6 +3287,7 @@ fn generated_pipelines_compile_or_refuse_and_mean_the_same_however_written() {
         }
         Ok(Ok(None)) => Ok(()),
         Ok(Err(why)) => Err(why),
+        Err(panic) if panic.is::<OverBudget>() => Ok(()),
         Err(_) => Err(format!(
             "it panics\n  {}",
             show(

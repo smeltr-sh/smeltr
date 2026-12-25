@@ -730,7 +730,10 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
         compiled_patterns,
     };
     let misfits: Vec<CompileError> = (plan.listed_columns.iter())
-        .filter_map(|(step, list, name)| Some(CompileError::new(Some(*step), column_misfit(&plan, *list, name)?)))
+        .filter_map(|(step, list, name)| {
+            let why = column_misfit(&plan, *list, name)?;
+            Some(CompileError::new(Some(*step), format!("`{}` {why}", list.field())))
+        })
         .collect();
     if !misfits.is_empty() {
         return Err(misfits);
@@ -770,7 +773,8 @@ pub(crate) fn column_type<'p>(plan: &'p Plan, name: &str) -> Option<Option<&'p D
     })
 }
 
-/// Why `list` cannot name `name`, a field written as `column_type` expects it. `None` when it can.
+/// Why `list` cannot name `name`, a field written as `column_type` expects it. `None` when it can. The text returned
+/// goes after the name of the list, which the caller puts first.
 pub(crate) fn column_misfit(plan: &Plan, list: ColumnList, name: &str) -> Option<String> {
     let found = column_type(plan, name);
     use DataType::{Bool, Bytes, DateTime, Duration, F64, I64, Str};
@@ -782,7 +786,7 @@ pub(crate) fn column_misfit(plan: &Plan, list: ColumnList, name: &str) -> Option
         (ColumnList::BloomFilters, _) => "which is not text, a number, a time or bytes",
         (ColumnList::SortOrder, _) => "which is not text, a number, a time, bytes or a boolean",
     };
-    Some(format!("`{}` names `{name}`, {why}", list.field()))
+    Some(format!("names `{name}`, {why}"))
 }
 
 /// What a `while`'s condition is called where it is not a `bool`.
@@ -5137,6 +5141,7 @@ mod tests {
             Some(errors.into_iter().map(|e| e.message).collect::<Vec<_>>().join("; "))
         };
         assert_eq!(check(r#"["source.ip", "ok", "s"]"#), None);
+        assert_eq!(check("[] as array<str>"), None, "no sort order");
         for (value, why) in [
             (
                 "[s]",

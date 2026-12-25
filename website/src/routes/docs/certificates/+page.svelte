@@ -179,8 +179,8 @@
     <li><strong>Abandon switch</strong> cancels the switch.</li>
   </ul>
   <p>
-    Browsers must be told to trust a new authority separately. If the page says the socket refused
-    the reload, restart the leader. Replace proxy certificates at the proxy.
+    Browsers must be told to trust a new authority separately. Replace proxy certificates at the
+    proxy.
   </p>
   <p>
     If the leader starts and cannot serve the certificate you chose, for example because it expired,

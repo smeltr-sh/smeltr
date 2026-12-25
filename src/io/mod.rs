@@ -696,13 +696,13 @@ pub struct OutgoingRecord<'a> {
     columns: Option<&'a Columns>,
 }
 
-/// The columns a record lists for the table it goes to, each list empty where the record has none.
+/// The columns a record lists for the table it goes to.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ListedColumns {
-    /// `__destination.bloomFilters`.
+    /// `__destination.bloomFilters`, empty where the record has none.
     pub bloom_filters: Vec<String>,
-    /// `__destination.sortOrder`.
-    pub sort_order: Vec<String>,
+    /// `__destination.sortOrder`. An empty list asks for no sort order, and `None` for the destination's.
+    pub sort_order: Option<Vec<String>>,
 }
 
 impl ListedColumns {
@@ -710,9 +710,9 @@ impl ListedColumns {
     pub(crate) fn joined(lists: &[Arc<ListedColumns>]) -> ListedColumns {
         ListedColumns {
             bloom_filters: lists.iter().flat_map(|l| l.bloom_filters.iter().cloned()).collect(),
-            sort_order: (lists.iter().map(|l| &l.sort_order).find(|order| !order.is_empty()))
-                .cloned()
-                .unwrap_or_default(),
+            sort_order: (lists.iter().filter_map(|l| l.sort_order.as_ref()))
+                .find(|order| !order.is_empty())
+                .cloned(),
         }
     }
 }

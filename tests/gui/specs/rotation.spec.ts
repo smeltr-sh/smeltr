@@ -38,9 +38,7 @@ test('a rotation the fleet finishes leaves the leader presenting what is on disk
 
   const after = await api.get('/api/settings/tls');
   expect(after.authority.fingerprint).not.toBe(before.authority.fingerprint);
-  expect(after.restartRequired).toBe(false);
-  // What a worker pins and an operator downloads: refused while the socket presents a certificate other than
-  // the one on disk, which a cutover must not leave behind.
+  // What a worker pins and an operator downloads.
   const handed = await api.ctx.get('/api/worker/authority');
   expect(handed.status(), await handed.text()).toBe(200);
   expect(roots(await handed.text())).toBe(1);

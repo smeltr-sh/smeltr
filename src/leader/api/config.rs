@@ -253,6 +253,20 @@ pub(crate) fn routes() -> Routes<AppState> {
                 undo,
             ),
         )
+        .route(
+            "/api/preview/certificate",
+            Methods::new().post(
+                "Read the certificates in a PEM",
+                "Send the PEM text in `pem`, without a private key. The answer lists \
+                 the certificates in the same order as the PEM. `names` has the DNS \
+                 names and IP addresses that the certificate is for. `fingerprint` is \
+                 the certificate's SHA-256 fingerprint. `notAfterMillis` is when the \
+                 certificate expires, in milliseconds since 1970. If the PEM has a \
+                 private key or anything else that is not a certificate, the answer is \
+                 422.",
+                describe_certificates,
+            ),
+        )
 }
 
 /// What a request that names no branch acts on: `main`, so it reads what the fleet runs, and a write is refused by
@@ -1664,18 +1678,19 @@ async fn refuse_unlisted_certificates(
 /// What a PEM says about itself, so the editor can show a subject and an expiry beside the field it was pasted
 /// into. The leader reads it because `leader::tls` already does; a second implementation in the browser would
 /// drift from the one that decides whether a certificate is usable.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DescribeRequest {
     pub pem: String,
 }
 
-#[derive(serde::Serialize, Default)]
+#[derive(serde::Serialize, Default, schemars::JsonSchema)]
 pub(crate) struct DescribeResponse {
     pub certificates: Vec<crate::leader::tls::Described>,
 }
 
 /// Refused with why the PEM could not be read, in the words the save would use.
-pub(crate) async fn describe_certificates(Json(req): Json<DescribeRequest>) -> Envelope<DescribeResponse> {
+async fn describe_certificates(Json(req): Json<DescribeRequest>) -> Envelope<DescribeResponse> {
     crate::leader::tls::describe_each(req.pem.as_bytes(), "this")
         .map(|certificates| DescribeResponse { certificates })
         .map_err(Refusal::invalid)

@@ -357,16 +357,9 @@ pub(crate) fn enroll_router() -> Router<AppState> {
 
 /// `GET /api/worker/authority`: `ca.pem`, for a worker to pin against and an operator to hand around.
 async fn authority(State(state): State<AppState>) -> Response {
-    // This file's whole purpose is to be pinned. While the socket is still presenting the certificate before the
-    // last one, the disk describes a leader no handshake reaches: a worker that fetched this would pin a root its
-    // very next request refuses, and treat that as permanent.
-    // Asked as one answer: a check that the socket agrees, followed by a separate read, can be told yes and then
-    // hand back a set an upload swapped in underneath -- which is the pinning failure above by another route.
     let materials = match tls::current_if_agreed(&tls::dir_of(&state.data_dir)) {
         Ok(materials) => materials,
-        Err(e) => {
-            return (StatusCode::SERVICE_UNAVAILABLE, e.message().to_string()).into_response();
-        }
+        Err(e) => return (StatusCode::SERVICE_UNAVAILABLE, e.message().to_string()).into_response(),
     };
     (
         [

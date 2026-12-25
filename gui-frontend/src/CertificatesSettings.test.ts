@@ -42,7 +42,6 @@ const CERTIFICATES = {
   entry: null,
   names: ['localhost', '127.0.0.1', 'leader.example'],
   workerName: null,
-  restartRequired: false,
   unserved: null,
   rotation: {
     incoming: described('smeltr authority 2'),
@@ -361,7 +360,6 @@ describe('a certificate a start could not serve', () => {
       'Serve this certificate',
     );
     expect(target.textContent).toContain(why);
-    expect(target.textContent).not.toContain('Restart the leader');
 
     option('Leader issued')!.click();
     flushSync();

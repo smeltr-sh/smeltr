@@ -5318,6 +5318,12 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   const partitions = dialog.getByRole('group', { name: /^partition by/ }).getByRole('textbox');
   await partitions.fill('host');
   await partitions.press('Enter');
+  const sortOrder = dialog.getByRole('group', { name: /^sort order/ }).getByRole('textbox');
+  await sortOrder.fill('host');
+  await sortOrder.press('Enter');
+  await expect(dialog.getByText('Sort by host only if this destination')).toBeVisible();
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await admin.screenshot({ path: test.info().outputPath('delta-sort-order.png') });
   await expect(dialog.getByRole('switch', { name: 'auto-create' })).toBeChecked();
   const evolve = dialog.getByRole('switch', { name: 'evolve schema' });
   await expect(evolve).toBeChecked();
@@ -5349,6 +5355,7 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
       type: 'delta',
       location: 's3://lake/tables/web',
       partitionBy: ['host'],
+      sortOrder: ['host'],
       evolveSchema: false,
       maintainTable: false,
     },
@@ -5529,6 +5536,17 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
   const version = dialog.getByRole('combobox', { name: /^format version/ });
   await expect(version).toHaveValue('2');
   await version.selectOption('3');
+  const sortOrder = dialog.getByRole('group', { name: /^sort order/ }).getByRole('textbox');
+  for (const column of ['host', 'time']) {
+    await sortOrder.fill(column);
+    await sortOrder.press('Enter');
+  }
+  const aboutSortOrder = dialog.getByRole('button', { name: 'About sort order', exact: true });
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await aboutSortOrder.click();
+  await expect(admin.getByText(/Put first the column that\s+most of your/)).toBeVisible();
+  await admin.screenshot({ path: test.info().outputPath('iceberg-sort-order-help.png') });
+  await aboutSortOrder.click();
   // The counts are a switch of their own, on until the form turns it off.
   const counts = dialog.getByRole('switch', { name: 'count distinct values' });
   await expect(counts).toBeChecked();
@@ -5607,6 +5625,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
       scope: 'PRINCIPAL_ROLE:ALL',
       region: 'eu-west-1',
       formatVersion: 3,
+      sortOrder: ['host', 'time'],
       maintainTable: true,
       countDistinctValues: false,
       sortedFileClusterBytes: '8 GiB',
@@ -7069,6 +7088,71 @@ test('a step that sorts a Delta table by a bool or bytes column is warned of', a
   await admin.reload();
   await expect(warning).toBeVisible();
   await admin.screenshot({ path: test.info().outputPath('delta-sort-warning.png') });
+});
+
+// Every row in a partition has the same value for a column that partitions the table by its own value, so the step that
+// sorts by one says so. The values of a column under a transform can differ within a partition, so that one is not named.
+test('a step that sorts by a column that partitions a table it reaches is warned of', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await api.put(`/api/areas/shared/pipelines/access${ON}`, {
+    id: 'access',
+    name: 'access',
+    steps: [
+      { type: 'code', id: 'fields', body: 'host = "web-1"; user = "ana"; ok = true;' },
+      {
+        type: 'code',
+        id: 'sort',
+        body: '__destination.sortOrder = ["host", "user", "ok"];',
+      },
+    ],
+  });
+  await api.put(`/api/areas/shared/samples/access${ON}`, {
+    id: 'access',
+    name: 'access',
+    ...pasted([{ _raw: 'GET /' }]),
+  });
+  await api.put(`/api/areas/shared/destinations${ON}`, [
+    {
+      id: 'lake',
+      type: 'delta',
+      location: 's3://lake/access',
+      region: 'us-east-1',
+      partitionBy: ['host', 'ok'],
+    },
+    {
+      id: 'tables',
+      type: 'iceberg',
+      catalog: 'http://127.0.0.1:9',
+      namespace: 'logs',
+      table: 'access',
+      partitionBy: ['host', 'bucket(16, user)'],
+    },
+  ]);
+  const warning = admin.getByText('Sort by host only if');
+  await goto(admin, leader, '#/build/pipelines/access/for/access');
+  await expect(admin.getByText('web-1').first()).toBeVisible();
+  await expect(warning, 'no route sends it to a table').toHaveCount(0);
+
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [
+      { id: 'web', type: 'kafka', brokers: '127.0.0.1:9', topics: ['access'], groupId: 'g' },
+    ],
+    routes: [
+      { id: 'web', source: 'web', pipeline: 'access', deliver: [{ to: ['lake', 'tables'] }] },
+    ],
+  });
+  await admin.reload();
+  await expect(warning).toBeVisible();
+  await expect(warning).toContainText('for lake and tables are partitioned by host');
+  await expect(admin.getByText('Sort by user only if')).toHaveCount(0);
+  await expect(admin.getByText('Remove ok from __destination.sortOrder')).toBeVisible();
+  await expect(admin.getByText('Sort by ok only if'), 'one warning is enough').toHaveCount(0);
+  await warning.scrollIntoViewIfNeeded();
+  await admin.screenshot({ path: test.info().outputPath('partition-sort-warning.png') });
 });
 
 // The fields whose sampled values people search for one exact value are offered as bloom filters, where the pipeline
