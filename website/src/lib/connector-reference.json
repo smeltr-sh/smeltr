@@ -7751,9 +7751,9 @@
           {
             "name": "sortedFileClusterBytes",
             "type": "size",
-            "absent": "the size of the worker's memory for table maintenance, up to 16 GiB",
+            "absent": "100 GiB",
             "examples": ["8 GiB"],
-            "what": "This has no effect on a table without a [sort order](/docs/destinations/iceberg#sort-order), or when `maintainTable` is off. Raise this so that queries that filter on a table's sort order can skip more files. Table maintenance aims to merge this much sorted data at a time. It merges less when memory runs short. A value below the table's target file size counts as the target file size."
+            "what": "Raise this so that queries that filter on the first column of a table's [sort order](/docs/destinations/iceberg#sort-order) can skip more files. Lower it so that each run of table maintenance rewrites less data. A sorted file cluster is the files that Smeltr writes when it merges sorted files, with their rows in order from one file to the next. Smeltr merges a cluster again as data arrives, until it reaches 75% of this size. A value below the table's target file size counts as the target file size. This has no effect on a table without a sort order, or when `maintainTable` is off."
           },
           {
             "name": "countDistinctValues",
@@ -7965,7 +7965,7 @@
             "type": "integer",
             "absent": "the codec's default: 1 for zstd, 6 for gzip",
             "examples": [9],
-            "what": "How hard the codec works: a higher level is slower and compresses more. zstd takes 1 to 22 and gzip 1 to 9. snappy, lz4 and none take no level. A table's own `write.parquet.compression-level` wins over it."
+            "what": "How hard the codec works: a higher level is slower and compresses more. zstd takes 1 to 22 and gzip 1 to 9. snappy, lz4 and none take no level. When Smeltr creates a table with a codec that takes a level, it saves the level on the table as `write.parquet.compression-level`. A table's own level wins over this setting, so changing this setting later does not change that table. Change the property on the table instead."
           },
           {
             "name": "inFlight",
@@ -8141,9 +8141,9 @@
           {
             "name": "sortedFileClusterBytes",
             "type": "size",
-            "absent": "the size of the worker's memory for table maintenance, up to 16 GiB",
+            "absent": "100 GiB",
             "examples": ["8 GiB"],
-            "what": "This has no effect on a table without a [sort order](/docs/destinations/delta#sort-order), or when `maintainTable` is off. Raise this so that queries that filter on a table's sort order can skip more files. Table maintenance aims to merge this much sorted data at a time. It merges less when memory runs short. A value below the table's target file size counts as the target file size."
+            "what": "Raise this so that queries that filter on the first column of a table's [sort order](/docs/destinations/delta#sort-order) can skip more files. Lower it so that each run of table maintenance rewrites less data. A sorted file cluster is the files that Smeltr writes when it merges sorted files, with their rows in order from one file to the next. Smeltr merges a cluster again as data arrives, until it reaches 75% of this size. A value below the table's target file size counts as the target file size. This has no effect on a table without a sort order, or when `maintainTable` is off."
           },
           {
             "name": "accessKeyId",
