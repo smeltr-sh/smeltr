@@ -894,8 +894,9 @@
       : new Map(),
   );
   /**
-   * What each step that names a sort column is warned of, by the tables the pipeline reaches. The
-   * first does not ask to remove the column, because the pipeline may also write to other tables.
+   * The warnings for each step that names a sort column. The tables the pipeline reaches decide them.
+   * The partition column warning does not ask to remove the column, because the pipeline may also
+   * write to other tables.
    */
   let sortWarnings = $derived(
     ((result?.ok && result.sort_columns) || []).flatMap(([step, column, unbounded]) => {

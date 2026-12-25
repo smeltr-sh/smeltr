@@ -174,8 +174,8 @@ pub struct Preview {
     /// What compiles but is likely a mistake (`Plan::warnings`), each placed at its step as an error is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ApiError>,
-    /// Each column that a step names in `__destination.sortOrder`: the step's id, the column, and its type where a Delta
-    /// table's files have no lowest or highest value for it. The request's config need not have the pipeline's
+    /// Each column that a step names in `__destination.sortOrder`: the step's id, the column, and its type where a
+    /// Delta table's files have no lowest or highest value for it. The request's config need not have the pipeline's
     /// destinations, so the caller decides which columns to warn of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sort_columns: Vec<(String, String, Option<String>)>,
@@ -1178,8 +1178,8 @@ fn schema_warnings(
     (warned, fixes, crate::schema::missing(produces, &findings))
 }
 
-/// Each column that a step of `plan` names in `__destination.sortOrder`: the step's id, the column, and its type where a
-/// Delta table's files have no lowest or highest value for it.
+/// Each column that a step of `plan` names in `__destination.sortOrder`: the step's id, the column, and its type where
+/// a Delta table's files have no lowest or highest value for it.
 fn sort_columns(plan: &Plan) -> Vec<(String, String, Option<String>)> {
     (plan.listed_columns.iter())
         .filter(|(_, list, _)| *list == ColumnList::SortOrder)
