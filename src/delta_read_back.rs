@@ -101,7 +101,7 @@ fn to_json(batch: &RecordBatch) -> Result<Vec<Map<String, Value>>, String> {
 }
 
 /// What `delta_kernel` says when it refuses a table the Delta protocol does not allow.
-const NOT_ALLOWED: [&str; 9] = [
+const NOT_ALLOWED: [&str; 10] = [
     "Unsupported minimum reader version 4",
     "Reader features should be present in writer features",
     "Writer features must be Writer-only or also listed in reader features",
@@ -111,17 +111,12 @@ const NOT_ALLOWED: [&str; 9] = [
     "not found in schema",
     "field is not nullable",
     "Found unmasked nulls for non-nullable",
+    "Found duplicate column(s)",
 ];
 
 /// Whether `why` is `delta_kernel` refusing a table the Delta protocol does not allow.
 pub(crate) fn not_allowed(why: &str) -> bool {
     NOT_ALLOWED.iter().any(|said| why.contains(said))
-}
-
-/// Whether `why` is `delta_kernel` refusing two columns whose names differ only in case. The Delta protocol does not
-/// forbid them.
-pub(crate) fn names_differ_in_case(why: &str) -> bool {
-    why.contains("Found duplicate column(s)")
 }
 
 /// Whether `why` is `delta_kernel` refusing a partition value whose year is past the years its calendar has. The Delta
@@ -138,17 +133,16 @@ mod tests {
 
     use super::*;
 
-    /// The table of a long `n` and of `column`, a time, that has one file, in the partition whose value of `column` is
-    /// `value`.
-    fn partitioned_by(column: &str, value: &str) -> Result<ReadBack, String> {
+    /// The table of a long `n` and a time `t` that has one file, in the partition whose value of `t` is `value`.
+    fn partitioned_by(value: &str) -> Result<ReadBack, String> {
         let schema = json!({"type": "struct", "fields": [
             {"name": "n", "type": "long", "nullable": true, "metadata": {}},
-            {"name": column, "type": "timestamp", "nullable": true, "metadata": {}}]});
+            {"name": "t", "type": "timestamp", "nullable": true, "metadata": {}}]});
         let commit = [
             json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
             json!({"metaData": {"id": "1", "format": {"provider": "parquet", "options": {}},
-                                "schemaString": schema.to_string(), "partitionColumns": [column], "configuration": {}}}),
-            json!({"add": {"path": "y.parquet", "partitionValues": {column: value}, "size": 1, "modificationTime": 1,
+                                "schemaString": schema.to_string(), "partitionColumns": ["t"], "configuration": {}}}),
+            json!({"add": {"path": "y.parquet", "partitionValues": {"t": value}, "size": 1, "modificationTime": 1,
                            "dataChange": true}}),
         ];
         let commit = commit.map(|action| action.to_string()).join("\n");
@@ -158,18 +152,11 @@ mod tests {
 
     #[test]
     fn a_partition_value_of_a_far_year_is_still_refused_by_delta_kernel() {
-        let refused = |value| partitioned_by("t", value).err().unwrap();
+        let refused = |value| partitioned_by(value).err().unwrap();
         assert!(far_year(&refused("+294247-01-10T04:00:54.775807Z")));
         assert!(far_year(&refused("-290308-12-21T19:59:05.224192Z")));
         assert!(!far_year(&refused("soon")));
         // Its file is missing, which only a table it takes gets to.
         assert!(!far_year(&refused("2026-01-10T04:00:54.775807Z")));
-    }
-
-    #[test]
-    fn columns_whose_names_differ_only_in_case_are_still_refused_by_delta_kernel() {
-        let refused = |column| partitioned_by(column, "2026-01-10T04:00:54.775807Z").err().unwrap();
-        assert!(names_differ_in_case(&refused("N")));
-        assert!(!names_differ_in_case(&refused("t")));
     }
 }
