@@ -4329,7 +4329,7 @@
             "type": "bool",
             "default": false,
             "examples": [true],
-            "what": "Off, the default: a request is answered as soon as it is received, so the sender never waits on a destination. If the worker crashes before the records are delivered, they are lost. On: a request is answered only once every destination has its records, so a crash loses nothing. But a destination can hold records for minutes before it delivers them, and many senders give up sooner: they send the request again, the records arrive more than once, and the sender can fall behind."
+            "what": "Off, the default: a request is answered as soon as it is received, so the sender never waits on a destination. The records are lost if the worker crashes, or frees their memory in a long outage, before it delivers them. On: a request is answered only once every destination has its records, so a crash loses nothing. But a destination can hold records for minutes before it delivers them, and many senders give up sooner: they send the request again, the records arrive more than once, and the sender can fall behind."
           },
           {
             "name": "maxConnections",
@@ -4478,7 +4478,7 @@
             "type": "bool",
             "default": false,
             "examples": [true],
-            "what": "Off, the default: a request is answered as soon as it is received, so the sender never waits on a destination. If the worker crashes before the records are delivered, they are lost. On: a request is answered only once every destination has its records, so a crash loses nothing. But a destination can hold records for minutes before it delivers them, and many senders give up sooner: they send the request again, the records arrive more than once, and the sender can fall behind."
+            "what": "Off, the default: a request is answered as soon as it is received, so the sender never waits on a destination. The records are lost if the worker crashes, or frees their memory in a long outage, before it delivers them. On: a request is answered only once every destination has its records, so a crash loses nothing. But a destination can hold records for minutes before it delivers them, and many senders give up sooner: they send the request again, the records arrive more than once, and the sender can fall behind."
           },
           {
             "name": "maxConnections",
@@ -4775,7 +4775,7 @@
             "type": "bool",
             "default": false,
             "examples": [true],
-            "what": "Off, the default: a request is answered as soon as it is received, so the sender never waits on a destination. If the worker crashes before the records are delivered, they are lost. On: a request is answered only once every destination has its records, so a crash loses nothing. But a destination can hold records for minutes before it delivers them, and many senders give up sooner: they send the request again, the records arrive more than once, and the sender can fall behind."
+            "what": "Off, the default: a request is answered as soon as it is received, so the sender never waits on a destination. The records are lost if the worker crashes, or frees their memory in a long outage, before it delivers them. On: a request is answered only once every destination has its records, so a crash loses nothing. But a destination can hold records for minutes before it delivers them, and many senders give up sooner: they send the request again, the records arrive more than once, and the sender can fall behind."
           },
           {
             "name": "maxConnections",
@@ -5122,7 +5122,7 @@
             "type": "bool",
             "default": false,
             "examples": [true],
-            "what": "Off, the default: a request is answered as soon as it is received, so the sender never waits on a destination. If the worker crashes before the records are delivered, they are lost. On: a request is answered only once every destination has its records, so a crash loses nothing. But a destination can hold records for minutes before it delivers them, and many senders give up sooner: they send the request again, the records arrive more than once, and the sender can fall behind."
+            "what": "Off, the default: a request is answered as soon as it is received, so the sender never waits on a destination. The records are lost if the worker crashes, or frees their memory in a long outage, before it delivers them. On: a request is answered only once every destination has its records, so a crash loses nothing. But a destination can hold records for minutes before it delivers them, and many senders give up sooner: they send the request again, the records arrive more than once, and the sender can fall behind."
           },
           {
             "name": "maxConnections",
@@ -5245,7 +5245,7 @@
             "type": "bool",
             "default": false,
             "examples": [true],
-            "what": "Off, the default: a request is answered as soon as it is received, so the sender never waits on a destination. If the worker crashes before the records are delivered, they are lost. On: a request is answered only once every destination has its records, so a crash loses nothing. But a destination can hold records for minutes before it delivers them, and many senders give up sooner: they send the request again, the records arrive more than once, and the sender can fall behind."
+            "what": "Off, the default: a request is answered as soon as it is received, so the sender never waits on a destination. The records are lost if the worker crashes, or frees their memory in a long outage, before it delivers them. On: a request is answered only once every destination has its records, so a crash loses nothing. But a destination can hold records for minutes before it delivers them, and many senders give up sooner: they send the request again, the records arrive more than once, and the sender can fall behind."
           },
           {
             "name": "maxConnections",
@@ -7751,9 +7751,9 @@
           {
             "name": "sortedFileClusterBytes",
             "type": "size",
-            "absent": "the size of the worker's memory for table maintenance, up to 16 GiB",
+            "absent": "100 GiB",
             "examples": ["8 GiB"],
-            "what": "This has no effect on a table without a [sort order](/docs/destinations/iceberg#sort-order), or when `maintainTable` is off. Raise this so that queries that filter on a table's sort order can skip more files. Table maintenance aims to merge this much sorted data at a time. It merges less when memory runs short. A value below the table's target file size counts as the target file size."
+            "what": "Raise this so that queries that filter on the first column of a table's [sort order](/docs/destinations/iceberg#sort-order) can skip more files. Lower it so that each run of table maintenance rewrites less data. A sorted file cluster is the files that Smeltr writes when it merges sorted files, with their rows in order from one file to the next. Smeltr merges a cluster again as data arrives, until it reaches 75% of this size. A value below the table's target file size counts as the target file size. This has no effect on a table without a sort order, or when `maintainTable` is off."
           },
           {
             "name": "countDistinctValues",
@@ -8136,14 +8136,14 @@
             "type": "bool",
             "default": true,
             "examples": [false],
-            "what": "Whether Smeltr cleans up old log entries, compacts small files and removes orphan files. Smeltr assigns one worker in the group to maintain each table. Every hour, the assigned worker checks for log entries older than `delta.logRetentionDuration` to delete, and for small files to compact. Once a day, it also checks for orphan files to remove. Turn this off if another tool maintains the table. Smeltr continues writing checkpoints either way."
+            "what": "Whether Smeltr cleans up old log entries, compacts small files and removes orphan files. Smeltr assigns one worker in the group to maintain each table. Every hour, the assigned worker checks for log entries older than `delta.logRetentionDuration` to delete, and for small files to compact. Once a day, it also checks for orphan files to remove. Turn this off if another tool maintains the table. Smeltr continues writing checkpoints and compacted commits either way."
           },
           {
             "name": "sortedFileClusterBytes",
             "type": "size",
-            "absent": "the size of the worker's memory for table maintenance, up to 16 GiB",
+            "absent": "100 GiB",
             "examples": ["8 GiB"],
-            "what": "This has no effect on a table without a [sort order](/docs/destinations/delta#sort-order), or when `maintainTable` is off. Raise this so that queries that filter on a table's sort order can skip more files. Table maintenance aims to merge this much sorted data at a time. It merges less when memory runs short. A value below the table's target file size counts as the target file size."
+            "what": "Raise this so that queries that filter on the first column of a table's [sort order](/docs/destinations/delta#sort-order) can skip more files. Lower it so that each run of table maintenance rewrites less data. A sorted file cluster is the files that Smeltr writes when it merges sorted files, with their rows in order from one file to the next. Smeltr merges a cluster again as data arrives, until it reaches 75% of this size. A value below the table's target file size counts as the target file size. This has no effect on a table without a sort order, or when `maintainTable` is off."
           },
           {
             "name": "accessKeyId",

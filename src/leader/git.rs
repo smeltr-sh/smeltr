@@ -2049,13 +2049,14 @@ pub fn problems_at(repo_path: &Path, tree: &str) -> Result<Vec<DeployProblem>, G
     for group in super::tree::groups_at(repo_path, tree)? {
         match super::tree::resolve_group_at(repo_path, tree, &group) {
             Ok(mut system) => {
-                let (_, broken) = system.compile_runnable();
+                system.compile_runnable();
                 let topology = system.topology;
-                let sources = (topology.sources.iter())
-                    .filter_map(|s| Some((format!("source {}", s.name), broken.sources.get(&s.id)?)));
-                let destinations = (topology.destinations.iter())
-                    .filter_map(|d| Some((format!("destination {}", d.name), broken.destinations.get(&d.id)?)));
-                let (stopped, errors): (Vec<_>, Vec<_>) = sources.chain(destinations).unzip();
+                let sources = (topology.sources.iter()).map(|s| (format!("source {}", s.name), &s.refused));
+                let destinations =
+                    (topology.destinations.iter()).map(|d| (format!("destination {}", d.name), &d.refused));
+                let (stopped, errors): (Vec<_>, Vec<_>) = (sources.chain(destinations))
+                    .filter(|(_, refused)| !refused.is_empty())
+                    .unzip();
                 if !stopped.is_empty() {
                     let errors: BTreeSet<&str> = errors.into_iter().flatten().map(String::as_str).collect();
                     problems.push(DeployProblem {
@@ -5123,9 +5124,9 @@ mod tests {
     }
 
     /// A commit can reach a branch some way smeltr did not write it (design doc, Config plane), so a deploy's caller
-    /// asks what does not load at what it deploys, and the deploy goes ahead once its caller has asked.
+    /// asks what will not run of what it deploys, and the deploy goes ahead once its caller has asked.
     #[test]
-    fn a_branch_that_does_not_load_is_named_and_still_deploys() {
+    fn a_branch_with_an_error_names_what_will_not_run_and_still_deploys() {
         let data = temp_dir("deploy-broken");
         let repo = repo_path(&data);
         put(&data, MAIN_BRANCH, &west("orders"), "a bundle for west");
@@ -5145,6 +5146,10 @@ mod tests {
 
         let broken = problems_at(&repo, &tip).unwrap();
         assert_eq!(broken.iter().map(|p| p.group.as_str()).collect::<Vec<_>>(), ["west"]);
+        assert!(
+            broken[0].effect.ends_with("these will not run: source m."),
+            "{broken:?}"
+        );
         let deployed_now = deploy_change(&data, "work", &Actor::system()).expect("asked, it deploys");
         assert_eq!(deployed(&repo).as_deref(), Some(deployed_now.as_str()));
         std::fs::remove_dir_all(&data).ok();

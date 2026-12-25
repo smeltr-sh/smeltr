@@ -461,6 +461,11 @@ pub(crate) fn object_id() -> String {
     BytesForm::Hex.text(&crate::crypto::random_bytes(ID_BYTES))
 }
 
+/// Whether `text` could be an [`object_id`].
+pub(crate) fn is_object_id(text: &str) -> bool {
+    text.len() == 2 * ID_BYTES && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// A runtime of its own for a destination's or a source's client I/O, which its threads wait on.
 pub fn runtime() -> Result<Arc<tokio::runtime::Runtime>, IoError> {
     tokio::runtime::Builder::new_multi_thread()

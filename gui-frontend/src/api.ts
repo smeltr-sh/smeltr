@@ -836,7 +836,7 @@ export interface TableChanges {
   autoCreate?: boolean;
   evolveSchema?: boolean;
   maintainTable?: boolean;
-  /** How much sorted data one merge takes. If absent, the worker sizes it based on available memory. */
+  /** The size of a sorted file cluster. If absent, 100 GiB. */
   sortedFileClusterBytes?: ByteCount;
 }
 
@@ -4632,7 +4632,7 @@ export function putSenderFields(
 ): Promise<{ ok: boolean; errors: ApiError[] }> {
   return apiJson(
     inArea(`/sources/${encodeURIComponent(source)}/senders/fields`, group),
-    json('PUT', { source, ...edits }),
+    json('PUT', edits),
   );
 }
 

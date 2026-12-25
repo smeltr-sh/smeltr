@@ -54,7 +54,7 @@ fn cold_source_config(
     }) = &mut source.kind
     {
         *group = capture_group_id(session);
-        *start = from.unwrap_or(crate::config_file::StartPositionDto::Latest);
+        *start = from.unwrap_or(crate::config_file::StartPositionDto::Latest {});
         *stop = None;
     }
     source
@@ -819,7 +819,7 @@ mod tests {
         };
         assert_eq!(group_id, "smeltr-capture-s1");
         assert_ne!(group_id, "production-group");
-        assert_eq!(*start, crate::config_file::StartPositionDto::Latest);
+        assert_eq!(*start, crate::config_file::StartPositionDto::Latest {});
     }
 
     /// A start the capture names is where it reads from, whatever the configuration's own start says.
@@ -1017,7 +1017,7 @@ mod tests {
     fn a_capture_with_a_start_reads_its_source_where_it_is_deployed() {
         let captures = Arc::new(with_room());
         let from_earliest = CaptureInvitation {
-            start: Some(crate::config_file::StartPositionDto::Earliest),
+            start: Some(crate::config_file::StartPositionDto::Earliest {}),
             ..invitation("s1", 10, 1_000_000, 60)
         };
         assert!(from_earliest.reads_source_itself());

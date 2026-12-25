@@ -246,6 +246,17 @@
       table’s current <a href="#sort-order">sort order</a>.
     </li>
     <li>
+      <strong>Sorted file clusters.</strong> To let queries that filter on the first column of the
+      table’s
+      <a href="#sort-order">sort order</a> skip more files, raise
+      <strong>sorted file cluster size</strong> (<code>sortedFileClusterBytes</code>). The default
+      is 100 GiB. A sorted file cluster is the files that one merge writes, with their rows in order
+      from one file to the next. The hourly and daily checks merge a cluster again once the
+      partition’s smaller files and clusters have at least as much data. The checks stop merging a
+      cluster once it reaches 75% of the sorted file cluster size. Each merge rewrites the whole
+      cluster.
+    </li>
+    <li>
       <strong>Deleted rows.</strong> The daily check also rewrites any file, whatever its size, with more
       than 5% of its rows deleted. Rows deleted by an equality delete file don’t count toward the 5%.
       Neither do rows deleted by a position delete file that covers several data files.
@@ -557,6 +568,20 @@
     <dd>
       Set <code>write.metadata.delete-after-commit.enabled</code> to <code>true</code> on the table.
       If another tool manages cleanup, disable <code>maintainTable</code>.
+    </dd>
+    <dt>
+      <strong
+        >Give this worker more memory for table maintenance. Merging 10 of this table's sorted file
+        clusters at once can take … MiB, and table maintenance on this worker has … MiB. Until then,
+        compaction rewrites the table's rows more often.</strong
+      >
+    </dt>
+    <dd>
+      Raise the memory limit of every worker in the worker group, or raise
+      <code>worker.runtime.maintenance_weight</code> to give table maintenance
+      <a href="/docs/enroll-worker/sizing#share-memory">a larger share</a>. A table with more
+      columns needs more memory. For example, with 128 MiB row groups, Smeltr calculates about 1.8
+      GiB for a table with 25 columns and 2.5 GiB for one with 100.
     </dd>
     <dt>
       <strong

@@ -648,6 +648,7 @@
     "ok": true
   },
   "GET /api/areas/{area}/{section}/{id}/connections": {
+    "dataStreams": false,
     "downstream": [
       {
         "area": "east",
@@ -663,7 +664,6 @@
       "east"
     ],
     "iceberg": false,
-    "dataStreams": false,
     "ok": true,
     "upstream": [
       {
@@ -1752,7 +1752,10 @@
         "assignmentIndex": null,
         "field": null,
         "function": null,
-        "item": null,
+        "item": {
+          "id": "all",
+          "section": "routes"
+        },
         "message": "worker group \"east\": route events → parse references unknown pipeline \"parse\"",
         "pipeline": null,
         "rule": null,
