@@ -80,7 +80,8 @@ jobs:
                   "md": r"\n\s*\n|\n(?=\s*[-*|#] ?)",
                   "svelte": r"\n\s*\n|(?=<)|(?<=>)|(?<=[;{}])\n",
               }.get(path.rpartition(".")[2], r"\n")
-              return [" ".join(sentence.split()) for sentence in re.split(rf"(?<=[.!?|])\s+|{line_end}", text) if sentence.strip()]
+              # A backslash at the end of a line continues a string on the next.
+              return [" ".join(sentence.split()) for sentence in re.split(rf"(?<=[.!?|])\s+|{line_end}", re.sub(r"\\\n\s*", "", text)) if sentence.strip()]
 
           last_reviewed_sha = subprocess.check_output(
               [
