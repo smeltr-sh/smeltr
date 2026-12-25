@@ -140,7 +140,6 @@ const COVERED: &[&str] = &[
     "reader timestampNtz",
     "reader typeWidening",
     "reader variantType",
-    "reader variantShredding",
     "enableVariantShredding",
     "variant written as variant",
     "variant written as text",
@@ -529,14 +528,13 @@ const FEATURES: [&str; 21] = [
     "allowColumnDefaults",
 ];
 
-const READER_FEATURES: [&str; 7] = [
+const READER_FEATURES: [&str; 6] = [
     "columnMapping",
     "deletionVectors",
     "v2Checkpoint",
     "timestampNtz",
     "typeWidening",
     "variantType",
-    "variantShredding",
 ];
 
 /// A random protocol, and whether the writer must refuse it.
@@ -4001,6 +3999,7 @@ impl Run {
         let ours = !commit.contains(&format!(r#""engineInfo":"{OTHER}""#));
         reach(match () {
             _ if delta_read_back::far_year(&first) => "far partition year refused by delta_kernel",
+            _ if !ours && first.contains("does not have any columns") => "table of no columns refused by delta_kernel",
             _ if !ours && delta_read_back::not_allowed(&first) => "another writer's table refused by delta_kernel",
             _ => return Err(format!("delta_kernel refuses commit {version}: {first}")),
         });

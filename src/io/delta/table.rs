@@ -1441,8 +1441,8 @@ fn wall_clock(micros: i64, digits: u32, separator: char) -> String {
     )
 }
 
-/// How the table holds a new column of a variant: natively where it has the `variantType` feature, but as text while it
-/// is IcebergCompatV2, which allows no variant column.
+/// How the table stores a new variant column: natively where the table has the `variantType` feature, but as text while
+/// the table is IcebergCompatV2, which allows no variant column.
 fn variants(snapshot: &Snapshot) -> Variants {
     match snapshot.protocol.writes("variantType") && !iceberg_compat_v2(&snapshot.metadata) {
         true => Variants::Native,
