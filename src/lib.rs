@@ -7,6 +7,8 @@ pub mod config_file;
 pub mod core;
 mod cpu_cache;
 pub mod crypto;
+#[cfg(test)]
+mod delta_read_back;
 mod disk;
 pub mod embedded;
 pub mod enrollment_code;

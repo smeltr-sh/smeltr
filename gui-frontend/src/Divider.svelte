@@ -19,6 +19,7 @@
   } & HTMLAttributes<HTMLElement> = $props();
 </script>
 
+<!-- A press on the line must not start the browser's drag of selected text, which would end the drag of the line. -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
   class="divider"
@@ -27,6 +28,7 @@
   aria-orientation={level ? 'horizontal' : 'vertical'}
   aria-label={label}
   onpointerdown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
+  onmousedown={(e) => e.preventDefault()}
   onpointermove={(e) => {
     if (e.currentTarget.hasPointerCapture(e.pointerId)) onmove(e);
   }}
