@@ -699,7 +699,8 @@ pub(crate) fn compact_commits(log: &Log, snapshot: &mut Snapshot) -> Result<(), 
             let first = last + 1 - COMPACTED_COMMITS;
             // Any writer's compacted commit of these commits has the same contents, so one that is already there
             // is left.
-            log.create(&compacted_name(first, last), reconciled(log, first, last)?)?;
+            let (compacted, _held) = reconciled(log, first, last)?;
+            log.create(&compacted_name(first, last), compacted)?;
             snapshot.since.compacted.push((first, last));
             in_a_row = 0;
         }
@@ -710,7 +711,7 @@ pub(crate) fn compact_commits(log: &Log, snapshot: &mut Snapshot) -> Result<(), 
 
 /// The lines of commits `first` through `last` that still count after the last of them, as the Delta protocol
 /// reconciles actions (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#action-reconciliation).
-pub(crate) fn reconciled(log: &Log, first: i64, last: i64) -> Result<Vec<u8>, String> {
+pub(crate) fn reconciled(log: &Log, first: i64, last: i64) -> Result<(Vec<u8>, MemoryGrant), String> {
     // The latest line for each thing that a later action can replace, by its kind and name.
     let (mut lines, mut held) = (BTreeMap::new(), log.grant());
     for version in first..=last {
@@ -735,7 +736,7 @@ pub(crate) fn reconciled(log: &Log, first: i64, last: i64) -> Result<Vec<u8>, St
             return Err(format!("_delta_log/{name} is gone"));
         }
     }
-    Ok(lines.into_values().collect::<String>().into_bytes())
+    Ok((lines.into_values().collect::<String>().into_bytes(), held))
 }
 
 /// The table at one version, but for its file list.
@@ -1521,7 +1522,7 @@ mod tests {
             &[info, remove("f3"), txn("app", 4390), domain("d", true)],
         );
 
-        let compacted = String::from_utf8(reconciled(&log, 4, 6).unwrap()).unwrap();
+        let compacted = String::from_utf8(reconciled(&log, 4, 6).unwrap().0).unwrap();
 
         let mut lines: Vec<&str> = compacted.lines().collect();
         lines.sort_unstable();
@@ -1573,7 +1574,7 @@ mod tests {
     /// Writes the compacted commit of `first` through `last`, then makes each commit in it but the last unreadable, so
     /// a table that reads was read from the compacted commit.
     fn compact_only(log: &Log, first: i64, last: i64) {
-        let lines = reconciled(log, first, last).unwrap();
+        let lines = reconciled(log, first, last).unwrap().0;
         log.put(&compacted_name(first, last), lines).unwrap();
         for version in first..last {
             log.put(&commit_name(version), b"not json".to_vec()).unwrap();

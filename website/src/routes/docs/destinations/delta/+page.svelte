@@ -200,7 +200,7 @@
   <p>
     Smeltr writes a checkpoint every 100 commits by default. Set
     <code>delta.checkpointInterval</code> on the table to change this interval. Smeltr writes
-    checkpoints even when <code>maintainTable</code> is off.
+    checkpoints and compacted commits even when <code>maintainTable</code> is off.
   </p>
   <p>
     To have Smeltr write V2 checkpoints, set <code>delta.checkpointPolicy</code> to <code>v2</code>

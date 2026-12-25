@@ -2993,7 +2993,7 @@ impl Run {
         let first = *rng.pick(&commits);
         // `below(n)` is less than n, so the last version is at most the newest.
         let last = first + 1 + rng.below((latest - first) as usize) as i64;
-        if self.create(&compacted_name(first, last), reconciled(&self.log, first, last)?) {
+        if self.create(&compacted_name(first, last), reconciled(&self.log, first, last)?.0) {
             reach("other compacted commit");
         }
         self.harvest()

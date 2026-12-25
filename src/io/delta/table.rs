@@ -788,7 +788,7 @@ struct DeltaMaintainer {
     log: Log,
     root: Location,
     rewrites: Option<Rewrites>,
-    /// Whether it does more than write checkpoints (`TableChanges::maintain_table`).
+    /// Whether maintenance does more than write checkpoints and compacted commits (`TableChanges::maintain_table`).
     maintain_table: bool,
     /// The table as the last run left it, without its file actions, so a run that finds no checkpoint due reads only
     /// the commits since.
@@ -844,8 +844,8 @@ impl DeltaMaintainer {
 
 impl Maintain for DeltaMaintainer {
     fn maintain(&mut self, maintenance: Maintenance, memory: &Arc<MemoryAccount>) {
-        // When no destination on this worker maintains its table, maintenance has no memory of its own. A checkpoint then
-        // takes its memory from the destination.
+        // When no destination on this worker maintains its table, maintenance has no memory of its own. A checkpoint
+        // and a compacted commit then take their memory from the destination.
         if self.maintain_table {
             self.log.charge_to(memory);
         }
@@ -879,7 +879,7 @@ impl Maintain for DeltaMaintainer {
 }
 
 impl DeltaMaintainer {
-    /// Does all that `maintenance` does besides writing a checkpoint. It logs what it leaves undone.
+    /// Does all of `maintenance` except writing a checkpoint and compacted commits. It logs what it leaves undone.
     fn clean_and_compact(&self, fit: &mut Fit, maintenance: Maintenance) {
         let subject = self.log.subject();
         if let Err(why) = checkpoint::clean(&self.log, fit, now_millis()) {
@@ -3246,8 +3246,8 @@ mod tests {
     #[test]
     fn the_assigned_worker_writes_a_due_checkpoint_within_a_minute_and_no_commit_does() {
         let (table, mut committer, checkpoints) = checkpointed_every_other();
-        // The table is assigned for its checkpoints even when no destination on the worker maintains its table, and
-        // maintenance then has no memory.
+        // The table is assigned for its checkpoints and compacted commits even when no destination on the worker
+        // maintains its table, and maintenance then has no memory.
         let memory = crate::memory_bank::MemoryBank::new(0).open(0);
         let mut maintainer = maintainer(&committer);
         maintainer.maintain_table = false;
