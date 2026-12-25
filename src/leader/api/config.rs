@@ -313,7 +313,7 @@ impl Shaped for BaseCommit {
         shapes.header = Some(BASE_COMMIT_HEADER);
         // A save that names no branch goes to `main`, and is refused.
         if let Some(query) = &mut shapes.query {
-            query.insert("required".into(), serde_json::json!(["branch"]));
+            query["required"] = serde_json::json!(["branch"]);
         }
     }
 }

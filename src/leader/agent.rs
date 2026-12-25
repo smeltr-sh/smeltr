@@ -177,7 +177,9 @@ pub fn system_prompt(catalog: &[Route], sites: &[String], instructions: &Instruc
          - Once the conversation is long, you read a summary in place of its older turns; read those turns back \
            with `GET /api/agent/conversations/this`.\n\
          - Every JSON answer is `{ ok, errors, ...fields }`; a list comes under a named field.\n\
-         - Bodies are camelCase, except `/api/areas/{area}/preview/pipeline` and `.../preview/routes`, whose fields are snake_case.\n\n\
+         - Bodies are camelCase, except `/api/areas/{area}/preview/pipeline` and `.../preview/routes`, whose fields are snake_case.\n\
+         - Before you write a body that names a type, such as `Step`, read that type with `GET /api/docs/page`, \
+           `path=/docs/api/types` and the type's name as `section`.\n\n\
          Routes (method, path, what it does, body):\n",
     );
     for route in catalog {

@@ -4,7 +4,7 @@
  * access the button selects the block, so the reader can copy it by hand.
  */
 export function copyButtons(node: HTMLElement) {
-  for (const pre of node.querySelectorAll('pre')) {
+  for (const pre of node.querySelectorAll<HTMLElement>('pre:not(.type)')) {
     // A bar before the block, drawn over its top corner: inside the block the button would scroll away with a
     // wide line, and the page's own nodes stay where Svelte put them.
     const bar = document.createElement('div');
