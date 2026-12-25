@@ -208,8 +208,48 @@ pub const COLUMNAR_BYTES_PER_THREAD: usize = 128 * 1024 * 1024;
 /// faster.
 pub const FETCH_BYTES_PER_THREAD: usize = 16 * 1024 * 1024;
 
-/// How much of the destinations' shared memory table maintenance gets, in percent.
-const MAINTENANCE_PERCENT: usize = 50;
+/// A part's weight when [`fit`] shares out memory: 0.01 to 100, in hundredths. Zero would leave the part nothing to
+/// borrow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Weight(u64);
+
+impl std::str::FromStr for Weight {
+    type Err = ();
+
+    fn from_str(written: &str) -> Result<Weight, ()> {
+        let weight: f64 = written.parse().map_err(drop)?;
+        if !(0.01..=100.0).contains(&weight) {
+            return Err(());
+        }
+        // At most 10,000, and never negative.
+        Ok(Weight((weight * 100.0).round() as u64))
+    }
+}
+
+/// How the parts that share a worker's memory weigh against each other. A part the worker does not run takes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryWeights {
+    /// The sources' memory bank and the Kafka sources' fetches, together.
+    pub sources: Weight,
+    /// The egress bank.
+    pub destinations: Weight,
+    /// The bank table maintenance runs in.
+    pub maintenance: Weight,
+}
+
+impl Default for MemoryWeights {
+    /// A source gives its memory back once its reader takes the bytes, while a queue holds its own until its
+    /// destination acknowledges them, and a destination that writes files writes larger ones the more it holds. So the
+    /// sources weigh least. Table maintenance weighs most, because the more it holds, the more sorted files one rewrite
+    /// merges.
+    fn default() -> MemoryWeights {
+        MemoryWeights {
+            sources: Weight(100),
+            destinations: Weight(200),
+            maintenance: Weight(300),
+        }
+    }
+}
 
 /// What [`fit`] gives a deployment to run under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,18 +282,18 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 ///
 /// The rest is shared: the columnar budget, the fetches, the egress bank every destination
 /// borrows from above its reserve, and the sources' memory bank, which their accounts borrow from above theirs. The columnar budget takes
-/// half, unless `stated_columnar` fixes it, and below 128 MiB for each of its `threads` transform threads. A destination
-/// that writes files weighs four times another, since its files grow with what it holds; a source's account weighs as
-/// one destination that writes none. A claim held at a bound gives the rest what its share would have
-/// exceeded.
+/// half, unless `stated_columnar` fixes it, and at most 128 MiB for each of its `threads` transform threads. `weights`
+/// divides the other half between the sources, the egress bank and table maintenance, however many sources and
+/// destinations there are. The Kafka sources' fetches and the sources' memory bank share the sources' part: what the
+/// fetches leave at their limit goes to the bank, and when memory is short, the fetches together and the bank each take
+/// half.
 ///
 /// A destination's queue holds what raises its throughput (`runtime::egress::pacing`), borrowing from the
 /// egress bank as far as its share of it, so a busy one takes what idle ones leave and a slow one holds little. A source's
 /// account grows as far as its share of the sources' bank. Only `delivered` destinations are sized: the rest are never built.
 ///
-/// When a delivered destination maintains its table, [`MAINTENANCE_PERCENT`] of the egress bank's part goes to a bank
-/// that only table maintenance uses. So neither the egress queues nor table maintenance waits on memory the other
-/// holds.
+/// Table maintenance has a bank of its own when a delivered destination maintains its table. So neither the egress
+/// queues nor table maintenance waits on memory the other holds.
 ///
 /// Lookup tables are left out: they are mapped files, whose pages the kernel drops under pressure.
 pub(super) fn fit(
@@ -263,6 +303,7 @@ pub(super) fn fit(
     memory: usize,
     threads: usize,
     stated_columnar: Option<usize>,
+    weights: MemoryWeights,
 ) -> Fit {
     let delivered_destinations = || (topology.destinations.iter()).filter(|d| delivered.contains(&d.id));
     let batches = lane_batches + delivered_destinations().count();
@@ -290,71 +331,53 @@ pub(super) fn fit(
     let FetchClaims { mut claims, floor } = fetch_claims(topology.sources.iter().filter(|s| is_kafka(s)), threads);
     let left = (memory as u64).saturating_sub(fixed + floor) as usize;
 
-    // The egress bank weighs what its queues would together: each its weight, as often as its buffer is held. Nothing
-    // bounds it above: a queue grows as far as its throughput asks and its share allows.
-    let buffers: u64 = delivered_destinations()
-        .map(|d| buffer_weight(&d.kind) * buffer_halves(&d.kind))
-        .sum();
-    if buffers > 0 {
-        claims.push(Claim {
-            weight: buffers / 2,
-            halves: 2,
-            least: 0,
-            most: usize::MAX,
-        });
-    }
-    // The sources with memory accounts weigh as many default queues: each holds about as much as one. Nothing bounds
-    // them above: a source holds what it is sent or reads into the memory the worker has, as a destination's queue
-    // does.
-    if !reserves.is_empty() {
-        claims.push(Claim {
-            weight: 2 * reserves.len() as u64,
-            halves: 2,
-            least: 0,
-            most: usize::MAX,
-        });
-    }
+    // Half of what is left, unless the fetches' leasts need more than the other half.
+    let held = |c: &Claim, size: usize| size.saturating_mul(c.halves as usize) / 2;
+    let least: usize = claims.iter().map(|c| held(c, c.least)).sum();
+    let half = (left / 2).min(left.saturating_sub(least));
+    let most = (threads * COLUMNAR_BYTES_PER_THREAD).max(LEAST_COLUMNAR_BYTES);
+    let columnar = stated_columnar.unwrap_or(half.clamp(LEAST_COLUMNAR_BYTES, most));
+
+    let delivers = delivered_destinations().next().is_some();
     let maintained = delivered_destinations().any(|d| d.kind.maintains_table());
-    let left = match stated_columnar {
-        Some(stated) => left.saturating_sub(stated),
-        None => {
-            // The columnar budget weighs as much as the queues together, as often as they are held: half of what is
-            // left between them, or all of it when there are none.
-            let queues: u64 = claims.iter().map(|c| c.weight * c.halves).sum();
-            claims.push(Claim {
-                weight: (queues / 2).max(1),
-                halves: 2,
-                least: LEAST_COLUMNAR_BYTES,
-                most: (threads * COLUMNAR_BYTES_PER_THREAD).max(LEAST_COLUMNAR_BYTES),
-            });
-            left
-        }
+    // The fetches have a most and a bank has none. So the sources' part has a most only when no source borrows from the
+    // sources' bank, and what the fetches leave then goes to the other parts.
+    let banked = !reserves.is_empty();
+    let sources = Claim {
+        least,
+        most: if banked {
+            usize::MAX
+        } else {
+            claims.iter().map(|c| held(c, c.most)).sum()
+        },
+        ..Claim::unbounded(weights.sources.0)
     };
-    let mut sizes = share(&claims, left).into_iter();
+    let part = |run: bool, weight: Weight| Claim {
+        most: if run { usize::MAX } else { 0 },
+        ..Claim::unbounded(weight.0)
+    };
+    let parts = [
+        sources,
+        part(delivers, weights.destinations),
+        part(maintained, weights.maintenance),
+    ];
+    let parts = share(&parts, left.saturating_sub(columnar));
+    // The fetches together weigh as much as the sources' bank, so when memory is short, more Kafka sources take no more
+    // from it. What the fetches leave goes to the bank.
+    let fetches = claims.iter().map(|c| c.halves).sum::<u64>().max(1);
+    if banked {
+        claims.push(Claim::unbounded(fetches));
+    }
+    let mut sizes = share(&claims, parts[0]).into_iter();
     for source in topology.sources.iter_mut().filter(|s| is_kafka(s)) {
         source.kind.set_fetch_bytes(sizes.next().expect("one size per claim"));
     }
-    let shared = if buffers > 0 {
-        sizes.next().expect("the egress bank's size")
-    } else {
-        0
-    };
-    let maintenance = if maintained {
-        shared * MAINTENANCE_PERCENT / 100
-    } else {
-        0
-    };
-    let sources = if reserves.is_empty() {
-        0
-    } else {
-        sizes.next().expect("the sources' bank's size")
-    };
     Fit {
-        columnar: stated_columnar.unwrap_or_else(|| sizes.next().expect("the columnar budget's size")),
-        egress: shared - maintenance,
-        maintenance,
+        columnar,
+        egress: parts[1],
+        maintenance: parts[2],
         batch_bytes,
-        sources,
+        sources: sizes.next().unwrap_or(0),
     }
 }
 
@@ -411,26 +434,25 @@ fn fetch_claims<'a>(sources: impl IntoIterator<Item = &'a SourceConfig>, threads
     FetchClaims { claims, floor }
 }
 
-/// How many halves of its queue budget a destination holds: an object store or table holds it twice, once more for
-/// the open files encoding it.
-fn buffer_halves(kind: &DestinationKind) -> u64 {
-    if kind.writes_files() { 4 } else { 2 }
-}
-
-/// A destination's weight in sharing memory: 2, or four times that for a destination that writes files, whose files
-/// grow with what it holds.
-fn buffer_weight(kind: &DestinationKind) -> u64 {
-    if kind.writes_files() { 8 } else { 2 }
-}
-
 /// One part's claim on what the fixed parts leave: its share, how many halves of its size it holds, and the least and
-/// most it may be. A destination that writes no files weighs 2, so the columnar budget can weigh half of all the queues
-/// exactly.
+/// most it may be.
 struct Claim {
     weight: u64,
     halves: u64,
     least: usize,
     most: usize,
+}
+
+impl Claim {
+    /// A bank's claim: held once, with no least and no most.
+    fn unbounded(weight: u64) -> Claim {
+        Claim {
+            weight,
+            halves: 2,
+            least: 0,
+            most: usize::MAX,
+        }
+    }
 }
 
 /// Each claim's size, in proportion to its weight within its bounds, the whole held within `bytes` wherever every
@@ -450,7 +472,8 @@ fn share(claims: &[Claim], bytes: usize) -> Vec<usize> {
             .filter(|(_, s)| s.is_none())
             .map(|(c, _)| c.weight * c.halves)
             .sum();
-        let size = |c: &Claim| (unsettled.saturating_mul(2 * c.weight) / shares.max(1)).min(usize::MAX as u64) as usize;
+        // In 128 bits, since memory times a large weight can overflow 64 bits. A share is at most twice `unsettled`.
+        let size = |c: &Claim| (u128::from(unsettled) * u128::from(2 * c.weight) / u128::from(shares.max(1))) as usize;
         // A claim below its least is settled first: raising it takes from the others. One above its most is settled
         // once none is below, as lowering it gives to them.
         let below: Vec<usize> = (0..claims.len())
@@ -650,7 +673,15 @@ mod tests {
         let mut topology = bundle();
         let delivered = every(&topology);
         let left = 4096 * MIB - FIXED - RESERVES;
-        let fitted = fit(&mut topology, &delivered, 0, 4096 * MIB, 32, None);
+        let fitted = fit(
+            &mut topology,
+            &delivered,
+            0,
+            4096 * MIB,
+            32,
+            None,
+            MemoryWeights::default(),
+        );
         assert_eq!(fitted.columnar, left / 2);
         assert_eq!(fitted.egress, left / 2);
     }
@@ -660,7 +691,15 @@ mod tests {
         let mut topology = bundle();
         let delivered = every(&topology);
         let left = 4096 * MIB - FIXED - RESERVES;
-        let fitted = fit(&mut topology, &delivered, 0, 4096 * MIB, 2, None);
+        let fitted = fit(
+            &mut topology,
+            &delivered,
+            0,
+            4096 * MIB,
+            2,
+            None,
+            MemoryWeights::default(),
+        );
         assert_eq!(fitted.columnar, 256 * MIB);
         assert_eq!(
             fitted.egress,
@@ -673,7 +712,15 @@ mod tests {
     fn a_stated_columnar_budget_leaves_the_rest_to_the_egress_bank() {
         let mut topology = bundle();
         let delivered = every(&topology);
-        let fitted = fit(&mut topology, &delivered, 0, 1024 * MIB, 8, Some(256 * MIB));
+        let fitted = fit(
+            &mut topology,
+            &delivered,
+            0,
+            1024 * MIB,
+            8,
+            Some(256 * MIB),
+            MemoryWeights::default(),
+        );
         assert_eq!(fitted.columnar, 256 * MIB);
         assert_eq!(fitted.egress, 1024 * MIB - FIXED - RESERVES - 256 * MIB);
     }
@@ -703,15 +750,23 @@ mod tests {
             - 4 * MIB
             - SENDERS
             - crate::io::kafka::ClientSizing::of(k).floor();
-        let fitted = fit(&mut topology, &delivered, 0, 1024 * MIB, 64, None);
+        let fitted = fit(
+            &mut topology,
+            &delivered,
+            0,
+            1024 * MIB,
+            64,
+            None,
+            MemoryWeights::default(),
+        );
         let SourceKind::Kafka(k) = &topology.sources[0].kind else {
             panic!("a Kafka source")
         };
         // `fetch_bytes` is held once, in its client's queue and fetches in flight, beyond the least request the client
         // asks of each broker; the egress bank once; the columnar budget as much as both together.
         assert_eq!(fitted.columnar, left / 2);
-        assert_eq!(k.fetch_bytes, left / 4);
-        assert_eq!(fitted.egress, left / 4);
+        assert_eq!(k.fetch_bytes, left / 6);
+        assert_eq!(fitted.egress, left / 3);
     }
 
     /// A Kafka source sized to its memory takes no more fetch memory than its transform threads' share: what it leaves
@@ -732,7 +787,15 @@ mod tests {
         .expect("the bundle loads")
         .topology;
         let delivered = every(&topology);
-        let fitted = fit(&mut topology, &delivered, 0, 32 * 1024 * MIB, 32, None);
+        let fitted = fit(
+            &mut topology,
+            &delivered,
+            0,
+            32 * 1024 * MIB,
+            32,
+            None,
+            MemoryWeights::default(),
+        );
         let SourceKind::Kafka(k) = &topology.sources[0].kind else {
             panic!("a Kafka source")
         };
@@ -776,7 +839,15 @@ mod tests {
         );
 
         let delivered = every(&topology);
-        fit(&mut topology, &delivered, 0, 1024 * MIB, 8, None);
+        fit(
+            &mut topology,
+            &delivered,
+            0,
+            1024 * MIB,
+            8,
+            None,
+            MemoryWeights::default(),
+        );
         let fetch: Vec<usize> = topology
             .sources
             .iter()
@@ -793,7 +864,15 @@ mod tests {
     fn the_lanes_are_set_aside() {
         let mut topology = bundle();
         let delivered = every(&topology);
-        let fitted = fit(&mut topology, &delivered, 16, 4096 * MIB, 32, None);
+        let fitted = fit(
+            &mut topology,
+            &delivered,
+            16,
+            4096 * MIB,
+            32,
+            None,
+            MemoryWeights::default(),
+        );
         assert_eq!(fitted.columnar, (4096 * MIB - FIXED - RESERVES - 64 * MIB) / 2);
     }
 
@@ -807,7 +886,15 @@ mod tests {
             .filter(|d| d.name == "out")
             .map(|d| d.id)
             .collect();
-        let fitted = fit(&mut topology, &delivered, 0, 4096 * MIB, 8, None);
+        let fitted = fit(
+            &mut topology,
+            &delivered,
+            0,
+            4096 * MIB,
+            8,
+            None,
+            MemoryWeights::default(),
+        );
         assert_eq!(fitted.columnar, 8 * COLUMNAR_BYTES_PER_THREAD);
         assert_eq!(
             fitted.egress,
@@ -816,10 +903,229 @@ mod tests {
         );
     }
 
-    /// Half of what the destinations would borrow goes to table maintenance, once, however many of them maintain a
-    /// table. With none delivered to that does, they borrow all of it.
+    /// What sources, the egress queues and table maintenance may borrow on a worker of 16 GiB and 16 threads running
+    /// one HTTP receiver into one maintained table. Its columnar budget is at its most, so weights move memory between
+    /// these three alone.
+    fn receiver_and_table(lane_batches: usize, weights: MemoryWeights) -> [usize; 3] {
+        let mut topology = crate::config_file::load_str(
+            r#"{ "version": 1,
+                 "sources": [{ "id": "in", "type": "httpReceiver", "port": 8080, "tokens": { "t": "T" } }],
+                 "destinations": [{ "id": "t", "type": "delta", "location": "s3://lake/t" }] }"#,
+        )
+        .expect("the bundle loads")
+        .topology;
+        let delivered = every(&topology);
+        let memory = 16 * 1024 * MIB;
+        let fitted = fit(&mut topology, &delivered, lane_batches, memory, 16, None, weights);
+        assert_eq!(fitted.columnar, 16 * COLUMNAR_BYTES_PER_THREAD);
+        [fitted.sources, fitted.egress, fitted.maintenance]
+    }
+
     #[test]
-    fn table_maintenance_takes_half_of_the_shared_memory_when_a_delivered_destination_maintains_a_table() {
+    fn a_weight_moves_memory_between_the_banks() {
+        let sized = |weights| receiver_and_table(0, weights);
+        let near = |a: usize, b: usize| assert!(a.abs_diff(b) <= 16, "{a} and {b}");
+        let weight = |written: &str| written.parse::<Weight>().unwrap();
+        let default = sized(MemoryWeights::default());
+        let whole: usize = default.iter().sum();
+        near(default[0] * 2, default[1]);
+        near(default[0] * 3, default[2]);
+
+        let [sources, egress, maintenance] = sized(MemoryWeights {
+            sources: weight("2"),
+            ..Default::default()
+        });
+        near(sources, egress);
+        near(sources * 3, maintenance * 2);
+        near(sources + egress + maintenance, whole);
+
+        let [sources, egress, maintenance] = sized(MemoryWeights {
+            maintenance: weight("1"),
+            ..Default::default()
+        });
+        near(sources * 2, egress);
+        near(sources, maintenance);
+        near(sources + egress + maintenance, whole);
+
+        let [sources, egress, maintenance] = sized(MemoryWeights {
+            destinations: weight("6"),
+            ..Default::default()
+        });
+        near(egress, 2 * maintenance);
+        near(sources * 3, maintenance);
+    }
+
+    /// The example the sizing guide shows: 16 GiB, 16 threads, one HTTP receiver and one Delta destination.
+    #[test]
+    fn the_sizing_guide_shows_what_weights_do() {
+        let guide = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/website/src/lib/worker-weights.json"
+        ))
+        .unwrap();
+        let guide: serde_json::Value = serde_json::from_str(&guide).unwrap();
+        let weight = |written: &str| written.parse::<Weight>().unwrap();
+        let halved = MemoryWeights {
+            maintenance: weight("1"),
+            ..Default::default()
+        };
+        let raised = MemoryWeights {
+            sources: weight("2"),
+            ..Default::default()
+        };
+        let weighed = [
+            ("default", MemoryWeights::default()),
+            ("`maintenance_weight` 1", halved),
+            ("`sources_weight` 2", raised),
+        ];
+        let sized = weighed.map(|(weights, w)| {
+            let [sources, destinations, maintenance] = receiver_and_table(super::super::deploy::lane_depth(16, 1), w)
+                .map(|bytes| format!("{:.1} GiB", bytes as f64 / (1024 * MIB) as f64));
+            serde_json::json!({
+                "weights": weights, "sources": sources, "destinations": destinations, "maintenance": maintenance
+            })
+        });
+        assert_eq!(guide, serde_json::json!(sized));
+    }
+
+    /// The weights are the whole split, however many sources and destinations a worker runs and whatever their kinds.
+    #[test]
+    fn the_split_does_not_follow_the_number_of_sources_or_destinations() {
+        for (sources, destinations) in [(1, 1), (10, 1), (1, 3), (10, 20)] {
+            let mut topology = mix(sources, destinations, true);
+            let delivered = every(&topology);
+            let memory = 16 * 1024 * MIB;
+            let fitted = fit(&mut topology, &delivered, 0, memory, 8, None, MemoryWeights::default());
+            let apart = (fitted.sources * 2).abs_diff(fitted.egress);
+            assert!(
+                apart <= 16,
+                "{sources} sources, {destinations} destinations: {fitted:?}"
+            );
+        }
+    }
+
+    /// What a Kafka source at its most leaves of the sources' part goes to the bank the other sources share.
+    #[test]
+    fn the_sources_bank_takes_what_kafka_fetches_leave() {
+        let sized = |kafka: usize| {
+            let mut topology = mix(1, 1, true);
+            topology.sources.extend(mix(kafka, 1, false).sources);
+            let delivered = every(&topology);
+            let weights = MemoryWeights::default();
+            let fitted = fit(&mut topology, &delivered, 0, 16 * 1024 * MIB, 8, None, weights);
+            let fetches: u64 = (source_parts(&topology.sources).iter()).map(|p| p.bytes).sum();
+            (fitted, fetches)
+        };
+        let (alone, _) = sized(0);
+        let (beside, fetches) = sized(3);
+        let sources = beside.sources + fetches as usize;
+        assert!(
+            sources.abs_diff(alone.sources) < 64 * MIB,
+            "{alone:?}, then {beside:?} and {fetches}"
+        );
+        assert!(beside.sources > alone.sources * 4 / 5, "{alone:?}, then {beside:?}");
+    }
+
+    /// More Kafka sources do not shrink the bank that the other sources share.
+    #[test]
+    fn more_kafka_sources_leave_the_sources_bank_its_size() {
+        let bank = |kafka: usize| {
+            let mut topology = mix(kafka, 1, false);
+            topology.sources.extend(mix(1, 1, true).sources);
+            let delivered = every(&topology);
+            let weights = MemoryWeights::default();
+            fit(&mut topology, &delivered, 0, 1024 * MIB, 64, None, weights).sources
+        };
+        let (one, ten) = (bank(1), bank(10));
+        assert!(ten > one * 9 / 10, "{one} beside one, {ten} beside ten");
+    }
+
+    /// What a Kafka source leaves at its limit goes to the other banks, and the columnar budget still takes half.
+    #[test]
+    fn the_columnar_budget_takes_half_whatever_a_kafka_source_leaves() {
+        for sources in ["1", "100"] {
+            let mut topology = mix(1, 1, false);
+            let delivered = every(&topology);
+            let weights = MemoryWeights {
+                sources: sources.parse().unwrap(),
+                ..Default::default()
+            };
+            let fitted = fit(&mut topology, &delivered, 0, 3584 * MIB, 32, None, weights);
+            let SourceKind::Kafka(k) = &topology.sources[0].kind else {
+                panic!("a Kafka source")
+            };
+            if sources == "100" {
+                assert_eq!(k.fetch_bytes, 32 * FETCH_BYTES_PER_THREAD);
+            }
+            let others = k.fetch_bytes + fitted.egress;
+            assert!(
+                fitted.columnar.abs_diff(others) <= 2,
+                "weight {sources}: {} and {others}",
+                fitted.columnar
+            );
+        }
+    }
+
+    /// Kafka sources and the sources with memory accounts split the sources' weight, so together they take no more
+    /// than either would alone.
+    #[test]
+    fn kafka_fetches_and_the_sources_bank_split_one_weight() {
+        let mut topology = mix(1, 1, false);
+        topology.sources.extend(mix(1, 1, true).sources);
+        let delivered = every(&topology);
+        let fitted = fit(
+            &mut topology,
+            &delivered,
+            0,
+            1024 * MIB,
+            64,
+            None,
+            MemoryWeights::default(),
+        );
+        let SourceKind::Kafka(k) = &topology.sources[0].kind else {
+            panic!("a Kafka source")
+        };
+        assert!(k.fetch_bytes.abs_diff(fitted.sources) <= 1, "{fitted:?}");
+        let apart = ((k.fetch_bytes + fitted.sources) * 2).abs_diff(fitted.egress);
+        assert!(apart <= 16, "{} fetched and {fitted:?}", k.fetch_bytes);
+    }
+
+    /// The sources' weight covers a Kafka source's fetches, and leaves the columnar budget as it was.
+    #[test]
+    fn the_sources_weight_covers_kafka_fetches() {
+        let sized = |sources: &str| {
+            let mut topology = mix(1, 1, false);
+            let delivered = every(&topology);
+            let weights = MemoryWeights {
+                sources: sources.parse().unwrap(),
+                ..Default::default()
+            };
+            let fitted = fit(&mut topology, &delivered, 0, 1024 * MIB, 64, None, weights);
+            match &topology.sources[0].kind {
+                SourceKind::Kafka(k) => (k.fetch_bytes, fitted.columnar),
+                _ => panic!("a Kafka source"),
+            }
+        };
+        let (fetch, columnar) = sized("1");
+        let (raised, given) = sized("2");
+        assert!(raised > fetch && raised < 2 * fetch, "{fetch} then {raised}");
+        assert_eq!(given, columnar);
+    }
+
+    #[test]
+    fn a_weight_is_a_number_from_a_hundredth_to_a_hundred() {
+        for (written, hundredths) in [("0.01", 1), ("0.5", 50), ("1", 100), ("1.0", 100), ("100", 10_000)] {
+            assert_eq!(written.parse(), Ok(Weight(hundredths)), "{written}");
+        }
+        for refused in ["0", "0.009", "-1", "100.01", "inf", "NaN", "half", ""] {
+            assert_eq!(refused.parse::<Weight>(), Err(()), "{refused}");
+        }
+    }
+
+    /// Table maintenance takes its weight once, however many destinations maintain a table. When no delivered destination
+    /// maintains a table, the destinations borrow all of it.
+    #[test]
+    fn table_maintenance_takes_its_weight_when_a_delivered_destination_maintains_a_table() {
         let split = |changes: [&str; 2], delivered: &[usize]| {
             let mut topology = crate::config_file::load_str(&format!(
                 r#"{{ "version": 1, "destinations": [
@@ -832,7 +1138,15 @@ mod tests {
             .expect("the bundle loads")
             .topology;
             let delivered: Vec<DestId> = delivered.iter().map(|&at| topology.destinations[at].id).collect();
-            let fitted = fit(&mut topology, &delivered, 0, 4096 * MIB, 8, None);
+            let fitted = fit(
+                &mut topology,
+                &delivered,
+                0,
+                4096 * MIB,
+                8,
+                None,
+                MemoryWeights::default(),
+            );
             (fitted.egress, fitted.maintenance)
         };
         let off = r#", "maintainTable": false"#;
@@ -841,8 +1155,15 @@ mod tests {
         assert!(all.0 > 1024 * MIB);
         for changes in [["", off], [off, ""], ["", ""]] {
             let (egress, maintenance) = split(changes, &[0, 1, 2]);
-            assert_eq!(egress + maintenance, all.0, "nothing else is sized differently");
-            assert!(egress.abs_diff(maintenance) <= 1, "{egress} and {maintenance}");
+            assert!(
+                all.0 - (egress + maintenance) <= 1,
+                "nothing else is sized differently: {egress} and {maintenance} of {}",
+                all.0
+            );
+            assert!(
+                (egress * 3).abs_diff(maintenance * 2) <= 6,
+                "{egress} and {maintenance}"
+            );
         }
         assert_eq!(split(["", ""], &[2]).1, 0, "neither table is delivered to");
         let signed = |name: &str| format!(r#", "signingName": "{name}", "region": "us-east-1""#);
@@ -873,7 +1194,15 @@ mod tests {
     fn too_little_memory_leaves_the_columnar_budget_at_its_least_and_nothing_to_borrow() {
         let mut topology = bundle();
         let delivered = every(&topology);
-        let fitted = fit(&mut topology, &delivered, 0, 256 * MIB, 8, None);
+        let fitted = fit(
+            &mut topology,
+            &delivered,
+            0,
+            256 * MIB,
+            8,
+            None,
+            MemoryWeights::default(),
+        );
         assert_eq!(fitted.columnar, LEAST_COLUMNAR_BYTES);
         assert_eq!(fitted.egress, 0, "each queue still holds its reserve");
     }
@@ -994,7 +1323,7 @@ mod tests {
 
     /// Sizes mixes of up to 100 sources and 20 destinations, and of 1000 sources and destinations together, to 2 to
     /// 32 GiB on 2 to 32 threads, the sources Kafka or receivers. Wherever the fixed parts and every part's least leave room, what the deployment
-    /// holds stays within its memory. Run with `--nocapture` for the table.
+    /// holds stays within its memory, whatever its weights. Run with `--nocapture` for the table.
     #[test]
     fn every_likely_mix_fits_its_memory() {
         println!("sources dests threads memory | batch KiB fixed reserves columnar fetch egress sources | held fits");
@@ -1002,15 +1331,21 @@ mod tests {
             .into_iter()
             .flat_map(|s| [1, 3, 20].map(|d| (s, d)))
             .chain([(800, 200), (500, 500), (200, 800)]);
+        let lopsided = MemoryWeights {
+            sources: Weight(1),
+            destinations: Weight(100),
+            maintenance: Weight(10_000),
+        };
         let mixes = mixes.flat_map(|(s, d)| [(s, d, false), (s, d, true)]);
-        for (sources, destinations, receiving) in mixes {
+        let mixes = mixes.flat_map(|(s, d, r)| [MemoryWeights::default(), lopsided].map(|w| (s, d, r, w)));
+        for (sources, destinations, receiving, weights) in mixes {
             for threads in [2, 8, 32] {
                 for gib in [2, 4, 8, 16, 32] {
                     let memory = gib * 1024 * MIB;
                     let mut topology = mix(sources, destinations, receiving);
                     let delivered = every(&topology);
                     let lane_batches = sources * super::super::deploy::lane_depth(threads, sources);
-                    let fitted = fit(&mut topology, &delivered, lane_batches, memory, threads, None);
+                    let fitted = fit(&mut topology, &delivered, lane_batches, memory, threads, None, weights);
                     let fixed =
                         (2 * BASELINE_BYTES + CAPTURE_RESERVE) as u64 + (lane_batches * fitted.batch_bytes) as u64;
                     let reserves: u64 = topology

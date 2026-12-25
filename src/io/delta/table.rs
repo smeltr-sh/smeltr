@@ -43,6 +43,7 @@ use crate::io::files::{
     Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, Lost, ParquetFormat,
     Partition, Partitioner, Refused, Reopen, Retry, Tables, Target, Writes,
 };
+use crate::io::iceberg::manifest::truncate_string_upper;
 use crate::io::objects::Location;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
@@ -895,7 +896,8 @@ impl Maintain for DeltaMaintainer {
             tracing::warn!(name: "log_not_cleaned", target: "destinations", destination = subject, error = %why, "the table's expired log entries could not be deleted: the worker tries again in an hour");
         }
         if maintenance == Maintenance::Daily
-            && let Err(why) = checkpoint::sweep(&self.log, &self.root, &fit)
+            && let Err(why) =
+                checkpoint::sweep(&self.log, &self.root, &fit).and(checkpoint::sweep_sidecars(&self.log, &fit))
         {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = subject, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
         }
@@ -1557,8 +1559,9 @@ fn leaf(schema: &StructType, parts: &[String]) -> Option<(Vec<String>, Option<Ki
     Some((fields.iter().map(|field| field.name.clone()).collect(), kind))
 }
 
-/// A footer bound as the statistics hold it: a timestamp cut to milliseconds, a string to its prefix. None when it
-/// cannot be held: a float JSON has no number for, or a string max longer than the prefix.
+/// A footer bound as the statistics store it: a timestamp cut to milliseconds, a string to its prefix, which for a max is
+/// raised to stay above the file's strings. None when it cannot be held: a float JSON has no number for, or a string max
+/// that no string of the prefix's length is above.
 fn bound(kind: &Kind, bound: &crate::io::table::Bound, max: bool) -> Option<Value> {
     use crate::io::table::Bound as B;
     Some(match (kind, bound) {
@@ -1573,7 +1576,7 @@ fn bound(kind: &Kind, bound: &crate::io::table::Bound, max: bool) -> Option<Valu
             let text = std::str::from_utf8(b).ok()?;
             match text.char_indices().nth(STRING_PREFIX) {
                 None => json!(text),
-                Some(_) if max => return None,
+                Some(_) if max => json!(truncate_string_upper(text, STRING_PREFIX)?),
                 Some((cut, _)) => json!(&text[..cut]),
             }
         }
@@ -3391,6 +3394,35 @@ mod tests {
             (false, true),
             "the second sweep comes within the day"
         );
+    }
+
+    #[test]
+    fn daily_maintenance_deletes_unused_sidecars_even_when_the_orphan_files_cannot_be_removed() {
+        let table = table_with(&st(&[("a", DataType::Str)]), &[], |a| {
+            if let Some(p) = a.get_mut("protocol") {
+                *p = json!({"minReaderVersion": 3, "minWriterVersion": 7,
+                            "readerFeatures": ["v2Checkpoint"], "writerFeatures": ["v2Checkpoint"]});
+            }
+        });
+        let committer = table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
+        // A file outside the table's bucket stops the removal of orphan files.
+        let foreign = json!({"path": "s3://other/x.parquet", "partitionValues": {}, "size": 1, "modificationTime": 1,
+                             "dataChange": true});
+        table.put(1, &[json!({"add": foreign})]);
+        let sidecar = Path::from("tbl/_delta_log/_sidecars/unused.parquet");
+        table
+            .runtime
+            .block_on(table.store.inner.put(&sidecar, vec![0].into()))
+            .unwrap();
+        table.store.aged.lock().insert(sidecar.to_string(), 3);
+        let mut maintainer = maintainer(&committer);
+        assert!(checkpoint::sweep(&maintainer.log, &maintainer.root, &maintainer.read().unwrap()).is_err());
+
+        let left = || table.runtime.block_on(table.store.inner.head(&sidecar)).is_ok();
+        maintainer.maintain(Maintenance::Hourly, &crate::memory_bank::ample());
+        assert!(left());
+        maintainer.maintain(Maintenance::Daily, &crate::memory_bank::ample());
+        assert!(!left());
     }
 
     /// The table's small files rewritten as a run of `committer`'s maintenance rewrites them, on the table as it is
@@ -5261,6 +5293,7 @@ mod tests {
                 "maxValues": {
                     p("ts"): "2017-11-16T22:31:08.123Z",
                     p("host"): "b",
+                    p("msg"): format!("{}{{", "z".repeat(31)),
                     p("n"): 5,
                     p("http"): {status.clone(): 404},
                 },
@@ -5274,6 +5307,19 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn a_long_strings_maximum_is_shortened_to_a_string_that_is_not_below_it() {
+        let shortened = |text: &str, max| bound(&Kind::String, &crate::io::table::Bound::Bytes(text.into()), max);
+        let long = "z".repeat(40);
+        assert_eq!(shortened(&long, false), Some(json!("z".repeat(32))));
+        assert_eq!(shortened(&long, true), Some(json!(format!("{}{{", "z".repeat(31)))));
+        assert_eq!(shortened(&"z".repeat(32), true), Some(json!("z".repeat(32))));
+        // The last character has none after it, so the one before it is raised.
+        let last = format!("a{}", char::MAX.to_string().repeat(40));
+        assert_eq!(shortened(&last, true), Some(json!("b")));
+        assert_eq!(shortened(&char::MAX.to_string().repeat(40), true), None);
     }
 
     #[test]

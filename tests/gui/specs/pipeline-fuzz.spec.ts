@@ -117,9 +117,7 @@ for (const seed of seeds(PIPELINE_SEEDS)) {
         await expect
           .poll(() => pauseOnScreen(page), { timeout: 5_000 })
           .toEqual(expectedPause(model));
-        // Off the steps, so no head's hover-only controls lie over its summary, and once the preview has answered and
-        // the steps have glided to the places its answer gives them.
-        await page.mouse.move(0, 0);
+        // Waits until the preview has answered and the steps have moved to where its answer puts them.
         await settled(page);
         // Two frames on, since a glide starts on the frame after the change that moves it. The wait itself is plain:
         // waitForFunction takes a promise the function answers for a truthy answer, not for the value it settles to.

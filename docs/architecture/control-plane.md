@@ -154,10 +154,20 @@ thread and its own [memory bank](runtime-stages.md#queues-are-the-memory-budget)
   target file size.
 - Once a day, it also removes the table's orphan files, and rewrites any
   partition's small files once there are two.
+- Once a day, it also removes a Delta table's sidecars that no checkpoint
+  references, unless the table sets `delta.enableExpiredLogCleanup` to `false`.
 - Once a day, it also rewrites any file, whatever its size, with more than 5% of
   its rows deleted. Until then, each query reads the deleted rows and leaves
   them out. In Iceberg, only deletes that name one data file count, because the
   count comes from the table's metadata.
+
+An Iceberg table or branch can set how old its snapshots may get. When neither
+does, a default age applies, and a default snapshot count shortens it on a
+branch with many commits. Every commit reads the table's metadata, which lists
+every snapshot. With frequent commits, five days of snapshots can make it too
+large for the catalog or for smeltr, and commits then fail. An age or a minimum
+count that the table or branch sets is always followed, so its metadata can
+still grow that large.
 
 A partition's small files are merged in the order they were written. When rows
 arrive in time order, each new file has rows from a short stretch of time, and a

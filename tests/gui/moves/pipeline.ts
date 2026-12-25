@@ -456,7 +456,9 @@ function aside(
   const hop = list.path[list.path.length - 1];
   if (!hop) return null;
   const outer = lists(steps).find(
-    (l) => l.path.length === list.path.length - 1 && l.path.every((h, k) => h === list.path[k]),
+    (l) =>
+      l.path.length === list.path.length - 1 &&
+      l.path.every((h, k) => h.at === list.path[k].at && h.branch === list.path[k].branch),
   )!;
   const owner = outer.steps[hop.at] as StepModel & { type: 'if' };
   if (by === 1 && hop.branch === 'then') return { to: owner.else, index: 0 };

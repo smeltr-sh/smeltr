@@ -105,6 +105,30 @@ fn an_enrolled_worker_needs_neither_an_enrollment_code_nor_a_group() {
     );
 }
 
+/// Each memory weight in the startup file is read, and one that would leave its part no memory refuses the start.
+#[test]
+fn a_memory_weight_of_zero_in_the_startup_file_refuses_to_start() {
+    let dir = temp_dir("zero-weight");
+    std::fs::write(dir.join("credential.token"), "a-persisted-token").unwrap();
+    for part in ["sources", "destinations", "maintenance"] {
+        let file = dir.join("weights.toml");
+        std::fs::write(&file, format!("[worker.runtime]\n{part}_weight = 0\n")).unwrap();
+        let (code, stderr) = run_smeltr(
+            &dir,
+            &[
+                ("SMELTR_CONFIG_FILE", file.to_str().unwrap()),
+                ("SMELTR_WORKER_ENABLED", "1"),
+                ("SMELTR_LEADER_URL", "http://127.0.0.1:1"),
+                ("SMELTR_WORKER_STATE_DIR", dir.to_str().unwrap()),
+            ],
+        );
+        assert_eq!(code, 1, "stderr: {stderr}");
+        let variable = format!("SMELTR_WORKER_{}_WEIGHT", part.to_uppercase());
+        assert!(stderr.contains(&variable), "stderr: {stderr}");
+        assert!(stderr.contains("a number from 0.01 to 100"), "stderr: {stderr}");
+    }
+}
+
 /// A role is chosen, never inferred, so a process told to be nothing says so
 /// rather than picking one.
 #[test]
