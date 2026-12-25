@@ -321,6 +321,10 @@
             "prs": [1640]
           },
           {
+            "text": "The worker assigned to a Delta table now writes the table's checkpoints, one every 100 commits by default. To keep the old default, set `delta.checkpointInterval` to `10` on the table. Before, any worker that wrote to the table could write a checkpoint, every 10 commits by default. That worker's deliveries waited until the checkpoint was written.",
+            "prs": [1896]
+          },
+          {
             "text": "Delta destinations now write V2 checkpoints to a table that has the `v2Checkpoint` feature and sets `delta.checkpointPolicy` to `v2`. Before, they wrote classic checkpoints to every table. With maintain table on, they also delete the sidecar files that no checkpoint uses, once a day.",
             "prs": [1867]
           },

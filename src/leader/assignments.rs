@@ -20,6 +20,7 @@
 //!   - A Delta log cleanup deletes only entries older than the table's log retention.
 //!   - Orphan-file removal deletes only files the table no longer uses.
 //!   - Compaction commits only on the files as it read them.
+//!   - A Delta checkpoint has the whole table as of its version, so either worker's will do.
 //!
 //! A beat that says the worker is stopping has its progress kept, then frees every assignment it had.
 //!
