@@ -27,7 +27,6 @@ use crate::io::iceberg::metadata::Snapshot;
 use crate::io::iceberg::read::{Deletes, Listed, last_updated, row_id};
 use crate::io::iceberg::schema::{initial_defaults, parquet_annotations, with_field_ids};
 use crate::io::parquet::FileWriter;
-use crate::io::sort::Sorter;
 use crate::io::table::Maintenance;
 use crate::memory_bank::MemoryGrant;
 
@@ -63,7 +62,13 @@ impl IcebergMaintainer {
             let deleted = deleted.get(file.entry.file_path.as_str());
             deleted.is_some_and(|&deleted| compact::worn(maintenance, deleted, file.entry.record_count))
         };
-        let groups = compact::rewrites(files, target, maintenance, |(_, sorted)| fit.order_of(*sorted), worn);
+        let groups = compact::rewrites(
+            files,
+            target,
+            maintenance,
+            |(_, sorted)| RowOrder::of(&fit.order, *sorted),
+            worn,
+        );
         let rewritten = compact::run(
             &mut (self, fit),
             groups,
@@ -103,30 +108,24 @@ impl IcebergMaintainer {
             let (input, equality) = (fit.files()).input(&file.entry, &deletes.of(file)?, &schema, &by, &mut held)?;
             Ok((input, move |batch: &RecordBatch| equality.kept(batch)))
         });
-        // Another writer may have changed the table's sort order since the files were grouped.
-        let in_order = group.iter().all(|file| fit.sorted(file));
-        let sorter = (fit.order.applied().map(|_| Sorter::new(&fit.order, &schema))).transpose()?;
-        let sorter = sorter.map(Arc::new);
         let settings = WriteSettings::of(&fit.metadata.properties, &self.config);
         let writer = || {
-            let writer = FileWriter::of_table(
+            FileWriter::of_table(
                 schema.clone(),
                 &settings.options,
                 &parquet_annotations(&fit.schema),
                 fit.shredding(&settings),
                 settings.row_groups,
-            );
-            match &sorter {
-                Some(sorter) if !in_order => writer.sorted_by(sorter.clone()),
-                _ => writer,
-            }
+            )
         };
         let rewrite = Rewrite {
             objects: &fit.objects,
             beside: &fit.location.key_of(&group[0].entry.file_path)?,
             schema: &schema,
             by: &by,
-            sorter: sorter.as_deref().filter(|_| in_order),
+            order: &fit.order,
+            // Another writer may have changed the table's sort order since the files were grouped.
+            in_order: group.iter().all(|file| fit.sorted(file)),
             target,
             sorted_file_cluster_bytes: self.config.changes.sorted_file_cluster_bytes,
             subject: &self.subject,
@@ -197,15 +196,6 @@ impl Fit {
     /// Whether the rows of `file` are in the table's sort order.
     fn sorted(&self, file: &Listed) -> bool {
         self.order.applied().is_some() && file.entry.sort_order_id == self.order.applied()
-    }
-
-    /// The order a rewrite gives the rows of files that are, or are not, `sorted`.
-    fn order_of(&self, sorted: bool) -> RowOrder {
-        match self.order.applied() {
-            None => RowOrder::AsWritten,
-            Some(_) if sorted => RowOrder::Merged,
-            Some(_) => RowOrder::Sorted,
-        }
     }
 
     /// The live files of `snapshot`, data and deletes, and the grant that holds them.
@@ -359,7 +349,7 @@ pub(super) mod tests {
             record_count: ids.len() as u64,
             metadata: None,
             sketches: Vec::new(),
-            sort_order: committer.fit.order.applied(),
+            sort_order: Some(committer.fit.order.clone()).filter(|order| order.applied().is_some()),
         };
         put(store, &path, bytes);
         file

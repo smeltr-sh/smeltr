@@ -15,12 +15,32 @@ use axum::response::{IntoResponse, Response};
 
 use crate::config_file;
 use crate::leader::access::{Access, Level};
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::git::Diff;
 use crate::leader::store::Actor;
-use crate::leader::{accounts, blocking, git, tree};
+use crate::leader::{AppState, accounts, blocking, git, tree};
 use crate::startup_config::leader_data_dir;
 
 use crate::leader::envelope::{Envelope, Refusal};
+
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new().route(
+        "/api/branches",
+        Methods::new()
+            .get(
+                "List work branches and their review state",
+                "The answer leaves out main and any branch you cannot view. Check `head`, `behind` and \
+                 `touches` before you edit a branch.",
+                list_branches,
+            )
+            .post(
+                "Create a work branch from main",
+                "Send the returned `head` as the base commit of your first save. A name that is already \
+                 taken is refused with 409.",
+                create_branch,
+            ),
+    )
+}
 
 /// The repository, created if nobody has opened the GUI yet. `main` needs a commit before a branch can be measured
 /// against it, and both calls are idempotent.
@@ -243,7 +263,7 @@ pub struct Branches {
 
 /// Every branch but `main`. `main` is what deploys move rather than work in flight, and it is measured by the
 /// history and the cluster view instead.
-pub async fn list_branches(
+async fn list_branches(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     Extension(access): Extension<Access>,
 ) -> Envelope<Branches> {
@@ -476,7 +496,7 @@ impl BranchMutation {
 /// up another.
 ///
 /// A branch is a ref, not a commit, so nothing signs it: its security event says who started it.
-pub async fn create_branch(
+async fn create_branch(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     Json(req): Json<CreateBranchRequest>,

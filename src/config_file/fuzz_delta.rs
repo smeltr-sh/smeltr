@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::dto::{ObjectBytes, StallAfter};
 use super::fuzz_loader::{
-    self, Fuzzed, Pool, ROLES_ANYWHERE, TABLE_CHANGES, Verdict, garbage_value, parse, random_text, random_value,
+    self, Fuzzed, Pool, ROLES_ANYWHERE, TABLE_CHANGES, Verdict, garbage_value, parse, random_text, random_value, sets,
     table_bundle,
 };
 use crate::fuzz::{Coverage, Rng};
@@ -568,7 +568,7 @@ pub(super) fn table_built(item: &Value, table: &DeltaTable) -> Result<(), String
         unity_catalog,
         storage,
     } = table;
-    let has_uc = item.get("unityCatalog").is_some();
+    let has_uc = sets(item, "unityCatalog");
     match unity_catalog {
         Some(uc) if has_uc && location.is_empty() => {
             let parts: Vec<_> = uc.table.split('.').collect();
@@ -605,7 +605,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     if !in_range {
         return Err(format!("built limits out of range: {dest:?}"));
     }
-    let named = case.dest.get("certificate").is_some();
+    let named = sets(&case.dest, "certificate");
     if dest.tls.as_ref().is_some_and(|t| t.certificate.is_some()) != named {
         return Err(format!("named a certificate {named}, built {:?}", dest.tls));
     }
@@ -661,9 +661,9 @@ pub(super) fn reached(item: &Value, verdict: Verdict, coverage: &mut Coverage) {
             coverage.reach(format!("unityCatalog.{option}"));
         }
     }
-    let mode = match (item.get("location"), item.get("unityCatalog")) {
-        (Some(_), None) => "location",
-        (None, Some(_)) => "unityCatalog",
+    let mode = match (sets(item, "location"), sets(item, "unityCatalog")) {
+        (true, false) => "location",
+        (false, true) => "unityCatalog",
         _ => "location and unityCatalog both or neither",
     };
     coverage.reach(match verdict {
