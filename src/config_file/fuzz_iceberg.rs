@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use super::dto::{ObjectBytes, StallAfter};
 use super::fuzz_delta::{draw, https};
 use super::fuzz_loader::{
-    self, Fuzzed, Pool, ROLES_ANYWHERE, TABLE_CHANGES, Verdict, garbage_value, parse, random_text, random_value,
+    self, Fuzzed, Pool, ROLES_ANYWHERE, TABLE_CHANGES, Verdict, garbage_value, parse, random_text, random_value, sets,
     table_bundle,
 };
 use crate::fuzz::{Coverage, Rng};
@@ -690,21 +690,21 @@ pub(super) fn table_built(item: &Value, table: &IcebergTable) -> Result<(), Stri
             Some(signing_name.clone()) == text(item, "signingName")
                 && ["glue", "s3tables"].contains(&signing_name.as_str())
         }
-        CatalogSignIn::Bearer(_) => item.get("token").is_some() && item.get("signingName").is_none(),
+        CatalogSignIn::Bearer(_) => sets(item, "token") && !sets(item, "signingName"),
         CatalogSignIn::ClientCredentials {
             token_url,
             client_id,
             scope,
             ..
         } => {
-            item.get("signingName").is_none()
+            !sets(item, "signingName")
                 && Some(client_id.clone()) == text(item, "clientId")
                 && *token_url == text(item, "tokenUrl")
                 && *scope == text(item, "scope")
         }
         CatalogSignIn::None => ["token", "clientId", "clientSecret", "signingName"]
             .iter()
-            .all(|k| item.get(*k).is_none()),
+            .all(|k| !sets(item, k)),
     };
     if !sign_in_ok {
         return Err(format!("built sign-in {:?}", table.sign_in));
@@ -721,7 +721,7 @@ pub(super) fn table_built(item: &Value, table: &IcebergTable) -> Result<(), Stri
         "trustAnchorArn",
         "profileArn",
     ];
-    if table.storage.is_some() != access.iter().any(|k| item.get(*k).is_some()) {
+    if table.storage.is_some() != access.iter().any(|k| sets(item, k)) {
         return Err(format!("built storage {:?}", table.storage));
     }
     Ok(())
@@ -762,7 +762,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     if !in_range {
         return Err(format!("built limits out of range: {dest:?}"));
     }
-    let named = case.dest.get("certificate").is_some();
+    let named = sets(&case.dest, "certificate");
     if dest.tls.as_ref().is_some_and(|t| t.certificate.is_some()) != named {
         return Err(format!("named a certificate {named}, built {:?}", dest.tls));
     }

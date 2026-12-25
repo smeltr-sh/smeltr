@@ -214,7 +214,7 @@ fn check<C: Fuzzed>(case: &C, json: &str) -> Result<Verdict, String> {
             ));
         }
     }
-    let loaded = load_str(json);
+    let loaded = load_str(json).and_then(LoadedSystem::validated);
     match (&loaded, errors.is_empty()) {
         (Ok(_), true) | (Err(LoadError::Validation(_)), false) => {}
         _ => {
@@ -270,6 +270,11 @@ pub(crate) fn table_bundle(dest: &Value, routed: bool) -> String {
             "deliver": [{"to": [dest["id"]]}]}));
     }
     file.to_string()
+}
+
+/// Whether `item` sets `key`. A null counts as leaving the field out.
+pub(crate) fn sets(item: &Value, key: &str) -> bool {
+    item.get(key).is_some_and(|v| !v.is_null())
 }
 
 /// Every refusal names the generated item and one of its fields: nothing else in the bundle is wrong.
