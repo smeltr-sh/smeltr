@@ -230,9 +230,9 @@ impl Sequences {
         }
     }
 
-    /// Sets a value of column `i` aside for a row, reserving a block first when none is left. Err is `Refused::Row` when
-    /// the column has no value left in a long's range. It is `Refused::Unfit` when another writer changed the table's
-    /// identity columns, or a block could not be reserved within `stallAfterSecs`.
+    /// Sets a value of column `i` aside for a row, reserving a block first when none is left. Err is `Refused::Row`
+    /// when the column has no value left in a long's range. It is `Refused::Unfit` when another writer changed the
+    /// table's identity columns, or a block could not be reserved within `stallAfterSecs`.
     fn claim(&self, i: usize) -> Result<(), Refused> {
         if self.take_free(i) {
             return Ok(());
