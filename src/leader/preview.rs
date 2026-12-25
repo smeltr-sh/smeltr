@@ -1180,7 +1180,8 @@ fn schema_warnings(
 }
 
 /// A warning for each column that `plan` names in `__destination.sortOrder` and that a Delta table's files have no lowest
-/// or highest value for, at the step that names it. A column that a sort order cannot name gets none.
+/// or highest value for, at the step that names it. A column that a sort order cannot name gets no warning
+/// here, because it already gets an error.
 fn sorted_without_bounds(plan: &Plan) -> Vec<CompileError> {
     (plan.listed_columns.iter())
         .filter(|(_, list, name)| *list == ColumnList::SortOrder && column_misfit(plan, *list, name).is_none())

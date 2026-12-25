@@ -610,7 +610,8 @@ pub(crate) fn kind(primitive: &str) -> Option<Kind> {
     }
 }
 
-/// Whether a file's statistics have a lowest and a highest value for a column of the primitive the log names `primitive`.
+/// Whether a file's statistics have a lowest and a highest value for a column whose primitive type the log calls
+/// `primitive`.
 pub(crate) fn has_bounds(primitive: &str) -> bool {
     !matches!(primitive, "boolean" | "binary" | VARIANT)
 }

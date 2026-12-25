@@ -2048,6 +2048,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_boolean_columns_typed_statistics_are_its_null_count_alone() {
+        let (_, log) = table();
+        create_typed(&log, &[], &[]);
+        let fields = schema::typed_fields(&load(&log)).unwrap();
+        let Arrow::Struct(statistics) = fields.last().unwrap().data_type() else {
+            panic!("the statistics are a struct")
+        };
+        let of_ok: Vec<_> = (statistics.iter())
+            .filter(|s| matches!(s.data_type(), Arrow::Struct(columns) if columns.find("col-ok").is_some()))
+            .map(|s| s.name().as_str())
+            .collect();
+        assert_eq!(of_ok, ["nullCount"]);
+    }
+
+    #[test]
     fn a_statistic_or_partition_value_not_of_its_columns_type_leaves_only_that_one_out() {
         let (_, log) = table();
         let mut wrong = typed_statistics();

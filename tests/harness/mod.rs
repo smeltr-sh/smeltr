@@ -78,6 +78,7 @@ pub fn unique(prefix: &str) -> String {
 /// one.
 pub fn source(kind: SourceKind) -> SourceConfig {
     SourceConfig {
+        refused: Default::default(),
         id: SourceId::new(0),
         name: "s".into(),
         kind,
@@ -112,6 +113,7 @@ pub fn captures() -> std::sync::Arc<smeltr::worker::capture::session::Captures> 
 /// settings sets them over this one.
 pub fn destination(kind: DestinationKind) -> DestinationConfig {
     DestinationConfig {
+        refused: Default::default(),
         id: DestId::new(0),
         name: "d".into(),
         kind,
