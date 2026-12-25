@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// A source that listens for senders as `Kind` says, on the port, connection limits and TLS every receiver has, and
 /// cuts a stream into records as `Framing` says.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ReceiverSourceDto<Kind, Framing> {
     #[serde(flatten)]
@@ -23,7 +23,7 @@ pub struct ReceiverSourceDto<Kind, Framing> {
 }
 
 /// The framing of a receiver whose protocol marks where a record ends.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct NoFramingDto {}
 
 /// What one kind of receiver adds to the listener every receiver has.
