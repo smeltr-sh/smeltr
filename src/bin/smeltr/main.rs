@@ -249,6 +249,7 @@ fn start_worker(
         );
         std::process::exit(1);
     });
+    let memory_weights = cfg::worker_memory_weights();
     let stop_after_unreachable_secs = cfg::worker_stop_after_unreachable_secs();
     let exit_after_blocked_secs = cfg::worker_exit_after_blocked_secs();
     let leader_trust_public = cfg::leader_trust_public();
@@ -267,6 +268,7 @@ fn start_worker(
         group_id,
         thread_limit,
         memory,
+        memory_weights,
         state_dir,
         enrollment_code,
         stop_after_unreachable_secs,
@@ -462,6 +464,9 @@ struct WorkerStorageFileConfig {
 struct WorkerRuntimeFileConfig {
     thread_limit: Option<usize>,
     memory: Option<String>,
+    sources_weight: Option<f64>,
+    destinations_weight: Option<f64>,
+    maintenance_weight: Option<f64>,
     // -1 is never, as for `stop_after_unreachable_secs`.
     exit_after_blocked_secs: Option<i64>,
 }
@@ -846,6 +851,15 @@ fn load_and_apply_config_file() {
     backfill_env("SMELTR_WORKER_STATE_DIR", file.worker.storage.state_dir);
     backfill_env("SMELTR_WORKER_THREAD_LIMIT", file.worker.runtime.thread_limit);
     backfill_env("SMELTR_WORKER_MEMORY", file.worker.runtime.memory);
+    backfill_env("SMELTR_WORKER_SOURCES_WEIGHT", file.worker.runtime.sources_weight);
+    backfill_env(
+        "SMELTR_WORKER_DESTINATIONS_WEIGHT",
+        file.worker.runtime.destinations_weight,
+    );
+    backfill_env(
+        "SMELTR_WORKER_MAINTENANCE_WEIGHT",
+        file.worker.runtime.maintenance_weight,
+    );
     backfill_env(
         "SMELTR_WORKER_EXIT_AFTER_BLOCKED_SECS",
         file.worker.runtime.exit_after_blocked_secs,

@@ -938,19 +938,32 @@ pub(crate) mod tests {
     }
 
     /// The queue's offline fuzzer: commits of any number of files arrive while files are handed out, committed in any
-    /// order, lapse, and move to another worker with what the leader last heard. Every file is committed, and none is
-    /// handed out again once the leader has heard of it.
+    /// order or left to lapse, and while the source moves to another worker with what the leader last heard. Every file
+    /// is committed or, once it has lapsed [`MAX_LAPSES`] times, given up. None is handed out again once the leader has
+    /// heard of it.
     #[test]
     fn a_table_fuzz_reads_every_file_across_workers() {
         use crate::fuzz::{Coverage, Rng};
-        let mut coverage = Coverage::new(["lapsed", "moved", "moved unheard", "empty commit", "finished late"]);
+        let mut coverage = Coverage::new([
+            "lapsed",
+            "given up",
+            "moved",
+            "moved unheard",
+            "moved past a file given up",
+            "empty commit",
+            "finished late",
+        ]);
         crate::fuzz::run(0..200, |seed| {
             let mut rng = Rng::seeded(seed);
             let whole = rng.below(6);
+            // In some seeds the fourth file of each read cannot be read, so it lapses until it is given up.
+            let unreadable = rng.chance(4).then_some("part/3");
             let commits = commits(&[]);
             let mut queue = queue(whole, &commits);
             let mut leader = Progress::default();
             let (mut held, mut read, mut heard): (Vec<String>, BTreeSet<String>, BTreeSet<String>) = Default::default();
+            // How many times each file lapsed on the source's assigned worker.
+            let mut lapses: HashMap<String, u32> = HashMap::new();
             let mut expected: BTreeSet<String> = (0..whole).map(|at| format!("0/part/{at}")).collect();
             let mut committing = true;
             for step in 0.. {
@@ -971,18 +984,19 @@ pub(crate) mod tests {
                         expected.extend((0..files).map(|at| format!("{version}/part/{at}")));
                         commits.lock().push(files);
                     }
-                    1 | 2 if !held.is_empty() => {
+                    1..=3 if !held.is_empty() => {
                         let handle = held.swap_remove(rng.below(held.len()));
+                        if unreadable == Some(file_of(&handle).1) || rng.chance(9) {
+                            coverage.reach("lapsed");
+                            queue.extend(std::slice::from_ref(&handle), Duration::ZERO);
+                            *lapses.entry(handle).or_default() += 1;
+                            continue;
+                        }
                         if held.iter().any(|h| file_of(h) < file_of(&handle)) {
                             coverage.reach("finished late");
                         }
                         queue.record(&handle);
                         read.insert(handle);
-                    }
-                    3 if !held.is_empty() && rng.chance(4) => {
-                        coverage.reach("lapsed");
-                        let handle = held.swap_remove(rng.below(held.len()));
-                        queue.extend(&[handle], Duration::ZERO);
                     }
                     4 => {
                         keep(&mut leader, queue.take_progress());
@@ -990,9 +1004,13 @@ pub(crate) mod tests {
                     }
                     5 if rng.chance(6) => {
                         coverage.reach(if heard == read { "moved" } else { "moved unheard" });
+                        if heard.iter().any(|file| lapses.get(file) == Some(&MAX_LAPSES)) {
+                            coverage.reach("moved past a file given up");
+                        }
                         queue = super::tests::queue(whole, &commits);
                         queue.resume(leader.clone()).unwrap();
                         held.clear();
+                        lapses.clear();
                         // What the leader never heard of is read again.
                         read = heard.clone();
                     }
@@ -1004,7 +1022,19 @@ pub(crate) mod tests {
                             if held.contains(&handle) {
                                 return Err(format!("{handle} is in flight, and was handed out again"));
                             }
+                            if lapses.get(&handle) == Some(&MAX_LAPSES) {
+                                return Err(format!("{handle} lapsed {MAX_LAPSES} times, and was handed out again"));
+                            }
                             held.push(handle);
+                        }
+                        // A receive may leave a lapsed file for the next receive, so only the queue knows when it gave
+                        // one up.
+                        let in_flight = &queue.state().in_flight;
+                        for (file, _) in lapses.iter().filter(|&(_, &times)| times == MAX_LAPSES) {
+                            if !in_flight.contains_key(file) {
+                                coverage.reach("given up");
+                                read.insert(file.clone());
+                            }
                         }
                     }
                 }
