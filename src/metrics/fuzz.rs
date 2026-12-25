@@ -51,6 +51,7 @@ fn random_labels(rng: &mut Rng) -> Vec<(&'static str, String)> {
         let key = keys.remove(rng.below(keys.len()));
         labels.push((key, rng.pick(&VALUES).to_string()));
     }
+    labels.sort();
     labels
 }
 
