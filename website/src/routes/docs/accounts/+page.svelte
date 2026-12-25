@@ -35,7 +35,8 @@
     <li>Enter a Display name, and for a local account a Username.</li>
     <li>
       Tick the <a href="#roles">roles</a> it holds. The <strong>administrator</strong> role holds everything.
-      An account with no role holds nothing and reaches nothing.
+      Give a local account at least one role, or the person cannot sign in. A key account with no role
+      can read and change nothing.
     </li>
     <li>Choose <strong>Add</strong>.</li>
     <li>
@@ -100,7 +101,8 @@
     <li><strong>Rename:</strong> change the display name only. Every account.</li>
     <li>
       <strong>Change access:</strong> change the roles it holds, administrator among them. A local or
-      key account; an OIDC account holds the roles its provider groups give it.
+      key account; an OIDC account holds the roles its provider groups give it. Taking away a person's
+      last role signs them out.
     </li>
     <li>
       <strong>Reset password:</strong> sign out existing sessions and issue a temporary password. A local
@@ -201,8 +203,9 @@
     <strong>Sign in with username</strong> beside it for local accounts. The first time somebody
     signs in through the provider, Smeltr creates their account. Accounts lists them with SSO as
     their sign-in, and the email or username the provider gives them under their name. To sign in, a
-    person must belong to at least one group that gives a role. <strong>Refused sign-ins</strong>,
-    at the top of Admin → Accounts, lists everyone turned away, with the groups the provider sent.
+    person must belong to at least one group whose role gives a level in an area.
+    <strong>Refused sign-ins</strong>, at the top of Admin → Accounts, lists everyone turned away,
+    with the groups the provider sent.
   </p>
   <p>
     The provider owns an OIDC account's password, so it has no Reset password. To stop somebody
@@ -250,13 +253,13 @@
     roles on the Accounts page. Select it to start a role for that group.
   </p>
   <p>
-    A change to a role applies on each holder's next request. <strong>Remove role</strong> takes the role
-    off every account it was given to, so a role made later under the same name starts with nobody. A
-    change to somebody's groups at the provider applies within a few minutes, while they stay signed in,
-    when the provider issues refresh tokens and its refreshes carry an ID token; otherwise at their next
-    sign-in. A refresh the provider refuses, or one that leaves them in no group that gives a role, signs
-    them out. To shut somebody out at once, disable their account in Accounts, or remove them from those
-    groups at the provider and then revoke their sessions. Accounts lists each account's roles beside
-    its name.
+    A change to a role applies on each holder's next request. A holder who then has no level in any
+    area is signed out. <strong>Remove role</strong> takes the role off every account it was given to,
+    so a role made later under the same name starts with nobody. A change to somebody's groups at the
+    provider applies within a few minutes, while they stay signed in, when the provider issues refresh
+    tokens and its refreshes carry an ID token; otherwise at their next sign-in. A refresh the provider
+    refuses, or one that leaves them with no level in any area, signs them out. To shut somebody out at
+    once, disable their account in Accounts, or remove them from those groups at the provider and then
+    revoke their sessions. Accounts lists each account's roles beside its name.
   </p>
 </GuideLayout>
