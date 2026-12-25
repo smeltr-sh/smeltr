@@ -6080,11 +6080,32 @@
             ]
           },
           {
+            "name": "autoCreate",
+            "type": "bool",
+            "default": false,
+            "examples": [true],
+            "what": "Creates each data stream that does not exist yet, from your pipelines' fields. Requires `action` set to `create`. See [Create data streams from your pipelines](/docs/destinations/elasticsearch#auto-create)."
+          },
+          {
+            "name": "componentTemplates",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [["logs-ilm"], ["logs-ilm", "logs-settings"]],
+            "what": "The component templates that every data stream the destination creates uses, such as one that sets your ILM policy. Create them in Elasticsearch first. Where two set the same thing, the later one wins. Requires `autoCreate` enabled."
+          },
+          {
             "name": "idField",
             "type": "string",
             "absent": "`__destination.id`",
             "examples": ["event.id", "request_id"],
             "what": "The record field each document's ID is read from. A record with no ID gets one Elasticsearch generates."
+          },
+          {
+            "name": "templatePriority",
+            "type": "integer",
+            "absent": "1000",
+            "examples": [2000],
+            "what": "The priority of each index template the destination creates. Raise this above the priority of any other index template that matches a data stream's name. 0 to 4294967295. Requires `autoCreate` enabled."
           },
           {
             "name": "compression",
@@ -6158,13 +6179,16 @@
               "auth",
               "username",
               "password",
-              "action"
+              "action",
+              "autoCreate",
+              "componentTemplates"
             ]
           },
           {
             "section": "Advanced",
             "settings": [
               "idField",
+              "templatePriority",
               "compression",
               "compressionLevel",
               "inFlight",

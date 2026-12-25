@@ -141,7 +141,7 @@ const TAIL: f64 = 0.0005;
 /// than its learned spread the range is, and how many readings in a row below it warn. Each is a point the detector was
 /// measured at (`docs/research/normal-detector/paper.md`). A stop reads below any range, so only the wait sets how soon
 /// one is seen. An editor picks one for a source and one for its senders (`marks::Picked`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Preset {
     Fast,
@@ -303,7 +303,7 @@ impl Judged {
 }
 
 /// Why a below-normal warning began, as the warning keeps it (`RegistryStore::keep_reasons`).
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub(crate) enum Reason {
     /// Its rows per second over the width `window_millis` long that warned, against that width's range then.
@@ -1084,7 +1084,7 @@ const LONGEST_LISTED: usize = 10;
 
 /// A source's, or one of its senders', below-normal warnings over the past year, which an editor may say were normal
 /// ([`marks::Marks::answers`]), its longest quiet spells, and the preset it is judged at.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Past {
     /// Its below-normal warnings, newest first: each from when it began, which names it, until it ended, or until now
@@ -1122,7 +1122,7 @@ impl Default for Past {
 
 /// One span of [`Past`], and whether its source's normal learns from it: a warning only once an editor said it was
 /// normal.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PastSpan {
     from_millis: i64,
@@ -1416,7 +1416,7 @@ fn summed(series: impl Iterator<Item = (String, SubjectPoints)>, into: Tier) -> 
 }
 
 /// A source's rows, or one of its sender's, against its range, as [`chart`] draws them.
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Chart {
     /// How wide each point is.
@@ -1514,7 +1514,7 @@ pub(crate) fn chart(
 }
 
 /// What one source was expected to read per second from `from_millis` to `to_millis`.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExpectedPoint {
     from_millis: i64,
