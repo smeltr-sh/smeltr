@@ -65,6 +65,7 @@
     expiringSoon,
     expiry,
     fromLocalInput,
+    listed,
     localDateTime,
     toLocalInput,
   } from './time';
@@ -333,13 +334,6 @@
           ];
     const loopback = worker && ['localhost', '127.0.0.1', '::1'].includes(worker.toLowerCase());
     return { names: `It must cover ${roles.join(' and ')}.`, loopback: loopback ? worker : null };
-  }
-
-  /** `a`, `a or b`, `a, b or c`. */
-  function listed(names: string[], word: string): string {
-    return names.length < 2
-      ? names.join('')
-      : `${names.slice(0, -1).join(', ')} ${word} ${names[names.length - 1]}`;
   }
 
   /** A change to what is served: takes the certificates it answers with, and the choice is spent. */

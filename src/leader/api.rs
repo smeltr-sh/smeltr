@@ -66,7 +66,6 @@ const BODY_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
 /// the GUI for any path that is not an API route. `certificates` is `None` on a leader serving plain HTTP.
 pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certificates::Tls>>) -> Router {
     let stateful = admin_router()
-        .route("/api/areas/{area}/stats", get(map::get_stats))
         .route("/api/branches/{name}/deploy", post(branch::deploy_change))
         .route("/api/main/deploy", post(branch::deploy_commit))
         // Here for `State<AppState>`: deleting one records who did, in the store.
@@ -87,14 +86,6 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         // Here for `State<AppState>`: a preview may run over a capture the leader holds.
         .route("/api/areas/{area}/preview/pipeline", post(preview::preview))
         .route("/api/areas/{area}/preview/routes", post(preview::route_preview))
-        // Not on `app` below with the rest of the worker-groups routes: both need `State<AppState>` -- the listing
-        // for `shared`'s hue, the create for a new group's -- the same reason `get_map` is here. `deploy_change`
-        // asks the store whether a remote owns `main`.
-        .route(
-            "/api/worker-groups",
-            get(worker_groups::list_worker_groups).post(worker_groups::create_worker_group),
-        )
-        .route("/api/worker-groups/{id}/hue", put(worker_groups::set_group_hue))
         // Not on `app` below with the rest of the config routes: saving a connector asks the certificate list whether
         // it holds the certificate named.
         .route(
@@ -102,11 +93,6 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
             put(config::put_sources_and_routes),
         )
         .route("/api/areas/{area}/destinations", put(config::put_destinations))
-        .route("/api/areas/{area}/moves", post(moves::move_objects))
-        .route("/api/areas/{area}/preview/moves", post(moves::preview_move))
-        // Not on `app` below with the rest of the samples routes: the capture a sample is made from is held in
-        // `State<AppState>`.
-        .route("/api/areas/{area}/samples", post(capture::save_capture))
         // Not on `app` below with the rest of the config routes: retention after a table's saved contents and after an
         // upload keeps what the fleet runs, which the registry knows. An edited CSV travels whole in this body, so it
         // is as large as the file.
@@ -118,22 +104,8 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
                 crate::lookup::store::MAX_FILE_BYTES as usize,
             )),
         )
-        // Not on `app` below with the rest of the config routes: matching an import's credentials reads the secret
-        // list, and its lookup files go into the store. An export holds its lookup files, so it is streamed to disk
-        // like one.
-        .route(
-            "/api/areas/{area}/imports",
-            post(import::import).layer(axum::extract::DefaultBodyLimit::max(
-                crate::lookup::store::MAX_FILE_BYTES as usize,
-            )),
-        )
-        .route(
-            "/api/areas/{area}/preview/imports",
-            post(import::preview_import).layer(axum::extract::DefaultBodyLimit::max(
-                crate::lookup::store::MAX_FILE_BYTES as usize,
-            )),
-        )
         .merge(listed_stateful().router)
+        .merge(saved_configuration().router)
         .layer(axum::extract::DefaultBodyLimit::max(PEOPLE_BODY_LIMIT))
         .route_layer(axum::middleware::from_fn_with_state(
             auth.clone(),
@@ -148,12 +120,6 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         .route("/api/areas/{area}/lookups/file", get(config::get_lookup_file))
         .route("/api/areas/{area}/lookups/mmdb", get(config::get_lookup_mmdb))
         .route("/api/areas/{area}/lookups/columns", get(config::get_lookup_columns))
-        // GET/POST `/api/worker-groups` and PUT `/api/worker-groups/{id}/hue` are on `stateful` instead:
-        // both need `State<AppState>`, which only that router carries.
-        .route(
-            "/api/worker-groups/{id}",
-            put(worker_groups::update_worker_group).delete(worker_groups::delete_worker_group),
-        )
         .route("/api/branches/{name}/open", post(branch::open_change))
         .route("/api/branches/{name}/close", post(branch::close_change))
         .route("/api/branches/{name}/comments", post(branch::comment_on_change))
@@ -167,19 +133,6 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         .route("/api/branches/{name}/diff", get(branch::branch_diff))
         .route("/api/branches/{name}/schema-findings", get(branch::schema_findings))
         .route("/api/main/diff", get(branch::commit_diff))
-        .route("/api/areas/{area}/samples", get(config::list_samples))
-        .route(
-            "/api/areas/{area}/samples/{id}",
-            get(config::get_sample)
-                .put(config::put_sample)
-                .delete(config::delete_sample),
-        )
-        .route("/api/areas/{area}/tests", get(test::list_tests))
-        .route(
-            "/api/areas/{area}/tests/{id}",
-            get(test::get_test).put(test::put_test).delete(test::delete_test),
-        )
-        .route("/api/areas/{area}/test-runs", post(test::run_tests))
         .route("/api/branches/{name}/tests", get(test::list_change_tests))
         .route("/api/branches/{name}/test-runs", post(test::run_change_tests))
         .route("/api/areas/{area}", get(config::get_config))
@@ -189,26 +142,12 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
             get(config::get_file).put(config::put_file).delete(config::delete_file),
         )
         .route("/api/preview/certificate", post(config::describe_certificates))
-        .route("/api/areas/{area}/undo", post(config::undo))
         .route("/api/areas/{area}/grok-patterns", put(config::put_grok_patterns))
         .route("/api/areas/{area}/schemas", put(config::put_schemas))
         .route("/api/areas/{area}/preview/schema-import", post(preview::import_schema))
         .route("/api/preview/schema-read", post(schema::read))
         .route("/api/preview/schema-export", post(schema::export))
-        .route("/api/preview/schema-standards", get(schema::standards))
-        .route("/api/areas/{area}/pipelines", get(config::list_pipelines))
-        .merge(listed().router)
-        .route("/api/areas/{area}/pipelines/{id}", delete(config::delete_pipeline))
-        .route("/api/areas/{area}/pipelines/{id}/export", get(export::export_pipeline))
-        .route(
-            "/api/areas/{area}/pipelines/{id}/export/contents",
-            get(export::export_contents),
-        )
-        .route("/api/areas/{area}/pipeline-callers", get(connections::pipeline_callers))
-        .route(
-            "/api/areas/{area}/{section}/{id}/connections",
-            get(connections::get_connections),
-        );
+        .route("/api/preview/schema-standards", get(schema::standards));
 
     // Account administration needs `State<Auth>` of its own, so it is merged here rather than declared with the
     // config routes above -- and it must be inside the gate, which is what `route_layer` below covers.
@@ -280,27 +219,6 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         // Outermost, so every answer carries the browser hardening headers, the assets and the fallback included.
         .layer(axum::middleware::from_fn(gate::harden))
         .layer(axum::middleware::from_fn(gate::traced))
-}
-
-/// The listed routes that need nothing of the leader's state.
-fn listed() -> Routes<()> {
-    Routes::new().route(
-        "/api/areas/{area}/pipelines/{id}",
-        Methods::new()
-            .get(
-                "Read a pipeline by its ID, and the commit it was read at",
-                "Leave out `branch` to read main. Set `at` to read a specific commit. A 404 with a \
-                 commit means that the commit does not have the pipeline.",
-                config::get_pipeline,
-            )
-            .put(
-                "Create or replace a pipeline on a branch",
-                "Send the whole pipeline, with its steps in the form GET returns them. A field you leave \
-                 out is removed, so send `folder`, `steps` and `produces` when you rename a pipeline. \
-                 The ID in the path wins over the ID in the body.",
-                config::put_pipeline,
-            ),
-    )
 }
 
 /// The listed routes that need `State<AppState>` and the operator gate.
@@ -501,6 +419,470 @@ fn monitoring() -> Routes<AppState> {
         )
 }
 
+/// The listed routes that read and edit an area's pipelines, samples and tests, and move objects between areas and
+/// leaders.
+fn saved_configuration() -> Routes<AppState> {
+    // An export includes its lookup files, so an import may be as large as one.
+    let largest = crate::lookup::store::MAX_FILE_BYTES as usize;
+    Routes::new()
+        .route(
+            "/api/areas/{area}/pipelines",
+            Methods::new().get(
+                "List an area's pipelines, with their steps",
+                "Leave out `branch` to read main. The answer lists only the area's own \
+                 pipelines. The routes of a worker group can also use the pipelines of \
+                 `shared`. To list those, use `shared` as the area. If a file cannot be read, \
+                 the answer is 500. `errors` then names the file, and the pipelines from the \
+                 other files are still listed.",
+                config::list_pipelines,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/pipelines/{id}",
+            Methods::new()
+                .get(
+                    "Read a pipeline by its ID, and the commit it was read at",
+                    "Leave out `branch` to read main. Set `at` to read a specific commit. A 404 with a \
+                     commit means that the commit does not have the pipeline.",
+                    config::get_pipeline,
+                )
+                .put(
+                    "Create or replace a pipeline on a branch",
+                    "Send the whole pipeline, with its steps in the form GET returns them. A field you leave \
+                     out is removed, so send `folder`, `steps` and `produces` when you rename a pipeline. \
+                     The ID in the path wins over the ID in the body.",
+                    config::put_pipeline,
+                )
+                .delete(
+                    "Delete a pipeline on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. To see which \
+                     routes and pipelines use it, read `GET \
+                     /api/areas/{area}/pipelines/{id}/connections` first. The pipeline is deleted \
+                     even if something still uses it, and `errors` then says what is broken.",
+                    config::delete_pipeline,
+                ),
+        )
+        .route(
+            "/api/areas/{area}/pipelines/{id}/export",
+            Methods::new().get(
+                "Download a pipeline and everything it uses, as a zip",
+                "Leave out `branch` to read main. Set `at` to read a specific commit. The zip \
+                 includes the pipelines it calls, its lookup tables and their files, its grok \
+                 patterns and schemas, and its tests with their samples. Set `routes=true` to \
+                 include the routes that run it, with their sources and destinations. To leave \
+                 objects out, set `leftOut` to a JSON list such as \
+                 `[{\"part\":\"test\",\"id\":\"parse-test\"}]`, URL-encoded. Before you import \
+                 the zip, preview it with `POST /api/areas/{area}/preview/imports`.",
+                export::export_pipeline,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/pipelines/{id}/export/contents",
+            Methods::new().get(
+                "List what a pipeline's export would include",
+                "Set `branch`, `at` and `routes` as for the export. `leftOut` changes \
+                 nothing here, so the answer lists every object that you can leave out. \
+                 `bytes` is the size of a lookup table's file. `credentials` names each \
+                 secret and certificate that the exported sources and destinations use. \
+                 Their values are never exported.",
+                export::export_contents,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/pipeline-callers",
+            Methods::new().get(
+                "List which pipelines call each pipeline",
+                "Leave out `branch` to read main. `callers` maps a pipeline's ID to the IDs of \
+                 the pipelines that call it directly. A pipeline that no other pipeline calls \
+                 is not in `callers`. If a file cannot be read, the answer is 500, and `errors` \
+                 names the file.",
+                connections::pipeline_callers,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/{section}/{id}/connections",
+            Methods::new().get(
+                "List what a change to an object would affect",
+                "`section` is `sources`, `routes`, `pipelines`, `destinations`, `lookups` or \
+                 `grok-patterns`. Leave out `branch` to read main. `upstream` and `downstream` \
+                 list the connected objects, each with the area it is in. `groups` lists the \
+                 worker groups that run the object. For an object in `shared`, the answer \
+                 covers every group you can view. If both lists are empty, check the ID. Non-existent \
+                 IDs also return empty lists.",
+                connections::get_connections,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/samples",
+            Methods::new()
+                .get(
+                    "List an area's samples",
+                    "Leave out `branch` to read main. `records` is how many records the sample has, \
+                     and `source` is the source they stand for. `written` is when the sample was \
+                     last saved, in seconds since the Unix epoch. `captured` is when its records \
+                     were captured or pasted. If a file cannot be read, the answer is 500. `errors` \
+                     then names the file, and the samples from the other files are still listed.",
+                    config::list_samples,
+                )
+                .post(
+                    "Save a finished capture as a sample on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. `capture` is \
+                     the capture's session ID. Saving ends the capture session. Read the records \
+                     from the sample afterwards. A capture that is still running, or has no \
+                     records, is refused with 409. `name` is also the sample's ID unless you send \
+                     `id`. A sample that already has the ID is replaced. `source` names the source \
+                     that the records stand for. It is used only when the capture names none.",
+                    capture::save_capture,
+                ),
+        )
+        .route(
+            "/api/areas/{area}/samples/{id}",
+            Methods::new()
+                .get(
+                    "Read a sample and its records",
+                    "Leave out `branch` to read main. Set `at` to read a specific commit. \
+                     Each of `rows` is a record, with its `values` in the order of \
+                     `columns`. A column with a `value` has that value in every row, and \
+                     the rows leave it out. A 404 with a commit means that the commit does \
+                     not have the sample.",
+                    config::get_sample,
+                )
+                .put(
+                    "Create or replace a sample on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. Send \
+                     the whole sample, with `columns` and `rows` in the form GET returns \
+                     them. A sample has from 1 to 1000 records. The ID in the path wins \
+                     over the ID in the body. A test of the sample fails when the number \
+                     of records changes.",
+                    config::put_sample,
+                )
+                .delete(
+                    "Delete a sample on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. The sample's \
+                     tests cannot run without it. Delete them as well, as they will otherwise remain.",
+                    config::delete_sample,
+                ),
+        )
+        .route(
+            "/api/areas/{area}/tests",
+            Methods::new().get(
+                "List an area's tests",
+                "Leave out `branch` to read main. The answer says what each test checks, not \
+                 whether it passes. To run the tests, send `POST /api/areas/{area}/test-runs`. \
+                 If a file cannot be read, the answer is 500. `errors` then names the file, and \
+                 the tests from the other files are still listed.",
+                test::list_tests,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/tests/{id}",
+            Methods::new()
+                .get(
+                    "Read a test and the output it expects",
+                    "Leave out `branch` to read main. Set `at` to read a specific commit. \
+                     `table` is the output that the test expects, in the form a sample's \
+                     records have.",
+                    test::get_test,
+                )
+                .put(
+                    "Create or replace a test on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. Save the \
+                     pipeline and the sample on the branch first. The leader runs the branch's \
+                     configuration over the sample and saves the output as what the test expects. \
+                     `sample` and `pipeline` are IDs. Leave out `pipeline` to send the sample \
+                     through the routes instead. The sample must then have a `source`. `fields` \
+                     names the output fields to check. `rows` lists the rows to check, counted from \
+                     0. Leave them out to check everything.",
+                    test::put_test,
+                )
+                .delete(
+                    "Delete a test on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly.",
+                    test::delete_test,
+                ),
+        )
+        .route(
+            "/api/areas/{area}/test-runs",
+            Methods::new().post(
+                "Run an area's tests",
+                "Leave out `branch` to run them on main. Nothing is saved. `ids` names the \
+                 tests to run. Leave it out to run them all. Set `touched` to true to run only \
+                 the tests that the branch's changes affect. The answer's `touched` then lists \
+                 each pipeline and route the changes affect, and why. The request succeeds even \
+                 when tests fail, so check every result. `verdict.passed` says whether the test \
+                 passed, and `error` says why it could not run.",
+                test::run_tests,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/undo",
+            Methods::new().post(
+                "Undo a branch's changes to one object or file",
+                "Name a work branch in `branch`. Main cannot be edited directly. The \
+                 object goes back to how it was when the branch left main, in a new \
+                 commit. An object that the branch added is removed. For a sample, a \
+                 test, a lookup file or a file that cannot be read, send only `path`, \
+                 its path in the area, such as `samples/example.json`. If nothing \
+                 changed, the answer is 409.",
+                config::undo,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/preview/moves",
+            Methods::new().post(
+                "Preview a move to another area",
+                "Send what you would send to `POST /api/areas/{area}/moves`. You need Editor in \
+                 both areas. Nothing is saved. `rows` lists the object, the objects it uses and \
+                 the objects that use it. For each one, `ticked` says whether it moves, and \
+                 `needed` whether the move needs it. `standing` compares it with the other \
+                 area: `new` is not there, `same` is identical, and `taken` is a different \
+                 object with the same ID, which the move replaces. `exceptions` says why the \
+                 move cannot be made as sent.",
+                moves::preview_move,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/moves",
+            Methods::new().post(
+                "Move an object to another area on a branch",
+                "Name a work branch in `branch`. Main cannot be edited directly. Preview the \
+                 move first, because an object of the other area with the same ID is replaced. \
+                 You need Editor in both areas. `to` is `shared` or a worker group's ID. The \
+                 objects that the move needs go with it. Tests do not, unless you move their \
+                 sample. `also` lists more objects to move, each with a `part` and an `id`. To \
+                 choose exactly what goes with the object, such as its tests, list each one in \
+                 `ticked`. A choice that leaves something broken is refused with 409.",
+                moves::move_objects,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/preview/imports",
+            Methods::new()
+                .post(
+                    "Compare an exported pipeline with an area",
+                    "Name a work branch in `branch`. Nothing is saved. Send the zip as \
+                     `file`. `listed` has each object in the zip. Its `standing` is `new`, \
+                     `same` for an identical object in the area, or `taken` for a \
+                     different object with the same ID. `credentials` lists each secret \
+                     and certificate to match with one of this leader's. Decide on each \
+                     `taken` object and each credential, then send \
+                     `POST /api/areas/{area}/imports`.",
+                    import::preview_import,
+                )
+                .up_to(largest),
+        )
+        .route(
+            "/api/areas/{area}/imports",
+            Methods::new()
+                .post(
+                    "Import an exported pipeline into an area on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. Preview the \
+                     zip first. Send it as `file`, and your decisions as JSON in `answers`. Send \
+                     `{}` if there is nothing to decide. In `taken`, send an entry for each object \
+                     that the preview gives the standing `taken`. Give its `part`, its `id` and \
+                     `keep`: `imported` to replace the area's object, `here` to keep it, or \
+                     `renamed` to import the object under the new ID in `as`. An object listed with \
+                     `inShared` can only be kept or renamed. `secrets` and `certificates` map each \
+                     name in the zip to a name on this leader. `leftOut` lists objects not to \
+                     import, each with a `part` and an `id`. A request that misses a decision is \
+                     refused with 409.",
+                    import::import,
+                )
+                .up_to(largest),
+        )
+}
+
+/// The listed routes that tune the warnings of sources and senders, read an object's counts and edit worker groups.
+fn fleet_configuration() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/areas/{area}/sources/{id}/past",
+            Methods::new().get(
+                "List a source's past below-normal warnings and its longest quiet spells",
+                "The area is the source's worker group. `warnings` covers the past \
+                 year, newest first, and includes a warning that is still up. \
+                 `silences` lists the longest quiet spells of the year, longest first. \
+                 `learned`, on each warning and quiet spell, says whether the source's \
+                 normal range is learned from its time. `judgedFromMillis` is there \
+                 while the source has less than a week of history, and says when \
+                 judging starts.",
+                marks::past,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/chart",
+            Methods::new().get(
+                "Read a source's rate over a time range, against its normal range",
+                "The area is the source's worker group. `fromMillis` and `toMillis` are \
+                 in milliseconds since the Unix epoch. `points` pairs the time each \
+                 point began with its rows per second, and `pointMillis` is the width \
+                 of a point. Set `windowMillis` to 300000, 1800000, 21600000 or \
+                 86400000 to average each point over that long before the point ends. \
+                 Any other value is ignored.",
+                marks::chart,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/mark",
+            Methods::new().post(
+                "Mark one of a source's past warnings as normal or as an outage",
+                "The area is the source's worker group. For `sinceMillis`, send the \
+                 warning's `fromMillis` from `GET /api/areas/{area}/sources/{id}/past`. \
+                 The source's normal range is learned from the time of a warning marked \
+                 `normal`, and not from the time of one marked `outage`. Either mark \
+                 makes the warning informational and replaces an earlier mark. If no \
+                 warning of the past year began at that time, the answer is 404.",
+                marks::mark,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/preset",
+            Methods::new().put(
+                "Choose how soon a source or its senders warn below normal",
+                "The area is the source's worker group. `rows` is for the source's own \
+                 rate, and is `balanced` until you choose. `senders` is for each \
+                 sender's rate, and is `quiet` until you choose. A preset you leave out \
+                 stays as it is. A reading is taken every 5 minutes, and the preset \
+                 sets how many in a row must be below normal before a warning comes: 1 \
+                 at `fast`, 3 at `sensitive`, 4 at `balanced` and 6 at `quiet`. A \
+                 faster preset also warns on more dips. `off` never warns.",
+                marks::put_preset,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/reset-history",
+            Methods::new().post(
+                "Forget a source's history and learn its normal range again",
+                "The area is the source's worker group. You cannot undo a reset. Do it \
+                 only after a lasting change in how much the source reads. The source \
+                 gives no below-normal warnings for the next 7 days.",
+                marks::reset_history,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/senders",
+            Methods::new().get(
+                "List a source's sender fields, and each sender's rate against its normal range",
+                "The area is the source's worker group. `checked` says whether the \
+                 field is watched for senders. `points` gives each sender's rows per \
+                 second over the last day. `now`, `low` and `high` are in rows per \
+                 second too, and are null while the sender is not judged. `watchesNew` \
+                 says whether a new field is watched when it first arrives.",
+                senders::get,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/senders/fields",
+            Methods::new().put(
+                "Choose which of a source's fields are watched for senders",
+                "The area is the source's worker group. The request replaces all three \
+                 lists, so send every field you want to keep in each. `unchecked` names \
+                 the fields to stop watching, and `added` the fields to watch as well. \
+                 To stop watching new fields, send `locked` with the fields to keep \
+                 watching. To watch new fields, leave `locked` out. Workers follow the \
+                 change from their next heartbeat.",
+                marks::put_sender_fields,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/senders/past",
+            Methods::new().get(
+                "List one sender's past below-normal warnings",
+                "The area is the source's worker group. `field` and `value` name the \
+                 sender, as in `GET /api/areas/{area}/sources/{id}/senders`. `warnings` \
+                 covers the past year, newest first, and includes a warning that is \
+                 still up. `silences` is always empty for a sender.",
+                marks::past_sender,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/senders/chart",
+            Methods::new().get(
+                "Read one sender's rate over a time range, against its normal range",
+                "The area is the source's worker group. `field` and `value` name the \
+                 sender, as in `GET /api/areas/{area}/sources/{id}/senders`. The times, \
+                 `windowMillis` and the answer are the same as in `GET \
+                 /api/areas/{area}/sources/{id}/chart`.",
+                marks::chart_sender,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/senders/mark",
+            Methods::new().post(
+                "Mark one of a sender's past warnings as normal or as an outage",
+                "The area is the source's worker group. `field` and `value` name the \
+                 sender. For `sinceMillis`, send the warning's `fromMillis` from `GET \
+                 /api/areas/{area}/sources/{id}/senders/past`. The sender's normal \
+                 range is learned from the time of a warning marked `normal`, and not \
+                 from the time of one marked `outage`. The source's warning about \
+                 senders below normal becomes informational once every sender still \
+                 below normal is marked.",
+                marks::mark_sender,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/stats",
+            Methods::new().get(
+                "Read the recent counts of one source, pipeline or destination",
+                "The area is the ID of a worker group. `id` is the ID of the source, \
+                 pipeline or destination. `windowMinutes` can be from 1 to 43200, which \
+                 is 30 days. The answer has `source`, `pipeline` or `destination`, \
+                 whichever `kind` names. Leave out `branch` to read main.",
+                map::get_stats,
+            ),
+        )
+        .route(
+            "/api/worker-groups",
+            Methods::new()
+                .get(
+                    "List the worker groups on a branch, or the deployed ones",
+                    "Leave out `branch` to read main. Set `deployed=true` to list the \
+                     groups that the workers run now, whatever the branch. The answer \
+                     includes only the groups you can view. To save on a branch, list \
+                     that branch first, and send its `commit` as the base commit. \
+                     `sharedHue` is the map color of the shared area.",
+                    worker_groups::list_worker_groups,
+                )
+                .post(
+                    "Create a worker group on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. \
+                     Deploy the branch to start using the group. `hue` is the group's \
+                     map color, from 0 to 359 degrees. Leave it out to get one of 12 \
+                     default colors, one that no other group has, while any are left. \
+                     An ID that is already taken is refused with 409.",
+                    worker_groups::create_worker_group,
+                ),
+        )
+        .route(
+            "/api/worker-groups/{id}",
+            Methods::new()
+                .put(
+                    "Change a worker group's display name on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. \
+                     The group's ID stays the same.",
+                    worker_groups::update_worker_group,
+                )
+                .delete(
+                    "Delete a worker group and its configuration on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. \
+                     Before you deploy the branch, move the group's workers to another \
+                     group or shut them down. Workers still in the group stop their \
+                     pipelines and wait.",
+                    worker_groups::delete_worker_group,
+                ),
+        )
+        .route(
+            "/api/worker-groups/{id}/hue",
+            Methods::new().put(
+                "Change a worker group's map color",
+                "The change applies at once, without a branch or a deploy. `hue` is \
+                 from 0 to 359 degrees. Use `shared` as the ID to change the color of \
+                 the shared area.",
+                worker_groups::set_group_hue,
+            ),
+        )
+}
+
 /// The listed routes that need no session.
 fn listed_public() -> Routes<gate::Auth> {
     Routes::new().route(
@@ -516,9 +898,10 @@ fn listed_public() -> Routes<gate::Auth> {
 /// Every route on the route list.
 pub(crate) fn listed_routes() -> Vec<route_list::Listed> {
     let lists = [
-        listed().list,
         listed_stateful().list,
         monitoring().list,
+        fleet_configuration().list,
+        saved_configuration().list,
         listed_public().list,
     ];
     lists.into_iter().flatten().collect()
@@ -559,6 +942,7 @@ async fn unknown_api(uri: axum::http::Uri) -> axum::response::Response {
 fn admin_router() -> Router<AppState> {
     Router::new()
         .merge(monitoring().router)
+        .merge(fleet_configuration().router)
         .route(
             "/api/settings/workers",
             get(forget::get_settings).put(forget::put_settings),
@@ -582,22 +966,6 @@ fn admin_router() -> Router<AppState> {
         .route("/api/settings/alerts/test", post(alerts::post_test))
         .route("/api/settings/git-remote/sync", post(remote::post_sync))
         .route("/api/branches/{name}/overwrite", post(remote::overwrite))
-        .route(
-            "/api/areas/{area}/sources/{id}/reset-history",
-            post(marks::reset_history),
-        )
-        .route("/api/areas/{area}/sources/{id}/mark", post(marks::mark))
-        .route("/api/areas/{area}/sources/{id}/preset", put(marks::put_preset))
-        .route("/api/areas/{area}/sources/{id}/past", get(marks::past))
-        .route("/api/areas/{area}/sources/{id}/chart", get(marks::chart))
-        .route("/api/areas/{area}/sources/{id}/senders", get(senders::get))
-        .route("/api/areas/{area}/sources/{id}/senders/mark", post(marks::mark_sender))
-        .route("/api/areas/{area}/sources/{id}/senders/past", get(marks::past_sender))
-        .route("/api/areas/{area}/sources/{id}/senders/chart", get(marks::chart_sender))
-        .route(
-            "/api/areas/{area}/sources/{id}/senders/fields",
-            put(marks::put_sender_fields),
-        )
         .route("/api/secrets", get(secrets::list_secrets).post(secrets::create_secret))
         .route("/api/secrets/{name}", delete(secrets::delete_secret))
         .route("/api/secrets/{name}/versions", post(secrets::store_secret_value))

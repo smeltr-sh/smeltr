@@ -95,7 +95,7 @@ const WRITER_FEATURES: [&str; 19] = [
 
 /// The domain that holds a row-tracking table's highest row id.
 mod compact;
-pub(crate) use compact::in_file;
+pub(crate) use compact::{in_file, partition_values};
 
 const ROW_TRACKING: &str = "delta.rowTracking";
 
@@ -1170,18 +1170,6 @@ fn fits(snapshot: &Snapshot) -> Result<(), String> {
             "the table has the check constraint {key}, which this writer does not check"
         ));
     }
-    // This writer's checkpoints keep stats as JSON only, which is what the protocol's defaults ask for.
-    for (key, default) in [
-        ("delta.checkpoint.writeStatsAsJson", "true"),
-        ("delta.checkpoint.writeStatsAsStruct", "false"),
-    ] {
-        let value = metadata.property(key).unwrap_or(default);
-        if !value.eq_ignore_ascii_case(default) {
-            return Err(format!(
-                "the table sets {key} to {value}; checkpoints support JSON statistics only"
-            ));
-        }
-    }
     let mapping = mapping(protocol, metadata)?;
     if iceberg_compat_v2(metadata) {
         if mapping == Mapping::None {
@@ -1423,11 +1411,14 @@ fn variants(snapshot: &Snapshot) -> Variants {
     }
 }
 
-/// The table's partition columns when it lets a writer widen its columns, as `schema::table_schema` takes them.
-fn widens(snapshot: &Snapshot) -> Option<&[String]> {
-    let supported = (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == "typeWidening");
+/// How the table lets a writer widen its columns, or None when it does not.
+fn widens(snapshot: &Snapshot) -> Option<schema::TypeWidening> {
+    let has = |feature: &str| (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == feature);
     let enabled = snapshot.metadata.flag("delta.enableTypeWidening") == Some(true);
-    (supported && enabled).then_some(snapshot.metadata.partition_columns.as_slice())
+    (has("typeWidening") && enabled).then(|| schema::TypeWidening {
+        partition_columns: snapshot.metadata.partition_columns.clone(),
+        timestamp_ntz: snapshot.protocol.reads("timestampNtz") && has("timestampNtz"),
+    })
 }
 
 /// The highest row id a row-tracking table has given, -1 when none; None when the table tracks no rows or suspends it.
@@ -2150,12 +2141,6 @@ mod tests {
         })
         .refused(&record, &[]);
         assert!(why.contains("column mapping mode Name is not supported"), "{why}");
-        let why =
-            table_with(&record, &[], configured("delta.checkpoint.writeStatsAsStruct", "true")).refused(&record, &[]);
-        assert!(why.contains("writeStatsAsStruct to true"), "{why}");
-        let why =
-            table_with(&record, &[], configured("delta.checkpoint.writeStatsAsJson", "false")).refused(&record, &[]);
-        assert!(why.contains("writeStatsAsJson to false"), "{why}");
         let why = table_with(&record, &[], |a| {
             if let Some(m) = a.get_mut("metaData") {
                 m["format"]["provider"] = json!("orc");
@@ -2283,6 +2268,41 @@ mod tests {
         assert!(
             matches!(&refused, Err(CommitError::Unfit(why)) if why.contains("changed a column")),
             "{refused:?}"
+        );
+    }
+
+    /// Without the feature the table's own type stays, and the record's time is written as its date.
+    #[test]
+    fn a_date_column_is_widened_to_a_time_only_where_the_table_has_the_feature_for_it() {
+        let record = st(&[("t", DataType::DateTime)]);
+        let written = |readers: &[&str], writers: &[&str]| {
+            let table = table_with(&record, &[], |a| {
+                if let Some(p) = a.get_mut("protocol") {
+                    *p = json!({"minReaderVersion": 3, "minWriterVersion": 7,
+                                "readerFeatures": readers, "writerFeatures": writers});
+                }
+                if let Some(m) = a.get_mut("metaData") {
+                    let schema = json!({"type": "struct", "fields": [
+                        {"name": "t", "type": "date", "nullable": true, "metadata": {}}]});
+                    m["schemaString"] = json!(schema.to_string());
+                    m["configuration"] = json!({"delta.enableTypeWidening": "true"});
+                }
+            });
+            let committer = table.open(&record, &[]).unwrap();
+            (
+                committer.written.field(0).data_type().clone(),
+                table.commit(1).is_some(),
+            )
+        };
+
+        let time = Arrow::Timestamp(arrow_schema::TimeUnit::Microsecond, None);
+        let (with, without) = (["typeWidening", "timestampNtz"], ["typeWidening"]);
+        assert_eq!(written(&with, &with), (time, true));
+        assert_eq!(written(&without, &without), (Arrow::Date32, false));
+        assert_eq!(
+            written(&without, &with),
+            (Arrow::Date32, false),
+            "a feature listed for writers alone"
         );
     }
 
@@ -3691,9 +3711,7 @@ mod tests {
 
         let maintainer = maintainer(&committer);
         let fit = maintainer.read().unwrap();
-        let live = maintainer
-            .live_files(&fit, fit.snapshot.checkpoint.as_ref().unwrap())
-            .unwrap();
+        let live = maintainer.live_files(&fit).unwrap();
         assert_eq!(live.files.len(), 2);
         assert!(live.held.bytes() > 2 * size_of::<Value>(), "{}", live.held.bytes());
     }

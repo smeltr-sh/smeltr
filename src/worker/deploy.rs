@@ -553,8 +553,9 @@ pub(crate) fn deploy(
         // A paced Kafka producer is sized at build for the most its queue may hold, since librdkafka fixes its
         // queue's bound then; the egress queue holds it to the target from the first send.
         let open: Opener<dyn crate::io::Destination> = {
-            let (d, account, handle) = (d.clone(), account.clone(), handle.clone());
+            let (mut d, account, handle) = (d.clone(), account.clone(), handle.clone());
             let (secrets, topology) = (secrets.clone(), topology.clone());
+            d.kind.take_mappings(topology.mappings.get(&d.id));
             let broken = broken.destinations.get(&d.id).cloned();
             Box::new(move || {
                 refuse_broken(broken.as_ref())?;
@@ -806,6 +807,7 @@ fn pool_targets(system: &LoadedSystem, egress: &[Egress]) -> Vec<DestinationTarg
 
 #[cfg(test)]
 mod tests {
+    use crate::port::free_loopback;
     use crate::worker::report::Reporting;
     use crate::worker::report::thread_reports;
     use crate::worker::tests::beat_from;
@@ -999,12 +1001,6 @@ mod tests {
         (taken, port)
     }
 
-    /// A port nothing listens on.
-    fn free_port() -> u16 {
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        free.local_addr().unwrap().port()
-    }
-
     /// Waits until `holds`, and panics with `failed` once a minute has passed.
     fn eventually(failed: &str, holds: &dyn Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -1019,7 +1015,7 @@ mod tests {
     fn a_source_that_cannot_open_is_retried_while_the_others_run() {
         install_crypto_provider();
         let (taken, taken_port) = taken_port();
-        let port = free_port();
+        let port = free_loopback().port();
         let (es, delivered) = elasticsearch();
         let receiver = |id: &str, port: u16| {
             format!(
@@ -1085,7 +1081,7 @@ mod tests {
     #[test]
     fn a_destination_that_cannot_be_built_is_reported_while_the_others_run() {
         install_crypto_provider();
-        let port = free_port();
+        let port = free_loopback().port();
         let (es, delivered) = elasticsearch();
         let mut spec = unanswered(
             "destination-cannot-be-built",
@@ -1141,7 +1137,7 @@ mod tests {
             "destination-slow-to-open",
             &format!(
                 r#"[{{"id":"m","type":"socketReceiver","framing":"syslog","port":{},"allowFrom":["127.0.0.1"]}}]"#,
-                free_port()
+                free_loopback().port()
             ),
             r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]}]"#,
         );

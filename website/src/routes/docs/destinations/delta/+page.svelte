@@ -116,13 +116,6 @@
         </li>
         <li>it has a column a data file can hold, one that is not <code>void</code> alone;</li>
         <li>
-          its checkpoints keep file statistics as JSON: <code
-            >delta.checkpoint.writeStatsAsJson</code
-          >
-          is not <code>false</code> and <code>delta.checkpoint.writeStatsAsStruct</code> is not
-          <code>true</code>;
-        </li>
-        <li>
           it is partitioned by columns of type <code>boolean</code>, <code>byte</code>,
           <code>short</code>, <code>integer</code>, <code>long</code>, <code>double</code>,
           <code>date</code>, <code>timestamp</code> or <code>string</code>.

@@ -7,7 +7,7 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::harness::receiver::free_loopback;
+use crate::harness::port::free_loopback;
 use smeltr::io::elastic::Elastic;
 use smeltr::io::elastic_nodes::{Nodes, Sniffing};
 use smeltr::io::http::{Protocol, Transport};

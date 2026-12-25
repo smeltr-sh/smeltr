@@ -259,13 +259,13 @@ pub(crate) fn widens(from: &Arrow, to: &Arrow, delta: bool) -> bool {
 }
 
 /// Returns `array`, a file's column, as the table's type `to`. Err when a value does not fit it.
-fn cast(array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
+pub(crate) fn cast(array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
     let fails = arrow_cast::CastOptions {
         safe: false,
         ..Default::default()
     };
     arrow_cast::cast_with_options(array, to, &fails)
-        .map_err(|e| format!("a column is {} in a file and {to} in the table: {e}", array.data_type()))
+        .map_err(|e| format!("cannot read file column of type {} as {to}: {e}", array.data_type()))
 }
 
 /// Returns `array` as a column of type `to`. Fields are matched `by`. A struct field `array` lacks takes what `by`
