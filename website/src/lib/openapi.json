@@ -34437,7 +34437,7 @@
     },
     "/api/secrets/{name}": {
       "delete": {
-        "description": "You cannot undo this. Before you delete a `worker-local` secret, check that nothing uses it, because the leader does not check. For a `leader-stored` secret or a certificate, the request is refused with 409 while main or a deployed worker group uses it, or while the leader serves it. The leader's own certificate can never be deleted.",
+        "description": "You cannot undo this. Before you delete a `worker-local` secret, check that nothing uses it, because the leader does not check. For a `leader-stored` secret or a certificate, the request is refused with 409 while main or a deployed worker group uses it, or while the leader serves it. The leader's own certificate, `leader`, can never be deleted.",
         "parameters": [
           {
             "in": "path",

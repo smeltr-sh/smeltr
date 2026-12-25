@@ -43,7 +43,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      nothing uses it, because the leader does not check. For a `leader-stored` \
                      secret or a certificate, the request is refused with 409 while main or a \
                      deployed worker group uses it, or while the leader serves it. The leader's own \
-                     certificate can never be deleted.",
+                     certificate, `leader`, can never be deleted.",
                 delete_secret,
             ),
         )
