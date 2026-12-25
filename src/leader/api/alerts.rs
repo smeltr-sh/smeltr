@@ -44,15 +44,15 @@ pub(crate) fn routes() -> Routes<AppState> {
             Methods::new().put(
                 "Replace every alert channel",
                 "This removes each channel that you leave out. Start from the channels in `GET \
-                 /api/settings/alerts`, and send each `id` as it is. For a new channel, send an \
-                 empty `id`.\n\n\
-                 Leave out `groups` to take the alerts of every worker group and of the leader. \
-                 `conditions` lists what the channel takes, from the `sections` of the same \
-                 answer. A channel without `conditions` takes nothing. `mutedUntil` is in \
-                 milliseconds since 1970, and the channel is sent nothing before then.\n\n\
-                 `secret` is the value of the header that `secretHeader` names, or the routing \
-                 key of a PagerDuty channel. If you leave it out, the stored one is kept, \
-                 unless you change `url`. To remove it, send an empty `secret`.",
+                     /api/settings/alerts`. Send each `id` as it is, and leave out `secretSet` and \
+                     `failing`. For a new channel, send an empty `id`.\n\n\
+                     Leave out `groups` to take the alerts of every worker group and of the leader. \
+                     `conditions` lists what the channel takes, from the `sections` of the same \
+                     answer. A channel without `conditions` takes nothing. `mutedUntil` is in \
+                     milliseconds since 1970, and the channel is sent nothing before then.\n\n\
+                     `secret` is the value of the header that `secretHeader` names, or the routing \
+                     key of a PagerDuty channel. If you leave it out, the stored one is kept, \
+                     unless you change `url`. To remove it, send an empty `secret`.",
                 put_channels,
             ),
         )
