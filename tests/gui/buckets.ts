@@ -20,6 +20,8 @@ export class FakeS3 {
   static async start(objects: Map<string, Map<string, Buffer>>): Promise<FakeS3> {
     process.env.AWS_ACCESS_KEY_ID = 'gui-tests';
     process.env.AWS_SECRET_ACCESS_KEY = 'gui-tests';
+    // Nothing listens here, so an S3 destination that names no endpoint fails on this host instead of calling AWS.
+    process.env.AWS_ENDPOINT_URL_S3 = 'https://127.0.0.1:9';
     let store: FakeS3;
     const server = http.createServer((req, res) => store.answer(req, res));
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
