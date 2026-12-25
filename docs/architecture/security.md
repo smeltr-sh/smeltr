@@ -128,10 +128,9 @@ another provider or client. A person whose groups give no role in any area is
 refused, so signing up at the provider is not enough to get in. A refused
 sign-in is logged with the groups the provider sent, since those are the names a
 role's groups must match before anybody has been let in. The sign-in is the
-authorization code
-flow with PKCE, bound to the browser that started it, and the ID token's
-signature is checked in the module that performs all the leader's other
-cryptography.
+authorization code flow with PKCE, bound to the browser that started it, and the
+ID token's signature is checked in the module that performs all the leader's
+other cryptography.
 
 ```mermaid
 sequenceDiagram

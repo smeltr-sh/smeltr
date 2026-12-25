@@ -4420,8 +4420,8 @@ fn a_provider_that_cannot_be_read_is_refused_when_saved() {
 
 // -- what an area-restricted account may do -----------------------------------
 
-/// The group every provider account here holds. Its role gives nothing, so it only lets a person in: what they may
-/// do comes from the other groups they hold.
+/// The group every provider account here holds. Its role only views `shared`, so it lets a person in and gives them
+/// nothing in `west`: what they may do there comes from the other groups they hold.
 const SIGN_IN_GROUP: &str = "smeltr-users";
 
 /// A leader whose provider signs people in through [`SIGN_IN_GROUP`], with a `west` group deployed and two roles

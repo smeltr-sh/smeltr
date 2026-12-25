@@ -599,7 +599,7 @@ pub(crate) async fn callback(
             subject = %bounded(&claims.subject),
             login = %fit_login(&claims).unwrap_or_default(),
             groups = %bounded(&claims.groups.join(", ")),
-            "an OIDC sign-in is in no group whose role gives an area"
+            "an OIDC sign-in is in no group that has a role"
         );
         return refused(&claims.subject).await;
     }
@@ -780,7 +780,7 @@ async fn refreshed_one(
         }
     };
     if !admitted(roles, &claims.groups) {
-        return end_session(auth, &d, "it is no longer in any group whose role gives an area").await;
+        return end_session(auth, &d, "it is no longer in any group that has a role").await;
     }
     let store = auth.store.clone();
     let user_id = d.user_id.clone();
