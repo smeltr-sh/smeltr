@@ -1188,8 +1188,8 @@ mod tests {
         assert_eq!(part("table maintenance"), Some(most as f64));
         let destinations = part("destination shared memory").unwrap();
         assert!(
-            (destinations - most as f64).abs() <= 1.0,
-            "half each, not {destinations} and {most}"
+            (destinations * 3.0 - most as f64 * 2.0).abs() <= 6.0,
+            "2 to 3 by default, not {destinations} and {most}"
         );
         let _held = deployment.maintenance.try_take(1000).unwrap().unwrap();
         deployment.note_banks();

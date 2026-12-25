@@ -109,6 +109,10 @@
           {
             "text": "Log filters on the `source_poll_failed` or `source_poll_recovered` type: a source's failed read is now logged as `source_error`, and its end as `source_error_cleared`. Update filters and searches that match the old types. Lines logged before the upgrade keep the old types, so a filter that spans the upgrade needs both.",
             "prs": [1728]
+          },
+          {
+            "text": "Workers can share their memory differently after the upgrade. If destinations or sources fall behind, raise `worker.runtime.destinations_weight` or `worker.runtime.sources_weight` in the worker's startup settings, or give the worker more memory. The number of sources and destinations no longer changes how much weight each part has.",
+            "prs": [1878]
           }
         ]
       },
@@ -285,8 +289,12 @@
             "prs": [1640, 1693, 1798]
           },
           {
-            "text": "If your destinations fall behind after the upgrade, give more memory to each worker that has an Iceberg or Delta destination with maintain table on. These workers now allocate half of the shared memory to table maintenance, such as compacting small files. On every other worker, destinations still share all of the memory.",
-            "prs": [1868]
+            "text": "If your destinations fall behind after the upgrade, give more memory to each worker that has an Iceberg or Delta destination with maintain table on. Or lower `worker.runtime.maintenance_weight` on those workers. These workers now allocate part of the shared memory to table maintenance, such as compacting small files.",
+            "prs": [1868, 1878]
+          },
+          {
+            "text": "You can now change how a worker shares its memory between sources, destinations and table maintenance. Set `worker.runtime.sources_weight`, `worker.runtime.destinations_weight` or `worker.runtime.maintenance_weight` in the worker's startup settings. Raise a weight to give that part more memory, and the others less. By default, sources have a weight of 1, destinations 2 and table maintenance 3.",
+            "prs": [1878]
           },
           {
             "text": "An Iceberg destination now counts distinct values in up to 100 of the table's top-level columns, in table order. It skips structs, lists, maps, variants, geometries and geographies. Every commit adds its rows to the counts in the table's statistics, where a query engine can read them to plan queries. If a table already holds rows, recompute its statistics once with your query engine. In Trino, run `ANALYZE`. Smeltr logs a warning when a table needs this. To stop counting, turn off count distinct values.",
@@ -303,6 +311,10 @@
           {
             "text": "A Delta destination can now sort each file it writes. Set `__destination.sortOrder` in the pipeline that writes the table to the columns that most of your queries filter on, the most important first. Smeltr sets the order on each table it creates. An existing table gets the order only if evolve schema is on and the table has none. Compaction merges sorted files into larger sorted files, and sorts small files that are not in the table's sort order. Smeltr does not sort a table that uses liquid clustering.",
             "prs": [1901]
+          },
+          {
+            "text": "A query engine can now skip more files of a Delta table when it filters on a long text column. For text longer than 32 characters, a Delta destination now records the highest value in each file's statistics. Before, it recorded only the lowest value.",
+            "prs": [1909]
           },
           {
             "text": "A Delta destination with maintain table on now checks every hour for old log entries to delete. Before, it deleted them when it wrote a checkpoint.",

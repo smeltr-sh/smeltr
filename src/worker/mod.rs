@@ -28,7 +28,7 @@ mod slot;
 // What the sizing guide states of how a deployment is sized (`website/src/lib/worker-sizing.json`).
 pub use memory::{
     BASELINE_BYTES, COLUMNAR_BYTES_PER_THREAD, FETCH_BYTES_PER_THREAD, LEAST_BATCH_BYTES, LEAST_COLUMNAR_BYTES,
-    SENDER_BYTES,
+    MemoryWeights, SENDER_BYTES, Weight,
 };
 pub mod deploy;
 pub mod enroll;
@@ -63,6 +63,8 @@ pub struct WorkerConfig {
     pub thread_limit: usize,
     /// The bytes this worker sizes each deployment to (`memory::fit`).
     pub memory: usize,
+    /// How that memory is shared out.
+    pub memory_weights: MemoryWeights,
     /// Identity, credential and git clone. Must survive a restart.
     pub state_dir: PathBuf,
     /// The enrollment code the operator gave this worker, as they pasted it. Spent for a credential on the first run,
@@ -512,6 +514,7 @@ pub(crate) mod tests {
             group_id: group.to_string(),
             thread_limit: 1,
             memory: 4 << 30,
+            memory_weights: Default::default(),
             state_dir: dir.to_path_buf(),
             enrollment_code: None,
             stop_after_unreachable_secs: None,
@@ -582,6 +585,7 @@ pub(crate) mod tests {
             group_id: "west".to_string(),
             thread_limit: 1,
             memory: 4 << 30,
+            memory_weights: Default::default(),
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
@@ -651,6 +655,7 @@ pub(crate) mod tests {
                 group_id: "g".to_string(),
                 thread_limit: 1,
                 memory: 4 << 30,
+                memory_weights: Default::default(),
                 heartbeat_interval: Duration::from_secs(1),
                 worker_id: "w1".to_string(),
                 secrets: vec![],
@@ -720,6 +725,7 @@ pub(crate) mod tests {
                 group_id: "g".to_string(),
                 thread_limit: 1,
                 memory: 4 << 30,
+                memory_weights: Default::default(),
                 heartbeat_interval: Duration::from_secs(1),
                 worker_id: "w1".to_string(),
                 secrets: vec![],
