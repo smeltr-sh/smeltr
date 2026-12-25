@@ -2457,10 +2457,9 @@ export interface PreviewResult {
   verdict?: Verdict;
   /** What compiles but is likely a mistake, each placed at its step as an error is. */
   warnings?: ApiError[];
-  /** What is likely a mistake where the pipeline reaches a Delta destination, placed as `warnings` are. */
-  delta_warnings?: ApiError[];
-  /** Each column that a step names in `__destination.sortOrder`, after the step's id. */
-  sort_columns?: [string, string][];
+  /** Each column that a step names in `__destination.sortOrder`: the step's id, the column, and its type where a Delta
+   * table's files have no lowest or highest value for it. */
+  sort_columns?: [string, string, string | null][];
   /** How many of `warnings` are where the rows break the schemas the pipeline produces. */
   schema_findings?: number;
   /** The fields the schemas the pipeline produces require or recommend and its rows lack. */

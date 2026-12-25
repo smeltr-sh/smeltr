@@ -20760,12 +20760,6 @@
                         }
                       ]
                     },
-                    "delta_warnings": {
-                      "items": {
-                        "$ref": "#/components/schemas/AnswerApiError"
-                      },
-                      "type": "array"
-                    },
                     "dictionary": {
                       "anyOf": [
                         {
@@ -20837,14 +20831,20 @@
                     },
                     "sort_columns": {
                       "items": {
-                        "maxItems": 2,
-                        "minItems": 2,
+                        "maxItems": 3,
+                        "minItems": 3,
                         "prefixItems": [
                           {
                             "type": "string"
                           },
                           {
                             "type": "string"
+                          },
+                          {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
                           }
                         ],
                         "type": "array"
@@ -20937,12 +20937,6 @@
                         }
                       ]
                     },
-                    "delta_warnings": {
-                      "items": {
-                        "$ref": "#/components/schemas/AnswerApiError"
-                      },
-                      "type": "array"
-                    },
                     "dictionary": {
                       "anyOf": [
                         {
@@ -21014,14 +21008,20 @@
                     },
                     "sort_columns": {
                       "items": {
-                        "maxItems": 2,
-                        "minItems": 2,
+                        "maxItems": 3,
+                        "minItems": 3,
                         "prefixItems": [
                           {
                             "type": "string"
                           },
                           {
                             "type": "string"
+                          },
+                          {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
                           }
                         ],
                         "type": "array"

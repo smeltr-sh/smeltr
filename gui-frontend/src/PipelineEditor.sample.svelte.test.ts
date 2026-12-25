@@ -19,11 +19,10 @@ let ran: string;
 let iceberg: boolean;
 /** Whether the pipeline reaches a destination that creates data streams, and the long fields that each preview returns. */
 let dataStreams: boolean;
-/** Whether the pipeline reaches Delta, and the steps each preview warns of for Delta. */
+/** Whether the pipeline reaches Delta. */
 let delta: boolean;
-let deltaWarned: string[];
-/** The steps with the columns they sort by, and the destinations each column partitions. */
-let sortColumns: [string, string][];
+/** The preview's sort columns, and the destinations each column partitions. */
+let sortColumns: [string, string, string | null][];
 let partitionedBy: Record<string, string[]>;
 let long: string[];
 let suggested: string[];
@@ -41,7 +40,6 @@ beforeEach(async () => {
   iceberg = true;
   dataStreams = true;
   delta = true;
-  deltaWarned = [];
   sortColumns = [];
   partitionedBy = {};
   long = [];
@@ -96,11 +94,6 @@ beforeEach(async () => {
           bloom_filters: ran.includes('__destination.bloomFilters') ? undefined : suggested,
           long_text: long,
           sort_columns: sortColumns,
-          delta_warnings: deltaWarned.map((step) => ({
-            pipeline: 'a',
-            step,
-            message: 'Remove `ok`.',
-          })),
         };
       } else if (path === '/api/areas/shared') {
         answer = { ok: true, config: { pipelines: [], lookupTables: [] }, errors: [] };
@@ -297,7 +290,10 @@ describe('the warning for text too long to search in Elasticsearch', () => {
 describe('the warnings about what a pipeline writes to Delta', () => {
   async function open() {
     saved = [{ id: 'on', type: 'eval', assignments: [{ target: 'n', expr: '1' }] }];
-    deltaWarned = ['on'];
+    sortColumns = [
+      ['on', 'ok', 'bool'],
+      ['on', 'host', null],
+    ];
     vi.useFakeTimers();
     await openOn('a', 's1');
     await lastRan('s1');
@@ -307,14 +303,15 @@ describe('the warnings about what a pipeline writes to Delta', () => {
   it('show at their step where the pipeline reaches Delta', async () => {
     await open();
     await vi.waitFor(() =>
-      expect(target.querySelector('.builder')!.textContent).toContain('Remove ok.'),
+      expect(target.querySelector('.builder')!.textContent).toContain('Remove ok from'),
     );
+    expect(target.textContent).not.toContain('Remove host from');
   });
 
   it('are left out where it reaches none', async () => {
     delta = false;
     await open();
-    expect(target.textContent).not.toContain('Remove ok.');
+    expect(target.textContent).not.toContain('Remove ok from');
   });
 });
 
@@ -322,8 +319,8 @@ describe('the warning for sorting by a partition column', () => {
   async function open() {
     saved = [{ id: 'on', type: 'eval', assignments: [{ target: 'n', expr: '1' }] }];
     sortColumns = [
-      ['on', 'host'],
-      ['on', 'user'],
+      ['on', 'host', null],
+      ['on', 'user', null],
     ];
     vi.useFakeTimers();
     await openOn('a', 's1');
