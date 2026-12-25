@@ -614,8 +614,8 @@ fn with_held<T>(dir: &Path, act: impl FnOnce(&mut Held) -> T) -> T {
         .or_default())
 }
 
-/// Whether workers cannot verify what this leader presents: a stand-in is under another root than the entry named in
-/// [`SERVED`]. For a caller holding [`CHANGING`].
+/// Whether workers cannot verify what this leader presents, which is so when a stand-in is under another root than
+/// the entry named in [`SERVED`]. For a caller holding [`CHANGING`].
 ///
 /// Workers verify by the root of the entry named. The temporary certificate in place of the leader's own entry is
 /// under that same root, so every worker already verifies it. A stand-in with no entry named, or whose root cannot
