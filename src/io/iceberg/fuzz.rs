@@ -1627,12 +1627,8 @@ fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> 
             .map(|row| {
                 let doc = match kind {
                     0 => {
-                        // No sampled row holds a value the library cannot read: such a row would be left whole.
-                        let (key, value) = match row <= sampled {
-                            true => ("sampled", Tag::Bool(true)),
-                            false => ("later", variant_tag(rng, 2)),
-                        };
-                        let fields = [(key, Tag::I64(row)), ("value", value)];
+                        let key = if row <= sampled { "sampled" } else { "later" };
+                        let fields = [(key, Tag::I64(row)), ("value", variant_tag(rng, 2))];
                         encoded(&Tag::Object(fields.map(|(k, v)| (Cow::Borrowed(k), v)).into()))
                     }
                     1 => encoded(&Tag::Array(vec![Some(variant_tag(rng, 1))])),

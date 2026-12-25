@@ -44,7 +44,8 @@ const BINARY: u8 = 15;
 const STRING: u8 = 16;
 
 /// The times arrow-rs reads in a variant, in microseconds: those from the year -262143 through 262142. It fails on the
-/// other times that Parquet allows, whose years go up to 294247, so it cannot shred a variant with one, or read it back.
+/// other times that Parquet allows, whose years go up to 294247, so it cannot shred a variant with one, or read it
+/// back.
 const READ_TIMES: RangeInclusive<i64> = -8_334_601_228_800_000_000..=8_210_266_876_799_999_999;
 
 /// The longest string a short string holds.
@@ -96,8 +97,9 @@ fn parts(group: &ArrayRef) -> Result<[BinaryArray; 2], ArrowError> {
     Ok([part("metadata")?, part("value")?])
 }
 
-/// Err when arrow-rs cannot read one of the variants of `group`, a whole variant group, and so cannot shred it. Only a
-/// file from an older Smeltr or another writer has one, because `encode` makes none.
+/// Err when arrow-rs cannot read one of the variants of `group`, a whole variant group, and so cannot shred it.
+/// `encode` makes one only from a variant nested more than 128 levels deep. An older Smeltr or another writer can also
+/// make one that has a time outside `READ_TIMES`.
 pub(crate) fn check_reads(group: &ArrayRef) -> Result<(), String> {
     let [metadata, value] = parts(group).expect("a variant group");
     (0..group.len()).filter(|&row| group.is_valid(row)).try_for_each(|row| {
@@ -107,8 +109,8 @@ pub(crate) fn check_reads(group: &ArrayRef) -> Result<(), String> {
     })
 }
 
-/// The variants of `group`, a whole variant group, shredded: the parts of each that fit `shape` in typed columns. Panics
-/// on a variant that `check_reads` refuses.
+/// The variants of `group`, a whole variant group, shredded: the parts of each that fit `shape` in typed columns.
+/// Panics on a variant that `check_reads` refuses.
 pub(crate) fn shredded(group: &ArrayRef, shape: &Arrow) -> ArrayRef {
     let variants = VariantArray::try_new(group).expect("a variant group");
     let shredded = shred_variant(&variants, shape).expect("a shape of `shape`'s");
@@ -273,6 +275,7 @@ fn put_value(b: Encoded, keys: &BTreeMap<&str, u32>, out: &mut Vec<u8>) {
         Value::DateTime(v) if !READ_TIMES.contains(&v) => {
             let mut text = Vec::new();
             write_iso8601_micros_bare(v, &mut text);
+            // The text is at most 30 bytes, so it fits in a short string.
             out.push((text.len() as u8) << 2 | SHORT_STRING);
             out.extend_from_slice(&text);
         }
@@ -369,12 +372,6 @@ pub(crate) mod tests {
         use parquet_variant::VariantMetadata;
         let dictionary = VariantMetadata::try_new(metadata).expect("valid metadata");
         assert!(dictionary.is_sorted(), "the dictionary is sorted, as its header says");
-        let v = match Variant::try_new(metadata, value) {
-            // A time past the year 262142, which the reader does not hold: the bytes stand for the variant.
-            Err(ArrowError::CastError(_)) => return format!("unread {value:?}"),
-            v => v.expect("a valid variant"),
-        };
-
         fn text(v: &Variant<'_, '_>) -> String {
             match v {
                 Variant::Null => "null".into(),
@@ -394,7 +391,7 @@ pub(crate) mod tests {
                 other => panic!("a type this writer never writes: {other:?}"),
             }
         }
-        text(&v)
+        text(&Variant::try_new(metadata, value).expect("a valid variant"))
     }
 
     fn encoded(b: &[u8]) -> String {
@@ -584,6 +581,28 @@ pub(crate) mod tests {
                 read(&metadata[row], &value[row])
             );
         }
+    }
+
+    #[test]
+    fn a_variant_nested_more_than_128_levels_deep_is_written_and_not_shredded_again() {
+        let nested = |levels: usize| {
+            let (metadata, value) = encode(Encoded::check(&own(|o| {
+                let object = variant::begin_object(o);
+                variant::put_key(o, "deep");
+                let opened: Vec<_> = (1..levels).map(|_| variant::begin_array(o)).collect();
+                variant::put_null(o);
+                opened.into_iter().rev().for_each(|open| variant::end(o, open, 1));
+                variant::put_key(o, "n");
+                variant::put_i64(o, 1);
+                variant::end(o, object, 2);
+            })));
+            group_of(&[metadata], &[value])
+        };
+        assert_eq!(check_reads(&nested(128)), Ok(()));
+        let deep = nested(129);
+        assert!(check_reads(&deep).unwrap_err().contains("nesting depth"));
+        let written = shredded(&deep, &object(&[("n", Arrow::Int64)]));
+        assert!(written.as_struct().column_by_name("typed_value").unwrap().is_valid(0));
     }
 
     /// The whole variant group of the variants `metadata` and `value`.

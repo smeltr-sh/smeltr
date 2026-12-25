@@ -978,7 +978,7 @@ pub(crate) fn column_stats(metadata: &ParquetMetaData, column: usize, kind: Opti
 /// the bound. A string is cut to `length` code points. `None` when no key has bounds.
 ///
 /// A key has bounds when each of its values is an integer, a float, a time or a string, all of one type, and none is
-/// NaN. No key has bounds when the file has a variant that is not an object, or one kept whole.
+/// NaN. A variant that is not an object has no keys, so it does not change their bounds.
 pub(crate) fn variant_bounds(file: &ParquetMetaData, column: usize, length: usize) -> Option<(Vec<u8>, Vec<u8>)> {
     let schema = file.file_metadata().schema_descr();
     let metadata = schema.column(column);
@@ -1215,6 +1215,19 @@ pub(crate) mod tests {
             bounds_of(&encoded(&[r#"{"a": true}"#, r#"{"a": false}"#]), 100, 5),
             None
         );
+    }
+
+    #[test]
+    fn a_variant_that_is_not_an_object_leaves_the_keys_bounds() {
+        let sampled = [r#"{"n": 1}"#; 100];
+        for odd in ["7", "\"text\"", "[1]", "null"] {
+            let rows = encoded(&[&sampled[..], &[odd, r#"{"n": 9}"#]].concat());
+            for group in [1, 1000] {
+                let [low, high] = bounds_of(&rows, group, 16).unwrap();
+                let only_n = |bound: &str| BTreeMap::from([("$['n']".to_string(), bound.to_string())]);
+                assert_eq!((low, high), (only_n("1"), only_n("9")), "{odd}");
+            }
+        }
     }
 
     #[test]
