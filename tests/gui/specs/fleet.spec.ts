@@ -174,6 +174,26 @@ test('the Status page shows every worker of every group, and one that stops repo
   await expect(admin.getByText('No active issues.')).toBeVisible({ timeout: 20_000 });
 });
 
+test('the Status page fits beside the docs with a worker selected', async ({
+  admin,
+  api,
+  fleet,
+  leader,
+  sink,
+}) => {
+  const es = await sink();
+  await deploy(api, 'one-group', ['east'], { east: metricsTo(es.url) });
+  await fleet.startWorker(leader, api, 'east', 'east-1');
+
+  await goto(admin, leader, '#/status');
+  await admin.getByRole('button', { name: /^east-1\b/ }).click();
+  await admin.getByRole('button', { name: 'Docs', exact: true }).click();
+  await expect(admin.getByRole('complementary', { name: 'Docs' })).toBeVisible();
+
+  // A click fails while the worker's details or the docs cover the button.
+  await admin.getByRole('button', { name: 'Refresh now' }).click({ timeout: 5_000 });
+});
+
 test('a source that cannot start is an issue, and the rest of its deployment runs', async ({
   admin,
   api,

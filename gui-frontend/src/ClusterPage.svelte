@@ -1997,7 +1997,12 @@
   .lower-grid section {
     min-width: 0;
   }
-  @media (max-width: 64rem) {
+  /* The page's own width decides its layout, not the window's: the docs panel narrows the page and leaves the window
+     as it is. */
+  :global(.rail-content:has(> .fleet-header)) {
+    container: status / inline-size;
+  }
+  @container status (max-width: 48rem) {
     .fleet-header {
       align-items: flex-start;
       flex-direction: column;
@@ -2016,20 +2021,16 @@
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
   }
-  @media (max-width: 44rem) {
+  @container status (max-width: 32rem) {
     .matrix-tools {
       align-items: stretch;
       flex-direction: column;
     }
-    .matrix-columns {
-      display: none;
-    }
     .worker-row {
       grid-template-columns: minmax(9rem, 1fr) auto auto;
     }
-    .worker-row > :nth-child(2) {
-      display: none;
-    }
+    .matrix-columns,
+    .worker-row > :nth-child(2),
     .worker-row > :nth-child(4) {
       display: none;
     }
