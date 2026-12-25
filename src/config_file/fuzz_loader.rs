@@ -7,7 +7,8 @@ use std::ops::Range;
 
 use serde_json::{Value, json};
 
-use super::{FileConfig, LoadError, LoadedSystem, ValidationError, load_str, validation_errors};
+use super::load::DeclaredAt;
+use super::{FileConfig, LoadError, LoadedSystem, ValidationError, validate};
 use crate::fuzz::{Coverage, Rng};
 
 /// Each pool pairs a value, as JSON text, with whether the loader must refuse it at its own field.
@@ -203,7 +204,11 @@ fn check<C: Fuzzed>(case: &C, json: &str) -> Result<Verdict, String> {
         Err(_) if case.refused().is_none() => return Ok(Verdict::Shape),
         Err(e) => return Err(format!("a well-formed case did not parse: {e}")),
     };
-    let errors = validation_errors(file);
+    let (errors, loaded) = match validate(file, &DeclaredAt::new()) {
+        Ok(system) => (Vec::new(), Some(system)),
+        Err(LoadError::Validation(errors)) => (errors, None),
+        Err(e) => return Err(format!("the loader refused the whole file: {e}")),
+    };
     check_refusals::<C>(&errors)?;
     if let Some(expected) = case.refused() {
         let actual: BTreeSet<_> = errors.iter().filter_map(|e| e.field).collect();
@@ -214,23 +219,12 @@ fn check<C: Fuzzed>(case: &C, json: &str) -> Result<Verdict, String> {
             ));
         }
     }
-    let loaded = load_str(json).and_then(LoadedSystem::validated);
-    match (&loaded, errors.is_empty()) {
-        (Ok(_), true) | (Err(LoadError::Validation(_)), false) => {}
-        _ => {
-            return Err(format!(
-                "load_str and validation_errors disagree: {:?} against {:?}",
-                loaded.as_ref().err().map(ToString::to_string),
-                messages(&errors)
-            ));
-        }
-    }
     match loaded {
-        Ok(system) => {
+        Some(system) => {
             unchanged_by_every_step::<C>(case.item())?;
             case.built(&system).map(|()| Verdict::Accepted)
         }
-        Err(_) => Ok(Verdict::Refused),
+        None => Ok(Verdict::Refused),
     }
 }
 
