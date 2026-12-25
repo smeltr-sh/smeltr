@@ -988,14 +988,19 @@ pub struct HeartbeatResponse {
 
 /// One source's sender fields as an editor changed them: those it stopped counting, and those it added, which are
 /// counted whatever type their values are.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SenderFields {
+    /// Workers are sent it. The body of a save leaves it out, since the path names it.
     #[serde(default)]
+    #[schemars(skip)]
     pub source: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    // Written by hand: schemars drops the default of a field that serde leaves out when it holds that default.
+    #[schemars(extend("default" = Vec::<String>::new()))]
     pub unchecked: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("default" = Vec::<String>::new()))]
     pub added: Vec<String>,
 }
 
@@ -1398,7 +1403,7 @@ pub enum CaptureEnd {
 ///
 /// On the wire a column whose value is the same on every row is sent once, with its name, and its rows carry nothing
 /// for it (`WireBatch`). In memory every row holds every value.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(into = "WireBatch", try_from = "WireBatch")]
 pub struct CaptureBatch {
     pub columns: Vec<CaptureColumn>,
@@ -1413,7 +1418,8 @@ pub struct CaptureColumn {
     pub ty: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "Row")]
 pub struct CapturedRow {
     /// One per column, in column order. A field the row does not have is null.
     pub values: Vec<serde_json::Value>,
@@ -1592,13 +1598,14 @@ impl CapturedRow {
 
 /// A batch as it travels: a column that is the same on every row carries that `value`, and is left out of every row's
 /// `values`. A batch of one row sends nothing as constant: there is nothing to save.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
 struct WireBatch {
     columns: Vec<WireColumn>,
     rows: Vec<CapturedRow>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "Column")]
 struct WireColumn {
     name: String,
     #[serde(rename = "type")]

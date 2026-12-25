@@ -11,7 +11,7 @@ use crate::leader::{blocking, blocking_answer};
 //
 // A CSV or MMDB file lands in a directory on this host, where a lookup step can name it.
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Upload {
     /// The path a lookup table should name, relative to the bundle it is declared in.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -21,7 +21,7 @@ pub(crate) struct Upload {
     commit: Option<String>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct UploadQuery {
     /// A CSV's delimiter, one ASCII character. Absent means a comma.
     delimiter: Option<String>,

@@ -8,7 +8,7 @@
 //! A retry is safe only because the leader records each window once: a beat
 //! the leader recorded and whose answer was lost goes again, and counts once.
 
-use crate::harness::receiver::free_loopback;
+use crate::harness::port::free_loopback;
 use smeltr::heartbeat::{HeartbeatClient, HeartbeatRequest, ThreadHeartbeat};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;

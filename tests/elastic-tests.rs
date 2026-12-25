@@ -13,15 +13,21 @@ use smeltr::sync::Mutex;
 use std::sync::Arc;
 use std::time::Duration;
 
-use smeltr::io::elastic::{Elastic, bulk_item, classify_response};
-use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, Outcome, Protocol, Response, Transport};
+use smeltr::io::elastic::{Document, Elastic, bulk_item, classify_response};
+use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, Outcome, Protocol, Response, Sent, Transport};
 use smeltr::io::settings::BulkAction;
 use smeltr::io::{Destination, IoError, OutgoingRecord, OwnedRecord, Rejection};
 
 use crate::harness::destination::{read_request, send_and_answer, send_and_wait};
 
-fn doc(index: &str, body: &str) -> Vec<u8> {
-    bulk_item(BulkAction::Create, index, None, body.as_bytes())
+fn doc(index: &str, body: &str) -> Document {
+    let row = Sent {
+        payload: body.as_bytes(),
+        placement: None,
+        doc_id: None,
+        record_of: None,
+    };
+    Elastic::new(index).item(row).unwrap()
 }
 
 // --- the bulk body ------------------------------------------------------
@@ -40,7 +46,7 @@ fn a_bulk_body_is_action_and_document_lines() {
 /// is data rather than a literal and has to be escaped like any other.
 #[test]
 fn an_index_name_is_escaped_not_interpolated() {
-    let text = String::from_utf8(doc(r#"we"ird"#, "{}")).unwrap();
+    let text = String::from_utf8(Elastic::new("logs").body(&[doc(r#"we"ird"#, "{}")])).unwrap();
     assert!(text.starts_with(r#"{"create":{"_index":"we\"ird"}}"#), "{text}");
     // And the result is still parseable as the action line it claims to be.
     let action: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();

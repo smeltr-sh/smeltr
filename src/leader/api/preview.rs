@@ -120,7 +120,7 @@ pub(crate) async fn line_breaker(Json(req): Json<LineBreakerRequest>) -> Envelop
 }
 
 /// A preview's request. It may name a capture the leader holds in place of a saved sample.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct OverCapture<T> {
     #[serde(flatten)]
     req: T,
@@ -185,7 +185,7 @@ fn preview_on(
 
 /// A schema imported by a pipeline: `pipeline` of `config` run over the records of `text`, an uploaded file, on
 /// `branch` as a preview runs, and each row it writes a field of the schema `id` (`schema_catalog::from_rows`).
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ImportRequest {
     /// A single-file `config_file` JSON document: the bundle the importer is in.

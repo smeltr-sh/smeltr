@@ -23,14 +23,14 @@ use serde::{Deserialize, Serialize};
 
 /// A credential a bundle names, never carries. A bare string names an environment variable on the worker's own host;
 /// an object names a value the leader holds, at the version the deployment is built for.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, JsonSchema)]
 #[serde(untagged)]
 pub enum SecretRefDto {
     WorkerLocal(String),
     LeaderStored(LeaderSecretDto),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LeaderSecretDto {
     pub secret: String,
@@ -62,7 +62,7 @@ impl SecretRefDto {
 
 /// Where a destination sends, as its own fields: `url`, and the address a worker in a listed zone sends to in its
 /// place.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AddressDto {
     pub(crate) url: String,
@@ -74,7 +74,7 @@ pub struct AddressDto {
 /// The TLS a source or destination connects out under, as its own fields: the certificate it presents, an entry of the
 /// leader's certificate list by name, and the authorities it verifies the far end by. A worker presents the entry's
 /// newest version.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct TlsDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,7 +98,7 @@ impl TlsDto {
 /// when it names a certificate. Naming authorities or sender fingerprints, it admits only a sender whose certificate
 /// is one of the fingerprints', or chains to one of the authorities and, when it names sender names, is issued to one
 /// of them (`io::senders`). A receiver trusts no public root, so it has no say over them.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct ServedTlsDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -136,7 +136,7 @@ impl ServedTlsDto {
 /// Extra librdkafka properties, split by whether the value is a credential. A bundle is committed and read in review,
 /// so `properties` holds values that belong in a repository and `credentials` names where each secret one lives.
 /// `config_file::load` refuses properties smeltr sets itself and credentials in the literal map.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct KafkaPropsDto {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -164,7 +164,7 @@ impl KafkaPropsDto {
 }
 
 /// A whole file, at the current version: one of an older version is brought to it as it is read (`upgrade`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, remote = "Self")]
 pub struct FileConfig {
     pub version: u32,
@@ -223,6 +223,20 @@ pub enum AnswerDto {
 
 const ANSWER_LABELS: [&str; 4] = ["ignore", "tag", "drop", "block"];
 
+impl schemars::JsonSchema for AnswerDto {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Answer".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let to = serde_json::json!({ "type": "array", "items": { "type": "string" } });
+        schemars::json_schema!({ "anyOf": [
+            { "enum": ANSWER_LABELS },
+            { "type": "object", "properties": { "deliver": to }, "required": ["deliver"] },
+        ] })
+    }
+}
+
 impl Serialize for AnswerDto {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
@@ -280,7 +294,7 @@ impl<'de> Deserialize<'de> for AnswerDto {
 
 // -- sources / destinations --------------------------------------------------
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SourceDto {
     pub id: String,
     /// The folder the GUI lists it under. Nothing else reads it.
@@ -296,14 +310,14 @@ pub struct SourceDto {
 /// and a flattened field after it would find its keys already taken. A flattened block must not flatten another:
 /// serde reads a flattened block inside a flattened block without marking its keys taken, so `NoUnknownKeys` would
 /// refuse them as unknown.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct NoUnknownKeys;
+#[derive(Clone, Debug, Default, PartialEq, Eq, JsonSchema)]
+pub struct NoUnknownKeys {}
 
 impl<'de> Deserialize<'de> for NoUnknownKeys {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let keys = BTreeMap::<String, serde::de::IgnoredAny>::deserialize(deserializer)?;
         match keys.keys().next() {
-            None => Ok(NoUnknownKeys),
+            None => Ok(NoUnknownKeys {}),
             Some(key) => Err(serde::de::Error::custom(format!("unknown field `{key}`"))),
         }
     }
@@ -315,7 +329,7 @@ impl Serialize for NoUnknownKeys {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum SourceKindDto {
     Kafka(KafkaSourceDto),
@@ -401,7 +415,7 @@ pub enum SourceKindDto {
 
 /// What every receiver takes: where it listens and how large a request it reads. Flattened into each receiver's own
 /// fields, beside the TLS it serves.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct ReceiverSettingsDto {
     /// The port it listens on, at the address its worker's startup settings name.
@@ -412,7 +426,7 @@ pub(crate) struct ReceiverSettingsDto {
 
 /// How many connections a receiver holds open over TCP, and how long it keeps an idle one. Flattened into every
 /// receiver's fields.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct ConnectionLimitsDto {
     /// The most connections it holds at once, on each worker. Absent, as many as the worker's budget for every
@@ -429,7 +443,7 @@ pub(crate) struct ConnectionLimitsDto {
 }
 
 /// A token a HEC receiver admits.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct HecTokenDto {
     /// The credential holding the token.
@@ -442,7 +456,7 @@ pub(crate) struct HecTokenDto {
 }
 
 /// How an S2S receiver breaks one sourcetype's stream into events, and a HEC receiver one sourcetype's raw body.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SourcetypeDto {
     /// A pattern whose first capture group is where an event ends, the group dropped, as Splunk's `LINE_BREAKER`.
@@ -457,7 +471,7 @@ fn root() -> String {
 }
 
 /// The largest request body a receiver reads.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(transparent)]
 pub(crate) struct MaxRequestBytes(pub(crate) u64);
 
@@ -480,7 +494,7 @@ impl Default for MaxRequestBytes {
 }
 
 /// How an API source asks.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "UPPERCASE")]
 pub(crate) enum ApiMethodDto {
     #[default]
@@ -532,7 +546,7 @@ impl SourceKindDto {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum StartPositionDto {
     #[default]
@@ -550,14 +564,14 @@ impl StartPositionDto {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum StopPositionDto {
     /// Milliseconds since the Unix epoch, exclusive.
     Timestamp { millis: i64 },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct DestinationDto {
     pub id: String,
     /// The folder the GUI lists it under. Nothing else reads it.
@@ -569,12 +583,13 @@ pub struct DestinationDto {
     /// Retired in 1.5.0: read and dropped, so a file 1.4.0 wrote still loads; to be deleted in 2.0. A destination
     /// names no schemas.
     #[serde(default, rename = "accepts", skip_serializing)]
+    #[schemars(skip)]
     pub(crate) _accepts: serde::de::IgnoredAny,
     #[serde(flatten)]
     pub(crate) kind: DestinationKindDto,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum DestinationKindDto {
     Kafka(KafkaDestinationDto),
@@ -612,7 +627,7 @@ pub enum DestinationKindDto {
 }
 
 /// A Databricks Unity Catalog external table, signed in to as a service principal with OAuth client credentials.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct UnityCatalogDto {
     /// The workspace's address, as `https://dbc-1234.cloud.databricks.com`.
@@ -627,7 +642,7 @@ pub(crate) struct UnityCatalogDto {
 /// An app signing in with OAuth 2.0 client credentials, for a bearer token sent on every request. Flattened into the
 /// HTTP API source. `clientId` with one of `clientSecret` and `privateKey`, and one of `tokenUrl` and `issuer`; none of
 /// its fields set signs nothing in.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct AppSignInDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -697,7 +712,7 @@ impl AppSignInDto {
 
 /// Where AWS is reached and how its requests are signed. Flattened into the S3 destination, the SQS/S3 source and
 /// the Listing/S3 source.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct S3AccessDto {
     /// Absent takes the host's.
@@ -765,7 +780,7 @@ impl S3AccessDto {
 
 /// Where Google Cloud is reached and how its requests are signed. Flattened into the GCS destination and the
 /// Pub/Sub/GCS source.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct GcsAccessDto {
     /// Another Cloud Storage address, such as an emulator's. Absent is Google's.
@@ -778,7 +793,7 @@ pub struct GcsAccessDto {
 
 /// Where an Azure storage account is reached and how its requests are signed. Flattened into the Azure Blob
 /// destination and the Queue/Azure Blob source.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AzureAccessDto {
     pub(crate) account: String,
@@ -820,7 +835,7 @@ impl AzureAccessDto {
 }
 
 /// How a client signs in to an Azure service with Entra ID. Flattened into each kind that signs in so.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct EntraSignInDto {
     /// A service principal: all three or none. At most one of it and `managedIdentityClientId`; neither signs in as
@@ -861,7 +876,7 @@ impl EntraSignInDto {
 
 /// Where an SFTP server is reached, which server it must be, and how this side signs in. Flattened into the SFTP
 /// source and destination.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct SftpAccessDto {
     pub(crate) host: String,
@@ -911,7 +926,7 @@ impl SftpAccessDto {
 
 /// Which objects a listing source reads, how often it looks, where it starts and what it does with an object it
 /// has read. Flattened into each listing source.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ListingDto {
     /// Only the objects whose name, under the bucket, container or directory, starts with it. Empty is all of them.
@@ -934,7 +949,7 @@ pub struct ListingDto {
 
 /// How a stream's bytes are framed into payloads: an object source's objects, what a socket receiver's senders send
 /// over TCP, an HTTP receiver's request bodies and an HTTP API's answers. Flattened into each.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct FramingSettingsDto {
     /// Absent is the kind's own: the whole body for the two HTTP kinds, lines for the rest.
@@ -954,7 +969,7 @@ pub struct FramingSettingsDto {
 
 /// Where a message's length is and what it counts. It counts the whole message or record, its header and length
 /// included, or only the bytes after the length.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct LengthPrefixDto {
     /// How many bytes of the message come before its length. Absent is none.
@@ -969,7 +984,7 @@ pub(crate) struct LengthPrefixDto {
 }
 
 /// Which byte of a number comes first.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ByteOrderDto {
     /// The most significant first, as a network protocol writes it.
@@ -985,7 +1000,7 @@ impl ByteOrderDto {
 }
 
 /// What a message's length counts.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum CountsDto {
     /// The bytes that follow the length.
@@ -1028,7 +1043,7 @@ impl FramingSettingsDto {
 }
 
 /// What an object's bytes become.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum FramingDto {
     /// One record per line, or per event where `lineBreaker` breaks the object.
@@ -1053,7 +1068,7 @@ pub(crate) enum FramingDto {
 /// take. What it bounds is how long a crashed worker's messages stay hidden before another worker gets them: a minute
 /// recovers quickly, and is still long enough that extending at half of it costs one call per message per half
 /// minute.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(transparent)]
 pub(crate) struct VisibilitySecs(pub(crate) u64);
 
@@ -1075,7 +1090,7 @@ impl Default for VisibilitySecs {
 }
 
 /// Seconds from the start of one listing to the start of the next.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(transparent)]
 pub struct PollIntervalSecs(pub u64);
 
@@ -1094,7 +1109,7 @@ impl Default for PollIntervalSecs {
 }
 
 /// What an SQL source names, whichever database it reads: where it connects, as whom, and what it reads.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SqlSourceDto {
     /// Which database this source reads, `postgres` or `mysql`.
@@ -1122,7 +1137,7 @@ pub struct SqlSourceDto {
 
 /// Where an SQL source or destination connects, and as whom. The TLS settings beside it say how an encrypted
 /// connection is verified.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SqlConnectionDto {
     pub(crate) host: String,
@@ -1221,7 +1236,7 @@ impl SqlKind {
 }
 
 /// Whether an SQL source's connection is encrypted.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum SqlTlsDto {
     #[default]
@@ -1236,7 +1251,7 @@ impl SqlTlsDto {
 }
 
 /// How an SQL source knows a row is due, cheapest first (`io::sql_source::Mode`).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) enum SqlModeDto {
     /// Rows past the last one sent, by a column that only grows as rows are added.
@@ -1275,7 +1290,7 @@ pub(crate) enum SqlModeDto {
 }
 
 /// Where an SQL source's position mode begins when it has no progress.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum SqlStartDto {
     /// At the largest value the query returns on the first poll.
@@ -1294,7 +1309,7 @@ impl SqlStartDto {
 }
 
 /// A Confluent Schema Registry, reached under its connector's TLS.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SchemaRegistryDto {
     /// Its address, as `https://registry.example.com`.
@@ -1324,7 +1339,7 @@ impl SchemaRegistryDto {
 
 /// How a source's payloads become its record. Absent `format` decodes each as text into `_raw`, with the source's
 /// encoding.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadFormatDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1335,7 +1350,7 @@ pub struct ReadFormatDto {
 }
 
 /// A payload format a source reads into declared fields.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum SourceFormatDto {
     Avro,
@@ -1354,7 +1369,7 @@ impl ReadFormatDto {
 
 /// One field a source declares of its record: what it is read from, an SQL result's column or an Avro record's field,
 /// and its type as a pipeline spells one (`i64`, `datetime`, `array<str>`).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SqlFieldDto {
     pub(crate) name: String,
@@ -1397,7 +1412,7 @@ impl SqlFieldDto {
 }
 
 /// The most rows one poll of an SQL source reads.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(transparent)]
 pub struct SqlBatch(pub u32);
 
@@ -1417,7 +1432,7 @@ impl Default for SqlBatch {
 }
 
 /// What a listing source reads first.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ListStartDto {
     /// Every object its first listing finds.
@@ -1434,7 +1449,7 @@ impl ListStartDto {
 }
 
 /// When a listing source reads an object it lists.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ReadWhenDto {
     /// As soon as a listing shows it, for a store or writer that shows only whole objects.
@@ -1446,7 +1461,7 @@ pub(crate) enum ReadWhenDto {
 }
 
 /// What a listing source does with an object once every record of it is committed.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum AfterCommitDto {
     /// Leaves it, and records it in the source's ledger. Needs only read access.
@@ -1465,7 +1480,7 @@ impl AfterCommitDto {
 }
 
 /// What every object store destination writes, and how much at once. Flattened into each cloud's own fields.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct ObjectSettingsDto {
     /// What every object key starts with, for a row with no `__destination.prefix`. `%Y %m %d %H %M` are the
@@ -1527,7 +1542,7 @@ impl ObjectSettingsDto {
 /// interval's rows are read again, though no more than `maxObjectBytes` or the destination's buffer holds. Five
 /// minutes is the least Amazon Security Lake takes, and long enough that a quiet stream makes files a query engine
 /// reads well.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(transparent)]
 pub(crate) struct FileInterval(pub(crate) u64);
 
@@ -1549,7 +1564,7 @@ impl Default for FileInterval {
 
 /// What an object store destination reached over HTTPS takes besides its [`ObjectSettingsDto`]. Flattened into the
 /// S3, GCS and Azure Blob destinations.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct CloudSettingsDto {
     /// One of the cloud's own storage classes. Absent is the bucket's default.
@@ -1561,7 +1576,7 @@ pub(crate) struct CloudSettingsDto {
 pub(crate) const S3_ENDPOINT: &str = "https://s3.amazonaws.com";
 
 /// How many times a Queue/Azure Blob source receives a message before it moves it to the poison queue.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(transparent)]
 pub(crate) struct MaxDeliveries(pub(crate) u32);
 
@@ -1591,7 +1606,7 @@ pub(crate) const PUBSUB_ENDPOINT: &str = "https://pubsub.googleapis.com";
 pub(crate) const AZURE_ENDPOINT: &str = "https://blob.core.windows.net";
 
 /// An S3 destination's key prefix.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(transparent)]
 pub(crate) struct ObjectPrefix(pub(crate) String);
 
@@ -1611,7 +1626,7 @@ impl Default for ObjectPrefix {
 
 /// What a Kafka, Splunk or HTTP destination writes of each row: the record as JSON, one field's text, or one field's
 /// bytes.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum FormatDto {
     #[default]
@@ -1630,7 +1645,7 @@ impl FormatDto {
 }
 
 /// Wire form of `io::settings::RequestBody`.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum RequestBodyDto {
     #[default]
@@ -1646,7 +1661,7 @@ impl RequestBodyDto {
 }
 
 /// Wire form of `io::settings::RemoteWriteVersion`.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub(crate) enum RemoteWriteVersionDto {
     #[default]
     #[serde(rename = "1.0")]
@@ -1662,7 +1677,7 @@ impl RemoteWriteVersionDto {
 }
 
 /// Wire form of `io::settings::ObjectFormat`, less the text field.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ObjectFormatDto {
     #[default]
@@ -1693,7 +1708,7 @@ impl ObjectFormatDto {
 }
 
 /// Wire form of `io::settings::Newlines`.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum NewlinesDto {
     Escape,
@@ -1702,7 +1717,7 @@ pub(crate) enum NewlinesDto {
 
 /// How a Parquet object holds a variant: `json`, a string: a string variant as itself, any other value as its JSON;
 /// or `native`, Parquet's variant type.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum VariantDto {
     Json,
@@ -1712,7 +1727,7 @@ pub(crate) enum VariantDto {
 /// What a destination that writes the route's record type writes of an object's other keys, the keys an open struct
 /// holds that none of its fields declares: `column`, all of them in one column (`otherKeysColumn`), `drop`, or
 /// `each`, a column for each key.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum OtherKeysDto {
     Column,
@@ -1723,15 +1738,27 @@ pub(crate) enum OtherKeysDto {
 /// What a table destination may change of its table: `autoCreate`, create it when missing, and `evolveSchema`, add a
 /// column for each field of the record that the table lacks, and for Iceberg the bloom filters and the sort order its
 /// rows name. Each is on unless the config sets it to `false`, and the config names it only then. Each destination
-/// has a `maintainTable` of its own, because their defaults differ.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// has a `maintainTable` of its own, because their defaults differ. `sortedFileClusterBytes` is how much sorted data one
+/// merge of table maintenance takes.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TableChangesDto {
     #[serde(default = "on", skip_serializing_if = "is_on")]
     auto_create: bool,
     #[serde(default = "on", skip_serializing_if = "is_on")]
     evolve_schema: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sorted_file_cluster_bytes: Option<SortedFileClusterBytes>,
 }
+
+/// How much sorted data one merge takes.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(transparent)]
+struct SortedFileClusterBytes(
+    #[serde(with = "super::bytes")]
+    #[schemars(with = "String")]
+    usize,
+);
 
 pub(super) fn on() -> bool {
     true
@@ -1747,14 +1774,19 @@ impl TableChangesDto {
             auto_create: self.auto_create,
             evolve_schema: self.evolve_schema,
             maintain_table,
+            sorted_file_cluster_bytes: self.sorted_file_cluster_bytes.map(|size| size.0),
         }
     }
 }
 
 /// The largest file an object destination puts in its bucket, compressed.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(transparent)]
-pub(crate) struct ObjectBytes(#[serde(with = "super::bytes")] pub(crate) usize);
+pub(crate) struct ObjectBytes(
+    #[serde(with = "super::bytes")]
+    #[schemars(with = "String")]
+    pub(crate) usize,
+);
 
 impl ObjectBytes {
     pub(crate) const DEFAULT: usize = 512 * 1024 * 1024;
@@ -1774,7 +1806,7 @@ impl Default for ObjectBytes {
 }
 
 /// Wire form of `io::settings::Endpoint`.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum EndpointDto {
     #[default]
@@ -1789,7 +1821,7 @@ impl EndpointDto {
 }
 
 /// Wire form of `io::settings::Acknowledgement`.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum AcknowledgementDto {
     #[default]
@@ -1808,10 +1840,12 @@ impl AcknowledgementDto {
 ///
 /// The default is the HEC content limit Splunk Cloud's service details give
 /// (<https://docs.splunk.com/Documentation/SplunkCloud/latest/Service/SplunkCloudservice>).
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(transparent)]
 pub(crate) struct RequestBytes<const DEFAULT: usize = { 1024 * 1024 }>(
-    #[serde(with = "super::bytes")] pub(crate) usize,
+    #[serde(with = "super::bytes")]
+    #[schemars(with = "String")]
+    pub(crate) usize,
 );
 
 /// An HTTP destination's request size: one whole batch by default, so a batch is one request. A literal, so a change
@@ -1843,7 +1877,7 @@ impl<const DEFAULT: usize> Default for RequestBytes<DEFAULT> {
 
 /// How many brokers hold a Kafka batch before it counts as delivered. Kafka's `acks` in `props` is reserved, so this is
 /// the one place it is set.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum AcksDto {
     None,
@@ -1869,7 +1903,7 @@ impl AcksDto {
 
 /// A destination's codec. A closed set, so the GUI cannot offer a value the save would reject; Kafka's
 /// `compression.type` in `props` is reserved for the same reason.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum CompressionDto {
     #[default]
@@ -1952,7 +1986,7 @@ pub(crate) type PlainByDefaultDto = RequestCompressionDto<false>;
 
 /// How a destination that POSTs requests compresses each body: `compression`, none or gzip, and gzip's
 /// `compressionLevel`. The loader (`load::shared`) checks and reads them, and each kind sets its own default.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RequestCompressionDto<const GZIP_BY_DEFAULT: bool> {
     #[serde(
@@ -1966,7 +2000,7 @@ pub(crate) struct RequestCompressionDto<const GZIP_BY_DEFAULT: bool> {
 }
 
 /// Whose code compresses a destination's output, which decides the levels its codec takes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
 pub(crate) enum Compressor {
     /// smeltr itself: gzip through ISA-L, zstd through libzstd.
     Smeltr,
@@ -1978,9 +2012,13 @@ pub(crate) enum Compressor {
 
 /// Bytes of documents one bulk request may carry before the destination sends early. Stated as a size (`"5 MiB"`) or
 /// a number of bytes, like every byte figure in a bundle (`config_file::bytes`).
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(transparent)]
-pub(crate) struct BulkBytes(#[serde(with = "super::bytes")] pub(crate) usize);
+pub(crate) struct BulkBytes(
+    #[serde(with = "super::bytes")]
+    #[schemars(with = "String")]
+    pub(crate) usize,
+);
 
 impl BulkBytes {
     pub(crate) const DEFAULT: usize = 5 * 1024 * 1024;
@@ -2004,7 +2042,7 @@ impl Default for BulkBytes {
 ///
 /// A string, not a closed enum: the set is encoding_rs', and load-time validation refuses a name it does not know
 /// (`format::encoding::Encoding::for_label`).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(transparent)]
 pub struct EncodingLabel(pub String);
 
@@ -2030,7 +2068,7 @@ impl Default for EncodingLabel {
 }
 
 /// A severity written down: one of `logs::LEVEL_LABELS`.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(transparent)]
 pub(crate) struct LevelLabel(pub(crate) String);
 
@@ -2051,7 +2089,7 @@ impl Default for LevelLabel {
 }
 
 /// Seconds a destination may spend delivering one batch before it gives up and reports a stall.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(transparent)]
 pub(crate) struct StallAfter(pub(crate) u64);
 
@@ -2074,7 +2112,7 @@ impl Default for StallAfter {
 }
 
 /// Concurrent bulk requests to a destination. A newtype so an absent field means the default, not zero.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(transparent)]
 pub(crate) struct InFlight(pub(crate) usize);
 
@@ -2096,7 +2134,7 @@ impl Default for InFlight {
 
 /// Wire form of `io::settings::BulkAction`. The older values still read: `auto` and `dedupe` as `create`, `overwrite`
 /// as `index`.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum BulkActionDto {
     #[default]
@@ -2114,7 +2152,7 @@ impl BulkActionDto {
 
 // -- routes -------------------------------------------------------------------
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RouteDto {
     /// The author's id, carried onto `RouteConfig`. Unique, so a diff can tell an edit from a delete-and-insert.
@@ -2134,7 +2172,7 @@ pub struct RouteDto {
 }
 
 /// A condition over the pipeline's output, and the destinations a matching row goes to.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DeliverRuleDto {
     /// Omitted matches every surviving row.
@@ -2189,7 +2227,7 @@ impl<'de> Deserialize<'de> for PipelineDto {
 /// optional: `categories` answers each category it names, then `kinds` each kind it names. `tagField` names the field
 /// that holds a tagged or delivered row's failures; the group's is `smeltr.exception` unless it names another, and a
 /// route may name its own. A dotted name nests.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OnExceptionDto {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2403,7 +2441,7 @@ pub struct CustomPatternDto {
 }
 
 /// A schema the bundle declares (`schema`): a table of fields, named by id from the pipelines that produce it.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SchemaDto {
     pub id: String,
@@ -2417,7 +2455,7 @@ pub struct SchemaDto {
 }
 
 /// One field of a schema: a row of its table.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SchemaFieldDto {
     /// Its keys from the record's root, dotted.
@@ -2440,7 +2478,7 @@ pub(crate) struct SchemaFieldDto {
 
 /// How much a schema asks of a row for one field. A field sits in the object its path names, so it is asked of a row
 /// only where that object is there.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Requirement {
     /// A row that lacks it breaks the schema.
@@ -2469,7 +2507,7 @@ impl Requirement {
 }
 
 /// A named grok pattern, declared once for the bundle and named as `%{id}` from any grok in it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GrokPatternDto {
     pub id: String,
@@ -2477,7 +2515,7 @@ pub struct GrokPatternDto {
 }
 
 /// A shared lookup table, referenced by id from any number of `StepDto::Lookup` steps.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct LookupTableDto {
     pub id: String,
     #[serde(flatten)]
@@ -2488,11 +2526,12 @@ pub struct LookupTableDto {
 }
 
 /// `plan::config::LookupSource`'s DTO.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum LookupSourceDto {
     Csv {
         #[serde(with = "no_file_yet")]
+        #[schemars(with = "String")]
         path: Option<LookupPath>,
         /// One ASCII character, as a 1-character string.
         delimiter: String,
@@ -2503,6 +2542,7 @@ pub enum LookupSourceDto {
     },
     Mmdb {
         #[serde(with = "no_file_yet")]
+        #[schemars(with = "String")]
         path: Option<LookupPath>,
     },
 }
@@ -2645,6 +2685,27 @@ pub(super) fn is_logs(signal: &Signal) -> bool {
 mod tests {
     use super::*;
 
+    /// The schema of an answer is written by hand, beside how it is written and read.
+    #[test]
+    fn every_answer_fits_its_schema() {
+        let schema = serde_json::json!(schemars::schema_for!(AnswerDto));
+        let fits = |value: &serde_json::Value| jsonschema::is_valid(&schema, value);
+        let to = vec!["search".to_string()];
+        for answer in [
+            AnswerDto::Ignore,
+            AnswerDto::Tag,
+            AnswerDto::Drop,
+            AnswerDto::Block,
+            AnswerDto::Deliver { to },
+        ] {
+            let written = serde_json::to_value(&answer).unwrap();
+            assert!(fits(&written), "{written}");
+        }
+        for wrong in [serde_json::json!("deliver"), serde_json::json!({ "to": ["search"] })] {
+            assert!(!fits(&wrong), "{wrong}");
+        }
+    }
+
     /// A table destination's switches are on unless the file turns one off, and a file names one only when off.
     #[test]
     fn a_table_change_is_on_unless_turned_off_and_written_only_when_off() {
@@ -2658,6 +2719,20 @@ mod tests {
         let off = read(r#"{"evolveSchema":false}"#);
         assert!(off.to_plan(true).auto_create && !off.to_plan(true).evolve_schema);
         assert_eq!(serde_json::to_string(&off).unwrap(), r#"{"evolveSchema":false}"#);
+    }
+
+    #[test]
+    fn a_sorted_file_cluster_size_is_read_as_any_size_and_written_only_when_set() {
+        let read = |json: &str| serde_json::from_str::<TableChangesDto>(json);
+        assert_eq!(read("{}").unwrap().to_plan(true).sorted_file_cluster_bytes, None);
+        let set = read(r#"{"sortedFileClusterBytes":4294967296}"#).unwrap();
+        assert_eq!(set, read(r#"{"sortedFileClusterBytes":"4 GiB"}"#).unwrap());
+        assert_eq!(set.to_plan(true).sorted_file_cluster_bytes, Some(4 << 30));
+        assert_eq!(
+            serde_json::to_string(&set).unwrap(),
+            r#"{"sortedFileClusterBytes":"4 GiB"}"#
+        );
+        assert!(read(r#"{"sortedFileClusterBytes":"4 lots"}"#).is_err());
     }
 
     /// A postgres source as an earlier build stored it: every field it has, in the order it writes them.

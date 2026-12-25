@@ -35,7 +35,8 @@ use smeltr::plan::fields::SourceMeta;
 use crate::certs;
 use crate::harness::destination::{self, Taken, send_and_wait};
 use crate::harness::fuzz::{self, Coverage, Rng};
-use crate::harness::receiver::{self, Pki, Presents, Request, Tls, commit, free_loopback};
+use crate::harness::port::free_loopback;
+use crate::harness::receiver::{self, Pki, Presents, Request, Tls, commit};
 use crate::harness::{remote_write, wait_until};
 
 /// One of `items`, owned.

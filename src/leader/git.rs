@@ -3294,10 +3294,7 @@ pub(crate) fn pack_of(
     expansion: gix_pack::data::output::count::objects::ObjectExpansion,
 ) -> Result<Vec<u8>, String> {
     use gix_pack::data::output;
-    let mut odb = gix::odb::at(repo_path.join("objects"), hash).map_err(|e| e.to_string())?;
-    // A merge reads from the packs it replaces, which must stay readable until it is done.
-    odb.prevent_pack_unload();
-    odb.ignore_replacements = true;
+    let odb = every_pack(repo_path, hash)?;
     let (counts, _) = output::count::objects(
         odb.clone(),
         Box::new(commits.into_iter().map(Ok)),
@@ -3324,6 +3321,18 @@ pub(crate) fn pack_of(
         written.map_err(|e| e.to_string())?;
     }
     Ok(bytes.into_write())
+}
+
+/// The objects of the repository at `repo_path`, with every pack's index loaded.
+fn every_pack(repo_path: &Path, hash: gix::hash::Kind) -> Result<gix::odb::Handle, String> {
+    let mut odb = gix::odb::at(repo_path.join("objects"), hash).map_err(|e| e.to_string())?;
+    // A merge reads from the packs it replaces, which must stay readable until it is done.
+    odb.prevent_pack_unload();
+    odb.ignore_replacements = true;
+    // gix loads an index when a lookup needs it. When two threads share a store, one can report an object as missing
+    // while the other loads the last index. Counting the objects loads every index first.
+    odb.packed_object_count().map_err(|e| e.to_string())?;
+    Ok(odb)
 }
 
 /// The loose objects past which a repository is packed: git's own `gc.auto` default.
@@ -3911,6 +3920,25 @@ mod tests {
             open(&repo).unwrap().find_object(old).is_err(),
             "once none is, what nothing reaches goes"
         );
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// Every index is loaded before threads share the store, because a thread can report an object as missing while
+    /// another loads the last index.
+    #[test]
+    fn a_pack_is_built_with_every_index_loaded() {
+        use gix_pack::data::output::count::objects::ObjectExpansion;
+        let data = temp_dir("every-pack");
+        let dir = repo_path(&data);
+        init_bare_repo(&dir).unwrap();
+        let repo = open(&dir).unwrap();
+        for n in 0..3 {
+            let blob = repo.write_blob(n.to_string()).unwrap().detach();
+            let pack = pack_of(&dir, repo.object_hash(), vec![blob], ObjectExpansion::AsIs).unwrap();
+            store_pack(&dir.join("objects/pack"), repo.object_hash(), &pack).unwrap();
+        }
+        let odb = every_pack(&dir, repo.object_hash()).unwrap();
+        assert_eq!(odb.store_ref().metrics().open_reachable_indices, 3);
         std::fs::remove_dir_all(&data).ok();
     }
 

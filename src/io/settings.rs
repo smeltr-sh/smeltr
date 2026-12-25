@@ -6,6 +6,7 @@ use crate::core::column::DataType;
 use crate::core::id::{DestId, SourceId};
 use crate::format::encoding::Encoding;
 use crate::io::ListedColumns;
+use crate::io::elastic_mapping::Properties;
 use crate::io::framing::Framing;
 use crate::metrics::MetricsSourceConfig;
 use crate::plan::config::{Answer, HecDefaults, OtherKeys, Payload, Wrap};
@@ -440,6 +441,22 @@ impl DestinationKind {
         }
     }
 
+    /// Whether this destination creates the Elasticsearch data streams it writes to.
+    pub(crate) fn creates_data_streams(&self) -> bool {
+        matches!(self, DestinationKind::Elasticsearch(c) if c.creates.is_some())
+    }
+
+    /// Gives a destination that creates data streams what its records map to.
+    pub(crate) fn take_mappings(&mut self, mappings: Option<&std::sync::Arc<Mappings>>) {
+        if let DestinationKind::Elasticsearch(ElasticDestinationConfig {
+            creates: Some(creates), ..
+        }) = self
+            && let Some(mappings) = mappings
+        {
+            creates.mappings = mappings.clone();
+        }
+    }
+
     /// What this destination writes of each row, as its stream holds it.
     pub fn payload(&self) -> Payload {
         match self {
@@ -631,7 +648,28 @@ pub struct ElasticDestinationConfig {
     pub id_field: Option<String>,
     /// Present when the worker learns the cluster's nodes from `url` and spreads its requests across them.
     pub sniff: Option<Sniff>,
+    /// Present when the worker creates the data streams it writes to (`io::elastic_templates`).
+    pub creates: Option<DataStreams>,
 }
+
+/// How an Elasticsearch destination creates a data stream.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DataStreams {
+    /// The admin's component templates, which each index template lists after smeltr's own.
+    pub component_templates: Vec<String>,
+    /// The priority of each index template.
+    pub template_priority: u32,
+    /// What the records it writes map to. Set at deploy, from the compiled topology.
+    pub mappings: std::sync::Arc<Mappings>,
+}
+
+impl DataStreams {
+    /// Above the 500 Elastic asks of a template whose pattern overlaps one of its own.
+    pub const DEFAULT_PRIORITY: u32 = 1000;
+}
+
+/// What the records one Elasticsearch destination writes map to.
+pub type Mappings = HashMap<RecordOf, Properties>;
 
 /// How an Elasticsearch destination picks among the nodes it learned (`io::elastic_nodes`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -751,6 +789,9 @@ pub struct TableChanges {
     /// Whether the destination removes what the table no longer needs: an Iceberg table's old snapshots, a Delta
     /// table's old log entries, and either table's orphan files.
     pub maintain_table: bool,
+    /// How much sorted data one merge of a compaction takes, as far as memory allows. When None, the worker sizes it to
+    /// its memory.
+    pub sorted_file_cluster_bytes: Option<usize>,
 }
 
 impl TableChanges {
@@ -759,6 +800,7 @@ impl TableChanges {
         auto_create: true,
         evolve_schema: true,
         maintain_table: true,
+        sorted_file_cluster_bytes: None,
     };
 }
 
