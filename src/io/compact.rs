@@ -934,6 +934,7 @@ impl NewFile<'_> {
     /// writer sorts its rows: then the caller must end the whole file. `held` grows to what the file holds.
     fn write(&mut self, batch: RecordBatch, held: &mut MemoryGrant) -> Result<bool, String> {
         let most = most_of_row_group(&self.objects.memory);
+        self.writer.check_shreds(&batch)?;
         self.writer.write_batch(batch);
         let full = self.writer.row_group_room() == 0 || self.writer.in_progress_bytes() >= most;
         if full && !self.writer.is_sorted() {
@@ -2913,6 +2914,46 @@ mod tests {
         let written = one(rewrite.write(all(&inputs), writer, Ok).unwrap());
         assert_eq!(written.rows, 4 * (48 << 10));
         assert!(written.metadata.num_row_groups() > 1);
+    }
+
+    /// Another writer may store a time as a timestamp that the library that shreds cannot read.
+    #[test]
+    fn a_variant_the_library_cannot_read_fails_only_a_rewrite_that_shreds() {
+        let objects = objects();
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new("doc", variant_group(), true)]));
+        let object = parquet_variant::tests::docs(&[r#"{"a":1}"#]);
+        let object = parquet_variant::whole(&object).unwrap();
+        let empty_metadata = vec![1, 0, 0];
+        let late = parquet_variant::tests::group_of(&[empty_metadata], &[parquet_variant::tests::timestamp(i64::MAX)]);
+        let inputs = [object, late].map(|doc| {
+            let file = RecordBatch::try_new(schema.clone(), vec![doc]).unwrap();
+            put(&objects, &format!("t/{}.parquet", objects::object_id()), &file)
+        });
+        let by = By::Name {
+            initial: HashMap::new(),
+        };
+        let rewrite = Rewrite {
+            objects: &objects,
+            beside: &inputs[0].path,
+            schema: &schema,
+            by: &by,
+            order: &SortOrder::default(),
+            in_order: false,
+            target: TARGET,
+            cluster_bytes: u64::MAX,
+            subject: "lake",
+        };
+        let codec = &crate::io::settings::Compression::None.into();
+        let written = |shredding| {
+            let writer = || FileWriter::of_table(schema.clone(), codec, &[], shredding, ROW_GROUPS);
+            rewrite.write(all(&inputs), writer, Ok)
+        };
+        assert_eq!(one(written(None).unwrap()).rows, 2);
+        let shredding = crate::io::parquet::Shredding { rows: 1, columns: 10 };
+        let error = written(Some(shredding))
+            .err()
+            .expect("the late time cannot be shredded");
+        assert!(error.contains("a variant cannot be shredded: "), "{error}");
     }
 
     #[test]

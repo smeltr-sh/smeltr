@@ -5404,6 +5404,12 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   await expect(dialog.getByText('Sort by host only if this destination')).toBeVisible();
   await admin.setViewportSize({ width: 1920, height: 1080 });
   await admin.screenshot({ path: test.info().outputPath('delta-sort-order.png') });
+  const aboutSortOrder = dialog.getByRole('button', { name: 'About sort order', exact: true });
+  await aboutSortOrder.click();
+  await expect(admin.getByText(/Name only text, number and time columns/)).toBeVisible();
+  await expect(admin.getByText(/check every other tool that writes to the table/)).toBeVisible();
+  await admin.screenshot({ path: test.info().outputPath('delta-sort-order-help.png') });
+  await aboutSortOrder.click();
   await expect(dialog.getByRole('switch', { name: 'auto-create' })).toBeChecked();
   const evolve = dialog.getByRole('switch', { name: 'evolve schema' });
   await expect(evolve).toBeChecked();
@@ -5625,6 +5631,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
   await admin.setViewportSize({ width: 1920, height: 1080 });
   await aboutSortOrder.click();
   await expect(admin.getByText(/Put first the column that\s+most of your/)).toBeVisible();
+  await expect(admin.getByText(/Name only text, number and time columns/)).toHaveCount(0);
   await admin.screenshot({ path: test.info().outputPath('iceberg-sort-order-help.png') });
   await aboutSortOrder.click();
   // The counts are a switch of their own, on until the form turns it off.
