@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import StepEditor from './StepEditor.svelte';
-import type { Step } from './pipeline';
+import type { PreviewError, Step } from './pipeline';
 
 let editor: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;
@@ -63,4 +63,36 @@ it("edits a grok capture's object fields in the step itself", () => {
       { name: 'team', ty: { kind: 'named', name: 'str' } },
     ],
   });
+});
+
+it('opens on an error, stays shut while it stands, and opens again when it changes', () => {
+  const steps = $state<Step[]>([
+    { type: 'drop', id: 'd-1', filter: '', condition: 'nope', disabled: false },
+  ]);
+  const saying = (message: string) => new Map([[steps[0], [{ message } as PreviewError]]]);
+  let errors = $state.raw(saying('`nope` is not a field'));
+  vi.stubGlobal('localStorage', { getItem: () => '0', setItem: () => {} });
+  editor = mount(StepEditor, {
+    target,
+    props: {
+      steps,
+      index: 0,
+      get errorsByStep() {
+        return errors;
+      },
+    },
+  });
+  flushSync();
+  const expander = target.querySelector<HTMLButtonElement>('.expander')!;
+  const open = () => expander.getAttribute('aria-expanded');
+  expect(open()).toBe('true');
+
+  expander.click();
+  errors = saying('`nope` is not a field');
+  flushSync();
+  expect(open()).toBe('false');
+
+  errors = saying('expected a condition');
+  flushSync();
+  expect(open()).toBe('true');
 });

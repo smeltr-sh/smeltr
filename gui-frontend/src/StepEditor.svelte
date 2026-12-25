@@ -164,10 +164,10 @@
   /** Holding the step's head picks it up, to drag it elsewhere. */
   const handle = moves.holds(() => (readOnly ? null : step));
   let stepErrors = $derived(errorsByStep.get(step) ?? []);
-  /** The plain messages every field's `errors` prop takes -- the substring
-   * heuristic's fallback, kept for every error `assignmentIndex` cannot
-   * place any more precisely than "somewhere in this step". */
-  let stepErrorMessages = $derived(stepErrors.map((e) => e.message));
+  /** Every compile error of this step, each message once. The step lists them, and a field marks the first one that
+   * quotes a name in the field. */
+  let stepErrorMessages = $derived([...new Set(stepErrors.map((e) => e.message))]);
+  let stepErrorText = $derived(stepErrorMessages.join('\n'));
   /** The step's first error the compiler places in its setting `field`, with where in the text it is. */
   const placedIn = (field: string) => stepErrors.find((e) => e.field === field && e.span);
   let stepWarningMessages = $derived([
@@ -184,9 +184,6 @@
     if (!(from instanceof HTMLInputElement || from instanceof HTMLTextAreaElement)) return;
     unfinished?.left(row, from.closest('.target-field') ? 'target' : 'expr');
   }
-  /** Every compile error of this step, written once in its list. The boxes
-   * only mark where. */
-  let listedErrors = $derived([...new Set(stepErrorMessages)]);
   function removeAssignment(i: number) {
     for (const e of stepErrors) {
       const row = rowOf(e);
@@ -218,11 +215,11 @@
     saveExpanded(step.id, value);
   }
 
-  // A step with a compile error is shown expanded, so the error is visible.
-  // This does not overwrite the remembered preference -- it is a temporary
-  // override for as long as the error stands.
+  // A step opens when it gets a compile error or the error's text changes.
+  // Closed by hand, it stays closed while the text stays the same. This does
+  // not overwrite the remembered preference.
   $effect(() => {
-    if (stepErrors.length > 0) expanded = true;
+    if (stepErrorText) expanded = true;
   });
 
   $effect(() => {
@@ -474,9 +471,9 @@
 {/snippet}
 
 {#snippet stepErrorList()}
-  {#if listedErrors.length > 0 || stepWarningMessages.length > 0}
-    <div class="step-errors callout {listedErrors.length > 0 ? 'error' : 'warn'}">
-      {#each listedErrors as message}
+  {#if stepErrorMessages.length > 0 || stepWarningMessages.length > 0}
+    <div class="step-errors callout {stepErrorMessages.length > 0 ? 'error' : 'warn'}">
+      {#each stepErrorMessages as message}
         {@render stepMessage(message, false)}
       {/each}
       {#each stepWarningMessages as message}
