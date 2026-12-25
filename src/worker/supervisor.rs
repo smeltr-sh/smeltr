@@ -1456,6 +1456,7 @@ impl Supervisor {
             Slot::Vacant(_) => return slot,
             Slot::Running { handle, inbox, .. } | Slot::Blocked { handle, inbox } => (handle, inbox),
         };
+        self.phase("stopping");
         match self.end(handle, &inbox) {
             Ok(vacant) => {
                 self.retired(&inbox);
@@ -1611,7 +1612,6 @@ impl Supervisor {
         }
         if let Slot::Running { handle, .. } = &slot {
             tracing::info!(name: "restarting", target: "processes", subject = %handle.commit, "restarting the deployment");
-            self.phase("stopping");
             slot = self.stop(slot);
         }
         s.acted = None;
@@ -1661,9 +1661,6 @@ impl Supervisor {
 
         // Nothing may start while something might still be consuming, so the old runtime is confirmed dead
         // before the new one is asked to exist.
-        if matches!(slot, Slot::Running { .. }) {
-            self.phase("stopping");
-        }
         match self.stop(slot) {
             // A process asked to end while the old runtime stopped starts nothing it would only stop again.
             Slot::Vacant(vacant) if self.exiting() => Slot::Vacant(vacant),
@@ -2002,10 +1999,7 @@ impl Supervisor {
     /// that is ending anyway.
     fn end_for_exit(&self, slot: Slot) -> ! {
         let _held = match slot {
-            running @ Slot::Running { .. } => {
-                self.phase("stopping");
-                self.stop(running)
-            }
+            running @ Slot::Running { .. } => self.stop(running),
             slot => slot,
         };
         self.phase("stopped");
