@@ -74,7 +74,6 @@
       "leader.example.com"
     ],
     "ok": true,
-    "restartRequired": false,
     "rotation": null,
     "served": {
       "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
@@ -1291,7 +1290,6 @@
       "leader.example.com"
     ],
     "ok": true,
-    "restartRequired": false,
     "rotation": {
       "deadlineMillis": 1767312000000,
       "incoming": {
@@ -2145,7 +2143,6 @@
       "leader.example.com"
     ],
     "ok": true,
-    "restartRequired": false,
     "rotation": {
       "deadlineMillis": 1767312000000,
       "incoming": {
@@ -2196,7 +2193,6 @@
       "leader.example.com"
     ],
     "ok": true,
-    "restartRequired": false,
     "rotation": null,
     "served": {
       "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
@@ -2467,7 +2463,6 @@
       "leader.example.com"
     ],
     "ok": true,
-    "restartRequired": false,
     "rotation": null,
     "served": {
       "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
@@ -2526,7 +2521,6 @@
       "leader.example.com"
     ],
     "ok": true,
-    "restartRequired": false,
     "rotation": {
       "deadlineMillis": 1767398400000,
       "incoming": {

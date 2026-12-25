@@ -38,12 +38,15 @@ impl Resolver {
         }))
     }
 
-    /// Presents the certificate `chain` from the next handshake on. A pair that cannot be read or does not match
-    /// leaves what is presented as it was.
-    pub fn reload(&self, chain: &[u8], key: &[u8]) -> Result<(), String> {
-        let key = read(chain, key)?;
-        *self.served.write() = key;
-        Ok(())
+    /// Presents `certificate` from the next handshake on.
+    pub(crate) fn present(&self, certificate: Arc<CertifiedKey>) {
+        *self.served.write() = certificate;
+    }
+
+    /// The chain presented now, without a handshake.
+    #[cfg(test)]
+    pub(crate) fn presented(&self) -> Vec<rustls::pki_types::CertificateDer<'static>> {
+        self.served.read().cert.clone()
     }
 
     /// Answers a validator asking for `name` with a certificate carrying `digest`, the SHA-256 of the challenge's
@@ -91,7 +94,8 @@ impl ResolvesServerCert for Resolver {
     }
 }
 
-fn read(chain: &[u8], key: &[u8]) -> Result<Arc<CertifiedKey>, String> {
+/// The certificate `chain`, signed with `key`: both PEM. Refuses a key that is not the certificate's.
+pub(crate) fn read(chain: &[u8], key: &[u8]) -> Result<Arc<CertifiedKey>, String> {
     use rustls::pki_types::pem::PemObject;
     let chain = rustls::pki_types::CertificateDer::pem_slice_iter(chain)
         .collect::<Result<Vec<_>, _>>()
@@ -265,7 +269,7 @@ mod tests {
         assert!(names_in(&shown_first).iter().any(|n| n.contains("first.test")));
 
         let (cert, key) = pair("second.test");
-        resolver.reload(&cert, &key).unwrap();
+        resolver.present(read(&cert, &key).unwrap());
         let shown_second = shown(&resolver, "first.test", &[b"http/1.1"]).unwrap();
         assert!(names_in(&shown_second).iter().any(|n| n.contains("second.test")));
         assert_ne!(shown_first, shown_second);
@@ -324,12 +328,9 @@ mod tests {
     }
 
     #[test]
-    fn a_pair_that_does_not_match_is_refused_and_changes_nothing() {
-        let (cert, key) = pair("kept.test");
-        let resolver = Resolver::load(&cert, &key).unwrap();
+    fn a_key_that_is_not_the_certificates_is_refused() {
+        let (_, key) = pair("kept.test");
         let (other_cert, _) = pair("other.test");
-        assert!(resolver.reload(&other_cert, &key).is_err());
-        let still = shown(&resolver, "kept.test", &[b"h2"]).unwrap();
-        assert!(names_in(&still).iter().any(|n| n.contains("kept.test")));
+        assert!(read(&other_cert, &key).is_err());
     }
 }

@@ -895,8 +895,6 @@ pub(crate) fn authority_to_hand(data_dir: &std::path::Path, held: &[String], tak
         return None;
     }
     let dir = tls::dir_of(data_dir);
-    // Agreement and the bundle as one answer. Asked separately, a beat can be told the socket agrees and then be
-    // handed a set an upload swapped in underneath -- a worker pinning what nothing presents.
     let materials = tls::current_if_agreed(&dir).ok()?;
     let published: std::collections::HashSet<String> = tls::describe_each(&materials.ca_pem, tls::CA_CERT)
         .ok()?
@@ -1010,7 +1008,6 @@ pub async fn cut_over_if_due(state: &AppState, now_ms: i64) {
         }
     };
     if cut_over {
-        tls::reload(&dir);
         // Nobody asked for this one: it is the deadline arriving, or the fleet ready. The operator's own button
         // records itself, before it acts; this one is recorded after, because it is known only once it happened.
         accounts::record_async(

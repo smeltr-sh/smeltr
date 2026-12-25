@@ -809,10 +809,8 @@ mod tests {
         vec!["localhost".to_string(), "127.0.0.1".to_string()]
     }
 
-    /// A `tls/` with this leader's own authority in force, and a socket that takes every replacement at once.
+    /// A `tls/` with this leader's own authority in force.
     fn scratch(tag: &str) -> PathBuf {
-        static FOLLOWING: std::sync::Once = std::sync::Once::new();
-        FOLLOWING.call_once(|| tls::on_reload(|dir| tls::socket_took(dir, tls::disk_generation(dir))));
         let dir = std::env::temp_dir().join(format!("smeltr-acme-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let dir = dir.join("tls");
@@ -935,7 +933,7 @@ mod tests {
 
     /// Proofs answered by the leader whose `tls/` is `dir`, HTTP-01 on `http_port`.
     fn proving(dir: &Path, http_port: u16) -> Proving {
-        let (_, chain, key) = tls::to_serve(dir).unwrap();
+        let (chain, key) = tls::to_serve(dir).unwrap();
         let resolver = Resolver::load(&chain, &key).unwrap();
         Proving::new(resolver, ([127, 0, 0, 1], http_port).into())
     }

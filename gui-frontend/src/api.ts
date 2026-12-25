@@ -6033,10 +6033,6 @@ export interface CertificatesDto {
   names: string[];
   /** The name the worker inside this leader reaches it by, where one runs. A supplied certificate covers it. */
   workerName: string | null;
-  /** Set when a certificate reached the leader's disk and its socket refused it.
-   * Everything above is then what the disk holds rather than what a client is
-   * shown, and only a restart closes the gap. */
-  restartRequired: boolean;
   /** Set while the entry above is not what clients are shown: a start could not serve it, so this leader serves
    * its own until a certificate is served again. Says why, and what to do. */
   unserved: string | null;
