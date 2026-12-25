@@ -53,6 +53,8 @@
     aria-valuemax={359}
     style="background: conic-gradient(from 0deg, {WHEEL});"
     onpointerdown={(e) => {
+      // Selected text under the press would start a drag of its own, which cancels this one.
+      getSelection()?.removeAllRanges();
       dragging = true;
       (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
       angleAt(e);
