@@ -3371,7 +3371,9 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             first.1 = if first.1 == "str" { "i64" } else { "str" };
             evolution_refused = Some(first.0);
         }
-        evolve_needed = earlier.len() < columns.len();
+        // A record field of type `null` adds no column to the table.
+        let held = |name: &str| earlier.iter().any(|(n, _)| *n == name);
+        evolve_needed = columns.iter().any(|(name, kind)| *kind != "null" && !held(name));
         if evolve_needed {
             reached.push("existing table evolved".into());
         }
