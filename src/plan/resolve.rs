@@ -81,7 +81,8 @@ pub struct SymbolTable {
     open: Vec<Scope>,
     /// How many locals have been opened: the next one's serial.
     opened: usize,
-    /// Slots null on every row: bound to the null literal where nothing, or only null, was before.
+    /// Slots null on every row: each was bound to null, or to a copy of another such slot, where nothing or only null
+    /// was before.
     pub(crate) nulls: HashSet<SlotId>,
     /// Slots a parse or a lookup wrote over what its name held before: its output, else the prior.
     pub(crate) blends: HashSet<SlotId>,

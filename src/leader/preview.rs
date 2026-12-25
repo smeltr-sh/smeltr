@@ -16,9 +16,10 @@ use crate::core::error::{ErrorSink, ExceptionKind};
 use crate::core::id::{DestId, FunctionId, Id, SlotId};
 use crate::core::time::DateTime;
 use crate::format::record::RecordView;
+use crate::io::delta::schema;
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::plan;
-use crate::plan::compile::Plan;
+use crate::plan::compile::{Plan, column_misfit, column_type};
 use crate::plan::config::CompileError;
 use crate::plan::fields::{ColumnList, SourceMeta};
 use crate::plan::output::{RowFilter, run_to_json_marked};
@@ -76,6 +77,7 @@ pub struct PreviewRequest {
 
 /// The fields and rows on screen: what a saved sample keeps of the output.
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ShownCut {
     /// Leaf names, as the records grid names its columns. `None` keeps every field the rows hold.
     #[serde(default)]
@@ -86,6 +88,7 @@ pub struct ShownCut {
 
 /// A capture filter's text, and the destination, by its id, it would run at.
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureFilterRequest {
     text: String,
     destination: String,
@@ -109,6 +112,7 @@ struct RouteSkip {
 /// A `.` an author has just typed: the expression's text, the dot's byte offset in it, and where the expression sits,
 /// which decides what its names read.
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AfterDotRequest {
     text: String,
     dot: usize,
@@ -1182,13 +1186,14 @@ fn schema_warnings(
 }
 
 /// A warning for each column that `plan` names in `__destination.sortOrder` and that a Delta table's files have no lowest
-/// or highest value for (`io::delta`), at the step that names it.
+/// or highest value for, at the step that names it. A column that a sort order cannot name gets no warning
+/// here, because it already gets an error.
 fn sorted_without_bounds(plan: &Plan) -> Vec<CompileError> {
     (plan.listed_columns.iter())
-        .filter(|(_, list, _)| *list == ColumnList::SortOrder)
+        .filter(|(_, list, name)| *list == ColumnList::SortOrder && column_misfit(plan, *list, name).is_none())
         .filter_map(|(step, list, name)| {
-            let ty = plan::compile::column_type(plan, name)??;
-            matches!(ty, DataType::Bool | DataType::Bytes).then(|| {
+            let ty = column_type(plan, name)??;
+            (!schema::has_bounds(schema::primitive(ty))).then(|| {
                 let (list, ty) = (list.field(), ty.spell());
                 let message = format!(
                     "Remove `{name}` from `{list}`. Sorting by it does not help a query engine skip files, because Smeltr \

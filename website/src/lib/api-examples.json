@@ -1756,7 +1756,10 @@
         "assignmentIndex": null,
         "field": null,
         "function": null,
-        "item": null,
+        "item": {
+          "id": "all",
+          "section": "routes"
+        },
         "message": "worker group \"east\": route events → parse references unknown pipeline \"parse\"",
         "pipeline": null,
         "rule": null,

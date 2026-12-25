@@ -2829,10 +2829,13 @@ impl Compiler<'_> {
             Resolved::Unclaimed(s, removed) => unclaimed_ir(s, &removed, Span::default()),
             Resolved::Ir(ir) => ir,
         };
-        // Null written where nothing, or only null, was: still null on every row, under any guard.
-        let null = matches!(ir.kind, IrKind::Literal(Value::Null))
-            && self.syms.slot_of(place).is_none_or(|s| self.syms.is_null(s))
-            && !self.in_loop();
+        // A write of null, or of a copy of what is null on every row, leaves its target null on every row, under any
+        // guard, if nothing or only null was there before.
+        let null = match ir.kind {
+            IrKind::Literal(Value::Null) => true,
+            IrKind::Field(s) => self.syms.is_null(s),
+            _ => false,
+        } && self.syms.slot_of(place).is_none_or(|s| self.syms.is_null(s));
         // Under a guard the write is `guard ? value : prior`, an unbound prior being null.
         let ir = match guard {
             None => ir,
@@ -4132,7 +4135,7 @@ impl Compiler<'_> {
         let before = self.syms.bindings();
         let first = self.syms.next_slot();
         let mut stay = None;
-        let body_instrs = self.compile_isolated(|c| stay = c.trip(Some((cond, next)), body, id));
+        let body_instrs = self.loop_body(|c| stay = c.trip(Some((cond, next)), body, id));
         let (acc_names, accumulators) = self.accumulators(&before, first, self.outer.len(), None);
         let mut computed = Vec::new();
         assigned(next, &mut computed);
@@ -4226,10 +4229,9 @@ impl Compiler<'_> {
                 let before = self.syms.bindings();
                 let first = self.syms.next_slot();
                 let mut stay = None;
-                let body_instrs = self.compile_isolated(|c| {
-                    for (slot, ir) in leaves {
-                        let ty = ir.ty.clone();
-                        c.emit(Op::Eval { ir }, slot, ty, id);
+                let body_instrs = self.loop_body(|c| {
+                    for (slot, ir) in &leaves {
+                        c.emit(Op::Eval { ir: ir.clone() }, *slot, ir.ty.clone(), id);
                     }
                     stay = c.trip(None, body, id);
                 });
@@ -4456,6 +4458,29 @@ impl Compiler<'_> {
         self.loop_firsts.pop();
         let saved = self.outer.pop().expect("pushed above");
         std::mem::replace(&mut self.instrs, saved)
+    }
+
+    /// Compile a loop's body, `f`. A trip reads what earlier trips wrote, so during a trip an object may have keys that
+    /// it did not have before the loop, and a name that was null may hold a value. If the body writes such a key or
+    /// value, it is compiled again, this time assuming that the object may have keys besides its fields, or that the
+    /// name may hold a value.
+    fn loop_body(&mut self, mut f: impl FnMut(&mut Self)) -> Vec<Instr> {
+        loop {
+            let saved = self.snapshot();
+            let mut written = self.syms.bindings();
+            let body = self.compile_isolated(&mut f);
+            let after = self.syms.bindings();
+            written.retain(|place, slot| {
+                saved.0.syms.is_null(*slot) && after.get(place).is_some_and(|now| !self.syms.is_null(*now))
+            });
+            if written.is_empty() {
+                return body;
+            }
+            self.restore(saved);
+            for slot in written.values() {
+                self.syms.nulls.remove(slot);
+            }
+        }
     }
 
     /// A loop accumulator must keep one type across the loop: a row that ran zero trips holds the old type and there is

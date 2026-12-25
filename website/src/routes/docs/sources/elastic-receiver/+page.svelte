@@ -270,7 +270,8 @@ setup.ilm.enabled: false`;
   <h2 id="answers">Responses and errors</h2>
   <p>
     The receiver answers success as soon as a request is received, so the sender never waits on a
-    destination. If the worker crashes before its records are delivered, they are lost. With
+    destination. The records are lost if the worker crashes, or frees their memory in a long outage,
+    before it delivers them. With
     <code>answerAfterDelivery</code> on, it answers success only once every destination has the request's
     records, so a sender that retries an unanswered request loses nothing. Each refusal's body holds an
     error that says why in the reason field.
