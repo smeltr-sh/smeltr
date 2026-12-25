@@ -361,8 +361,7 @@ fn preview_on(
     match sample {
         Ok(table) => {
             with_branch_schemas(&mut req.config, &reading);
-            let declared_at = merge_shared_into(&mut req, &reading)
-                .unwrap_or_else(|| single_origin_declared_at(&req.config, &reading.at()));
+            let declared_at = merge_shared_into(&mut req, &reading);
             run_preview(req, declared_at, &table)
         }
         Err(refusal) => Preview::failed("sample", vec![ApiError::new(refusal.message())], vec![]),
@@ -455,20 +454,17 @@ fn with_branch_schemas(config: &mut String, reading: &api::config::Reading) {
     }
 }
 
-/// Rewrites `req.config`, a scope's own bundle, into that bundle as it runs ([`api::config::Reading::runnable`]), and
-/// returns where each table in it resolves. For a config that does not parse, a group with no pipelines of its own,
-/// or a `shared/` that cannot be read, it returns `None` and leaves `req.config` as it was; `run_preview` reports a
-/// config that does not parse.
-fn merge_shared_into(req: &mut PreviewRequest, reading: &api::config::Reading) -> Option<config_file::DeclaredAt> {
-    let own = own_bundle(&req.config)?;
-    // Shared's pipelines come first in the merge, so the default -- the first pipeline -- is pinned to the group's
-    // own first before the merge would change which one that is. A group with none previews unmerged, and says so.
+/// Runs `as_it_runs` over `req.config`. A request may name no pipeline. It then gets the group's own first pipeline,
+/// chosen before the merge, because the merge puts shared's pipelines first. A group with no pipelines of its own
+/// previews unmerged, and the answer says so.
+fn merge_shared_into(req: &mut PreviewRequest, reading: &api::config::Reading) -> config_file::DeclaredAt {
     if req.pipeline.is_none() {
-        req.pipeline = Some(own.file.pipelines.first()?.id.clone());
+        req.pipeline = own_bundle(&req.config).and_then(|own| Some(own.file.pipelines.first()?.id.clone()));
+        if req.pipeline.is_none() {
+            return single_origin_declared_at(&req.config, &reading.at());
+        }
     }
-    let run = reading.runnable(own).ok()?;
-    req.config = run.config;
-    Some(run.declared_at)
+    as_it_runs(&mut req.config, reading)
 }
 
 /// `config`, a scope's own bundle as the editor sent it. `None` when it does not parse.
