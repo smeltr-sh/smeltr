@@ -701,7 +701,7 @@ describe('DemoLeader', () => {
 
     await leader.answer('POST', at('/api/branches'), JSON.stringify({ name: 'mine' }));
     expect(message(await post('open', { title: 'Fix' }))).toBe(
-      '"mine" changes nothing yet -- save something on it first',
+      '"mine" has no changes yet; save some work first',
     );
     const sources = [{ id: 'fw', type: 'kafka', topics: ['other'] }];
     await leader.answer(

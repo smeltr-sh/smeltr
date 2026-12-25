@@ -63,7 +63,7 @@ pub(crate) async fn overwrite(
     let push = crate::leader::blocking(move || {
         if git::branch_tip(&repo, &name).as_deref() != Some(request.tip.as_str()) {
             return Err(Refusal::conflict(format!(
-                "{name} was saved again since it was shown: look at it again before overwriting"
+                "{name} has been updated since it was viewed; review the branch before overwriting"
             )));
         }
         match push_branch(&repo, &remote, &name, Some(&request.tip), request.host_tip.as_deref())

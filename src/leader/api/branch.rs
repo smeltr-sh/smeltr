@@ -757,7 +757,7 @@ async fn open_change(
         let repo = repo()?;
         if let (0, _) = git::ahead_behind(&repo, &branch)? {
             return Err(Refusal::conflict(format!(
-                "{branch:?} changes nothing yet -- save something on it first"
+                "{branch:?} has no changes yet; save some work first"
             )));
         }
         git::open_change(&repo, &branch, &req.title, &req.description, &actor)?;
