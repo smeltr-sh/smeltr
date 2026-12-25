@@ -6,6 +6,7 @@
 //! invisible to anything but the whole thing.
 
 use crate::harness::port::free_loopback;
+use crate::harness::receiver::{client_config, refused_before_its_body};
 use crate::harness::routes;
 use smeltr::sync::Mutex;
 use std::io::BufRead;
@@ -3062,6 +3063,26 @@ fn the_openapi_file_is_what_a_leader_answers() {
     }
 }
 
+/// A client reads the answer to a request refused before its body is read, though it sends the body after, over HTTP
+/// and HTTPS alike.
+#[test]
+fn a_request_refused_unread_ends_without_a_reset() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    for (scheme, extra) in [("http", &[][..]), ("https", &[TLS_ON])] {
+        let leader = start_with("refused-unread", extra);
+        // A leader listens before it makes its certificate, and answers after.
+        assert_eq!(with_headers(&leader, &[], "GET", "/api/health", None).0, 200);
+        let at = leader.base.split_once("://").unwrap().1.parse().unwrap();
+        let tls = (scheme == "https").then(|| {
+            let authority = std::fs::read_to_string(leader.data_dir.join("tls/ca.pem")).unwrap();
+            Arc::new(client_config(&authority, None))
+        });
+        let head = "POST /api/branches HTTP/1.1\r\nHost: leader\r\n";
+        let refusal = refused_before_its_body(at, tls, head);
+        assert!(refusal.starts_with("HTTP/1.1 401"), "{scheme}: {refusal}");
+    }
+}
+
 /// Every JSON request the API reference's OpenAPI file describes is refused if it has a field the leader does not know,
 /// so a script that misspells an optional field is told.
 #[test]
@@ -5617,6 +5638,9 @@ fn fleet_examples() -> Vec<(String, serde_json::Value)> {
         "unmatched": [{ "source": "events", "rows": 7, "keys": [{ "key": "audit", "rows": 7 }] }],
     });
     assert_eq!(reporting_worker(&on.leader, &on.op, streams).heartbeat(&on.leader), 200);
+    // While the leader reads a new deployment, it answers with the warnings of the one before.
+    let warnings = || on.call("GET", "/api/warnings", None).to_string();
+    eventually("the warning", || warnings().contains("streamUnrouted"));
     for name in [
         "GET /api/areas/{area}/sources/{id}/chart",
         "GET /api/areas/{area}/sources/{id}/senders/chart",

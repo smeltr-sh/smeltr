@@ -421,38 +421,94 @@ impl Connections {
     }
 }
 
-/// How long a connection's shutdown reads what its sender still sends, until the sender closes too.
-pub(super) const LINGER: Duration = Duration::from_secs(1);
+/// How long a connection's shutdown reads what its client still sends, until the client closes too.
+const LINGER: Duration = Duration::from_secs(1);
+
+/// A connection's stream, whose shutdown closes this side, then reads and drops what the client sends until the client
+/// closes too, for [`LINGER`] at most. A close with the client's bytes unread resets the connection, and a reset may
+/// discard the answer before the client reads it, as Windows does. Lingering lets a client read the answer to a request
+/// that was refused before its body was read.
+pub struct Lingering<S> {
+    stream: S,
+    until: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> Lingering<S> {
+    pub(crate) fn new(stream: S) -> Lingering<S> {
+        Lingering { stream, until: None }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Lingering<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Lingering<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let Lingering { stream, until } = &mut *self;
+        if until.is_none() {
+            std::task::ready!(Pin::new(&mut *stream).poll_shutdown(cx))?;
+        }
+        let until = until.get_or_insert_with(|| Box::pin(tokio::time::sleep(LINGER)));
+        let mut dropped = [0u8; 4096];
+        loop {
+            if until.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Ok(()));
+            }
+            let mut buf = ReadBuf::new(&mut dropped);
+            match std::task::ready!(Pin::new(&mut *stream).poll_read(cx, &mut buf)) {
+                Ok(()) if !buf.filled().is_empty() => continue,
+                _ => return Poll::Ready(Ok(())),
+            }
+        }
+    }
+}
 
 /// A connection's stream, which marks when its reader began to wait on it and that it is busy once a read returns.
 /// It fails once the receiver closes the connection, and dropping it gives up the connection's place.
-///
-/// Its shutdown closes the receiver's side, then reads and drops what the sender sends until the sender closes too,
-/// for [`LINGER`] at most. A close with the sender's bytes unread resets the connection, and a reset may discard the
-/// answer before the sender reads it: Windows does. So a sender reads the answer to a request refused unread.
 pub(super) struct Marked<S> {
-    stream: S,
+    stream: Lingering<S>,
     id: u64,
     open: Arc<Mutex<Connections>>,
     read: Arc<AtomicU64>,
     shut: Arc<Shut>,
     epoch: Instant,
     waiting: bool,
-    lingering: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl<S> Marked<S> {
     /// `stream`, the connection given `place` among `open`.
     pub(super) fn new(stream: S, place: &Place, open: &Arc<Mutex<Connections>>) -> Marked<S> {
         Marked {
-            stream,
+            stream: Lingering::new(stream),
             id: place.id,
             open: open.clone(),
             read: place.read.clone(),
             shut: place.shut.clone(),
             epoch: place.epoch,
             waiting: false,
-            lingering: None,
         }
     }
 
@@ -521,25 +577,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Marked<S> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        if self.lingering.is_none() {
-            std::task::ready!(Pin::new(&mut self.stream).poll_shutdown(cx))?;
-            self.lingering = Some(Box::pin(tokio::time::sleep(LINGER)));
-        }
-        let mut dropped = [0u8; 4096];
-        loop {
-            if self.closed().is_some()
-                || self
-                    .lingering
-                    .as_mut()
-                    .is_some_and(|l| std::future::Future::poll(l.as_mut(), cx).is_ready())
-            {
-                return Poll::Ready(Ok(()));
-            }
-            let mut buf = ReadBuf::new(&mut dropped);
-            match std::task::ready!(Pin::new(&mut self.stream).poll_read(cx, &mut buf)) {
-                Ok(()) if !buf.filled().is_empty() => continue,
-                _ => return Poll::Ready(Ok(())),
-            }
+        let shut = Pin::new(&mut self.stream).poll_shutdown(cx);
+        match self.closed() {
+            Some(_) => Poll::Ready(Ok(())),
+            None => shut,
         }
     }
 }
