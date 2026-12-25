@@ -697,7 +697,8 @@ pub(crate) fn compact_commits(log: &Log, snapshot: &mut Snapshot) -> Result<(), 
         in_a_row = if last == next { in_a_row + 1 } else { 0 };
         if in_a_row == COMPACTED_COMMITS {
             let first = last + 1 - COMPACTED_COMMITS;
-            // Any writer's compacted commit of these commits has the same contents, so one that is already there is left.
+            // Any writer's compacted commit of these commits has the same contents, so one that is already there
+            // is left.
             log.create(&compacted_name(first, last), reconciled(log, first, last)?)?;
             snapshot.since.compacted.push((first, last));
             in_a_row = 0;

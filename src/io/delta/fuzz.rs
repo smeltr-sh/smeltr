@@ -63,6 +63,7 @@ const COVERED: &[&str] = &[
     "read back by delta_kernel",
     "rows read back by delta_kernel",
     "deletion vector read back by delta_kernel",
+    "compacted commit read back by delta_kernel",
     "another writer's table refused by delta_kernel",
     "far partition year refused by delta_kernel",
     "type null",
@@ -1844,14 +1845,16 @@ fn run(seed: u64) -> Result<(), String> {
     if must_refuse {
         return Err("the writer opened a table it must refuse".into());
     }
+    // Drawn apart too.
+    let mut compacting = Rng::seeded(seed.rotate_left(37));
     for _ in 0..STEPS {
         match run.rng.below(20) {
             0..=8 => run.commit()?,
             9 | 10 => run.land(),
             11..=15 => {
                 run.other_commit()?;
-                if run.apart.chance(4) {
-                    run.other_compacted_commit()?;
+                if compacting.chance(4) {
+                    run.other_compacted_commit(&mut compacting)?;
                 }
             }
             16 => run.other_checkpoint()?,
@@ -2973,7 +2976,7 @@ impl Run {
     }
 
     /// Another writer's compacted commit of some of the commits in the log.
-    fn other_compacted_commit(&mut self) -> Result<(), String> {
+    fn other_compacted_commit(&mut self, rng: &mut Rng) -> Result<(), String> {
         let latest = self.latest();
         let commits: Vec<i64> = (self.history.keys().copied())
             .filter(|&v| v < latest && matches!(self.log.get(&commit_name(v)), Ok(Some(_))))
@@ -2981,9 +2984,9 @@ impl Run {
         if commits.is_empty() {
             return Ok(());
         }
-        let first = *self.apart.pick(&commits);
+        let first = *rng.pick(&commits);
         // `below(n)` is less than n, so the last version is at most the newest.
-        let last = first + 1 + self.apart.below((latest - first) as usize) as i64;
+        let last = first + 1 + rng.below((latest - first) as usize) as i64;
         if self.create(&compacted_name(first, last), reconciled(&self.log, first, last)?) {
             reach("other compacted commit");
         }
@@ -3687,8 +3690,9 @@ impl Run {
 }
 
 impl Run {
-    /// Delta's own reader reads the table as the commits leave it, through its newest checkpoint and from the commits
-    /// alone. It may refuse the table only for a reason that `refused_by_delta` knows.
+    /// Delta's own reader reads the table as the commits leave it, through its newest checkpoint and the compacted
+    /// commits after it, and from the commits alone. It may refuse the table only for a reason
+    /// that `refused_by_delta` knows.
     fn read_back(&self, snapshot: &Snapshot, replayed: &Replay) -> Result<(), String> {
         let through_checkpoint = self.table.store.objects();
         let from_commits = self.without_checkpoints(&through_checkpoint);
@@ -3741,6 +3745,9 @@ impl Run {
             if replayed.files.iter().any(|(key, (add, _))| *add && key.contains('\0')) {
                 reach("deletion vector read back by delta_kernel");
             }
+        }
+        if !snapshot.since.compacted.is_empty() {
+            reach("compacted commit read back by delta_kernel");
         }
         Ok(())
     }
