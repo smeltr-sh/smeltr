@@ -3247,6 +3247,10 @@ const addAccount: Move = {
       const theirs = await context.newPage();
       await theirs.goto(leader.url);
       await signInLocally(theirs, world, username, temporary);
+      if (access.length === 0) {
+        await expect(theirs.getByRole('alert')).toContainText('ask an administrator');
+        return `add ${username}, ${said(access)}, who is refused at sign-in`;
+      }
       const chosen = `${username}-own-password`;
       await theirs.getByLabel('New password', { exact: true }).fill(chosen);
       await theirs.getByLabel('Confirm new password').fill(chosen);
@@ -3899,7 +3903,7 @@ const refusedSignIn: Move = {
     await page.getByRole('button', { name: 'Refused sign-ins' }).click();
     const row = page
       .getByRole('row')
-      .filter({ hasText: 'an OIDC sign-in is in no group that has a role' })
+      .filter({ hasText: 'an OIDC sign-in is in no group whose role gives an area' })
       .first();
     // The leader's own logs reach the page on its next pass, so the page is read again until they do.
     await expect(async () => {

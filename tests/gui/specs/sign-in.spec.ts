@@ -3,6 +3,7 @@
 import type { Browser, Page } from '@playwright/test';
 import {
   test,
+  addAccount,
   expect,
   goto,
   settled,
@@ -69,4 +70,24 @@ test('signing in on an authoring page lands on it', async ({ api, leader, browse
   await signInThroughGui(page, leader.username, ADMIN_PASSWORD);
   await expect(page.getByRole('button', { name: 'Sign in' })).toHaveCount(0);
   await expect(page).toHaveURL(/#\/build\/sources$/);
+});
+
+test('a person who loses their last role is signed out, and is told why they cannot sign in', async ({
+  api,
+  leader,
+  browser,
+}) => {
+  await addAccount(leader, api, 'alex', 'Alex Reed');
+  const page = await signedOut(browser);
+  await goto(page, leader, '#/build/sources');
+  await signInThroughGui(page, 'alex', 'alex-chosen-password');
+  await expect(page.getByRole('button', { name: 'signed in as Alex Reed' })).toBeVisible();
+
+  const { accounts } = await api.get('/api/accounts');
+  const alex = accounts.find((a: { username?: string }) => a.username === 'alex');
+  await api.call('PATCH', `/api/accounts/${alex.id}`, { roles: [] });
+  await page.getByRole('link', { name: 'Map', exact: true }).click();
+  await signInThroughGui(page, 'alex', 'alex-chosen-password');
+  await expect(page.getByRole('alert')).toContainText('ask an administrator to give it a role');
+  await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible();
 });

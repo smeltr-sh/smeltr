@@ -103,6 +103,10 @@
             "prs": [1723]
           },
           {
+            "text": "A local account with no role can no longer sign in. Give each person who needs to sign in a role under Admin → Accounts. The sign-in page tells anyone without a role to ask an administrator for one. Taking away a person's last role now signs them out. Before, they could sign in, but every page showed only errors.",
+            "prs": []
+          },
+          {
             "text": "Log filters and routes that read `source` from `sign_in_refused` lines: the address that a refused sign-in came from is now in the `address` field. Update them to read `address`. Lines logged before the upgrade keep `source`, so a filter that spans the upgrade needs both.",
             "prs": [1734]
           },

@@ -290,6 +290,10 @@ pub(crate) async fn require_principal(
             return Ok(None);
         };
         let mut access = access_of(store.as_ref(), &user)?;
+        // Asked of the person, before their agent's permissions cap what is held.
+        if !admitted(&user, &access) {
+            return Ok(None);
+        }
         // A person's agent uses what they let it, never more.
         if by_agent {
             access = access.for_agent(store.agent_permissions_of(&user.id)?);
@@ -302,8 +306,8 @@ pub(crate) async fn require_principal(
         Err(e) => return store_unavailable_because("the account store could not be read", &e),
     };
 
-    let Some((user, access)) = user.filter(|(u, _)| admitted(u) && u.generation == session.generation) else {
-        // Disabled, demoted, or the generation moved under it -- a password change, a reset or a revocation. The
+    let Some((user, access)) = user.filter(|(u, _)| u.generation == session.generation) else {
+        // Disabled, holding nothing, or the generation moved under it -- a password change, a reset or a revocation. The
         // session is worth nothing from here on, so it goes rather than being refused one request at a time.
         auth.sessions.remove(&token);
         return (
@@ -557,10 +561,10 @@ pub(crate) async fn shape(req: axum::extract::Request, next: axum::middleware::N
 /// The most a refusal's text may be to count as a line, in bytes.
 const LINE_AT_MOST: usize = 4096;
 
-/// Whether `user` may hold a session at all: any enabled account that signs in, and what it may then do is the
-/// policy's to decide. A key account never holds one: it calls with a key.
-pub(crate) fn admitted(user: &UserRecord) -> bool {
-    user.enabled && user.auth_source != AuthSource::Key
+/// Whether `user`, who holds `access`, may have a session. Only an enabled account that signs in and holds an area may.
+/// What it may then do is the policy's to decide. A key account never has one: it calls with a key.
+pub(crate) fn admitted(user: &UserRecord, access: &Access) -> bool {
+    user.enabled && user.auth_source != AuthSource::Key && access.somewhere(Level::Viewer)
 }
 
 /// What `user` holds now: what the roles it holds give, against the roles as they are. An OIDC account holds the
@@ -662,10 +666,11 @@ mod tests {
         }
     }
 
-    /// Model, points 3 and 5: any enabled account that signs in holds a session, whatever its roles; a key account
-    /// calls with a key, so no session of one is admitted.
+    /// Model, points 3 and 5: any enabled account that signs in and holds an area holds a session, at whatever level;
+    /// a key account calls with a key, so no session of one is admitted.
     #[test]
-    fn every_account_that_signs_in_holds_a_session_and_a_key_account_none() {
+    fn every_account_that_signs_in_and_holds_an_area_holds_a_session_and_a_key_account_none() {
+        let viewer = Access::Areas([("payments".to_string(), Level::Viewer)].into());
         let account = |auth_source, enabled| UserRecord {
             id: "u_1".into(),
             auth_source,
@@ -675,10 +680,13 @@ mod tests {
             created_at: 0,
             updated_at: 0,
         };
-        assert!(admitted(&account(AuthSource::Local, true)));
-        assert!(admitted(&account(AuthSource::Oidc, true)));
-        assert!(!admitted(&account(AuthSource::Local, false)));
-        assert!(!admitted(&account(AuthSource::Key, true)));
+        for source in [AuthSource::Local, AuthSource::Oidc] {
+            assert!(admitted(&account(source, true), &viewer));
+            assert!(admitted(&account(source, true), &Access::Administrator));
+            assert!(!admitted(&account(source, true), &Access::Areas(Default::default())));
+            assert!(!admitted(&account(source, false), &viewer));
+        }
+        assert!(!admitted(&account(AuthSource::Key, true), &viewer));
     }
 
     /// `__Host-` is a promise the browser enforces, and it requires `Secure`. Used without it the cookie is
@@ -1055,9 +1063,9 @@ mod tests {
             assert_eq!(status, 403);
         }
 
-        /// An account whose groups no role names holds nothing, whatever session it still has.
+        /// An account whose groups no role names holds nothing, so the session it still has ends.
         #[tokio::test]
-        async fn an_oidc_account_with_no_role_is_refused_config() {
+        async fn an_oidc_account_with_no_role_loses_its_session() {
             let store = store();
             let event = accounts::event_for(&Actor::system(), "role-put", "smeltr-payments", "ok");
             store.put_role(&payments_viewer(), &event).unwrap();
@@ -1067,7 +1075,7 @@ mod tests {
 
             for target in ["/api/areas/payments", "/api/areas/shared"] {
                 let (status, body) = ask(at, &auth, &nobody, "GET", target).await;
-                assert_eq!(status, 403, "{target}: {body}");
+                assert_eq!(status, 401, "{target}: {body}");
             }
         }
 
@@ -1075,7 +1083,9 @@ mod tests {
         #[tokio::test]
         async fn a_group_given_the_administrator_role_reaches_everything_from_the_next_request() {
             let store = store();
-            let person = sign_in(store.as_ref(), "ada", &["smeltr-admins"]);
+            let event = accounts::event_for(&Actor::system(), "role-put", "smeltr-payments", "ok");
+            store.put_role(&payments_viewer(), &event).unwrap();
+            let person = sign_in(store.as_ref(), "ada", &["smeltr-payments", "smeltr-admins"]);
             let auth = auth(store.clone());
             let at = serve(auth.clone()).await;
 

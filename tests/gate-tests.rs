@@ -282,7 +282,7 @@ fn status_of(result: Result<ureq::http::Response<ureq::Body>, ureq::Error>, what
     }
 }
 
-/// Operator routes as a caller would name them, for a signed-in person who holds no role. Read routes, so a refusal
+/// Operator routes as a caller would name them, for an account that holds no role. Read routes, so a refusal
 /// is the role check's doing rather than a missing body's.
 const OPERATOR_ROUTES: &[&str] = &[
     "/api/workers",
@@ -3526,6 +3526,9 @@ fn an_account_is_given_roles_that_exist_and_may_share_a_name() {
 // One test per thing the account model (`docs/architecture/security.md`, Identity and access) says must hold, named
 // for it.
 
+/// The password [`local_signed_in`] chooses.
+const CHOSEN_PASSWORD: &str = "another perfectly ordinary passphrase";
+
 /// A local account made by `op` from `given` (its roles), signed in with a password of its own.
 fn local_signed_in(leader: &Leader, op: &Operator, username: &str, given: serde_json::Value) -> (String, Operator) {
     let mut body = given;
@@ -3536,16 +3539,15 @@ fn local_signed_in(leader: &Leader, op: &Operator, username: &str, given: serde_
     assert_eq!(status, 201, "{created}");
     let id = created["userId"].as_str().unwrap().to_string();
     let first = leader.sign_in(username, created["temporaryPassword"].as_str().unwrap());
-    let chosen = "another perfectly ordinary passphrase";
     leader.put_as(
         &Operator { session: first },
         "/api/auth/password",
-        serde_json::json!({ "username": username, "newPassword": chosen }),
+        serde_json::json!({ "username": username, "newPassword": CHOSEN_PASSWORD }),
     );
     (
         id,
         Operator {
-            session: leader.sign_in(username, chosen),
+            session: leader.sign_in(username, CHOSEN_PASSWORD),
         },
     )
 }
@@ -3589,6 +3591,47 @@ fn a_local_account_holds_only_what_it_is_given() {
         200,
         "made one, still not one"
     );
+}
+
+/// Point 3: a local account that holds no area is refused at sign-in and told why, and losing its last role ends the
+/// session it has.
+#[test]
+fn a_local_account_that_holds_no_area_has_no_session() {
+    let leader = start("model-no-area");
+    let op = operator(&leader);
+    let (id, dana) = local_signed_in(&leader, &op, "dana", serde_json::json!({ "roles": ["administrator"] }));
+    let given = |roles: serde_json::Value| {
+        let (status, body) = leader.patch_as(
+            &op,
+            &format!("/api/accounts/{id}"),
+            serde_json::json!({ "roles": roles }),
+        );
+        assert_eq!(status, 200, "{body}");
+    };
+    let sign_in = |password: &str| {
+        let body = serde_json::json!({ "username": "dana", "password": password });
+        with_headers(
+            &leader,
+            &[("origin", &leader.origin)],
+            "POST",
+            "/api/auth/login",
+            Some(body),
+        )
+    };
+
+    given(serde_json::json!([]));
+    assert_eq!(leader.get_as(&dana.session, "/api/areas/shared").0, 401);
+    assert!(!signed_in(&leader, &dana.session));
+    let (status, body) = sign_in(CHOSEN_PASSWORD);
+    assert_eq!(status, 403, "{body}");
+    let why = body["errors"][0]["message"].as_str().unwrap();
+    assert!(why.contains("ask an administrator"), "{why}");
+    // The reason is for whoever knows the password.
+    let (status, body) = sign_in("not the password at all");
+    assert_eq!(status, 401, "{body}");
+
+    given(serde_json::json!(["administrator"]));
+    assert_eq!(sign_in(CHOSEN_PASSWORD).0, 200);
 }
 
 /// Point 3: at least one enabled local administrator remains, so the last one's administrator role is not taken.
@@ -3680,7 +3723,7 @@ fn a_key_account_sets_its_own_agent_permissions() {
 fn every_account_is_renamed_and_disabled_alike() {
     let leader = start("model-same-writes");
     let op = operator(&leader);
-    let (local, _) = local_signed_in(&leader, &op, "dana", serde_json::json!({}));
+    let (local, _) = local_signed_in(&leader, &op, "dana", serde_json::json!({ "roles": ["administrator"] }));
     let key = key_account(&leader, &op, serde_json::json!({ "displayName": "exporter" }));
     for id in [&local, &key] {
         for change in [
@@ -4373,10 +4416,13 @@ fn with_west_roles_and(label: &str, extra: &[(&str, &str)]) -> (Leader, Operator
     deploy_something(&leader, &op);
     let provider = Provider::start(ada());
     configure_oidc(&leader, &op, &provider, SIGN_IN_GROUP);
-    // `configure_oidc` makes its group give the administrator role; here it gives a role that gives nothing.
+    // `configure_oidc` makes its group give the administrator role; here it gives a role that only views shared.
     let roles = [
         ("administrator", serde_json::json!({ "groups": [] })),
-        (SIGN_IN_GROUP, serde_json::json!({ "groups": [SIGN_IN_GROUP] })),
+        (
+            SIGN_IN_GROUP,
+            serde_json::json!({ "groups": [SIGN_IN_GROUP], "areas": { "shared": "viewer" } }),
+        ),
         (
             "smeltr-west-view",
             serde_json::json!({ "groups": ["smeltr-west-view"], "areas": { "west": "viewer" } }),
@@ -4703,20 +4749,29 @@ fn losing_every_group_a_role_names_ends_the_session() {
     eventually("the session ending", || !signed_in(&leader, &dana_now.session));
 }
 
-/// A role that gives nothing lets a person in and nothing more: they are refused every operator route.
+/// A person whose groups give only a role with no areas would hold nothing, so they are not let in.
 #[test]
-fn an_account_holding_no_role_reaches_no_operator_route() {
-    let (leader, _op, provider) = with_west_roles("oidc-no-role");
-    let nobody = provider_account(&leader, &provider, &["everyone"]);
-    let (_, me) = leader.get_as(&nobody.session, "/api/auth/session");
-    assert_eq!(me["access"]["areas"], serde_json::json!({}), "{me}");
+fn a_role_that_gives_no_area_lets_nobody_in_from_the_provider() {
+    let (leader, op, provider) = with_west_roles("oidc-no-area");
+    let role = serde_json::json!({ "groups": ["everyone"] });
+    assert_eq!(leader.put_as(&op, "/api/roles/everyone", role).0, 200);
+    let mut outside = dana(&[]);
+    outside.groups = vec!["everyone".to_string()];
+    provider.becomes(outside);
+    assert_eq!(oidc_sign_in(&leader), ("/?oidc=refused".to_string(), None));
+}
 
+/// A key account may hold no role, and is then refused every operator route.
+#[test]
+fn a_key_account_holding_no_role_reaches_no_operator_route() {
+    let leader = start("key-no-role");
+    let op = operator(&leader);
+    let id = key_account(&leader, &op, serde_json::json!({ "displayName": "exporter" }));
+    let (key, _) = key_for(&leader, &op, &id);
     for route in OPERATOR_ROUTES {
-        let (status, body) = leader.get_as(&nobody.session, route);
-        assert_eq!(status, 403, "{route} answered someone holding nothing: {body}");
+        let (status, body) = with_key(&leader, &key, "GET", route, None);
+        assert_eq!(status, 403, "{route} answered an account holding nothing: {body}");
     }
-    let (status, body) = leader.put_as(&nobody, "/api/areas/west/sources-and-routes?branch=dana", a_source());
-    assert_eq!(status, 403, "{body}");
 }
 
 // -- OIDC sign-in against a real Keycloak --------------------------------------
@@ -5750,7 +5805,7 @@ fn the_references_examples_are_what_a_leader_answers() {
     let account = key_account(&leader, &op, json!({ "displayName": "exporter" }));
     let alex = made(
         "/api/accounts",
-        json!({ "authSource": "local", "displayName": "Alex", "username": "alex", "roles": [] }),
+        json!({ "authSource": "local", "displayName": "Alex", "username": "alex", "roles": ["administrator"] }),
     );
     let changing = Operator {
         session: leader.sign_in("alex", &text(&alex, "temporaryPassword")),
