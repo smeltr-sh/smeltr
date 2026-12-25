@@ -666,7 +666,7 @@ pub(crate) mod tests {
                 ids.push(id);
             }
             source.commit(&batch.ids).unwrap();
-            if ids.len() >= rows {
+            if ids.len() >= rows && source.read_once().is_some() {
                 quiet.get_or_insert(Instant::now() + QUIET);
             }
         }

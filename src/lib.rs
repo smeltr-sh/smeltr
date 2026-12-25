@@ -33,6 +33,9 @@ pub mod metrics;
 pub mod ops;
 pub mod paths;
 pub mod plan;
+#[cfg(test)]
+#[path = "../tests/harness/port.rs"]
+mod port;
 pub mod process;
 #[cfg(test)]
 mod releases;

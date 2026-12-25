@@ -356,7 +356,7 @@ pub(crate) fn for_each_batch(
 /// fetched, a row group at a time.
 pub(crate) struct Batches<'a> {
     objects: &'a Objects,
-    path: &'a Path,
+    path: Path,
     size: u64,
     metadata: ArrowReaderMetadata,
     /// The root columns read, by index.
@@ -376,7 +376,7 @@ impl<'a> Batches<'a> {
     /// many bytes the read holds in all: before it fetches them, and once a batch is decoded.
     pub(crate) fn open<E: From<String>>(
         objects: &'a Objects,
-        path: &'a Path,
+        path: &Path,
         size: u64,
         wanted: impl Fn(&Field) -> bool,
         rows_per_batch: usize,
@@ -401,7 +401,7 @@ impl<'a> Batches<'a> {
             .collect();
         Ok(Batches {
             objects,
-            path,
+            path: path.clone(),
             size,
             metadata,
             picked,
@@ -410,6 +410,11 @@ impl<'a> Batches<'a> {
             rows: None,
             held: 0,
         })
+    }
+
+    /// How many rows the file has.
+    pub(crate) fn rows(&self) -> u64 {
+        u64::try_from(self.metadata.metadata().file_metadata().num_rows()).unwrap_or(0)
     }
 
     /// An estimate of the most memory its decoded pages and dictionaries use at once: one of each for every column read,
@@ -454,7 +459,7 @@ impl<'a> Batches<'a> {
     ) -> Result<Option<RecordBatch>, E> {
         loop {
             if let Some(batch) = self.rows.as_mut().and_then(Iterator::next) {
-                let batch = batch.map_err(|e| unread(self.path, e))?;
+                let batch = batch.map_err(|e| unread(&self.path, e))?;
                 hold(self.held.saturating_add(batch.get_array_memory_size()))?;
                 return Ok(Some(batch));
             }
@@ -485,7 +490,7 @@ impl<'a> Batches<'a> {
             .collect();
         self.held = fetched_bytes(&ranges).saturating_add(metadata.memory_size());
         hold(self.held)?;
-        let pieces = self.objects.fetch(self.path, &ranges)?;
+        let pieces = self.objects.fetch(&self.path, &ranges)?;
         let fetched = Fetched {
             len: self.size,
             pieces: ranges.iter().map(|r| r.start).zip(pieces).collect(),
@@ -494,7 +499,7 @@ impl<'a> Batches<'a> {
             .with_row_groups(vec![at])
             .with_projection(ProjectionMask::roots(descr, self.picked.iter().copied()))
             .with_batch_size(self.rows_per_batch);
-        Ok(reader.build().map_err(|e| unread(self.path, e))?)
+        Ok(reader.build().map_err(|e| unread(&self.path, e))?)
     }
 }
 

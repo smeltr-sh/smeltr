@@ -118,6 +118,7 @@
   function take(answer: { got: Awaited<ReturnType<typeof getConversation>>; since: number }) {
     if (refused(answer.got)) return;
     const latest = answer.got.conversation;
+    if (latest.id !== open) return;
     const opened = !shown;
     if (running && !latest.running) onchanged?.();
     shown =

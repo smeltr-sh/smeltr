@@ -21,6 +21,7 @@
   import RequestDelivery, { requestDeliveryModified } from './RequestDelivery.svelte';
   import RequestCompression, { compressionModified } from './RequestCompression.svelte';
   import Toggle from './Toggle.svelte';
+  import TokenListInput from './TokenListInput.svelte';
   import {
     batchedFormat,
     headerRefusal,
@@ -119,8 +120,16 @@
       compressionModified(d) ||
       d.zoneUrls !== undefined ||
       d.sniff === true ||
+      (d.templatePriority ?? LIMITS.templatePriority.default) !== LIMITS.templatePriority.default ||
       requestDeliveryModified(d, 'maxBulkBytes', LIMITS.maxBulkBytes.default)
     );
+  }
+
+  /** Turns off creating data streams, with the settings that only what it creates has. */
+  function stopCreating(d: Extract<DestinationDto, { type: 'elasticsearch' }>) {
+    delete d.autoCreate;
+    delete d.componentTemplates;
+    delete d.templatePriority;
   }
 
   function splunkModified(d: DestinationDto): boolean {
@@ -376,14 +385,63 @@
       <select
         value={destination.action ?? 'create'}
         onchange={(e) => {
-          if (destination.type === 'elasticsearch')
-            destination.action = e.currentTarget.value as BulkAction;
+          if (destination.type !== 'elasticsearch') return;
+          destination.action = e.currentTarget.value as BulkAction;
+          // A data stream takes no `index`.
+          if (destination.action === 'index') stopCreating(destination);
         }}
       >
         <option value="create">create &mdash; keep the first copy</option>
         <option value="index">index &mdash; replace it with the new copy</option>
       </select>
     </Field>
+    {#if (destination.action ?? 'create') === 'create'}
+      <Field optional field="autoCreate" label="auto-create">
+        {#snippet help()}
+          Automatically create data streams and index templates for them as needed. After that,
+          change them in Elasticsearch. The destination adds your pipelines' new fields to the data
+          streams it created. It changes no other index or data stream. The credential needs the <code
+            >manage_index_templates</code
+          >
+          cluster privilege, and the <code>manage</code> and <code>create_doc</code> privileges on
+          the data streams. To write to an existing index too, it needs
+          <code>view_index_metadata</code>
+          and
+          <code>create_doc</code> on that index.
+        {/snippet}
+        <Toggle
+          bind:checked={
+            () => destination.type === 'elasticsearch' && destination.autoCreate === true,
+            (on) => {
+              if (destination.type !== 'elasticsearch') return;
+              if (on) destination.autoCreate = true;
+              else stopCreating(destination);
+            }
+          }
+          ariaLabel="auto-create"
+        />
+      </Field>
+    {/if}
+    {#if destination.autoCreate}
+      <Field optional field="componentTemplates" label="component templates" group>
+        {#snippet help()}
+          Name the component templates that every data stream the destination creates uses, such as
+          one that sets your ILM policy. Create them in Elasticsearch first. Where two set the same
+          thing, the later one wins. Each one wins over the field types from your pipelines.
+        {/snippet}
+        <TokenListInput
+          bind:values={
+            () => (destination.type === 'elasticsearch' && destination.componentTemplates) || [],
+            (names) => {
+              if (destination.type !== 'elasticsearch') return;
+              if (names.length > 0) destination.componentTemplates = names;
+              else delete destination.componentTemplates;
+            }
+          }
+          placeholder="logs-ilm"
+        />
+      </Field>
+    {/if}
     <Advanced label="Advanced" modified={elasticModified(destination)}>
       <Field optional field="idField" label="ID field">
         {#snippet help()}
@@ -401,6 +459,21 @@
           placeholder="__destination.id"
         />
       </Field>
+      {#if destination.autoCreate}
+        <Field optional field="templatePriority" label="template priority">
+          {#snippet help()}
+            Raise this above the priority of any other index template that matches a data stream's
+            name. Elasticsearch applies the template with the highest priority.
+          {/snippet}
+          <LimitedInput
+            value={destination.templatePriority}
+            limit={LIMITS.templatePriority}
+            onchange={(n) => {
+              if (destination.type === 'elasticsearch') destination.templatePriority = n;
+            }}
+          />
+        </Field>
+      {/if}
       <RequestCompression value={destination} />
       <RequestDelivery
         value={destination}

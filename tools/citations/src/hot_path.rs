@@ -62,6 +62,10 @@ const ALLOWED: &[(&str, &str)] = &[
     ("src/io/storage_queue.rs", "a storage notification, once per object"),
     ("src/io/listing.rs", "an object's tag, once per object listed"),
     ("src/io/elastic_mapping.rs", "an index template, once per index"),
+    (
+        "src/io/elastic_templates.rs",
+        "a data stream's templates, once per name",
+    ),
     ("src/io/elastic_nodes.rs", "a cluster's node list, once per refresh"),
     (
         "src/io/sql_source.rs",
