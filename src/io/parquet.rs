@@ -64,6 +64,7 @@ use crate::io::settings::Compression;
 use crate::io::sketch::{Sketch, Sketching};
 use crate::io::sort::{SortOrder, Sorter};
 use crate::io::table::uuid_bytes;
+use crate::memory_bank::MemoryAccount;
 use crate::plan::config::OtherKeys;
 
 /// The name of the column of a chunk's open struct that holds its other keys. A field of the record may take the
@@ -121,6 +122,26 @@ pub(crate) struct Shredding {
     pub(crate) rows: usize,
     /// The most columns a file gains.
     pub(crate) columns: usize,
+}
+
+/// The number of rows, from the start of a file, that the shredded keys are chosen from when the table does not set a
+/// number. It is Iceberg's default for `write.parquet.variant-inference-buffer-size`.
+pub(crate) const SHRED_BY_ROWS: usize = 100;
+
+/// The most columns shredding adds to a file: two for each of 300 keys, a typed column and one for the values that do
+/// not fit it. Iceberg's own writer shreds at most 300 keys of one object.
+const MOST_SHREDDED_COLUMNS: usize = 600;
+
+impl Shredding {
+    /// Shredding by the first `rows` rows of each file written with `props`. Each column that shredding adds needs
+    /// memory for a codec. A file gains only as many columns as have codecs that fit in an eighth of `memory`.
+    pub(crate) fn within(rows: usize, props: &WriterProperties, memory: &MemoryAccount) -> Shredding {
+        let codec = columns_codec_bytes(1, props).max(1);
+        Shredding {
+            rows,
+            columns: (memory.most() / 8 / codec).min(MOST_SHREDDED_COLUMNS),
+        }
+    }
 }
 
 /// What a field of a written schema takes in each row where the record does not write it.

@@ -140,6 +140,8 @@ const COVERED: &[&str] = &[
     "reader timestampNtz",
     "reader typeWidening",
     "reader variantType",
+    "reader variantShredding",
+    "enableVariantShredding",
     "variant written as variant",
     "variant written as text",
     "mapping none",
@@ -527,13 +529,14 @@ const FEATURES: [&str; 21] = [
     "allowColumnDefaults",
 ];
 
-const READER_FEATURES: [&str; 6] = [
+const READER_FEATURES: [&str; 7] = [
     "columnMapping",
     "deletionVectors",
     "v2Checkpoint",
     "timestampNtz",
     "typeWidening",
     "variantType",
+    "variantShredding",
 ];
 
 /// A random protocol, and whether the writer must refuse it.
@@ -2271,6 +2274,11 @@ impl Run {
         if let Some(policy) = Rng::seeded(self.apart.0).pick(&[None, Some("classic"), Some("v2"), Some("v2")]) {
             metadata["configuration"]["delta.checkpointPolicy"] = json!(policy);
             reach("checkpointPolicy");
+        }
+        // Drawn from a copy, as the policy is.
+        if features.contains(&json!("variantShredding")) && Rng::seeded(self.apart.0.rotate_left(19)).chance(2) {
+            metadata["configuration"]["delta.enableVariantShredding"] = json!("true");
+            reach("enableVariantShredding");
         }
         // Every file is then full-size, and compacted only for its deleted rows.
         if features.contains(&json!("deletionVectors")) && self.apart.chance(4) {
