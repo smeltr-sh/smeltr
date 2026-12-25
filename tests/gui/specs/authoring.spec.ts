@@ -540,6 +540,108 @@ for (const id of ['mine', 'new'])
     await expect(admin.getByText('while your edits were waiting')).toHaveCount(0);
   });
 
+// A1, an author adds a pipeline, leaves for the list before its save answers, and adds another: both are saved.
+test('A1: two pipelines added one after the other are both saved', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  const save = admin.getByRole('button', { name: 'Save', exact: true });
+  const saved = async () =>
+    (await api.get(`/api/areas/shared/pipelines${ON}`)).pipelines
+      .map((p: { name: string }) => p.name)
+      .sort();
+  await goto(admin, leader, '#/build/pipelines/new');
+  await name.fill('first');
+  const { asked, answer } = await holdAnswers(admin, savesPipeline);
+  await save.click();
+  await asked;
+  await goto(admin, leader, '#/build/pipelines');
+  await answer();
+  await goto(admin, leader, '#/build/pipelines/new');
+  await name.fill('second');
+  await save.click();
+  await expect.poll(saved).toEqual(['first', 'second']);
+});
+
+// A1, an author presses Save straight from a code field and opens another pipeline before the field's layout comes
+// back: the save still goes to the pipeline it was pressed in.
+test('A1: a save that waits for a layout is not written to the pipeline opened since', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await api.put(`/api/areas/shared/pipelines/mine${ON}`, {
+    id: 'mine',
+    name: 'mine',
+    steps: [{ type: 'code', id: 'c1', filter: 'true', disabled: false, body: 'x = 1;' }],
+  });
+  await api.put(`/api/areas/shared/pipelines/tidy${ON}`, { id: 'tidy', name: 'tidy', steps: [] });
+  await goto(admin, leader, '#/build/pipelines/mine');
+  await admin
+    .locator('.card-head')
+    .getByRole('button', { name: /line\(s\) of code/ })
+    .click();
+  await admin.locator('textarea').last().fill('x = 2;');
+  const { asked, answer } = await holdAnswers(admin, (r) => r.url().endsWith('/preview/format'));
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await asked;
+  await goto(admin, leader, '#/build/pipelines/tidy');
+  await expect(admin.getByRole('textbox', { name: 'pipeline name' })).toHaveValue('tidy');
+  await answer();
+  const read = async (id: string) =>
+    (await api.get(`/api/areas/shared/pipelines/${id}${ON}`)).pipeline;
+  await expect.poll(async () => (await read('mine')).steps[0].body).toBe('x = 2;');
+  expect(await read('tidy')).toMatchObject({ name: 'tidy', steps: [] });
+});
+
+// W9, an author comes back to a pipeline that changed since they edited it, and saves it as it is now without
+// answering what to do with those edits. Coming back again does not put them on screen unasked.
+test('W9: edits left unanswered do not come back after a save', async ({ admin, api, leader }) => {
+  await api.put(`/api/areas/shared/pipelines/mine${ON}`, { id: 'mine', name: 'mine', steps: [] });
+  await api.put(`/api/areas/shared/pipelines/tidy${ON}`, { id: 'tidy', name: 'tidy', steps: [] });
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await goto(admin, leader, '#/build/pipelines/mine');
+  await expect(name).toHaveValue('mine');
+  await name.fill('old edit');
+  await goto(admin, leader, '#/build/pipelines/tidy');
+  await expect(name).toHaveValue('tidy');
+  await api.put(`/api/areas/shared/pipelines/mine${ON}`, { id: 'mine', name: 'theirs', steps: [] });
+  await goto(admin, leader, '#/build/pipelines/mine');
+  await expect(admin.getByText('while your edits were waiting')).toBeVisible();
+  await name.fill('saved');
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Saved.', { exact: true })).toBeVisible();
+  await goto(admin, leader, '#/build/pipelines/tidy');
+  await expect(name).toHaveValue('tidy');
+  await goto(admin, leader, '#/build/pipelines/mine');
+  await expect(name).toHaveValue('saved');
+});
+
+// A1, an author's save is refused because the branch moved, after they opened another pipeline: they are still told.
+test('A1: a save refused after another pipeline was opened is reported', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  for (const id of ['mine', 'tidy'])
+    await api.put(`/api/areas/shared/pipelines/${id}${ON}`, { id, name: id, steps: [] });
+  await goto(admin, leader, '#/build/pipelines/mine');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await expect(name).toHaveValue('mine');
+  await settled(admin);
+  await name.fill('edited');
+  await api.put(`/api/areas/shared/pipelines/mine${ON}`, { id: 'mine', name: 'theirs', steps: [] });
+  const { asked, answer } = await holdAnswers(admin, savesPipeline);
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await asked;
+  await goto(admin, leader, '#/build/pipelines/tidy');
+  await expect(name).toHaveValue('tidy');
+  await answer();
+  await expect(admin.locator('.error-bar')).toContainText('moved');
+});
+
 // A1, an author's save is refused because the branch moved, and they open another pipeline.
 test('A1: a refused save is not shown over the next pipeline', async ({ admin, api, leader }) => {
   for (const id of ['mine', 'tidy'])

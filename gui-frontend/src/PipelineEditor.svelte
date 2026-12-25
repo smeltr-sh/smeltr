@@ -573,9 +573,11 @@
 
   /** Save under the pipeline's stable ID, preserving callers through a rename. */
   async function save(): Promise<boolean> {
-    // A slow save can outlive this editor. `id` still follows the address then,
-    // so an answer that finds it changed must leave the address alone.
+    // A slow save can outlive this editor. `id` and `pipelineId` still follow
+    // the address then, so the save keeps both as they were when it started, and
+    // an answer that finds `id` changed must leave the address alone.
     const savingId = id;
+    const targetId = pipelineId;
     if (pipelineName.trim() === '') {
       unnamed = true;
       return false;
@@ -596,7 +598,6 @@
       // `steps` on success would instead mark it saved and clear the draft
       // protecting it.
       const submitted = { pipelineName, steps: $state.snapshot(steps), produces: [...produces] };
-      const targetId = pipelineId;
       const res = await putPipeline(targetId, {
         id: targetId,
         name: submitted.pipelineName,
@@ -628,8 +629,10 @@
         const held = heldFor(`pipelines/${savingId}`);
         drop(`pipelines/${savingId}`);
         markSaved(submitted, res.commit);
-        // What was typed since stays unsaved, on top of what was saved.
-        if (held)
+        // What was typed since stays unsaved, on top of what was saved. While
+        // `moved` is still asking about an older edit, `held` is that edit. The
+        // save has dropped it, so it must not be held again.
+        if (held && !moved)
           hold(`pipelines/${targetId}`, { ...held, baseline: savedSignature, readAtCommit });
         if (id !== savingId) return true;
         loadedId = targetId;
@@ -642,9 +645,11 @@
         return true;
       }
       if (res.conflict) {
-        // Its own panel, which offers the retry this dialog could not.
+        // A conflict has its own panel, which offers a retry that the error bar
+        // cannot. When this editor is no longer on screen, the error bar reports
+        // the refusal.
         conflict = res.conflict;
-        errors.shown(res.errors);
+        if (id === savingId) errors.shown(res.errors);
       }
       return false;
     } catch {

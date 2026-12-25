@@ -90,9 +90,6 @@
   }
 
   let route: Route = $state(readRoute());
-  let pipelineRoute = $derived(route.page === 'pipeline' ? route.id : '');
-  // A new pipeline has its id before its first save, so that save does not start the editor over.
-  let pipelineId = $derived(pipelineRoute === 'new' ? mintPipelineId() : pipelineRoute);
   if (typeof window !== 'undefined') {
     window.addEventListener('hashchange', () => {
       route = readRoute();
@@ -689,6 +686,9 @@
         />
       {/if}
     {:else if route.page === 'pipeline'}
+      {@const opened = route.id}
+      <!-- A new pipeline has its id before its first save, so that save does not start the editor over. -->
+      {@const pipelineId = opened === 'new' ? mintPipelineId() : opened}
       {#if pages.pipeline}
         {@const PipelineEditor = pages.pipeline}
         {#key pipelineId}
