@@ -1803,7 +1803,7 @@ fn columns_in(data_dir: &Path, area: &str, q: &LookupColumnsQuery) -> Result<ser
 
 // -- pipelines --------------------------------------------------------------
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Pipelines {
     pipelines: Vec<PipelineDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1923,7 +1923,7 @@ pub(crate) async fn delete_pipeline(
 // -- POST /api/areas/{area}/undo ---------------------------------------------
 
 /// A section an object is undone in, as the editor names it.
-#[derive(Clone, Copy, serde::Deserialize)]
+#[derive(Clone, Copy, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Section {
     Sources,
@@ -1961,7 +1961,7 @@ impl Section {
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub(crate) enum UndoRequest {
     Object {
@@ -2184,7 +2184,7 @@ fn undo_file_in(
         };
         if !did_not_load {
             return Envelope::refused(Refusal::invalid(format!(
-                "{path} reads as objects: undo the changes to each of them instead"
+                "{path} reads as objects: undo the changes to each object instead"
             )));
         }
     }
@@ -2229,14 +2229,14 @@ fn undo_file_in(
 // a bundle invalid, and refusing to save records because an unrelated pipeline is mid-edit would be answering for
 // the wrong thing.
 
-#[derive(Debug, Default, serde::Serialize)]
+#[derive(Debug, Default, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Samples {
     samples: Vec<config_file::SampleSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
 }
 
-#[derive(Debug, Default, serde::Serialize)]
+#[derive(Debug, Default, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Sample {
     #[serde(skip_serializing_if = "Option::is_none")]
     sample: Option<config_file::SampleDto>,

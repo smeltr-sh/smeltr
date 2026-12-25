@@ -844,10 +844,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/{area}/{section}/{id}/connections",
-    "summary": "Find upstream and downstream dependencies",
-    "access": "Viewer in this area",
-    "note": "Use the resource section and its object ID to check the impact of a change. Optional branch selects a work branch."
+    "path": "/api/areas/{area}/{section}/{id}/connections"
   },
   {
     "group": "configuration",
@@ -882,12 +879,9 @@
     "group": "configuration",
     "method": "POST",
     "path": "/api/areas/{area}/imports",
-    "summary": "Import a pipeline archive into the branch",
-    "access": "Editor in this area",
     "save": true,
     "query": "branch=rename-logs",
     "file": "export.zip",
-    "note": "Preview the same file first. The answers part is required. Send {} if the preview lists nothing to decide. Otherwise send your decisions in taken, secrets, certificates and leftOut.",
     "answers": true
   },
   {
@@ -951,33 +945,23 @@
     "group": "configuration",
     "method": "POST",
     "path": "/api/areas/{area}/moves",
-    "summary": "Move configuration objects between areas",
-    "access": "Editor in both areas",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
       "part": "pipeline",
       "id": "parse",
       "to": "shared"
-    },
-    "note": "Requires Editor at both ends. Use the preview and review dependencies first. Optional also and ticked are arrays of part and id pairs.",
-    "schema": "part: string, id: string, to: string, also?: object[], ticked?: object[]"
+    }
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/{area}/pipeline-callers",
-    "summary": "Find which objects call each pipeline",
-    "access": "Viewer in this area",
-    "note": "Optional branch selects a work branch."
+    "path": "/api/areas/{area}/pipeline-callers"
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/{area}/pipelines",
-    "summary": "List pipelines and the revision they came from",
-    "access": "Viewer in this area",
-    "note": "Optional branch selects a work branch."
+    "path": "/api/areas/{area}/pipelines"
   },
   {
     "group": "configuration",
@@ -1000,55 +984,39 @@
     "group": "configuration",
     "method": "DELETE",
     "path": "/api/areas/{area}/pipelines/{id}",
-    "summary": "Delete a pipeline from the branch",
-    "access": "Editor in this area",
     "save": true,
-    "query": "branch=rename-logs",
-    "note": "Check callers and routes first."
+    "query": "branch=rename-logs"
   },
   {
     "group": "configuration",
     "method": "GET",
     "path": "/api/areas/{area}/pipelines/{id}/export",
-    "summary": "Download a pipeline and its dependencies",
-    "access": "Viewer in this area",
     "query": "routes=true",
-    "format": "zip",
-    "note": "Optional routes includes sources and destinations. leftOut is a URL-encoded JSON array of part and id pairs. Optional branch selects a work branch. Use at for a specific commit."
+    "format": "zip"
   },
   {
     "group": "configuration",
     "method": "GET",
     "path": "/api/areas/{area}/pipelines/{id}/export/contents",
-    "summary": "Inspect the contents of a proposed pipeline export",
-    "access": "Viewer in this area",
-    "query": "routes=true",
-    "note": "Use the same routes and leftOut options as the download. Optional branch selects a work branch. Use at for a specific commit."
+    "query": "routes=true"
   },
   {
     "group": "configuration",
     "method": "POST",
     "path": "/api/areas/{area}/preview/imports",
-    "summary": "Compare an import archive with the target area",
-    "access": "Editor in this area",
     "query": "branch=rename-logs",
-    "file": "export.zip",
-    "note": "No commit is made. Review matching credentials and conflicts before import."
+    "file": "export.zip"
   },
   {
     "group": "configuration",
     "method": "POST",
     "path": "/api/areas/{area}/preview/moves",
-    "summary": "Preview a move and its dependencies",
-    "access": "Editor in both areas",
     "query": "branch=rename-logs",
     "body": {
       "part": "pipeline",
       "id": "parse",
       "to": "shared"
-    },
-    "note": "Requires Editor at both ends. Optional also and ticked select related objects. Nothing is moved.",
-    "schema": "part: string, id: string, to: string, also?: object[], ticked?: object[]"
+    }
   },
   {
     "group": "configuration",
@@ -1096,41 +1064,29 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/{area}/samples",
-    "summary": "List saved samples on a branch",
-    "access": "Viewer in this area",
-    "note": "Read the sample ID before requesting its table. Optional branch selects a work branch."
+    "path": "/api/areas/{area}/samples"
   },
   {
     "group": "configuration",
     "method": "POST",
     "path": "/api/areas/{area}/samples",
-    "summary": "Save a finished capture as a sample",
-    "access": "Editor in this area",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
       "capture": "SESSION",
       "id": "example",
       "name": "Example"
-    },
-    "note": "capture and name are required. Optional source fills missing source names. Saving releases the session.",
-    "schema": "capture: string, id?: string, name: string, source?: string"
+    }
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/{area}/samples/{id}",
-    "summary": "Read a saved sample and its table",
-    "access": "Viewer in this area",
-    "note": "Optional branch selects a work branch. Use at for a specific commit."
+    "path": "/api/areas/{area}/samples/{id}"
   },
   {
     "group": "configuration",
     "method": "PUT",
     "path": "/api/areas/{area}/samples/{id}",
-    "summary": "Replace a sample’s metadata and records",
-    "access": "Editor in this area",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
@@ -1147,19 +1103,14 @@
           "values": ["test"]
         }
       ]
-    },
-    "note": "Each values array follows column order. If a column has a value, every row has that value. Leave that column out of the values arrays. Preserve source when present.",
-    "schema": "id: string, name: string, columns: object[], rows: object[], source?: string"
+    }
   },
   {
     "group": "configuration",
     "method": "DELETE",
     "path": "/api/areas/{area}/samples/{id}",
-    "summary": "Delete a sample from the branch",
-    "access": "Editor in this area",
     "save": true,
-    "query": "branch=rename-logs",
-    "note": "Review tests that depend on the sample before deleting it."
+    "query": "branch=rename-logs"
   },
   {
     "group": "configuration",
@@ -1274,53 +1225,37 @@
     "group": "configuration",
     "method": "POST",
     "path": "/api/areas/{area}/test-runs",
-    "summary": "Run tests in one area",
-    "access": "Editor in this area",
     "body": {
       "ids": ["parse-test"],
       "touched": false
-    },
-    "note": "Omit ids for all tests. touched limits the run to affected objects. Inspect each result. Optional branch selects a work branch.",
-    "schema": "ids?: array, touched?: boolean"
+    }
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/{area}/tests",
-    "summary": "List tests in the area",
-    "access": "Viewer in this area",
-    "note": "Optional branch selects a work branch."
+    "path": "/api/areas/{area}/tests"
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/{area}/tests/{id}",
-    "summary": "Read a single saved test",
-    "access": "Viewer in this area",
-    "note": "Optional branch selects a work branch. Use at for a specific commit."
+    "path": "/api/areas/{area}/tests/{id}"
   },
   {
     "group": "configuration",
     "method": "PUT",
     "path": "/api/areas/{area}/tests/{id}",
-    "summary": "Lock expected output for a sample as a test",
-    "access": "Editor in this area",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
       "name": "Parse test",
       "sample": "example",
       "pipeline": "parse"
-    },
-    "note": "Omit pipeline for a route test. Optional fields and rows restrict the comparison.",
-    "schema": "name: string, sample: string, pipeline?: string, fields?: string[], rows?: integer[]"
+    }
   },
   {
     "group": "configuration",
     "method": "DELETE",
     "path": "/api/areas/{area}/tests/{id}",
-    "summary": "Remove a saved test from a branch",
-    "access": "Editor in this area",
     "save": true,
     "query": "branch=rename-logs"
   },
@@ -1328,16 +1263,12 @@
     "group": "configuration",
     "method": "POST",
     "path": "/api/areas/{area}/undo",
-    "summary": "Undo changes to one object or file",
-    "access": "Editor in this area",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
       "section": "pipelines",
       "id": "parse"
-    },
-    "note": "To undo one object, send its section and id. The sections are sources, destinations, routes, lookupTables, grokPatterns, schemas and pipelines. To undo a sample, a test, a lookup file or a file that does not load, send only its path within the area.",
-    "schema": "section?: string, id?: string, path?: string"
+    }
   },
   {
     "group": "configuration",

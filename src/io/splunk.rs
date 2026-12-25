@@ -694,6 +694,7 @@ mod tests {
             payload,
             placement,
             doc_id: None,
+            record_of: None,
         }
     }
 

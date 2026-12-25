@@ -1,5 +1,6 @@
 use super::super::shared::*;
 use super::DestinationSpec;
+use crate::io::settings::DataStreams;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -41,6 +42,15 @@ pub struct ElasticsearchDestinationDto {
     /// The node attribute naming a node's zone, which sniffing prefers the worker's own of. Absent is `zone`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     zone_attribute: Option<String>,
+    /// Whether a worker creates each data stream it writes to, from an index template it writes for that name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) auto_create: bool,
+    /// The component templates each created index template lists after smeltr's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    component_templates: Vec<String>,
+    /// The priority of each created index template. Absent is 1000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    template_priority: Option<u32>,
     #[serde(flatten, default)]
     unknown: NoUnknownKeys,
 }
@@ -61,6 +71,10 @@ impl DestinationSpec for ElasticsearchDestinationDto {
             password,
             id_field,
             compression,
+            action,
+            auto_create,
+            component_templates,
+            template_priority,
             ..
         } = self;
         check_elastic_sign_in(&d.id, auth, username, password, errors);
@@ -74,6 +88,34 @@ impl DestinationSpec for ElasticsearchDestinationDto {
                 .at("zoneAttribute")
                 .push(format!("destination {:?} names a blank zone attribute", d.id)),
             _ => {}
+        }
+        if *auto_create && *action == BulkActionDto::Index {
+            errors.at("action").push(format!(
+                "destination {:?} creates data streams, which take only the bulk action `create`; choose `create`, or \
+                     turn `auto-create` off",
+                d.id
+            ));
+        }
+        for (field, label, set) in [
+            (
+                "componentTemplates",
+                "component templates",
+                !component_templates.is_empty(),
+            ),
+            ("templatePriority", "template priority", template_priority.is_some()),
+        ] {
+            if set && !auto_create {
+                errors.at(field).push(format!(
+                    "destination {:?} sets `{label}` but does not create data streams; turn `auto-create` on, or \
+                     remove `{label}`",
+                    d.id
+                ));
+            }
+        }
+        if component_templates.iter().any(|name| blank(name)) {
+            errors
+                .at("componentTemplates")
+                .push(format!("destination {:?} names a blank component template", d.id));
         }
         if id_field.as_deref().is_some_and(blank) {
             errors
@@ -121,6 +163,9 @@ impl DestinationSpec for ElasticsearchDestinationDto {
             stall_after_secs: _,
             sniff,
             zone_attribute,
+            auto_create,
+            component_templates,
+            template_priority,
         } = self;
         DestinationKind::Elasticsearch(crate::io::settings::ElasticDestinationConfig {
             sniff: sniff.then(|| crate::io::settings::Sniff {
@@ -130,6 +175,11 @@ impl DestinationSpec for ElasticsearchDestinationDto {
                     .trim()
                     .to_string(),
                 zone: None,
+            }),
+            creates: auto_create.then(|| DataStreams {
+                component_templates: component_templates.iter().map(|name| name.trim().to_string()).collect(),
+                template_priority: template_priority.unwrap_or(DataStreams::DEFAULT_PRIORITY),
+                mappings: Default::default(),
             }),
             address: address.to_address(),
             default_index: default_index.clone(),

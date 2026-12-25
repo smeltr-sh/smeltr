@@ -768,6 +768,7 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
             auto_create: false,
             evolve_schema: case.evolve_schema,
             maintain_table: case.maintain_table,
+            sorted_file_cluster_bytes: None,
         },
     };
     let mut secrets = HeldSecrets::default();

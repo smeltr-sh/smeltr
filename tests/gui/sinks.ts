@@ -18,6 +18,8 @@ export class FakeElasticsearch {
   documents: Record<string, unknown>[] = [];
   /** How many documents answered with success each index took. */
   byIndex = new Map<string, number>();
+  /** What a destination that creates data streams wrote, by path, such as `_index_template/smeltr-logs`. */
+  created = new Map<string, any>();
 
   private constructor(
     private server: http.Server,
@@ -44,7 +46,10 @@ export class FakeElasticsearch {
 
   private answer(req: http.IncomingMessage, body: string, res: http.ServerResponse) {
     if (req.method !== 'POST' || !req.url?.startsWith('/_bulk')) {
-      res.writeHead(200, { 'content-type': 'application/json' }).end('{}');
+      const answer = this.answerCreating(req.method!, req.url!, body);
+      res
+        .writeHead(answer ? 200 : 404, { 'content-type': 'application/json' })
+        .end(JSON.stringify(answer ?? { error: { reason: 'not found' } }));
       return;
     }
     this.requests++;
@@ -74,6 +79,39 @@ export class FakeElasticsearch {
       this.documents.push(JSON.parse(lines[i]));
     }
     res.writeHead(200, { 'content-type': 'application/json' }).end('{"errors":false}');
+  }
+
+  /** The answer to a request other than a bulk one, as a cluster would give it if it had only what destinations
+   * created (`src/io/elastic_templates.rs`), or null for what it does not have. */
+  private answerCreating(method: string, url: string, body: string): object | null {
+    const path = decodeURIComponent(url.slice(1).split('?')[0]);
+    const [kind, name] = path.split('/');
+    const component = (stream: string) => this.created.get(`_component_template/smeltr-${stream}`);
+    if (method === 'PUT') {
+      this.created.set(path, body ? JSON.parse(body) : {});
+      return { acknowledged: true };
+    }
+    if (name === '_mapping') {
+      return { [kind]: component(kind.replace(/^\.ds-/, '')).template };
+    }
+    switch (kind) {
+      case '_resolve': {
+        const stream = path.split('/')[2];
+        return this.created.has(`_data_stream/${stream}`)
+          ? { data_streams: [{ name: stream }] }
+          : null;
+      }
+      case '_data_stream':
+        return {
+          data_streams: [{ template: `smeltr-${name}`, indices: [{ index_name: `.ds-${name}` }] }],
+        };
+      case '_component_template': {
+        const held = this.created.get(path);
+        return held ? { component_templates: [{ component_template: held }] } : null;
+      }
+      default:
+        return {};
+    }
   }
 
   async stop() {

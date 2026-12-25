@@ -24,6 +24,7 @@ use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::port;
 use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls};
 
 /// One receiver's settings, as an operator could save them.
@@ -45,7 +46,7 @@ const RECEIVER_LIMITS: &[(usize, &str)] = &[
 
 fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
     let (listen, connect) = receiver::random_addresses(rng, ipv6);
-    let port = receiver::free_port(connect);
+    let port = port::free_port(connect);
     let tls = receiver::random_tls(rng);
     // An API key's token is its `id:key`.
     let tokens = receiver::random_tokens(rng, tls, |rng, i| match rng.chance(2) {

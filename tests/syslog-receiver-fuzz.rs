@@ -23,6 +23,7 @@ use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::port;
 use crate::harness::receiver::{self, Pki, Presents, Tls};
 
 /// One receiver's settings, as an operator could save them.
@@ -78,7 +79,7 @@ const NETWORKS: &[(&str, bool, bool)] = &[
 fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
     let (listen, connect) = receiver::random_addresses(rng, ipv6);
     let transport = *rng.pick(&[Transport::Tcp, Transport::Udp]);
-    let port = receiver::free_port(connect);
+    let port = port::free_port(connect);
     // Datagrams have no TLS.
     let tls = match transport {
         Transport::Tcp => receiver::random_tls(rng),

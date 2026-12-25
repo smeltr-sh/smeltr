@@ -110,6 +110,13 @@ export function count(n: number, what: string, plural = `${what}s`): string {
   return `${n.toLocaleString()} ${n === 1 ? what : plural}`;
 }
 
+/** `a`, `a or b`, `a, b or c`. */
+export function listed(names: string[], word: string): string {
+  return names.length < 2
+    ? names.join('')
+    : `${names.slice(0, -1).join(', ')} ${word} ${names[names.length - 1]}`;
+}
+
 /** A commit, short enough to read and long enough to name one. */
 export function shortCommit(commit: string): string {
   return commit.slice(0, 7);

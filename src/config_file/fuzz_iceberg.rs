@@ -778,7 +778,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
 }
 
 /// Every option of an Iceberg destination, by its name in the file.
-const OPTIONS: [&str; 32] = [
+const OPTIONS: [&str; 33] = [
     "catalog",
     "warehouse",
     "namespace",
@@ -810,6 +810,7 @@ const OPTIONS: [&str; 32] = [
     "autoCreate",
     "evolveSchema",
     "maintainTable",
+    "sortedFileClusterBytes",
     "countDistinctValues",
 ];
 
@@ -880,7 +881,12 @@ fn known_iceberg_configs_get_the_verdict_their_check_gives() {
         .filter(|o| {
             !matches!(
                 **o,
-                "compression" | "autoCreate" | "evolveSchema" | "maintainTable" | "countDistinctValues"
+                "compression"
+                    | "autoCreate"
+                    | "evolveSchema"
+                    | "maintainTable"
+                    | "sortedFileClusterBytes"
+                    | "countDistinctValues"
             )
         })
         .map(|o| format!("refused at {o}"));

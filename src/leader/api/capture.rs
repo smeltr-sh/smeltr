@@ -528,7 +528,7 @@ impl Followed {
 /// What a capture the caller cannot follow is answered with, whether it never was or is not theirs.
 const NO_CAPTURE: &str = "no capture by that id -- it may have been saved, or swept after finishing";
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveCaptureRequest {
     /// The capture whose records the sample holds.
@@ -551,7 +551,7 @@ impl SaveCaptureRequest {
     }
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedCapture {
     #[serde(skip_serializing_if = "Option::is_none")]
