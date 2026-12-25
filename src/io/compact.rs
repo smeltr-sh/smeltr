@@ -865,6 +865,7 @@ impl Rewrite<'_> {
                     live,
                     footer,
                 });
+                // Stop, because the footers of this cluster's remaining files might not fit. The cluster is left out below.
                 if opened.len() >= 2 && needed + input.unheld() > room() {
                     break;
                 }
