@@ -600,13 +600,18 @@ impl<'a> Stream<'a> {
                 format!("{blank}{tag} {word}{filler}{end}")
             }
             Breaking::Xml => {
-                let inner = *rng.pick(&["", "\n  inner", "\r\n"]);
+                let inner = rng.pick(&["", "\n  inner ", "\r\n"]);
+                let inner = if inner.is_empty() {
+                    String::new()
+                } else {
+                    format!("{inner}{tag}")
+                };
                 let between = *rng.pick(&["", " ", "\n", "\r\n\t "]);
                 format!("<e>{tag} {word}{inner}{filler}</e>{between}")
             }
             Breaking::Dated => {
                 let continued: String = (0..rng.below(3))
-                    .map(|i| format!("\n  at x.Y{i}(Y.java:{i})"))
+                    .map(|i| format!("\n  at x.Y{i}(Y.java:{i}) {tag}"))
                     .collect();
                 let end = *rng.pick(&["\n", "\r\n", "\n\n"]);
                 format!("2026-10-14 {tag} {word}{continued}{filler}{end}")
