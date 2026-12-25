@@ -293,7 +293,7 @@ mod imp {
     /// An error code is declared here at the size krb5 returns, so a negative code stays negative.
     #[test]
     fn an_error_code_is_the_number_krb5_returns() {
-        /// `KRB5_KT_UNKNOWN_TYPE`, in krb5.h.
+        /// KRB5_KT_UNKNOWN_TYPE, in krb5.h.
         const UNKNOWN_KEYTAB_TYPE: ErrorCode = -1765328204;
         let mut context: Context = std::ptr::null_mut();
         // SAFETY: krb5 writes the context it creates; it is freed below.
