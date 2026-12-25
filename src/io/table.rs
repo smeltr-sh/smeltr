@@ -1291,6 +1291,49 @@ mod tests {
     }
 
     #[test]
+    fn a_file_compressed_with_any_codec_another_writer_has_is_read() {
+        use parquet::basic::Compression as Codec;
+        let batch = RecordBatch::try_from_iter([("v", Arc::new(Int64Array::from(vec![7, 8])) as ArrayRef)]).unwrap();
+        let objects = Objects {
+            store: Arc::new(object_store::memory::InMemory::new()),
+            runtime: crate::io::objects::runtime().unwrap(),
+            stall_after: Duration::from_secs(10),
+            memory: crate::memory_bank::ample(),
+        };
+        let path = Path::from("t/a.parquet");
+        for codec in [
+            Codec::UNCOMPRESSED,
+            Codec::SNAPPY,
+            Codec::GZIP(Default::default()),
+            Codec::BROTLI(Default::default()),
+            Codec::LZ4,
+            Codec::LZ4_RAW,
+            Codec::ZSTD(Default::default()),
+        ] {
+            let properties = WriterProperties::builder().set_compression(codec).build();
+            let mut file = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), Some(properties)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let size = file.len() as u64;
+            objects.runtime.block_on(objects.store.put(&path, file.into())).unwrap();
+            let mut read = Vec::new();
+            for_each_batch(
+                &objects,
+                &path,
+                size,
+                |_| true,
+                |batch| {
+                    read.push(batch);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(read, std::slice::from_ref(&batch), "{codec:?}");
+        }
+    }
+
+    #[test]
     fn a_footer_longer_than_the_first_read_is_read_whole() {
         let column = Arc::new(Int64Array::from(vec![7])) as ArrayRef;
         let wide = RecordBatch::try_from_iter((0..900).map(|i| (format!("c{i}"), column.clone()))).unwrap();

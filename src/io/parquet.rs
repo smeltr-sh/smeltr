@@ -1507,11 +1507,10 @@ impl Sink {
     }
 }
 
-/// The settings a file compressed with `codec` is written with, to which the caller adds what its table asks. It
-/// compresses at `level` where that is in the codec's range, else at the level `codec` holds.
-pub(crate) fn properties(codec: Compression, level: Option<i32>) -> WriterPropertiesBuilder {
+/// The Parquet codec of `codec`, at `level` where that is in the codec's range, else at the level `codec` holds.
+pub(crate) fn codec_of(codec: Compression, level: Option<i32>) -> Codec {
     use parquet::basic::{GzipLevel, ZstdLevel};
-    let compression = match codec {
+    match codec {
         Compression::None => Codec::UNCOMPRESSED,
         Compression::Gzip(own) => Codec::GZIP(
             (level.and_then(|l| u32::try_from(l).ok()))
@@ -1524,17 +1523,21 @@ pub(crate) fn properties(codec: Compression, level: Option<i32>) -> WriterProper
             (level.and_then(|l| ZstdLevel::try_new(l).ok()))
                 .unwrap_or(ZstdLevel::try_new(own.into()).expect("a zstd level the loader checked")),
         ),
-    };
+    }
+}
+
+/// The settings a file compressed with `codec` is written with, to which the caller adds what its table asks.
+pub(crate) fn properties(codec: Codec) -> WriterPropertiesBuilder {
     // Row groups end where `take_row_group` says, not where the writer's own limits fall.
     WriterProperties::builder()
-        .set_compression(compression)
+        .set_compression(codec)
         .set_max_row_group_row_count(None)
         .set_max_row_group_bytes(None)
 }
 
 impl From<Compression> for WriterProperties {
     fn from(codec: Compression) -> WriterProperties {
-        properties(codec, None).build()
+        properties(codec_of(codec, None)).build()
     }
 }
 
@@ -2618,7 +2621,7 @@ pub(crate) mod tests {
     fn a_file_carries_the_codec_and_the_bloom_filters_asked() {
         let schema = raw_schema();
         let gzip = Compression::Gzip(crate::io::settings::GzipLevel::Zlib(6));
-        let options = properties(gzip, Some(9))
+        let options = properties(codec_of(gzip, Some(9)))
             .set_column_bloom_filter_enabled("_raw".into(), true)
             .set_column_bloom_filter_enabled("nowhere".into(), true)
             .build();
@@ -2645,7 +2648,7 @@ pub(crate) mod tests {
         let texts: Vec<String> = (0..10_000).map(|n| n.to_string()).collect();
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
         let filter_bytes = |ndv| {
-            let options = properties(Compression::None, None)
+            let options = properties(Codec::UNCOMPRESSED)
                 .set_column_bloom_filter_enabled("_raw".into(), true)
                 .set_column_bloom_filter_fpp("_raw".into(), 0.01)
                 .set_column_bloom_filter_max_ndv("_raw".into(), ndv)
@@ -2668,7 +2671,7 @@ pub(crate) mod tests {
         let schema = raw_schema();
         let long = "x".repeat(100);
         let min = |statistics_length| {
-            let options = properties(Compression::None, None)
+            let options = properties(Codec::UNCOMPRESSED)
                 .set_statistics_truncate_length(statistics_length)
                 .build();
             let mut w = FileWriter::open(&schema, &options);
@@ -2691,7 +2694,7 @@ pub(crate) mod tests {
         w.write(&rows(&schema, &["a", "b"]));
         let page = WriterProperties::default().data_page_size_limit();
         let of = |page_bytes, dictionary_bytes| {
-            let props = properties(Compression::Zstd(19), None)
+            let props = properties(codec_of(Compression::Zstd(19), None))
                 .set_data_page_size_limit(page_bytes)
                 .set_dictionary_page_size_limit(dictionary_bytes)
                 .build();
@@ -2722,7 +2725,7 @@ pub(crate) mod tests {
     fn a_row_groups_bloom_filters_count_until_it_is_taken() {
         let schema = raw_schema();
         let column = ArrowSchemaConverter::new().convert(&file_schema(&schema)).unwrap();
-        let options = properties(Compression::None, None)
+        let options = properties(Codec::UNCOMPRESSED)
             .set_column_bloom_filter_enabled(column.column(0).path().clone(), true)
             .set_column_bloom_filter_fpp(column.column(0).path().clone(), 0.01)
             .set_column_bloom_filter_max_ndv(column.column(0).path().clone(), 800_000)
