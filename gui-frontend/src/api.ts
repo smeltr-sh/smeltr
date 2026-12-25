@@ -1528,7 +1528,7 @@ async function branchFor(what: string): Promise<string> {
   const who = me.username ?? me.providerLogin?.split('@')[0] ?? '';
   let taken: string[] = [];
   try {
-    taken = (await listBranches()).branches?.map((b) => b.name) ?? [];
+    taken = (await listBranches()).branches.map((b) => b.name);
   } catch {
     // Offered as it is; answering with a branch that exists already takes the ordinary switch.
   }

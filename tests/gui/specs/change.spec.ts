@@ -1017,6 +1017,11 @@ test('a refused branch list says why once, on every page that reads it', async (
   await switchBranch(admin, 'ship-it');
   const review = admin.getByRole('group', { name: 'this branch' });
   await expect(review).toBeVisible();
+  const listed = admin.getByRole('button', { name: /^ship-it .* ahead/ });
+  await branchChip(admin).click();
+  await expect(listed).toBeVisible();
+  await admin.keyboard.press('Escape');
+  await expect(listed).toBeHidden();
 
   const threw: string[] = [];
   admin.on('pageerror', (e) => threw.push(e.message));
@@ -1041,9 +1046,9 @@ test('a refused branch list says why once, on every page that reads it', async (
   await saysWhyOnce();
   await expect(admin.getByText('Loading…')).toBeHidden();
 
-  // The branch menu still offers the branch the page is on.
+  // The branch menu keeps the list it last read.
   await branchChip(admin).click();
-  await expect(admin.getByRole('button', { name: /^ship-it / })).toBeVisible();
+  await expect(listed).toBeVisible();
   await saysWhyOnce();
   expect(threw).toEqual([]);
 });
