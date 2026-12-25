@@ -768,7 +768,7 @@ pub(crate) fn name_mapping(
     }
     let mut mapping: Vec<MappedField> = serde_json::from_str(properties.get(NAME_MAPPING)?)
         .inspect_err(|why| {
-            tracing::warn!(name: "write", target: "destinations", table, %why,
+            tracing::warn!(name: "name_mapping_not_read", target: "destinations", table, %why,
                 "the table's name mapping does not parse, so the columns added are left out of it");
         })
         .ok()?;
@@ -898,10 +898,13 @@ mod tests {
             "a table with no mapping gets none"
         );
         let broken = BTreeMap::from([(NAME_MAPPING.to_string(), "{".to_string())]);
-        assert_eq!(
-            name_mapping(&broken, &evolution, 11, "t"),
-            None,
-            "a mapping that does not parse is left as it is"
+        let said = crate::logs::said(|| {
+            let left = name_mapping(&broken, &evolution, 11, "t");
+            assert_eq!(left, None, "a mapping that does not parse is left as it is");
+        });
+        assert!(
+            matches!(&said[..], [(_, _, name, _)] if *name == "name_mapping_not_read"),
+            "{said:?}"
         );
     }
 

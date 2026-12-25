@@ -1111,7 +1111,7 @@ impl IcebergCommitter {
         }
         let named = fit.metadata.properties.get(CODEC).map(String::as_str);
         if parquet::codec(named, config.compression).is_none() {
-            tracing::warn!(name: "write", target: "destinations", table = config.table.name, codec = named, "the table asks for a codec Smeltr does not write, so Smeltr uses the destination's");
+            tracing::warn!(name: "codec_not_written", target: "destinations", destination = %d.name, table = %config.table.name, codec = named, "the table asks for a codec Smeltr does not write, so Smeltr uses the destination's");
         }
         let mut committer = IcebergCommitter {
             catalog,
@@ -3086,7 +3086,12 @@ mod tests {
         fake.lock().table.as_mut().unwrap().properties.extend([codec]);
         let mut table = None;
         let said = crate::logs::said(|| table = Some(open()));
-        assert_eq!(said.iter().filter(|(_, _, name, _)| *name == "write").count(), 1);
+        assert_eq!(
+            said.iter()
+                .filter(|(_, _, name, _)| *name == "codec_not_written")
+                .count(),
+            1
+        );
         let properties = &table.unwrap().fit.metadata.properties;
         let said = crate::logs::said(|| drop(WriteSettings::of(properties, &config)));
         assert!(said.is_empty());
