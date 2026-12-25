@@ -2125,7 +2125,7 @@ fn off_by(judged: &throughput::Judged, side: throughput::Outside) -> String {
 }
 
 /// When one warning about a source or destination held, for a chart to mark.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WarningSpan {
     pub(crate) condition: Condition,

@@ -21,7 +21,7 @@ use smeltr::plan::fields::{Placement, SourceMeta};
 use smeltr::plan::output::{run_to_json, run_to_json_marked};
 
 use crate::harness;
-use crate::harness::receiver::free_loopback;
+use crate::harness::port::free_loopback;
 
 #[derive(serde::Deserialize)]
 struct Reference {
@@ -2321,6 +2321,7 @@ fn the_worker_sizing_table_matches_the_engine() {
         ("buffer", (None, None)),
         ("senders", (Some(m::SENDER_BYTES), None)),
         ("objectBuffer", (None, None)),
+        ("maintenance", (None, None)),
     ]
     .into_iter()
     .collect();

@@ -5,6 +5,7 @@ import { tableDeliveryModified } from './TableDelivery.svelte';
 import {
   catalogRefusal,
   storageModified,
+  inS3Tables,
   namespaceRefusal,
   partitionRefusal,
   regionRefusal,
@@ -30,6 +31,15 @@ describe('an Iceberg destination', () => {
     expect(namespaceRefusal(d.namespace)).toBeUndefined();
     expect(regionRefusal(d)).toBeUndefined();
     expect(signingNameRefusal(d)).toBeUndefined();
+  });
+
+  it('looks like S3 Tables by its sign-in, or by the warehouse Glue names a table bucket by', () => {
+    const glue = { ...iceberg(), signingName: 'glue' };
+    expect(inS3Tables(iceberg())).toBe(false);
+    expect(inS3Tables(glue)).toBe(false);
+    expect(inS3Tables({ ...glue, warehouse: '123456789012' })).toBe(false);
+    expect(inS3Tables({ ...glue, warehouse: '123456789012:s3tablescatalog/lake' })).toBe(true);
+    expect(inS3Tables({ ...iceberg(), signingName: 's3tables' })).toBe(true);
   });
 
   it('signs in one way at a time, and switching unsets the last way', () => {

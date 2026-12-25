@@ -3,8 +3,9 @@
   created table is partitioned, what the destination writes of an object's
   other keys, whether it creates a missing table, whether it adds the
   record's new fields to the table as columns, and whether it maintains the
-  table after each commit. The three switches are on unless
-  the form turns them off, so the config names a switch only when it is off.
+  table after each commit. Each switch is on by default, except maintain
+  table, whose default depends on the destination. The config names a switch
+  only when it differs from its default.
   Mutates `value` in place.
 -->
 <script lang="ts" module>
@@ -20,7 +21,7 @@
       d.otherKeysColumn !== undefined ||
       d.autoCreate === false ||
       d.evolveSchema === false ||
-      d.maintainTable === false
+      d.maintainTable !== undefined
     );
   }
 </script>
@@ -33,9 +34,13 @@
 
   let {
     value: d,
+    inS3Tables,
     children,
   }: {
     value: TableShape;
+    /** Whether an Iceberg table looks like one in S3 Tables, so maintain table is off by default.
+     * Unset for Delta. */
+    inS3Tables?: boolean;
     /** The destination's own partition by field. */
     children: Snippet;
   } = $props();
@@ -69,6 +74,15 @@
   {#snippet help()}
     Turn this off if another tool maintains the table. Smeltr still writes Delta checkpoints when
     this setting is off. Smeltr assigns one worker in the group to maintain each table.
+    {#if inS3Tables !== undefined}
+      This setting is off by default for
+      <a
+        class="link"
+        href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html"
+        target="_blank"
+        rel="noreferrer">Amazon S3 Tables, which manages its own maintenance</a
+      >.
+    {/if}
     <ul>
       <li>
         Iceberg: expires old snapshots every hour, according to the table's retention settings.
@@ -82,7 +96,8 @@
   {/snippet}
   <Toggle
     bind:checked={
-      () => d.maintainTable !== false, (on) => (d.maintainTable = on ? undefined : false)
+      () => d.maintainTable ?? !inS3Tables,
+      (on) => (d.maintainTable = on === !inS3Tables ? undefined : on)
     }
     ariaLabel="maintain table"
   />
