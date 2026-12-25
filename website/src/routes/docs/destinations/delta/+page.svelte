@@ -274,6 +274,17 @@
       table's current <a href="#sort-order">sort order</a>.
     </li>
     <li>
+      <strong>Sorted file clusters.</strong> To let queries that filter on the first column of the
+      table's
+      <a href="#sort-order">sort order</a> skip more files, raise
+      <strong>sorted file cluster size</strong> (<code>sortedFileClusterBytes</code>). The default
+      is 100 GiB. A sorted file cluster is the files that one merge writes, with their rows in order
+      from one file to the next. The hourly and daily checks merge a cluster again once the
+      partition's smaller files and clusters have at least as much data. The checks stop merging a
+      cluster once it reaches 75% of the sorted file cluster size. Each merge rewrites the whole
+      cluster.
+    </li>
+    <li>
       <strong>Deleted rows.</strong> The daily check also rewrites any file, whatever its size, with more
       than 5% of its rows deleted.
     </li>
@@ -291,6 +302,40 @@
     Compaction leaves the original files in storage. Orphan removal can delete them once the table
     no longer references them and their last modification is older than
     <code>delta.deletedFileRetentionDuration</code> (seven days by default).
+  </p>
+  <h3 id="deletes-during-merges">When another tool deletes or updates rows</h3>
+  <p>
+    If another tool often deletes or updates rows in a table that has a <a href="#sort-order"
+      >sort order</a
+    >, the assigned worker may keep discarding its merges. To prevent this, do one or more of these:
+  </p>
+  <ul>
+    <li>
+      <strong>Have that tool delete less often.</strong> For example, run its deletes together once a
+      day.
+    </li>
+    <li>
+      <strong>Make each merge smaller.</strong> Lower the <strong>sorted file cluster size</strong>
+      (<code>sortedFileClusterBytes</code>). Each merge then finishes sooner, so a delete is less
+      likely to happen during it. The cost is that queries that filter on the first column of the
+      sort order can skip fewer files.
+    </li>
+  </ul>
+  <p>
+    A merge reads a group of files and replaces them with new ones. If another tool deletes or
+    updates a row in any of those files before the merge finishes, the assigned worker discards the
+    whole merge. The other tool's change stays, and no rows are lost. A later check starts the merge
+    again.
+  </p>
+  <p>
+    In one test, a merge ran at 25 to 31 MiB/s. At that speed, a merge of 100 GiB takes 55 to 70
+    minutes. If another tool changes the same files more often than that, the assigned worker may
+    discard every large merge. Queries then keep reading more files. Smeltr does not log a discarded
+    merge.
+  </p>
+  <p>
+    A merge can also finish while the other tool is deleting rows from the same files. Check that
+    tool's documentation for what it does when the files it is changing have been replaced.
   </p>
   <h3>Incomplete uploads in S3</h3>
   <p>
@@ -320,8 +365,8 @@
       one file to the next, which can let a query engine skip whole files.
     </li>
     <li>
-      Put a text, number or time column first. Smeltr also sorts by <code>bytes</code> and
-      <code>bool</code> columns, but it records no lowest and highest value for them, so a query engine
+      Name only text, number and time columns. Smeltr also sorts by <code>bytes</code> and
+      <code>bool</code> columns, but it records no lowest or highest value for them, so a query engine
       cannot use those values to skip files.
     </li>
     <li>
@@ -521,6 +566,20 @@
       The warning ends with an error. Find that error under <a href="#compaction-errors"
         >Compaction errors</a
       >.
+    </dd>
+    <dt>
+      <strong
+        >Give this worker more memory for table maintenance. Merging 10 of this table's sorted file
+        clusters at once can take … MiB, and table maintenance on this worker has … MiB. Until then,
+        compaction rewrites the table's rows more often.</strong
+      >
+    </dt>
+    <dd>
+      Raise the memory limit of every worker in the worker group, or raise
+      <code>worker.runtime.maintenance_weight</code> to give table maintenance
+      <a href="/docs/enroll-worker/sizing#share-memory">a larger share</a>. A table with more
+      columns needs more memory. For example, with 128 MiB row groups, Smeltr calculates about 1.8
+      GiB for a table with 25 columns and 2.5 GiB for one with 100.
     </dd>
     <dt>
       <strong
