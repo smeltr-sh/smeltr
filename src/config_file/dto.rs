@@ -1746,8 +1746,8 @@ pub(crate) enum OtherKeysDto {
 /// What a table destination may change of its table: `autoCreate`, create it when missing, and `evolveSchema`, add a
 /// column for each field of the record that the table lacks, the sort order its rows name, and for Iceberg the bloom
 /// filters they name. Each is on unless the config sets it to `false`, and the config names it only then. Each
-/// destination has a `maintainTable` of its own, because their defaults differ. `sortedFileClusterBytes` is how much
-/// sorted data one merge of table maintenance takes.
+/// destination has a `maintainTable` of its own, because their defaults differ. `sortedFileClusterBytes` is the size
+/// of a sorted file cluster.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TableChangesDto {
@@ -1759,7 +1759,7 @@ pub(crate) struct TableChangesDto {
     sorted_file_cluster_bytes: Option<SortedFileClusterBytes>,
 }
 
-/// How much sorted data one merge takes.
+/// The size of a sorted file cluster.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(transparent)]
 struct SortedFileClusterBytes(
@@ -2062,8 +2062,8 @@ impl EncodingLabel {
         self.0 == Self::DEFAULT
     }
 
-    /// The encoding this label names. Validation refuses an unknown label before a source loads, so the fallback,
-    /// detecting per record, is reached only on the way to a capture.
+    /// The encoding this label names. A source with an unknown label is refused and never opens, so only a
+    /// capture reaches the fallback, which detects the encoding of each record.
     pub(crate) fn encoding(&self) -> crate::format::encoding::Encoding {
         crate::format::encoding::Encoding::for_label(&self.0).unwrap_or_default()
     }

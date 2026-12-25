@@ -473,6 +473,11 @@ box warns about each text field that has a value in the sample too long to
 search with smeltr's default type. A field with an Elasticsearch type in a
 schema that the pipeline produces gets no warning.
 
+Where a pipeline reaches a Delta destination, a step warns about each `bool` or
+`bytes` column it names in `__destination.sortOrder`. Smeltr records no lowest
+or highest value for these columns in a Delta table, so sorting by one does not
+help a query engine skip files.
+
 ## Lists
 
 A page of configured objects is one list of them, built for hundreds: a

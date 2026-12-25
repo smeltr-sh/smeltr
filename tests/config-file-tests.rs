@@ -1078,7 +1078,7 @@ fn a_destination_delivers_its_refusals_to_other_destinations() {
         (r#"["nope"]"#, r#""drop""#, "unknown destination \"nope\""),
         (r#"[]"#, r#""drop""#, "delivers to no destination"),
         (r#"["q","q"]"#, r#""drop""#, "names destination \"q\" twice"),
-        (r#"["q"]"#, r#"{"deliver":["d"]}"#, "lead back to it (d → q → d)"),
+        (r#"["q"]"#, r#"{"deliver":["d"]}"#, "leads back to itself (d → q → d)"),
     ] {
         let err = load_str(&cfg(&dests(to, q_answer), EMPTY_PIPELINE, ROUTE)).expect_err(says);
         assert!(err.to_string().contains(says), "{says}: {err}");
@@ -4846,6 +4846,8 @@ fn an_event_hubs_source_without_its_settings_is_refused() {
     assert!(e.contains("names no namespace"), "{e}");
     let e = refusal(&event_hubs_config("sb://acme.servicebus.windows.net/", ""));
     assert!(e.contains("without a scheme or a path"), "{e}");
+    let e = refusal(&event_hubs_config("me@acme", ""));
+    assert!(e.contains("without a scheme or a path"), "{e}");
     let e = refusal(&event_hubs_config("acme", "").replace(r#"["insights-logs"]"#, "[]"));
     assert!(e.contains("reads no event hubs"), "{e}");
     let e = refusal(&event_hubs_config("acme", "").replace(r#""consumerGroup":"smeltr""#, r#""consumerGroup":" ""#));
@@ -4908,6 +4910,8 @@ fn an_event_hubs_destination_without_its_settings_or_with_a_codec_it_refuses_is_
     let e = refusal(&event_hubs_destination_config("", ""));
     assert!(e.contains("names no namespace"), "{e}");
     let e = refusal(&event_hubs_destination_config("sb://acme.servicebus.windows.net/", ""));
+    assert!(e.contains("without a scheme or a path"), "{e}");
+    let e = refusal(&event_hubs_destination_config("me@acme", ""));
     assert!(e.contains("without a scheme or a path"), "{e}");
     let e = refusal(&event_hubs_destination_config("acme", "").replace(r#""alerts""#, r#"" ""#));
     assert!(e.contains("no default event hub"), "{e}");

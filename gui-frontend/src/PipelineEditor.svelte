@@ -893,9 +893,13 @@
       ? errorsByStep(steps, result.errors)
       : new Map(),
   );
-  let warningsByStep = $derived(
-    result?.ok && result.warnings ? errorsByStep(steps, result.warnings) : new Map(),
+  /** The preview's warnings, those about Delta tables only where the pipeline reaches one. */
+  let warnings = $derived(
+    result?.ok
+      ? [...(result.warnings ?? []), ...(connections?.delta ? (result.delta_warnings ?? []) : [])]
+      : [],
   );
+  let warningsByStep = $derived(errorsByStep(steps, warnings));
   // A refused save's errors stay on the steps until the next save, over the preview's.
   let stepListErrors = $derived(saveErrors.length > 0 ? saveErrorsByStep : compileErrorsByStep);
   /** The steps showing the preview's errors, which the box above the sample jumps to. */
@@ -904,9 +908,8 @@
   );
   /** The preview's warnings no step shows: a field the schemas it produces require and no step writes. */
   let unplacedWarnings = $derived.by(() => {
-    if (!result?.ok || !result.warnings) return [];
     const placed = new Set([...warningsByStep.values()].flat());
-    return result.warnings.filter((w) => !placed.has(w));
+    return warnings.filter((w) => !placed.has(w));
   });
   /** The preview's errors no step shows. */
   let unplacedErrors = $derived.by(() => {

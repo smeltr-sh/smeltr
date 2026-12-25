@@ -62,6 +62,7 @@ beforeEach(async () => {
           groups: [],
           drawnIn: [],
           iceberg: false,
+          delta: false,
         };
       } else if (/^\/api\/areas\/[^/]+\/pipelines\//.test(url.pathname)) {
         const id = decodeURIComponent(url.pathname.split('/pipelines/')[1]);

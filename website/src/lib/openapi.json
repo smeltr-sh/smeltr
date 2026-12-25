@@ -20976,6 +20976,12 @@
                       },
                       "type": "array"
                     },
+                    "delta_warnings": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
                     "dictionary": {
                       "anyOf": [
                         {
@@ -21108,6 +21114,12 @@
                     "bloom_filters": {
                       "items": {
                         "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "delta_warnings": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
                       },
                       "type": "array"
                     },
@@ -25368,6 +25380,9 @@
                     "dataStreams": {
                       "type": "boolean"
                     },
+                    "delta": {
+                      "type": "boolean"
+                    },
                     "downstream": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerConnected"
@@ -25413,6 +25428,7 @@
                     "groups",
                     "drawnIn",
                     "iceberg",
+                    "delta",
                     "dataStreams"
                   ],
                   "type": "object"
@@ -25427,6 +25443,9 @@
                 "schema": {
                   "properties": {
                     "dataStreams": {
+                      "type": "boolean"
+                    },
+                    "delta": {
                       "type": "boolean"
                     },
                     "downstream": {
