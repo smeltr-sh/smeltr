@@ -83,7 +83,7 @@ struct ThreadState {
 
 /// One thread as `GET /api/workers` serves it: the thread's own report, plus what is about the worker process behind
 /// it rather than the thread -- which worker sent it, how long ago, what it was started with, and what it runs.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadHealth {
     pub(crate) worker_id: String,
@@ -127,7 +127,7 @@ pub struct ThreadHealth {
 }
 
 /// Where a worker stands, as `GET /api/workers` serves it and `workerSilent` raises it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum WorkerStatus {
     Revoked,

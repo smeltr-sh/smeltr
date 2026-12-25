@@ -426,7 +426,9 @@ check-rust: need-nextest stable fips-dll (fresh-tmp "check-rust")
     -cargo test --test integration language_tests:: -- --ignored
 
 # Every offline fuzzer, by the `fuzz` its tests are named for. They run many
-# seeds each and take a minute or more, so `check` leaves them here.
+# seeds each and take a minute or more, so `check` leaves them here. Add a new
+# recipe to the list in `.github/workflows/nightly.yml` too, because the
+# nightly runs only the recipes in that list.
 [doc("Every offline fuzzer.")]
 check-fuzz: fuzz-crate fuzz-gui fuzz-journey fuzz-pipeline fuzz-demo
 

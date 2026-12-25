@@ -7,7 +7,7 @@ use crate::leader::{AppState, access};
 use axum::extract::{Query, State};
 
 /// `GET /api/series`'s query.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SeriesQuery {
     pub(crate) metric: String,
@@ -34,7 +34,7 @@ fn default_window_minutes() -> i64 {
 }
 
 /// What `GET /api/series/metrics` answers.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct MetricList {
     metrics: Vec<StoredMetric>,
 }

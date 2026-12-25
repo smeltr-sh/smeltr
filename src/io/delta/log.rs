@@ -6,6 +6,7 @@
 
 use crate::format::bytes_text::BytesForm;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -19,7 +20,7 @@ use tokio_util::bytes::Bytes;
 use super::checkpoint;
 use crate::io::files::{Upload, wait};
 use crate::io::objects::Objects;
-use crate::memory_bank::MemoryGrant;
+use crate::memory_bank::{MemoryAccount, MemoryGrant};
 
 /// The most a JSON object read whole from the log may hold.
 const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
@@ -64,12 +65,9 @@ impl Log {
         }
     }
 
-    /// Returns this log for a maintenance run. The run waits in line for its memory (`Objects::maintaining`).
-    pub(crate) fn maintaining(&self) -> Log {
-        Log {
-            objects: self.objects.maintaining(),
-            ..self.clone()
-        }
+    /// From now on, its reads and writes take their memory from `memory`.
+    pub(crate) fn charge_to(&mut self, memory: &Arc<MemoryAccount>) {
+        self.objects.memory = memory.clone();
     }
 
     /// Name the destination as its author did in the log's lines.
@@ -105,7 +103,7 @@ impl Log {
     /// JSON object of the log may be, or the destination has no memory for it now.
     pub(crate) fn get(&self, name: &str) -> Result<Option<(Bytes, MemoryGrant)>, String> {
         let path = self.path(name)?;
-        let (store, objects) = (self.objects.store.clone(), &self.objects);
+        let store = self.objects.store.clone();
         let mut held = self.grant();
         let got = wait(&self.objects.runtime, self.objects.stall_after, async {
             let got = match store.get(&path).await {
@@ -120,7 +118,7 @@ impl Log {
                 ))));
             }
             // `size as usize` is exact: it is at most MAX_JSON_BYTES.
-            if let Err(why) = objects.resize(&mut held, got.meta.size as usize) {
+            if let Err(why) = held.resize(got.meta.size as usize) {
                 return Ok(Some(Err(format!("reading _delta_log/{name}: {why}"))));
             }
             got.bytes().await.map(|b| Some(Ok(b)))
@@ -180,9 +178,7 @@ impl Log {
             too_long(&line)?;
             // Counted after the chunk is read, not before: its size is known only once it has arrived, so a chunk is
             // held a moment before it is counted.
-            self.objects
-                .resize(&mut held, line.capacity() + chunk.len())
-                .map_err(reading)?;
+            held.resize(line.capacity() + chunk.len()).map_err(reading)?;
         }
         take(&mut line)?;
         Ok(true)
@@ -311,6 +307,13 @@ pub struct Protocol {
     pub(crate) reader_features: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) writer_features: Option<Vec<String>>,
+}
+
+impl Protocol {
+    /// Whether the table's readers must support `feature`.
+    pub(crate) fn reads(&self, feature: &str) -> bool {
+        self.reader_features.iter().flatten().any(|f| f == feature)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -603,7 +606,7 @@ impl Since {
         let bytes = actions.iter().map(each).sum::<usize>();
         self.actions
             .extend(actions.into_iter().map(|action| SinceAction { action, ours }));
-        if self.held.bytes() + bytes > MAX_HELD_BYTES || self.held.add(bytes).is_err() {
+        if self.held.bytes() + bytes > MAX_HELD_BYTES || self.held.take_more(bytes).is_err() {
             self.let_go();
         }
     }
@@ -750,7 +753,7 @@ impl Snapshot {
         }
         // Cleanup deleted the next commit once a later checkpoint held it: writing that commit again would put a
         // second commit in the gap, and no reader reads it.
-        if !checkpoints(log, Some(self.version), self.version)?.is_empty() {
+        if !checkpoints(log, Some(self.version), i64::MAX)?.is_empty() {
             let behind = self.version;
             *self = Snapshot::load(log, &self.app_id)?.ok_or("the table is gone")?;
             read += usize::try_from(self.version - behind).map_err(|e| e.to_string())?;
@@ -1151,7 +1154,6 @@ pub(crate) fn uuid() -> String {
 mod tests {
     use object_store::memory::InMemory;
     use serde_json::json;
-    use std::sync::Arc;
 
     use super::*;
 
@@ -1169,7 +1171,6 @@ mod tests {
                 runtime,
                 stall_after: Duration::from_secs(5),
                 memory,
-                room: None,
             },
             "t",
         )

@@ -25,7 +25,7 @@ pub struct Envelope<T = Empty> {
 }
 
 /// A body with no fields of its own.
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, schemars::JsonSchema)]
 pub struct Empty;
 
 impl<T> Envelope<T> {

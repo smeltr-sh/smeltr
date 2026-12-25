@@ -42,9 +42,12 @@ for (const op of catalog) {
   const name = op.method + ' ' + op.path;
   if (!routed.delete(name)) throw Error('Duplicate or stale API entry: ' + name);
   if (op.result && examples[name]) throw Error('Two example responses: ' + name);
-  // An operation on the leader's route list has its permission from there.
-  if (!op.summary || !(listed(op.method, op.path) ?? op).access)
-    throw Error('Missing description or permission: ' + name);
+  // The leader's route list describes its operations, and this file the rest.
+  const described = listed(op.method, op.path);
+  if (described && (op.summary ?? op.note ?? op.access ?? op.schema))
+    throw Error('Described twice: ' + name);
+  const { summary, access } = described ?? op;
+  if (!summary || !access) throw Error('Missing description or permission: ' + name);
 }
 if (routed.size) throw Error('Undocumented API operations: ' + [...routed].join(', '));
 const nullable = ({ type, anyOf = [] }) =>

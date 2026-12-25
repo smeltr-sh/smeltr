@@ -184,12 +184,11 @@ export async function signOut(): Promise<void> {
       method: 'DELETE',
       headers: token === null ? {} : { 'x-smeltr-csrf': token },
     });
-  } finally {
-    // Whether or not the leader answered: this page is done with the session
-    // either way, and a sign-out that reports failure is a sign-out nobody
-    // trusts.
-    signedOut();
+  } catch {
+    // This page is done with the session whether or not the leader answered,
+    // and a sign-out that reports failure is a sign-out nobody trusts.
   }
+  signedOut();
 }
 
 /** `PUT /api/auth/password`. Succeeds by signing you out: choosing a

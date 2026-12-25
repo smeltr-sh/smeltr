@@ -229,7 +229,7 @@ impl From<&crate::logs::Value> for FieldValueDto {
 }
 
 /// One metric sample on the wire: owned strings, no borrow of the registry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MetricSampleDto {
     pub metric: String,
@@ -237,7 +237,7 @@ pub struct MetricSampleDto {
     pub value: MetricValueDto,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum MetricValueDto {
     Counter(u64),
@@ -320,7 +320,7 @@ pub(crate) fn commit_for_heartbeat(metrics: &Metrics, sent: &[MetricSample]) {
 
 /// A topic-partition a worker thread currently owns, reported so the leader's health view shows ownership without a
 /// consumer of its own.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PartitionRef {
     pub topic: String,
     pub partition: i32,
@@ -328,7 +328,7 @@ pub struct PartitionRef {
 
 /// What a reporting thread does. Each stage is sized by something the others cannot influence (design doc, Runtime
 /// stages), so a worker's thread count is three numbers rather than one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum ThreadKind {
     /// Ingest: one per source, holding the shards the source's protocol gave it.
@@ -345,7 +345,7 @@ pub enum ThreadKind {
 /// What a worker's supervisor is doing, as distinct from what its deployment is doing. A heartbeat proves the
 /// supervisor is healthy and says nothing about whether anything is processing, so these are the facts that tell
 /// a worker running its target from one that cannot reach it.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Supervising {
     /// The newest commit discovery has seen. Ahead of the running commit while a deployment is in flight, and
@@ -384,7 +384,7 @@ pub struct Supervising {
 }
 
 /// One receiver's address, as its worker listens on it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Listening {
     /// The source the receiver is.
@@ -397,7 +397,7 @@ pub(crate) struct Listening {
 /// What this worker -- its supervisor and the runtime it runs -- is spending against what it is
 /// allowed to run in (`resources.rs`). Worker-level, like [`Supervising`]: CPU and memory belong
 /// to the whole worker, not to one of its threads.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceReport {
     /// `None` on a worker's first heartbeat: a rate needs a previous reading, and reporting zero
@@ -455,7 +455,7 @@ impl From<crate::resources::ResourceUsage> for ResourceReport {
 }
 
 /// One worker thread's report, as of this heartbeat.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadHeartbeat {
     pub thread_id: String,
@@ -988,14 +988,19 @@ pub struct HeartbeatResponse {
 
 /// One source's sender fields as an editor changed them: those it stopped counting, and those it added, which are
 /// counted whatever type their values are.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SenderFields {
+    /// Workers are sent it. The body of a save leaves it out, since the path names it.
     #[serde(default)]
+    #[schemars(skip)]
     pub source: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    // Written by hand: schemars drops the default of a field that serde leaves out when it holds that default.
+    #[schemars(extend("default" = Vec::<String>::new()))]
     pub unchecked: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("default" = Vec::<String>::new()))]
     pub added: Vec<String>,
 }
 
@@ -1098,7 +1103,7 @@ pub(crate) struct Directive {
 }
 
 /// What a directive asks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum DirectiveAction {
     /// End the deployment and start it again, in the same process.

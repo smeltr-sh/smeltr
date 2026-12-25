@@ -192,8 +192,6 @@
       message = '';
       reset();
       await refresh();
-    } catch (e) {
-      reported(e);
     } finally {
       busy = false;
     }

@@ -2,6 +2,7 @@
 
 use crate::core::time::{millis, now_millis};
 use crate::leader::api::gate::{self, store_unavailable_because};
+use crate::leader::api::route_list::{Shaped, Shapes, Types};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::registry::ThreadHealth;
 use crate::leader::store::StoreError;
@@ -9,32 +10,32 @@ use crate::leader::{AppState, MAX_WINDOW_MINUTES, access, blocking, deployed_con
 use crate::leader::{heartbeat_window, registry};
 use crate::leader::{run_store, series, store};
 use crate::leader::{stream_conditions, throughput, updates, warnings};
+use crate::metrics::exposition::CONTENT_TYPE;
 use axum::extract::{Extension, Query, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 
 /// What `GET /api/health` serves.
-#[derive(serde::Serialize)]
-struct Health {
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct Health {
     /// The release, such as 1.5.1, or this build's version when it is not a release.
     version: &'static str,
 }
 
 /// `GET /api/health`: whether this leader is up and reads its store, for a load balancer or a Kubernetes probe. Anyone
 /// may ask.
-pub(crate) async fn health(State(auth): State<gate::Auth>) -> Response {
+pub(crate) async fn health(State(auth): State<gate::Auth>) -> Result<Envelope<Health>, Response> {
     match run_store(auth.store, |s| s.any_user_exists()).await {
-        Ok(_) => Envelope::ok(Health {
+        Ok(_) => Ok(Envelope::ok(Health {
             version: crate::version::RELEASE.unwrap_or(crate::version::VERSION),
-        })
-        .into_response(),
-        Err(e) => store_unavailable_because("a health check could not read the store", &e),
+        })),
+        Err(e) => Err(store_unavailable_because("a health check could not read the store", &e)),
     }
 }
 
 /// What `GET /api/system` serves: this leader process's own build, for Admin -> System -> General, and what
 /// that build can do that another build of the same version might not.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SystemInfo {
     smeltr_version: &'static str,
@@ -69,7 +70,7 @@ pub(crate) async fn system_info(State(state): State<AppState>) -> Envelope<Syste
 }
 
 /// `GET /api/warnings`'s query: whether the catalog's info entries come too.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct WarningsQuery {
     #[serde(default)]
     info: bool,
@@ -97,25 +98,36 @@ pub(crate) async fn list_warnings(
 pub(crate) async fn warning_metrics(
     State(state): State<AppState>,
     Extension(access): Extension<access::Access>,
-) -> Response {
-    match warnings::catalog(&state).await {
-        Ok(all) => {
-            let visible: Vec<_> = all.into_iter().filter(|w| w.visible_to(&access)).collect();
-            let text = warnings::as_metrics(&visible);
-            ([(header::CONTENT_TYPE, crate::metrics::exposition::CONTENT_TYPE)], text).into_response()
-        }
-        Err(e) => Refusal::internal(e.to_string()).into_response(),
+) -> Result<Exposition, Refusal> {
+    let all = warnings::catalog(&state).await;
+    let all = all.map_err(|e| Refusal::internal(e.to_string()))?;
+    let visible: Vec<_> = all.into_iter().filter(|w| w.visible_to(&access)).collect();
+    Ok(Exposition(warnings::as_metrics(&visible)))
+}
+
+/// Metrics in the text Prometheus scrapes.
+pub(crate) struct Exposition(String);
+
+impl IntoResponse for Exposition {
+    fn into_response(self) -> Response {
+        ([(header::CONTENT_TYPE, CONTENT_TYPE)], self.0).into_response()
     }
 }
 
-#[derive(serde::Serialize)]
+impl Shaped for Exposition {
+    fn shape(_types: &mut Types, shapes: &mut Shapes) {
+        shapes.text = Some(CONTENT_TYPE);
+    }
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct WarningList {
     warnings: Vec<warnings::Warning>,
 }
 
 /// What `GET /api/flow` serves (design doc E2 "Flow over time"): every source's reading against its normal. The
 /// Status page reads its flow chart and table from `GET /api/series`.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FlowResponse {
     normals: Vec<FlowNormal>,
@@ -123,7 +135,7 @@ pub(crate) struct FlowResponse {
 
 /// One source's reading against its normal, as rows per second: what the Status page ranks by
 /// how far each source is from its normal.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct FlowNormal {
     group: String,
@@ -172,7 +184,7 @@ pub(crate) async fn get_flow(
 /// What `GET /api/streams` serves (design doc, Observability: Streams): what the fleet has seen of each source's
 /// streams, summed from every heartbeat of every worker -- the fields each Parser produced on each route, and the
 /// keys of the rows each source received that no route took, each with when it was first and last seen.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StreamsResponse {
     pub(crate) parsers: Vec<series::StoredParserShape>,
@@ -191,7 +203,7 @@ impl StreamsResponse {
 }
 
 /// `GET /api/streams`'s query: how far back a Parser's counts reach, in minutes; by default, every bucket kept.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StreamsQuery {
     #[serde(default = "max_window_minutes")]
@@ -245,7 +257,7 @@ pub(crate) async fn get_streams(
 }
 
 /// A roster row: the worker, where it stands, and its threads. Never carries the token hash.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerOut {
     pub worker_id: String,
@@ -323,7 +335,7 @@ pub(crate) async fn list_workers(
         .map_err(|e| Refusal::internal(e.to_string()))
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkerList {
     workers: Vec<WorkerOut>,

@@ -42,6 +42,7 @@ const WORKER_PARTS = [
   'columnar',
   'destination shared memory',
   'source shared memory',
+  'table maintenance',
 ];
 const SOURCE_PARTS = ['inbox', 'kafka client', 'requests', 'reserve', 'record', 'answer', 'result'];
 const DESTINATION_PARTS = ['buffer', 'reserve', 'senders', 'open files'];
@@ -133,6 +134,8 @@ export function workerMemory(threads: ThreadHealth[]): WorkerMemory | null {
         currentBytes = latest(fresh, 'smeltr_destination_shared_memory_bytes');
       } else if (owner === null && part === 'source shared memory') {
         currentBytes = latest(fresh, 'smeltr_source_shared_memory_bytes');
+      } else if (owner === null && part === 'table maintenance') {
+        currentBytes = latest(fresh, 'smeltr_table_maintenance_memory_bytes');
       } else if (owner === null && part === 'columnar') {
         currentBytes = columnarPeak;
         peak = currentBytes !== null;

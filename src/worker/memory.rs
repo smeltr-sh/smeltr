@@ -208,6 +208,9 @@ pub const COLUMNAR_BYTES_PER_THREAD: usize = 128 * 1024 * 1024;
 /// faster.
 pub const FETCH_BYTES_PER_THREAD: usize = 16 * 1024 * 1024;
 
+/// How much of the destinations' shared memory table maintenance gets, in percent.
+const MAINTENANCE_PERCENT: usize = 50;
+
 /// What [`fit`] gives a deployment to run under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Fit {
@@ -215,6 +218,8 @@ pub(crate) struct Fit {
     pub(crate) columnar: usize,
     /// What the destinations may borrow above their reserves, together. 0 when no destination is delivered to.
     pub(crate) egress: usize,
+    /// The bank table maintenance runs in. 0 when no destination delivered to maintains its table.
+    pub(crate) maintenance: usize,
     /// The most raw bytes one batch holds. A lane holds its batches, and each destination's queue reserves one.
     pub(crate) batch_bytes: usize,
     /// What the sources may borrow from their bank above their reserves, together. 0 when no source holds an account.
@@ -245,6 +250,10 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 /// A destination's queue holds what raises its throughput (`runtime::egress::pacing`), borrowing from the
 /// egress bank as far as its share of it, so a busy one takes what idle ones leave and a slow one holds little. A source's
 /// account grows as far as its share of the sources' bank. Only `delivered` destinations are sized: the rest are never built.
+///
+/// When a delivered destination maintains its table, [`MAINTENANCE_PERCENT`] of the egress bank's part goes to a bank
+/// that only table maintenance uses. So neither the egress queues nor table maintenance waits on memory the other
+/// holds.
 ///
 /// Lookup tables are left out: they are mapped files, whose pages the kernel drops under pressure.
 pub(super) fn fit(
@@ -305,6 +314,7 @@ pub(super) fn fit(
             most: usize::MAX,
         });
     }
+    let maintained = delivered_destinations().any(|d| d.kind.maintains_table());
     let left = match stated_columnar {
         Some(stated) => left.saturating_sub(stated),
         None => {
@@ -324,8 +334,13 @@ pub(super) fn fit(
     for source in topology.sources.iter_mut().filter(|s| is_kafka(s)) {
         source.kind.set_fetch_bytes(sizes.next().expect("one size per claim"));
     }
-    let egress = if buffers > 0 {
+    let shared = if buffers > 0 {
         sizes.next().expect("the egress bank's size")
+    } else {
+        0
+    };
+    let maintenance = if maintained {
+        shared * MAINTENANCE_PERCENT / 100
     } else {
         0
     };
@@ -336,7 +351,8 @@ pub(super) fn fit(
     };
     Fit {
         columnar: stated_columnar.unwrap_or_else(|| sizes.next().expect("the columnar budget's size")),
-        egress,
+        egress: shared - maintenance,
+        maintenance,
         batch_bytes,
         sources,
     }
@@ -758,6 +774,50 @@ mod tests {
         );
     }
 
+    /// Half of what the destinations would borrow goes to table maintenance, once, however many of them maintain a
+    /// table. With none delivered to that does, they borrow all of it.
+    #[test]
+    fn table_maintenance_takes_half_of_the_shared_memory_when_a_delivered_destination_maintains_a_table() {
+        let split = |changes: [&str; 2], delivered: &[usize]| {
+            let mut topology = crate::config_file::load_str(&format!(
+                r#"{{ "version": 1, "destinations": [
+                     {{ "id": "delta", "type": "delta", "location": "s3://lake/t" {} }},
+                     {{ "id": "iceberg", "type": "iceberg", "catalog": "https://catalog.example/api",
+                        "namespace": "web", "table": "logs" {} }},
+                     {{ "id": "out", "type": "kafka", "brokers": "b1:9092", "defaultTopic": "t" }} ] }}"#,
+                changes[0], changes[1]
+            ))
+            .expect("the bundle loads")
+            .topology;
+            let delivered: Vec<DestId> = delivered.iter().map(|&at| topology.destinations[at].id).collect();
+            let fitted = fit(&mut topology, &delivered, 0, 4096 * MIB, 8, None);
+            (fitted.egress, fitted.maintenance)
+        };
+        let off = r#", "maintainTable": false"#;
+        let all = split([off, off], &[0, 1, 2]);
+        assert_eq!(all.1, 0, "no destination maintains its table");
+        assert!(all.0 > 1024 * MIB);
+        for changes in [["", off], [off, ""], ["", ""]] {
+            let (egress, maintenance) = split(changes, &[0, 1, 2]);
+            assert_eq!(egress + maintenance, all.0, "nothing else is sized differently");
+            assert!(egress.abs_diff(maintenance) <= 1, "{egress} and {maintenance}");
+        }
+        assert_eq!(split(["", ""], &[2]).1, 0, "neither table is delivered to");
+        let signed = |name: &str| format!(r#", "signingName": "{name}", "region": "us-east-1""#);
+        assert_eq!(
+            split([off, &signed("s3tables")], &[0, 1, 2]),
+            all,
+            "maintain table is off by default for S3 Tables"
+        );
+        let glue = signed("glue");
+        let glue_s3_tables = format!(r#"{glue}, "warehouse": "123456789012:s3tablescatalog/lake""#);
+        assert_eq!(split([off, &glue_s3_tables], &[0, 1, 2]), all);
+        let turned_on = format!(r#"{}, "maintainTable": true"#, signed("s3tables"));
+        for changes in [glue, turned_on] {
+            assert_ne!(split([off, &changes], &[0, 1, 2]), all, "{changes}");
+        }
+    }
+
     /// A destination's reserve is one batch, whatever its kind.
     #[test]
     fn a_destination_reserves_one_batch() {
@@ -839,7 +899,7 @@ mod tests {
     }
 
     /// A bundle of `sources` sources, Kafka on three brokers each or else HTTP receivers, and `destinations`
-    /// destinations taking turns Elasticsearch, S3 and Kafka.
+    /// destinations taking turns Elasticsearch, S3, Kafka and Delta.
     fn mix(sources: usize, destinations: usize, receiving: bool) -> TopologyConfig {
         let sources: Vec<String> = (0..sources)
             .map(|i| match receiving {
@@ -850,11 +910,12 @@ mod tests {
             })
             .collect();
         let destinations: Vec<String> = (0..destinations)
-            .map(|i| match i % 3 {
+            .map(|i| match i % 4 {
                 0 => format!(
                     r#"{{ "id": "es{i}", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i" }}"#
                 ),
                 1 => format!(r#"{{ "id": "lake{i}", "type": "s3", "bucket": "logs", "format": "parquet" }}"#),
+                3 => format!(r#"{{ "id": "table{i}", "type": "delta", "location": "s3://lake/t{i}" }}"#),
                 _ => format!(r#"{{ "id": "out{i}", "type": "kafka", "brokers": "b1:9092", "defaultTopic": "t" }}"#),
             })
             .collect();
@@ -885,6 +946,7 @@ mod tests {
                 .map(|d| (fitted.batch_bytes + starting_senders_bytes(d)) as u64)
                 .sum::<u64>()
             + fitted.egress as u64
+            + fitted.maintenance as u64
             + fitted.columnar as u64
     }
 
