@@ -95,7 +95,7 @@
             "prs": [1734]
           },
           {
-            "text": "Alerts and log filters on `commit_refused`: before you upgrade, make them match `source_error` and `stalled` too. An invalid setting, an error in a pipeline, a missing secret or an unusable certificate now logs one of those two, at warn. The worker still logs `commit_refused` for a configuration that does not load.",
+            "text": "Alerts and log filters on `commit_refused`: before you upgrade, make them match `source_error` and `stalled` too. An invalid setting, an error in a pipeline, a missing secret, or an unusable certificate now logs a warning. The worker still logs `commit_refused` for a configuration that does not load.",
             "prs": [1799, 1919]
           },
           {
