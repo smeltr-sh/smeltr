@@ -3300,10 +3300,11 @@ pub fn bind(listen: Listen) -> std::io::Result<socket2::Socket> {
     bind_reusing(listen, cfg!(unix))
 }
 
-/// Binds `listen` without `SO_REUSEADDR`, so no socket shares it: a UDP port another socket holds is refused rather
-/// than split between the two, as a TCP port that is listened on already is.
+/// Binds `listen` so that no socket shares it. On unix, TCP sets `SO_REUSEADDR`, so a port that was left a moment ago
+/// binds again, and a port that is listened on is still refused. UDP leaves it unset, because it would split the
+/// port's datagrams between two sockets.
 fn bind_alone(listen: Listen) -> std::io::Result<socket2::Socket> {
-    bind_reusing(listen, false)
+    bind_reusing(listen, cfg!(unix) && listen.transport == Transport::Tcp)
 }
 
 fn bind_reusing(listen: Listen, reuse: bool) -> std::io::Result<socket2::Socket> {
