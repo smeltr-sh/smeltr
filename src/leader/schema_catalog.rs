@@ -12,7 +12,7 @@ use crate::io::raw_object;
 use crate::schema::{MOST_SCHEMA_BYTES, json_schema, standard};
 
 /// What a schema is read from: a file in a format a standard publishes.
-#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 enum ReadFormat {
     /// A JSON Schema document (`schema::json_schema`).
@@ -28,8 +28,8 @@ enum ReadFormat {
 }
 
 /// A file to read as the schema `id`.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadRequest {
     #[serde(default)]
     id: String,
@@ -138,13 +138,13 @@ fn carried<'a>(
 
 /// The releases of the standards smeltr carries, each newest first, for a schema to be read from one with
 /// `ReadRequest::built_in` and `ReadRequest::release`.
-#[derive(Debug, Default, serde::Serialize)]
+#[derive(Debug, Default, serde::Serialize, schemars::JsonSchema)]
 pub struct Standards {
     ecs: Vec<Release>,
     ocsf: Vec<Release>,
 }
 
-#[derive(Debug, Default, serde::Serialize)]
+#[derive(Debug, Default, serde::Serialize, schemars::JsonSchema)]
 struct Release {
     version: String,
     /// Where the release is published.
@@ -181,7 +181,7 @@ fn declared(schema: SchemaDto) -> Result<ReadSchema, String> {
 }
 
 /// What a schema is exported as.
-#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 enum ExportFormat {
     /// A JSON Schema document.
@@ -190,14 +190,15 @@ enum ExportFormat {
     Elasticsearch,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ExportRequest {
     schema: SchemaDto,
     format: ExportFormat,
 }
 
 /// A schema written in an export format.
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub struct ExportedSchema {
     document: Value,
 }

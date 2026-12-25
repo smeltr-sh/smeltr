@@ -8,14 +8,39 @@ use crate::config_file::SourceDto;
 use crate::io::settings::SourceKind;
 use crate::io::sql::{Bind, Query, ReadFrom, Refused, Statement};
 use crate::io::sql_source::{Mode, SqlSourceConfig, Start};
+use crate::leader::AppState;
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{Envelope, Refusal};
 
-#[derive(serde::Deserialize)]
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new().route(
+        "/api/preview/sql",
+        Methods::new().post(
+            "Show the SQL that a database source runs",
+            "Send a PostgreSQL or MySQL source in `source`, as `config.sources` in \
+                 `GET /api/areas/{area}` lists it. The leader does not connect to the \
+                 database. `first` is what the source runs before it has sent a row. \
+                 `later` is what it runs after that, and is left out if every poll \
+                 reads the whole result. If the source's `fields` is empty, the answer \
+                 ignores its `mode` and shows a source that reads the whole result at \
+                 every poll. `run` is what Run in the source's editor runs, which reads \
+                 at most 20 rows. `binds` says what fills each placeholder of the \
+                 statement, in order. An entry is `start` for the value the source \
+                 starts from. An entry with `last` names a column, and the column's \
+                 value in the last row sent is used. If the answer has a `warning`, \
+                 change the query as it says before you save the source.",
+            sql_statement,
+        ),
+    )
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct StatementRequest {
     source: SourceDto,
 }
 
-#[derive(Debug, Default, serde::Serialize)]
+#[derive(Debug, Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Statements {
     /// What a poll runs before any row is sent.
@@ -40,7 +65,7 @@ const OWN_ORDER: &str = "Take the ORDER BY out before you save: Run reads it, bu
 /// How many rows Run reads, as the Routes page asks for them.
 const RUN_ROWS: u32 = 20;
 
-#[derive(Debug, PartialEq, serde::Serialize)]
+#[derive(Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
 pub struct StatementDto {
     sql: String,
     /// What fills each placeholder, in order.
@@ -48,7 +73,7 @@ pub struct StatementDto {
 }
 
 /// What fills one placeholder: a column's value in the last row sent, or the value the source starts from.
-#[derive(Debug, PartialEq, serde::Serialize)]
+#[derive(Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum BindDto {
     Last(String),
@@ -57,7 +82,7 @@ pub enum BindDto {
 
 /// The statements `source` runs, as `io::sql::statement` writes them. A source that declares no fields yet reads
 /// every poll, as Run reads it.
-pub async fn sql_statement(Json(request): Json<StatementRequest>) -> Envelope<Statements> {
+async fn sql_statement(Json(request): Json<StatementRequest>) -> Envelope<Statements> {
     statements(request.source)
         .map(
             |Shown {

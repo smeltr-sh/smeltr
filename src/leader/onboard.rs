@@ -242,7 +242,7 @@ fn column_type<'a>(values: impl Iterator<Item = &'a str>) -> String {
 const PROPOSED_FROM: usize = 200;
 
 /// What [`propose`] answers.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Proposal {
     /// The steps that parse the records' text, in order. None where they have none, a source whose records arrive as

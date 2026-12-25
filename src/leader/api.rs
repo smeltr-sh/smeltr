@@ -73,7 +73,6 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
             "/api/branches/{name}",
             delete(branch::delete_branch).patch(branch::retitle_change),
         )
-        .route("/api/preview/sql", post(sql::sql_statement))
         .route("/api/captures", post(capture::start_capture))
         .route(
             "/api/captures/{session}",
@@ -91,9 +90,6 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
     let routes = compose(state.clone(), stateful);
 
     let people = Router::new()
-        .route("/api/preview/onboard", post(preview::onboard_propose))
-        .route("/api/preview/line-breaker", post(preview::line_breaker))
-        .route("/api/preview/format", post(preview::format))
         .route("/api/branches/{name}/open", post(branch::open_change))
         .route("/api/branches/{name}/close", post(branch::close_change))
         .route("/api/branches/{name}/comments", post(branch::comment_on_change))
@@ -112,11 +108,7 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         .route(
             "/api/areas/{area}/files/{*path}",
             get(config::get_file).put(config::put_file).delete(config::delete_file),
-        )
-        .route("/api/preview/certificate", post(config::describe_certificates))
-        .route("/api/preview/schema-read", post(schema::read))
-        .route("/api/preview/schema-export", post(schema::export))
-        .route("/api/preview/schema-standards", get(schema::standards));
+        );
 
     // Account administration needs `State<Auth>` of its own, so it is merged here rather than declared with the
     // config routes above -- and it must be inside the gate, which is what `route_layer` below covers.
@@ -209,7 +201,9 @@ fn listed() -> Routes<AppState> {
         moves::routes(),
         preview::routes(),
         query::routes(),
+        schema::routes(),
         senders::routes(),
+        sql::routes(),
         status::routes(),
         test::routes(),
         worker_groups::routes(),

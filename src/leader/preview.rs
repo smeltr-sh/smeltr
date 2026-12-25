@@ -265,20 +265,22 @@ fn is_zero(n: &u32) -> bool {
 }
 
 /// A line breaker as it is typed into a sourcetype's row.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LineBreakerRequest {
     pub pattern: String,
 }
 
 /// Pipeline code as it is typed into a step's field.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct FormatRequest {
     pub code: String,
     pub kind: crate::expr::pretty::Kind,
 }
 
 /// The code laid out in the style (`expr::pretty`), or null where it does not parse yet.
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub struct Formatted {
     pub code: Option<String>,
 }
