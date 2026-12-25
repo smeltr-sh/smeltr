@@ -113,8 +113,8 @@
           {
             "text": "Iceberg destinations: before you upgrade, find the tables that set `write.parquet.compression-codec` to `brotli`. Smeltr now writes Brotli files to them. If a tool that reads one of these tables does not support Brotli, set the property to another codec, such as `zstd`. Before, Smeltr used the destination's codec and logged a warning.",
             "prs": [1910]
-            },
-            {
+          },
+          {
             "text": "Workers can share their memory differently after the upgrade. If destinations or sources fall behind, raise `worker.runtime.destinations_weight` or `worker.runtime.sources_weight` in the worker's startup settings, or give the worker more memory. The number of sources and destinations no longer changes how much weight each part has.",
             "prs": [1878]
           }
