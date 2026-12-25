@@ -1197,113 +1197,78 @@
     "group": "configuration",
     "method": "GET",
     "path": "/api/areas/{area}/sources/{id}/chart",
-    "summary": "Read a source throughput chart",
-    "access": "Viewer in this area",
-    "query": "fromMillis=1767052800000&toMillis=1767225600000",
-    "note": "Both timestamps are required. Optional windowMillis selects the comparison window."
+    "query": "fromMillis=1767052800000&toMillis=1767225600000"
   },
   {
     "group": "configuration",
     "method": "POST",
     "path": "/api/areas/{area}/sources/{id}/mark",
-    "summary": "Classify a historical warning as normal or an outage",
-    "access": "Editor in this area",
     "body": {
       "sinceMillis": 1767218400000,
       "was": "outage"
-    },
-    "note": "Use the start time from past warnings. was accepts normal or outage.",
-    "schema": "sinceMillis: integer, was: string"
+    }
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/{area}/sources/{id}/past",
-    "summary": "List past throughput warnings and silent periods",
-    "access": "Viewer in this area"
+    "path": "/api/areas/{area}/sources/{id}/past"
   },
   {
     "group": "configuration",
     "method": "PUT",
     "path": "/api/areas/{area}/sources/{id}/preset",
-    "summary": "Adjust warning sensitivity for rows or senders",
-    "access": "Editor in this area",
     "body": {
       "rows": "balanced",
       "senders": "quiet"
-    },
-    "note": "Each preset can be fast, sensitive, balanced, quiet or off.",
-    "schema": "rows?: string, senders?: string"
+    }
   },
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/{area}/sources/{id}/reset-history",
-    "summary": "Reset the source’s warning history",
-    "access": "Editor in this area",
-    "note": "This changes the monitoring baseline. Check past warnings first."
+    "path": "/api/areas/{area}/sources/{id}/reset-history"
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/{area}/sources/{id}/senders",
-    "summary": "List watched sender fields and current observations",
-    "access": "Viewer in this area"
+    "path": "/api/areas/{area}/sources/{id}/senders"
   },
   {
     "group": "configuration",
     "method": "GET",
     "path": "/api/areas/{area}/sources/{id}/senders/chart",
-    "summary": "Read throughput for one sender over a time range",
-    "access": "Viewer in this area",
-    "query": "field=host&value=web01&fromMillis=1767052800000&toMillis=1767225600000",
-    "note": "Identify the sender by field and value. Optional windowMillis controls the comparison window."
+    "query": "field=host&value=web01&fromMillis=1767052800000&toMillis=1767225600000"
   },
   {
     "group": "configuration",
     "method": "PUT",
     "path": "/api/areas/{area}/sources/{id}/senders/fields",
-    "summary": "Change which sender fields are watched",
-    "access": "Editor in this area",
     "body": {
       "added": ["host"],
       "unchecked": []
-    },
-    "note": "Use locked to restrict tracking to a fixed list of fields.",
-    "schema": "added?: array, unchecked?: array, locked?: string[]"
+    }
   },
   {
     "group": "configuration",
     "method": "POST",
     "path": "/api/areas/{area}/sources/{id}/senders/mark",
-    "summary": "Classify one sender’s past warning",
-    "access": "Editor in this area",
     "body": {
       "field": "host",
       "value": "web01",
       "sinceMillis": 1767218400000,
       "was": "normal"
-    },
-    "note": "Use the warning start and either normal or outage.",
-    "schema": "field: string, value: string, sinceMillis: integer, was: string"
+    }
   },
   {
     "group": "configuration",
     "method": "GET",
     "path": "/api/areas/{area}/sources/{id}/senders/past",
-    "summary": "Read past warnings for a specific sender",
-    "access": "Viewer in this area",
-    "query": "field=host&value=web01",
-    "note": "Both field and value are required."
+    "query": "field=host&value=web01"
   },
   {
     "group": "configuration",
     "method": "GET",
     "path": "/api/areas/{area}/stats",
-    "summary": "Read recent statistics for a map node",
-    "access": "Viewer in this area",
-    "query": "kind=pipeline&id=parse&windowMinutes=60",
-    "note": "kind is source, pipeline or destination. Supply the node ID. windowMinutes is optional. Optional branch selects a work branch."
+    "query": "kind=pipeline&id=parse&windowMinutes=60"
   },
   {
     "group": "configuration",
@@ -1386,61 +1351,43 @@
     "group": "configuration",
     "method": "GET",
     "path": "/api/worker-groups",
-    "summary": "List worker groups by branch or deployed revision",
-    "access": "Viewer in at least one area",
-    "query": "deployed=true",
-    "note": "Omit deployed to read a branch. The shared area is separate. Optional branch selects a work branch."
+    "query": "deployed=true"
   },
   {
     "group": "configuration",
     "method": "POST",
     "path": "/api/worker-groups",
-    "summary": "Create a worker group on a branch",
-    "access": "Administrator",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
       "id": "east",
       "name": "East"
-    },
-    "note": "Optional hue is a color angle in degrees. Deploy the branch to activate the group.",
-    "schema": "id: string, name: string, hue?: integer"
+    }
   },
   {
     "group": "configuration",
     "method": "PUT",
     "path": "/api/worker-groups/{id}",
-    "summary": "Change a worker group’s display name",
-    "access": "Administrator",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
       "name": "East region"
-    },
-    "note": "The ID in the path remains stable.",
-    "schema": "name: string"
+    }
   },
   {
     "group": "configuration",
     "method": "DELETE",
     "path": "/api/worker-groups/{id}",
-    "summary": "Remove a worker group from a branch",
-    "access": "Administrator",
     "save": true,
-    "query": "branch=rename-logs",
-    "note": "Inspect the group’s configuration before removing its subtree."
+    "query": "branch=rename-logs"
   },
   {
     "group": "configuration",
     "method": "PUT",
     "path": "/api/worker-groups/{id}/hue",
-    "summary": "Change the map color for a group immediately",
-    "access": "Administrator",
     "body": {
       "hue": 210
-    },
-    "note": "Use degrees. This also accepts shared and does not create a commit.",
-    "schema": "hue: integer"
+    }
   },
   {
     "group": "monitoring",

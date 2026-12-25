@@ -223,6 +223,20 @@ pub enum AnswerDto {
 
 const ANSWER_LABELS: [&str; 4] = ["ignore", "tag", "drop", "block"];
 
+impl schemars::JsonSchema for AnswerDto {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Answer".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let to = serde_json::json!({ "type": "array", "items": { "type": "string" } });
+        schemars::json_schema!({ "anyOf": [
+            { "enum": ANSWER_LABELS },
+            { "type": "object", "properties": { "deliver": to }, "required": ["deliver"] },
+        ] })
+    }
+}
+
 impl Serialize for AnswerDto {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
@@ -2644,6 +2658,27 @@ pub(super) fn is_logs(signal: &Signal) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The schema of an answer is written by hand, beside how it is written and read.
+    #[test]
+    fn every_answer_fits_its_schema() {
+        let schema = serde_json::json!(schemars::schema_for!(AnswerDto));
+        let fits = |value: &serde_json::Value| jsonschema::is_valid(&schema, value);
+        let to = vec!["search".to_string()];
+        for answer in [
+            AnswerDto::Ignore,
+            AnswerDto::Tag,
+            AnswerDto::Drop,
+            AnswerDto::Block,
+            AnswerDto::Deliver { to },
+        ] {
+            let written = serde_json::to_value(&answer).unwrap();
+            assert!(fits(&written), "{written}");
+        }
+        for wrong in [serde_json::json!("deliver"), serde_json::json!({ "to": ["search"] })] {
+            assert!(!fits(&wrong), "{wrong}");
+        }
+    }
 
     /// A table destination's switches are on unless the file turns one off, and a file names one only when off.
     #[test]

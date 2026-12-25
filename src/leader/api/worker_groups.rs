@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 
 use axum::Json;
 use axum::extract::{Extension, Query};
-use axum::http::HeaderMap;
 
 use crate::config_file::{self, FileConfig, FileSet};
 use crate::leader::access::{Access, Level};
@@ -25,10 +24,9 @@ use crate::startup_config::leader_data_dir;
 
 use crate::leader::envelope::{Empty, Envelope, Refusal};
 
-use crate::leader::api;
-use crate::leader::api::config::{Save, UNNAMED_BRANCH, Writing};
+use crate::leader::api::config::{BaseCommit, BranchQuery, Save, UNNAMED_BRANCH, Writing};
 
-#[derive(serde::Deserialize, Default)]
+#[derive(serde::Deserialize, Default, schemars::JsonSchema)]
 pub(crate) struct WorkerGroupQuery {
     branch: Option<String>,
     /// When true, the listing is of the groups the fleet runs, read at the deployed commit rather than on the branch.
@@ -51,7 +49,7 @@ fn repo_at(data_dir: &Path) -> Result<PathBuf, String> {
 
 // -- GET /api/worker-groups -------------------------------------------------
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkerGroupOut {
     pub id: String,
@@ -66,7 +64,7 @@ pub(crate) struct WorkerGroupOut {
     pub hue: Option<u16>,
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkerGroups {
     groups: Vec<WorkerGroupOut>,
@@ -108,8 +106,7 @@ fn next_hue(taken: &[u16]) -> u16 {
 /// `list_groups_in` and the commit the listing hands back for a later write to base itself on.
 fn resolve_branch_commit(repo: &Path, branch: &str) -> Result<String, Refusal> {
     if git::branch_exists(repo, branch)? {
-        git::branch_tip(repo, branch)
-            .ok_or_else(|| Refusal::not_found(format!("there is no branch {branch:?} to read")))
+        git::branch_tip(repo, branch).ok_or_else(|| Refusal::not_found(format!("Branch {branch:?} does not exist")))
     } else {
         git::main_head(repo).ok_or_else(|| Refusal::internal(format!("{} has no commit", git::MAIN_BRANCH)))
     }
@@ -234,7 +231,7 @@ fn held(groups: Vec<WorkerGroupOut>, access: &Access) -> Vec<WorkerGroupOut> {
 
 // -- POST /api/worker-groups ------------------------------------------------
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CreateWorkerGroupRequest {
     id: String,
@@ -378,7 +375,7 @@ fn create_group_in(
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct UpdateWorkerGroupRequest {
     name: String,
 }
@@ -466,16 +463,16 @@ fn delete_group_in(data_dir: &Path, branch: &str, base: Option<&str>, id: &str, 
 pub(crate) async fn delete_worker_group(
     Extension(actor): Extension<Actor>,
     axum::extract::Path(id): axum::extract::Path<String>,
-    Query(q): Query<WorkerGroupQuery>,
-    headers: HeaderMap,
+    Query(q): Query<BranchQuery>,
+    BaseCommit(base): BaseCommit,
 ) -> Envelope<Save> {
-    let (branch, base) = (q.name().to_string(), api::config::base_commit(&headers));
+    let branch = q.name().to_string();
     blocking_answer(move || delete_group_in(&leader_data_dir(), &branch, base.as_deref(), &id, &actor)).await
 }
 
 // -- PUT /api/worker-groups/{id}/hue -----------------------------------------
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct SetGroupHueRequest {
     hue: u16,
 }
@@ -498,22 +495,22 @@ pub(crate) async fn set_group_hue(
 pub(crate) async fn update_worker_group(
     Extension(actor): Extension<Actor>,
     axum::extract::Path(id): axum::extract::Path<String>,
-    Query(q): Query<WorkerGroupQuery>,
-    headers: HeaderMap,
+    Query(q): Query<BranchQuery>,
+    BaseCommit(base): BaseCommit,
     Json(req): Json<UpdateWorkerGroupRequest>,
 ) -> Envelope<Save> {
-    let (branch, base) = (q.name().to_string(), api::config::base_commit(&headers));
+    let branch = q.name().to_string();
     blocking_answer(move || update_group_in(&leader_data_dir(), &branch, base.as_deref(), &id, req, &actor)).await
 }
 
 pub(crate) async fn create_worker_group(
     axum::extract::State(state): axum::extract::State<AppState>,
     Extension(actor): Extension<Actor>,
-    Query(q): Query<WorkerGroupQuery>,
-    headers: HeaderMap,
+    Query(q): Query<BranchQuery>,
+    BaseCommit(base): BaseCommit,
     Json(req): Json<CreateWorkerGroupRequest>,
 ) -> Envelope<Save> {
-    let (branch, base) = (q.name().to_string(), api::config::base_commit(&headers));
+    let branch = q.name().to_string();
     let store = state.store.clone();
     blocking_answer(move || {
         create_group_in(
