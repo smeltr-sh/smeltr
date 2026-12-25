@@ -39,6 +39,8 @@ pub struct ObjectConnections {
     pub drawn_in: Vec<String>,
     /// Whether any destination in `downstream` is an Iceberg one.
     iceberg: bool,
+    /// Whether any destination in `downstream` is a Delta one.
+    delta: bool,
     /// Whether any destination in `downstream` creates Elasticsearch data streams.
     data_streams: bool,
 }
@@ -48,7 +50,7 @@ pub struct ObjectConnections {
 pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Object) -> ObjectConnections {
     let (mut upstream, mut downstream) = (BTreeSet::new(), BTreeSet::new());
     let (mut running, mut drawn_in) = (Vec::new(), Vec::new());
-    let (mut iceberg, mut data_streams) = (false, false);
+    let (mut iceberg, mut delta, mut data_streams) = (false, false, false);
     for group in groups {
         let file = merged_file(shared, &group.raw, &group.id);
         let links = Links::of(&file);
@@ -65,6 +67,7 @@ pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Obje
         for d in &file.destinations {
             if found.downstream.contains(&Object::new(Kind::Destination, &d.id)) {
                 iceberg |= matches!(d.kind, DestinationKindDto::Iceberg(_));
+                delta |= matches!(d.kind, DestinationKindDto::Delta(_));
                 data_streams |= matches!(&d.kind, DestinationKindDto::Elasticsearch(e) if e.auto_create);
             }
         }
@@ -86,6 +89,7 @@ pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Obje
         groups: running,
         drawn_in,
         iceberg,
+        delta,
         data_streams,
     }
 }
@@ -181,21 +185,28 @@ mod tests {
     }
 
     #[test]
-    fn a_pipeline_reaches_iceberg_where_any_group_routes_it_there() {
-        let (shared, mut groups) = fleet();
+    fn a_pipeline_reaches_iceberg_or_delta_where_any_group_routes_it_there() {
         let normalize = Object::new(Kind::Pipeline, "normalize");
-        assert!(!of(&shared, &groups, &normalize).iceberg);
-        let tables = json!({"id": "tables", "type": "iceberg", "catalog": "https://catalog.example/api",
+        let iceberg = json!({"id": "tables", "type": "iceberg", "catalog": "https://catalog.example/api",
             "namespace": "logs", "table": "events"});
-        groups.push(group("idle", json!({"version": 1, "destinations": [tables]})));
-        assert!(!of(&shared, &groups, &normalize).iceberg);
-        groups.push(group(
-            "lab",
-            json!({"version": 1, "destinations": [tables],
-            "sources": [{"id": "fw", "type": "kafka", "brokers": "b:9092", "topics": ["fw"], "groupId": "g"}],
-            "routes": [{"id": "r", "source": "fw", "pipeline": "normalize", "deliver": [{"to": ["tables"]}]}]}),
-        ));
-        assert!(of(&shared, &groups, &normalize).iceberg);
+        let delta = json!({"id": "tables", "type": "delta", "location": "s3://lake/events", "region": "us-east-1"});
+        for (tables, reached) in [(iceberg, (true, false)), (delta, (false, true))] {
+            let (shared, mut groups) = fleet();
+            let reaches = |groups: &[_]| {
+                let found = of(&shared, groups, &normalize);
+                (found.iceberg, found.delta)
+            };
+            assert_eq!(reaches(&groups), (false, false));
+            groups.push(group("idle", json!({"version": 1, "destinations": [tables]})));
+            assert_eq!(reaches(&groups), (false, false));
+            groups.push(group(
+                "lab",
+                json!({"version": 1, "destinations": [tables],
+                "sources": [{"id": "fw", "type": "kafka", "brokers": "b:9092", "topics": ["fw"], "groupId": "g"}],
+                "routes": [{"id": "r", "source": "fw", "pipeline": "normalize", "deliver": [{"to": ["tables"]}]}]}),
+            ));
+            assert_eq!(reaches(&groups), reached);
+        }
     }
 
     #[test]
