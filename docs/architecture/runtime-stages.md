@@ -231,16 +231,15 @@ unit too large for its account goes in parts that fit; a record too large alone
 meets the `Unprocessable` answer.
 
 A source or destination that is down gives back what it borrowed once another
-account's claim waits on its bank, and keeps its reserve. So an outage never
-stops another source or destination for good. The exception is what a
-receiver's open connections have read and not yet queued: they keep it. A
+that is not down is refused room in the same bank or has a claim waiting there,
+and it keeps its reserve. So an outage never stops another source or destination
+for good. The exception is what a receiver's open connections have read and not yet queued: they keep it. A
 source is down while it is blocked by a destination that is down, or by records
 that a route holds or a destination refused. A source that waits for a slow
 destination keeps what it has, because that wait ends. A destination is down
 once it has failed or throttled, and taken no records, for its stall threshold.
 Its queue then stays within its reserve. An empty queue still takes one
-delivery unit, whatever its size, to try the destination. A queue makes a claim
-once a batch has waited the stall threshold for room. Records that a
+delivery unit, whatever its size, to try the destination. Records that a
 destination has refused and kept for its stall threshold are given up too.
 
 What happens to records given up depends on who else has them:

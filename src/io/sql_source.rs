@@ -1297,8 +1297,8 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
         self.reads.waiting()
     }
 
-    fn wanted(&self) -> bool {
-        self.account.wanted()
+    fn wanted(&self, down: bool) -> bool {
+        self.account.wanted(down)
     }
 
     fn held_bytes(&self) -> Option<u64> {

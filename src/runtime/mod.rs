@@ -320,8 +320,6 @@ struct Salvage {
     rows: Vec<OwnedRecord>,
     /// The DLQs that have not taken them yet.
     left: Vec<DestId>,
-    /// When they were refused.
-    since: std::time::Instant,
 }
 
 /// One source's side of transform: the facts every batch of its records is run against, and what is parked waiting to
@@ -388,7 +386,7 @@ impl Lane {
     /// and so does everything behind it. A batch too large for it is taken, to be handed over in parts.
     fn take_parked(
         &self,
-        take_room: impl Fn(&Waiting, &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge>,
+        take_room: impl Fn(DestId, &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge>,
     ) -> ParkedTake {
         let mut parked = self.parked.lock();
         let Some(front) = parked.retry.front() else {
@@ -398,7 +396,7 @@ impl Lane {
             return ParkedTake::Held;
         }
         let room = match front.waiting {
-            Some(w) => match take_room(&w, front.waiting_rows(&w)) {
+            Some(w) => match take_room(w.dest, front.waiting_rows(&w)) {
                 Ok(None) => return ParkedTake::Waiting(w),
                 Ok(Some(grant)) => Some(Room { bytes: w.bytes, grant }),
                 Err(TooLarge { .. }) => None,

@@ -588,8 +588,8 @@ impl Source for DeployedSource {
         !paused && self.inner.as_mut().is_some_and(|s| s.stop_taking())
     }
 
-    fn wanted(&self) -> bool {
-        self.inner.as_ref().is_some_and(|s| s.wanted())
+    fn wanted(&self, down: bool) -> bool {
+        self.inner.as_ref().is_some_and(|s| s.wanted(down))
     }
 
     fn give_back(&mut self) -> Result<GivenBack, IoError> {

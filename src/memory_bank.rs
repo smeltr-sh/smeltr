@@ -30,17 +30,22 @@
 //!    it still lacks is free, then holds that room. Claims are served oldest first, each whole. While a claim waits,
 //!    only the oldest claim borrows.
 //! 6. A grant of more than its account's reserve and all it may borrow could never fit, and is [`TooLarge`].
-//! 7. An account whose source or destination is down gives back what it borrowed while another account's claim waits
-//!    ([`MemoryAccount::wanted`]).
+//! 7. An account whose source or destination is down gives back what it borrowed once an account that is not down is
+//!    refused room or has a claim waiting ([`MemoryAccount::wanted`]).
 //!
 //! A [`MemoryGrant`] never holds the turn. It keeps what it took until it is dropped.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
 use crate::sync::Mutex;
+
+/// How long after an account was refused room it still wants it: longer than a destination that is down waits between
+/// attempts.
+const WANTED_FOR: Duration = Duration::from_secs(10);
 
 /// One stage's memory, shared by the accounts opened on it.
 pub struct MemoryBank {
@@ -76,6 +81,10 @@ struct AccountState {
     turn: Option<u64>,
     /// How many of the account's claims wait.
     claims: usize,
+    /// When it was last refused room to borrow.
+    refused: Option<Instant>,
+    /// Its source or destination is down, so no other account gives back memory for it.
+    down: bool,
 }
 
 impl AccountState {
@@ -274,22 +283,6 @@ impl MemoryAccount {
         Ok(grant.take(bytes, None)?.then_some(grant))
     }
 
-    /// [`try_take`](Self::try_take), waiting in line as `claim`, when there is one, for what it had no room for.
-    pub(crate) fn take_or_claim(
-        self: &Arc<Self>,
-        claim: Option<&mut Claim>,
-        bytes: usize,
-    ) -> Result<Option<MemoryGrant>, TooLarge> {
-        if let Some(grant) = self.try_take(bytes)? {
-            return Ok(Some(grant));
-        }
-        let Some(claim) = claim else {
-            return Ok(None);
-        };
-        let filled = claim.try_fill(bytes)?;
-        Ok(filled.then(|| std::mem::replace(&mut claim.room, self.grant())))
-    }
-
     /// A grant of nothing yet, which takes its bytes whole.
     pub(crate) fn grant(self: &Arc<Self>) -> MemoryGrant {
         MemoryGrant {
@@ -351,11 +344,16 @@ impl MemoryAccount {
         self.bank.freed.notified()
     }
 
-    /// Whether it holds borrowed bytes while another account's claim waits: what it borrowed is what the claim needs.
-    pub(crate) fn wanted(&self) -> bool {
-        let state = self.bank.state.lock();
+    /// Whether it holds borrowed bytes that another account wants: one that is not down, and has a claim waiting or was
+    /// just refused room. `down` is whether this account's source or destination is down now.
+    pub(crate) fn wanted(&self, down: bool) -> bool {
+        let mut state = self.bank.state.lock();
+        state.change(self.id, |a| a.down = down);
         state.accounts.get(&self.id).is_some_and(|a| a.borrowed > 0)
-            && state.claims.values().any(|&(account, _)| account != self.id)
+            && (state.accounts.iter()).any(|(&id, a)| {
+                let refused = a.refused.is_some_and(|at| at.elapsed() < WANTED_FOR);
+                id != self.id && !a.down && (a.claims > 0 || refused)
+            })
     }
 
     /// What its grants hold now.
@@ -433,6 +431,7 @@ impl MemoryGrant {
             let held = state.accounts.get(&account).map_or(0, |a| a.borrowed);
             let within_share = held + borrowed <= state.equal_part(account, bank.capacity);
             if !state.claims.is_empty() || !within_share || !state.free(borrowed, bank.capacity) {
+                state.change(account, |a| a.refused = Some(Instant::now()));
                 return Ok(false);
             }
         }
@@ -1057,26 +1056,28 @@ mod tests {
         assert_eq!(taken.expect("woken").expect("joined"), Ok(5));
     }
 
-    /// Only an account that borrowed keeps a claim waiting, and never its own.
+    /// Only an account that borrowed keeps another out, and only one that is not down is given anything back.
     #[test]
-    fn an_account_is_wanted_while_it_borrows_and_anothers_claim_waits() {
+    fn an_account_is_wanted_while_it_borrows_and_another_is_refused_or_waits() {
         let bank = MemoryBank::new(2 + 10);
-        let (borrower, reserved, waiter) = (bank.open(0), bank.open(2), bank.open(0));
+        let (borrower, reserved, other) = (bank.open(0), bank.open(2), bank.open(0));
         let held = borrower.try_take(10).unwrap().unwrap();
         let _of_reserve = reserved.try_take(2).unwrap().unwrap();
-        assert!(!borrower.wanted(), "nobody waits");
-        let mut claim = waiter.claim();
-        assert!(waiter.take_or_claim(Some(&mut claim), 4).unwrap().is_none());
-        assert!(borrower.wanted());
-        assert!(!reserved.wanted(), "it borrowed nothing");
-        assert!(!waiter.wanted(), "the claim is its own");
+        assert!(!borrower.wanted(true), "nobody was refused");
+        assert!(other.try_take(4).unwrap().is_none());
+        assert!(borrower.wanted(true));
+        assert!(!reserved.wanted(true), "it borrowed nothing");
+        assert!(!other.wanted(true), "it was the one refused");
+        assert!(!borrower.wanted(true), "and it is down itself");
+        assert!(!other.wanted(false));
+        assert!(borrower.wanted(true));
+        let long_ago = Instant::now().checked_sub(WANTED_FOR).expect("the clock reaches back");
+        bank.state.lock().change(other.id, |a| a.refused = Some(long_ago));
+        assert!(!borrower.wanted(true), "it has not asked again since");
+        let mut claim = other.claim();
+        assert!(!claim.try_fill(4).unwrap());
+        assert!(borrower.wanted(true), "a claim wants its room until it is filled");
         drop(held);
-        assert!(!borrower.wanted(), "it gave everything back");
-        let room = waiter
-            .take_or_claim(Some(&mut claim), 4)
-            .unwrap()
-            .expect("room for the claim");
-        assert_eq!((room.bytes(), waiter.held()), (4, 4), "the claim's room is the grant's");
-        assert!(waiter.take_or_claim(None, 7).unwrap().is_none());
+        assert!(!borrower.wanted(true), "it gave everything back");
     }
 }

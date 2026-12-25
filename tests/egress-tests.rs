@@ -57,7 +57,7 @@ impl Handle {
         &self,
         rows: &[OwnedRecord],
     ) -> Result<Option<smeltr::memory_bank::MemoryGrant>, smeltr::memory_bank::TooLarge> {
-        self.egress.try_take(rows, Duration::ZERO)
+        self.egress.try_take(rows)
     }
 
     /// Everything that came back since the last look, sorted into completions and blocks for held refusals.
@@ -2017,8 +2017,8 @@ fn a_delivery_unit_answered_before_its_send_returns_is_answered_once() {
     assert!(completions_within(&mut h, SETTLED).is_empty(), "each answered once");
 }
 
-/// A destination that is down gives back what it borrowed once another destination has waited out its stall threshold
-/// for room, and keeps what its reserve holds. Until then it keeps all of it.
+/// A destination that is down gives back what it borrowed once another destination is refused room, and keeps what its
+/// reserve holds. Until then it keeps all of it.
 #[test]
 fn a_down_destination_gives_back_what_another_waits_for() {
     const STALL_AFTER: Duration = Duration::from_millis(200);
@@ -2049,17 +2049,17 @@ fn a_down_destination_gives_back_what_another_waits_for() {
         .collect();
     std::thread::sleep(STALL_AFTER * 2);
     assert!(
-        to_up.try_take(&wants).unwrap().is_none(),
-        "the down one borrowed the bank"
+        !to_down.acks.drain().iter().any(|r| matches!(r, Report::GivenUp { .. })),
+        "nobody was refused room"
     );
     assert!(
-        !to_down.acks.drain().iter().any(|r| matches!(r, Report::GivenUp { .. })),
-        "nobody has waited long enough to claim"
+        to_up.try_take(&wants).unwrap().is_none(),
+        "the down one borrowed the bank"
     );
 
     let mut given_up = Vec::new();
     wait_until("the healthy destination to have room", timeout(), || {
-        let room = to_up.egress.try_take(&wants, STALL_AFTER).unwrap();
+        let room = to_up.egress.try_take(&wants).unwrap();
         given_up.extend(to_down.acks.drain().into_iter().filter_map(|r| match r {
             Report::GivenUp { batch, rows } => Some((batch, rows)),
             _ => None,
@@ -2110,7 +2110,7 @@ fn a_destination_that_throttles_everything_gives_back_what_another_waits_for() {
         .map(|_| OwnedRecord::from(&OutgoingRecord::new(&[1; ROW])))
         .collect();
     wait_until("the other destination to have room", timeout(), || {
-        to_up.egress.try_take(&wants, STALL_AFTER).unwrap().is_some()
+        to_up.egress.try_take(&wants).unwrap().is_some()
     });
     let given_up = to_throttled.acks.drain().into_iter();
     assert!(given_up.filter(|r| matches!(r, Report::GivenUp { .. })).count() > 0);

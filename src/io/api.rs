@@ -675,8 +675,8 @@ impl<A: Api, F: Fetch> Source for Poller<A, F> {
         self.reads.waiting()
     }
 
-    fn wanted(&self) -> bool {
-        self.account.wanted()
+    fn wanted(&self, down: bool) -> bool {
+        self.account.wanted(down)
     }
 
     /// The page being handed out, which is held whole until its last record goes, and the record it held back.

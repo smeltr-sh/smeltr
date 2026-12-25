@@ -20,7 +20,7 @@
 //!    reports to the reader, and hands over again what was not delivered.
 //!
 //! Retry belongs here. A delivery unit is kept until its batch is acknowledged, or given up for the memory it holds
-//! ([`give_up_for_a_claim`]), and handed over again from here on a delivery failure; a reader carries offsets and
+//! ([`give_up_borrowed`]), and handed over again from here on a delivery failure; a reader carries offsets and
 //! nothing else, and feels an outage only through the budget filling.
 //!
 //! A full budget never holds the thread asking it for room. It is refused at once, the batch stays parked on its lane,
@@ -48,7 +48,7 @@ use std::time::{Duration, Instant};
 
 use crate::core::id::DestId;
 use crate::io::{BatchCompletion, BatchId, Destination, IoError, Opener, OwnedRecord, Rejection, Unsent};
-use crate::memory_bank::{Claim, MemoryAccount, MemoryGrant, TooLarge};
+use crate::memory_bank::{MemoryAccount, MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
 use crate::runtime::handoff::{BlockCause, Ready, Report, Reports, Returned};
 use crate::runtime::refusals::{RefusalRing, report_rejections};
@@ -178,8 +178,6 @@ struct Queue {
     stall_after: Duration,
     /// The stall the destination is in, `None` while it takes records.
     stall: Mutex<Option<Stall>>,
-    /// The queue's place in its bank's line, once a batch has waited out `stall_after` for the bank's room.
-    claim: Mutex<Option<Claim>>,
     /// `work` waits under this lock.
     phase: Mutex<Phase>,
     /// Locked before `phase` wherever both are held.
@@ -238,7 +236,6 @@ impl Queue {
         Queue {
             stall_after,
             stall: Mutex::new(None),
-            claim: Mutex::new(None),
             phase: Mutex::new(Phase::Running),
             ledger: Mutex::new(Ledger::default()),
             opened: OnceLock::new(),
@@ -289,9 +286,8 @@ impl Queue {
     /// closed queue needs no room: it gives an empty grant, so the hand-over reaches the refusal that says so.
     /// `TooLarge` is a delivery unit its account could never hold, in the bytes of its rows.
     ///
-    /// Rows that have `waited` for the stall threshold wait on with a claim, so the bank's other queues make room for
-    /// them. A queue whose destination is down makes no claim, and its reserve is its budget.
-    fn try_take(&self, rows: &[OwnedRecord], waited: Duration) -> Result<Option<MemoryGrant>, TooLarge> {
+    /// While the destination is down, the queue's reserve is its budget.
+    fn try_take(&self, rows: &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge> {
         let account = &self.account;
         if self.opened.get().is_none() {
             return Ok((self.phase() == Phase::Closed).then(|| account.grant()));
@@ -317,28 +313,18 @@ impl Queue {
             return Ok(Some(account.grant()));
         }
         let held = self.units_held();
-        let down = self.is_down();
-        let budget = match down {
+        let budget = match self.is_down() {
             true => self.budget().min(account.reserve()),
             false => self.budget(),
         };
         let over = held > 0 && held + charged > budget;
-        let mut claim = self.claim.lock();
-        if down || over {
-            *claim = None;
-        } else if waited >= self.stall_after {
-            claim.get_or_insert_with(|| account.claim());
-        }
         let taken = match over {
             true => Ok(None),
-            false => account.take_or_claim(claim.as_mut(), charged).map_err(|e| TooLarge {
+            false => account.try_take(charged).map_err(|e| TooLarge {
                 bytes,
                 most: in_rows(e.most),
             }),
         };
-        if !matches!(taken, Ok(None)) {
-            *claim = None;
-        }
         if matches!(taken, Ok(None)) {
             self.denied.store(true, Ordering::Relaxed);
         }
@@ -382,14 +368,8 @@ impl Queue {
         let kept = self
             .charged(keep, crate::io::held_bytes(keep))
             .min(delivery_unit.grant.bytes());
-        drop(delivery_unit.grant.split(delivery_unit.grant.bytes() - kept));
-        // Into the reserve when it fits there, so what is kept for a long time borrows no more than it
-        // must.
-        if let Ok(Some(room)) = self.account.try_take(kept)
-            && !room.borrows()
-        {
-            delivery_unit.grant = room;
-        }
+        // The kept bytes take the reserve first, so rows kept for a long time borrow no more than they must.
+        delivery_unit.grant = delivery_unit.grant.split(kept);
         self.wake_for_room();
     }
 
@@ -636,7 +616,7 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
         if phase != before {
             destination.finish();
         }
-        give_up_for_a_claim(queue, name, &mut again);
+        give_up_borrowed(queue, name, &mut again);
         let (mut failed_sends, waits) = {
             let mut ledger = queue.ledger.lock();
             if ledger.pacer.is_none()
@@ -1028,14 +1008,14 @@ fn take_back_all(queue: &Queue, ledger: &mut Ledger, again: &mut Vec<(Instant, D
     }
 }
 
-/// Gives up the delivery units of `again` that hold borrowed memory, once another queue's claim waits for it: every one
-/// while the destination is down, and otherwise those it has refused for its stall threshold. Each one's reader has its
-/// source read it again. What a stopping queue holds goes when it stops.
-fn give_up_for_a_claim(queue: &Queue, name: &str, again: &mut Vec<(Instant, DeliveryUnit)>) {
-    if !queue.account.wanted() || queue.phase() != Phase::Running {
+/// Gives up the delivery units of `again` that hold borrowed memory, once another queue wants it: every one while the
+/// destination is down, and otherwise those that the destination has refused for its stall threshold. Each one's reader
+/// has its source read it again. A stopping queue gives back what it holds when it stops.
+fn give_up_borrowed(queue: &Queue, name: &str, again: &mut Vec<(Instant, DeliveryUnit)>) {
+    let down = queue.is_down();
+    if !queue.account.wanted(down) || queue.phase() != Phase::Running {
         return;
     }
-    let down = queue.is_down();
     let refused = |u: &DeliveryUnit| u.held.as_ref().is_some_and(|h| h.since.elapsed() >= queue.stall_after);
     let mut given_up = 0;
     for (_, unit) in again.extract_if(.., |(_, u)| u.grant.borrows() && (down || refused(u))) {
@@ -1281,9 +1261,9 @@ pub struct EgressHandle {
 impl EgressHandle {
     /// Room for a delivery unit of `rows`, with what sending them holds, taken now, or `None` while there is none: the
     /// rows wait for room, which is asked for again once it is given back. `TooLarge` is a delivery unit that could
-    /// never fit: the caller hands it over in parts that do. `waited` is how long the rows have waited for it.
-    pub fn try_take(&self, rows: &[OwnedRecord], waited: Duration) -> Result<Option<MemoryGrant>, TooLarge> {
-        self.queue.try_take(rows, waited)
+    /// never fit: the caller hands it over in parts that do.
+    pub fn try_take(&self, rows: &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge> {
+        self.queue.try_take(rows)
     }
 
     /// Hand `batch`'s rows, with the room taken for them, to the destination as one delivery unit whose answer goes to
@@ -1360,7 +1340,7 @@ mod tests {
     fn delivery_unit(queue: &Queue, bytes: usize) -> DeliveryUnit {
         let rows = rows(bytes);
         let grant = queue
-            .try_take(&rows, Duration::ZERO)
+            .try_take(&rows)
             .expect("it fits the account")
             .expect("there is room");
         DeliveryUnit {
@@ -1413,15 +1393,12 @@ mod tests {
         while ready.next(Duration::ZERO).is_some() {}
         let queue = Queue::new(100, STALL_AFTER, MemoryBank::new(100).open(100));
         *queue.pool.lock() = Some(ready.clone());
-        assert!(
-            matches!(queue.try_take(&rows(1), Duration::ZERO), Ok(None)),
-            "it has not opened"
-        );
+        assert!(matches!(queue.try_take(&rows(1)), Ok(None)), "it has not opened");
         waiting.wait_for_room();
 
         queue.open(fake());
         assert_eq!(ready.next(Duration::ZERO), Some(waiting.lane()));
-        assert!(matches!(queue.try_take(&rows(1), Duration::ZERO), Ok(Some(_))));
+        assert!(matches!(queue.try_take(&rows(1)), Ok(Some(_))));
     }
 
     /// Take room for a delivery unit of `bytes` and keep it, as one handed over and not yet answered.
@@ -1448,7 +1425,7 @@ mod tests {
     }
 
     fn room(queue: &Queue, bytes: usize) -> bool {
-        matches!(queue.try_take(&rows(bytes), Duration::ZERO), Ok(Some(_)))
+        matches!(queue.try_take(&rows(bytes)), Ok(Some(_)))
     }
 
     #[test]
@@ -1520,17 +1497,14 @@ mod tests {
         let queue = queue(100, &MemoryBank::new(100), 100);
         let _ = queue.paced.set(4);
         queue.set_budget(4);
-        let first = queue
-            .try_take(&rows(4), Duration::ZERO)
-            .unwrap()
-            .expect("an empty queue has room");
+        let first = queue.try_take(&rows(4)).unwrap().expect("an empty queue has room");
         assert!(
-            queue.try_take(&rows(4), Duration::ZERO).unwrap().is_none(),
+            queue.try_take(&rows(4)).unwrap().is_none(),
             "the first is not queued yet, but holds the budget"
         );
         drop(first);
         assert!(
-            queue.try_take(&rows(4), Duration::ZERO).unwrap().is_some(),
+            queue.try_take(&rows(4)).unwrap().is_some(),
             "dropped, it gave the budget back"
         );
     }
@@ -1595,7 +1569,7 @@ mod tests {
         let mut queue = queue(100, &bank, 4);
         queue.opened.get_mut().expect("it opened").sending = Some(Arc::new(crate::io::held_bytes));
         assert_eq!(
-            queue.try_take(&rows(3), Duration::ZERO).map(|g| g.is_some()),
+            queue.try_take(&rows(3)).map(|g| g.is_some()),
             Err(TooLarge { bytes: 3, most: 2 }),
             "its 3 bytes and the 3 that sending them holds are more than the account's 5"
         );
@@ -1637,13 +1611,13 @@ mod tests {
         let bank = MemoryBank::new(4 + 6);
         let queue = queue(100, &bank, 4);
         assert_eq!(
-            queue.try_take(&rows(11), Duration::ZERO).map(|g| g.is_some()),
+            queue.try_take(&rows(11)).map(|g| g.is_some()),
             Err(TooLarge { bytes: 11, most: 10 }),
             "more than its reserve and all it may borrow"
         );
         queued(&queue, 5);
         assert_eq!(
-            queue.try_take(&rows(11), Duration::ZERO).map(|g| g.is_some()),
+            queue.try_take(&rows(11)).map(|g| g.is_some()),
             Err(TooLarge { bytes: 11, most: 10 }),
             "too large whatever is held"
         );
@@ -1658,7 +1632,7 @@ mod tests {
         let _sender = account.try_take(6).unwrap().expect("room for a sender");
         let queue = opened(100, account, Box::new(Senders(6)));
         assert_eq!(
-            queue.try_take(&rows(15), Duration::ZERO).map(|g| g.is_some()),
+            queue.try_take(&rows(15)).map(|g| g.is_some()),
             Err(TooLarge { bytes: 15, most: 14 }),
             "the sender's 6 is never there for a unit"
         );
@@ -1715,10 +1689,9 @@ mod tests {
         *queue.stall.lock() = Some(Stall { since, logged: None });
     }
 
-    /// A queue that is down borrows nothing past its reserve and makes no claim, but an empty one still takes one
-    /// delivery unit, so that the destination is tried.
+    /// A queue that is down borrows nothing past its reserve.
     #[test]
-    fn a_down_queue_keeps_to_its_reserve_and_makes_no_claim() {
+    fn a_down_queue_keeps_to_its_reserve() {
         let bank = MemoryBank::new(4 + 20);
         let queue = queue(100, &bank, 4);
         assert!(!queue.is_down());
@@ -1726,34 +1699,11 @@ mod tests {
         assert!(queue.is_down());
         queued(&queue, 8);
         assert!(!room(&queue, 1), "past its reserve");
-        assert!(queue.try_take(&rows(1), STALL_AFTER).unwrap().is_none());
-        assert!(queue.claim.lock().is_none());
         *queue.stall.lock() = None;
         assert!(room(&queue, 1), "it borrows again once the destination is up");
     }
 
-    /// A claim waits in line only while a wait has become a stall and the bank is what has no room.
-    #[test]
-    fn a_queue_claims_room_only_for_rows_that_waited_out_a_stall() {
-        let bank = MemoryBank::new(20);
-        let (busy, waiting) = (queue(100, &bank, 0), queue(8, &bank, 0));
-        queued(&busy, 20);
-        assert!(!room(&waiting, 4));
-        assert!(!busy.account.wanted(), "a wait that is no stall claims nothing");
-        assert!(waiting.try_take(&rows(4), STALL_AFTER).unwrap().is_none());
-        assert!(busy.account.wanted());
-        acknowledge(&busy);
-        let first = waiting
-            .try_take(&rows(4), STALL_AFTER)
-            .unwrap()
-            .expect("the claim's room");
-        assert!(waiting.claim.lock().is_none(), "a claim filled leaves the line");
-        assert!(waiting.try_take(&rows(6), STALL_AFTER).unwrap().is_none());
-        assert!(waiting.claim.lock().is_none(), "its own budget is what is full");
-        drop(first);
-    }
-
-    /// What a destination refused and keeps is given up for a claim once it has been refused for the stall threshold,
+    /// What a destination refused and keeps is given up for another queue once it has been refused for the stall threshold,
     /// though the destination is up. What only failed to send stays.
     #[test]
     fn refused_rows_are_given_up_once_refused_for_the_stall_threshold() {
@@ -1775,26 +1725,26 @@ mod tests {
             refused(Instant::now()),
             (Instant::now(), delivery_unit(&refusing, 5)),
         ];
-        give_up_for_a_claim(&refusing, "d", &mut again);
-        assert_eq!(again.len(), 3, "nobody waits");
-        assert!(waiting.try_take(&rows(10), STALL_AFTER).unwrap().is_none());
-        give_up_for_a_claim(&refusing, "d", &mut again);
+        give_up_borrowed(&refusing, "d", &mut again);
+        assert_eq!(again.len(), 3, "nobody was refused");
+        assert!(waiting.try_take(&rows(10)).unwrap().is_none());
+        give_up_borrowed(&refusing, "d", &mut again);
         assert_eq!(again.len(), 2);
         assert_eq!(refusing.account.held(), 10);
-        assert!(waiting.try_take(&rows(10), STALL_AFTER).unwrap().is_some());
+        assert!(waiting.try_take(&rows(10)).unwrap().is_some());
     }
 
-    /// Rows kept of a delivery unit that borrowed move into the reserve once they fit there, so no claim waits on them.
+    /// Rows kept of a delivery unit that borrowed keep its part of the reserve, so no other queue wants them.
     #[test]
-    fn rows_kept_move_into_the_reserve_when_they_fit() {
+    fn rows_kept_of_a_delivery_unit_keep_its_reserve() {
         let bank = MemoryBank::new(4 + 20);
         let (keeping, waiting) = (queue(100, &bank, 4), queue(100, &bank, 0));
         let mut unit = delivery_unit(&keeping, 24);
-        assert!(waiting.try_take(&rows(4), STALL_AFTER).unwrap().is_none());
-        assert!(keeping.account.wanted());
+        assert!(waiting.try_take(&rows(4)).unwrap().is_none());
+        assert!(keeping.account.wanted(true));
         keeping.release(&mut unit, &rows(4));
         assert_eq!(unit.grant.bytes(), 4);
         assert!(!unit.grant.borrows());
-        assert!(!keeping.account.wanted());
+        assert!(!keeping.account.wanted(true));
     }
 }

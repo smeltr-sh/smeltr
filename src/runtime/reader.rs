@@ -259,7 +259,7 @@ impl Reader {
         // destination takes them. A destination that is up makes room in time, so a source that waits for it keeps what
         // it has.
         let down = self.blocked && (self.block_cause > Some(BlockCause::Waiting) || (self.destination_down)());
-        if down && self.source.wanted() {
+        if self.source.wanted(down) && down {
             let answer = self.source.give_back()?;
             self.note_lost(answer);
         }
@@ -369,27 +369,26 @@ impl Reader {
         if let Some(gate) = &self.gate {
             gate.retire(done.len(), before - self.commits.bytes());
         }
-        // Never committed as done: a source that commits in order would move past what it has yet to read again.
-        let (given_up, done): (Vec<_>, Vec<_>) =
-            (done.into_iter()).partition(|batch| self.given_up.iter().any(|(given_up, _)| given_up == batch));
-        let result = (self.commit(&done))
-            .and_then(|()| self.read_again())
-            .and_then(|()| self.commit(&given_up));
+        // What is delivered commits first, so the source does not read it again.
+        let result = self.commit(&done).and_then(|()| self.read_again());
         if let Some(gate) = &self.gate {
             gate.set_waiting(self.source.waiting());
         }
         result
     }
 
-    /// Has the source read again what destinations gave up. On an error it is asked again on the next turn.
+    /// Has the source read again what destinations gave up. On an error it is asked again on the next turn. A batch
+    /// given up counts as done only once the source has let go of it. If it were committed before that, a source that
+    /// commits in order would move past what it has yet to read again.
     fn read_again(&mut self) -> Result<(), IoError> {
         if self.given_up.is_empty() {
             return Ok(());
         }
         let answer = self.source.read_again(&self.given_up)?;
-        self.given_up.clear();
+        for (batch, _) in std::mem::take(&mut self.given_up) {
+            self.commits.acknowledge(batch);
+        }
         self.note_lost(answer);
-        self.release_if_idle();
         Ok(())
     }
 
@@ -495,10 +494,7 @@ impl Reader {
                 Report::Serve => {}
                 Report::Unit { batch } => self.commits.unit(batch),
                 Report::Acked { batch } => self.commits.acknowledge(batch),
-                Report::GivenUp { batch, rows } => {
-                    self.commits.acknowledge(batch);
-                    self.given_up.push((batch, rows));
-                }
+                Report::GivenUp { batch, rows } => self.given_up.push((batch, rows)),
                 Report::Finished { batch } => self.commits.finish(batch),
                 Report::Block(cause, why) => self.enter_block(cause, &why),
                 // Transform having nothing left is necessary, not sufficient: only the tracker knows what is
@@ -1146,7 +1142,7 @@ mod tests {
             self.0.lock().push(Asked::Commit(done.to_vec()));
             Ok(())
         }
-        fn wanted(&self) -> bool {
+        fn wanted(&self, _down: bool) -> bool {
             true
         }
         fn give_back(&mut self) -> Result<GivenBack, IoError> {
@@ -1180,10 +1176,10 @@ mod tests {
         )
     }
 
-    /// A batch given up is never committed as done. Its source reads it again, asked until it does, and what that lost
-    /// is counted.
+    /// A batch given up is not committed before its source has read it again, which is asked until it does. What that
+    /// lost is counted.
     #[test]
-    fn a_batch_given_up_is_read_again_and_never_committed() {
+    fn a_batch_given_up_is_committed_only_once_it_is_read_again() {
         let (mut reader, asked, registry) = giving_reader(1);
         let (delivered, lost) = (reader.commits.next_id(), reader.commits.next_id());
         for batch in [delivered, lost] {
@@ -1203,7 +1199,11 @@ mod tests {
         reader.retire_and_commit().unwrap();
         assert_eq!(
             *asked.lock(),
-            [Asked::Commit(vec![delivered]), Asked::ReadAgain(vec![(lost, 3)]),]
+            [
+                Asked::Commit(vec![delivered]),
+                Asked::ReadAgain(vec![(lost, 3)]),
+                Asked::Commit(vec![lost])
+            ]
         );
         let dropped = registry
             .snapshot()

@@ -3699,7 +3699,7 @@ mod tests {
         let row = vec![OwnedRecord::from(&OutgoingRecord::new(&value))];
         mock.broker_down(1).unwrap();
         let mut handed = 0;
-        while let Some(room) = egress.try_take(&row, Duration::ZERO).unwrap() {
+        while let Some(room) = egress.try_take(&row).unwrap() {
             egress.send(handed, row.clone(), room, &to).unwrap();
             handed += 1;
             assert!(handed < 10_000, "the egress queue never filled");

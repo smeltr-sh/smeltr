@@ -846,8 +846,8 @@ impl Source for ReceiverSource {
         self.shared.full.swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn wanted(&self) -> bool {
-        self.shared.account.wanted()
+    fn wanted(&self, down: bool) -> bool {
+        self.shared.account.wanted(down)
     }
 
     fn give_back(&mut self) -> Result<super::GivenBack, IoError> {
@@ -3930,6 +3930,27 @@ mod tests {
         connection.hold(50).await.unwrap();
         let closed = tokio::time::timeout(Duration::from_secs(5), connection.hold(51)).await;
         assert!(matches!(closed, Ok(Err(Closed))), "it is closed at once");
+    }
+
+    /// A receiver that a down destination blocks gives back what it borrowed once a receiver that is not blocked is
+    /// refused room, though neither ever makes a claim.
+    #[test]
+    fn a_receiver_that_is_down_gives_back_what_another_receiver_is_refused() {
+        const BANK: usize = 1 << 20;
+        let bank = MemoryBank::new(BANK);
+        let (down, healthy) = (Shared::new(bank.open(0)), Shared::new(bank.open(0)));
+        let mut charge = down.account.growing_grant();
+        assert!(charge.try_grow(BANK).unwrap());
+        let (records, _) = records(1);
+        let admitted = down.admit(records, BANK, remote(), None, false, charge);
+        assert!(matches!(admitted, Admitted::Now));
+        assert!(!down.account.wanted(true), "nobody was refused");
+        let mut reading = healthy.account.growing_grant();
+        assert!(!reading.try_grow(BANK / 2).unwrap());
+        assert!(!healthy.account.wanted(false));
+        assert!(down.account.wanted(true));
+        assert_eq!(down.give_back(), 1, "its sender was answered on receipt");
+        assert!(reading.try_grow(BANK / 2).unwrap());
     }
 
     /// A connection that goes back to waiting on its sender holds only what it has allocated, and lets go of the

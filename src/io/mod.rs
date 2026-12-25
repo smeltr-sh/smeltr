@@ -496,9 +496,9 @@ pub trait Source: Send {
         false
     }
 
-    /// Whether it holds memory borrowed from the sources' bank that another source has a claim waiting for. The default
-    /// is no: a source that borrows none keeps nobody waiting.
-    fn wanted(&self) -> bool {
+    /// Whether it holds memory borrowed from the sources' bank that another source wants, asked on every turn. `down` is
+    /// whether this source is down now. The default is no: a source that borrows none keeps nobody waiting.
+    fn wanted(&self, _down: bool) -> bool {
         false
     }
 
