@@ -6,8 +6,9 @@
 //! 2. Each record comes out of a batch of all of them as it comes out alone.
 //! 3. The program rewritten to mean the same thing with a different layout -- its locals renamed, each write taken
 //!    through a `let`, a dead `let` before each statement, each step split where no local crosses, each call written
-//!    as a method, each step written as the code it lowers to -- gives the same records. A name resolved to the wrong
-//!    slot breaks this, where no assertion on the resolution path can see it.
+//!    as a method, each step written as the code it lowers to, each open object declared with its type -- gives the
+//!    same records. A name resolved to the wrong slot breaks this, where no assertion on the resolution path can see
+//!    it.
 //! 4. The program broken in one place -- a write of another type, an operator on an operand it does not take, a
 //!    condition that is not `bool`, a local declared twice in its block -- is refused.
 //!
@@ -22,7 +23,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 
 use serde_json::Value;
-use smeltr::core::buffer::BufferPool;
+use smeltr::core::buffer::{BufferPool, MemoryBudget, OverBudget};
 use smeltr::core::column::DataType;
 use smeltr::core::ctx::Ctx;
 use smeltr::core::error::{ErrorSink, ExceptionKind};
@@ -3065,7 +3066,8 @@ fn show(steps: &[Step]) -> String {
 /// The records a run of `plan` over `docs` gives, and whether a `while` in it stopped at its budget uncaught: a
 /// `catch` takes the errors it catches, and the records show none.
 fn records(plan: &Plan, docs: &[&str]) -> (Vec<Value>, bool) {
-    let mut pool = BufferPool::new();
+    // A loop that doubles a text would ask for all the machine's memory.
+    let mut pool = BufferPool::with_budget(MemoryBudget::new(1 << 30));
     let mut errors = ErrorSink::new();
     let mut batch = raw_batch(plan, docs, &mut pool);
     let out = {
@@ -3211,6 +3213,9 @@ fn check(seed: u64) -> Result<Option<BTreeSet<String>>, String> {
     for (what, mut style) in rewrites {
         style.rename_locals &= !reads_message;
         let rewritten = write(style);
+        if format!("{rewritten:?}") == format!("{source:?}") {
+            continue;
+        }
         let plan = compile(&with_table(rewritten.clone()), &SourceMeta::KAFKA).map_err(|e| {
             let e: Vec<String> = e.iter().map(|x| x.to_string()).collect();
             format!(
@@ -3282,6 +3287,7 @@ fn generated_pipelines_compile_or_refuse_and_mean_the_same_however_written() {
         }
         Ok(Ok(None)) => Ok(()),
         Ok(Err(why)) => Err(why),
+        Err(panic) if panic.is::<OverBudget>() => Ok(()),
         Err(_) => Err(format!(
             "it panics\n  {}",
             show(
