@@ -16,3 +16,21 @@ it('reads a click a fraction of a degree before the top as 0, since the leader t
   expect(wheel.getAttribute('aria-valuenow')).toBe('0');
   void unmount(page);
 });
+
+it('says the limit under a number that is off the wheel, until a color on it is picked', () => {
+  const page = mount(HueWheel, { target: document.body, props: { value: 90, label: 'east' } });
+  flushSync();
+  const degrees = document.querySelector<HTMLInputElement>('input')!;
+  degrees.value = '400';
+  degrees.dispatchEvent(new Event('input', { bubbles: true }));
+  flushSync();
+  expect(document.body.textContent).toContain('From 0 to 359.');
+
+  const wheel = document.querySelector<HTMLElement>('[role=slider]')!;
+  wheel.setPointerCapture = vi.fn();
+  wheel.dispatchEvent(new MouseEvent('pointerdown', { clientX: 100, clientY: 0, bubbles: true }));
+  flushSync();
+  expect(degrees.value).toBe('90');
+  expect(document.body.textContent).not.toContain('From 0 to 359.');
+  void unmount(page);
+});

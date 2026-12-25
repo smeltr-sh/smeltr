@@ -25,11 +25,7 @@ pub(crate) fn default_id(metadata: &TableMetadata) -> i32 {
 /// The table's sort order `id`, for files written with `schema`. It has no keys when the table's files are not sorted,
 /// or when Smeltr cannot sort them so, which is a warning that names `table`.
 pub(crate) fn order(metadata: &TableMetadata, id: i32, schema: &Schema, table: &str) -> SortOrder {
-    let keys = keys(metadata, id, schema).unwrap_or_else(|why| {
-        tracing::warn!(name: "files_not_sorted", target: "destinations", table, error = %why, "the table's sort order cannot be applied, so its files are written unsorted");
-        Arc::default()
-    });
-    SortOrder { id, keys }
+    SortOrder::declared(id, keys(metadata, id, schema), table)
 }
 
 /// Every sort order in the table's metadata.

@@ -929,11 +929,15 @@ fn random_request(rng: &mut Rng, settings: &Settings, cov: &mut Coverage) -> Sen
         // The receiver decompresses it, and transform decodes it: one that does not decode is one record that says so.
         match prometheus::decompressed_len(&body) {
             Ok(len) if body.len().saturating_add(len) > INBOX_BYTES => refused(413),
-            Ok(_) if prometheus::decompress(&body).is_ok() => Expected {
-                status: 202,
-                records: decode(&body, version.unwrap(), INBOX_BYTES).unwrap_or(1),
+            Ok(_) => match prometheus::decompress(&body) {
+                Ok(proto) if prometheus::taken(&proto, version.unwrap(), INBOX_BYTES).is_err() => refused(413),
+                Ok(_) => Expected {
+                    status: 202,
+                    records: decode(&body, version.unwrap(), INBOX_BYTES).unwrap_or(1),
+                },
+                Err(_) => refused(400),
             },
-            _ => refused(400),
+            Err(_) => refused(400),
         }
     };
     Sent {

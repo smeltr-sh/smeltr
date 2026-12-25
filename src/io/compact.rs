@@ -26,7 +26,7 @@ use crate::io::files::{PART_BYTES, Upload};
 use crate::io::objects::{self, Objects};
 use crate::io::parquet::{FileWriter, variant_group};
 use crate::io::parquet_variant;
-use crate::io::sort::Sorter;
+use crate::io::sort::{SortOrder, Sorter};
 use crate::io::table::{self, Batches, Maintenance};
 use crate::memory_bank::{MemoryAccount, MemoryGrant};
 
@@ -47,6 +47,16 @@ impl RowOrder {
         match self {
             RowOrder::Sorted => 1,
             RowOrder::AsWritten | RowOrder::Merged => 2,
+        }
+    }
+
+    /// The order a rewrite gives the rows of files of a table whose sort order is `order`, when the files are, or are not,
+    /// `in_order`.
+    pub(crate) fn of(order: &SortOrder, in_order: bool) -> RowOrder {
+        match order.applied() {
+            None => RowOrder::AsWritten,
+            Some(_) if in_order => RowOrder::Merged,
+            Some(_) => RowOrder::Sorted,
         }
     }
 }
@@ -523,8 +533,10 @@ pub(crate) struct Rewrite<'a> {
     pub(crate) beside: &'a Path,
     pub(crate) schema: &'a Arc<ArrowSchema>,
     pub(crate) by: &'a By,
-    /// The order every input is sorted in, to merge them; None to read them one after another.
-    pub(crate) sorter: Option<&'a Sorter>,
+    /// The table's sort order.
+    pub(crate) order: &'a SortOrder,
+    /// Whether every input is in `order` already, so that they are merged and not sorted.
+    pub(crate) in_order: bool,
     /// The table's target file size.
     pub(crate) target: u64,
     /// The sorted file cluster size the destination sets.
@@ -569,7 +581,18 @@ impl Rewrite<'_> {
         writer: impl Fn() -> FileWriter,
         added: impl Fn(RewrittenFile) -> Result<A, String>,
     ) -> Result<Rewritten<A>, String> {
-        let (mut opened, mut file_held) = match self.sorter {
+        let sorter = self.order.applied().map(|_| Sorter::new(self.order, self.schema));
+        let sorter = sorter.transpose()?.map(Arc::new);
+        // Inputs that are in order are merged, and the rows of any others are sorted as they are written.
+        let (merger, sorter) = match self.in_order {
+            true => (sorter, None),
+            false => (None, sorter),
+        };
+        let writer = || match &sorter {
+            Some(sorter) => writer().sorted_by(sorter.clone()),
+            None => writer(),
+        };
+        let (mut opened, mut file_held) = match merger {
             Some(_) => self.open(inputs.by_ref(), &writer())?,
             None => (Vec::new(), self.objects.memory.grant()),
         };
@@ -603,7 +626,7 @@ impl Rewrite<'_> {
             }
             Ok(())
         };
-        let (inputs, sorted) = match self.sorter {
+        let (inputs, sorted) = match &merger {
             Some(sorter) => {
                 let inputs = opened.len();
                 let next = |at: usize| {
@@ -1316,7 +1339,8 @@ mod tests {
             by: &By::Name {
                 initial: HashMap::new(),
             },
-            sorter: None,
+            order: &SortOrder::default(),
+            in_order: false,
             target: TARGET,
             sorted_file_cluster_bytes: None,
             subject: "lake",
@@ -1534,7 +1558,8 @@ mod tests {
             by: &By::Name {
                 initial: HashMap::new(),
             },
-            sorter: None,
+            order: &SortOrder::default(),
+            in_order: false,
             target: TARGET,
             sorted_file_cluster_bytes: None,
             subject: "lake",
@@ -1722,7 +1747,7 @@ mod tests {
     fn unsorted_files_are_sorted_into_several_without_their_deleted_rows_keeping_their_row_ids() {
         let objects = objects();
         let schema = Arc::new(ArrowSchema::new(vec![longs("v"), longs("row_id")]));
-        let sorter = Arc::new(Sorter::new(&crate::io::sort::tests::ascending(1, &["v"]), &schema).unwrap());
+        let order = crate::io::sort::tests::ascending(1, &["v"]);
         let mut rng = crate::fuzz::Rng::seeded(1);
         let mut expected = Vec::new();
         let rows = 50_000;
@@ -1755,7 +1780,7 @@ mod tests {
         };
         let writer = || {
             let codec = &crate::io::settings::Compression::Snappy.into();
-            FileWriter::of_table(schema.clone(), codec, &[], None, row_groups).sorted_by(sorter.clone())
+            FileWriter::of_table(schema.clone(), codec, &[], None, row_groups)
         };
         let by = By::Name {
             initial: HashMap::new(),
@@ -1766,7 +1791,8 @@ mod tests {
                 beside: &inputs[0].path,
                 schema: &schema,
                 by: &by,
-                sorter: None,
+                order: &order,
+                in_order: false,
                 target: TARGET,
                 sorted_file_cluster_bytes: None,
                 subject: "lake",
@@ -1803,7 +1829,7 @@ mod tests {
         let mut rng = crate::fuzz::Rng::seeded(1);
         let v: Int64Array = (0..rows).map(|_| rng.next_u64() as i64).collect();
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(v)]).unwrap();
-        let sorter = Arc::new(Sorter::new(&crate::io::sort::tests::ascending(1, &["v"]), &schema).unwrap());
+        let order = crate::io::sort::tests::ascending(1, &["v"]);
         let files = |mib: usize| {
             let objects = Objects {
                 memory: crate::memory_bank::MemoryBank::new(mib << 20).open(0),
@@ -1817,14 +1843,14 @@ mod tests {
                 by: &By::Name {
                     initial: HashMap::new(),
                 },
-                sorter: None,
+                order: &order,
+                in_order: false,
                 target: TARGET,
                 sorted_file_cluster_bytes: None,
                 subject: "lake",
             };
             let codec = &crate::io::settings::Compression::Snappy.into();
-            let writer =
-                || FileWriter::of_table(schema.clone(), codec, &[], None, ROW_GROUPS).sorted_by(sorter.clone());
+            let writer = || FileWriter::of_table(schema.clone(), codec, &[], None, ROW_GROUPS);
             let written = rewrite
                 .write(all(std::slice::from_ref(&input)), writer, Ok)
                 .unwrap()
@@ -1841,8 +1867,8 @@ mod tests {
     fn sorted_files_are_merged_into_one_without_their_deleted_rows_keeping_their_row_ids() {
         let objects = objects();
         let schema = Arc::new(ArrowSchema::new(vec![longs("v"), longs("row_id")]));
-        let sorter = Sorter::new(&crate::io::sort::tests::ascending(1, &["v"]), &schema).unwrap();
-        let rewritten = |inputs: &[Input], sorter: Option<&Sorter>| {
+        let order = crate::io::sort::tests::ascending(1, &["v"]);
+        let rewritten = |inputs: &[Input], order: &SortOrder| {
             let rewrite = Rewrite {
                 objects: &objects,
                 beside: &inputs[0].path,
@@ -1850,7 +1876,8 @@ mod tests {
                 by: &By::Name {
                     initial: HashMap::new(),
                 },
-                sorter,
+                order,
+                in_order: true,
                 target: TARGET,
                 sorted_file_cluster_bytes: None,
                 subject: "lake",
@@ -1868,9 +1895,9 @@ mod tests {
             (rows_of(&objects, &written.key), written.sorted)
         };
         let mut inputs = sorted_files(&objects, &schema, 5_000);
-        let (mut appended, sorted) = rewritten(&inputs, None);
+        let (mut appended, sorted) = rewritten(&inputs, &SortOrder::default());
         assert!(!sorted && !appended.is_sorted_by_key(|row| row[0]));
-        let (mut merged, sorted) = rewritten(&inputs, Some(&sorter));
+        let (mut merged, sorted) = rewritten(&inputs, &order);
         assert!(sorted && merged.is_sorted_by_key(|row| row[0]));
         appended.sort();
         merged.sort();
@@ -1882,7 +1909,7 @@ mod tests {
         let unsorted = RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![longs("v")])), rows).unwrap();
         inputs.truncate(1);
         inputs.push(put(&objects, "t/unsorted.parquet", &unsorted));
-        let (merged, sorted) = rewritten(&inputs, Some(&sorter));
+        let (merged, sorted) = rewritten(&inputs, &order);
         assert!(!sorted, "a file is said to be sorted only when it is");
         assert_eq!(merged.len(), (0..5_000).filter(|i| i % 7 != 0).count() + 2);
     }
@@ -1926,10 +1953,13 @@ mod tests {
         inputs: &[Input],
         target: u64,
         sorted_file_cluster_bytes: Option<usize>,
-        order: RowOrder,
+        rows: RowOrder,
     ) -> Result<(Rewritten<RewrittenFile>, usize), String> {
         let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
-        let sorter = Sorter::new(&crate::io::sort::tests::ascending(1, &["v"]), &schema).unwrap();
+        let order = match rows {
+            RowOrder::AsWritten => SortOrder::default(),
+            RowOrder::Sorted | RowOrder::Merged => crate::io::sort::tests::ascending(1, &["v"]),
+        };
         let rewrite = Rewrite {
             objects,
             beside: &inputs[0].path,
@@ -1937,7 +1967,8 @@ mod tests {
             by: &By::Name {
                 initial: HashMap::new(),
             },
-            sorter: (order == RowOrder::Merged).then_some(&sorter),
+            order: &order,
+            in_order: true,
             target,
             sorted_file_cluster_bytes,
             subject: "lake",
@@ -2083,7 +2114,7 @@ mod tests {
         /// Returns how many files the merge took, and what it held as it began to write, but for the deletes.
         fn merged(inputs: &[Input], objects: &Objects, count: usize, deletes: usize) -> (usize, usize) {
             let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
-            let sorter = Sorter::new(&crate::io::sort::tests::ascending(1, &["v"]), &schema).unwrap();
+            let order = crate::io::sort::tests::ascending(1, &["v"]);
             let rewrite = Rewrite {
                 objects,
                 beside: &inputs[0].path,
@@ -2091,7 +2122,8 @@ mod tests {
                 by: &By::Name {
                     initial: HashMap::new(),
                 },
-                sorter: Some(&sorter),
+                order: &order,
+                in_order: true,
                 target: BANK as u64,
                 sorted_file_cluster_bytes: None,
                 subject: "lake",
@@ -2151,7 +2183,7 @@ mod tests {
             };
             let file = RecordBatch::try_new(schema.clone(), (0..columns).map(&mut column).collect()).unwrap();
             let inputs = [0, 1, 2, 3, 4, 5].map(|file_at| put(&objects, &format!("t/{file_at}.parquet"), &file));
-            let sorter = Sorter::new(&crate::io::sort::tests::ascending(1, &["c0"]), &schema).unwrap();
+            let order = crate::io::sort::tests::ascending(1, &["c0"]);
             let rewrite = Rewrite {
                 objects: &objects,
                 beside: &inputs[0].path,
@@ -2159,7 +2191,8 @@ mod tests {
                 by: &By::Name {
                     initial: HashMap::new(),
                 },
-                sorter: Some(&sorter),
+                order: &order,
+                in_order: true,
                 target: TARGET,
                 sorted_file_cluster_bytes: None,
                 subject: "lake",
@@ -2311,7 +2344,8 @@ mod tests {
             beside: &inputs[0].path,
             schema: &schema,
             by: &by,
-            sorter: None,
+            order: &SortOrder::default(),
+            in_order: false,
             target: TARGET,
             sorted_file_cluster_bytes: None,
             subject: "lake",
@@ -2344,7 +2378,8 @@ mod tests {
                 beside: &inputs[0].path,
                 schema: &schema,
                 by: &by,
-                sorter: None,
+                order: &SortOrder::default(),
+                in_order: false,
                 target: TARGET,
                 sorted_file_cluster_bytes: None,
                 subject: "lake",
@@ -2381,7 +2416,8 @@ mod tests {
             by: &By::Name {
                 initial: HashMap::new(),
             },
-            sorter: None,
+            order: &SortOrder::default(),
+            in_order: false,
             target: TARGET,
             sorted_file_cluster_bytes: None,
             subject: "lake",

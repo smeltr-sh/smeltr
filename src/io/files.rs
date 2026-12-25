@@ -206,7 +206,7 @@ pub struct DataFile {
     /// The distinct values of the columns its format sketched (`Schema::with_sketched`).
     pub(crate) sketches: Vec<Sketch>,
     /// The table's sort order that its rows are in; None when they are in none.
-    pub(crate) sort_order: Option<i32>,
+    pub(crate) sort_order: Option<SortOrder>,
 }
 
 /// Why a commit did not land.
@@ -541,7 +541,7 @@ impl FileFormat for ParquetFormat {
         // A widened schema may sort by a column that was missing when `order` was read, so it keeps its own order of
         // the same id.
         let sorted = (order.as_ref())
-            .filter(|order| schema.sort_order() != Some(order.id))
+            .filter(|order| schema.sort_order().map(|own| own.id) != Some(order.id))
             .and_then(|order| (*schema).clone().with_sorted(order).ok());
         let file = FileWriter::of_partition(sorted.as_ref().unwrap_or(&schema), options, &partition.values);
         Box::new(ParquetEncoder(file, self.codec_bytes.clone()))
