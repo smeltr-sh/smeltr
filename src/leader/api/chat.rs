@@ -62,6 +62,10 @@ pub struct Chats {
     router: OnceLock<Router>,
     /// Each conversation's [`Slot`], by its id. Held only to find or add one.
     slots: Mutex<HashMap<String, Slot>>,
+    /// Held from reading the stored agent settings to writing new ones, so an API key is only ever kept with the
+    /// endpoint it was saved for. A save holds it while it asks the endpoint, so these settings have a lock of their
+    /// own, and a slow endpoint delays no change to other settings.
+    pub(crate) settings_writes: tokio::sync::Mutex<()>,
 }
 
 /// A conversation's run, under a lock of its own. The lock is held around every reach into the conversation's turns
