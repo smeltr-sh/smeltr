@@ -37,6 +37,7 @@ use crate::io::parquet_variant;
 use crate::memory_bank::MemoryAccount;
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, valid_date_days};
 use crate::plan::config::OtherKeys;
+use crate::plan::tree::spell_quoted;
 
 /// Rows read or converted at a time.
 pub(crate) const ROWS_PER_BATCH: usize = 8192;
@@ -976,7 +977,8 @@ pub(crate) fn column_stats(metadata: &ParquetMetaData, column: usize, kind: Opti
 /// file, as both formats store them: each is a variant's metadata and then its value, an object from a key's path to
 /// the bound. A string is cut to `length` code points. `None` when no key has bounds.
 ///
-/// A key has bounds when each of its values is an integer, a float, a time or a string, all of one type.
+/// A key has bounds when each of its values is an integer, a float, a time or a string, all of one type, and none is
+/// NaN. No key has bounds when the file has a variant that is not an object, or one kept whole.
 pub(crate) fn variant_bounds(file: &ParquetMetaData, column: usize, length: usize) -> Option<(Vec<u8>, Vec<u8>)> {
     let schema = file.file_metadata().schema_descr();
     let metadata = schema.column(column);
@@ -997,8 +999,9 @@ pub(crate) fn variant_bounds(file: &ParquetMetaData, column: usize, length: usiz
         // The leaf before a typed one has the key's values of other types.
         let untyped = column_stats(file, typed - 1, None);
         let every_one_typed = untyped.nulls == Some(untyped.values);
-        // Every object is in the key's columns, except one that `parquet_variant::shredded` could not read. For that
-        // one, the objects' typed columns, just below the variant itself, are null.
+        // The objects' typed columns, just below the variant itself, are null for a variant that is not an object, and
+        // for one that `parquet_variant::shredded` could not read. That second kind may have the key, although its
+        // typed column is null.
         let every_one_split = within.len() == 1
             || file.row_groups().iter().all(|group| {
                 let levels = group.column(typed).definition_level_histogram();
@@ -1054,7 +1057,7 @@ fn variant_bound(bound: Bound, kind: &Kind, length: usize, highest: bool) -> Opt
 fn normalized_path(within: &[String]) -> String {
     let keys = within.iter().skip(1).step_by(2).map(|key| {
         // JSON escapes the same characters in the same way, except for the quotes.
-        let quoted = serde_json::Value::from(key.as_str()).to_string();
+        let quoted = spell_quoted(key);
         let escaped = quoted[1..quoted.len() - 1].replace("\\\"", "\"").replace('\'', "\\'");
         format!("['{escaped}']")
     });
@@ -1073,11 +1076,11 @@ fn min_max(statistics: &Statistics, kind: &Kind) -> Option<(Bound, Bound)> {
         }
         (K::Float, Statistics::Float(s)) => {
             let (min, max) = (*s.min_opt()?, *s.max_opt()?);
-            (!min.is_nan() && !max.is_nan()).then_some((Bound::Float(min), Bound::Float(max)))
+            (s.nan_count_opt() == Some(0)).then_some((Bound::Float(min), Bound::Float(max)))
         }
         (K::Double, Statistics::Double(s)) => {
             let (min, max) = (*s.min_opt()?, *s.max_opt()?);
-            (!min.is_nan() && !max.is_nan()).then_some((Bound::Double(min), Bound::Double(max)))
+            (s.nan_count_opt() == Some(0)).then_some((Bound::Double(min), Bound::Double(max)))
         }
         // A deprecated min/max was ordered as signed bytes, which is not the order of a string or a binary.
         (K::String | K::Binary, Statistics::ByteArray(s)) if !statistics.is_min_max_deprecated() => Some((
@@ -1097,7 +1100,7 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use arrow_array::{
-        BinaryArray, FixedSizeBinaryArray, Float64Array, Int64Array, RecordBatch, StringArray,
+        BinaryArray, FixedSizeBinaryArray, Float32Array, Float64Array, Int64Array, RecordBatch, StringArray,
         TimestampMicrosecondArray,
     };
     use object_store::ObjectStoreExt;
@@ -1243,6 +1246,23 @@ pub(crate) mod tests {
         assert_eq!(bounds_of(&rows, 100, 16), None);
     }
 
+    #[test]
+    fn a_shredded_key_with_a_nan_has_no_bounds() {
+        let mut rows = encoded(&[r#"{"f": 1.0, "n": 1}"#, r#"{"f": 3.0, "n": 2}"#]);
+        assert_eq!(bounds_of(&rows, 100, 16).unwrap()[0].len(), 2);
+        let mut nan = Vec::new();
+        let open = variant::begin_object(&mut nan);
+        variant::put_key(&mut nan, "f");
+        variant::put_f64(&mut nan, f64::NAN);
+        variant::end(&mut nan, open, 1);
+        rows.push(nan);
+        for group in [1, 100] {
+            let [low, high] = bounds_of(&rows, group, 16).unwrap();
+            assert_eq!(low, BTreeMap::from([("$['n']".to_string(), "1".to_string())]));
+            assert_eq!(high, BTreeMap::from([("$['n']".to_string(), "2".to_string())]));
+        }
+    }
+
     /// Adds to `into` every value of `v` that only objects enclose, under its path, with its type.
     fn walk(v: variant::Encoded, path: String, into: &mut BTreeMap<String, Vec<(&'static str, Bound)>>) {
         use variant::Value as V;
@@ -1281,7 +1301,7 @@ pub(crate) mod tests {
             let kind = if rng.chance(60) { rng.below(8) } else { kind };
             match kind {
                 0 => variant::put_i64(out, *rng.pick(&[i64::MIN, -7, 0, 12, 300, i64::MAX])),
-                1 => variant::put_f64(out, *rng.pick(&[-1.5, -0.0, 0.0, 2.25, 1e300])),
+                1 => variant::put_f64(out, *rng.pick(&[-1.5, -0.0, 0.0, 2.25, 1e300, f64::NAN])),
                 2 => variant::put_datetime(
                     out,
                     if rng.chance(40) {
@@ -1599,6 +1619,22 @@ pub(crate) mod tests {
         let closed = DataType::Struct(vec![("a".into(), DataType::Str)], false);
         assert_eq!(in_chunk(&closed, &column, &names(&["extra"])), ["extra"]);
         assert_eq!(in_chunk(&closed, &each, &names(&["extra"])), ["extra"]);
+    }
+
+    #[test]
+    fn a_column_with_a_nan_has_no_bounds() {
+        let bounds = |kind: Kind, values: ArrayRef| {
+            let batch = RecordBatch::try_from_iter([("v", values)]).unwrap();
+            let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            column_stats(&writer.close().unwrap(), 0, Some(&kind)).bounds
+        };
+        for (last, bounded) in [(3.0, true), (f64::NAN, false)] {
+            let doubles = Float64Array::from(vec![Some(1.0), None, Some(last)]);
+            assert_eq!(bounds(Kind::Double, Arc::new(doubles)).is_some(), bounded);
+            let floats = Float32Array::from(vec![Some(1.0), None, Some(last as f32)]);
+            assert_eq!(bounds(Kind::Float, Arc::new(floats)).is_some(), bounded);
+        }
     }
 
     #[test]
