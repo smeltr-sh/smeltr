@@ -43,8 +43,8 @@
             "prs": [1640]
           },
           {
-            "text": "If an Iceberg table has a sort order, check before you upgrade that your workers have CPU to spare. If they don't, add CPU or remove the sort order. Smeltr now sorts each file it writes to these tables in memory, which uses more CPU and produces smaller files. Keep maintain table on, or check that another tool compacts them. The first daily compaction after the upgrade also sorts the table's existing small files.",
-            "prs": [1737, 1762]
+            "text": "If an Iceberg table has a sort order, check before you upgrade that your workers have CPU to spare. If they don't, add CPU or remove the sort order. Check that you have storage to spare too, because compaction can rewrite these tables' rows more than once. The replaced files stay in storage until the snapshots that use them expire and orphan removal deletes them. Smeltr now sorts each file it writes to these tables in memory, which uses more CPU and produces smaller files. Keep maintain table on, or check that another tool compacts them. The first daily compaction after the upgrade also sorts the table's existing small files.",
+            "prs": [1737, 1762, 1922]
           },
           {
             "text": "If an Iceberg table sets `write.parquet.shred-variants` to `true`, check before upgrading that every tool that reads the table supports shredded variants. If one does not, set the property to `false`. After the upgrade, the destination shreds variant columns in new data files. A tool that does not support shredded variants may fail to read those columns.",
@@ -109,6 +109,10 @@
           {
             "text": "Log filters on the `source_poll_failed` or `source_poll_recovered` type: a source's failed read is now logged as `source_error`, and its end as `source_error_cleared`. Update filters and searches that match the old types. Lines logged before the upgrade keep the old types, so a filter that spans the upgrade needs both.",
             "prs": [1728]
+          },
+          {
+            "text": "Azure Event Hubs sources and destinations: before you upgrade, check that no `namespace` contains `@`.",
+            "prs": [1913]
           },
           {
             "text": "Workers can share their memory differently after the upgrade. If destinations or sources fall behind, raise `worker.runtime.destinations_weight` or `worker.runtime.sources_weight` in the worker's startup settings, or give the worker more memory. The number of sources and destinations no longer changes how much weight each part has.",
@@ -301,8 +305,8 @@
             "prs": [1693]
           },
           {
-            "text": "An Iceberg destination now sorts each file it writes by the table's sort order. This can let a query engine read less when it filters on the first column of the order. Compaction merges sorted files into larger sorted files. When one merge writes several files, their rows are in order from one file to the next, which can let a query engine skip whole files. To let a query engine skip more files, raise the destination's `sorted file cluster size`. Compaction also sorts small files that are not in the table's current sort order. It leaves full-size files as they are until more than 5% of their rows are deleted. To set the order in Trino, use the `sorted_by` table property. Before, the destination ignored the sort order.",
-            "prs": [1737, 1762, 1798, 1869]
+            "text": "An Iceberg destination now sorts each file it writes by the table's sort order. This can let a query engine read less when it filters on the first column of the order. Compaction merges sorted files into larger sorted files. Compaction also sorts small files that are not in the table's current sort order. It leaves full-size files that are not in that order as they are until more than 5% of their rows are deleted. To set the order in Trino, use the `sorted_by` table property. Before, the destination ignored the sort order.",
+            "prs": [1737, 1762, 1798]
           },
           {
             "text": "A pipeline can now set the sort order of the Iceberg tables it writes. Set `__destination.sortOrder` to the columns that most of your queries filter on, the most important first, such as `[\"host\", \"time\"]`. Smeltr sets the order on each table it creates. An existing table gets the order only if evolve schema is on and the table never had one. Before, you had to set the order with another tool.",
@@ -311,6 +315,10 @@
           {
             "text": "A Delta destination can now sort each file it writes. Set `__destination.sortOrder` in the pipeline that writes the table to the columns that most of your queries filter on, the most important first. Smeltr sets the order on each table it creates. An existing table gets the order only if evolve schema is on and the table has none. Compaction merges sorted files into larger sorted files, and sorts small files that are not in the table's sort order. Smeltr does not sort a table that uses liquid clustering.",
             "prs": [1901]
+          },
+          {
+            "text": "Compaction now keeps a sorted table's rows in order across files, for Iceberg and Delta. The files that one merge writes are a sorted file cluster. Their rows are in order from one file to the next, which can let a query engine skip whole files. As more data arrives, compaction merges clusters again until each reaches 75% of the destination's sorted file cluster size, which is 100 GiB by default. To let a query engine skip more files, raise that size. If a worker has too little memory for this, it logs a warning.",
+            "prs": [1869, 1922]
           },
           {
             "text": "A query engine can now skip more files of a Delta table when it filters on a long text column. For text longer than 32 characters, a Delta destination now records the highest value in each file's statistics. Before, it recorded only the lowest value.",
@@ -351,6 +359,10 @@
           {
             "text": "SFTP source and destination forms can now get the server's host key for you. Choose Get key. Before you save, check that the fingerprint it shows is one the server's administrator gave you. When a server offers a key other than the one configured, the error now gives that key's fingerprint. Before, you had to copy the key from the server yourself, and the error did not give a fingerprint.",
             "prs": [1746]
+          },
+          {
+            "text": "An Iceberg destination now sets `write.parquet.compression-level` on each table it creates, if the codec takes a level. Other tools can then write the table at the same level. To change the level later, set the property on the table, because it wins over the destination's `compressionLevel`. Existing tables do not change. Before, the destination set only the codec.",
+            "prs": [1914]
           },
           {
             "text": "If a receiver must not lose records in a long outage, enable `answerAfterDelivery`. When a destination on a worker needs memory, Smeltr can now free the memory of records waiting for another destination that has stopped taking records or keeps refusing them. The destination that needs it keeps delivering. Before, it could wait until the outage ended. Smeltr reads the freed records again, or their sender sends them again, so some can arrive twice. Records that nothing can send again are lost, such as those from a syslog receiver or a receiver with `answerAfterDelivery` off. Smeltr logs an error and counts them in `smeltr_source_dropped_total`.",
@@ -519,6 +531,10 @@
           {
             "text": "A Delta destination can now open a table whose checkpoint has a footer larger than 64 KiB. A table with hundreds of columns can have one. Before, the destination failed with the error `Parquet file too small`.",
             "prs": [1737]
+          },
+          {
+            "text": "A Delta destination can now open a table whose checkpoint is compressed with Brotli. Before, the destination failed with an error that ended in `Disabled feature at compile time: brotli`.",
+            "prs": [1910]
           },
           {
             "text": "Delta and Iceberg destinations now leave a table unchanged when they cannot write a partition column's type. An Iceberg destination also leaves a table unchanged when it cannot use the table's data or metadata location. Before, these destinations could add columns for new record fields before refusing the table.",
