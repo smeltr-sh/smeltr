@@ -350,7 +350,7 @@ async fn kept_as(state: &AppState, name: &str) -> Result<Option<Kept>, StoreErro
 }
 
 /// Stores a new version of a certificate. The route is in `api::certificates`, which also serves the new version when
-/// the leader serves that certificate; a worker gets it on its next deploy.
+/// the leader serves that certificate; a worker gets it from its next heartbeat.
 ///
 /// `actor` is optional for the reason [`create_certificate`]'s is: a router composed without the gate.
 pub async fn replace_certificate(

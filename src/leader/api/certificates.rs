@@ -71,11 +71,11 @@ pub(crate) fn routes() -> Routes<Certificates> {
                 .get(
                     "Read the certificate that the leader serves",
                     "`authority` is what a worker needs to verify the leader, and `served` is the \
-                     certificate that the leader serves. `source` is `own` for one the leader \
-                     issued, `upload` for one you added, or `acme` for one it ordered. `unserved` \
-                     says why the leader cannot serve the certificate you chose. `rotation` is \
-                     there while the leader moves to another authority, and its `workers` says \
-                     which workers hold that authority.\n\n\
+                     certificate that the leader serves. `source` is `own` for the certificate \
+                     `leader`, `acme` for one the leader ordered, or `upload` for any other. \
+                     `unserved` says why the leader cannot serve the certificate you chose. \
+                     `rotation` is there while the leader moves to another authority, and its \
+                     `workers` says which workers hold that authority.\n\n\
                      If `servingTls` is false, the leader serves plain HTTP and has no certificate \
                      to show.",
                     show,

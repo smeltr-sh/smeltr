@@ -46,7 +46,8 @@ pub(crate) fn routes() -> Routes<Auth> {
                      the area and its samples, run previews, and capture records. An `editor` can \
                      also save changes to it on a branch. A `deployer` can also approve and deploy \
                      changes to it.\n\n\
-                     The change applies to each account with the role from its next request on.",
+                     The change applies to each account with the role from its next request on. If \
+                     a person's roles then give no level in any area, the person is signed out.",
                     put_role,
                 )
                 .delete(
@@ -129,8 +130,7 @@ async fn put_role(
     Ok(Envelope::ok(RoleDto::from(role)))
 }
 
-/// `DELETE /api/roles/{name}`. Whoever held only this role holds nothing from their next request, and is signed out
-/// at their next refresh.
+/// `DELETE /api/roles/{name}`. Whoever held only this role is signed out at their next request.
 async fn delete_role(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,

@@ -89,9 +89,8 @@ export function heldAreas(): string[] {
   return areas.length === 0 ? [] : [SHARED_SCOPE, ...areas.filter((a) => a !== SHARED_SCOPE)];
 }
 
-/** Whether the person is an administrator or holds `level` in some area. The leader lists the secrets and
- * certificates a form picks from to a viewer somewhere, and deploys a commit of `main` for a deployer in each area
- * it changes. */
+/** Whether the person is an administrator or holds `level` in some area. The leader deploys a commit
+ * of `main` for a deployer in each area it changes. */
 export function holdsSomewhere(level: AccessLevel): boolean {
   return isAdministrator() || heldAreas().some((a) => holds(a, level));
 }

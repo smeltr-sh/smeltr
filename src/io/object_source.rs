@@ -2468,7 +2468,9 @@ mod tests {
             let batch = crate::fake::poll(source, 1, 1 << 20, Duration::from_millis(50)).unwrap();
             source.commit(&batch.ids).unwrap();
         };
-        poll(&mut source);
+        while source.fetching.is_empty() {
+            poll(&mut source);
+        }
         let fetch = Arc::downgrade(&source.fetching[&0].shared);
         while source.fetching[&0].shared.waiting().bytes < QUEUED {
             assert!(

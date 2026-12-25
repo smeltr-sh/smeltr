@@ -70,7 +70,8 @@ pub(crate) fn routes() -> Routes<Acme> {
                      checks each of the `names`. For `tls-alpn-01`, port 443 of each name must \
                      reach the leader. For `http-01`, port 80 of each name must reach the leader. \
                      For `dns-01`, nothing has to reach the leader, but `cloudflareToken` must be \
-                     an API token that can edit the DNS zones of the names.\n\n\
+                     an API token that can edit the DNS zones of the names. `keyType` cannot be \
+                     `mldsa87`.\n\n\
                      Set `authority` to the root of a private authority, as PEM. Set `eabKeyId` and \
                      `eabHmac` if the authority gave them to you. If you leave out `eabHmac`, the \
                      stored one is kept, unless you change `directory` or `eabKeyId`. If you leave \

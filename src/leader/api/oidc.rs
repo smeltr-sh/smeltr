@@ -31,7 +31,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-use crate::leader::access::{Role, given_by};
+use crate::leader::access::{Access, Level, Role, given_by};
 use crate::leader::envelope::{self, Envelope, Refusal};
 use crate::leader::oidc::{self, Jwks, Provider, RefreshFailure};
 use crate::leader::secrets::Secret;
@@ -660,8 +660,6 @@ pub(crate) async fn callback(
             return back_to_gui(&auth, Ended::Unavailable, Some(state));
         }
     };
-    // Let in whatever its roles give, nothing included: the required group decided who may sign in, and what
-    // they may do is the gate's to decide on every request.
     if !user.enabled {
         return refused(&user.id).await;
     }
@@ -849,10 +847,10 @@ async fn end_session(auth: &Auth, d: &Due, why: &str) {
     }
 }
 
-/// Whether `groups` lets a person in: one of them gives a role. A person given no role would hold nothing, and a
-/// provider anyone can sign up to would otherwise let every one of its accounts in.
+/// Whether `groups` lets a person in: the roles they give cover an area. A provider anyone can sign up to would
+/// otherwise let every one of its accounts in.
 fn admitted(roles: &[Role], groups: &[String]) -> bool {
-    !given_by(roles, groups).is_empty()
+    Access::of(&given_by(roles, groups), roles).somewhere(Level::Viewer)
 }
 
 /// A name the provider sent, made one a git author line can hold: what git cannot hold becomes a space, as
@@ -1050,7 +1048,7 @@ mod tests {
         Role {
             name: name.to_string(),
             groups: vec![name.to_string()],
-            areas: Default::default(),
+            areas: [("shared".to_string(), Level::Viewer)].into(),
         }
     }
 
@@ -1067,6 +1065,13 @@ mod tests {
         assert!(admitted(&roles, &["other".to_string(), "smeltr-apps".to_string()]));
         assert!(!admitted(&roles, &["smeltr-admins".to_string()]));
         assert!(!admitted(&roles, &[]));
+    }
+
+    #[test]
+    fn a_role_that_gives_no_area_admits_nobody() {
+        let mut empty = role("smeltr-apps");
+        empty.areas.clear();
+        assert!(!admitted(&[empty], &["smeltr-apps".to_string()]));
     }
 
     /// A role is given by its groups, never by its name: a role with no group admits nobody.

@@ -113,6 +113,7 @@ const OPTIONS: &[&str] = &[
     "probe-key-account-session-refused",
     "probe-ended-session-refused",
     "probe-disabled-refused",
+    "probe-no-area-refused",
     "probe-revoked-key-refused",
     "probe-expired-key-refused",
     "probe-unknown-key-refused",
@@ -1089,6 +1090,10 @@ async fn probe(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Cove
             );
         } else if !account.enabled {
             cov.reach("probe-disabled-refused");
+            Some(401)
+        } else if model.level(account, false, "shared").is_none() {
+            // Anyone holding an area reads shared, so this account holds none.
+            cov.reach("probe-no-area-refused");
             Some(401)
         } else {
             None
