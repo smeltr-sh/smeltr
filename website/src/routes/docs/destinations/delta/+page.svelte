@@ -313,9 +313,8 @@
       Before you name a sort order for a table that Smeltr will create without
       <code>partitionBy</code>, check every other tool that writes to the table. Each must support
       Delta's <code>clustering</code> and <code>domainMetadata</code> writer features. Smeltr
-      creates this table with
-      <a href="https://docs.delta.io/delta-clustering/">liquid clustering</a>, and the sort order's
-      columns are its clustering columns.
+      creates a <a href="https://docs.delta.io/delta-clustering/">clustered table</a>, and the sort
+      order's columns are its clustering columns.
     </li>
     <li>
       If you run Spark's <code>OPTIMIZE</code> on that table, name 9 sort columns or fewer. In Delta
