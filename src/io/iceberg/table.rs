@@ -2521,6 +2521,7 @@ mod tests {
     /// `config` as destination `d`, with a 16 MiB buffer and a 10-second stall.
     fn destination(config: &IcebergDestinationConfig) -> DestinationConfig {
         DestinationConfig {
+            refused: Default::default(),
             id: crate::core::id::DestId::new(0),
             name: "d".into(),
             kind: crate::io::settings::DestinationKind::Iceberg(config.clone()),

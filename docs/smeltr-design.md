@@ -105,7 +105,7 @@ or imported by a pipeline; a record that does not fit is a finding and
 refuses nothing. Multiple routes per source. At-least-once delivery, metrics excepted, and a
 receiver that answers requests on receipt, as one does unless set to answer
 after delivery: a worker that crashes loses what it answered and had not yet
-delivered. JSON
+delivered, and one whose destination is down may drop it when others need the memory. JSON
 output.
 
 ### Out of scope, permanently

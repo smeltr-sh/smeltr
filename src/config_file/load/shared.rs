@@ -33,7 +33,8 @@ pub(super) use super::super::dto::*;
 
 /// One problem `validate` found, attributed to where it came from when it is known. A compile error carries the
 /// pipeline and function step whose expression failed. A check on one source or destination carries that
-/// item and, where one setting is wrong, its field. A problem between items carries no attribution.
+/// item and, where one setting is wrong, its field. A problem that names no item and no pipeline keeps the whole worker
+/// group from loading.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ValidationError {
     pub pipeline: Option<String>,
@@ -43,7 +44,7 @@ pub struct ValidationError {
     pub step: Option<String>,
     /// The eval assignment, by its position in the step's own list. See `CompileError::assignment_index`.
     pub assignment_index: Option<u32>,
-    /// The source or destination this is about.
+    /// The item this is about, such as a source, a destination or a route.
     pub item: Option<ItemRef>,
     /// The setting this is about, by its name in the file: a key of `item`, or of the assignment. A key inside a map
     /// follows the map's name after a dot, as in `properties.security.protocol`.
@@ -106,9 +107,8 @@ impl<'a> ItemErrors<'a> {
             self.item.id
         );
         self.errors.push(ValidationError {
-            item: Some(self.item.clone()),
             field: self.field,
-            ..message.into()
+            ..ValidationError::about(self.item.section, &self.item.id, message)
         });
     }
 
@@ -129,23 +129,29 @@ impl std::fmt::Display for ValidationError {
 }
 
 impl ValidationError {
+    /// A problem with item `id` of the bundle's `section`.
+    pub(super) fn about(section: &'static str, id: &str, message: String) -> Self {
+        let id = id.to_string();
+        ValidationError {
+            item: Some(ItemRef { section, id }),
+            ..message.into()
+        }
+    }
+
+    pub(crate) fn is_about(&self, section: &str, id: &str) -> bool {
+        self.item.as_ref().is_some_and(|i| i.section == section && i.id == id)
+    }
+
+    /// Whether this is about pipeline `id` or a step of it.
+    pub(crate) fn is_in_pipeline(&self, id: &str) -> bool {
+        self.pipeline.as_deref() == Some(id) || self.is_about("pipelines", id)
+    }
+
     /// Reads the message text alone, so callers that only ever cared what the problem said do not have to learn
     /// about attribution to keep asking.
     pub fn contains(&self, needle: &str) -> bool {
         self.message.contains(needle)
     }
-}
-
-pub(super) fn collect<T>(items: impl Iterator<Item = Result<T, String>>) -> (Vec<T>, Vec<String>) {
-    let mut oks = Vec::new();
-    let mut errs = Vec::new();
-    for r in items {
-        match r {
-            Ok(v) => oks.push(v),
-            Err(e) => errs.push(e),
-        }
-    }
-    (oks, errs)
 }
 
 /// The TLS `of` speaks, or `None` for a connector that says nothing about it. A receiver trusts no public root:
@@ -163,8 +169,8 @@ pub(super) fn to_tls(dto: &TlsDto, of: &str, side: Side) -> Option<Tls> {
 
 pub(super) fn to_start(start: StartPositionDto) -> StartPosition {
     match start {
-        StartPositionDto::Earliest => StartPosition::Earliest,
-        StartPositionDto::Latest => StartPosition::Latest,
+        StartPositionDto::Earliest {} => StartPosition::Earliest,
+        StartPositionDto::Latest {} => StartPosition::Latest,
         StartPositionDto::Timestamp { millis } => StartPosition::Timestamp(millis),
     }
 }
@@ -2647,9 +2653,9 @@ impl SqlRead<'_> {
                         .push(format!("{whose} key names `{column}`, which is not one of its fields"));
                 }
             }
-            SqlModeDto::EveryPoll => {}
+            SqlModeDto::EveryPoll {} => {}
         }
-        if let (Some(query), SqlModeDto::Comparing { .. } | SqlModeDto::EveryPoll) = (&query, self.mode)
+        if let (Some(query), SqlModeDto::Comparing { .. } | SqlModeDto::EveryPoll {}) = (&query, self.mode)
             && let Some(column) = query.last_columns().first()
         {
             errors.at("query").push(format!(
@@ -2730,7 +2736,7 @@ impl SqlRead<'_> {
                 Mode::Comparing { key: key.clone() },
                 format!("comparing:{}", key.join(",")),
             ),
-            SqlModeDto::EveryPoll => (Mode::EveryPoll, "everyPoll".to_string()),
+            SqlModeDto::EveryPoll {} => (Mode::EveryPoll, "everyPoll".to_string()),
         };
         // The query and the columns its mode remembers by decide what the stored progress means, so either changing
         // starts afresh. A digest keeps the place short whatever the query's length.

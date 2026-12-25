@@ -113,7 +113,7 @@ fn source_part(source: &SourceConfig) -> Option<Part> {
             Some(Part::source(source, "fetches", crate::io::object_source::ROOM as usize))
         }
         // What the rest hold is their memory account: its reserve here, and what it borrows of the sources' bank.
-        SourceKind::Receiver(_) | SourceKind::Api(_) | SourceKind::Sql(_) => None,
+        SourceKind::Receiver(_) | SourceKind::Api(_) | SourceKind::Sql(_) | SourceKind::Refused => None,
         // What a Kafka source holds is its queue in its client (`source_parts`).
         SourceKind::Kafka(_) | SourceKind::Metrics(_) | SourceKind::Logs(_) => None,
     }
@@ -142,7 +142,7 @@ pub(super) fn source_reserve(kind: &SourceKind) -> Option<usize> {
         // more as it is handed over to the reader.
         SourceKind::Api(_) => usize::try_from(crate::io::api::RESERVE).ok(),
         SourceKind::Sql(_) => usize::try_from(crate::io::PAYLOAD_RESERVE).ok(),
-        SourceKind::Kafka(_) | SourceKind::Metrics(_) | SourceKind::Logs(_) => None,
+        SourceKind::Kafka(_) | SourceKind::Metrics(_) | SourceKind::Logs(_) | SourceKind::Refused => None,
     };
     reserve.map(|reserve| reserve.saturating_add(ledger))
 }
@@ -185,7 +185,8 @@ fn starting_senders(kind: &DestinationKind) -> Option<usize> {
         DestinationKind::Kafka(_)
         | DestinationKind::Objects(_)
         | DestinationKind::Iceberg(_)
-        | DestinationKind::Delta(_) => return None,
+        | DestinationKind::Delta(_)
+        | DestinationKind::Refused => return None,
     })
 }
 
@@ -543,26 +544,6 @@ fn warn_if_overcommitted(parts: &[Part], limit: Option<u64>) -> bool {
     true
 }
 
-/// Logs a warning when destination `d` sets a larger sorted file cluster size than `maintenance`, the worker's memory
-/// for table maintenance. Returns whether it did.
-pub(super) fn warn_of_smaller_sorted_file_clusters(d: &DestinationConfig, maintenance: usize) -> bool {
-    let set = match &d.kind {
-        DestinationKind::Iceberg(i) => i.changes.sorted_file_cluster_bytes,
-        DestinationKind::Delta(d) => d.changes.sorted_file_cluster_bytes,
-        _ => None,
-    };
-    let Some(target) = set.filter(|&target| d.kind.maintains_table() && target > maintenance) else {
-        return false;
-    };
-    let (target, room) = (mib(target as u64), mib(maintenance as u64));
-    tracing::warn!(
-        name: "sorted_file_cluster_too_large", target: "destinations", destination = %d.name,
-        "Give this worker more memory, or lower the `sorted file cluster size` on destination {}: set to {target}, but this worker has room for only {room}, so sorted file clusters may be smaller than requested.",
-        d.name,
-    );
-    true
-}
-
 /// A deployment whose parts do not fit, and when that was last logged.
 pub(super) struct Overcommit {
     parts: Vec<Part>,
@@ -617,28 +598,6 @@ mod tests {
 
     /// The worker's two processes, and the reserve of the captures it serves.
     const FIXED: usize = 2 * BASELINE_BYTES + CAPTURE_RESERVE;
-
-    #[test]
-    fn a_sorted_file_cluster_size_that_the_memory_can_never_hold_is_warned_of() {
-        const ICEBERG: &str = r#""type": "iceberg", "catalog": "https://catalog", "namespace": "web", "table": "logs""#;
-        const DELTA: &str = r#""type": "delta", "location": "s3://lake/t""#;
-        let warned = |table: &str, settings: &str, maintenance: usize| {
-            let bundle = format!(r#"{{ "version": 1, "destinations": [{{ "id": "lake", {table}{settings} }}] }}"#);
-            let loaded = crate::config_file::load_str(&bundle).expect("the bundle loads");
-            warn_of_smaller_sorted_file_clusters(&loaded.topology.destinations[0], maintenance)
-        };
-        for table in [ICEBERG, DELTA] {
-            assert!(!warned(table, "", 1), "none is set");
-            let set = r#", "sortedFileClusterBytes": "4 GiB""#;
-            assert!(!warned(table, set, 4096 * MIB));
-            assert!(warned(table, set, 4095 * MIB));
-            let unmaintained = r#", "sortedFileClusterBytes": "4 GiB", "maintainTable": false"#;
-            assert!(!warned(table, unmaintained, MIB), "the destination merges nothing");
-        }
-        let s3_tables = r#", "sortedFileClusterBytes": "4 GiB", "signingName": "s3tables", "region": "us-east-1""#;
-        assert!(!warned(ICEBERG, s3_tables, 0), "maintain table is off by default");
-        assert!(warned(ICEBERG, &format!(r#"{s3_tables}, "maintainTable": true"#), 0));
-    }
 
     #[test]
     fn a_prometheus_destination_holds_the_senders_it_starts_with() {

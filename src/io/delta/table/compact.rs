@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 
 use super::{Added, DeltaMaintainer, Fit, add_action, add_lines, fits, high_water_mark, size_bytes};
 use crate::core::time::now_millis;
-use crate::io::compact::{self, By, Inherited, Rewrite, Rewritten, RowOrder};
+use crate::io::compact::{self, By, Cluster, Inherited, Rewrite, Rewritten, RowOrder};
 use crate::io::delta::checkpoint;
 use crate::io::delta::log::{Action, Live, Metadata, Protocol, Snapshot, commit_name, each_since, line};
 use crate::io::delta::schema::{StructField, file_field, mapping_mode, reads_changes};
@@ -69,17 +69,20 @@ impl DeltaMaintainer {
             (partition, live.size, written, (live, add))
         });
         let worn = |(_, add): &(Live, Value)| worn(maintenance, add);
+        let cluster_bytes = compact::cluster_bytes(self.config.changes.sorted_file_cluster_bytes, target);
         let groups = compact::rewrites(
             files,
             target,
+            cluster_bytes,
             maintenance,
             |(_, sorted)| RowOrder::of(&order, *sorted),
             worn,
+            |(live, _)| &live.path,
         );
-        let rewrite = |fit: &mut Fit, group: &[(Live, Value)]| {
+        let rewrite = |fit: &mut Fit, group: &[Cluster<(Live, Value)>]| {
             // Another writer may have changed the table since the last commit.
             unmoved(fit, read_at)?;
-            self.rewrite(fit, group, &order, target)
+            self.rewrite(fit, group, &order, target, cluster_bytes)
         };
         let commit = |fit: &mut Fit, batch| self.commit(fit, batch, read_at);
         let rewritten = compact::run(fit, groups, target, worn, rewrite, commit);
@@ -119,16 +122,17 @@ impl DeltaMaintainer {
     fn rewrite(
         &self,
         fit: &Fit,
-        group: &[(Live, Value)],
+        group: &[Cluster<(Live, Value)>],
         order: &SortOrder,
         target: u64,
+        cluster_bytes: u64,
     ) -> Result<Rewritten<Added>, String> {
         let objects = self.log.objects().clone();
         let [row_id, row_version] = materialized(&fit.snapshot);
         // The table's columns, in its order, partition columns too, as the destination's own files hold them.
-        let values = &group[0].0.partition_values;
+        let values = &group[0][0].0.partition_values;
         let Snapshot { protocol, metadata, .. } = &fit.snapshot;
-        let (mut fields, by) = in_file(protocol, metadata, &fit.schema.fields, &group[0].0)?;
+        let (mut fields, by) = in_file(protocol, metadata, &fit.schema.fields, &group[0][0].0)?;
         for name in [&row_id, &row_version].into_iter().flatten() {
             fields.push(Field::new(name, Arrow::Int64, true));
         }
@@ -144,21 +148,22 @@ impl DeltaMaintainer {
         };
         // Holds the group's deletion vectors until the group is rewritten.
         let mut vectors_held = objects.memory.grant();
-        let inputs = group.iter().map(|(live, _)| {
+        let mut input = |(live, _): &(Live, Value)| {
             let mut input = checkpoint::input(&self.log, &self.root, live, &mut vectors_held)?;
             (input.inherited).extend(inherited(id_at, live.base_row_id, true));
             (input.inherited).extend(inherited(version_at, live.default_row_commit_version, false));
             Ok((input, |_: &RecordBatch| Ok(None)))
-        });
+        };
+        let inputs = group.iter().map(|cluster| cluster.iter().map(&mut input).collect());
         let rewrite = Rewrite {
             objects: &objects,
-            beside: &checkpoint::object(&self.root, &group[0].0.path)?,
+            beside: &checkpoint::object(&self.root, &group[0][0].0.path)?,
             schema: &schema,
             by: &by,
             order,
-            in_order: group.iter().all(|(_, add)| sort::is_sorted(add, order)),
+            in_order: group.iter().flatten().all(|(_, add)| sort::is_sorted(add, order)),
             target,
-            sorted_file_cluster_bytes: self.config.changes.sorted_file_cluster_bytes,
+            cluster_bytes,
             subject: self.log.subject(),
         };
         let options = self.config.compression.into();

@@ -1194,8 +1194,8 @@
           {#snippet help()}
             <p>
               Off, the default: a request is answered as soon as it is received, so the sender never
-              waits on a destination. If the worker crashes before the records are delivered, they
-              are lost.
+              waits on a destination. The records are lost if the worker crashes, or frees their
+              memory in a long outage, before it delivers them.
             </p>
             <p>
               On: a request is answered only once every destination has its records, so a crash
