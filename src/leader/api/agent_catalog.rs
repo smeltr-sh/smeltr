@@ -118,116 +118,6 @@ const UNLISTED: &[Route] = &[
         what: "Delete a role. The administrator role is built in and cannot be deleted. No query.",
         body: "",
     },
-    // -- settings --
-    Route {
-        method: "GET",
-        path: "/api/settings/sessions",
-        what: "Session idle and absolute lifetimes in force, with the allowed min and max. No query.",
-        body: "",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/settings/sessions",
-        what: "Set session lifetimes. No query.",
-        body: "{ idleSeconds: number, absoluteSeconds: number }",
-    },
-    Route {
-        method: "GET",
-        path: "/api/settings/oidc",
-        what: "OIDC sign-in settings (whether a secret is set, and the redirect URI). No query.",
-        body: "",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/settings/oidc",
-        what: "Set OIDC sign-in; turning it on checks the provider first. No query.",
-        body: "{ enabled: boolean, issuer: string, clientId: string, clientSecret?: string (absent keeps, '' removes), groupsClaim?: string (absent keeps, '' = 'groups') }",
-    },
-    Route {
-        method: "GET",
-        path: "/api/settings/agent",
-        what: "AI agent settings (whether an API key is set). No query.",
-        body: "",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/settings/agent",
-        what: "Set AI agent provider settings; turning on probes the endpoint. Only a person sets the instructions agents follow and the sites they may read. No query.",
-        body: "{ enabled: boolean, provider: 'anthropic'|'openai'|'openai-compatible', endpoint: string, model: string, apiKey?: string (absent keeps, '' removes) }",
-    },
-    Route {
-        method: "GET",
-        path: "/api/settings/tls/acme",
-        what: "Ordering the leader's certificate over ACME: the settings, and what the last order left. No query.",
-        body: "",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/settings/tls/acme",
-        what: "Set ordering the leader's certificate over ACME. No query.",
-        body: "{ enabled: boolean, directory: url, contact?: string, names?: string[], challenge: 'tls-alpn-01'|'http-01'|'dns-01', authority?: pem, eabKeyId?: string, eabHmac?: string (absent keeps, '' removes), dnsProvider?: 'cloudflare' (absent keeps), cloudflareToken?: string (absent keeps, '' removes), keyType?: 'p384'|'p256'|'rsa3072' ('p384' if left out) }",
-    },
-    Route {
-        method: "POST",
-        path: "/api/settings/tls/acme/order",
-        what: "Start ordering the leader's certificate, and serve it once issued; answers at once, and GET /api/settings/tls/acme says the step it is on until it ends. No query.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/settings/tls",
-        what: "The leader's TLS state: authority, served certificate, whether supplied, any rotation. No query.",
-        body: "",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/settings/tls",
-        what: "Serve a certificate from /api/certificates. No query.",
-        body: "{ certificate: string (the certificate's name) }",
-    },
-    Route {
-        method: "POST",
-        path: "/api/settings/tls/rotation",
-        what: "Start rotating the authority, waiting up to waitHours for workers to hold the new root. No query.",
-        body: "{ waitHours: number (1..336), authorityValidityDays?: number, keyType?: 'p384'|'p256'|'rsa3072'|'mldsa87' ('p384' if left out) }",
-    },
-    Route {
-        method: "DELETE",
-        path: "/api/settings/tls/rotation",
-        what: "Abandon an open authority rotation. No query.",
-        body: "{ incoming: string (the open rotation's incoming fingerprint, from /api/settings/tls) }",
-    },
-    Route {
-        method: "POST",
-        path: "/api/settings/tls/rotation/cutover",
-        what: "Sign under the incoming authority now; workers without it stop verifying. No query.",
-        body: "{ incoming: string (the open rotation's incoming fingerprint, from /api/settings/tls) }",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/settings/tls/rotation/deadline",
-        what: "Move when an open rotation cuts over without waiting for the fleet. No query.",
-        body: "{ incoming: string (as for cutover), deadlineMillis: number (after now, no later than the rotation can wait) }",
-    },
-    // -- certificates --
-    Route {
-        method: "GET",
-        path: "/api/certificates",
-        what: "Certificates as `certificates`: name, description, versions, the newest version's chain described, and kept (issued or acme) where this leader renews it; never a key. No query.",
-        body: "",
-    },
-    Route {
-        method: "POST",
-        path: "/api/certificates",
-        what: "Add a certificate, either supplied with its private key, or issued by this leader under its own authority for the DNS names and IP addresses given, valid for validityDays (365 if left out) and renewed on its own. No query.",
-        body: "{ kind: 'supplied', name: string, description?: string, certificate: pem, privateKey: pem } | { kind: 'issued', name: string, description?: string, names: string[], validityDays?: number, keyType?: 'p384'|'p256'|'rsa3072'|'mldsa87' ('p384' if left out) }",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/certificates/{name}",
-        what: "Store a new version of a certificate and its private key; where the leader serves it, the version must be one the leader can serve, and it serves it. No query.",
-        body: "{ certificate: pem, privateKey: pem }",
-    },
 ];
 
 #[cfg(test)]
@@ -301,9 +191,6 @@ mod tests {
         "DELETE /api/auth/session",
         "GET /api/auth/session",
         "POST /api/auth/session/activity",
-        "GET /api/certificates",
-        "POST /api/certificates",
-        "PUT /api/certificates/{name}",
         "GET /api/docs",
         "GET /api/docs/page",
         "GET /api/me/agent-instructions",
@@ -313,21 +200,6 @@ mod tests {
         "GET /api/roles",
         "DELETE /api/roles/{name}",
         "PUT /api/roles/{name}",
-        "GET /api/settings/agent",
-        "PUT /api/settings/agent",
-        "GET /api/settings/oidc",
-        "PUT /api/settings/oidc",
-        "GET /api/settings/sessions",
-        "PUT /api/settings/sessions",
-        "GET /api/settings/tls",
-        "PUT /api/settings/tls",
-        "GET /api/settings/tls/acme",
-        "PUT /api/settings/tls/acme",
-        "POST /api/settings/tls/acme/order",
-        "DELETE /api/settings/tls/rotation",
-        "POST /api/settings/tls/rotation",
-        "POST /api/settings/tls/rotation/cutover",
-        "PUT /api/settings/tls/rotation/deadline",
     ];
 
     #[test]

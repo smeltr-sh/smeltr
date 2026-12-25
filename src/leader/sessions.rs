@@ -49,11 +49,13 @@ pub const MAX_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 ///
 /// Stored and sent in seconds, because a unit written in the value would be a second thing to parse and a second
 /// thing to get wrong; the form converts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct Lifetimes {
     #[serde(rename = "idleSeconds", with = "crate::core::time::seconds")]
+    #[schemars(with = "u64")]
     pub idle: Duration,
     #[serde(rename = "absoluteSeconds", with = "crate::core::time::seconds")]
+    #[schemars(with = "u64")]
     pub absolute: Duration,
 }
 

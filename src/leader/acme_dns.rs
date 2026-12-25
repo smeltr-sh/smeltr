@@ -27,7 +27,7 @@ use super::acme::{Progress, Prover, Settings, Step};
 use super::secrets::Secret;
 
 /// Which provider publishes the records.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     #[default]

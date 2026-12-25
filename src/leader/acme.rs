@@ -62,7 +62,7 @@ const LISTENER_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5
 const DNS_ORDER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// How a certificate authority proves the leader holds a name.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub enum Challenge {
     #[default]
     #[serde(rename = "tls-alpn-01")]
@@ -94,7 +94,7 @@ impl Challenge {
 }
 
 /// The authority this leader orders from, and what it orders.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub enabled: bool,
@@ -189,7 +189,7 @@ pub fn renews(state: &State, now_ms: i64) -> bool {
 }
 
 /// Where a served certificate came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
     /// This leader's own authority signed it.
@@ -428,7 +428,7 @@ pub fn failed(tls_dir: &Path, now_ms: i64, directory: &str, error: &str) -> Resu
 // -- the authority, over ACME -------------------------------------------------------------------------------------
 
 /// Where an order is, for a page that shows it while it runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Step {
     /// Waiting for an earlier change to the settings to finish.
