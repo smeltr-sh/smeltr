@@ -16579,7 +16579,6 @@
         "type": "object"
       },
       "PutOverride": {
-        "additionalProperties": false,
         "properties": {
           "class": {
             "type": [
@@ -33555,7 +33554,7 @@
     },
     "/api/secrets": {
       "get": {
-        "description": "The answer never has a secret's value. `deployed` lists each worker group that runs the secret, with the version it runs. If a version's `usable` is false, the leader cannot read its value, and you must store the value again as a new version. Certificates are listed in `GET /api/certificates`.",
+        "description": "The answer never has a secret's value. For a `leader-stored` secret, `deployed` lists each worker group that runs it, with the version it runs. For a `worker-local` secret, `deployed` is always empty. If a version's `usable` is false, the leader cannot read its value, and you must store the value again as a new version. Certificates are listed in `GET /api/certificates`.",
         "parameters": [],
         "responses": {
           "200": {
@@ -33741,7 +33740,7 @@
     },
     "/api/secrets/{name}": {
       "delete": {
-        "description": "You cannot undo this. The request is refused with 409 while main or a deployed worker group uses it, or while the leader serves it. The leader's own certificate can never be deleted.",
+        "description": "You cannot undo this. Before you delete a `worker-local` secret, check that nothing uses it, because the leader does not check. For a `leader-stored` secret or a certificate, the request is refused with 409 while main or a deployed worker group uses it, or while the leader serves it. The leader's own certificate can never be deleted.",
         "parameters": [
           {
             "in": "path",
@@ -34642,7 +34641,7 @@
     },
     "/api/settings/alerts/channels": {
       "put": {
-        "description": "This removes each channel that you leave out. Start from the channels in `GET /api/settings/alerts`, and send each `id` as it is. For a new channel, send an empty `id`.\n\nLeave out `groups` to take the alerts of every worker group and of the leader. `conditions` lists what the channel takes, from the `sections` of the same answer. A channel without `conditions` takes nothing. `mutedUntil` is in milliseconds since 1970, and the channel is sent nothing before then.\n\n`secret` is the value of the header that `secretHeader` names, or the routing key of a PagerDuty channel. If you leave it out, the stored one is kept, unless you change `url`. To remove it, send an empty `secret`.",
+        "description": "This removes each channel that you leave out. Start from the channels in `GET /api/settings/alerts`. Send each `id` as it is, and leave out `secretSet` and `failing`. For a new channel, send an empty `id`.\n\nLeave out `groups` to take the alerts of every worker group and of the leader. `conditions` lists what the channel takes, from the `sections` of the same answer. A channel without `conditions` takes nothing. `mutedUntil` is in milliseconds since 1970, and the channel is sent nothing before then.\n\n`secret` is the value of the header that `secretHeader` names, or the routing key of a PagerDuty channel. If you leave it out, the stored one is kept, unless you change `url`. To remove it, send an empty `secret`.",
         "parameters": [],
         "requestBody": {
           "content": {

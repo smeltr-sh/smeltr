@@ -1,5 +1,6 @@
 //! The log levels the leader and its workers write at, as an administrator sets them.
 
+use crate::config_file::NoUnknownKeys;
 use crate::heartbeat::{LevelOverride, LogLevels};
 use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{Envelope, Refusal};
@@ -52,25 +53,18 @@ pub(crate) struct PutLogLevels {
 }
 
 #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
 struct PutOverride {
-    class: Option<String>,
-    r#type: Option<String>,
-    service: Option<String>,
-    level: String,
+    #[serde(flatten)]
+    level: LevelOverride,
+    #[serde(flatten)]
+    _unknown: NoUnknownKeys,
 }
 
 impl From<PutLogLevels> for LogLevels {
     fn from(put: PutLogLevels) -> LogLevels {
-        let overrides = put.overrides.into_iter().map(|each| LevelOverride {
-            class: each.class,
-            r#type: each.r#type,
-            service: each.service,
-            level: each.level,
-        });
         LogLevels {
             default: put.default,
-            overrides: overrides.collect(),
+            overrides: put.overrides.into_iter().map(|each| each.level).collect(),
         }
     }
 }

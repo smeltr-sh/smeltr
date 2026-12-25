@@ -20,9 +20,10 @@ pub(crate) fn routes() -> Routes<AppState> {
             Methods::new()
                 .get(
                     "List the secrets, their versions and where each is used",
-                    "The answer never has a secret's value. `deployed` lists each worker group \
-                     that runs the secret, with the version it runs. If a version's `usable` is \
-                     false, the leader cannot read its value, and you must store the value again \
+                    "The answer never has a secret's value. For a `leader-stored` secret, \
+                     `deployed` lists each worker group that runs it, with the version it runs. For \
+                     a `worker-local` secret, `deployed` is always empty. If a version's `usable` \
+                     is false, the leader cannot read its value, and you must store the value again \
                      as a new version. Certificates are listed in `GET /api/certificates`.",
                     list_secrets,
                 )
@@ -38,9 +39,11 @@ pub(crate) fn routes() -> Routes<AppState> {
             "/api/secrets/{name}",
             Methods::new().delete(
                 "Delete a secret or a certificate",
-                "You cannot undo this. The request is refused with 409 while main or a \
-                 deployed worker group uses it, or while the leader serves it. The leader's \
-                 own certificate can never be deleted.",
+                "You cannot undo this. Before you delete a `worker-local` secret, check that \
+                     nothing uses it, because the leader does not check. For a `leader-stored` \
+                     secret or a certificate, the request is refused with 409 while main or a \
+                     deployed worker group uses it, or while the leader serves it. The leader's own \
+                     certificate can never be deleted.",
                 delete_secret,
             ),
         )
