@@ -177,7 +177,7 @@ impl IcebergMaintainer {
             let Some(snapshot) = fit.replace(snapshot_id, read, spec_id, &replaced, &files)? else {
                 return Ok(Committed::Changed);
             };
-            let statistics = fit.statistics(&self.subject, &self.config, &snapshot, &[]);
+            let statistics = fit.statistics(&self.subject, &self.config, snapshot_id, &[]);
             match fit.commit_snapshot(&mut self.catalog, &self.subject, &self.config, snapshot, statistics) {
                 Ok(()) => return Ok(Committed::Yes),
                 Err(CommitFailure::Conflict) => {}

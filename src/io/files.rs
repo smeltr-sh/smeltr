@@ -235,8 +235,7 @@ impl std::fmt::Display for CommitError {
 }
 
 /// Commits of one set of files whose answers were lost. Any of them may still land, so each commit of those files
-/// first looks for one in the table. `Id` is what the table records of a commit: Delta's transaction version,
-/// Iceberg's snapshot id.
+/// first looks for one in the table. `Id` is what the table records of a commit: Delta's transaction version.
 pub(crate) struct Lost<Id> {
     /// The files' paths, in the order they were committed, and each lost commit's id.
     held: Option<(Vec<String>, Vec<Id>)>,
