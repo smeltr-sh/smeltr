@@ -2418,7 +2418,7 @@ mod tests {
 
         let said = of(&[
             (CODEC, "ZSTD"),
-            ("write.parquet.compression-level", "7"),
+            (LEVEL, "7"),
             ("write.parquet.row-group-size-bytes", "8388608"),
             ("write.parquet.row-group-size-track-uncompressed", "True"),
             ("write.target-file-size-bytes", "268435456"),
@@ -2461,7 +2461,7 @@ mod tests {
         assert_eq!(bloom(&ColumnPath::from("off")), None);
 
         let brotli = |level: &str| {
-            let asked = of(&[(CODEC, "Brotli"), ("write.parquet.compression-level", level)]);
+            let asked = of(&[(CODEC, "Brotli"), (LEVEL, level)]);
             asked.options.compression(&id)
         };
         assert_eq!(brotli("11"), Codec::BROTLI(BrotliLevel::try_new(11).unwrap()));
