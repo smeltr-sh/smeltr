@@ -28,9 +28,10 @@ async function openRow(page: Page, id: string): Promise<Locator> {
   return row;
 }
 
-/** Opens source `id`'s row and the settings folded inside it. */
+/** Opens source `id`'s row and the settings folded inside it, each only if it is closed. */
 export async function openSettings(page: Page, id: string) {
-  await (await openRow(page, id)).getByRole('button', { name: /^settings\b/ }).click();
+  const settings = (await openRow(page, id)).getByRole('button', { name: /^settings\b/ });
+  if ((await settings.getAttribute('aria-expanded')) !== 'true') await settings.click();
 }
 
 /** Opens source `id`'s row and starts a route on it: its first, or one more on its card. */

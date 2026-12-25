@@ -28,7 +28,7 @@
 //!    holds stops the source. A file that lapsed [`MAX_LAPSES`] times is unreadable: it counts as read, and a log line
 //!    says so.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -225,7 +225,9 @@ struct State<F> {
     open: BTreeMap<i64, Open>,
     /// Each by its name ([`file_of`]).
     found: VecDeque<(String, F)>,
-    in_flight: HashMap<String, InFlight<F>>,
+    /// Sorted by name, so lapsed files are offered again in the same order every run, and a fuzzer's failing seed
+    /// replays exactly.
+    in_flight: BTreeMap<String, InFlight<F>>,
     /// The table's id as of the last read, or before that as of the first look at the table. Empty before both.
     id: String,
     /// The files committed since the last receive, which puts them into the ledger.
@@ -306,7 +308,7 @@ impl<L: TableLog> TableQueue<L> {
                 next: None,
                 open: BTreeMap::new(),
                 found: VecDeque::new(),
-                in_flight: HashMap::new(),
+                in_flight: BTreeMap::new(),
                 id: String::new(),
                 read: Unkept::default(),
                 ended: None,
@@ -890,6 +892,14 @@ pub(crate) mod tests {
         assert_eq!(cursor.as_deref(), Some(r#"{"commit":1,"id":"t"}"#));
     }
 
+    #[test]
+    fn lapsed_files_are_offered_again_in_order() {
+        let queue = queue(10, &commits(&[]));
+        let first = receive(&queue, 10, Duration::ZERO);
+        assert_eq!(first.len(), 10);
+        assert_eq!(receive(&queue, 10, Duration::ZERO), first);
+    }
+
     /// The store answers for none of the lapsed files, or for the first of them only.
     #[test]
     fn a_store_that_does_not_answer_for_every_file_uses_up_no_tries() {
@@ -963,7 +973,7 @@ pub(crate) mod tests {
             let mut leader = Progress::default();
             let (mut held, mut read, mut heard): (Vec<String>, BTreeSet<String>, BTreeSet<String>) = Default::default();
             // How many times each file lapsed on the source's assigned worker.
-            let mut lapses: HashMap<String, u32> = HashMap::new();
+            let mut lapses: BTreeMap<String, u32> = BTreeMap::new();
             let mut expected: BTreeSet<String> = (0..whole).map(|at| format!("0/part/{at}")).collect();
             let mut committing = true;
             for step in 0.. {
