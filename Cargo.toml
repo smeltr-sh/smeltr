@@ -264,6 +264,10 @@ apache-avro = { version = "0.22", default-features = false, features = ["snappy"
 # The fuzzers read the Iceberg tables smeltr writes back through Apache Iceberg's Rust implementation, a reader smeltr
 # did not write.
 iceberg = "0.11"
+# The same for the Delta tables smeltr writes, through Delta's own Rust implementation. It is built with an Arrow
+# version other than smeltr's, because a shared one would give smeltr's tests Arrow features that smeltr does not
+# ship with.
+delta_kernel = { version = "0.32", default-features = false, features = ["arrow-59", "default-engine-base", "test-utils"] }
 # Holds what the leader answers to the schemas the API reference gives.
 jsonschema = { version = "0.67", default-features = false }
 # The tests compress and inflate with zlib-rs, an implementation independent of `io::gzip`. Already in the graph
