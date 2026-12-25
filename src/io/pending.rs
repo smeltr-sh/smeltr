@@ -69,10 +69,10 @@ impl<K: Ord + Copy, C> Pending<K, C> {
     }
 
     /// Rule 1: `batch` holds `key`, once however many of its records it has. A batch lists its pieces in the order it
-    /// read them. A key not open is left alone.
-    pub fn hold(&mut self, batch: BatchId, key: K) {
+    /// read them. A key not open is left alone. Returns whether `key` is open.
+    pub fn hold(&mut self, batch: BatchId, key: K) -> bool {
         let Some(piece) = self.pieces.get_mut(&key) else {
-            return;
+            return false;
         };
         let keys = self.held.entry(batch).or_default();
         if keys.last() != Some(&key) && (piece.batches == 0 || !keys.contains(&key)) {
@@ -83,6 +83,7 @@ impl<K: Ord + Copy, C> Pending<K, C> {
             piece.batches += 1;
             keys.push(key);
         }
+        true
     }
 
     /// Rule 2: every record of `key` is handed out. A key not open, or already ended, is left alone.
@@ -123,6 +124,15 @@ impl<K: Ord + Copy, C> Pending<K, C> {
             count(&mut self.waiting, &piece.done_by, false);
         }
         Some(piece.carries)
+    }
+
+    /// Removes every piece `batch` has, whatever else has it, so none is ever committed. Returns their keys.
+    pub fn give_up(&mut self, batch: BatchId) -> Vec<K> {
+        let keys = self.held.remove(&batch).unwrap_or_default();
+        for &key in &keys {
+            self.remove(key);
+        }
+        keys
     }
 
     /// Rule 4: the finished pieces opened before any that is not, oldest first.
@@ -343,5 +353,22 @@ mod tests {
         assert!(p.take_each().is_empty());
         assert!(p.take_in_order().is_empty());
         assert!(p.is_empty());
+    }
+
+    /// Giving up a batch removes what it has, though another batch has it too, and leaves the rest.
+    #[test]
+    fn a_batch_given_up_takes_its_pieces_with_it() {
+        let mut p = Pending::default();
+        for key in [1, 2] {
+            p.open(key, ());
+        }
+        assert!(p.hold(7, 1) && p.hold(8, 1) && p.hold(8, 2));
+        p.end(1);
+        p.end(2);
+        assert_eq!(p.give_up(7), [1]);
+        assert!(!p.hold(9, 1), "it is no longer open");
+        p.done(8);
+        assert_eq!(p.take_each(), [(2, ())]);
+        assert!(p.give_up(8).is_empty());
     }
 }

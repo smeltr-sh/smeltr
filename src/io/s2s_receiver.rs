@@ -153,7 +153,7 @@ pub(super) struct Handler {
 
 /// Why a connection ended.
 enum End {
-    /// The forwarder hung up, or the connection broke.
+    /// The forwarder hung up, the connection broke, or records it waits on acks for will not be delivered.
     Gone,
     /// The receiver is stopping.
     Stopping,
@@ -419,6 +419,7 @@ impl Handler {
                 let quiet = answers.as_ref().and(channels.next_quiet());
                 let n = tokio::select! {
                     n = wire.reader.read(&mut read) => n,
+                    () = acks_ended(answers.as_ref()) => return Err(End::Gone),
                     () = sleep_until(quiet) => {
                         let records = channels.close_quiet(Instant::now());
                         if !records.is_empty() {
@@ -460,6 +461,14 @@ impl Handler {
     }
 }
 
+/// Waits until no more acks are written.
+async fn acks_ended(answers: Option<&Answering>) {
+    match answers {
+        Some(answering) => answering.answers.closed().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn sleep_until(at: Option<Instant>) {
     match at {
         Some(at) => tokio::time::sleep_until(at).await,
@@ -481,7 +490,7 @@ async fn admit(
         return Ok(());
     }
     let bytes = held.part(records.size());
-    let answer = inlet.admit(Cutter::Each(records), bytes).await?;
+    let answer = inlet.admit(Cutter::Each(records), bytes, answers.is_some()).await?;
     if let Some(answers) = answers {
         answers.send((answer, range)).await;
     }
@@ -595,7 +604,7 @@ async fn write_acks<W: AsyncWrite + Unpin>(
 ) {
     let mut frame = Vec::new();
     while let Some((answer, range)) = answers.recv().await {
-        // Dropped unanswered: the receiver stopped, and its records were never delivered.
+        // Dropped unanswered: its records will not be delivered, so the connection ends for them to be sent again.
         if answer.await.is_err() {
             return;
         }
