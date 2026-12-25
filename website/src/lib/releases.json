@@ -444,7 +444,7 @@
             "prs": [1676]
           },
           {
-            "text": "Saving no longer overwrites the wrong pipeline after you go straight from one pipeline to another, by a link or the Back button. Before, a save could overwrite the wrong one if you had unsaved edits, or if a load or save had not finished.",
+            "text": "Saving no longer overwrites the wrong pipeline when switching quickly between pipelines. Previously, a save could overwrite data if you had unsaved edits or pending operations.",
             "prs": [1888, 1892]
           },
           {
