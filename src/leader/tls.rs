@@ -1984,7 +1984,7 @@ fn rustls_config(chain: &[u8], key: &[u8]) -> Result<rustls::ServerConfig, Strin
 }
 
 /// What a certificate says about itself, for somebody deciding whether to act on it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Described {
     /// The subject's common name, or the whole distinguished name when it carries no common name.

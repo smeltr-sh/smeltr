@@ -53,12 +53,15 @@ pub(crate) fn routes() -> Routes<AppState> {
                 .put(
                     "Create or replace a test on a branch",
                     "Name a work branch in `branch`. Main cannot be edited directly. Save the \
-                     pipeline and the sample on the branch first. The leader runs the branch's \
-                     configuration over the sample and saves the output as what the test expects. \
-                     `sample` and `pipeline` are IDs. Leave out `pipeline` to send the sample \
-                     through the routes instead. The sample must then have a `source`. `fields` \
-                     names the output fields to check. `rows` lists the rows to check, counted from \
-                     0. Leave them out to check everything.",
+                     pipeline and the sample on the branch first. The leader runs the \
+                     branch's configuration over the sample and saves the output as what the \
+                     test expects. `sample` and `pipeline` are IDs. Leave out `pipeline` to \
+                     send the sample through the routes instead. The sample must then have a \
+                     `source`. `fields` names the output fields to check. `rows` lists the \
+                     rows to check, counted from 0. Leave them out to check everything. Check \
+                     the spelling of each field, because the leader does not refuse a field \
+                     or row that the output does not have. It saves the field or row as \
+                     missing, and the test then fails if it appears.",
                     put_test,
                 )
                 .delete(

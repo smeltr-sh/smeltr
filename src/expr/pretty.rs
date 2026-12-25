@@ -15,7 +15,7 @@ use crate::expr::lex::{Keyword, Lexer, Punct, Token};
 use crate::expr::parse::{self, Shape};
 
 /// What a text is: one expression (a condition, an assignment's value), or a statement list (a `Code` body).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Kind {
     Expr,

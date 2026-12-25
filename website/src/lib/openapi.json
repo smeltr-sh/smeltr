@@ -373,6 +373,28 @@
         ],
         "type": "object"
       },
+      "AnswerBindDto": {
+        "oneOf": [
+          {
+            "enum": [
+              "start"
+            ],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "last": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "last"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "AnswerBranchOut": {
         "properties": {
           "base": {
@@ -583,6 +605,7 @@
         "type": "object"
       },
       "AnswerColumns": {
+        "additionalProperties": false,
         "properties": {
           "description": {
             "format": "uint",
@@ -1160,6 +1183,38 @@
           "group",
           "why",
           "effect"
+        ],
+        "type": "object"
+      },
+      "AnswerDescribed": {
+        "properties": {
+          "fingerprint": {
+            "type": "string"
+          },
+          "names": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "notAfterMillis": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "notBeforeMillis": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "subject": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject",
+          "fingerprint",
+          "names",
+          "notBeforeMillis",
+          "notAfterMillis"
         ],
         "type": "object"
       },
@@ -5468,6 +5523,47 @@
         ],
         "type": "object"
       },
+      "AnswerOcsfClass": {
+        "properties": {
+          "caption": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "profiles": {
+            "items": {
+              "$ref": "#/components/schemas/AnswerOcsfProfile"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "caption",
+          "category",
+          "profiles"
+        ],
+        "type": "object"
+      },
+      "AnswerOcsfProfile": {
+        "properties": {
+          "caption": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "caption"
+        ],
+        "type": "object"
+      },
       "AnswerOktaLogsSourceDto": {
         "properties": {
           "certificate": {
@@ -7112,6 +7208,27 @@
         },
         "required": [
           "port"
+        ],
+        "type": "object"
+      },
+      "AnswerRelease": {
+        "properties": {
+          "classes": {
+            "items": {
+              "$ref": "#/components/schemas/AnswerOcsfClass"
+            },
+            "type": "array"
+          },
+          "source": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "source"
         ],
         "type": "object"
       },
@@ -9128,6 +9245,24 @@
           }
         ]
       },
+      "AnswerStatementDto": {
+        "properties": {
+          "binds": {
+            "items": {
+              "$ref": "#/components/schemas/AnswerBindDto"
+            },
+            "type": "array"
+          },
+          "sql": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sql",
+          "binds"
+        ],
+        "type": "object"
+      },
       "AnswerStepDto": {
         "oneOf": [
           {
@@ -10984,6 +11119,60 @@
         ],
         "type": "object"
       },
+      "Columns": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "elasticsearch": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "example": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "field": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "requirement": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "type": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "CompoundTypeDto": {
         "oneOf": [
           {
@@ -11081,6 +11270,35 @@
           "name",
           "pattern"
         ],
+        "type": "object"
+      },
+      "Cut": {
+        "additionalProperties": false,
+        "properties": {
+          "depth": {
+            "default": 2,
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "levels": {
+            "default": [
+              "required",
+              "recommended"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/Requirement"
+            },
+            "type": "array"
+          },
+          "profiles": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
         "type": "object"
       },
       "DataTypeDto": {
@@ -11917,6 +12135,18 @@
         ],
         "type": "object"
       },
+      "ExportFormat": {
+        "oneOf": [
+          {
+            "const": "json-schema",
+            "type": "string"
+          },
+          {
+            "const": "elasticsearch",
+            "type": "string"
+          }
+        ]
+      },
       "FieldDto": {
         "additionalProperties": false,
         "properties": {
@@ -12688,6 +12918,13 @@
           "topics"
         ],
         "type": "object"
+      },
+      "Kind": {
+        "enum": [
+          "expr",
+          "block"
+        ],
+        "type": "string"
       },
       "LeaderSecretDto": {
         "additionalProperties": false,
@@ -14907,6 +15144,30 @@
         ],
         "type": "object"
       },
+      "ReadFormat": {
+        "oneOf": [
+          {
+            "const": "json-schema",
+            "type": "string"
+          },
+          {
+            "const": "ecs",
+            "type": "string"
+          },
+          {
+            "const": "ocsf",
+            "type": "string"
+          },
+          {
+            "const": "csv",
+            "type": "string"
+          },
+          {
+            "const": "otlp",
+            "type": "string"
+          }
+        ]
+      },
       "ReadWhenDto": {
         "oneOf": [
           {
@@ -15581,6 +15842,18 @@
           },
           {
             "const": "recommended",
+            "type": "string"
+          }
+        ]
+      },
+      "Requirements": {
+        "oneOf": [
+          {
+            "const": "ecs",
+            "type": "string"
+          },
+          {
+            "const": "elastic-security",
             "type": "string"
           }
         ]
@@ -24652,7 +24925,7 @@
         "x-smeltr-query": "at?: string, branch?: string"
       },
       "put": {
-        "description": "Name a work branch in `branch`. Main cannot be edited directly. Save the pipeline and the sample on the branch first. The leader runs the branch's configuration over the sample and saves the output as what the test expects. `sample` and `pipeline` are IDs. Leave out `pipeline` to send the sample through the routes instead. The sample must then have a `source`. `fields` names the output fields to check. `rows` lists the rows to check, counted from 0. Leave them out to check everything.",
+        "description": "Name a work branch in `branch`. Main cannot be edited directly. Save the pipeline and the sample on the branch first. The leader runs the branch's configuration over the sample and saves the output as what the test expects. `sample` and `pipeline` are IDs. Leave out `pipeline` to send the sample through the routes instead. The sample must then have a `source`. `fields` names the output fields to check. `rows` lists the rows to check, counted from 0. Leave them out to check everything. Check the spelling of each field, because the leader does not refuse a field or row that the output does not have. It saves the field or row as missing, and the test then fails if it appears.",
         "parameters": [
           {
             "in": "path",
@@ -26752,6 +27025,1006 @@
         "x-smeltr-query": null
       }
     },
+    "/api/preview/certificate": {
+      "post": {
+        "description": "Send the PEM text in `pem`, without a private key. The answer lists the certificates in the same order as the PEM. `names` has the DNS names and IP addresses that the certificate is for. `fingerprint` is the certificate's SHA-256 fingerprint. `notAfterMillis` is when the certificate expires, in milliseconds since 1970. If the PEM has a private key or anything else that is not a certificate, the answer is 422.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "pem": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "pem"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "certificates": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDescribed"
+                      },
+                      "type": "array"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "certificates"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "certificates": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDescribed"
+                      },
+                      "type": "array"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Read the certificates in a PEM",
+        "x-smeltr-access": "Viewer in at least one area",
+        "x-smeltr-body": "{\n  \"pem\": string\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/preview/format": {
+      "post": {
+        "description": "Send the code in `code`. Set `kind` to `expr` for a single expression, such as a step's filter, or to `block` for the statements of a Code step. The answer has the formatted code in `code`. If the code has a syntax error, `code` is null.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "$ref": "#/components/schemas/Kind"
+                  }
+                },
+                "required": [
+                  "code",
+                  "kind"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "code"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Format pipeline code",
+        "x-smeltr-access": "Viewer in at least one area",
+        "x-smeltr-body": "{\n  \"code\": string,\n  \"kind\": \"expr\"|\"block\"\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/preview/line-breaker": {
+      "post": {
+        "description": "Send the regular expression in `pattern`. Its first capture group must match what separates two records, as in `([\\r\\n]+)`. If a save would refuse the line breaker, the answer is 422 and says why.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "pattern": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "pattern"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Check a line breaker, without saving",
+        "x-smeltr-access": "Viewer in at least one area",
+        "x-smeltr-body": "{\n  \"pattern\": string\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/preview/onboard": {
+      "post": {
+        "description": "Send captured records in `records`, with each record's text in `_raw`. Only the first 200 records are used. Add the steps in `steps` to the start of a new pipeline. `format` is the format that the steps parse, and `read` is how many of the `of` records the steps could read. If no format fits, `steps` and `format` are left out. If `structured` is true, the records have fields but no text, so they need no parsing. If every record has the same `sourcetype` or `index` in `__source`, `condition` is a route condition that takes only records with that value. If you captured more than 200 records, or send only some of them, send the `__source` of every captured record in `filed`, so that `condition` is checked against all of them.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "filed": {
+                    "default": null,
+                    "items": true,
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  },
+                  "records": {
+                    "items": {
+                      "additionalProperties": true,
+                      "type": "object"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "records"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "condition": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "format": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "of": {
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "read": {
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "steps": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerStepDto"
+                      },
+                      "type": "array"
+                    },
+                    "structured": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "read",
+                    "of",
+                    "structured"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "condition": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "format": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "of": {
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "read": {
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "steps": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerStepDto"
+                      },
+                      "type": "array"
+                    },
+                    "structured": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Suggest the first steps of a pipeline",
+        "x-smeltr-access": "Viewer in at least one area",
+        "x-smeltr-body": "{\n  \"filed\"?: any[],\n  \"records\": object[]\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/preview/schema-export": {
+      "post": {
+        "description": "Take the schema from `config.schemas` in `GET /api/areas/{area}`, and send it in `schema`. Set `format` to `json-schema` or `elasticsearch`. The answer has the result in `document`. For `elasticsearch`, `document` is the body to create an index with.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "format": {
+                    "$ref": "#/components/schemas/ExportFormat"
+                  },
+                  "schema": {
+                    "$ref": "#/components/schemas/SchemaDto"
+                  }
+                },
+                "required": [
+                  "schema",
+                  "format"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "document": true,
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "document"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "document": true,
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Convert a schema to JSON Schema or an Elasticsearch mapping",
+        "x-smeltr-access": "Viewer in at least one area",
+        "x-smeltr-body": "{\n  \"format\": \"json-schema\"|\"elasticsearch\",\n  \"schema\": Schema\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/preview/schema-read": {
+      "post": {
+        "description": "Send the schema's ID in `id`, and the file's text in `text`. `format` says what the file is. `json-schema` is a JSON Schema document. `ecs` is the `fields.csv` or `ecs_flat.yml` file of ECS. `ocsf` is the output of `ocsf-schema-compiler`. `csv` is a list of fields under a header row.\n\nTo use a built-in release of ECS or OCSF, set `builtIn` to true and leave out `text`. `release` is one of the versions from `GET /api/preview/schema-standards`. Leave it out for the newest.\n\nFor OCSF, name the event class in `class`. By default, an OCSF schema has the class's required and recommended fields, 2 levels deep, and no profiles. To change that, set `levels`, `depth` and `profiles` in `cut`.\n\nFor ECS, set `requirements` to `elastic-security` to take the requirements from Elastic Security's field reference instead of from ECS.\n\nFor CSV, each row needs a field name and a type. If the header does not name the columns `field` and `type`, say which columns they are in `columns`, counted from 0. Give every column you want there, because the header's names are then not used. If a type is not one that Smeltr knows, use `types` to map it to one that Smeltr knows. To see the file's columns and types first, set `preview` to true. The answer then has them in `preview`, and `schema` is empty.\n\nFor the records of an OTLP receiver, set `format` to `otlp` and `signal` to `logs`, `metrics` or `traces`, and leave out `text`.\n\nTo save the schema, take the list in `config.schemas` from `GET /api/areas/{area}`, add this schema, and send the whole list to `PUT /api/areas/{area}/schemas`.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "builtIn": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "class": {
+                    "default": "",
+                    "type": "string"
+                  },
+                  "columns": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/Columns"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  },
+                  "cut": {
+                    "$ref": "#/components/schemas/Cut",
+                    "default": {
+                      "depth": 2,
+                      "levels": [
+                        "required",
+                        "recommended"
+                      ],
+                      "profiles": []
+                    }
+                  },
+                  "format": {
+                    "$ref": "#/components/schemas/ReadFormat"
+                  },
+                  "id": {
+                    "default": "",
+                    "type": "string"
+                  },
+                  "preview": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "release": {
+                    "default": "",
+                    "type": "string"
+                  },
+                  "requirements": {
+                    "$ref": "#/components/schemas/Requirements",
+                    "default": "ecs"
+                  },
+                  "signal": {
+                    "$ref": "#/components/schemas/Signal",
+                    "default": "logs"
+                  },
+                  "text": {
+                    "default": "",
+                    "type": "string"
+                  },
+                  "types": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "default": {},
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "format"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "preview": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerPreview"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "schema": {
+                      "$ref": "#/components/schemas/AnswerSchemaDto"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "schema"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "preview": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerPreview"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "schema": {
+                      "$ref": "#/components/schemas/AnswerSchemaDto"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Make a schema from a file or a standard, without saving",
+        "x-smeltr-access": "Viewer in at least one area",
+        "x-smeltr-body": "{\n  \"builtIn\"?: boolean = false,\n  \"class\"?: string = \"\",\n  \"columns\"?: Columns,\n  \"cut\"?: Cut = {\"depth\":2,\"levels\":[\"required\",\"recommended\"],\"profiles\":[]},\n  \"format\": \"json-schema\"|\"ecs\"|\"ocsf\"|\"csv\"|\"otlp\",\n  \"id\"?: string = \"\",\n  \"preview\"?: boolean = false,\n  \"release\"?: string = \"\",\n  \"requirements\"?: \"ecs\"|\"elastic-security\" = \"ecs\",\n  \"signal\"?: \"logs\"|\"metrics\"|\"traces\" = \"logs\",\n  \"text\"?: string = \"\",\n  \"types\"?: { [name]: string } = {}\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/preview/schema-standards": {
+      "get": {
+        "description": "The newest release of each standard is first. For OCSF, `classes` lists the event classes of the release, each with the profiles it takes. To make a schema from one of these releases, use `POST /api/preview/schema-read`.",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ecs": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerRelease"
+                      },
+                      "type": "array"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ocsf": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerRelease"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "ecs",
+                    "ocsf"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ecs": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerRelease"
+                      },
+                      "type": "array"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ocsf": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerRelease"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "List the built-in ECS and OCSF releases",
+        "x-smeltr-access": "Viewer in at least one area",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      }
+    },
+    "/api/preview/sql": {
+      "post": {
+        "description": "Send a PostgreSQL or MySQL source in `source`, as `config.sources` in `GET /api/areas/{area}` lists it. The leader does not connect to the database. `first` is what the source runs before it has sent a row. `later` is what it runs after that, and is left out if every poll reads the whole result. If the source's `fields` is empty, the answer ignores its `mode` and shows a source that reads the whole result at every poll. `run` is what Run in the source's editor runs, which reads at most 20 rows. `binds` says what fills each placeholder of the statement, in order. An entry is `start` for the value the source starts from. An entry with `last` names a column, and the column's value in the last row sent is used. If the answer has a `warning`, change the query as it says before you save the source.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "source": {
+                    "$ref": "#/components/schemas/SourceDto"
+                  }
+                },
+                "required": [
+                  "source"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "first": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerStatementDto"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "later": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerStatementDto"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "run": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerStatementDto"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "first": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerStatementDto"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "later": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerStatementDto"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "run": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerStatementDto"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Show the SQL that a database source runs",
+        "x-smeltr-access": "Viewer in at least one area",
+        "x-smeltr-body": "{\n  \"source\": Source\n}",
+        "x-smeltr-query": null
+      }
+    },
     "/api/series": {
       "get": {
         "description": "Take `metric` from `GET /api/series/metrics`. `filter` takes label:value pairs, separated by commas. `by` takes the labels to split the answer by, separated by commas. Leave out `by` to add everything into one series. `windowMinutes` is at most 43200, which is 30 days. `agoMinutes` ends the window that many minutes before now. A counter is drawn as a rate. Set `draw=totals` to read what each minute, hour or day added up to instead. `utcOffsetMinutes` sets where those hours and days begin.",
@@ -28478,8 +29751,10 @@
     "Assignment": "{\n  \"expr\": string,\n  \"target\": string\n}",
     "CaptureFilterRequest": "{\n  \"destination\": string,\n  \"text\": string\n}",
     "Column": "{\n  \"name\": string,\n  \"type\": string,\n  \"value\"?: any\n}",
+    "Columns": "{\n  \"description\"?: integer,\n  \"elasticsearch\"?: integer,\n  \"example\"?: integer,\n  \"field\"?: integer,\n  \"requirement\"?: integer,\n  \"type\"?: integer\n}",
     "CompoundType": "{\n  \"type\": \"array\",\n  \"of\": string|CompoundType\n}\nor\n{\n  \"type\": \"struct\",\n  \"fields\": Field[],\n  \"open\"?: boolean\n}\nor\n{\n  \"type\": \"datetime\",\n  \"format\": string\n}",
     "CustomPattern": "{\n  \"name\": string,\n  \"pattern\": string\n}",
+    "Cut": "{\n  \"depth\"?: integer = 2,\n  \"levels\"?: \"optional\"|\"required\"|\"recommended\"[] = [\"required\",\"recommended\"],\n  \"profiles\"?: string[] = []\n}",
     "DeliverRule": "{\n  \"to\": string[],\n  \"when\"?: string\n}",
     "Destination": "{\n  \"type\": \"kafka\",\n  \"acks\"?: \"none\"|\"one\"|\"all\",\n  \"brokers\": string,\n  \"certificate\"?: string,\n  \"compression\"?: \"none\"|\"gzip\"|\"snappy\"|\"lz4\"|\"zstd\",\n  \"compressionLevel\"?: integer,\n  \"credentials\"?: { [name]: string|LeaderSecret },\n  \"defaultTopic\": string,\n  \"exceptions\"?: OnException,\n  \"field\"?: string,\n  \"folder\"?: string,\n  \"format\"?: \"json\"|\"text\"|\"bytes\"|\"avro\",\n  \"id\": string,\n  \"idempotent\"?: boolean,\n  \"otherKeys\"?: \"column\"|\"drop\"|\"each\",\n  \"otherKeysColumn\"?: string,\n  \"properties\"?: { [name]: string },\n  \"schemaRegistry\"?: SchemaRegistry,\n  \"stallAfterSecs\"?: integer,\n  \"trustPublic\"?: boolean,\n  \"trustedAuthorities\"?: string\n}\nor\n{\n  \"type\": \"eventHubs\",\n  \"authEndpoint\"?: string,\n  \"clientId\"?: string,\n  \"clientSecret\"?: string|LeaderSecret,\n  \"compression\"?: \"none\"|\"gzip\"|\"snappy\"|\"lz4\"|\"zstd\",\n  \"compressionLevel\"?: integer,\n  \"connectionString\"?: string|LeaderSecret,\n  \"defaultEventHub\": string,\n  \"exceptions\"?: OnException,\n  \"field\"?: string,\n  \"folder\"?: string,\n  \"format\"?: \"json\"|\"text\"|\"bytes\"|\"avro\",\n  \"id\": string,\n  \"managedIdentityClientId\"?: string,\n  \"namespace\": string,\n  \"otherKeys\"?: \"column\"|\"drop\"|\"each\",\n  \"otherKeysColumn\"?: string,\n  \"schemaRegistry\"?: SchemaRegistry,\n  \"stallAfterSecs\"?: integer,\n  \"tenantId\"?: string\n}\nor\n{\n  \"type\": \"elasticsearch\",\n  \"action\"?: \"create\"|\"index\",\n  \"auth\"?: string|LeaderSecret,\n  \"autoCreate\"?: boolean,\n  \"certificate\"?: string,\n  \"componentTemplates\"?: string[],\n  \"compression\"?: \"none\"|\"gzip\"|\"snappy\"|\"lz4\"|\"zstd\",\n  \"compressionLevel\"?: integer,\n  \"defaultIndex\": string,\n  \"exceptions\"?: OnException,\n  \"folder\"?: string,\n  \"id\": string,\n  \"idField\"?: string,\n  \"inFlight\"?: integer,\n  \"maxBulkBytes\"?: string,\n  \"password\"?: string|LeaderSecret,\n  \"sniff\"?: boolean,\n  \"stallAfterSecs\"?: integer,\n  \"templatePriority\"?: integer,\n  \"trustPublic\"?: boolean,\n  \"trustedAuthorities\"?: string,\n  \"url\": string,\n  \"username\"?: string,\n  \"zoneAttribute\"?: string,\n  \"zoneUrls\"?: { [name]: string }\n}\nor\n{\n  \"type\": \"splunkHec\",\n  \"acknowledgement\"?: \"indexer\"|\"receipt\",\n  \"certificate\"?: string,\n  \"compression\"?: \"none\"|\"gzip\"|\"snappy\"|\"lz4\"|\"zstd\",\n  \"compressionLevel\"?: integer,\n  \"endpoint\"?: \"event\"|\"raw\",\n  \"exceptions\"?: OnException,\n  \"field\"?: string,\n  \"folder\"?: string,\n  \"format\"?: \"json\"|\"text\"|\"bytes\"|\"avro\",\n  \"host\"?: string,\n  \"id\": string,\n  \"inFlight\"?: integer,\n  \"index\"?: string,\n  \"maxRequestBytes\"?: string,\n  \"source\"?: string,\n  \"sourcetype\"?: string,\n  \"stallAfterSecs\"?: integer,\n  \"token\": string|LeaderSecret,\n  \"trustPublic\"?: boolean,\n  \"trustedAuthorities\"?: string,\n  \"url\": string,\n  \"zoneUrls\"?: { [name]: string }\n}\nor\n{\n  \"type\": \"s3\",\n  \"accessKeyId\"?: string|LeaderSecret,\n  \"authEndpoint\"?: string,\n  \"bucket\": string,\n  \"certificate\"?: string,\n  \"compression\"?: \"none\"|\"gzip\"|\"snappy\"|\"lz4\"|\"zstd\",\n  \"compressionLevel\"?: integer,\n  \"endpoint\"?: string,\n  \"exceptions\"?: OnException,\n  \"externalId\"?: string,\n  \"field\"?: string,\n  \"fileIntervalSecs\"?: integer,\n  \"folder\"?: string,\n  \"format\"?: \"ndjson\"|\"json\"|\"parquet\"|\"text\"|\"bytes\"|\"avro\"|\"csv\",\n  \"id\": string,\n  \"inFlight\"?: integer,\n  \"kmsKeyId\"?: string,\n  \"maxObjectBytes\"?: string,\n  \"newlines\"?: \"escape\"|\"refuse\",\n  \"otherKeys\"?: \"column\"|\"drop\"|\"each\",\n  \"otherKeysColumn\"?: string,\n  \"prefix\"?: string,\n  \"profileArn\"?: string,\n  \"region\"?: string,\n  \"roleArn\"?: string,\n  \"rolesAnywhereCertificate\"?: string,\n  \"secretAccessKey\"?: string|LeaderSecret,\n  \"stallAfterSecs\"?: integer,\n  \"storageClass\"?: string,\n  \"trustAnchorArn\"?: string,\n  \"trustPublic\"?: boolean,\n  \"trustedAuthorities\"?: string,\n  \"variant\"?: \"json\"|\"native\"\n}\nor\n{\n  \"type\": \"gcs\",\n  \"bucket\": string,\n  \"certificate\"?: string,\n  \"compression\"?: \"none\"|\"gzip\"|\"snappy\"|\"lz4\"|\"zstd\",\n  \"compressionLevel\"?: integer,\n  \"endpoint\"?: string,\n  \"exceptions\"?: OnException,\n  \"field\"?: string,\n  \"fileIntervalSecs\"?: integer,\n  \"folder\"?: string,\n  \"format\"?: \"ndjson\"|\"json\"|\"parquet\"|\"text\"|\"bytes\"|\"avro\"|\"csv\",\n  \"id\": string,\n  \"inFlight\"?: integer,\n  \"maxObjectBytes\"?: string,\n  \"newlines\"?: \"escape\"|\"refuse\",\n  \"otherKeys\"?: \"column\"|\"drop\"|\"each\",\n  \"otherKeysColumn\"?: string,\n  \"prefix\"?: string,\n  \"serviceAccountKey\"?: string|LeaderSecret,\n  \"stallAfterSecs\"?: integer,\n  \"storageClass\"?: string,\n  \"trustPublic\"?: boolean,\n  \"trustedAuthorities\"?: string,\n  \"variant\"?: \"json\"|\"native\"\n}\nor\n{\n  \"type\": \"azureBlob\",\n  \"accessKey\"?: string|LeaderSecret,\n  \"account\": string,\n  \"authEndpoint\"?: string,\n  \"certificate\"?: string,\n  \"clientId\"?: string,\n  \"clientSecret\"?: string|LeaderSecret,\n  \"compression\"?: \"none\"|\"gzip\"|\"snappy\"|\"lz4\"|\"zstd\",\n  \"compressionLevel\"?: integer,\n  \"container\": string,\n  \"endpoint\"?: string,\n  \"exceptions\"?: OnException,\n  \"field\"?: string,\n  \"fileIntervalSecs\"?: integer,\n  \"folder\"?: string,\n  \"format\"?: \"ndjson\"|\"json\"|\"parquet\"|\"text\"|\"bytes\"|\"avro\"|\"csv\",\n  \"id\": string,\n  \"inFlight\"?: integer,\n  \"managedIdentityClientId\"?: string,\n  \"maxObjectBytes\"?: string,\n  \"newlines\"?: \"escape\"|\"refuse\",\n  \"otherKeys\"?: \"column\"|\"drop\"|\"each\",\n  \"otherKeysColumn\"?: string,\n  \"prefix\"?: string,\n  \"sasToken\"?: string|LeaderSecret,\n  \"stallAfterSecs\"?: integer,\n  \"storageClass\"?: string,\n  \"tenantId\"?: string,\n  \"trustPublic\"?: boolean,\n  \"trustedAuthorities\"?: string,\n  \"variant\"?: \"json\"|\"native\"\n}\nor\n{\n  \"type\": \"sftp\",\n  \"compression\"?: \"none\"|\"gzip\"|\"snappy\"|\"lz4\"|\"zstd\",\n  \"compressionLevel\"?: integer,\n  \"directory\"?: string,\n  \"exceptions\"?: OnException,\n  \"field\"?: string,\n  \"fileIntervalSecs\"?: integer,\n  \"folder\"?: string,\n  \"format\"?: \"ndjson\"|\"json\"|\"parquet\"|\"text\"|\"bytes\"|\"avro\"|\"csv\",\n  \"host\": string,\n  \"hostKey\": string,\n  \"id\": string,\n  \"inFlight\"?: integer,\n  \"maxObjectBytes\"?: string,\n  \"newlines\"?: \"escape\"|\"refuse\",\n  \"otherKeys\"?: \"column\"|\"drop\"|\"each\",\n  \"otherKeysColumn\"?: string,\n  \"password\"?: string|LeaderSecret,\n  \"port\"?: integer,\n  \"prefix\"?: string,\n  \"privateKey\"?: string|LeaderSecret,\n  \"stallAfterSecs\"?: integer,\n  \"username\": string,\n  \"variant\"?: \"json\"|\"native\"\n}\nor\n{\n  \"type\": \"http\",\n  \"body\"?: \"lines\"|\"jsonArray\"|\"single\",\n  \"certificate\"?: string,\n  \"compression\"?: \"none\"|\"gzip\"|\"snappy\"|\"lz4\"|\"zstd\",\n  \"compressionLevel\"?: integer,\n  \"credentials\"?: { [name]: string|LeaderSecret },\n  \"exceptions\"?: OnException,\n  \"field\"?: string,\n  \"folder\"?: string,\n  \"format\"?: \"json\"|\"text\"|\"bytes\"|\"avro\",\n  \"headers\"?: { [name]: string },\n  \"id\": string,\n  \"inFlight\"?: integer,\n  \"maxRequestBytes\"?: string,\n  \"newlines\"?: \"escape\"|\"refuse\",\n  \"stallAfterSecs\"?: integer,\n  \"trustPublic\"?: boolean,\n  \"trustedAuthorities\"?: string,\n  \"url\": string,\n  \"zoneUrls\"?: { [name]: string }\n}\nor\n{\n  \"type\": \"prometheus\",\n  \"certificate\"?: string,\n  \"credentials\"?: { [name]: string|LeaderSecret },\n  \"exceptions\"?: OnException,\n  \"folder\"?: string,\n  \"headers\"?: { [name]: string },\n  \"id\": string,\n  \"inFlight\"?: integer,\n  \"maxRequestBytes\"?: string,\n  \"stallAfterSecs\"?: integer,\n  \"trustPublic\"?: boolean,\n  \"trustedAuthorities\"?: string,\n  \"url\": string,\n  \"version\"?: \"1.0\"|\"2.0\",\n  \"zoneUrls\"?: { [name]: string }\n}\nor\n{\n  \"type\": \"otlp\",\n  \"certificate\"?: string,\n  \"compression\"?: \"none\"|\"gzip\"|\"snappy\"|\"lz4\"|\"zstd\",\n  \"compressionLevel\"?: integer,\n  \"credentials\"?: { [name]: string|LeaderSecret },\n  \"exceptions\"?: OnException,\n  \"folder\"?: string,\n  \"headers\"?: { [name]: string },\n  \"id\": string,\n  \"inFlight\"?: integer,\n  \"maxRequestBytes\"?: string,\n  \"signal\"?: \"logs\"|\"metrics\"|\"traces\",\n  \"stallAfterSecs\"?: integer,\n  \"trustPublic\"?: boolean,\n  \"trustedAuthorities\"?: string,\n  \"url\": string,\n  \"zoneUrls\"?: { [name]: string }\n}\nor\n{\n  \"type\": \"logAnalytics\",\n  \"authEndpoint\"?: string,\n  \"certificate\"?: string,\n  \"clientId\"?: string,\n  \"clientSecret\"?: string|LeaderSecret,\n  \"endpoint\": string,\n  \"exceptions\"?: OnException,\n  \"folder\"?: string,\n  \"id\": string,\n  \"inFlight\"?: integer,\n  \"managedIdentityClientId\"?: string,\n  \"maxRequestBytes\"?: string,\n  \"ruleId\": string,\n  \"stallAfterSecs\"?: integer,\n  \"stream\": string,\n  \"tenantId\"?: string,\n  \"trustPublic\"?: boolean,\n  \"trustedAuthorities\"?: string\n}\nor\n{\n  \"type\": \"iceberg\",\n  \"accessKeyId\"?: string|LeaderSecret,\n  \"authEndpoint\"?: string,\n  \"autoCreate\"?: boolean,\n  \"catalog\": string,\n  \"certificate\"?: string,\n  \"clientId\"?: string,\n  \"clientSecret\"?: string|LeaderSecret,\n  \"compression\"?: \"none\"|\"gzip\"|\"snappy\"|\"lz4\"|\"zstd\",\n  \"compressionLevel\"?: integer,\n  \"countDistinctValues\"?: boolean,\n  \"endpoint\"?: string,\n  \"evolveSchema\"?: boolean,\n  \"exceptions\"?: OnException,\n  \"externalId\"?: string,\n  \"fileIntervalSecs\"?: integer,\n  \"folder\"?: string,\n  \"formatVersion\"?: integer,\n  \"id\": string,\n  \"inFlight\"?: integer,\n  \"maintainTable\"?: boolean,\n  \"maxObjectBytes\"?: string,\n  \"namespace\": string,\n  \"otherKeys\"?: \"column\"|\"drop\"|\"each\",\n  \"otherKeysColumn\"?: string,\n  \"partitionBy\"?: string[],\n  \"profileArn\"?: string,\n  \"region\"?: string,\n  \"roleArn\"?: string,\n  \"rolesAnywhereCertificate\"?: string,\n  \"scope\"?: string,\n  \"secretAccessKey\"?: string|LeaderSecret,\n  \"signingName\"?: string,\n  \"sortedFileClusterBytes\"?: string,\n  \"stallAfterSecs\"?: integer,\n  \"table\": string,\n  \"token\"?: string|LeaderSecret,\n  \"tokenUrl\"?: string,\n  \"trustAnchorArn\"?: string,\n  \"trustPublic\"?: boolean,\n  \"trustedAuthorities\"?: string,\n  \"warehouse\"?: string\n}\nor\n{\n  \"type\": \"delta\",\n  \"accessKeyId\"?: string|LeaderSecret,\n  \"authEndpoint\"?: string,\n  \"autoCreate\"?: boolean,\n  \"certificate\"?: string,\n  \"compression\"?: \"none\"|\"gzip\"|\"snappy\"|\"lz4\"|\"zstd\",\n  \"compressionLevel\"?: integer,\n  \"endpoint\"?: string,\n  \"evolveSchema\"?: boolean,\n  \"exceptions\"?: OnException,\n  \"externalId\"?: string,\n  \"fileIntervalSecs\"?: integer,\n  \"folder\"?: string,\n  \"id\": string,\n  \"inFlight\"?: integer,\n  \"location\"?: string,\n  \"maintainTable\"?: boolean,\n  \"maxObjectBytes\"?: string,\n  \"otherKeys\"?: \"column\"|\"drop\"|\"each\",\n  \"otherKeysColumn\"?: string,\n  \"partitionBy\"?: string[],\n  \"profileArn\"?: string,\n  \"region\"?: string,\n  \"roleArn\"?: string,\n  \"rolesAnywhereCertificate\"?: string,\n  \"secretAccessKey\"?: string|LeaderSecret,\n  \"sortedFileClusterBytes\"?: string,\n  \"stallAfterSecs\"?: integer,\n  \"trustAnchorArn\"?: string,\n  \"trustPublic\"?: boolean,\n  \"trustedAuthorities\"?: string,\n  \"unityCatalog\"?: UnityCatalog\n}\nor\n{\n  \"type\": \"postgres\",\n  \"certificate\"?: string,\n  \"database\": string,\n  \"exceptions\"?: OnException,\n  \"folder\"?: string,\n  \"host\": string,\n  \"id\": string,\n  \"inFlight\"?: integer,\n  \"otherKeys\"?: \"column\"|\"drop\"|\"each\",\n  \"otherKeysColumn\"?: string,\n  \"password\"?: string|LeaderSecret,\n  \"port\"?: integer,\n  \"stallAfterSecs\"?: integer,\n  \"table\": string,\n  \"tls\"?: \"require\"|\"disable\",\n  \"trustPublic\"?: boolean,\n  \"trustedAuthorities\"?: string,\n  \"user\": string\n}",
     "DotAt": "{\n  \"step\": string\n}\nor\n{\n  \"source\": string\n}\nor\n{\n  \"when\": string\n}\nor\n{\n  \"destination\": string\n}",

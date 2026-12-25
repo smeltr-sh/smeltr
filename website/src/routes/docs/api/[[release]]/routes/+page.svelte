@@ -215,7 +215,9 @@
               Choose a work branch. Set <code>base</code> to its last read commit. On 409, compare your
               edits with the new revision before retrying.
             </p>{/if}
-          {#if op.note}<p><Prose text={op.note} /></p>{/if}
+          {#each op.note?.split('\n\n') ?? [] as paragraph (paragraph)}
+            <p><Prose text={paragraph} /></p>
+          {/each}
           {#if op.body !== undefined}
             <p><strong>Request body</strong></p>
             <RequestType text={op.schema ?? ''} types={data.types} release={data.release} />

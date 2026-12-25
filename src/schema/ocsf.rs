@@ -12,14 +12,15 @@ use super::Fields;
 use crate::config_file::{Requirement, SchemaFieldDto};
 
 /// How much of a class becomes the schema.
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Cut {
     /// How many keys deep fields are taken: 1 is the class's own attributes.
     #[serde(default = "default_depth")]
     pub(crate) depth: usize,
     /// Which requirements are taken, as OCSF names them: `required`, `recommended`, `optional`.
     #[serde(default = "default_levels")]
+    #[schemars(with = "Vec<Requirement>")]
     pub(crate) levels: Vec<String>,
     /// The profiles whose attributes are taken, by name. OCSF applies none unless a record says so.
     #[serde(default)]
