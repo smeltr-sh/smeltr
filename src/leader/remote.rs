@@ -42,7 +42,7 @@ pub(crate) const MIN_POLL: Duration = Duration::from_secs(10);
 pub(crate) const MAX_POLL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The remote this leader follows. An empty `url` follows none.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Remote {
     pub url: String,
@@ -51,6 +51,7 @@ pub struct Remote {
     pub token: Option<Secret>,
     /// Zero is off: the remote is fetched on Sync now only.
     #[serde(rename = "pollSeconds", with = "crate::core::time::seconds")]
+    #[schemars(with = "u64")]
     pub poll: Duration,
     /// Approve squashes a change here and pushes it to the host's `main`. Off, changes are merged on the host.
     pub approve_pushes: bool,
@@ -129,7 +130,7 @@ fn is_plain(url: &str) -> bool {
 // -- a sync -------------------------------------------------------------------
 
 /// Why the last sync did not leave the fleet on the remote's head.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Failure {
     /// The remote's head it was about, when the fetch got that far.
@@ -141,7 +142,7 @@ pub(crate) struct Failure {
 }
 
 /// What the last sync found, as the settings page shows it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SyncState {
     /// When the remote last answered, unix millis.

@@ -50,7 +50,7 @@ pub(crate) fn secret_label(channel: &Channel) -> Option<String> {
 pub(crate) const MAIL_PASSWORD_KEY: &str = "alerts.mail.password";
 
 /// The one mail server every email channel sends through.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Mail {
     /// Off, no email is sent, and what email channels would be told waits until it is on.
@@ -65,7 +65,7 @@ pub(crate) struct Mail {
 }
 
 /// How the connection to the mail server is encrypted. Always encrypted: the password and what is sent cross it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 enum Encryption {
     /// Plain at first, then upgraded; refused if the server cannot upgrade. Usually port 587.
@@ -85,7 +85,7 @@ fn mail(store: &Store) -> Result<Option<Mail>, StoreError> {
 }
 
 /// One place warnings are sent.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Channel {
     /// Names the channel in the store and in its sealed secret. Its name can change; this cannot.
@@ -108,8 +108,9 @@ pub(crate) struct Channel {
     pub(crate) muted_until: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "ChannelKind")]
 pub(crate) enum Kind {
     #[serde(rename_all = "camelCase")]
     Webhook {
@@ -126,7 +127,7 @@ pub(crate) enum Kind {
 }
 
 /// What a webhook's body looks like.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Format {
     /// Each warning as a JSON object, its fields as the catalog names them.
@@ -141,7 +142,7 @@ pub(crate) enum Format {
 }
 
 /// A send that failed, kept until the channel takes one, for the channel's own warning and the page.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Failing {
     /// The channel's name when it failed.
@@ -801,7 +802,7 @@ pub(crate) fn tidy(mut channel: Channel) -> Channel {
 }
 
 /// What a test send found.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Tested {
     /// The host that took it.

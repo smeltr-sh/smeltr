@@ -236,7 +236,8 @@ fn newer(release: Core, (own, pre): (Core, Option<&str>)) -> bool {
 }
 
 /// What Admin -> System -> General reads and saves.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Checking {
     /// Whether the leader checks for new releases; on until it is turned off.
     pub(crate) check: bool,

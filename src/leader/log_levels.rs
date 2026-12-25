@@ -245,7 +245,8 @@ mod tests {
     async fn levels_set_are_held_for_the_heartbeat_and_held_again_on_a_restart() {
         let state = crate::leader::secrets_delivery_tests::state("log-levels-held");
         let set = levels(None, &[("sources", "trace")]);
-        let put = put_settings(State(state.clone()), None, Json(set.clone())).await;
+        let sent = serde_json::from_value(serde_json::to_value(&set).unwrap()).unwrap();
+        let put = put_settings(State(state.clone()), None, Json(sent)).await;
         assert!(put.succeeded());
         assert_eq!(state.log_levels.get(), set);
         let restarted = AppState {
