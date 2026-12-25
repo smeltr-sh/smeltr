@@ -439,14 +439,19 @@ impl Committer for DeltaCommitter {
                 }
                 Ok(())
             }
-            Ok(false) => Err(CommitError::Conflict),
-            Err(why) => {
-                if self.advance().is_ok() && self.landed() {
+            // Refused or lost. A refusal may be of our own commit: after a server error, the store's client sends it
+            // again, and the first may have landed.
+            written => {
+                let read = self.advance();
+                if read.is_ok() && self.landed() {
                     return Ok(());
                 }
-                Err(CommitError::Unknown(format!(
-                    "the commit's answer was lost, and the log is read before committing again: {why}"
-                )))
+                match written.and(read) {
+                    Ok(()) => Err(CommitError::Conflict),
+                    Err(why) => Err(CommitError::Unknown(format!(
+                        "the commit's answer was lost, and the log is read before committing again: {why}"
+                    ))),
+                }
             }
         }
     }
@@ -3287,6 +3292,29 @@ mod tests {
 
         committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
         assert_eq!(action(&table.commit(2).unwrap(), "txn")["version"], 2);
+    }
+
+    #[test]
+    fn a_commit_refused_because_it_had_landed_is_found_on_the_same_try() {
+        let table = Table::new();
+        let mut committer = table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
+        table.arm(Fault::Resent);
+
+        // If this were a conflict, a writer that gave up now would delete the file, which the log names.
+        assert_eq!(committer.commit(&[file(&committer, &[], &[], None)]), Ok(()));
+        assert_eq!(adds(&table.commit(1).unwrap()).len(), 1);
+        assert!(table.commit(2).is_none());
+    }
+
+    #[test]
+    fn a_refused_commit_may_have_landed_when_the_log_cannot_be_read() {
+        let table = Table::new();
+        let mut committer = table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
+        *table.store.taken.lock() = Some("not an action".into());
+        table.arm(Fault::Taken);
+
+        let failed = committer.commit(&[file(&committer, &[], &[], None)]);
+        assert!(matches!(failed, Err(CommitError::Unknown(_))), "{failed:?}");
     }
 
     #[test]
