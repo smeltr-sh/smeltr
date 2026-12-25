@@ -6,7 +6,7 @@ use crate::core::buffer::MemoryBudget;
 use crate::core::id::SourceId;
 use crate::heartbeat::{self, PartitionRef};
 use crate::io::{IoError, Opener};
-use crate::memory_bank::MemoryBank;
+use crate::memory_bank::{MemoryAccount, MemoryBank};
 use crate::metrics::{Metrics, MetricsHandle};
 use crate::runtime::egress::Egress;
 use crate::runtime::handoff::{Acks, BlockCause, Ready};
@@ -120,6 +120,8 @@ pub(crate) struct Deployment {
     /// The banks sized to the worker's memory, the destination queues' and the sources', and where what their accounts
     /// have borrowed is reported ([`Deployment::note_banks`]).
     banks: (Arc<MemoryBank>, Arc<MemoryBank>),
+    /// Table maintenance's account, the only one on its bank.
+    pub(crate) maintenance: Arc<MemoryAccount>,
     registry: Arc<Metrics>,
 }
 
@@ -158,6 +160,11 @@ impl Deployment {
             destinations.borrowed() as f64,
         );
         registry_gauge(registry, "smeltr_source_shared_memory_bytes", sources.borrowed() as f64);
+        registry_gauge(
+            registry,
+            "smeltr_table_maintenance_memory_bytes",
+            self.maintenance.held() as f64,
+        );
         let allocated = crate::core::buffer::allocated_bytes();
         registry_gauge(registry, "smeltr_memory_allocated_bytes", allocated as f64);
     }
@@ -631,6 +638,7 @@ pub(crate) fn deploy(
         streams,
         memory_warning: None,
         banks: (egress_bank, source_bank),
+        maintenance: MemoryBank::new(fit.maintenance).open(0),
         registry,
     };
     let mut lanes = Vec::new();
@@ -733,6 +741,13 @@ pub(crate) fn deploy(
             "destination shared memory",
             "destination shared memory",
             fit.egress,
+        ));
+    }
+    if fit.maintenance > 0 {
+        ceilings.push(memory::Part::worker(
+            "table maintenance",
+            "table maintenance",
+            fit.maintenance,
         ));
     }
     // The reserves are counted above, each its source's.
@@ -890,6 +905,7 @@ mod tests {
             }),
             memory_warning: None,
             banks: (MemoryBank::new(0), MemoryBank::new(0)),
+            maintenance: MemoryBank::new(0).open(0),
             registry: registry.clone(),
         });
 
@@ -1134,6 +1150,49 @@ mod tests {
         let took = began.elapsed();
         stop_deployment(deployment);
         assert!(took < Duration::from_secs(4), "the start took {took:?}");
+    }
+
+    /// Table maintenance gets a memory part of its own when a destination maintains its table, and what a run holds of
+    /// it is reported.
+    #[test]
+    fn a_deployment_that_maintains_a_table_reports_the_memory_maintenance_has_and_holds() {
+        let mut spec = unanswered(
+            "maintenance-memory",
+            r#"[{"id":"m","type":"metrics","bucketSeconds":1}]"#,
+            r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]}]"#,
+        );
+        write(
+            &spec.repo_dir,
+            "groups/west/destinations.json",
+            r#"[{"id":"d","type":"delta","location":"s3://lake/t"}]"#,
+        );
+        spec.commit = commit(&spec.repo_dir, "a table to maintain");
+        let deployment = crate::worker::supervisor::start_deployment(&spec, &child::Runtime::default()).unwrap();
+        let gauge = |name: &str, part: Option<&str>| {
+            (deployment.registry.snapshot().iter())
+                .find(|s| {
+                    s.key.name == name
+                        && part.is_none_or(|part| s.key.labels.iter().any(|(k, v)| *k == "part" && v == part))
+                })
+                .map(|s| match s.value {
+                    crate::metrics::MetricValue::Gauge(v) => v,
+                    ref other => panic!("{name} is {other:?}"),
+                })
+        };
+
+        let most = deployment.maintenance.largest();
+        assert!(most > 0);
+        let part = |part| gauge("smeltr_memory_part_bytes", Some(part));
+        assert_eq!(part("table maintenance"), Some(most as f64));
+        let destinations = part("destination shared memory").unwrap();
+        assert!(
+            (destinations - most as f64).abs() <= 1.0,
+            "half each, not {destinations} and {most}"
+        );
+        let _held = deployment.maintenance.try_take(1000).unwrap().unwrap();
+        deployment.note_banks();
+        assert_eq!(gauge("smeltr_table_maintenance_memory_bytes", None), Some(1000.0));
+        stop_deployment(deployment);
     }
 
     /// A source that still has records to hand over, one to a batch.

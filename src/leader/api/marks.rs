@@ -98,7 +98,7 @@ pub(crate) async fn reset_history(
 }
 
 /// The preset to pick for a source, for its senders, or for both.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub(crate) struct Picking {
     pub(crate) rows: Option<Preset>,
     pub(crate) senders: Option<Preset>,
@@ -127,7 +127,7 @@ pub(crate) async fn put_preset(
 }
 
 /// A below-normal warning of a source, by when it began, and what an editor answered it was.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Marked {
     pub(crate) since_millis: i64,
@@ -135,7 +135,7 @@ pub(crate) struct Marked {
 }
 
 /// A below-normal warning of one sender of a source, and what an editor answered it was.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SenderMarked {
     #[serde(flatten)]
@@ -196,7 +196,7 @@ pub(crate) async fn past_sender(
 }
 
 /// What [`chart`] and [`chart_sender`] are asked: a span, and for a sender, which.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ChartQuery {
     from_millis: i64,

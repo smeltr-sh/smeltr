@@ -77,11 +77,12 @@ pub(super) fn answer<'a>(
 
 /// One source's sender fields as an editor changed them: `edits` as its group's workers are sent them, and which fields
 /// stay watched once new ones are not watched.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SourceFields {
     /// Absent from the body of [`put_sender_fields`], which names it in its path.
     #[serde(default)]
+    #[schemars(skip)]
     pub(crate) group: String,
     #[serde(flatten)]
     pub(crate) edits: SenderFields,
@@ -133,7 +134,7 @@ pub(crate) struct Reset {
 }
 
 /// What an editor answered a below-normal warning was.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Was {
     Normal,

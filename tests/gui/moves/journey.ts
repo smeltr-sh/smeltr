@@ -3675,8 +3675,9 @@ const setAgentSites: Move = {
     await sites.getByRole('textbox', { name: 'site' }).fill(name);
     const save = page.getByRole('button', { name: 'Save', exact: true });
     await save.click();
+    // Save is off while it saves too, so the page does not tell when the leader has the site.
+    await expect.poll(async () => (await settings()).sites).toEqual([name]);
     await expect(save).toBeDisabled();
-    expect((await settings()).sites).toEqual([name]);
     return `let agents read ${name}`;
   },
 };

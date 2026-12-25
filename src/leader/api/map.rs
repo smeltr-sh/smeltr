@@ -135,7 +135,7 @@ pub(crate) async fn get_map_measurements(
 // than every group's, which `/api/map` needs and this does not: the question is about one object, and the group it
 // runs in is part of naming it.
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StatsQuery {
     /// Branch only, the same as the map's: stats are about what the fleet runs, never about an editor's buffer.

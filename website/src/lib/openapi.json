@@ -1,6 +1,32 @@
 {
   "components": {
     "schemas": {
+      "AnswerAnswer": {
+        "anyOf": [
+          {
+            "enum": [
+              "ignore",
+              "tag",
+              "drop",
+              "block"
+            ]
+          },
+          {
+            "properties": {
+              "deliver": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "deliver"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "AnswerApiError": {
         "properties": {
           "assignmentIndex": {
@@ -492,6 +518,95 @@
         ],
         "type": "object"
       },
+      "AnswerDestinationStats": {
+        "properties": {
+          "bytesRate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerSpread"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "delivered": {
+            "format": "double",
+            "type": "number"
+          },
+          "queues": {
+            "items": {
+              "$ref": "#/components/schemas/AnswerQueueFill"
+            },
+            "type": "array"
+          },
+          "rate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerSpread"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "received": {
+            "format": "double",
+            "type": "number"
+          },
+          "rejected": {
+            "format": "double",
+            "type": "number"
+          },
+          "rejectedBySource": {
+            "items": {
+              "$ref": "#/components/schemas/AnswerSourceRefusals"
+            },
+            "type": "array"
+          },
+          "roundTrip": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerSpread"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "roundTripMs": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "sendFailed": {
+            "format": "double",
+            "type": "number"
+          },
+          "stalls": {
+            "format": "double",
+            "type": "number"
+          },
+          "throttledMs": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "received",
+          "delivered",
+          "sendFailed",
+          "rejected",
+          "stalls",
+          "rejectedBySource",
+          "queues",
+          "roundTripMs",
+          "throttledMs"
+        ],
+        "type": "object"
+      },
       "AnswerDirectiveAction": {
         "oneOf": [
           {
@@ -636,6 +751,33 @@
         ],
         "type": "object"
       },
+      "AnswerExpectedPoint": {
+        "properties": {
+          "fromMillis": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "high": {
+            "format": "double",
+            "type": "number"
+          },
+          "low": {
+            "format": "double",
+            "type": "number"
+          },
+          "toMillis": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "fromMillis",
+          "toMillis",
+          "low",
+          "high"
+        ],
+        "type": "object"
+      },
       "AnswerFieldDto": {
         "additionalProperties": false,
         "properties": {
@@ -651,6 +793,111 @@
           "type"
         ],
         "type": "object"
+      },
+      "AnswerFieldNow": {
+        "properties": {
+          "added": {
+            "type": "boolean"
+          },
+          "checked": {
+            "type": "boolean"
+          },
+          "field": {
+            "type": "string"
+          },
+          "new": {
+            "type": "boolean"
+          },
+          "pick": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerFieldPick"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "senders": {
+            "items": {
+              "$ref": "#/components/schemas/AnswerSenderNow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "field",
+          "checked",
+          "added",
+          "new",
+          "pick",
+          "senders"
+        ],
+        "type": "object"
+      },
+      "AnswerFieldPick": {
+        "oneOf": [
+          {
+            "properties": {
+              "state": {
+                "const": "watched",
+                "type": "string"
+              },
+              "values": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "state",
+              "values"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "learning",
+                "type": "string"
+              },
+              "untilMillis": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "state",
+              "untilMillis"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "oneValue",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "tooMany",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "AnswerFlowNormal": {
         "properties": {
@@ -1327,6 +1574,46 @@
         ],
         "type": "object"
       },
+      "AnswerPastSpan": {
+        "properties": {
+          "fromMillis": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "holds": {
+            "type": "boolean"
+          },
+          "learned": {
+            "type": "boolean"
+          },
+          "markedBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "toMillis": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "fromMillis",
+          "toMillis",
+          "learned"
+        ],
+        "type": "object"
+      },
       "AnswerPipelineDto": {
         "additionalProperties": false,
         "properties": {
@@ -1364,6 +1651,57 @@
         ],
         "type": "object"
       },
+      "AnswerPipelineStats": {
+        "properties": {
+          "microsPerRow": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "perRow": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerSpread"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerSpread"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rowsIn": {
+            "format": "double",
+            "type": "number"
+          },
+          "rowsOut": {
+            "format": "double",
+            "type": "number"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/AnswerStepShare"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "rowsIn",
+          "rowsOut",
+          "steps"
+        ],
+        "type": "object"
+      },
       "AnswerPoisonEdge": {
         "properties": {
           "destination": {
@@ -1388,6 +1726,23 @@
         ],
         "type": "object"
       },
+      "AnswerPreset": {
+        "oneOf": [
+          {
+            "enum": [
+              "fast",
+              "sensitive",
+              "balanced",
+              "quiet"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "off",
+            "type": "string"
+          }
+        ]
+      },
       "AnswerPushOut": {
         "properties": {
           "hostTip": {
@@ -1406,6 +1761,31 @@
         "required": [
           "state",
           "message"
+        ],
+        "type": "object"
+      },
+      "AnswerQueueFill": {
+        "properties": {
+          "budget": {
+            "format": "double",
+            "type": "number"
+          },
+          "bytes": {
+            "format": "double",
+            "type": "number"
+          },
+          "stale": {
+            "type": "boolean"
+          },
+          "worker": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker",
+          "bytes",
+          "budget",
+          "stale"
         ],
         "type": "object"
       },
@@ -1446,6 +1826,64 @@
           "workers"
         ],
         "type": "object"
+      },
+      "AnswerReason": {
+        "oneOf": [
+          {
+            "properties": {
+              "high": {
+                "format": "double",
+                "type": "number"
+              },
+              "kind": {
+                "const": "width",
+                "type": "string"
+              },
+              "low": {
+                "format": "double",
+                "type": "number"
+              },
+              "perSecond": {
+                "format": "double",
+                "type": "number"
+              },
+              "windowMillis": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "windowMillis",
+              "perSecond",
+              "low",
+              "high"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "edgeMillis": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "kind": {
+                "const": "gap",
+                "type": "string"
+              },
+              "silenceMillis": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "silenceMillis",
+              "edgeMillis"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "AnswerRenamePairDto": {
         "additionalProperties": false,
@@ -1571,6 +2009,122 @@
         ],
         "type": "object"
       },
+      "AnswerRouteShare": {
+        "properties": {
+          "condition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "matched": {
+            "format": "double",
+            "type": "number"
+          },
+          "pipeline": {
+            "type": "string"
+          },
+          "route": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "route",
+          "pipeline",
+          "matched"
+        ],
+        "type": "object"
+      },
+      "AnswerSenderNow": {
+        "properties": {
+          "below": {
+            "type": "boolean"
+          },
+          "expected": {
+            "items": {
+              "$ref": "#/components/schemas/AnswerExpectedPoint"
+            },
+            "type": "array"
+          },
+          "high": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "low": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "markedBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "now": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "points": {
+            "items": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                {
+                  "format": "double",
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "saidNormal": {
+            "type": "boolean"
+          },
+          "sinceMillis": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "value": {
+            "type": "string"
+          },
+          "warned": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "value",
+          "points",
+          "expected",
+          "now",
+          "low",
+          "high",
+          "below",
+          "sinceMillis",
+          "markedBy",
+          "saidNormal",
+          "warned"
+        ],
+        "type": "object"
+      },
       "AnswerSeverity": {
         "enum": [
           "failed",
@@ -1578,6 +2132,96 @@
           "info"
         ],
         "type": "string"
+      },
+      "AnswerSourceRefusals": {
+        "properties": {
+          "rejected": {
+            "format": "double",
+            "type": "number"
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "rejected"
+        ],
+        "type": "object"
+      },
+      "AnswerSourceStats": {
+        "properties": {
+          "bytesRate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerSpread"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "expected": {
+            "items": {
+              "$ref": "#/components/schemas/AnswerExpectedPoint"
+            },
+            "type": "array"
+          },
+          "lag": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerSpread"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pollPerRow": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerSpread"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "polled": {
+            "format": "double",
+            "type": "number"
+          },
+          "rate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerSpread"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "routes": {
+            "items": {
+              "$ref": "#/components/schemas/AnswerRouteShare"
+            },
+            "type": "array"
+          },
+          "unmatched": {
+            "format": "double",
+            "type": "number"
+          },
+          "unmatchedPolicy": {
+            "$ref": "#/components/schemas/AnswerAnswer"
+          }
+        },
+        "required": [
+          "polled",
+          "unmatched",
+          "unmatchedPolicy",
+          "routes"
+        ],
+        "type": "object"
       },
       "AnswerSpan": {
         "properties": {
@@ -1632,6 +2276,52 @@
           "name",
           "values",
           "points"
+        ],
+        "type": "object"
+      },
+      "AnswerSpread": {
+        "properties": {
+          "buckets": {
+            "items": {
+              "$ref": "#/components/schemas/AnswerSpreadPoint"
+            },
+            "type": "array"
+          },
+          "max": {
+            "format": "double",
+            "type": "number"
+          },
+          "mean": {
+            "format": "double",
+            "type": "number"
+          },
+          "min": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "min",
+          "max",
+          "mean",
+          "buckets"
+        ],
+        "type": "object"
+      },
+      "AnswerSpreadPoint": {
+        "properties": {
+          "bucketMillis": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "value": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "bucketMillis",
+          "value"
         ],
         "type": "object"
       },
@@ -2063,6 +2753,32 @@
             "type": "object"
           }
         ]
+      },
+      "AnswerStepShare": {
+        "properties": {
+          "dropped": {
+            "format": "double",
+            "type": "number"
+          },
+          "errored": {
+            "format": "double",
+            "type": "number"
+          },
+          "micros": {
+            "format": "double",
+            "type": "number"
+          },
+          "step": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "step",
+          "dropped",
+          "errored",
+          "micros"
+        ],
+        "type": "object"
       },
       "AnswerStoredFieldShape": {
         "properties": {
@@ -2660,6 +3376,71 @@
         ],
         "type": "object"
       },
+      "AnswerWarningSpan": {
+        "properties": {
+          "condition": {
+            "$ref": "#/components/schemas/AnswerCondition"
+          },
+          "endedMillis": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "severity": {
+            "$ref": "#/components/schemas/AnswerSeverity"
+          },
+          "startedMillis": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "condition",
+          "severity",
+          "startedMillis"
+        ],
+        "type": "object"
+      },
+      "AnswerWorkerGroupOut": {
+        "properties": {
+          "deployed": {
+            "type": "boolean"
+          },
+          "hue": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "deployed"
+        ],
+        "type": "object"
+      },
       "AnswerWorkerOut": {
         "properties": {
           "accepts": {
@@ -2870,6 +3651,14 @@
         ],
         "type": "string"
       },
+      "NodeKind": {
+        "enum": [
+          "source",
+          "pipeline",
+          "destination"
+        ],
+        "type": "string"
+      },
       "ParserKindDto": {
         "oneOf": [
           {
@@ -3030,6 +3819,23 @@
               "patterns"
             ],
             "type": "object"
+          }
+        ]
+      },
+      "Preset": {
+        "oneOf": [
+          {
+            "enum": [
+              "fast",
+              "sensitive",
+              "balanced",
+              "quiet"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "off",
+            "type": "string"
           }
         ]
       },
@@ -3452,6 +4258,13 @@
           }
         ]
       },
+      "Was": {
+        "enum": [
+          "normal",
+          "outage"
+        ],
+        "type": "string"
+      },
       "WorkerKind": {
         "oneOf": [
           {
@@ -3651,7 +4464,7 @@
           {
             "in": "query",
             "name": "branch",
-            "required": false,
+            "required": true,
             "schema": {
               "type": [
                 "string",
@@ -3806,7 +4619,1626 @@
         "summary": "Create or replace a pipeline on a branch",
         "x-smeltr-access": "Editor in this area",
         "x-smeltr-body": "folder?: string, id: string, name: string, produces?: string[] = [], steps?: Step[] = []",
-        "x-smeltr-query": "branch?: string"
+        "x-smeltr-query": "branch: string"
+      }
+    },
+    "/api/areas/{area}/sources/{id}/chart": {
+      "get": {
+        "description": "The area is the source's worker group. `fromMillis` and `toMillis` are in milliseconds since the Unix epoch. `points` pairs the time each point began with its rows per second, and `pointMillis` is the width of a point. Set `windowMillis` to 300000, 1800000, 21600000 or 86400000 to average each point over that long before the point ends. Any other value is ignored.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "area",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "fromMillis",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "toMillis",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "windowMillis",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "expected": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerExpectedPoint"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "pointMillis": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "points": {
+                      "items": {
+                        "maxItems": 2,
+                        "minItems": 2,
+                        "prefixItems": [
+                          {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          {
+                            "format": "double",
+                            "type": "number"
+                          }
+                        ],
+                        "type": "array"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "pointMillis",
+                    "points",
+                    "expected"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "expected": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerExpectedPoint"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "pointMillis": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "points": {
+                      "items": {
+                        "maxItems": 2,
+                        "minItems": 2,
+                        "prefixItems": [
+                          {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          {
+                            "format": "double",
+                            "type": "number"
+                          }
+                        ],
+                        "type": "array"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Read a source's rate over a time range, against its normal range",
+        "x-smeltr-access": "Viewer in this area",
+        "x-smeltr-body": null,
+        "x-smeltr-query": "fromMillis: integer, toMillis: integer, windowMillis?: integer"
+      }
+    },
+    "/api/areas/{area}/sources/{id}/mark": {
+      "post": {
+        "description": "The area is the source's worker group. For `sinceMillis`, send the warning's `fromMillis` from `GET /api/areas/{area}/sources/{id}/past`. The source's normal range is learned from the time of a warning marked `normal`, and not from the time of one marked `outage`. Either mark makes the warning informational and replaces an earlier mark. If no warning of the past year began at that time, the answer is 404.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "area",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "sinceMillis": {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  "was": {
+                    "$ref": "#/components/schemas/Was"
+                  }
+                },
+                "required": [
+                  "sinceMillis",
+                  "was"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Mark one of a source's past warnings as normal or as an outage",
+        "x-smeltr-access": "Editor in this area",
+        "x-smeltr-body": "sinceMillis: integer, was: \"normal\"|\"outage\"",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/areas/{area}/sources/{id}/past": {
+      "get": {
+        "description": "The area is the source's worker group. `warnings` covers the past year, newest first, and includes a warning that is still up. `silences` lists the longest quiet spells of the year, longest first. `learned`, on each warning and quiet spell, says whether the source's normal range is learned from its time. `judgedFromMillis` is there while the source has less than a week of history, and says when judging starts.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "area",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "judgedFromMillis": {
+                      "format": "int64",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "preset": {
+                      "$ref": "#/components/schemas/AnswerPreset"
+                    },
+                    "quietLimitMillis": {
+                      "format": "int64",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "silences": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerPastSpan"
+                      },
+                      "type": "array"
+                    },
+                    "warnings": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerPastSpan"
+                      },
+                      "type": "array"
+                    },
+                    "weekdaysFromMillis": {
+                      "format": "int64",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "warnings",
+                    "silences",
+                    "preset"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "judgedFromMillis": {
+                      "format": "int64",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "preset": {
+                      "$ref": "#/components/schemas/AnswerPreset"
+                    },
+                    "quietLimitMillis": {
+                      "format": "int64",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "silences": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerPastSpan"
+                      },
+                      "type": "array"
+                    },
+                    "warnings": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerPastSpan"
+                      },
+                      "type": "array"
+                    },
+                    "weekdaysFromMillis": {
+                      "format": "int64",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "List a source's past below-normal warnings and its longest quiet spells",
+        "x-smeltr-access": "Viewer in this area",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      }
+    },
+    "/api/areas/{area}/sources/{id}/preset": {
+      "put": {
+        "description": "The area is the source's worker group. `rows` is for the source's own rate, and is `balanced` until you choose. `senders` is for each sender's rate, and is `quiet` until you choose. A preset you leave out stays as it is. A reading is taken every 5 minutes, and the preset sets how many in a row must be below normal before a warning comes: 1 at `fast`, 3 at `sensitive`, 4 at `balanced` and 6 at `quiet`. A faster preset also warns on more dips. `off` never warns.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "area",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "rows": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/Preset"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "senders": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/Preset"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Choose how soon a source or its senders warn below normal",
+        "x-smeltr-access": "Editor in this area",
+        "x-smeltr-body": "rows?: \"fast\"|\"sensitive\"|\"balanced\"|\"quiet\"|\"off\", senders?: \"fast\"|\"sensitive\"|\"balanced\"|\"quiet\"|\"off\"",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/areas/{area}/sources/{id}/reset-history": {
+      "post": {
+        "description": "The area is the source's worker group. You cannot undo a reset. Do it only after a lasting change in how much the source reads. The source gives no below-normal warnings for the next 7 days.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "area",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Forget a source's history and learn its normal range again",
+        "x-smeltr-access": "Editor in this area",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      }
+    },
+    "/api/areas/{area}/sources/{id}/senders": {
+      "get": {
+        "description": "The area is the source's worker group. `checked` says whether the field is watched for senders. `points` gives each sender's rows per second over the last day. `now`, `low` and `high` are in rows per second too, and are null while the sender is not judged. `watchesNew` says whether a new field is watched when it first arrives.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "area",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "fields": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerFieldNow"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "preset": {
+                      "$ref": "#/components/schemas/AnswerPreset"
+                    },
+                    "watchesNew": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "fields",
+                    "watchesNew",
+                    "preset"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "fields": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerFieldNow"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "preset": {
+                      "$ref": "#/components/schemas/AnswerPreset"
+                    },
+                    "watchesNew": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "List a source's sender fields, and each sender's rate against its normal range",
+        "x-smeltr-access": "Viewer in this area",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      }
+    },
+    "/api/areas/{area}/sources/{id}/senders/chart": {
+      "get": {
+        "description": "The area is the source's worker group. `field` and `value` name the sender, as in `GET /api/areas/{area}/sources/{id}/senders`. The times, `windowMillis` and the answer are the same as in `GET /api/areas/{area}/sources/{id}/chart`.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "area",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "field",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "fromMillis",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "toMillis",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "value",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "windowMillis",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "expected": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerExpectedPoint"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "pointMillis": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "points": {
+                      "items": {
+                        "maxItems": 2,
+                        "minItems": 2,
+                        "prefixItems": [
+                          {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          {
+                            "format": "double",
+                            "type": "number"
+                          }
+                        ],
+                        "type": "array"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "pointMillis",
+                    "points",
+                    "expected"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "expected": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerExpectedPoint"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "pointMillis": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "points": {
+                      "items": {
+                        "maxItems": 2,
+                        "minItems": 2,
+                        "prefixItems": [
+                          {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          {
+                            "format": "double",
+                            "type": "number"
+                          }
+                        ],
+                        "type": "array"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Read one sender's rate over a time range, against its normal range",
+        "x-smeltr-access": "Viewer in this area",
+        "x-smeltr-body": null,
+        "x-smeltr-query": "field: string, fromMillis: integer, toMillis: integer, value: string, windowMillis?: integer"
+      }
+    },
+    "/api/areas/{area}/sources/{id}/senders/fields": {
+      "put": {
+        "description": "The area is the source's worker group. The request replaces all three lists, so send every field you want to keep in each. `unchecked` names the fields to stop watching, and `added` the fields to watch as well. To stop watching new fields, send `locked` with the fields to keep watching. To watch new fields, leave `locked` out. Workers follow the change from their next heartbeat.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "area",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "added": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "locked": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  },
+                  "unchecked": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Choose which of a source's fields are watched for senders",
+        "x-smeltr-access": "Editor in this area",
+        "x-smeltr-body": "added?: string[] = [], locked?: string[], unchecked?: string[] = []",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/areas/{area}/sources/{id}/senders/mark": {
+      "post": {
+        "description": "The area is the source's worker group. `field` and `value` name the sender. For `sinceMillis`, send the warning's `fromMillis` from `GET /api/areas/{area}/sources/{id}/senders/past`. The sender's normal range is learned from the time of a warning marked `normal`, and not from the time of one marked `outage`. The source's warning about senders below normal becomes informational once every sender still below normal is marked.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "area",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "field": {
+                    "type": "string"
+                  },
+                  "sinceMillis": {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  "value": {
+                    "type": "string"
+                  },
+                  "was": {
+                    "$ref": "#/components/schemas/Was"
+                  }
+                },
+                "required": [
+                  "field",
+                  "value",
+                  "sinceMillis",
+                  "was"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Mark one of a sender's past warnings as normal or as an outage",
+        "x-smeltr-access": "Editor in this area",
+        "x-smeltr-body": "field: string, sinceMillis: integer, value: string, was: \"normal\"|\"outage\"",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/areas/{area}/sources/{id}/senders/past": {
+      "get": {
+        "description": "The area is the source's worker group. `field` and `value` name the sender, as in `GET /api/areas/{area}/sources/{id}/senders`. `warnings` covers the past year, newest first, and includes a warning that is still up. `silences` is always empty for a sender.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "area",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "field",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "value",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "judgedFromMillis": {
+                      "format": "int64",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "preset": {
+                      "$ref": "#/components/schemas/AnswerPreset"
+                    },
+                    "quietLimitMillis": {
+                      "format": "int64",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "silences": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerPastSpan"
+                      },
+                      "type": "array"
+                    },
+                    "warnings": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerPastSpan"
+                      },
+                      "type": "array"
+                    },
+                    "weekdaysFromMillis": {
+                      "format": "int64",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "warnings",
+                    "silences",
+                    "preset"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "judgedFromMillis": {
+                      "format": "int64",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "preset": {
+                      "$ref": "#/components/schemas/AnswerPreset"
+                    },
+                    "quietLimitMillis": {
+                      "format": "int64",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "silences": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerPastSpan"
+                      },
+                      "type": "array"
+                    },
+                    "warnings": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerPastSpan"
+                      },
+                      "type": "array"
+                    },
+                    "weekdaysFromMillis": {
+                      "format": "int64",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "List one sender's past below-normal warnings",
+        "x-smeltr-access": "Viewer in this area",
+        "x-smeltr-body": null,
+        "x-smeltr-query": "field: string, value: string"
+      }
+    },
+    "/api/areas/{area}/stats": {
+      "get": {
+        "description": "The area is the ID of a worker group. `id` is the ID of the source, pipeline or destination. `windowMinutes` can be from 1 to 43200, which is 30 days. The answer has `source`, `pipeline` or `destination`, whichever `kind` names. Leave out `branch` to read main.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "area",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "branch",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/NodeKind"
+            }
+          },
+          {
+            "in": "query",
+            "name": "windowMinutes",
+            "required": false,
+            "schema": {
+              "default": 10,
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "bucketMillis": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "destination": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerDestinationStats"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "group": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "$ref": "#/components/schemas/AnswerNodeKind"
+                    },
+                    "nowMillis": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "pipeline": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerPipelineStats"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "source": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerSourceStats"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "warnings": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerWarningSpan"
+                      },
+                      "type": "array"
+                    },
+                    "windowMillis": {
+                      "format": "int64",
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "group",
+                    "kind",
+                    "id",
+                    "windowMillis",
+                    "bucketMillis",
+                    "nowMillis"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "bucketMillis": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "destination": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerDestinationStats"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "group": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "$ref": "#/components/schemas/AnswerNodeKind"
+                    },
+                    "nowMillis": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "pipeline": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerPipelineStats"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "source": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerSourceStats"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "warnings": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerWarningSpan"
+                      },
+                      "type": "array"
+                    },
+                    "windowMillis": {
+                      "format": "int64",
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Read the recent counts of one source, pipeline or destination",
+        "x-smeltr-access": "Viewer in this area",
+        "x-smeltr-body": null,
+        "x-smeltr-query": "branch?: string, id: string, kind: \"source\"|\"pipeline\"|\"destination\", windowMinutes?: integer = 10"
       }
     },
     "/api/branches": {
@@ -5886,6 +8318,669 @@
         "x-smeltr-access": "Viewer in at least one area",
         "x-smeltr-body": null,
         "x-smeltr-query": "info?: boolean = false"
+      }
+    },
+    "/api/worker-groups": {
+      "get": {
+        "description": "Leave out `branch` to read main. Set `deployed=true` to list the groups that the workers run now, whatever the branch. The answer includes only the groups you can view. To save on a branch, list that branch first, and send its `commit` as the base commit. `sharedHue` is the map color of the shared area.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "branch",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "deployed",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "groups": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerWorkerGroupOut"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "sharedHue": {
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "groups"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "groups": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerWorkerGroupOut"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "sharedHue": {
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "List the worker groups on a branch, or the deployed ones",
+        "x-smeltr-access": "Viewer in at least one area",
+        "x-smeltr-body": null,
+        "x-smeltr-query": "branch?: string, deployed?: boolean = false"
+      },
+      "post": {
+        "description": "Name a work branch in `branch`. Main cannot be edited directly. Deploy the branch to start using the group. `hue` is the group's map color, in degrees. Leave it out to get one of 12 default colors, one that no other group has, while any are left. An ID that is already taken is refused with 409.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "branch",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-smeltr-base-commit",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "hue": {
+                    "default": null,
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "name"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "conflict": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflict"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "conflict": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflict"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Create a worker group on a branch",
+        "x-smeltr-access": "Administrator",
+        "x-smeltr-body": "hue?: integer, id: string, name: string",
+        "x-smeltr-query": "branch: string"
+      }
+    },
+    "/api/worker-groups/{id}": {
+      "delete": {
+        "description": "Name a work branch in `branch`. Main cannot be edited directly. Before you deploy the branch, move the group's workers to another group or shut them down. Workers still in the group stop their pipelines and wait.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "branch",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-smeltr-base-commit",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "conflict": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflict"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "conflict": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflict"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Delete a worker group and its configuration on a branch",
+        "x-smeltr-access": "Administrator",
+        "x-smeltr-body": null,
+        "x-smeltr-query": "branch: string"
+      },
+      "put": {
+        "description": "Name a work branch in `branch`. Main cannot be edited directly. The group's ID stays the same.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "branch",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-smeltr-base-commit",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "conflict": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflict"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "conflict": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflict"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Change a worker group's display name on a branch",
+        "x-smeltr-access": "Administrator",
+        "x-smeltr-body": "name: string",
+        "x-smeltr-query": "branch: string"
+      }
+    },
+    "/api/worker-groups/{id}/hue": {
+      "put": {
+        "description": "The change applies at once, without a branch or a deploy. `hue` is in degrees. Use `shared` as the ID to change the color of the shared area.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "hue": {
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "hue"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Change a worker group's map color",
+        "x-smeltr-access": "Administrator",
+        "x-smeltr-body": "hue: integer",
+        "x-smeltr-query": null
       }
     },
     "/api/workers": {
