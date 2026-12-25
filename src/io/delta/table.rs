@@ -3368,7 +3368,7 @@ mod tests {
         let memory = crate::memory_bank::ample();
         let mut kept = maintainer(&committer);
         // Done even when the destination does not maintain the table.
-        kept.maintain_table = false;
+        kept.config.changes.maintain_table = false;
         let mut commit_through = |version: i64| {
             while committer.snapshot.version < version {
                 committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
