@@ -63,13 +63,13 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `{\"source\": ID}` for a route's condition or a capture filter at a source, \
                  `{\"when\": route ID}` for a delivery condition, or `{\"destination\": ID}` for \
                  a capture filter at a destination. For a step, send the pipeline's ID in \
-                 `pipeline`. To include the fields of a sample, send its ID in `sample`, or send \
-                 a capture's session ID in `capture`. `ty` is the type of the value before the \
-                 `.`, and is left out if it is not known. `fields` lists the value's fields, each \
-                 with its type. `methods` lists functions, and `fits` says whether each one takes \
-                 that type. `methods` is empty if the type is a variant, null or not known, \
-                 because which functions fit is then unknown. `value` is false if the `.` does \
-                 not follow a value, such as a `.` in a string.",
+                 `pipeline`. To include the fields of a sample in a step, send the sample's ID in \
+                 `sample`, or send a capture's session ID in `capture`. `ty` is the type of the \
+                 value before the `.`, and is left out if it is not known. `fields` lists the \
+                 value's fields, each with its type. `methods` lists functions, and `fits` says \
+                 whether each one takes that type. `methods` is empty if the type is a variant, \
+                 null or not known, because which functions fit is then unknown. `value` is false \
+                 if the `.` does not follow a value, such as a `.` in a string.",
                 completions,
             ),
         )
