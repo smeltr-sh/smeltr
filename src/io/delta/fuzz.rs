@@ -235,6 +235,7 @@ const COVERED: &[&str] = &[
     "in-commit timestamps checked",
     "orc",
     "fault Lost",
+    "fault Resent",
     "fault Dropped",
     "fault Late",
     "late landed",
@@ -2516,7 +2517,9 @@ impl Run {
     }
 
     fn arm(&mut self) {
-        let fault = *self.rng.pick(&[Fault::Lost, Fault::Dropped, Fault::Late]);
+        let fault = *self
+            .rng
+            .pick(&[Fault::Lost, Fault::Resent, Fault::Dropped, Fault::Late]);
         reach(format!("fault {fault:?}"));
         self.table.arm(fault);
     }
