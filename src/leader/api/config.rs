@@ -51,8 +51,8 @@ pub(crate) fn routes() -> Routes<AppState> {
                  patterns and schemas. To replace one of those lists, start from the one here \
                  and change it. Samples and tests are not included. If a file cannot be read, \
                  the answer is 500. `errors` then names the file, and `config` has what is in \
-                 the other files. Do not send an incomplete list back, as any missing objects \
-                 will be removed.",
+                 the other files. The leader refuses to save a list whose file cannot be read. \
+                 Repair or delete the file first.",
                 get_config,
             ),
         )
@@ -1280,6 +1280,14 @@ impl Writing {
             Ok(edits) => edits,
             Err(e) => return Envelope::refused(e),
         };
+        // `old` lacks what an unreadable file contains, so writing that file would lose it. `system.json` is the exception:
+        // saving it is how the GUI repairs an unknown key in it.
+        let replaced = |path: &str| path != "system.json" && edits.iter().any(|edit| edit.path == path);
+        if let Some((path, why)) = old.unreadable.iter().find(|(path, _)| replaced(path)) {
+            return Envelope::refused(Refusal::invalid(format!(
+                "Repair or delete {path} first. This save would replace it, and it cannot be read: {why}"
+            )));
+        }
         edits.extend(self.staged.iter().cloned());
         let added = match added_errors(self, &self.in_repo(edits.clone())) {
             Ok(added) => added,
@@ -3615,6 +3623,47 @@ mod tests {
             Some(manifest),
             "the manifest is as it was"
         );
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// A save of a list whose file cannot be read is refused, and the file stays as it was. What it has in it is not in
+    /// the list that was read, so a save would lose it.
+    #[test]
+    fn a_save_over_a_file_that_does_not_read_is_refused() {
+        let data = a_repo("save-over-unreadable");
+        let broken = b"[{ broken".to_vec();
+        for (touches, path) in [
+            (Touches::Sources, "sources.json"),
+            (Touches::Destinations, "destinations.json"),
+            (Touches::Routes, "routes.json"),
+            (Touches::LookupTables, "lookup-tables.json"),
+            (Touches::GrokPatterns, config_file::GROK_PATTERNS_FILE),
+            (Touches::OnlyPipelines, "pipelines/new.json"),
+            (Touches::Schemas, "schemas/new.json"),
+        ] {
+            let write = |content| {
+                let edit = git::FileEdit {
+                    path: path.to_string(),
+                    content,
+                };
+                let writing = Writing::open_in(&data, "work", None, "west").unwrap();
+                writing.commit(vec![edit], "seed", &Actor::system()).expect("seeded");
+            };
+            write(Some(broken.clone()));
+            let writing = Writing::open_in(&data, "work", None, "west").unwrap();
+            let refused = writing.save(touches, "a save", &Actor::system(), |file| {
+                let new = serde_json::json!([{ "id": "new", "name": "new", "steps": [] }]);
+                file.pipelines = serde_json::from_value(new).unwrap();
+                file.schemas = serde_json::from_value(serde_json::json!([{ "id": "new" }])).unwrap();
+            });
+            assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {refused:?}");
+            let said = &refused.errors[0].message;
+            assert!(said.starts_with(&format!("Repair or delete {path} first.")), "{said}");
+            let reading = Reading::open_in(&data, "work", "west").unwrap();
+            let kept = config_file::FileSet::read(&mut reading.files(), path).unwrap();
+            assert_eq!(kept.as_ref(), Some(&broken), "{path}");
+            write(None);
+        }
         std::fs::remove_dir_all(&data).ok();
     }
 
