@@ -3154,7 +3154,8 @@ mod tests {
             let schema = schema.to_json();
             table_with(&record, &[], move |a| {
                 if let Some(p) = a.get_mut("protocol") {
-                    *p = json!({"minReaderVersion": 3, "minWriterVersion": 7, "readerFeatures": ["columnMapping", "variantType"],
+                    *p = json!({"minReaderVersion": 3, "minWriterVersion": 7,
+                                "readerFeatures": ["columnMapping", "variantType"],
                                 "writerFeatures": ["columnMapping", "icebergCompatV2", "deletionVectors",
                                                    "variantType"]});
                 }
@@ -4006,7 +4007,6 @@ mod tests {
                     .column_by_name("typed_value")
                     .is_some()
             };
-            // The files' rows, and the version after the last commit.
             for _ in 0..2 + rng.below(3) {
                 let file = write(&committer, &mut rng);
                 if rng.chance(3) {
