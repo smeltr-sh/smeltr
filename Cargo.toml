@@ -225,7 +225,7 @@ md-5 = "0.11.0"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }
 tracing-log = "0.2.0"
-parquet = { version = "60", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "zstd", "lz4", "snap", "brotli", "flate2-rust_backend"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "zstd", "lz4", "snap", "flate2-rust_backend"] }
 arrow-array = "60"
 # Reads Parquet's variant encoding, which `io::parquet_variant` writes. Its tests read what that writes with it too.
 parquet-variant = "60"
@@ -265,8 +265,8 @@ apache-avro = { version = "0.22", default-features = false, features = ["snappy"
 # did not write.
 iceberg = "0.11"
 # The same for the Delta tables smeltr writes, through Delta's own Rust implementation. It turns on Arrow
-# features in the tests that smeltr does not ship with. With one of them, `chrono-tz`, the tests can do what smeltr
-# cannot: read a time zone by its name.
+# features in the tests that smeltr does not ship with. With two of them the tests can do what smeltr cannot:
+# `chrono-tz` reads a time zone by its name, and Parquet's `brotli` reads and writes Brotli.
 delta_kernel = { version = "0.32", default-features = false, features = ["arrow-60", "default-engine-base", "test-utils"] }
 # Holds what the leader answers to the schemas the API reference gives.
 jsonschema = { version = "0.67", default-features = false }

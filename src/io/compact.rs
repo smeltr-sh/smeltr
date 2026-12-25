@@ -678,8 +678,7 @@ impl Rewrite<'_> {
         let memory = &self.objects.memory;
         // The row group in progress and its codecs, and in the upload the one before it and a part that is not full yet.
         let row_group = writer.row_group_room().min(most_of_row_group(memory));
-        let codecs = writer.most_codec_bytes() + writer.page_codec_bytes();
-        let file_holds = 2 * row_group + codecs + PART_BYTES;
+        let file_holds = 2 * row_group + writer.most_codec_bytes() + PART_BYTES;
         let cluster_bytes = match self.sorted_file_cluster_bytes {
             Some(bytes) => bytes as u64,
             None => (memory.largest() as u64).min(MOST_DEFAULT_CLUSTER_BYTES),
@@ -784,8 +783,7 @@ impl NewFile<'_> {
         let in_progress = self.writer.in_progress_bytes();
         // Rows stay in memory until their sorted copy is written.
         let copy = if self.writer.is_sorted() { in_progress } else { 0 };
-        let codecs = self.writer.codec_bytes() + self.writer.page_codec_bytes();
-        let holds = in_progress + copy + codecs + self.upload.pending();
+        let holds = in_progress + copy + self.writer.codec_bytes() + self.upload.pending();
         held.resize(holds.max(held.bytes()))?;
         Ok(full)
     }
@@ -2353,41 +2351,6 @@ mod tests {
         let written = one(rewrite.write(all(&inputs), writer, Ok).unwrap());
         assert_eq!(written.rows, 4 * (48 << 10));
         assert!(written.metadata.num_row_groups() > 1);
-    }
-
-    /// What compressing a Brotli page holds counts against the memory, so a rewrite that lacks it is refused.
-    #[test]
-    fn a_rewrite_needs_the_memory_brotli_takes() {
-        use parquet::basic::{BrotliLevel, Compression as Codec};
-        let objects = Objects {
-            memory: crate::memory_bank::MemoryBank::new(48 << 20).open(0),
-            ..objects()
-        };
-        let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
-        let file = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1, 2]))]).unwrap();
-        let inputs = [put(&objects, "t/a.parquet", &file)];
-        let rewrite = |level| {
-            let codec = Codec::BROTLI(BrotliLevel::try_new(level).unwrap());
-            let options = crate::io::parquet::properties(codec).build();
-            let writer = || FileWriter::of_table(schema.clone(), &options, &[], None, ROW_GROUPS);
-            let by = By::Name {
-                initial: HashMap::new(),
-            };
-            Rewrite {
-                objects: &objects,
-                beside: &inputs[0].path,
-                schema: &schema,
-                by: &by,
-                order: &SortOrder::default(),
-                in_order: false,
-                target: TARGET,
-                sorted_file_cluster_bytes: None,
-                subject: "lake",
-            }
-            .write(all(&inputs), writer, Ok)
-        };
-        assert_eq!(one(rewrite(1).unwrap()).rows, 2);
-        assert!(rewrite(11).is_err(), "level 11 takes more than the 48 MiB there are");
     }
 
     #[test]

@@ -1507,10 +1507,11 @@ impl Sink {
     }
 }
 
-/// The Parquet codec of `codec`, at `level` where that is in the codec's range, else at the level `codec` holds.
-pub(crate) fn codec_of(codec: Compression, level: Option<i32>) -> Codec {
+/// The settings a file compressed with `codec` is written with, to which the caller adds what its table asks. It
+/// compresses at `level` where that is in the codec's range, else at the level `codec` holds.
+pub(crate) fn properties(codec: Compression, level: Option<i32>) -> WriterPropertiesBuilder {
     use parquet::basic::{GzipLevel, ZstdLevel};
-    match codec {
+    let compression = match codec {
         Compression::None => Codec::UNCOMPRESSED,
         Compression::Gzip(own) => Codec::GZIP(
             (level.and_then(|l| u32::try_from(l).ok()))
@@ -1523,21 +1524,17 @@ pub(crate) fn codec_of(codec: Compression, level: Option<i32>) -> Codec {
             (level.and_then(|l| ZstdLevel::try_new(l).ok()))
                 .unwrap_or(ZstdLevel::try_new(own.into()).expect("a zstd level the loader checked")),
         ),
-    }
-}
-
-/// The settings a file compressed with `codec` is written with, to which the caller adds what its table asks.
-pub(crate) fn properties(codec: Codec) -> WriterPropertiesBuilder {
+    };
     // Row groups end where `take_row_group` says, not where the writer's own limits fall.
     WriterProperties::builder()
-        .set_compression(codec)
+        .set_compression(compression)
         .set_max_row_group_row_count(None)
         .set_max_row_group_bytes(None)
 }
 
 impl From<Compression> for WriterProperties {
     fn from(codec: Compression) -> WriterProperties {
-        properties(codec_of(codec, None)).build()
+        properties(codec, None).build()
     }
 }
 
@@ -1588,37 +1585,11 @@ fn columns_bytes(file: &SchemaDescriptor, props: &WriterProperties) -> usize {
 pub(crate) fn columns_codec_bytes(columns: usize, props: &WriterProperties) -> usize {
     match props.compression(&ColumnPath::new(Vec::new())) {
         Codec::ZSTD(level) => {
-            columns * crate::io::files::zstd_bytes(level.compression_level(), Some(page_bytes(props)))
+            let page = props.data_page_size_limit().max(props.dictionary_page_size_limit());
+            columns * crate::io::files::zstd_bytes(level.compression_level(), Some(page))
         }
         _ => 0,
     }
-}
-
-/// The most that compressing one page of a file written with `props` holds until the page is done, for a codec that
-/// keeps nothing between pages. A thread compresses its files' pages one at a time, so it holds this once. Only
-/// Brotli's is counted: every other such codec takes under a mebibyte.
-///
-/// Brotli takes a fixed amount for its level, and memory for each byte of the page, up to its window. Both figures are
-/// upper bounds on what the allocator counts (`page_codec_bytes_hold_what_brotli_takes`).
-pub(crate) fn page_codec_bytes(props: &WriterProperties) -> usize {
-    const MIB: usize = 1024 * 1024;
-    const WINDOW: usize = 8 * MIB;
-    let Codec::BROTLI(level) = props.compression(&ColumnPath::new(Vec::new())) else {
-        return 0;
-    };
-    let (fixed, for_each_byte) = match level.compression_level() {
-        0..=1 => (3 * MIB, 2),
-        2..=3 => (10 * MIB, 2),
-        4..=8 => (28 * MIB, 7),
-        _ => (70 * MIB, 7),
-    };
-    fixed + for_each_byte * page_bytes(props).min(WINDOW)
-}
-
-/// The limit on the bytes of a page of a file written with `props`, whether the page holds values or a dictionary. The
-/// writer does not split a value, so a value longer than the limit makes a longer page.
-fn page_bytes(props: &WriterProperties) -> usize {
-    (props.data_page_size_limit()).max(props.dictionary_page_size_limit())
 }
 
 impl Opening {
@@ -1845,11 +1816,6 @@ impl FileWriter {
     pub fn codec_bytes(&self) -> usize {
         let open = self.open.as_ref().filter(|_| self.in_progress_bytes() > 0);
         open.map_or(0, |open| open.codec_bytes) + self.sketching.bytes()
-    }
-
-    /// The memory that compressing one of this file's pages holds ([`page_codec_bytes`]).
-    pub(crate) fn page_codec_bytes(&self) -> usize {
-        page_codec_bytes(&self.opening.props)
     }
 
     /// The most that [`FileWriter::codec_bytes`] returns for this file: what it returns when its variants are shredded into
@@ -2652,7 +2618,7 @@ pub(crate) mod tests {
     fn a_file_carries_the_codec_and_the_bloom_filters_asked() {
         let schema = raw_schema();
         let gzip = Compression::Gzip(crate::io::settings::GzipLevel::Zlib(6));
-        let options = properties(codec_of(gzip, Some(9)))
+        let options = properties(gzip, Some(9))
             .set_column_bloom_filter_enabled("_raw".into(), true)
             .set_column_bloom_filter_enabled("nowhere".into(), true)
             .build();
@@ -2679,7 +2645,7 @@ pub(crate) mod tests {
         let texts: Vec<String> = (0..10_000).map(|n| n.to_string()).collect();
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
         let filter_bytes = |ndv| {
-            let options = properties(Codec::UNCOMPRESSED)
+            let options = properties(Compression::None, None)
                 .set_column_bloom_filter_enabled("_raw".into(), true)
                 .set_column_bloom_filter_fpp("_raw".into(), 0.01)
                 .set_column_bloom_filter_max_ndv("_raw".into(), ndv)
@@ -2702,7 +2668,7 @@ pub(crate) mod tests {
         let schema = raw_schema();
         let long = "x".repeat(100);
         let min = |statistics_length| {
-            let options = properties(Codec::UNCOMPRESSED)
+            let options = properties(Compression::None, None)
                 .set_statistics_truncate_length(statistics_length)
                 .build();
             let mut w = FileWriter::open(&schema, &options);
@@ -2716,41 +2682,6 @@ pub(crate) mod tests {
         assert_eq!(min(None), 100);
     }
 
-    /// [`page_codec_bytes`] for Brotli at the highest level of each amount, against the most the allocator counts while a
-    /// file of one page is written, beyond what the same file takes uncompressed.
-    #[test]
-    fn page_codec_bytes_hold_what_brotli_takes() {
-        use parquet::basic::BrotliLevel;
-        let mut rng = crate::fuzz::Rng::seeded(7);
-        let few_values: String = (0..1 << 18).map(|_| ['a', 'b', 'c', 'd'][rng.below(4)]).collect();
-        let schema = raw_schema();
-        for page in [1 << 16, 1 << 18] {
-            let rows = rows(&schema, &[&few_values[..page]]);
-            let measured = |codec| {
-                let props = properties(codec)
-                    .set_data_page_size_limit(page)
-                    .set_dictionary_enabled(false)
-                    .set_dictionary_page_size_limit(page)
-                    .build();
-                let peak = crate::core::buffer::thread_peak_bytes(|| {
-                    let mut writer = FileWriter::open(&schema, &props);
-                    writer.write(&rows);
-                    writer.finish();
-                });
-                (peak, page_codec_bytes(&props))
-            };
-            let (uncompressed, _) = measured(Codec::UNCOMPRESSED);
-            for level in [1, 3, 8, 11] {
-                let (peak, said) = measured(Codec::BROTLI(BrotliLevel::try_new(level).unwrap()));
-                let took = peak - uncompressed;
-                assert!(
-                    (said / 8..=said).contains(&took),
-                    "level {level} took {took} bytes for a page of {page}, said {said}"
-                );
-            }
-        }
-    }
-
     /// A zstd file's columns each keep a context while a row group is in progress, and give it up when it is taken.
     #[test]
     fn a_row_groups_zstd_contexts_count_until_it_is_taken() {
@@ -2760,7 +2691,7 @@ pub(crate) mod tests {
         w.write(&rows(&schema, &["a", "b"]));
         let page = WriterProperties::default().data_page_size_limit();
         let of = |page_bytes, dictionary_bytes| {
-            let props = properties(codec_of(Compression::Zstd(19), None))
+            let props = properties(Compression::Zstd(19), None)
                 .set_data_page_size_limit(page_bytes)
                 .set_dictionary_page_size_limit(dictionary_bytes)
                 .build();
@@ -2791,7 +2722,7 @@ pub(crate) mod tests {
     fn a_row_groups_bloom_filters_count_until_it_is_taken() {
         let schema = raw_schema();
         let column = ArrowSchemaConverter::new().convert(&file_schema(&schema)).unwrap();
-        let options = properties(Codec::UNCOMPRESSED)
+        let options = properties(Compression::None, None)
             .set_column_bloom_filter_enabled(column.column(0).path().clone(), true)
             .set_column_bloom_filter_fpp(column.column(0).path().clone(), 0.01)
             .set_column_bloom_filter_max_ndv(column.column(0).path().clone(), 800_000)

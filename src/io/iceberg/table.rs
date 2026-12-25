@@ -26,7 +26,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ::parquet::basic::{BrotliLevel, Compression as Codec};
 use ::parquet::file::properties::{
     DEFAULT_DATA_PAGE_ROW_COUNT_LIMIT, DEFAULT_PAGE_SIZE, DEFAULT_WRITE_BATCH_SIZE, EnabledStatistics,
     WriterProperties, WriterVersion,
@@ -465,11 +464,13 @@ impl WriteSettings {
         let property = |key: &str| properties.get(key).map(String::as_str);
         let positive = |key: &str| property(key).and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0);
         let path = |column: &str| ColumnPath::new(column.split('.').map(str::to_string).collect());
-        let level = property(LEVEL).and_then(|v| v.parse().ok());
-        let codec = (property(CODEC).and_then(|name| codec(name, config.compression, level)))
-            .unwrap_or_else(|| parquet::codec_of(config.compression, level));
+        let codec = match property(CODEC).map(str::to_ascii_lowercase).as_deref() {
+            None => config.compression,
+            Some(name) => codec(name, config.compression).unwrap_or(config.compression),
+        };
         let max_bytes = positive("write.parquet.bloom-filter-max-bytes").unwrap_or(BLOOM_FILTER_MAX_BYTES);
         let row_group_bytes = positive("write.parquet.row-group-size-bytes").unwrap_or(ROW_GROUPS.bytes);
+        let level = property(LEVEL).and_then(|v| v.parse().ok());
         let page_bytes = positive("write.parquet.page-size-bytes").unwrap_or(DEFAULT_PAGE_SIZE);
         let dictionary_bytes = positive("write.parquet.dict-size-bytes").unwrap_or(DICT_SIZE_BYTES);
         let page_rows = positive("write.parquet.page-row-limit").unwrap_or(DEFAULT_DATA_PAGE_ROW_COUNT_LIMIT);
@@ -477,10 +478,10 @@ impl WriteSettings {
             Some(v) if v.eq_ignore_ascii_case("v2") => WriterVersion::PARQUET_2_0,
             _ => WriterVersion::PARQUET_1_0,
         };
-        let mut options = parquet::properties(codec)
+        let mut options = parquet::properties(codec, level)
             .set_statistics_truncate_length(manifest::statistics_length(properties))
-            // Neither a page nor a dictionary is larger than its row group, and the memory of zstd and of Brotli is
-            // counted for the larger of the two.
+            // Neither a page nor a dictionary is larger than its row group, and zstd's memory is counted for the larger
+            // of the two.
             .set_data_page_size_limit(page_bytes.min(row_group_bytes))
             .set_data_page_row_count_limit(page_rows)
             // The writer ends a page only between the batches in which it writes a column.
@@ -542,19 +543,11 @@ fn codec_name(codec: Compression) -> &'static str {
 }
 
 /// The codec Iceberg names `name`, where this writer has it: at the destination's level when it is the destination's
-/// codec, else at its default. `level` wins over both where it is in the codec's range.
-fn codec(name: &str, destination: Compression, level: Option<i32>) -> Option<Codec> {
-    let name = name.to_ascii_lowercase();
-    if name == "brotli" {
-        let level = level.and_then(|l| u32::try_from(l).ok());
-        return Some(Codec::BROTLI(
-            level.and_then(|l| BrotliLevel::try_new(l).ok()).unwrap_or_default(),
-        ));
-    }
+/// codec, else at its default.
+fn codec(name: &str, destination: Compression) -> Option<Compression> {
     std::iter::once(destination)
         .chain(Compression::ALL)
         .find(|c| codec_name(*c) == name || c.as_property() == name)
-        .map(|c| parquet::codec_of(c, level))
 }
 
 /// Returns the properties that ask for a bloom filter on each of `columns`.
@@ -1151,8 +1144,8 @@ impl IcebergCommitter {
         if let Some(format) = format.filter(|f| !f.eq_ignore_ascii_case("parquet")) {
             tracing::warn!(name: "format_not_written", target: "destinations", destination = %d.name, table = %config.table.name, format, "the table's write.format.default asks for a file format Smeltr does not write, so Smeltr writes Parquet files");
         }
-        let named = fit.metadata.properties.get(CODEC);
-        if let Some(name) = named.filter(|name| codec(name, config.compression, None).is_none()) {
+        let named = fit.metadata.properties.get(CODEC).map(|name| name.to_ascii_lowercase());
+        if let Some(name) = named.filter(|name| codec(name, config.compression).is_none()) {
             tracing::warn!(name: "write", target: "destinations", table = config.table.name, codec = name, "the table asks for a codec this writer has not, and its files take the destination's");
         }
         let mut committer = IcebergCommitter {
@@ -2443,7 +2436,7 @@ mod tests {
         assert!(said.row_groups.uncompressed);
         let said = said.options;
         let zstd = ::parquet::basic::ZstdLevel::try_new(7).unwrap();
-        assert_eq!(said.compression(&id), Codec::ZSTD(zstd));
+        assert_eq!(said.compression(&id), ::parquet::basic::Compression::ZSTD(zstd));
         assert_eq!(said.data_page_size_limit(), 64 << 10);
         assert_eq!(said.data_page_row_count_limit(), 500);
         assert_eq!(said.write_batch_size(), 500);
@@ -2462,13 +2455,6 @@ mod tests {
         assert_eq!(bloom(&id), Some((BLOOM_FILTER_FPP, most)));
         assert_eq!(bloom(&ColumnPath::from("off")), None);
 
-        let brotli = |level: &str| {
-            let asked = of(&[(CODEC, "Brotli"), (LEVEL, level)]);
-            asked.options.compression(&id)
-        };
-        assert_eq!(brotli("11"), Codec::BROTLI(BrotliLevel::try_new(11).unwrap()));
-        assert_eq!(brotli("12"), Codec::BROTLI(BrotliLevel::default()));
-
         // A page or dictionary size past the row group's size is cut to the row group's size. A value that does not
         // parse takes Iceberg's default.
         let odd = of(&[
@@ -2477,7 +2463,7 @@ mod tests {
             ("write.parquet.page-row-limit", "0"),
             ("write.parquet.page-version", "v9"),
             ("write.parquet.dict-size-bytes", "1099511627776"),
-            (CODEC, "lzo"),
+            (CODEC, "brotli"),
         ])
         .options;
         assert_eq!(odd.data_page_size_limit(), 4096);
@@ -2513,6 +2499,7 @@ mod tests {
     /// `config` as destination `d`, with a 16 MiB buffer and a 10-second stall.
     fn destination(config: &IcebergDestinationConfig) -> DestinationConfig {
         DestinationConfig {
+            refused: Default::default(),
             id: crate::core::id::DestId::new(0),
             name: "d".into(),
             kind: crate::io::settings::DestinationKind::Iceberg(config.clone()),
@@ -3083,7 +3070,7 @@ mod tests {
         let record = st(&[("a", DataType::Str)]);
         let open = || committer(&url, &config, &record, &Arc::new(InMemory::new()));
         drop(open());
-        let codec = (CODEC.to_string(), "lzo".to_string());
+        let codec = (CODEC.to_string(), "brotli".to_string());
         fake.lock().table.as_mut().unwrap().properties.extend([codec]);
         let mut table = None;
         let said = crate::logs::said(|| table = Some(open()));

@@ -550,7 +550,7 @@ impl FileFormat for ParquetFormat {
     fn codec_bytes(&self) -> CodecBytes {
         CodecBytes {
             file: self.codec_bytes.load(Ordering::Relaxed),
-            encoder: super::parquet::page_codec_bytes(&self.options.read().0),
+            encoder: 0,
         }
     }
 
@@ -2221,24 +2221,6 @@ mod tests {
             }
             assert_eq!(format.codec_bytes().file, columns_codec_bytes(4, &options));
         }
-    }
-
-    /// An encoder counts the memory for compressing a Brotli page once, however many files it has open. It uses the
-    /// options that the table's files are written with now.
-    #[test]
-    fn a_format_counts_brotli_once_for_an_encoder() {
-        use crate::io::parquet::{page_codec_bytes, properties};
-        let brotli = |level| {
-            let level = parquet::basic::BrotliLevel::try_new(level).unwrap();
-            properties(parquet::basic::Compression::BROTLI(level)).build()
-        };
-        let schema = Schema::new(&DataType::Struct(vec![("v".into(), DataType::I64)], false)).unwrap();
-        let format = ParquetFormat::new(vec![schema], brotli(1));
-        let codecs = format.codec_bytes();
-        assert_eq!((codecs.file, codecs.encoder), (0, page_codec_bytes(&brotli(1))));
-        format.set_options(brotli(11), None);
-        assert_eq!(format.codec_bytes().encoder, page_codec_bytes(&brotli(11)));
-        assert!(page_codec_bytes(&brotli(11)) > page_codec_bytes(&brotli(1)));
     }
 
     /// Under `each`, a row cut to a record other than its part's is refused, by its route's check alone.

@@ -95,8 +95,8 @@
             "prs": [1734]
           },
           {
-            "text": "Alerts and log filters on `commit_refused`: before you upgrade, make them match `source_error` and `stalled` too. An error in a pipeline, a missing secret or an unusable certificate now logs one of those two, at warn. The worker still logs `commit_refused` for a configuration that does not load.",
-            "prs": [1799]
+            "text": "Alerts and log filters on `commit_refused`: before you upgrade, make them match `source_error` and `stalled` too. An invalid setting, an error in a pipeline, a missing secret, or an unusable certificate now logs a warning. The worker still logs `commit_refused` for a configuration that does not load.",
+            "prs": [1799, 1919]
           },
           {
             "text": "Alerts and log filters on `restoring`, `restore_refused` or `restart_refused`, or on the `restored` field of `deployed`: remove them. Workers no longer log these. A commit that a worker cannot read is now logged as `commit_refused`. Before, it was logged as `commit_unreadable`. Update alerts and log filters that match it. A worker now logs a certificate's new version as `arrived` in the class `secrets`. Before, the worker logged it as `renewed` in the class `certificates`. The leader still logs `renewed` when it renews a certificate. Update worker alerts and log filters that match the old type.",
@@ -109,10 +109,6 @@
           {
             "text": "Log filters on the `source_poll_failed` or `source_poll_recovered` type: a source's failed read is now logged as `source_error`, and its end as `source_error_cleared`. Update filters and searches that match the old types. Lines logged before the upgrade keep the old types, so a filter that spans the upgrade needs both.",
             "prs": [1728]
-          },
-          {
-            "text": "Iceberg destinations: before you upgrade, find the tables that set `write.parquet.compression-codec` to `brotli`. Smeltr now writes Brotli files to them. If a tool that reads one of these tables does not support Brotli, set the property to another codec, such as `zstd`. Before, Smeltr used the destination's codec and logged a warning.",
-            "prs": [1910]
           },
           {
             "text": "Workers can share their memory differently after the upgrade. If destinations or sources fall behind, raise `worker.runtime.destinations_weight` or `worker.runtime.sources_weight` in the worker's startup settings, or give the worker more memory. The number of sources and destinations no longer changes how much weight each part has.",
@@ -329,6 +325,10 @@
             "prs": [1896]
           },
           {
+            "text": "The worker assigned to a Delta table now also writes a compacted commit for every 10 commits since the last checkpoint. These are `.compacted.json` files in `_delta_log/`. A reader that supports them can open the table from fewer files.",
+            "prs": [1904]
+          },
+          {
             "text": "Delta destinations now write V2 checkpoints to a table that has the `v2Checkpoint` feature and sets `delta.checkpointPolicy` to `v2`. Before, they wrote classic checkpoints to every table. With maintain table on, they also delete the sidecar files that no checkpoint uses, once a day.",
             "prs": [1867]
           },
@@ -351,10 +351,6 @@
           {
             "text": "SFTP source and destination forms can now get the server's host key for you. Choose Get key. Before you save, check that the fingerprint it shows is one the server's administrator gave you. When a server offers a key other than the one configured, the error now gives that key's fingerprint. Before, you had to copy the key from the server yourself, and the error did not give a fingerprint.",
             "prs": [1746]
-          },
-          {
-            "text": "An Iceberg destination can now compress its data files with Brotli. To use it, set `write.parquet.compression-codec` to `brotli` on the table. To compress harder, set `write.parquet.compression-level` to a number up to 11. The default level is 1. A Delta destination can now also read a checkpoint compressed with Brotli.",
-            "prs": [1910]
           },
           {
             "text": "An Iceberg destination now sets `write.parquet.compression-level` on each table it creates, if the codec takes a level. Other tools can then write the table at the same level. To change the level later, set the property on the table, because it wins over the destination's `compressionLevel`. Existing tables do not change. Before, the destination set only the codec.",
@@ -576,6 +572,10 @@
           {
             "text": "When a destination can't be set up (for example, while its Kerberos server isn't responding), the worker now runs the rest of the deployment. The worker keeps trying to set up the destination. Until then, the sources that send to it wait, and a Destination unreachable issue on the Issues page gives the reason. Before, the worker went back to its last working deployment. It tried the new one again only after another deploy or a restart.",
             "prs": [1755]
+          },
+          {
+            "text": "An invalid setting now stops only the source or destination it belongs to. Sources that send to a stopped destination wait. The rest of the worker group runs the new configuration. An issue on the Issues page gives the reason. Before, the whole group kept its old configuration.",
+            "prs": [1919]
           },
           {
             "text": "An error in a pipeline's code, or in a route's condition, now stops only the sources that feed it, with all their pipelines. A Source error on the Issues page gives the reason. Everything else runs the new configuration. Before, the whole worker group kept its old configuration.",
