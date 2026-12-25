@@ -18,6 +18,7 @@ import {
 import type { Nothing, Rng } from '../fuzz';
 import { MODEL_CONTEXT, MODEL_KEY, request, say, type FakeModel } from '../model';
 import { CLIENT_ID, CLIENT_SECRET, type Provider } from '../oidc';
+import { freePort } from '../ports';
 import type { FakeElasticsearch } from '../sinks';
 import type { Authority } from '../acme';
 import {
@@ -1917,9 +1918,9 @@ const addReceiver: Move = {
   name: 'add-receiver',
   weight: (w) => (w.password && !receiving(w) && !grouping(w) ? 1 : 0),
   run: async (j) => {
-    const { page, leader, rng, world } = j;
+    const { page, leader, world } = j;
     const id = `in-${world.made++}`;
-    const port = 20_000 + rng.below(20_000);
+    const port = await freePort();
     await goto(page, leader, '#/build/sources');
     await page.getByRole('button', { name: '+ Add source' }).click();
     await page.getByRole('button', { name: /^Push, all workers/ }).click();
