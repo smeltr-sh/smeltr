@@ -154,8 +154,8 @@ thread and its own [memory bank](runtime-stages.md#queues-are-the-memory-budget)
   target file size.
 - Once a day, it also removes the table's orphan files, and rewrites any
   partition's small files once there are two.
-- Once a day, it also removes a Delta table's sidecars that no checkpoint references,
-  unless the table sets `delta.enableExpiredLogCleanup` to `false`.
+- Once a day, it also removes a Delta table's sidecars that no checkpoint
+  references, unless the table sets `delta.enableExpiredLogCleanup` to `false`.
 - Once a day, it also rewrites any file, whatever its size, with more than 5% of
   its rows deleted. Until then, each query reads the deleted rows and leaves
   them out. In Iceberg, only deletes that name one data file count, because the
