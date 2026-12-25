@@ -2749,7 +2749,7 @@ mod tests {
 
         let stale_save = overwrite_with(&host_main, &theirs).await;
         assert!(
-            stale_save.errors[0].message.contains("saved again"),
+            stale_save.errors[0].message.contains("updated since it was viewed"),
             "{:?}",
             stale_save.errors
         );

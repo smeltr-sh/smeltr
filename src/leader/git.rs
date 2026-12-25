@@ -2695,7 +2695,7 @@ pub struct BranchSummary {
 }
 
 /// One file's difference between two revisions.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct FileChange {
     pub path: String,
     /// `A`, `M` or `D`. Rename detection is off, so a move is an add and a delete -- which is what a bundle's
@@ -2706,7 +2706,7 @@ pub struct FileChange {
 }
 
 /// What two revisions differ in: each file, and the hunks of all of them or of one.
-#[derive(Debug, Default, serde::Serialize)]
+#[derive(Debug, Default, serde::Serialize, schemars::JsonSchema)]
 pub struct Diff {
     pub files: Vec<FileChange>,
     /// Unified diff, for the whole change or for one path alone.

@@ -775,12 +775,19 @@
     "errors": [],
     "events": [
       {
+        "anchor": {
+          "area": "east",
+          "kind": "object",
+          "objectId": "parse",
+          "section": "pipelines"
+        },
+        "at": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
         "author": "Administrator",
         "authorId": "u_3b47dd3c7c5252e5e30cb53a",
-        "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
-        "kind": "saved",
-        "parent": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
-        "text": "create worker group east",
+        "id": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+        "kind": "comment",
+        "outdated": false,
+        "text": "Please check the sample.",
         "time": 1767225600
       }
     ],
@@ -1815,6 +1822,7 @@
   },
   "POST /api/branches/{name}/bring-current": {
     "errors": [],
+    "head": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "ok": true
   },
   "POST /api/branches/{name}/close": {

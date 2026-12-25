@@ -45,7 +45,7 @@ pub struct Conflict {
 }
 
 /// The author's answer to `Conflicts`: the two tips they were shown, and a side for every conflict.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Choices {
     pub(crate) main: String,
@@ -53,7 +53,7 @@ pub struct Choices {
     pub(crate) picks: Vec<Pick>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Pick {
     pub(crate) path: String,
@@ -91,8 +91,7 @@ pub fn bring_current(
         && (choices.main != main || choices.work != work)
     {
         return Err(GitError::conflict(format!(
-            "{MAIN_BRANCH} or this branch moved since the conflicts were shown -- bring it current again to see \
-             them as they are now"
+            "{MAIN_BRANCH} or this branch has moved since conflicts were checked; bring the branch current again"
         )));
     }
     if ahead_behind_in(&repo, branch)?.1 == 0 {

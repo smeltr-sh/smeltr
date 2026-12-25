@@ -522,7 +522,7 @@ pub(crate) struct Told {
 }
 
 /// The fields a schema recommends and the rows lack, which review lists, a long list cut short.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct Recommended {
     /// The schema's title.
     schema: String,
