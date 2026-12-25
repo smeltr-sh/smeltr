@@ -7693,6 +7693,13 @@
             "what": "How a table it creates is partitioned: a column, or `year`, `month`, `day` or `hour` of one, or `bucket(n, column)` or `truncate(width, column)`. A table that exists keeps its own."
           },
           {
+            "name": "sortOrder",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [["host", "time"]],
+            "what": "The columns to sort each file by. Put the column that most of your queries filter on first. A pipeline that sets `__destination.sortOrder` uses its own columns instead. Name a nested column by its path, such as `source.ip`. Each must be a text, number, time, bytes or true/false field in the records of every pipeline that sets no sort order of its own. If you deploy any other column, the destination stops until you deploy a fix. An existing table gets this [sort order](/docs/destinations/iceberg#sort-order) only if `evolveSchema` is on and the table never had one."
+          },
+          {
             "name": "formatVersion",
             "type": "integer",
             "absent": "`2`",
@@ -7739,7 +7746,7 @@
             "type": "bool",
             "default": true,
             "examples": [false],
-            "what": "Whether a column is added to the table for each field of the record that the table lacks. With `false`, the destination never changes the table's columns: it refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for. When on, it also adds the [bloom filters](/docs/destinations/iceberg#bloom-filters) that records name to an existing Iceberg table, and sets the [sort order](/docs/destinations/iceberg#sort-order) that records name if the table never had one."
+            "what": "Whether a column is added to the table for each field of the record that the table lacks. With `false`, the destination never changes the table's columns: it refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for. When on, it also adds the [bloom filters](/docs/destinations/iceberg#bloom-filters) that records name to an existing Iceberg table, and sets the [sort order](/docs/destinations/iceberg#sort-order) if the table never had one."
           },
           {
             "name": "maintainTable",
@@ -8018,8 +8025,9 @@
           {
             "section": "Advanced",
             "settings": [
-              "partitionBy",
               "formatVersion",
+              "partitionBy",
+              "sortOrder",
               "otherKeys",
               "otherKeysColumn",
               "autoCreate",
@@ -8090,6 +8098,13 @@
             "what": "The top-level columns a table it creates is partitioned by. A table that exists keeps its own."
           },
           {
+            "name": "sortOrder",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [["host", "time"]],
+            "what": "The columns to sort each file by. Put the column that most of your queries filter on first. A pipeline that sets `__destination.sortOrder` uses its own columns instead. Name a nested column by its path, such as `source.ip`. Each must be a text, number, time, bytes or true/false field in the records of every pipeline that sets no sort order of its own. If you deploy any other column, the destination stops until you deploy a fix. An existing table gets this [sort order](/docs/destinations/delta#sort-order) only if `evolveSchema` is on and the table has none."
+          },
+          {
             "name": "otherKeys",
             "type": "string",
             "absent": "`column`",
@@ -8129,7 +8144,7 @@
             "type": "bool",
             "default": true,
             "examples": [false],
-            "what": "Whether a column is added to the table for each field of the record that the table lacks. With `false`, the destination never changes the table's columns: it refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for. When on, it also sets the [sort order](/docs/destinations/delta#sort-order) that records name if the table has none."
+            "what": "Whether a column is added to the table for each field of the record that the table lacks. With `false`, the destination never changes the table's columns: it refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for. When on, it also sets the [sort order](/docs/destinations/delta#sort-order) if the table has none."
           },
           {
             "name": "maintainTable",
@@ -8345,6 +8360,7 @@
             "section": "Advanced",
             "settings": [
               "partitionBy",
+              "sortOrder",
               "otherKeys",
               "otherKeysColumn",
               "autoCreate",

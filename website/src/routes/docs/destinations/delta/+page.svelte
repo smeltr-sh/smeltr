@@ -374,37 +374,47 @@
       value for that column, so sorting by it does not help a query engine skip files.
     </li>
     <li>
-      Do not name a sort order for a table that uses liquid clustering. Smeltr does not sort the
+      A sort order has no effect on a table that uses liquid clustering. Smeltr does not sort the
       files it writes to that table.
     </li>
   </ul>
   <p>
-    Name the columns in a <a href="/docs/steps/code">Code step</a> of the pipeline that writes the
-    table. Put the column that most of your queries filter on first. Name a nested column by its
-    path, such as <code>source.ip</code>.
+    Set <strong>sort order</strong> in the destination's Advanced section. It applies to every table
+    the destination writes. Put the column that most of your queries filter on first. Name a nested
+    column by its path, such as <code>source.ip</code>.
+  </p>
+  <p>
+    If a pipeline's tables need a different order, name the columns in a
+    <a href="/docs/steps/code">Code step</a> of that pipeline. If they need no sort order, set
+    <code>__destination.sortOrder</code> to <code>[] as array&lt;str&gt;</code>.
   </p>
   <pre><code>{@html highlight('__destination.sortOrder = ["host", "time"];')}</code></pre>
   <ul>
-    <li>When Smeltr creates a table, it sets the sort order that its first records name.</li>
     <li>
-      To set the sort order of a table that already exists, keep <code>evolveSchema</code> on. Smeltr
-      then sets the order when a record first names one. It does this only if the table has no sort order.
+      When Smeltr creates a table, it sets the sort order that its first records name. If
+      <code>__destination.sortOrder</code> is null or not set in them, it sets the destination's.
     </li>
     <li>
-      If several pipelines name different sort orders for one table, the table keeps the first one
-      it gets.
+      To set the sort order of a table that already exists, keep <code>evolveSchema</code> on. Smeltr
+      does this only if the table has no sort order. It sets the destination's sort order when it opens
+      the table, and a pipeline's when a record first names one.
+    </li>
+    <li>
+      A table keeps the first sort order it gets, even if another pipeline or the destination names
+      a different one.
     </li>
     <li>Each column is sorted from low to high, with nulls first.</li>
   </ul>
   <p>
     Smeltr never changes a sort order that a table already has. To change it, keep
-    <code>evolveSchema</code> on and follow these steps in order. A pipeline that still names the old
-    columns can set the old order again.
+    <code>evolveSchema</code> on and follow these steps in order. A pipeline or destination that still
+    names the old columns can set the old order again.
   </p>
   <ol>
     <li>
-      Remove <code>__destination.sortOrder</code> from every pipeline that writes the table, and deploy
-      them.
+      Clear <strong>sort order</strong> on the destination, and remove
+      <code>__destination.sortOrder</code> from every pipeline that writes the table. Then deploy. Until
+      step 3, a table that the destination creates gets a sort order only if a pipeline names one.
     </li>
     <li>
       In your query engine, remove the table's <code>smeltr.sortOrder</code> property. In Spark, use
@@ -412,9 +422,7 @@
         ><code>ALTER TABLE … UNSET TBLPROPERTIES ('smeltr.sortOrder')</code></a
       >.
     </li>
-    <li>
-      Set <code>__destination.sortOrder</code> to the new columns in those pipelines, and deploy them.
-    </li>
+    <li>Name the new columns in the same places, and deploy.</li>
   </ol>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
