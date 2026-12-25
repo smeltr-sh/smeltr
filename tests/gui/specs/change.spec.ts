@@ -307,7 +307,7 @@ test('approving a change where a group does not load asks twice, then deploys it
   api,
   leader,
 }) => {
-  // The save lands, though the route names a pipeline nothing holds, so the default group does not load.
+  // The save lands, though the route names a source nothing holds, so the default group does not load.
   await api.put('/api/areas/shared/sources-and-routes?branch=broken', {
     routes: [{ id: 'r1', source: 'nothing', pipeline: 'gone' }],
   });

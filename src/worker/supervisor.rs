@@ -2501,7 +2501,7 @@ fn committer_time(repo_dir: &Path, commit: &str) -> Result<i64, String> {
 /// anything is consumed, and the supervisor tries the latest target again.
 pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime) -> Result<Deployment, String> {
     let mut system = load_target(&spec.repo_dir, &spec.commit, &spec.group_id)?;
-    let (topology, broken) = system.compile_runnable();
+    let topology = system.compile_runnable();
     // What differs between the workers of a group, which the bundle they all run cannot say.
     let zone = crate::startup_config::worker_zone();
     for source in &mut system.topology.sources {
@@ -2531,7 +2531,6 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
     deploy(
         &system,
         Arc::new(topology),
-        &broken,
         spec.thread_limit,
         spec.heartbeat_interval,
         fitted,
@@ -3235,7 +3234,7 @@ mod tests {
         let supervisor = supervisor_for(temp_dir("invitation-stopping"));
         let reads_itself = |session: &str| {
             crate::heartbeat::Invited::Readable(Box::new(crate::heartbeat::CaptureInvitation {
-                start: Some(crate::config_file::StartPositionDto::Earliest),
+                start: Some(crate::config_file::StartPositionDto::Earliest {}),
                 ..capture_invitation(session)
             }))
         };
@@ -4784,16 +4783,17 @@ mod tests {
         );
     }
 
-    /// Whatever is wrong with one source or destination is why it does not open, and the deployment starts: a pipeline's
-    /// error for the source feeding it, a certificate this worker lacks for the source serving it, and a credential it
-    /// lacks for the destination signing in with it.
+    /// Anything wrong with one source or destination keeps only it from opening, and the deployment still starts: a
+    /// setting a save would refuse, a pipeline's error for the source feeding it, a certificate this worker lacks for
+    /// the source serving it, and a credential it lacks for the destination signing in with it.
     #[test]
     fn what_is_wrong_with_a_source_or_a_destination_keeps_only_it_from_opening() {
         let dir = repo("one-part-broken");
         write(
             &dir,
             "groups/west/sources.json",
-            r#"[{"id":"broken","type":"metrics","bucketSeconds":1},
+            r#"[{"id":"unset","type":"kafka","brokers":"","topics":["t"],"groupId":"g"},
+                {"id":"broken","type":"metrics","bucketSeconds":1},
                 {"id":"receiver","type":"socketReceiver","framing":"syslog","port":1514,"allowFrom":["10.0.0.0/8"],"certificate":"rx"},
                 {"id":"works","type":"metrics","bucketSeconds":1}]"#,
         );
@@ -4856,15 +4856,19 @@ mod tests {
                     && matches!(s.value, crate::metrics::MetricValue::Gauge(v) if v == 0.0)
             })
         };
-        while (errors().iter().flatten().count() < 2 || !destination_down()) && Instant::now() < deadline {
+        while (errors().iter().flatten().count() < 3 || !destination_down()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         let (errors, destination_down) = (errors(), destination_down());
         stop_deployment(deployment);
         assert!(destination_down, "the destination lacks its credential");
-        let [Some(broken), Some(receiver), None] = &errors[..] else {
-            panic!("only the two that cannot open report an error: {errors:?}")
+        let [Some(unset), Some(broken), Some(receiver), None] = &errors[..] else {
+            panic!("only the three that cannot open report an error: {errors:?}")
         };
+        assert!(
+            unset.contains("source \"unset\"") && unset.contains("brokers"),
+            "{unset}"
+        );
         assert!(
             broken.contains("pipeline Bad, step s") && broken.contains("nope"),
             "{broken}"

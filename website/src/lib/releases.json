@@ -95,8 +95,8 @@
             "prs": [1734]
           },
           {
-            "text": "Alerts and log filters on `commit_refused`: before you upgrade, make them match `source_error` and `stalled` too. An error in a pipeline, a missing secret or an unusable certificate now logs one of those two, at warn. The worker still logs `commit_refused` for a configuration that does not load.",
-            "prs": [1799]
+            "text": "Alerts and log filters on `commit_refused`: before you upgrade, make them match `source_error` and `stalled` too. An invalid setting, an error in a pipeline, a missing secret, or an unusable certificate now logs a warning. The worker still logs `commit_refused` for a configuration that does not load.",
+            "prs": [1799, 1919]
           },
           {
             "text": "Alerts and log filters on `restoring`, `restore_refused` or `restart_refused`, or on the `restored` field of `deployed`: remove them. Workers no longer log these. A commit that a worker cannot read is now logged as `commit_refused`. Before, it was logged as `commit_unreadable`. Update alerts and log filters that match it. A worker now logs a certificate's new version as `arrived` in the class `secrets`. Before, the worker logged it as `renewed` in the class `certificates`. The leader still logs `renewed` when it renews a certificate. Update worker alerts and log filters that match the old type.",
@@ -568,6 +568,10 @@
           {
             "text": "When a destination can't be set up (for example, while its Kerberos server isn't responding), the worker now runs the rest of the deployment. The worker keeps trying to set up the destination. Until then, the sources that send to it wait, and a Destination unreachable issue on the Issues page gives the reason. Before, the worker went back to its last working deployment. It tried the new one again only after another deploy or a restart.",
             "prs": [1755]
+          },
+          {
+            "text": "An invalid setting now stops only the source or destination it belongs to. Sources that send to a stopped destination wait. The rest of the worker group runs the new configuration. An issue on the Issues page gives the reason. Before, the whole group kept its old configuration.",
+            "prs": [1919]
           },
           {
             "text": "An error in a pipeline's code, or in a route's condition, now stops only the sources that feed it, with all their pipelines. A Source error on the Issues page gives the reason. Everything else runs the new configuration. Before, the whole worker group kept its old configuration.",

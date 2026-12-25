@@ -2126,6 +2126,7 @@ mod tests {
     /// `config` as destination 7, with no TLS and a 30-second stall.
     fn destination(config: KafkaDestinationConfig) -> DestinationConfig {
         DestinationConfig {
+            refused: Default::default(),
             id: DestId::new(7),
             name: "d".into(),
             kind: DestinationKind::Kafka(config),
