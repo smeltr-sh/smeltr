@@ -19,8 +19,9 @@
 //! 3. The egress thread answers: it polls the destination, tells the pacing model each round trip, gives back memory,
 //!    reports to the reader, and hands over again what was not delivered.
 //!
-//! Retry belongs here. A delivery unit is kept until its batch is acknowledged and handed over again from here on a
-//! delivery failure; a reader carries offsets and nothing else, and feels an outage only through the budget filling.
+//! Retry belongs here. A delivery unit is kept until its batch is acknowledged, or given up for the memory it holds
+//! ([`give_up_for_a_claim`]), and handed over again from here on a delivery failure; a reader carries offsets and
+//! nothing else, and feels an outage only through the budget filling.
 //!
 //! A full budget never holds the thread asking it for room. It is refused at once, the batch stays parked on its lane,
 //! and the transform pool goes on serving every other lane; the queue wakes the lanes waiting for room when room
@@ -277,7 +278,7 @@ impl Queue {
         bytes + (self.opened.get().and_then(|o| o.sending.as_ref())).map_or(0, |cost| cost(rows))
     }
 
-    /// Whether the destination has failed, and taken no records, for its stall threshold.
+    /// Whether the destination has failed or throttled, and taken no records, for its stall threshold.
     fn is_down(&self) -> bool {
         (self.stall.lock().as_ref()).is_some_and(|stall| stall.since.elapsed() >= self.stall_after)
     }
@@ -382,6 +383,13 @@ impl Queue {
             .charged(keep, crate::io::held_bytes(keep))
             .min(delivery_unit.grant.bytes());
         drop(delivery_unit.grant.split(delivery_unit.grant.bytes() - kept));
+        // Into the reserve when it fits there, so what is kept for a long time borrows no more than it
+        // must.
+        if let Ok(Some(room)) = self.account.try_take(kept)
+            && !room.borrows()
+        {
+            delivery_unit.grant = room;
+        }
         self.wake_for_room();
     }
 
@@ -406,10 +414,19 @@ const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// A destination that is not taking records.
 struct Stall {
-    /// Since it last took any, or since its first failure.
+    /// Since it last took any, or since its first failure or throttle.
     since: Instant,
-    /// When it was last logged.
-    logged: Instant,
+    /// When it was last logged, `None` while it has only throttled what it was sent.
+    logged: Option<Instant>,
+}
+
+impl Stall {
+    fn begin() -> Stall {
+        Stall {
+            since: Instant::now(),
+            logged: None,
+        }
+    }
 }
 
 /// One destination's egress thread and the queue feeding it.
@@ -559,7 +576,7 @@ const RETRY_MAX: Duration = Duration::from_secs(5);
 /// Whether a stall is due its log: it has none yet, or its last is [`crate::logs::RELOG_EVERY`] old, so the error
 /// the leader tells on Destination unreachable stands for the whole outage.
 fn stall_log_due(stall: Option<&Stall>) -> bool {
-    stall.is_none_or(|s| s.logged.elapsed() >= crate::logs::RELOG_EVERY)
+    (stall.and_then(|s| s.logged)).is_none_or(|at| at.elapsed() >= crate::logs::RELOG_EVERY)
 }
 
 /// Tries `opener` until the destination opens or the deployment stops, reporting each failure as a stall.
@@ -696,6 +713,9 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
                             let why = queue.told(&error.message, error.sign_in_refused());
                             note_stall(queue, metrics, id, name, &why);
                             failures = true;
+                        } else {
+                            // Not a failure to report, but nothing is delivered until it ends.
+                            queue.stall.lock().get_or_insert_with(Stall::begin);
                         }
                         let rest = remainder(
                             queue,
@@ -1057,13 +1077,7 @@ fn note_stall(queue: &Queue, metrics: &MetricsHandle, id: DestId, name: &str, wh
     metrics.gauge("smeltr_destination_healthy", &[("destination", label.as_str())], 0.0);
     let mut stall = queue.stall.lock();
     if stall_log_due(stall.as_ref()) {
-        let now = Instant::now();
-        stall
-            .get_or_insert(Stall {
-                since: now,
-                logged: now,
-            })
-            .logged = now;
+        stall.get_or_insert_with(Stall::begin).logged = Some(Instant::now());
         tracing::warn!(
             name: "stalled", target: "destinations",
             destination = name,
@@ -1090,7 +1104,10 @@ fn note_cut_off(
     match error {
         // On the stall, not `cut_off`: a send that succeeded clears the stall while the client may still say it reaches
         // nothing. A cut-off stall is told again once its log is due; a failed send's is told by its retries.
-        Some(e) if stalled.is_none() || (*cut_off && stall_log_due(stalled.as_ref())) => {
+        Some(e)
+            if !stalled.as_ref().is_some_and(|s| s.logged.is_some())
+                || (*cut_off && stall_log_due(stalled.as_ref())) =>
+        {
             drop(stalled);
             *cut_off = true;
             note_stall(queue, metrics, id, name, &e);
@@ -1244,7 +1261,7 @@ fn clear_stall(queue: &Queue, metrics: &MetricsHandle, id: DestId, name: &str, b
     *backoff = RETRY_MIN;
     let label = id.to_string();
     metrics.gauge("smeltr_destination_healthy", &[("destination", label.as_str())], 1.0);
-    if queue.stall.lock().take().is_some() {
+    if queue.stall.lock().take().is_some_and(|stall| stall.logged.is_some()) {
         tracing::info!(
             name: "recovered", target: "destinations",
             destination = name,
@@ -1297,7 +1314,7 @@ impl EgressHandle {
         self.queue.stall_after
     }
 
-    /// Whether the destination has failed, and taken no records, for its stall threshold.
+    /// Whether the destination has failed or throttled, and taken no records, for its stall threshold.
     pub(crate) fn is_down(&self) -> bool {
         self.queue.is_down()
     }
@@ -1323,9 +1340,9 @@ mod tests {
     #[test]
     fn a_stall_is_logged_again_once_its_last_log_is_old() {
         assert!(stall_log_due(None), "a new stall is logged");
-        let logged_at = |logged| Stall {
-            since: Instant::now(),
-            logged,
+        let logged_at = |at| Stall {
+            logged: Some(at),
+            ..Stall::begin()
         };
         assert!(
             !stall_log_due(Some(&logged_at(Instant::now()))),
@@ -1693,7 +1710,7 @@ mod tests {
     /// `queue`'s destination first failed its stall threshold ago.
     fn take_down(queue: &Queue) {
         let since = Instant::now().checked_sub(STALL_AFTER).expect("the clock reaches back");
-        *queue.stall.lock() = Some(Stall { since, logged: since });
+        *queue.stall.lock() = Some(Stall { since, logged: None });
     }
 
     /// A queue that is down borrows nothing past its reserve and makes no claim, but an empty one still takes one
@@ -1763,5 +1780,19 @@ mod tests {
         assert_eq!(again.len(), 2);
         assert_eq!(refusing.account.held(), 10);
         assert!(waiting.try_take(&rows(10), STALL_AFTER).unwrap().is_some());
+    }
+
+    /// Rows kept of a delivery unit that borrowed move into the reserve once they fit there, so no claim waits on them.
+    #[test]
+    fn rows_kept_move_into_the_reserve_when_they_fit() {
+        let bank = MemoryBank::new(4 + 20);
+        let (keeping, waiting) = (queue(100, &bank, 4), queue(100, &bank, 0));
+        let mut unit = delivery_unit(&keeping, 24);
+        assert!(waiting.try_take(&rows(4), STALL_AFTER).unwrap().is_none());
+        assert!(keeping.account.wanted());
+        keeping.release(&mut unit, &rows(4));
+        assert_eq!(unit.grant.bytes(), 4);
+        assert!(!unit.grant.borrows());
+        assert!(!keeping.account.wanted());
     }
 }

@@ -1304,11 +1304,15 @@ impl Shared {
         taken
     }
 
-    /// Drops the queued requests whose senders wait for an answer, which they hear is busy, so they send them again.
+    /// Of the queued requests that hold borrowed memory, drops those whose senders wait for an answer, which they hear is
+    /// busy, so they send them again.
     /// Drops the others too when `lose`: this worker's are the only copy. Returns how many records that lost.
     fn give_back(&self, lose: bool) -> u64 {
         let mut lost = 0;
         self.state.lock().retain_queued(|request, answers| {
+            if !request.bytes.borrows() {
+                return true;
+            }
             if answers.remove(request.key).is_some() {
                 return false;
             }
@@ -1326,8 +1330,13 @@ impl Shared {
     fn give_up(&self, given_up: &[(BatchId, u64)]) -> u64 {
         let mut inbox = self.state.lock();
         let mut lost = 0;
-        for (batch, _) in given_up {
-            lost += inbox.unanswered.remove(batch).unwrap_or(0);
+        for (batch, rows) in given_up {
+            if let Some(unanswered) = inbox.unanswered.get_mut(batch) {
+                // At most what was given up: the rest of the batch may be delivered.
+                let of_these = (*unanswered).min(*rows);
+                *unanswered -= of_these;
+                lost += of_these;
+            }
             let refused = inbox.answers.give_up(*batch);
             inbox.retain_queued(|request, _| !refused.contains(&request.key));
         }
@@ -4846,5 +4855,35 @@ mod tests {
         assert_eq!(shared.state.lock().queued_bytes, answered);
         assert_eq!(shared.give_back(true), 2);
         assert_eq!(shared.account.held(), 0);
+    }
+
+    /// A receiver keeps the requests its reserve holds, whoever waits: only what it borrowed is another's to use.
+    #[test]
+    fn a_receiver_keeps_what_its_reserve_holds() {
+        let alone = Shared::default();
+        // The second's size: a thread's first chunk has no earlier one to size its room by.
+        for _ in 0..2 {
+            admit_answered(&alone, records(2));
+        }
+        let one = alone.state.lock().queued[1].bytes.bytes();
+        let shared = Shared::new(MemoryBank::new(INBOX_BYTES).open(4 * one));
+        for _ in 0..5 {
+            admit_answered(&shared, records(2));
+        }
+        assert_eq!(shared.give_back(true), 2, "the one request that borrowed");
+        assert_eq!(shared.account.held(), 4 * one);
+        assert_eq!(shared.state.lock().queued.len(), 4);
+    }
+
+    /// A batch given up in part loses only that part, and a later part adds to it.
+    #[test]
+    fn a_batch_given_up_in_part_loses_no_more_than_that_part() {
+        let shared = Shared::default();
+        admit_answered(&shared, records(5));
+        assert_eq!(shared.take(1, 5, usize::MAX, Duration::from_secs(5)).len(), 5);
+        assert_eq!(shared.give_up(&[(1, 1)]), 1);
+        assert_eq!(shared.give_up(&[(1, 3), (1, 3)]), 4, "never more than it had");
+        shared.answer_done(&[1]);
+        assert!(shared.state.lock().unanswered.is_empty());
     }
 }

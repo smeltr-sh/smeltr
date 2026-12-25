@@ -2073,3 +2073,45 @@ fn a_down_destination_gives_back_what_another_waits_for() {
         "all but what its reserve holds"
     );
 }
+
+/// A destination that answers everything with a throttle delivers nothing, so it is down after its stall threshold as
+/// one that fails is.
+#[test]
+fn a_destination_that_throttles_everything_gives_back_what_another_waits_for() {
+    const STALL_AFTER: Duration = Duration::from_millis(200);
+    const ROW: usize = 1000;
+    let unit = smeltr::io::held_bytes(&[OwnedRecord::from(&OutgoingRecord::new(&[0; ROW]))]);
+    let bank = MemoryBank::new(unit * 6);
+    let throttling = AsyncDestination::new();
+    let start = |id, dest: Box<dyn Destination>| {
+        Egress::start(
+            DestId::new(id),
+            "d",
+            dest,
+            STALL_AFTER,
+            BUDGET,
+            bank.open(unit),
+            metrics(),
+        )
+    };
+    let (throttled_stage, up_stage) = (
+        start(0, Box::new(throttling.clone())),
+        start(1, Box::new(FakeDestination::new())),
+    );
+    let mut to_throttled = Handle::of(&throttled_stage);
+    let to_up = Handle::of(&up_stage);
+    for batch in 0..5 {
+        hand(&mut to_throttled, batch, &[OutgoingRecord::new(&[0; ROW])]);
+    }
+    for batch in throttling.outstanding() {
+        throttling.throttle_rows(batch, vec![0], timeout());
+    }
+    let wants: Vec<OwnedRecord> = (0..3)
+        .map(|_| OwnedRecord::from(&OutgoingRecord::new(&[1; ROW])))
+        .collect();
+    wait_until("the other destination to have room", timeout(), || {
+        to_up.egress.try_take(&wants, STALL_AFTER).unwrap().is_some()
+    });
+    let given_up = to_throttled.acks.drain().into_iter();
+    assert!(given_up.filter(|r| matches!(r, Report::GivenUp { .. })).count() > 0);
+}

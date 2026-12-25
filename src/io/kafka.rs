@@ -935,8 +935,7 @@ impl Source for KafkaSource {
 
     /// Reads on from what it committed, in place: closing it would take its topics out of the group.
     fn read_again(&mut self, _given_up: &[(BatchId, u64)]) -> Result<super::GivenBack, IoError> {
-        self.slot.read_again();
-        self.slot.sync(&self.consumer(), &self.slot.lock())?;
+        self.slot.read_again(&self.consumer())?;
         Ok(super::GivenBack::Lost(0))
     }
 

@@ -1096,17 +1096,20 @@ impl Slot {
 
     /// Sends every partition it owns back to where it last committed: what its batches read and what its fill queues
     /// left is forgotten, and each partition waits to be placed again (`KafkaSource::place_held`).
-    pub(super) fn read_again(&self) {
+    pub(super) fn read_again(&self, consumer: &BaseConsumer<Routes>) -> Result<(), IoError> {
         let owned = {
             let mut state = self.lock();
             state.unplaced = state.owned.clone();
             state.exhausted.clear();
             self.sent_back.fetch_add(1, Ordering::Release);
+            // Paused before anything is forgotten, so a fill that starts between the two finds nothing old to take.
+            self.sync(consumer, &state)?;
             state.owned.clone()
         };
         for (topic, partition) in owned {
             self.forget(&topic, partition);
         }
+        Ok(())
     }
 
     /// How many records its fill queues' fills left for the next.
@@ -3814,12 +3817,14 @@ mod tests {
         assert_eq!(second, [2, 3, 4]);
 
         let owned = source.assigned_partitions();
+        source.block().unwrap();
         assert_eq!(
             source.read_again(&[(given_up[0], 3)]).unwrap(),
             crate::io::GivenBack::Lost(0)
         );
         assert_eq!(source.assigned_partitions(), owned, "it stays in the group");
         source.commit(&given_up).unwrap();
+        source.release().unwrap();
         assert_eq!(read(&mut source, 4).0, [2, 3, 4, 5]);
     }
 

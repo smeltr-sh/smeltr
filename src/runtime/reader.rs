@@ -364,13 +364,16 @@ impl Reader {
     /// `poll_batch`.
     pub fn retire_and_commit(&mut self) -> Result<(), IoError> {
         let before = self.commits.bytes();
-        let mut done = self.commits.retire();
+        let done = self.commits.retire();
         if let Some(gate) = &self.gate {
             gate.retire(done.len(), before - self.commits.bytes());
         }
         // Never committed as done: a source that commits in order would move past what it has yet to read again.
-        done.retain(|batch| !self.given_up.iter().any(|(given_up, _)| given_up == batch));
-        let result = self.commit(&done).and_then(|()| self.read_again());
+        let (given_up, done): (Vec<_>, Vec<_>) =
+            (done.into_iter()).partition(|batch| self.given_up.iter().any(|(given_up, _)| given_up == batch));
+        let result = (self.commit(&done))
+            .and_then(|()| self.read_again())
+            .and_then(|()| self.commit(&given_up));
         if let Some(gate) = &self.gate {
             gate.set_waiting(self.source.waiting());
         }
@@ -1199,7 +1202,7 @@ mod tests {
         reader.retire_and_commit().unwrap();
         assert_eq!(
             *asked.lock(),
-            [Asked::Commit(vec![delivered]), Asked::ReadAgain(vec![(lost, 3)])]
+            [Asked::Commit(vec![delivered]), Asked::ReadAgain(vec![(lost, 3)]),]
         );
         let dropped = registry
             .snapshot()
