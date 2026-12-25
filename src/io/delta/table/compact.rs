@@ -8,9 +8,9 @@
 //! file its tag, and loses no row.
 //!
 //! Groups are committed together, their new files in place of the files they replace, as data the table already had
-//! (`dataChange` false). Before each commit the log is read since the checkpoint, and a group another writer removed or
-//! gave a deletion vector meanwhile is left as it is; the file written for it is an orphan file, which orphan-file
-//! removal deletes.
+//! (`dataChange` false). Before each commit, the run reads the commits made since it last read the log. It leaves a
+//! group as it is when another writer has removed one of the group's files or given it a deletion vector. The file
+//! written for that group is an orphan file, which orphan-file removal deletes.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
