@@ -16,7 +16,9 @@
 //! - every identity value a file of this writer's holds is on its column's grid, within the mark its commit leaves,
 //!   and no other row's, this writer's or another's, and a row past a long's range is refused;
 //! - a column the record does not write whose default is a literal of its type is written as that value, a partition
-//!   column's in its partition value too, and any other default refuses the table.
+//!   column's in its partition value too, and any other default refuses the table;
+//! - a table is given a sort order only where it has none, is not clustered, and may change, and each file tagged with
+//!   one holds its rows in it.
 //!
 //! It draws from `crate::fuzz`: a failure names its seed, `SMELTR_FUZZ_SEED=n` replays seed `n`, and the run fails
 //! when its seeds leave a data type, protocol feature, table property or fault in `COVERED` unreached.
@@ -34,9 +36,10 @@ use arrow_array::{
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType as Arrow, Fields};
 use object_store::path::Path;
-use object_store::{ObjectStore, PutMode, PutPayload};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload};
+use tokio_util::bytes::Bytes;
 
-use super::tests::{Table, str_col};
+use super::tests::{Table, config, str_col};
 use super::*;
 use crate::core::buffer::BufferPool;
 use crate::core::column::Column;
@@ -45,8 +48,9 @@ use crate::format::bytes_text::BytesForm;
 use crate::format::record::RecordView;
 use crate::fuzz::{self, Coverage, Rng};
 use crate::io::delta::fake_store::Fault;
-use crate::io::delta::log::{DeletionVector, FileAction, Name, file_key};
+use crate::io::delta::log::{DeletionVector, FileAction, Name, each_sidecar, file_key};
 use crate::io::parquet::{Chunk, Columns};
+use crate::io::sort::{SortKey, SortOrder, Sorter};
 use crate::plan::config::OtherKeys;
 
 /// The seeds a run takes.
@@ -151,6 +155,7 @@ const COVERED: &[&str] = &[
     "checkpointInterval",
     "writeStatsAsJson",
     "writeStatsAsStruct",
+    "checkpointPolicy",
     "logRetentionDuration",
     "enableExpiredLogCleanup",
     "dataSkippingNumIndexedCols",
@@ -241,6 +246,9 @@ const COVERED: &[&str] = &[
     "open refused",
     "restart",
     "checkpoint checked",
+    "V2 checkpoint checked",
+    "sidecar in two checkpoints",
+    "named sidecar kept",
     "log cleaned",
     "files compacted",
     "other deletion vector",
@@ -253,6 +261,15 @@ const COVERED: &[&str] = &[
     "table maintenance off",
     "sorted file cluster size",
     "table not assigned",
+    "created with a sort order",
+    "sort order set",
+    "sort order kept",
+    "sort order on a clustered table",
+    "other sort order",
+    "other sort order unreadable",
+    "other sort order removed",
+    "sorted file checked",
+    "sorted file compacted",
 ];
 
 thread_local! {
@@ -372,6 +389,27 @@ fn top_level(record: &DataType, other_keys: &OtherKeys) -> Vec<(String, DataType
         columns.push((name.to_string(), DataType::Str));
     }
     columns
+}
+
+/// One or two columns of `record` to sort a table by, each of one value.
+fn sort_order(rng: &mut Rng, record: &DataType) -> Vec<String> {
+    fn walk(fields: &[(String, DataType)], path: &str, out: &mut Vec<String>) {
+        for (name, t) in fields {
+            match t {
+                DataType::Struct(fields, _) => walk(fields, &format!("{path}{name}."), out),
+                DataType::Null | DataType::Variant | DataType::Array(_) => {}
+                _ => out.push(format!("{path}{name}")),
+            }
+        }
+    }
+    let DataType::Struct(fields, _) = record else {
+        return Vec::new();
+    };
+    let mut columns = Vec::new();
+    walk(fields, "", &mut columns);
+    (0..1 + rng.below(2))
+        .filter_map(|_| Some(columns.remove(rng.index(columns.len())?)))
+        .collect()
 }
 
 /// The `commitInfo` another writer's commit on `snapshot` opens with.
@@ -1501,6 +1539,26 @@ fn parquet_file(rng: &mut Rng, schema: &Arc<ArrowSchema>, rows: usize) -> (Vec<u
     (bytes, footer)
 }
 
+/// `file` with its rows in `order`; None when they cannot be sorted so.
+fn sorted_file(file: &[u8], order: &SortOrder) -> Option<(Vec<u8>, Arc<ParquetMetaData>)> {
+    order.applied()?;
+    let rows = rows_of(file.to_vec().into());
+    let sorter = Sorter::new(order, &rows.schema()).ok()?;
+    let mut bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut bytes, rows.schema(), None).unwrap();
+    sorter.sort(&[rows], |batch| writer.write(&batch).unwrap()).unwrap();
+    let footer = Arc::new(writer.close().unwrap());
+    Some((bytes, footer))
+}
+
+/// The rows of a Parquet file.
+fn rows_of(file: Bytes) -> RecordBatch {
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+    let schema = reader.schema().clone();
+    let batches: Vec<RecordBatch> = reader.build().unwrap().map(|batch| batch.unwrap()).collect();
+    arrow_select::concat::concat_batches(&schema, &batches).unwrap()
+}
+
 /// A column of `rows` random values of `t`, or None for a type no row is built of here.
 fn column(rng: &mut Rng, pool: &mut BufferPool, t: &DataType, rows: usize) -> Option<Column> {
     let nulls: Vec<bool> = (0..rows).map(|_| rng.chance(6)).collect();
@@ -1577,6 +1635,19 @@ impl Replay {
     }
 }
 
+impl Replay {
+    /// Whether the table's checkpoints are V2.
+    fn asks_v2(&self) -> bool {
+        let feature = |p: &Value| {
+            p["readerFeatures"]
+                .as_array()
+                .is_some_and(|f| f.contains(&json!("v2Checkpoint")))
+        };
+        self.protocol.as_ref().is_some_and(feature)
+            && (self.metadata.as_ref()).is_some_and(|m| m["configuration"]["delta.checkpointPolicy"] == "v2")
+    }
+}
+
 /// Whether the checkpoints of a table in the state `replay` hold statistics as JSON, and typed.
 fn statistics_as(replay: &Replay) -> (bool, bool) {
     let metadata = replay.metadata.as_ref().expect("a table has metadata");
@@ -1610,18 +1681,20 @@ struct Run {
     /// A random stream of its own for a move added after the seeds were chosen, so the seeds still reach what they
     /// reached before the move existed.
     apart: Rng,
+    /// What sort orders are drawn from, apart for the same reason.
+    sorts: Rng,
     table: Table,
     log: Log,
     record: DataType,
-    other_keys: OtherKeys,
-    partition_by: Vec<String>,
-    /// What the writer may change of the table.
-    changes: TableChanges,
+    /// The destination's config: its other keys, partition columns, and what the writer may change of the table.
+    config: DeltaDestinationConfig,
     committer: Option<DeltaCommitter>,
     /// Every commit the bucket has held, by version, as first read.
     history: BTreeMap<i64, Vec<u8>>,
     /// The checkpoints already held to the commits.
     checked: BTreeSet<String>,
+    /// The sidecars those name.
+    sidecars: BTreeSet<String>,
     /// Files whose commit failed, to be committed again.
     pending: Option<Vec<DataFile>>,
     /// The keys of files a commit acknowledged.
@@ -1672,20 +1745,34 @@ fn run(seed: u64) -> Result<(), String> {
     if !changes.evolve_schema {
         reach("evolve schema off");
     }
+    let mut sorts = Rng::seeded(seed.rotate_left(41));
+    let sort_order = match sorts.chance(3) {
+        true => sort_order(&mut sorts, &record),
+        false => Vec::new(),
+    };
     let table = Table::new();
     let log = table.log();
     let mut run = Run {
         rng,
         apart,
+        sorts,
         log,
         table,
         record,
-        other_keys,
-        partition_by,
-        changes,
+        config: DeltaDestinationConfig {
+            other_keys,
+            partition_by,
+            changes,
+            listed: ListedColumns {
+                sort_order,
+                ..ListedColumns::default()
+            },
+            ..config(&[])
+        },
         committer: None,
         history: BTreeMap::new(),
         checked: BTreeSet::new(),
+        sidecars: BTreeSet::new(),
         pending: None,
         acked: BTreeSet::new(),
         ours: BTreeMap::new(),
@@ -1811,7 +1898,15 @@ impl Run {
         self.harvest()?;
 
         let after = keys()?;
-        let maintains = self.changes.maintain_table && self.assigned;
+        each_sidecar(&self.log, |sidecar| {
+            let key = self.log.path(&checkpoint::sidecar_name(&sidecar.path))?;
+            reach("named sidecar kept");
+            match after.contains(key.as_ref()) {
+                true => Ok(()),
+                false => Err(format!("maintenance deleted {key}, which a checkpoint names")),
+            }
+        })?;
+        let maintains = self.config.changes.maintain_table && self.assigned;
         for key in named
             .iter()
             .filter(|k| before.contains(*k))
@@ -1855,16 +1950,23 @@ impl Run {
             return Ok(());
         };
         let before = self.latest();
-        let Some(committer) = self.committer.as_mut().filter(|_| self.other_keys == OtherKeys::Each) else {
+        let Some(committer) = self
+            .committer
+            .as_mut()
+            .filter(|_| self.config.other_keys == OtherKeys::Each)
+        else {
             return Ok(());
         };
         let mut widened = fields.clone();
         widened.push(("zz_new_key".into(), DataType::Variant));
         match committer.widen(&DataType::Struct(widened, true)).map_err(String::from) {
-            Ok(_) if self.changes.evolve_schema && committer.schema.fields.iter().any(|f| f.name == "zz_new_key") => {
+            Ok(_)
+                if self.config.changes.evolve_schema
+                    && committer.schema.fields.iter().any(|f| f.name == "zz_new_key") =>
+            {
                 reach("new key added")
             }
-            Err(why) if !self.changes.evolve_schema && why.contains("has no columns for: zz_new_key.") => {
+            Err(why) if !self.config.changes.evolve_schema && why.contains("has no columns for: zz_new_key.") => {
                 if self.latest() != before {
                     return Err(format!("refusing a new key ({why}) appended commits"));
                 }
@@ -1880,10 +1982,10 @@ impl Run {
 
     /// Whether the writer must refuse to make a table of its partitioning.
     fn partitioning_refused(&self) -> bool {
-        let refused = partitioning_refused(&self.record, &self.other_keys, &self.partition_by);
+        let refused = partitioning_refused(&self.record, &self.config.other_keys, &self.config.partition_by);
         match refused {
             true => reach("partitioning refused"),
-            false if !self.partition_by.is_empty() => reach("partitioned"),
+            false if !self.config.partition_by.is_empty() => reach("partitioned"),
             false => {}
         }
         refused
@@ -1897,8 +1999,11 @@ impl Run {
             return Ok(self.partitioning_refused());
         }
         let earlier = earlier(rng, &self.record);
-        let by = partition_by(rng, &earlier);
-        let Ok(body) = create(&earlier, &self.other_keys, &by) else {
+        let earlier_config = DeltaDestinationConfig {
+            partition_by: partition_by(rng, &earlier),
+            ..self.config.clone()
+        };
+        let Ok(body) = create(&earlier, &earlier_config) else {
             reach("new table");
             return Ok(self.partitioning_refused());
         };
@@ -1934,7 +2039,7 @@ impl Run {
                 refused |= refuses;
             }
             if let Some(m) = action.get_mut("metaData") {
-                refused |= configuration(rng, m, &earlier, &self.other_keys, iceberg, maps);
+                refused |= configuration(rng, m, &earlier, &self.config.other_keys, iceberg, maps);
             }
         }
         // A table of writer features knows type widening and identity columns more often than the protocol draw alone
@@ -1964,17 +2069,17 @@ impl Run {
             .find_map(|a| a.get_mut("metaData"))
             .expect("a create holds metaData");
         if (writer == 6 || features.contains(&json!("identityColumns"))) && self.rng.chance(2) {
-            refused |= identity_column(&mut self.rng, metadata, &self.record, &self.other_keys);
+            refused |= identity_column(&mut self.rng, metadata, &self.record, &self.config.other_keys);
         }
         if self.rng.chance(8) {
             refused |= unhonoured(&mut self.rng, metadata);
         }
         // Under `each`, a column with a default may be one a row's key fills, and a partition on that column reads the
         // key.
-        let drawn = self.rng.chance(4) || (self.other_keys == OtherKeys::Each && self.rng.chance(2));
+        let drawn = self.rng.chance(4) || (self.config.other_keys == OtherKeys::Each && self.rng.chance(2));
         // A field that never holds a value writes no column, so a column of its name takes the default. The draw uses
         // the stream of its own, so the seeds reach what they reached before the move existed.
-        let top = top_level(&self.record, &self.other_keys);
+        let top = top_level(&self.record, &self.config.other_keys);
         let valueless: Vec<&str> = (top.iter())
             .filter(|(_, t)| !parquet::holds_values(t))
             .map(|(n, _)| n.as_str())
@@ -1983,7 +2088,7 @@ impl Run {
             (!drawn && !valueless.is_empty() && !self.apart.chance(3)).then(|| *self.apart.pick(&valueless));
         if drawn || valueless.is_some() {
             let rng = if drawn { &mut self.rng } else { &mut self.apart };
-            let (default, refuses) = default_column(rng, metadata, valueless, &self.record, &self.other_keys);
+            let (default, refuses) = default_column(rng, metadata, valueless, &self.record, &self.config.other_keys);
             if valueless.is_some() && default.is_some() {
                 reach("default on a valueless field");
             }
@@ -2021,6 +2126,11 @@ impl Run {
                 reach("iceberg deletion vectors");
                 refused = true;
             }
+        }
+        // Drawn from a copy, so that this draw does not change what each seed reaches.
+        if let Some(policy) = Rng::seeded(self.apart.0).pick(&[None, Some("classic"), Some("v2"), Some("v2")]) {
+            metadata["configuration"]["delta.checkpointPolicy"] = json!(policy);
+            reach("checkpointPolicy");
         }
         // Every file is then full-size, and compacted only for its deleted rows.
         if features.contains(&json!("deletionVectors")) && self.apart.chance(4) {
@@ -2113,11 +2223,10 @@ impl Run {
                 && s.metadata.property("delta.columnMapping.maxColumnId").is_none()
         });
         let missing = self.load().is_err();
-        let by: Vec<&str> = self.partition_by.iter().map(String::as_str).collect();
         let opened = match from {
-            Some(mut committer) => committer.reopen(&self.partition_by).map(|()| committer),
+            Some(mut committer) => committer.reopen().map(|()| committer),
             None => (self.table)
-                .open_changing(&self.record, &by, &self.other_keys, self.changes)
+                .open_as(&self.record, &self.config)
                 .map_err(|e| e.to_string()),
         };
         // As the leader answers once the worker lists the table.
@@ -2129,7 +2238,7 @@ impl Run {
         self.harvest()?;
         match opened {
             // A table it may not change keeps its log, and one it may not create is refused for that.
-            _ if missing && !self.changes.auto_create => {
+            _ if missing && !self.config.changes.auto_create => {
                 let Err(why) = opened else {
                     return Err("the writer opened a missing table with auto-create off".into());
                 };
@@ -2143,11 +2252,11 @@ impl Run {
                 self.committer = None;
                 Ok(false)
             }
-            Ok(_) if !missing && !self.changes.evolve_schema && self.latest() != before => {
+            Ok(_) if !missing && !self.config.changes.evolve_schema && self.latest() != before => {
                 Err("the writer changed the table's schema with evolve schema off".into())
             }
             Err(why) if why.contains("`evolve schema` is off") => {
-                if self.changes.evolve_schema {
+                if self.config.changes.evolve_schema {
                     return Err(format!("refused for evolve schema, which is on: {why}"));
                 }
                 reach("evolve schema refused");
@@ -2171,6 +2280,7 @@ impl Run {
                 }
                 self.opened_default = self.default_value();
                 self.committer = Some(committer);
+                self.ask(missing)?;
                 Ok(true)
             }
             Err(why) if self.latest() != before => Err(format!(
@@ -2185,6 +2295,30 @@ impl Run {
                 Ok(false)
             }
         }
+    }
+
+    /// Asks the open table for the sort order that the rows name. `created` says whether the open made the table.
+    fn ask(&mut self, created: bool) -> Result<(), String> {
+        let columns = &self.config.listed.sort_order;
+        if columns.is_empty() {
+            return Ok(());
+        }
+        let before = self.latest();
+        let committer = self.committer.as_mut().expect("the table is open");
+        if created && committer.declared.is_some() {
+            reach("created with a sort order");
+        }
+        let said = crate::logs::said(|| committer.ask(columns));
+        if said.iter().any(|(_, _, name, _)| name == "sort_order_set") {
+            reach("sort order set");
+        }
+        if said.iter().any(|(_, _, name, _)| name == "sort_order_kept") {
+            reach("sort order kept");
+        }
+        if !self.config.changes.evolve_schema && self.latest() != before {
+            return Err("the writer gave the table a sort order with evolve schema off".into());
+        }
+        self.harvest()
     }
 
     fn arm(&mut self) {
@@ -2257,6 +2391,8 @@ impl Run {
                 for file in &files {
                     self.acked.insert(key(file));
                 }
+                // As the file writer does.
+                self.committer.as_mut().expect("checked above").ask(&[]);
             }
             // As the file writer does, but the fuzzer has no files to delete: the table is read again, and the batches
             // are written again.
@@ -2280,14 +2416,14 @@ impl Run {
             return Ok(Vec::new());
         }
         let rows = 1 + self.rng.below(3);
-        let columns = top_level(&self.record, &self.other_keys);
+        let columns = top_level(&self.record, &self.config.other_keys);
         let mut pool = BufferPool::new();
         let mut built: Vec<(String, Column)> = Vec::new();
         let mut types: Vec<(String, DataType)> = Vec::new();
         for partition in &committer.partitions {
             let Some((name, t)) = columns
                 .iter()
-                .find(|(n, _)| *n == partition.name && self.other_keys != OtherKeys::Column(n.as_str().into()))
+                .find(|(n, _)| *n == partition.name && self.config.other_keys != OtherKeys::Column(n.as_str().into()))
             else {
                 continue;
             };
@@ -2303,7 +2439,7 @@ impl Run {
         // a string.
         let keyed = (self.default.as_ref())
             .filter(|d| d.delta == "string" && committer.partitions.iter().any(|p| p.name == d.name))
-            .filter(|_| self.other_keys == OtherKeys::Each && matches!(self.record, DataType::Struct(_, true)))
+            .filter(|_| self.config.other_keys == OtherKeys::Each && matches!(self.record, DataType::Struct(_, true)))
             .filter(|d| !columns.iter().any(|(n, _)| *n == d.name))
             .map(|d| d.name.clone());
         let mut keys: Vec<Option<&str>> = vec![None; rows];
@@ -2474,6 +2610,9 @@ impl Run {
             }
             // The file is put, for compaction to read; its footer is given to the commit or not, by the draw.
             let (bytes, footer) = parquet_file(&mut self.rng, &committer.written, record_count as usize);
+            let sorted = sorted_file(&bytes, &committer.order);
+            let sort_order = sorted.is_some().then(|| committer.order.clone());
+            let (bytes, footer) = sorted.unwrap_or((bytes, footer));
             let size_bytes = bytes.len() as u64;
             let object = Path::parse(&path).map_err(|e| e.to_string())?;
             let put = (self.table.store.inner).put_opts(&object, PutPayload::from(bytes), PutMode::Create.into());
@@ -2497,7 +2636,7 @@ impl Run {
                 record_count,
                 metadata,
                 sketches: Vec::new(),
-                sort_order: None,
+                sort_order,
             };
             self.ours.insert(
                 key(&file),
@@ -2555,7 +2694,28 @@ impl Run {
         let deletable: Vec<usize> = (0..self.other_files.len())
             .filter(|&i| !self.other_identity.contains_key(&file_key(&self.other_files[i], None)))
             .collect();
+        let sorts = !self.config.listed.sort_order.is_empty();
         match rng.below(12) {
+            _ if sorts && self.sorts.chance(8) => {
+                reach("other sort order");
+                let columns: Vec<&str> = schema.fields.iter().map(|f| f.physical_name()).collect();
+                let order = match self.sorts.below(6) {
+                    0 => {
+                        reach("other sort order unreadable");
+                        "a".to_string()
+                    }
+                    1 => {
+                        reach("other sort order removed");
+                        "[]".to_string()
+                    }
+                    2 if columns.len() > 1 => {
+                        json!([[self.sorts.pick(&columns)], [self.sorts.pick(&columns)]]).to_string()
+                    }
+                    _ => json!([[self.sorts.pick(&columns)]]).to_string(),
+                };
+                metadata.configuration.insert(sort::SORT_ORDER.into(), order);
+                lines.push(json!({"metaData": metadata}));
+            }
             // Drawn from a seed of its own, so the seeds reach what they reached before this move existed.
             _ if vectors && !deletable.is_empty() && self.apart.chance(3) => {
                 reach("other deletion vector");
@@ -2776,7 +2936,8 @@ impl Run {
         // A checkpoint the table's properties keep from being written is no concern here: the log reads without it.
         // That checkpoint cleans no log, so a log cleaned is this writer's doing, and `finish` can tell whether it may
         // have been.
-        if let Ok(written) = checkpoint::write(&self.log, &snapshot) {
+        // Its sidecars are full at once, so its next checkpoint can keep them.
+        if let Ok(written) = checkpoint::write_split(&self.log, &snapshot, 1) {
             reach("other checkpoint");
             self.put_unknown_fields(&written.files[0].name)?;
         }
@@ -2887,17 +3048,35 @@ impl Run {
         Ok(replay)
     }
 
-    /// The state a classic checkpoint holds.
-    fn read_checkpoint(&self, name: &str, size: u64) -> Result<Replay, String> {
+    /// The state a checkpoint has, in its one top-level file and its sidecars.
+    fn read_checkpoint(&mut self, name: &str, size: u64) -> Result<Replay, String> {
         let mut replay = Replay::default();
+        let (mut files, mut v2) = (vec![name.to_string()], false);
         for action in checkpoint::top_level(&self.log, name, size)? {
-            replay.apply(action);
+            match action {
+                Action::Sidecar(sidecar) => files.push(checkpoint::sidecar_name(&sidecar.path)),
+                Action::CheckpointMetadata(_) => v2 = true,
+                action => replay.apply(action),
+            }
         }
-        let (bytes, _held) = self.log.get(name)?.ok_or_else(|| format!("{name} is gone"))?;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
-            .and_then(|b| b.build())
-            .map_err(|e| format!("{name}: {e}"))?;
-        for batch in reader {
+        if v2 != replay.asks_v2() {
+            return Err(format!("{name} is a V2 checkpoint: {v2}"));
+        }
+        if v2 {
+            reach("V2 checkpoint checked");
+        }
+        if files[1..].iter().any(|sidecar| !self.sidecars.insert(sidecar.clone())) {
+            reach("sidecar in two checkpoints");
+        }
+        let mut batches = Vec::new();
+        for file in &files {
+            let (bytes, _held) = self.log.get(file)?.ok_or_else(|| format!("{file} is gone"))?;
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+                .and_then(|b| b.build())
+                .map_err(|e| format!("{file}: {e}"))?;
+            batches.extend(reader);
+        }
+        for batch in batches {
             let batch = batch.map_err(|e| format!("{name}: {e}"))?;
             for (column, add) in [("add", true), ("remove", false)] {
                 let Some(actions) = batch.column_by_name(column) else {
@@ -3004,6 +3183,66 @@ impl Run {
                 return Err(format!(
                     "commit {version} gives row ids up to {highest:?}, above its high-water mark {high:?}"
                 ));
+            }
+        }
+        Ok(())
+    }
+
+    /// This writer gives a sort order only to a table that has none and is not clustered, and only with evolve schema on.
+    /// Each file it tags holds its rows in the order its tag names.
+    fn check_sort_order(&self) -> Result<(), String> {
+        let mut held: Option<Value> = None;
+        for (version, bytes) in &self.history {
+            let actions: Vec<Value> = (std::str::from_utf8(bytes).unwrap().lines())
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            let ours = actions.iter().any(|a| a["commitInfo"]["engineInfo"] == "smeltr");
+            if let Some(metadata) = actions.iter().find_map(|a| a.get("metaData")) {
+                let order = metadata["configuration"].get(sort::SORT_ORDER).cloned();
+                if ours && *version > 0 && order != held {
+                    let allowed = held.is_none() && self.clustering.is_empty() && self.config.changes.evolve_schema;
+                    if !allowed {
+                        return Err(format!("commit {version} changes the sort order {held:?} to {order:?}"));
+                    }
+                }
+                held = order;
+            }
+            if held.is_some() && !self.clustering.is_empty() {
+                reach("sort order on a clustered table");
+            }
+            for add in actions.iter().filter_map(|a| a.get("add")) {
+                let Some(tag) = add["tags"].get(sort::SORT_ORDER) else {
+                    continue;
+                };
+                let paths: Vec<Vec<String>> =
+                    serde_json::from_str(tag.as_str().unwrap_or_default()).map_err(|e| format!("{tag}: {e}"))?;
+                let key = |names| SortKey {
+                    names,
+                    options: arrow_schema::SortOptions::new(false, true),
+                    transform: None,
+                };
+                let order = SortOrder {
+                    id: 0,
+                    keys: paths.into_iter().map(key).collect(),
+                };
+                let relative = decoded(add["path"].as_str().unwrap_or_default(), false).unwrap_or_default();
+                let path = Path::parse(format!("tbl/{relative}")).map_err(|e| e.to_string())?;
+                let file = (self.table.runtime)
+                    .block_on(async { self.table.store.inner.get(&path).await?.bytes().await })
+                    .map_err(|e| e.to_string())?;
+                let rows = rows_of(file);
+                // Sorting keeps rows of one key as they were, so it changes nothing only where the rows are in order.
+                let mut sorted = Vec::new();
+                Sorter::new(&order, &rows.schema())?.sort(std::slice::from_ref(&rows), |batch| sorted.push(batch))?;
+                if arrow_select::concat::concat_batches(&rows.schema(), &sorted).unwrap() != rows {
+                    return Err(format!(
+                        "commit {version} adds {relative}, which is not in its order {tag}"
+                    ));
+                }
+                reach("sorted file checked");
+                if add["dataChange"] == json!(false) {
+                    reach("sorted file compacted");
+                }
             }
         }
         Ok(())
@@ -3132,7 +3371,7 @@ impl Run {
     /// row's, and this writer's files hold one for each column the record does not write. This writer's commits never
     /// lower a mark.
     fn check_identity(&self) -> Result<(), String> {
-        let written: Vec<String> = (top_level(&self.record, &self.other_keys).into_iter())
+        let written: Vec<String> = (top_level(&self.record, &self.config.other_keys).into_iter())
             .map(|(n, _)| n)
             .collect();
         let mut seen: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
@@ -3237,7 +3476,7 @@ impl Run {
             held += matches!(Name::of(&e.name), Name::Commit(_)) as i64;
             true
         })?;
-        match (held <= latest, self.changes.maintain_table && self.assigned) {
+        match (held <= latest, self.config.changes.maintain_table && self.assigned) {
             (true, false) => return Err("the log was cleaned, and this worker may not maintain the table".into()),
             (true, true) => reach("log cleaned"),
             (false, false) if !self.assigned => reach("table not assigned"),
@@ -3253,6 +3492,7 @@ impl Run {
         }
         self.check_row_ids()?;
         self.check_type_changes()?;
+        self.check_sort_order()?;
         self.check_identity()?;
         self.check_in_commit_timestamps()?;
         let replayed = self.replay(latest)?;
@@ -3353,7 +3593,7 @@ impl Run {
                 .collect();
             // Each partition's rows before the compaction less those after it.
             let mut lost: BTreeMap<String, i64> = BTreeMap::new();
-            let (mut groups, mut removed) = (0, BTreeMap::<String, usize>::new());
+            let (mut groups, mut removed) = (0, BTreeMap::<String, (usize, usize)>::new());
             for line in &lines {
                 if let Some(remove) = line.get("remove").filter(|r| r["dataChange"] == json!(false)) {
                     let path = remove["path"].as_str().unwrap_or_default();
@@ -3365,7 +3605,9 @@ impl Run {
                         reach("compacted after a deletion vector");
                     }
                     *lost.entry(remove["partitionValues"].to_string()).or_default() += rows - deleted;
-                    *removed.entry(remove["partitionValues"].to_string()).or_default() += 1;
+                    let (files, worn) = removed.entry(remove["partitionValues"].to_string()).or_default();
+                    *files += 1;
+                    *worn += (deleted > 0) as usize;
                 }
                 if let Some(add) = line.get("add").filter(|a| a["dataChange"] == json!(false)) {
                     let rows =
@@ -3377,8 +3619,8 @@ impl Run {
             if groups > 1 {
                 reach("several groups in one commit");
             }
-            // Two files make a group; one is rewritten alone only for its deleted rows.
-            if removed.values().any(|files| *files == 1) {
+            // One file is rewritten alone for its deleted rows, or to sort it.
+            if removed.values().any(|files| *files == (1, 1)) {
                 reach("one file compacted for its deleted rows");
             }
             if let Some((partition, rows)) = lost.iter().find(|(_, rows)| **rows != 0) {
