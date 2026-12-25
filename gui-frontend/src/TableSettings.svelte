@@ -52,8 +52,9 @@
 <Field optional field="sortOrder" label="sort order" group>
   {#snippet help()}
     List the columns to sort each file by. Put first the column that most of your queries filter on.
-    A pipeline that sets <code>__destination.sortOrder</code> uses its own columns instead. A table that
-    already has a sort order keeps it.
+    A pipeline that sets <code>__destination.sortOrder</code> uses its own columns instead. Smeltr sets
+    this order when it creates a table. If evolve schema is on, it also sets it on an existing table that
+    never had one.
   {/snippet}
   <TokenListInput
     bind:values={
