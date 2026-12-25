@@ -70,10 +70,11 @@
 </Field>
 <Field optional field="evolveSchema" label="evolve schema">
   {#snippet help()}
-    Adds a column to the table for each field of the record that the table lacks. For Iceberg, it
-    also adds the bloom filters that your pipelines name, and their sort order to a table that never
-    had one. When off, an existing table gets no new columns, bloom filters or sort order, and the
-    destination refuses to start while the record has a field the table lacks.
+    Adds a column to the table for each field of the record that the table lacks. It also gives the
+    sort order that your pipelines name to a Delta table that has none, or to an Iceberg table that
+    never had one. For Iceberg, it also adds the bloom filters that your pipelines name. When off,
+    an existing table gets no new columns, bloom filters or sort order, and the destination refuses
+    to start while the record has a field the table lacks.
   {/snippet}
   <Toggle
     bind:checked={() => d.evolveSchema !== false, (on) => (d.evolveSchema = on ? undefined : false)}
