@@ -306,15 +306,15 @@
           },
           {
             "text": "Before you name a sort order for a Delta table that Smeltr will create without partition columns, check that every other tool that writes to the table supports Delta's `clustering` and `domainMetadata` writer features. Smeltr creates this table with liquid clustering. The sort order's columns are its clustering columns.",
-            "prs": []
+            "prs": [1916]
           },
           {
             "text": "A Delta destination now sorts each file it writes to a table that uses liquid clustering, by the table's clustering columns. This takes more CPU and writes smaller files than before, which compaction later merges. Before, the files were unsorted.",
-            "prs": []
+            "prs": [1916]
           },
           {
             "text": "Compaction no longer rewrites the files of a Delta table that another tool clustered. Run that tool's own compaction for them. Before, Smeltr merged the small ones into files without that tool's clustering.",
-            "prs": []
+            "prs": [1916]
           },
           {
             "text": "A Delta destination with maintain table on now checks every hour for old log entries to delete. Before, it deleted them when it wrote a checkpoint.",
