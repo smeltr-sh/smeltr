@@ -20690,6 +20690,10 @@
                     "default": false,
                     "type": "boolean"
                   },
+                  "stops_early": {
+                    "default": false,
+                    "type": "boolean"
+                  },
                   "test": {
                     "default": null,
                     "type": [
@@ -21026,7 +21030,7 @@
         ],
         "summary": "Run a pipeline over a sample, without saving",
         "x-smeltr-access": "Viewer in this area",
-        "x-smeltr-body": "{\n  \"after_dot\"?: AfterDotRequest,\n  \"as_sample\"?: ShownCut,\n  \"attribution\"?: boolean = false,\n  \"capture\"?: string,\n  \"capture_filter\"?: CaptureFilterRequest,\n  \"config\": string,\n  \"dictionary\"?: boolean = false,\n  \"filter\"?: string,\n  \"pipeline\"?: string,\n  \"sample\"?: string,\n  \"show_internal\"?: boolean = false,\n  \"test\"?: string\n}",
+        "x-smeltr-body": "{\n  \"after_dot\"?: AfterDotRequest,\n  \"as_sample\"?: ShownCut,\n  \"attribution\"?: boolean = false,\n  \"capture\"?: string,\n  \"capture_filter\"?: CaptureFilterRequest,\n  \"config\": string,\n  \"dictionary\"?: boolean = false,\n  \"filter\"?: string,\n  \"pipeline\"?: string,\n  \"sample\"?: string,\n  \"show_internal\"?: boolean = false,\n  \"stops_early\"?: boolean = false,\n  \"test\"?: string\n}",
         "x-smeltr-query": "branch?: string"
       }
     },

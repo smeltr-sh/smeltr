@@ -2359,6 +2359,9 @@ export interface PreviewRequest {
   /** Say which steps changed each row's fields and dropped it. The leader
    * runs the pipeline once more per step for it. */
   attribution?: boolean;
+  /** The pipeline has more steps than `config` includes, so a field that a destination's list of columns names may not
+   * exist yet. */
+  stopsEarly?: boolean;
   /** Also return these fields and rows of the output as a sample holds them (`PreviewResult.as_sample`), to save as
    * one. */
   asSample?: { rows: number[]; fields?: string[] };
@@ -2520,6 +2523,7 @@ export function previewPipeline(req: PreviewRequest): Promise<PreviewResult> {
       show_internal: req.showInternal ?? false,
       filter: req.filter ?? null,
       attribution: req.attribution ?? false,
+      stops_early: req.stopsEarly ?? false,
       as_sample: req.asSample ?? null,
       dictionary: true,
       after_dot: req.afterDot ?? null,

@@ -1489,6 +1489,7 @@ export class DemoLeader {
       show_internal: boolean;
       filter: string | null;
       attribution?: boolean;
+      stops_early?: boolean;
       as_sample?: { fields: string[]; rows: number[] } | null;
       dictionary?: boolean;
       after_dot: unknown;
@@ -1518,6 +1519,7 @@ export class DemoLeader {
       showInternal: req.show_internal,
       filter: req.filter,
       attribution: req.attribution ?? false,
+      stopsEarly: req.stops_early ?? false,
       asSample: req.as_sample ?? null,
       dictionary: req.dictionary ?? false,
       afterDot: req.after_dot ?? undefined,

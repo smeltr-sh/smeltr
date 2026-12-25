@@ -48,6 +48,10 @@ pub struct PreviewRequest {
     /// field's every value for the whole run and compares them, which costs about one more run.
     #[serde(default)]
     pub attribution: bool,
+    /// The pipeline has more steps than `config` includes. The fields that `__destination.bloomFilters` and
+    /// `__destination.sortOrder` name are then not checked, because a later step can make them.
+    #[serde(default)]
+    pub stops_early: bool,
     /// Also return these rows and fields of the output as a sample holds them (`Preview::as_sample`), to be saved as
     /// one.
     #[serde(default)]
@@ -797,7 +801,7 @@ pub fn run_preview(
         Ok(read) => read,
         Err(e) => return Preview::failed("sample", vec![ApiError::new(e)], pipeline_names),
     };
-    let mut plan = match plan::compile::compile(pipeline_cfg, &meta) {
+    let mut plan = match plan::compile::compile_steps(pipeline_cfg, &meta, req.stops_early) {
         Ok(plan) => plan,
         Err(errs) => {
             // `compile` runs one pipeline in isolation and so never sets `CompileError::pipeline`; the pipeline
@@ -1573,6 +1577,7 @@ pub fn run_pipeline_actual(
             show_internal: true,
             filter: None,
             attribution: false,
+            stops_early: false,
             as_sample: None,
             dictionary: true,
             after_dot: None,
@@ -1742,6 +1747,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: true,
                 after_dot: None,
@@ -1992,6 +1998,7 @@ mod tests {
                 show_internal: true,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: shown(&["x", "u.path", "__source.bytes"], &[0]),
                 dictionary: false,
                 after_dot: None,
@@ -2051,6 +2058,7 @@ mod tests {
                 show_internal: true,
                 filter: None,
                 attribution: true,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 after_dot: None,
@@ -2136,6 +2144,7 @@ mod tests {
                 show_internal: true,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: shown(&["x", "__source.headers.trace"], &[0]),
                 dictionary: false,
                 after_dot: None,
@@ -2185,6 +2194,7 @@ mod tests {
                     show_internal: false,
                     filter: None,
                     attribution: false,
+                    stops_early: false,
                     as_sample: shown(&["time", "user.name", "other"], &[0, 1]),
                     dictionary: false,
                     after_dot: None,
@@ -2245,6 +2255,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: shown(&["x"], &[0]),
                 dictionary: false,
                 after_dot: None,
@@ -2290,6 +2301,7 @@ mod tests {
             show_internal: false,
             filter: None,
             attribution: false,
+            stops_early: false,
             as_sample,
             dictionary: false,
             after_dot: None,
@@ -2360,6 +2372,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 after_dot: Some(AfterDotRequest {
@@ -2457,6 +2470,7 @@ mod tests {
                     show_internal: false,
                     filter: None,
                     attribution: false,
+                    stops_early: false,
                     as_sample: None,
                     dictionary: false,
                     after_dot: None,
@@ -2497,6 +2511,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 after_dot: Some(AfterDotRequest {
@@ -2538,6 +2553,7 @@ mod tests {
                 show_internal: true,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 after_dot: None,

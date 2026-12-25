@@ -285,6 +285,7 @@ async fn import_schema(
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 after_dot: None,
@@ -559,6 +560,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 after_dot: None,
@@ -607,6 +609,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: true,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 after_dot: None,
@@ -651,6 +654,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: true,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 after_dot: None,
@@ -713,6 +717,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 after_dot: None,
@@ -738,6 +743,7 @@ mod tests {
                 show_internal: false,
                 filter: Some(filter.to_string()),
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: true,
                 after_dot: None,
@@ -803,6 +809,7 @@ mod tests {
                 show_internal: false,
                 filter: Some(r#"x != "c""#.to_string()),
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 after_dot: None,
@@ -836,6 +843,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 after_dot: None,
@@ -878,6 +886,35 @@ mod tests {
         }
     }
 
+    /// A step can list a field that a later step makes, which only the whole pipeline's record can be checked for.
+    #[test]
+    fn a_preview_that_stops_early_takes_a_listed_field_that_is_not_made_yet() {
+        let config = r#"{"version":1,"sources":[],"destinations":[],"routes":[],"pipelines":[{"id":"p","name":"p",
+            "steps":[{"id":"c","type":"code","body":"__destination.bloomFilters = [\"later\"];"}]}]}"#;
+        for (stops_early, stage) in [(false, Some("compile")), (true, None)] {
+            let previewed = super::run_preview(
+                super::PreviewRequest {
+                    config: config.to_string(),
+                    pipeline: None,
+                    sample: None,
+                    show_internal: false,
+                    filter: None,
+                    attribution: false,
+                    stops_early,
+                    as_sample: None,
+                    dictionary: false,
+                    after_dot: None,
+                    capture_filter: None,
+                    test: None,
+                    locked: None,
+                },
+                Default::default(),
+                &Default::default(),
+            );
+            assert_eq!(previewed.stage, stage, "{:?}", previewed.errors);
+        }
+    }
+
     /// A preview names its pipeline by id: a renamed pipeline's name no longer matches it.
     #[test]
     fn a_preview_finds_its_pipeline_by_id() {
@@ -892,6 +929,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 after_dot: None,
@@ -1147,6 +1185,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 after_dot: None,
@@ -1186,6 +1225,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 after_dot: None,
@@ -1238,6 +1278,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 after_dot: None,

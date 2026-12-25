@@ -2781,6 +2781,46 @@ test('◎ pauses the records after a step', async ({ admin, leader, api }) => {
   await expect(lock).toBeEnabled();
 });
 
+// The steps up to a point are previewed for a Remove step's fields and for a pause. A field the bloom filters name can
+// come from a step after that point.
+test('a Remove step lists its fields, and ◎ pauses, before a step that makes a field the bloom filters name', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const set = (id: string, target: string, expr: string) => ({
+    type: 'eval',
+    id,
+    assignments: [{ target, expr }],
+  });
+  await api.put(`/api/areas/shared/pipelines/orders${ON}`, {
+    id: 'orders',
+    name: 'orders',
+    steps: [
+      set('filters', '__destination.bloomFilters', '["client"]'),
+      { type: 'remove', id: 'trim', fields: [] },
+      set('client', 'client', '"10.0.0.1"'),
+    ],
+  });
+  await api.put(`/api/areas/shared/samples/orders-sample${ON}`, {
+    id: 'orders-sample',
+    name: 'orders',
+    ...pasted(ORDERS.map((raw) => ({ _raw: raw }))),
+  });
+
+  await goto(admin, leader, '#/build/pipelines/orders/for/orders-sample');
+  const row = admin.getByRole('table').getByRole('row', { name: /^row 0 / });
+  await expect(row).toContainText('10.0.0.1');
+  const trim = admin.locator('#step-trim');
+  await trim.getByRole('button', { name: /^Remove/ }).click();
+  await expect(trim.getByRole('checkbox', { name: '_raw', exact: true })).toBeVisible();
+
+  await trim.getByRole('button', { name: 'Pause the records after this step' }).click();
+  await expect(admin.getByLabel('Paused')).toHaveText(/◉ After step 2 · REMOVE/);
+  await expect(row).toBeVisible();
+  await expect(row).not.toContainText('10.0.0.1');
+});
+
 // A3, which step did it. Once typing settles, a field carries the sign of the step that last touched it, held it
 // lists every step that did and jumps to one, an exception names its step, and a step's dropped and failed counts
 // filter the records to those it dropped or failed.
