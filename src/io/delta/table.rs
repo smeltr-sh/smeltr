@@ -32,8 +32,7 @@ use serde_json::{Map, Value, json};
 use super::checkpoint;
 use super::identity::{self, Identity, Sequences};
 use super::log::{
-    Action, DomainMetadata, Format, Log, Metadata, Protocol, Since, Snapshot, Txn, commit_name, compact_commits, line,
-    uuid,
+    Action, DomainMetadata, Format, Log, Metadata, Protocol, Snapshot, Txn, commit_name, compact_commits, line, uuid,
 };
 use super::schema::{self, Defaulted, Mapping, StructField, StructType, Type, Variants};
 use super::sort;
@@ -561,8 +560,6 @@ impl DeltaCommitter {
             generated,
             partitions,
         } = evolved(&log, &mut snapshot, record, other_keys, &arrow, changes)?;
-        // Only the maintenance of the table reads them, from a snapshot of its own.
-        snapshot.since.let_go();
         let defaulted = schema::defaulted(&arrow, &schema);
         let written = files(&arrow, &schema, &defaulted);
         let sequences = Arc::new(Sequences::new(generated, log.clone()));
@@ -827,8 +824,7 @@ struct DeltaMaintainer {
     log: Log,
     root: Location,
     config: DeltaDestinationConfig,
-    /// The table as the last run left it, without its file actions, so a run that finds no checkpoint due reads only
-    /// the commits since.
+    /// The table as the last run left it, so a run that finds no checkpoint due reads only the commits made since then.
     kept: Option<Fit>,
 }
 
@@ -873,7 +869,6 @@ impl DeltaMaintainer {
         *fit = self.read()?;
         if checkpoint::due(&fit.snapshot) {
             fit.snapshot.checkpoint = Some(checkpoint::write(&self.log, &fit.snapshot)?);
-            fit.snapshot.since = Since::new(&self.log);
         }
         Ok(())
     }
@@ -910,7 +905,6 @@ impl Maintain for DeltaMaintainer {
         if self.config.changes.maintain_table && maintenance != Maintenance::EveryMinute {
             self.clean_and_compact(&mut fit, maintenance);
         }
-        fit.snapshot.since.let_go();
         self.kept = Some(fit);
     }
 }
@@ -1598,7 +1592,7 @@ fn leaf(schema: &StructType, parts: &[String]) -> Option<(Vec<String>, Option<Ki
     let Type::Primitive(primitive) = &fields.last()?.data_type else {
         return None;
     };
-    let kind = schema::kind(primitive).filter(|k| !matches!(k, Kind::Boolean | Kind::Binary));
+    let kind = schema::kind(primitive).filter(|_| schema::has_bounds(primitive));
     Some((fields.iter().map(|field| field.name.clone()).collect(), kind))
 }
 
@@ -1648,7 +1642,8 @@ mod tests {
     use ::parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
     use arrow_array::builder::{ListBuilder, StringBuilder};
     use arrow_array::{
-        ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, StructArray, TimestampMicrosecondArray,
+        ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, StructArray,
+        TimestampMicrosecondArray,
     };
     use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema, TimeUnit};
     use futures_util::StreamExt;
@@ -1661,6 +1656,7 @@ mod tests {
     use crate::core::column::{Column, StrBuilder, VarType};
     use crate::format::record::RecordView;
     use crate::io::delta::fake_store::{FakeStore, Fault};
+    use crate::io::delta::log::each_since;
     use crate::io::files::FileRow;
     use crate::io::parquet::{Chunk, Columns};
 
@@ -3393,10 +3389,6 @@ mod tests {
         maintainer.config.changes.maintain_table = false;
         let commit = |committer: &mut DeltaCommitter| {
             committer.commit(&[file(committer, &[], &[], None)]).unwrap();
-            assert!(
-                committer.snapshot.since.actions.is_empty(),
-                "a commit's actions are held"
-            );
         };
 
         commit(&mut committer);
@@ -3485,9 +3477,8 @@ mod tests {
         assert_eq!(checkpoints(&table), [2]);
     }
 
-    /// Compaction reads the commits since the checkpoint before each of its own, so a run holds them.
     #[test]
-    fn a_run_that_writes_a_checkpoint_holds_the_file_actions_of_the_commits_after_it() {
+    fn a_run_that_writes_a_checkpoint_then_reads_only_the_commits_after_it() {
         let (_, mut committer, _) = checkpointed_every_other();
         let maintainer = maintainer(&committer);
         committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
@@ -3498,7 +3489,13 @@ mod tests {
         fit.advance(&maintainer.log).unwrap();
 
         assert_eq!(fit.snapshot.checkpoint.as_ref().map(|c| c.version), Some(2));
-        assert_eq!(fit.snapshot.since.actions.len(), 1);
+        let mut read = 0;
+        each_since(&maintainer.log, &fit.snapshot, |_| {
+            read += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(read, 1);
     }
 
     #[test]
@@ -3920,7 +3917,7 @@ mod tests {
 
         let maintainer = maintainer(&committer);
         let fit = maintainer.read().unwrap();
-        let live = maintainer.live_files(&fit).unwrap();
+        let live = maintainer.live_files(&fit, 2).unwrap();
         assert_eq!(live.files.len(), 2);
         assert!(live.held.bytes() > 2 * size_of::<Value>(), "{}", live.held.bytes());
     }
@@ -4524,6 +4521,32 @@ mod tests {
             .collect();
         assert_eq!(partitions, ["a", "c"], "only partition b's files stay");
         assert_eq!(table.commit(version + 3), None);
+    }
+
+    #[test]
+    fn a_compaction_run_reads_each_commit_after_the_checkpoint_once_more() {
+        let table = Table::new();
+        let mut committer = table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
+        committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        let remove = |path: &str| json!({"remove": {"path": path, "dataChange": true, "deletionTimestamp": 1}});
+        table.put(2, &[remove("early")]);
+        let maintainer = maintainer(&committer);
+        let mut fit = maintainer.read().unwrap();
+        let mut changed = maintainer.live_files(&fit, 1).unwrap().changed;
+        assert!(changed.paths.contains("early"));
+
+        let unreadable = |version| table.log().put(&commit_name(version), b"not json".to_vec()).unwrap();
+        unreadable(2);
+        table.put(3, &[remove("later")]);
+        fit.advance(&maintainer.log).unwrap();
+        unreadable(3);
+        changed.read(&maintainer.log, &fit.snapshot).unwrap_err();
+        committer.log.delete(&commit_name(3)).unwrap();
+        table.put(3, &[remove("later")]);
+        changed.read(&maintainer.log, &fit.snapshot).unwrap();
+
+        assert!(changed.paths.contains("early") && changed.paths.contains("later"));
     }
 
     #[test]
@@ -5643,6 +5666,30 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn a_files_stats_have_bounds_for_exactly_the_types_that_has_bounds_names() {
+        let at = TimestampMicrosecondArray::from(vec![SPEC_TIME]).with_timezone("UTC");
+        let columns: Vec<(DataType, ArrayRef)> = vec![
+            (DataType::Bool, Arc::new(BooleanArray::from(vec![true]))),
+            (DataType::I64, Arc::new(Int64Array::from(vec![1]))),
+            (DataType::Duration, Arc::new(Int64Array::from(vec![1]))),
+            (DataType::F64, Arc::new(Float64Array::from(vec![1.5]))),
+            (DataType::DateTime, Arc::new(at)),
+            (DataType::Str, Arc::new(StringArray::from(vec!["a"]))),
+            (DataType::Bytes, Arc::new(BinaryArray::from(vec![&b"a"[..]]))),
+        ];
+        for (ty, column) in columns {
+            let schema = new_schema(&st(&[("c", ty.clone())]));
+            let name = physical(&schema, "c");
+            let file = footer(vec![Field::new(&name, column.data_type().clone(), true)], vec![column]);
+            let stats = stats(&file, &schema, &metadata(&schema, &[], &[]), &[], 1);
+            for bounds in ["minValues", "maxValues"] {
+                let has = stats[bounds].get(&name).is_some();
+                assert_eq!(has, schema::has_bounds(schema::primitive(&ty)), "{ty:?}: {stats}");
+            }
+        }
     }
 
     #[test]

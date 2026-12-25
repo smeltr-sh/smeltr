@@ -11,9 +11,9 @@
 //! deleted: its own engine clusters it again.
 //!
 //! Groups are committed together, their new files in place of the files they replace, as data the table already had
-//! (`dataChange` false). Before each commit the log is read since the checkpoint, and a group another writer removed or
-//! gave a deletion vector meanwhile is left as it is; the file written for it is an orphan file, which orphan-file
-//! removal deletes.
+//! (`dataChange` false). Before each commit, the run reads the commits made since it last read the log. It leaves a
+//! group as it is when another writer has removed one of the group's files or given it a deletion vector. The file
+//! written for that group is an orphan file, which orphan-file removal deletes.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -29,7 +29,7 @@ use super::{
 use crate::core::time::now_millis;
 use crate::io::compact::{self, By, Cluster, Inherited, Rewrite, Rewritten, RowOrder};
 use crate::io::delta::checkpoint;
-use crate::io::delta::log::{Action, Live, Metadata, Protocol, Snapshot, commit_name, each_since, line};
+use crate::io::delta::log::{Action, Live, Log, Metadata, Protocol, Snapshot, commit_name, each_from, line};
 use crate::io::delta::schema::{StructField, file_field, mapping_mode, reads_changes};
 use crate::io::delta::sort;
 use crate::io::files::{CommitError, DataFile, Partition, Retry};
@@ -47,11 +47,36 @@ const MATERIALIZED: [&str; 2] = [
 /// Files rewritten and not yet committed, each with its add action.
 type Replacement = compact::Replacement<(Live, Value), Added>;
 
-/// The live files compaction may rewrite, and the grant that holds them.
+/// The live files compaction may rewrite, the grant that holds them, and the files left out because a commit changed
+/// them.
 pub(super) struct LiveFiles {
     /// Each file's add action, as the checkpoint has it.
     pub(super) files: Vec<(Live, Value)>,
     pub(super) held: MemoryGrant,
+    pub(super) changed: Changed,
+}
+
+/// The path of each file that a commit after the table's newest checkpoint added or removed.
+pub(super) struct Changed {
+    pub(super) paths: HashSet<String>,
+    /// The version of the last commit whose files are in `paths`.
+    through: i64,
+    held: MemoryGrant,
+}
+
+impl Changed {
+    /// Adds the files of the commits `snapshot` has read since the last call.
+    pub(super) fn read(&mut self, log: &Log, snapshot: &Snapshot) -> Result<(), String> {
+        each_from(log, snapshot, self.through + 1, |action| {
+            let path = action.path();
+            if self.paths.insert(path.to_string()) {
+                self.held.take_more(path.len() + size_of::<String>())?;
+            }
+            Ok(())
+        })?;
+        self.through = snapshot.version;
+        Ok(())
+    }
 }
 
 impl DeltaMaintainer {
@@ -66,7 +91,11 @@ impl DeltaMaintainer {
             .unwrap_or(self.config.max_object_bytes) as u64;
         let read_at = checkpoint.version;
         reads_changes(&fit.snapshot.protocol, &fit.schema)?;
-        let LiveFiles { files, held } = self.live_files(fit)?;
+        let LiveFiles {
+            files,
+            held,
+            mut changed,
+        } = self.live_files(fit, read_at)?;
         let order = sort::order(&fit.snapshot, &fit.schema, self.config.table.name());
         let files = (files.into_iter()).map(|(live, add)| {
             let written = add["modificationTime"].as_i64();
@@ -89,20 +118,26 @@ impl DeltaMaintainer {
             unmoved(fit, read_at)?;
             self.rewrite(fit, group, &order, target, cluster_bytes)
         };
-        let commit = |fit: &mut Fit, batch| self.commit(fit, batch, read_at);
+        let commit = |fit: &mut Fit, batch| self.commit(fit, batch, read_at, &mut changed);
         let rewritten = compact::run(fit, groups, target, worn, rewrite, commit);
         // The live files are given back only once every group is rewritten or skipped.
         drop(held);
         rewritten
     }
 
-    /// The live files of the table's newest checkpoint that no commit since has changed and no other engine has clustered.
-    pub(super) fn live_files(&self, fit: &Fit) -> Result<LiveFiles, String> {
-        let changed = self.changed(fit)?;
+    /// The live files of the table's newest checkpoint, at version `read_at`, that no commit since has changed
+    /// and no other engine has clustered.
+    pub(super) fn live_files(&self, fit: &Fit, read_at: i64) -> Result<LiveFiles, String> {
+        let mut changed = Changed {
+            paths: HashSet::new(),
+            through: read_at,
+            held: self.log.grant(),
+        };
+        changed.read(&self.log, &fit.snapshot)?;
         let mut files = Vec::new();
         let mut held = self.log.grant();
         checkpoint::for_each_live(&self.log, &fit.snapshot, |live, add| {
-            if !changed.contains(&live.path) && !sort::is_anothers(&add) {
+            if !changed.paths.contains(&live.path) && !sort::is_anothers(&add) {
                 // The add's JSON text stands in for the size of its parsed copy, which is not measured.
                 let bytes = add.to_string().len() + size_of::<Live>();
                 held.take_more(bytes)?;
@@ -110,17 +145,7 @@ impl DeltaMaintainer {
             }
             Ok(())
         })?;
-        Ok(LiveFiles { files, held })
-    }
-
-    /// The path of each file that a commit since the table's newest checkpoint added or removed.
-    fn changed(&self, fit: &Fit) -> Result<HashSet<String>, String> {
-        let mut changed = HashSet::new();
-        each_since(&self.log, &fit.snapshot, |action| {
-            changed.insert(action.path().to_string());
-            Ok(())
-        })?;
-        Ok(changed)
+        Ok(LiveFiles { files, held, changed })
     }
 
     /// Rewrites `group`, whose files each come with their add action.
@@ -205,13 +230,19 @@ impl DeltaMaintainer {
 
     /// Commits `batch`, whose files were read from the checkpoint at version `read_at`, in one commit. Leaves out each
     /// replacement whose files another writer changed first. Returns how many of `batch` were committed.
-    fn commit(&self, fit: &mut Fit, mut batch: Vec<Replacement>, read_at: i64) -> Result<usize, String> {
+    fn commit(
+        &self,
+        fit: &mut Fit,
+        mut batch: Vec<Replacement>,
+        read_at: i64,
+        changed: &mut Changed,
+    ) -> Result<usize, String> {
         let mut retry = Retry::new(Instant::now(), self.log.stall_after());
         while !batch.is_empty() {
             fit.advance(&self.log)?;
             unmoved(fit, read_at)?;
-            let changed = self.changed(fit)?;
-            batch.retain(|r| r.replaced.iter().all(|(live, _)| !changed.contains(&live.path)));
+            changed.read(&self.log, &fit.snapshot)?;
+            batch.retain(|r| (r.replaced.iter()).all(|(live, _)| !changed.paths.contains(&live.path)));
             if batch.is_empty() || self.commit_together(fit, &batch)? {
                 break;
             }
