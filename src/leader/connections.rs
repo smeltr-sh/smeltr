@@ -103,8 +103,8 @@ pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Obje
     }
 }
 
-/// The columns whose own values partition a table that a destination of `kind` creates. An Iceberg term with a transform,
-/// such as `day(ts)`, names none, because one of its partitions can have many values of its column.
+/// The columns whose own values partition a table that a destination of `kind` creates. An Iceberg term with a
+/// transform, such as `day(ts)`, names none, because one of its partitions can have many values of its column.
 fn partition_columns(kind: &DestinationKindDto) -> Vec<String> {
     match kind {
         DestinationKindDto::Iceberg(i) if i.changes.auto_create => (i.partition_by.iter())
@@ -253,7 +253,8 @@ mod tests {
             "lab",
             json!({"version": 1, "destinations": [iceberg, delta, ice_made, lake_made, unreached],
             "sources": [{"id": "fw", "type": "kafka", "brokers": "b:9092", "topics": ["fw"], "groupId": "g"}],
-            "routes": [{"id": "r", "source": "fw", "pipeline": "normalize", "deliver": [{"to": ["ice", "lake", "ice-made", "lake-made"]}]}]}),
+            "routes": [{"id": "r", "source": "fw", "pipeline": "normalize",
+                "deliver": [{"to": ["ice", "lake", "ice-made", "lake-made"]}]}]}),
         ));
         let found = of(&shared, &groups, &Object::new(Kind::Pipeline, "normalize"));
         assert_eq!(
