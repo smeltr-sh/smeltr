@@ -398,9 +398,21 @@ fn deleted_rows(log: &Log, root: &Location, dv: &DeletionVector) -> Result<Roari
     compact::deleted_positions(&serialized).ok_or_else(not_read)
 }
 
+/// The digits of Z85, in order of value from 0.
+const DIGITS: &[u8; 85] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
+
+/// Returns `bytes` Z85-encoded (https://rfc.zeromq.org/spec/32/). Z85 takes 4 bytes at a time, so zeros fill
+/// out the last group.
+pub(crate) fn to_z85(mut bytes: Vec<u8>) -> String {
+    bytes.resize(bytes.len().next_multiple_of(4), 0);
+    let (words, _) = bytes.as_chunks::<4>();
+    let digit = |word: u32, place: u32| char::from(DIGITS[(word / 85u32.pow(place) % 85) as usize]);
+    let digits = |word: &[u8; 4]| [4, 3, 2, 1, 0].map(|place| digit(u32::from_be_bytes(*word), place));
+    words.iter().flat_map(digits).collect()
+}
+
 /// Returns the bytes `text` holds, Z85-encoded (https://rfc.zeromq.org/spec/32/); `None` when `text` is not Z85.
-fn z85(text: &str) -> Option<Vec<u8>> {
-    const DIGITS: &[u8; 85] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
+pub(crate) fn z85(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(5) {
         return None;
     }
@@ -1286,6 +1298,16 @@ pub(crate) mod tests {
         })
         .unwrap();
         names
+    }
+
+    #[test]
+    fn z85_writes_what_it_reads_and_fills_the_last_four_bytes() {
+        // The first is the encoding's own example, and the second is from an example bound in the Delta protocol.
+        let hello = [0x86, 0x4F, 0xD2, 0x6F, 0xB5, 0x59, 0xF7, 0x5B];
+        assert_eq!(to_z85(hello.to_vec()), "HelloWorld");
+        let bound = "0S&u501fk+ze0(tB98CpzF6vU0rJl95HpNdvjbtatpi(cu0wW^";
+        assert_eq!(to_z85(z85(bound).unwrap()), bound);
+        assert_eq!(z85(&to_z85(vec![1, 2, 3, 4, 5])), Some(vec![1, 2, 3, 4, 5, 0, 0, 0]));
     }
 
     #[test]

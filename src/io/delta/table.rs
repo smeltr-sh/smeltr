@@ -53,7 +53,7 @@ use crate::io::settings::{
 use crate::io::sort::{Asked, SortOrder, log_asked};
 use crate::io::table::{
     Kind, Listed, Literal, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, column_at, column_stats, in_chunk, iso_date,
-    not_evolved, read, url_encode,
+    not_evolved, read, url_encode, variant_bounds,
 };
 use crate::io::vended::vended;
 use crate::io::{IoError, ListedColumns, OwnedRecord, objects, parquet};
@@ -1521,7 +1521,12 @@ fn stats(
     let (mut nulls, mut mins, mut maxes) = (Map::new(), Map::new(), Map::new());
     let descr = file.file_metadata().schema_descr();
     for i in 0..descr.num_columns() {
-        let parts = descr.column(i).path().parts().to_vec();
+        let mut parts = descr.column(i).path().parts().to_vec();
+        // A variant's statistics are those of its metadata, which is null exactly when the variant is null.
+        let variant = is_variant_metadata(schema, &parts);
+        if variant {
+            parts.pop();
+        }
         let Some((names, kind)) = leaf(schema, &parts) else {
             continue;
         };
@@ -1541,6 +1546,10 @@ fn stats(
         let stats = column_stats(file, i, kind.as_ref());
         if let Some(n) = stats.nulls {
             insert(&mut nulls, &parts, json!(n));
+        }
+        if variant && let Some((low, high)) = variant_bounds(file, i, STRING_PREFIX) {
+            insert(&mut mins, &parts, json!(checkpoint::to_z85(low)));
+            insert(&mut maxes, &parts, json!(checkpoint::to_z85(high)));
         }
         let Some((low, high)) = stats.bounds else {
             continue;
@@ -1598,6 +1607,16 @@ fn leaf(schema: &StructType, parts: &[String]) -> Option<(Vec<String>, Option<Ki
     };
     let kind = schema::kind(primitive).filter(|_| schema::has_bounds(primitive));
     Some((fields.iter().map(|field| field.name.clone()).collect(), kind))
+}
+
+/// Whether the leaf at `parts` of a data file is the metadata of one of the table's variant columns.
+fn is_variant_metadata(schema: &StructType, parts: &[String]) -> bool {
+    let Some((leaf, column)) = parts.split_last() else {
+        return false;
+    };
+    let fields = schema.path(column.iter().map(String::as_str), StructField::physical_name);
+    let field = fields.and_then(|fields| fields.last().copied());
+    leaf == "metadata" && field.is_some_and(|f| matches!(&f.data_type, Type::Primitive(p) if p == schema::VARIANT))
 }
 
 /// A footer bound as the statistics store it: a timestamp cut to milliseconds, a string to its prefix, which for a max is
@@ -5741,6 +5760,26 @@ mod tests {
                 assert_eq!(has, schema::has_bounds(schema::primitive(&ty)), "{ty:?}: {stats}");
             }
         }
+    }
+
+    #[test]
+    fn a_variants_stats_are_its_null_count_and_the_bounds_of_its_shredded_keys() {
+        use crate::io::table::tests::{encoded, read_bounds, variant_file};
+
+        let mut schema = new_schema(&st(&[("doc", DataType::Variant)]));
+        schema.fields[0].data_type = Type::Primitive(schema::VARIANT.to_string());
+        let name = physical(&schema, "doc");
+        let field = Field::new(&name, crate::io::parquet::variant_group(), true);
+        let rows = encoded(&[r#"{"n": 5, "s": "b"}"#, r#"{"n": 1, "s": "a"}"#]);
+        let file = variant_file(field, &[], &rows, 100);
+
+        let stats = stats(&file, &schema, &metadata(&schema, &[], &[]), &[], 2);
+
+        assert_eq!(stats["nullCount"], json!({ &name: 0 }));
+        let bounds = |of: &str| read_bounds(&checkpoint::z85(stats[of][&name].as_str().unwrap()).unwrap());
+        let expected = |n: &str, s: &str| [("$['n']", n), ("$['s']", s)].map(|(k, v)| (k.to_string(), v.to_string()));
+        assert_eq!(bounds("minValues"), expected("1", "\"a\"").into());
+        assert_eq!(bounds("maxValues"), expected("5", "\"b\"").into());
     }
 
     #[test]

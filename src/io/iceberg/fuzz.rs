@@ -2700,9 +2700,9 @@ fn metrics_as_asked(
                     file.null_value_counts().get(&field.id),
                 );
                 // Iceberg's own writer gives a variant no size.
-                if sized || bounded || got != want {
+                if sized || mode == "counts" && bounded || got != want {
                     return Err(format!(
-                        "{leaf} counts {got:?} values and nulls, not {want:?}, or has a size or bounds"
+                        "{leaf} counts {got:?} values and nulls, not {want:?}, or has a size, or bounds in mode {mode}"
                     ));
                 }
                 continue;

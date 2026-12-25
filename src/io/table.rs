@@ -27,10 +27,13 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio_util::bytes::{Buf, Bytes};
 
 use crate::core::column::DataType;
+use crate::core::variant;
 use crate::format::bytes_text::BytesForm;
 use crate::heartbeat::TableKey;
+use crate::io::iceberg::manifest::{truncate_string_lower, truncate_string_upper};
 use crate::io::objects::{Objects, fetched_bytes};
 use crate::io::parquet::{OTHER_KEYS, RowGroups};
+use crate::io::parquet_variant;
 use crate::memory_bank::MemoryAccount;
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, valid_date_days};
 use crate::plan::config::OtherKeys;
@@ -969,6 +972,95 @@ pub(crate) fn column_stats(metadata: &ParquetMetaData, column: usize, kind: Opti
     }
 }
 
+/// The lowest and the highest values of the shredded keys of a variant column, whose metadata is leaf `column` of the
+/// file, as both formats store them: each is a variant's metadata and then its value, an object from a key's path to
+/// the bound. A string is cut to `length` code points. `None` when no key has bounds.
+///
+/// A key has bounds when each of its values is an integer, a float, a time or a string, all of one type.
+pub(crate) fn variant_bounds(file: &ParquetMetaData, column: usize, length: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+    let schema = file.file_metadata().schema_descr();
+    let metadata = schema.column(column);
+    let (_, variant) = metadata.path().parts().split_last()?;
+    let (mut lows, mut highs) = (Vec::new(), Vec::new());
+    for typed in column + 1..schema.num_columns() {
+        let descr = schema.column(typed);
+        let Some(within) = descr.path().parts().strip_prefix(variant) else {
+            break;
+        };
+        let kind = match (descr.physical_type(), descr.logical_type_ref()) {
+            (PhysicalType::INT64, None) => Kind::Long,
+            (PhysicalType::INT64, Some(LogicalType::Timestamp(_))) => Kind::Timestamptz,
+            (PhysicalType::DOUBLE, None) => Kind::Double,
+            (PhysicalType::BYTE_ARRAY, Some(LogicalType::String)) => Kind::String,
+            _ => continue,
+        };
+        // The leaf before a typed one has the key's values of other types.
+        let untyped = column_stats(file, typed - 1, None);
+        let every_one_typed = untyped.nulls == Some(untyped.values);
+        // Every object is in the key's columns, except one that `parquet_variant::shredded` could not read. For that
+        // one, the objects' typed columns, just below the variant itself, are null.
+        let every_one_split = within.len() == 1
+            || file.row_groups().iter().all(|group| {
+                let levels = group.column(typed).definition_level_histogram();
+                levels.is_some_and(|levels| levels.values()[metadata.max_def_level() as usize] == 0)
+            });
+        let Some((low, high)) = column_stats(file, typed, Some(&kind)).bounds else {
+            continue;
+        };
+        if every_one_typed && every_one_split {
+            let path = normalized_path(within);
+            lows.extend(variant_bound(low, &kind, length, false).map(|low| (path.clone(), low)));
+            highs.extend(variant_bound(high, &kind, length, true).map(|high| (path, high)));
+        }
+    }
+    let object = |bounds: Vec<(String, Vec<u8>)>| {
+        let mut object = Vec::new();
+        let open = variant::begin_object(&mut object);
+        for (path, bound) in &bounds {
+            variant::put_key(&mut object, path);
+            object.extend(bound);
+        }
+        variant::end(&mut object, open, bounds.len());
+        let (metadata, value) = parquet_variant::encode(variant::Encoded::check(&object));
+        [metadata, value].concat()
+    };
+    (!lows.is_empty() || !highs.is_empty()).then(|| (object(lows), object(highs)))
+}
+
+/// Returns `bound`, of a shredded key, as a variant, with a string cut to `length` code points. `None` for a highest
+/// value when no string of that length is above it.
+fn variant_bound(bound: Bound, kind: &Kind, length: usize, highest: bool) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    match (bound, kind) {
+        (Bound::Long(micros), Kind::Timestamptz) => variant::put_datetime(&mut out, micros),
+        (Bound::Long(v), _) => variant::put_i64(&mut out, v),
+        (Bound::Double(v), _) => variant::put_f64(&mut out, v),
+        (Bound::Bytes(text), _) => {
+            let text = String::from_utf8(text).ok()?;
+            let cut = match highest {
+                true => truncate_string_upper(&text, length)?,
+                false => truncate_string_lower(&text, length),
+            };
+            variant::put_str(&mut out, &cut);
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// The normalized JSON path (<https://www.rfc-editor.org/rfc/rfc9535.html#name-normalized-paths>) of the shredded key
+/// whose typed column is at `within` in its variant. The Parquet path has a `typed_value` before each key and at its
+/// end.
+fn normalized_path(within: &[String]) -> String {
+    let keys = within.iter().skip(1).step_by(2).map(|key| {
+        // JSON escapes the same characters in the same way, except for the quotes.
+        let quoted = serde_json::Value::from(key.as_str()).to_string();
+        let escaped = quoted[1..quoted.len() - 1].replace("\\\"", "\"").replace('\'', "\\'");
+        format!("['{escaped}']")
+    });
+    format!("${}", keys.collect::<String>())
+}
+
 fn min_max(statistics: &Statistics, kind: &Kind) -> Option<(Bound, Bound)> {
     use Kind as K;
     match (kind, statistics) {
@@ -1001,7 +1093,7 @@ fn min_max(statistics: &Statistics, kind: &Kind) -> Option<(Bound, Bound)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use arrow_array::{
@@ -1027,6 +1119,281 @@ mod tests {
         assert!(!takes_leaf(&DataType::I64, other, None));
         let array = DataType::Array(Box::new(DataType::I64));
         assert!(!takes_leaf(&array, own, None), "a nested type is no leaf");
+    }
+
+    /// A column's bounds as `variant_bounds` gives them, each key's path with its bound.
+    pub(crate) fn read_bounds(bounds: &[u8]) -> BTreeMap<String, String> {
+        // The header of the metadata gives the width of its offsets. The last offset gives how many bytes the keys take.
+        let width = usize::from(bounds[0] >> 6) + 1;
+        let uint = |at: usize| (0..width).fold(0, |sum, i| sum | usize::from(bounds[at + i]) << (8 * i));
+        let keys = uint(1);
+        let offsets = 1 + width;
+        let (metadata, value) = bounds.split_at(offsets + (keys + 1) * width + uint(offsets + keys * width));
+        let read = ::parquet_variant::Variant::try_new(metadata, value).unwrap();
+        let object = read.as_object().expect("the bounds are an object");
+        let text = |v: ::parquet_variant::Variant| match v {
+            ::parquet_variant::Variant::Int64(v) => format!("{v}"),
+            ::parquet_variant::Variant::Double(v) => format!("{v:?}"),
+            ::parquet_variant::Variant::TimestampMicros(v) => format!("at {}", v.timestamp_micros()),
+            other => serde_json::json!(other.as_string().expect("a string")).to_string(),
+        };
+        (object.iter())
+            .map(|(path, bound)| (path.to_string(), text(bound)))
+            .collect()
+    }
+
+    /// The footer of a file whose one column, `field`, has the variants `rows`, each in smeltr's own encoding. It is
+    /// shredded, and has `group` rows in each row group.
+    pub(crate) fn variant_file(
+        field: Field,
+        annotations: &[(i32, LogicalType)],
+        rows: &[Vec<u8>],
+        group: usize,
+    ) -> ParquetMetaData {
+        use crate::io::parquet::{FileWriter, Shredding};
+        let (metadata, value): (Vec<_>, Vec<_>) = (rows.iter())
+            .map(|row| parquet_variant::encode(variant::Encoded::check(row)))
+            .unzip();
+        let parts = [metadata, value].map(|part| Arc::new(BinaryArray::from_iter_values(part)) as ArrayRef);
+        let Arrow::Struct(fields) = field.data_type().clone() else {
+            panic!("{field} is no variant group")
+        };
+        let docs: ArrayRef = Arc::new(arrow_array::StructArray::new(fields, parts.into(), None));
+        let schema = Arc::new(Schema::new(vec![field]));
+        let shredding = Some(Shredding {
+            rows: 100,
+            columns: 100,
+        });
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(group))
+            .build();
+        let mut writer = FileWriter::of_table(schema.clone(), &props, annotations, shredding, ROW_GROUPS);
+        for row in 0..rows.len() {
+            writer.write_batch(RecordBatch::try_new(schema.clone(), vec![docs.slice(row, 1)]).unwrap());
+        }
+        writer.finish().1.metadata
+    }
+
+    /// The bounds of the variants `rows` in a file with `group` rows in each row group.
+    fn bounds_of(rows: &[Vec<u8>], group: usize, length: usize) -> Option<[BTreeMap<String, String>; 2]> {
+        let field = Field::new("doc", crate::io::parquet::variant_group(), true);
+        let (low, high) = variant_bounds(&variant_file(field, &[], rows, group), 0, length)?;
+        Some([read_bounds(&low), read_bounds(&high)])
+    }
+
+    /// The JSON objects `docs` in smeltr's own encoding.
+    pub(crate) fn encoded(docs: &[&str]) -> Vec<Vec<u8>> {
+        (docs.iter())
+            .map(|doc| crate::format::row_value::variant_of(doc).get().bytes().to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn a_shredded_key_has_bounds_when_all_its_values_are_of_one_type() {
+        let rows = encoded(&[
+            r#"{"n": 5, "s": "beta", "in": {"f": 1.5}, "mixed": 1, "it's \"\\": 1, "list": [1]}"#,
+            r#"{"n": -2, "s": "alphabet", "in": {"f": 0.5}, "mixed": "x", "it's \"\\": 2, "list": [2]}"#,
+            r#"{"s": "gamma ray", "in": {}, "it's \"\\": 3}"#,
+        ]);
+        let expected = |bounds: [(&str, &str); 4]| BTreeMap::from(bounds.map(|(k, v)| (k.to_string(), v.to_string())));
+        for group in [1, 2, 100] {
+            let [low, high] = bounds_of(&rows, group, 5).unwrap();
+            let escaped = r#"$['it\'s "\\']"#;
+            assert_eq!(
+                low,
+                expected([
+                    ("$['in']['f']", "0.5"),
+                    (escaped, "1"),
+                    ("$['n']", "-2"),
+                    ("$['s']", "\"alpha\"")
+                ])
+            );
+            assert_eq!(
+                high,
+                expected([
+                    ("$['in']['f']", "1.5"),
+                    (escaped, "3"),
+                    ("$['n']", "5"),
+                    ("$['s']", "\"gammb\"")
+                ])
+            );
+        }
+        let [low, high] = bounds_of(&encoded(&["3", "7"]), 100, 5).unwrap();
+        assert_eq!((low["$"].as_str(), high["$"].as_str()), ("3", "7"));
+        assert_eq!(
+            bounds_of(&encoded(&[r#"{"a": true}"#, r#"{"a": false}"#]), 100, 5),
+            None
+        );
+    }
+
+    /// The library that shreds cannot read a time past the year 262142. A variant with such a time is then kept whole
+    /// beside the typed columns, which lack some of the keys' values.
+    #[test]
+    fn a_variant_kept_whole_beside_the_typed_columns_leaves_the_file_without_bounds() {
+        let mut far = Vec::new();
+        let open = variant::begin_object(&mut far);
+        variant::put_key(&mut far, "n");
+        variant::put_i64(&mut far, 1000);
+        variant::put_key(&mut far, "at");
+        variant::put_datetime(&mut far, i64::MAX);
+        variant::end(&mut far, open, 2);
+        let mut rows = encoded(&[r#"{"n": 1}"#; 5]);
+        assert!(bounds_of(&rows, 100, 16).is_some());
+        rows.push(far);
+        assert_eq!(bounds_of(&rows, 100, 16), None);
+    }
+
+    /// Adds to `into` every value of `v` that only objects enclose, under its path, with its type.
+    fn walk(v: variant::Encoded, path: String, into: &mut BTreeMap<String, Vec<(&'static str, Bound)>>) {
+        use variant::Value as V;
+        let held = match variant::read(v) {
+            V::Object(entries) => {
+                for (key, value) in entries {
+                    let escaped = |c: char| match c {
+                        '\'' | '\\' => format!("\\{c}"),
+                        '\n' => "\\n".to_string(),
+                        '\u{1}' => "\\u0001".to_string(),
+                        c => c.to_string(),
+                    };
+                    let key: String = key.chars().map(escaped).collect();
+                    walk(value, format!("{path}['{key}']"), into);
+                }
+                ("object", Bound::Boolean(true))
+            }
+            V::I64(v) => ("integer", Bound::Long(v)),
+            V::F64(v) => ("float", Bound::Double(v)),
+            V::DateTime(v) => ("time", Bound::Long(v)),
+            V::Str(v) => ("string", Bound::Bytes(v.as_bytes().to_vec())),
+            _ => ("other", Bound::Boolean(true)),
+        };
+        into.entry(path).or_default().push(held);
+    }
+
+    #[test]
+    fn variant_bounds_fuzz_hold_every_value_of_their_key() {
+        use crate::fuzz::{Coverage, Rng, run};
+
+        const KEYS: [&str; 7] = ["a", "it's", "q\"", "\\", "\n\u{1}", "typed_value", "value"];
+        const FAR: i64 = i64::MAX - 5;
+
+        /// Appends a value for a key, most of whose values are of type `kind`.
+        fn put(rng: &mut Rng, kind: usize, depth: usize, out: &mut Vec<u8>) {
+            let kind = if rng.chance(60) { rng.below(8) } else { kind };
+            match kind {
+                0 => variant::put_i64(out, *rng.pick(&[i64::MIN, -7, 0, 12, 300, i64::MAX])),
+                1 => variant::put_f64(out, *rng.pick(&[-1.5, -0.0, 0.0, 2.25, 1e300])),
+                2 => variant::put_datetime(
+                    out,
+                    if rng.chance(40) {
+                        FAR
+                    } else {
+                        rng.below(5_000_000) as i64
+                    },
+                ),
+                3 | 4 => variant::put_str(
+                    out,
+                    rng.pick(&["", "beta", "alphabet", "\u{10ffff}\u{10ffff}\u{10ffff}x", "żółw"]),
+                ),
+                5 | 6 if depth > 0 => object(rng, depth - 1, out),
+                5 | 6 => variant::put_i64(out, 1),
+                _ => variant::put_null(out),
+            }
+        }
+
+        fn object(rng: &mut Rng, depth: usize, out: &mut Vec<u8>) {
+            let open = variant::begin_object(out);
+            let mut count = 0;
+            for (at, key) in KEYS.iter().enumerate() {
+                if !rng.chance(5) {
+                    variant::put_key(out, key);
+                    put(rng, (at + depth) % 7, depth, out);
+                    count += 1;
+                }
+            }
+            variant::end(out, open, count);
+        }
+
+        let mut coverage = Coverage::new([
+            "integer",
+            "float",
+            "time",
+            "string",
+            "lowest without a highest",
+            "nested",
+            "root",
+            "variant kept whole",
+        ]);
+        run(1..301, |seed| {
+            let mut rng = Rng::seeded(seed);
+            let scalars = rng.chance(8).then(|| rng.below(5));
+            let rows: Vec<Vec<u8>> = (0..1 + rng.below(12))
+                .map(|_| {
+                    let mut row = Vec::new();
+                    match scalars {
+                        Some(kind) => put(&mut rng, kind, 0, &mut row),
+                        None => object(&mut rng, 2, &mut row),
+                    }
+                    row
+                })
+                .collect();
+            let mut held = BTreeMap::new();
+            for row in &rows {
+                walk(variant::Encoded::check(row), "$".to_string(), &mut held);
+            }
+            if held.values().flatten().any(|v| *v == ("time", Bound::Long(FAR))) {
+                coverage.reach("variant kept whole");
+            }
+            let length = 1 + rng.below(4);
+            let Some([low, high]) = bounds_of(&rows, 1 + rng.below(4), length) else {
+                return Ok(());
+            };
+            for (path, text) in &low {
+                let values = &held[path];
+                let kind = values[0].0;
+                if values.iter().any(|(other, _)| *other != kind) {
+                    return Err(format!("{path} has bounds and values of several types: {values:?}"));
+                }
+                let least = |a: &&Bound, b: &&Bound| a.order(b).unwrap();
+                let (min, max) = (
+                    values.iter().map(|(_, v)| v).min_by(least).unwrap(),
+                    values.iter().map(|(_, v)| v).max_by(least).unwrap(),
+                );
+                let said = |v: &Bound| match v {
+                    Bound::Long(v) if kind == "time" => format!("at {v}"),
+                    Bound::Long(v) => format!("{v}"),
+                    Bound::Double(v) => format!("{v:?}"),
+                    other => format!("{other:?}"),
+                };
+                let holds = match (min, max) {
+                    (Bound::Bytes(min), Bound::Bytes(max)) => {
+                        let text_of = |b: &String| serde_json::from_str::<String>(b).unwrap();
+                        let (low, high) = (text_of(text), high.get(path).map(text_of));
+                        if high.is_none() {
+                            coverage.reach("lowest without a highest");
+                        }
+                        low.as_bytes() <= min.as_slice()
+                            && low.chars().count() <= length
+                            && high
+                                .is_none_or(|high| high.as_bytes() >= max.as_slice() && high.chars().count() <= length)
+                    }
+                    (min, max) => *text == said(min) && high.get(path) == Some(&said(max)),
+                };
+                if !holds {
+                    return Err(format!(
+                        "{path}, of {values:?}, has bounds {text} and {:?}",
+                        high.get(path)
+                    ));
+                }
+                coverage.reach(kind);
+                if path == "$" {
+                    coverage.reach("root");
+                } else if path.matches("['").count() > 1 {
+                    coverage.reach("nested");
+                }
+            }
+            Ok(())
+        });
+        coverage.assert_complete();
     }
 
     #[test]

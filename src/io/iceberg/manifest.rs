@@ -409,8 +409,16 @@ pub(crate) fn stats(metadata: &ParquetMetaData, schema: &Schema, metrics: &Metri
         let ty = types.get(&id);
         let kind = ty.and_then(Primitive::kind);
         let leaf = table::column_stats(metadata, column, kind.as_ref());
-        // A variant is given no column size, as Iceberg's own writer gives it none.
-        if variant.is_none() {
+        if variant.is_some() {
+            let bounds = mode
+                .bound_length()
+                .and_then(|length| table::variant_bounds(metadata, column, length));
+            if let Some((lower, upper)) = bounds {
+                stats.lower_bounds.insert(id, lower);
+                stats.upper_bounds.insert(id, upper);
+            }
+        } else {
+            // A variant is given no column size, as Iceberg's own writer gives it none.
             stats.column_sizes.insert(id, leaf.size);
         }
         stats.value_counts.insert(id, leaf.values);
@@ -482,7 +490,7 @@ fn serialize_bound(bound: Bound, ty: &Primitive, upper: bool, length: usize) -> 
     }
 }
 
-fn truncate_string_lower(s: &str, length: usize) -> String {
+pub(crate) fn truncate_string_lower(s: &str, length: usize) -> String {
     s.chars().take(length).collect()
 }
 
@@ -1896,6 +1904,36 @@ mod tests {
 
     fn with_id(field: Field, id: i32) -> Field {
         field.with_metadata(HashMap::from([("PARQUET:field_id".to_string(), id.to_string())]))
+    }
+
+    #[test]
+    fn a_variants_bounds_are_those_of_its_shredded_keys_as_its_mode_allows() {
+        use crate::io::table::tests::{encoded, read_bounds, variant_file};
+
+        let field = with_id(Field::new("doc", crate::io::parquet::variant_group(), true), 1);
+        let variant = LogicalType::variant(None);
+        let rows = encoded(&[r#"{"n": 5, "s": "bcd"}"#, r#"{"n": 1, "s": "abc"}"#]);
+        let file = variant_file(field, &[(1, variant)], &rows, 100);
+        let schema: Schema = serde_json::from_value(json!({"type": "struct", "schema-id": 0, "fields": [
+            {"id": 1, "name": "doc", "required": false, "type": "variant"}
+        ]}))
+        .unwrap();
+        let of = |mode: &str| {
+            let modes = BTreeMap::from([("write.metadata.metrics.default".to_string(), mode.to_string())]);
+            stats(&file, &schema, &Metrics::of(&modes, &schema, "t"))
+        };
+        let expected = |n: &str, s: &str| [("$['n']", n), ("$['s']", s)].map(|(k, v)| (k.to_string(), v.to_string()));
+
+        let cut = of("truncate(2)");
+        assert_eq!((cut.value_counts[&1], cut.null_value_counts[&1]), (2, 0));
+        assert_eq!(cut.column_sizes.len(), 0);
+        assert_eq!(read_bounds(&cut.lower_bounds[&1]), expected("1", "\"ab\"").into());
+        assert_eq!(read_bounds(&cut.upper_bounds[&1]), expected("5", "\"bd\"").into());
+        assert_eq!(
+            read_bounds(&of("full").upper_bounds[&1]),
+            expected("5", "\"bcd\"").into()
+        );
+        assert_eq!(of("counts").lower_bounds.len(), 0);
     }
 
     #[test]
