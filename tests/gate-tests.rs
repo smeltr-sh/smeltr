@@ -5704,22 +5704,6 @@ fn the_references_examples_are_what_a_leader_answers() {
             "kind": "supplied", "name": "collector", "certificate": certificate, "privateKey": private_key,
         }),
     );
-    let steps = json!([
-        { "id": "name", "type": "code", "body": "field: str = _raw; type: str = \"str\";" },
-    ]);
-    let archive = json!({
-        "id": "archive", "type": "kafka", "brokers": "kafka.example.org:9092", "defaultTopic": "archive",
-    });
-    let all = json!({
-        "id": "all", "source": "events", "condition": null, "pipeline": "parse", "deliver": [{ "to": ["archive"] }],
-    });
-    let config = json!({
-        "version": 6,
-        "sources": [{ "id": "events", "type": "metrics", "bucketSeconds": 10 }],
-        "destinations": [archive],
-        "pipelines": [{ "id": "parse", "name": "Parse", "steps": steps }],
-        "routes": [all],
-    });
     let chosen = "a long enough password";
     let filled = |path: &str, body: &Value| -> Value {
         let body = match path {
@@ -5734,7 +5718,6 @@ fn the_references_examples_are_what_a_leader_answers() {
         for (placeholder, real) in [
             ("CERTIFICATE_PEM", stands(&certificate)),
             ("KEY_PEM", stands(&private_key)),
-            ("CONFIG_JSON", stands(&config.to_string())),
             ("REV", stands(&commit)),
         ] {
             body = body.replace(&stands(placeholder), &real);

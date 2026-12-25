@@ -58,7 +58,7 @@ pub(super) trait StoreNameDto {
     fn name(&self) -> &str;
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BucketDto {
     bucket: String,
 }
@@ -69,7 +69,7 @@ impl StoreNameDto for BucketDto {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ContainerDto {
     container: String,
 }
@@ -121,7 +121,7 @@ pub(super) trait EncryptionDto {
 }
 
 /// A store whose objects take its own default encryption.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DefaultEncryptionDto {}
 
 impl EncryptionDto for DefaultEncryptionDto {
@@ -129,7 +129,7 @@ impl EncryptionDto for DefaultEncryptionDto {
 }
 
 /// No store of the source's own: each message names the bucket or container its object is in.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AnnouncedDto {}
 
 /// What announces an object source's objects in `Store`, reached and signed as `Access` says.
