@@ -1111,7 +1111,7 @@ impl IcebergCommitter {
         }
         let named = fit.metadata.properties.get(CODEC).map(String::as_str);
         if parquet::codec(named, config.compression).is_none() {
-            tracing::warn!(name: "write", target: "destinations", table = config.table.name, codec = named, "the table asks for a codec Smeltr does not write, so Smeltr uses the destination's");
+            tracing::warn!(name: "codec_not_written", target: "destinations", destination = %d.name, table = %config.table.name, codec = named, "the table asks for a codec Smeltr does not write, so Smeltr uses the destination's codec");
         }
         let mut committer = IcebergCommitter {
             catalog,
@@ -3086,7 +3086,12 @@ mod tests {
         fake.lock().table.as_mut().unwrap().properties.extend([codec]);
         let mut table = None;
         let said = crate::logs::said(|| table = Some(open()));
-        assert_eq!(said.iter().filter(|(_, _, name, _)| *name == "write").count(), 1);
+        assert_eq!(
+            said.iter()
+                .filter(|(_, _, name, _)| *name == "codec_not_written")
+                .count(),
+            1
+        );
         let properties = &table.unwrap().fit.metadata.properties;
         let said = crate::logs::said(|| drop(WriteSettings::of(properties, &config)));
         assert!(said.is_empty());
@@ -4575,7 +4580,7 @@ mod tests {
     }
 
     /// `committer`'s objects in a store that takes `ROUND_TRIP` for each read and each write.
-    fn slowed(committer: &mut IcebergCommitter, store: &Arc<InMemory>) {
+    pub(super) fn slowed(committer: &mut IcebergCommitter, store: &Arc<InMemory>) {
         let wait = object_store::throttle::ThrottleConfig {
             wait_get_per_call: ROUND_TRIP,
             wait_put_per_call: ROUND_TRIP,
@@ -4585,7 +4590,7 @@ mod tests {
         committer.fit.objects.store = Arc::new(slow);
     }
 
-    const ROUND_TRIP: Duration = Duration::from_millis(300);
+    pub(super) const ROUND_TRIP: Duration = Duration::from_millis(300);
 
     #[test]
     fn a_merge_reads_its_manifests_side_by_side() {

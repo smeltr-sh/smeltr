@@ -25,8 +25,8 @@ use crate::memory_bank::MemoryGrant;
 /// default, and the whole object is held while it is decoded.
 const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 
-/// The most manifests of one merge read at once. A merge can have many, and each read is a round trip in which another
-/// writer may commit first.
+/// The most manifests read at once for one commit. A merge or a compaction can need many, and each read is a round trip
+/// in which another writer may commit first.
 const READS_AT_ONCE: usize = 32;
 
 /// The field ids the spec reserves for a row's lineage, and for a position delete file's columns.
